@@ -2,7 +2,7 @@
 //! session insights derivation, and work-summary bucketing shared across Desktop, iOS (SwiftUI),
 //! Android (Compose), and HarmonyOS (ArkUI V2).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use orbit_protocol::{TimelineOutlinePrompt, ToolCallStatus};
 use serde::{Deserialize, Serialize};
@@ -534,14 +534,38 @@ impl SessionInsightsView {
         root_title: &str,
         fleet_nodes: &[FleetAgentNodeRef],
     ) {
-        self.ancestor_lineage = collect_ancestor_lineage(root_host_id, root_agent_id, fleet_nodes);
-        let fleet_by_id: HashMap<&str, &FleetAgentNodeRef> = fleet_nodes
-            .iter()
-            .map(|n| (n.agent.agent_id.as_str(), n))
-            .collect();
-        let root_node_opt = fleet_nodes
-            .iter()
-            .find(|n| n.host_id == root_host_id && n.agent.agent_id == root_agent_id);
+        let mut by_host = HashMap::with_capacity(fleet_nodes.len());
+        let mut unique_by_id = HashMap::with_capacity(fleet_nodes.len());
+        for node in fleet_nodes {
+            let id = node.agent.agent_id.as_str();
+            by_host.insert((node.host_id.as_str(), id), node);
+            unique_by_id
+                .entry(id)
+                .and_modify(|n| *n = None)
+                .or_insert(Some(node));
+        }
+        self.ancestor_lineage =
+            crate::subagents::ancestor_lineage_by_key(root_host_id, root_agent_id, &by_host);
+        let root_node_opt = by_host.get(&(root_host_id, root_agent_id));
+        let resolve_child = |entry: &SessionSubagentEntryView| {
+            let id = entry.child_agent_id.as_deref()?;
+            if let Some(host) = entry.host_id.as_deref() {
+                return by_host.get(&(host, id)).copied();
+            }
+            // Initial insights include local children and tool calls without host metadata.
+            // Prefer a direct local child. Never guess between ambiguous remote identities.
+            by_host
+                .get(&(root_host_id, id))
+                .copied()
+                .filter(|n| {
+                    n.agent.parent_agent_id.as_deref() == Some(root_agent_id)
+                        && n.agent
+                            .parent_host_id
+                            .as_deref()
+                            .is_none_or(|h| h.is_empty() || h == root_host_id)
+                })
+                .or_else(|| unique_by_id.get(id).copied().flatten())
+        };
         let root_foreground_settled = root_node_opt.is_some_and(|n| {
             !n.agent.is_foreground_running
                 && !(n.agent.is_running
@@ -564,7 +588,7 @@ impl SessionInsightsView {
                 }
                 return;
             };
-            if let Some(node) = fleet_by_id.get(cid) {
+            if let Some(node) = resolve_child(entry) {
                 if node.agent.archived_at_rfc3339.is_some() {
                     if entry.status == ToolCallStatus::Running {
                         entry.status =
@@ -610,31 +634,31 @@ impl SessionInsightsView {
             return;
         }
 
-        let mut existing_by_child_id: HashMap<String, SessionSubagentEntryView> = HashMap::new();
-        let mut non_managed: Vec<SessionSubagentEntryView> = Vec::new();
+        let mut existing_by_child = HashMap::new();
+        let mut leftover = Vec::new();
         for mut entry in std::mem::take(&mut self.subagents) {
-            if entry.depth == 0 {
-                entry.depth = 1;
-            }
-            if let Some(ref cid) = entry.child_agent_id {
-                existing_by_child_id.insert(cid.clone(), entry);
+            if let Some(node) = resolve_child(&entry) {
+                existing_by_child
+                    .insert((node.host_id.clone(), node.agent.agent_id.clone()), entry);
             } else {
-                non_managed.push(entry);
+                if entry.child_agent_id.is_some() {
+                    reconcile_unclaimed(&mut entry);
+                } else if entry.depth == 0 {
+                    entry.depth = 1;
+                }
+                leftover.push(entry);
             }
         }
 
-        let mut ordered_managed: Vec<SessionSubagentEntryView> =
-            Vec::with_capacity(descendants.len());
-        let mut claimed_child_ids: HashSet<String> = HashSet::new();
-
+        let mut ordered_managed = Vec::with_capacity(descendants.len());
         for desc in descendants {
-            let cid = desc.agent.agent_id.clone();
-            claimed_child_ids.insert(cid.clone());
             let status = managed_subagent_tool_status(&desc.agent);
-
-            if let Some(mut existing) = existing_by_child_id.remove(&cid) {
+            let key = (desc.host_id, desc.agent.agent_id);
+            let existing = existing_by_child.remove(&key);
+            let (host_id, cid) = key;
+            if let Some(mut existing) = existing {
                 existing.status = status;
-                existing.host_id = Some(desc.host_id);
+                existing.host_id = Some(host_id);
                 existing.host_name = Some(desc.host_name);
                 existing.parent_agent_id = Some(desc.parent_agent_id);
                 existing.parent_host_id = Some(desc.parent_host_id);
@@ -675,7 +699,7 @@ impl SessionInsightsView {
                     child_agent_id: Some(cid),
                     provider_subagent_id: None,
                     last_seq: desc.agent.latest_seq,
-                    host_id: Some(desc.host_id),
+                    host_id: Some(host_id),
                     host_name: Some(desc.host_name),
                     parent_agent_id: Some(desc.parent_agent_id),
                     parent_host_id: Some(desc.parent_host_id),
@@ -694,15 +718,10 @@ impl SessionInsightsView {
         }
 
         // Preserve any remaining timeline-dispatched entries (e.g. peers or historical children)
-        let mut leftover: Vec<SessionSubagentEntryView> = existing_by_child_id
-            .into_iter()
-            .filter(|(cid, _)| !claimed_child_ids.contains(cid))
-            .map(|(_, mut v)| {
-                reconcile_unclaimed(&mut v);
-                v
-            })
-            .chain(non_managed)
-            .collect();
+        for mut entry in existing_by_child.into_values() {
+            reconcile_unclaimed(&mut entry);
+            leftover.push(entry);
+        }
         leftover.sort_by(|a, b| {
             let a_run = u8::from(a.status == ToolCallStatus::Running);
             let b_run = u8::from(b.status == ToolCallStatus::Running);

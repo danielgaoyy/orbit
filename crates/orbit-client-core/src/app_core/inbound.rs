@@ -129,7 +129,7 @@ impl OrbitAppCore {
         let mut auto_subscribe_agent: Option<String> = None;
         let mut continue_catchup: Option<(String, u64)> = None;
         let mut gap_watchdog_agents: Vec<String> = Vec::new();
-        let mut continue_subagent_catchup: Option<(String, String, u64)> = None;
+        let mut continue_subagent_catchup = None;
         let mut host_to_persist: Option<StoredHostProfile> = None;
         let mut rewound_files_restored_cwd: Option<String> = None;
         let mut stale_replica_agents: Vec<(String, bool)> = Vec::new();
@@ -423,18 +423,7 @@ impl OrbitAppCore {
                         host_id: host_id.to_string(),
                         agents: persisted_agents,
                     });
-                    let before_ps = state.provider_subagents.len();
-                    state.provider_subagents.retain(|parent_id, _| {
-                        state.agents.get(parent_id).is_some_and(|ag| {
-                            ag.archived_at.is_none() && !matches!(ag.status, AgentStatus::Closed)
-                        })
-                    });
-                    if state.provider_subagents.len() != before_ps {
-                        state
-                            .subscribed_provider_subagents
-                            .retain(|(pid, _)| state.provider_subagents.contains_key(pid));
-                        state.enforce_provider_subagent_timeline_bounds(None);
-                    }
+                    state.prune_provider_subagent_history();
                     state
                         .session_telemetry
                         .retain(|aid, _| state.agents.contains_key(aid));
@@ -752,23 +741,7 @@ impl OrbitAppCore {
                     state.pending_gap_resubscribe.remove(&agent_id);
                     state.conditional_timers.retain(|t| t.agent_id != agent_id);
                     state.pending_permissions.retain(|p| p.agent_id != agent_id);
-                    state.provider_subagents.remove(&agent_id);
-                    state
-                        .provider_subagent_timelines
-                        .retain(|(pid, _), _| pid != &agent_id);
-                    state
-                        .provider_subagent_access_order
-                        .retain(|(pid, _)| pid != &agent_id);
-                    if state
-                        .active_provider_subagent
-                        .as_ref()
-                        .is_some_and(|(pid, _)| pid == &agent_id)
-                    {
-                        state.active_provider_subagent = None;
-                    }
-                    state
-                        .subscribed_provider_subagents
-                        .retain(|(pid, _)| pid != &agent_id);
+                    state.remove_provider_subagent_history(&agent_id);
                     state.stage_cache.remove(&agent_id);
                     state.stage_access_order.retain(|id| id != &agent_id);
                     state.stage_dirty.remove(&agent_id);
@@ -1048,105 +1021,23 @@ impl OrbitAppCore {
                     subagent_id,
                     events,
                     has_more,
+                    page,
                     ..
                 } => {
                     let key = (parent_agent_id, subagent_id);
-                    let list = state
-                        .provider_subagent_timelines
-                        .entry(key.clone())
-                        .or_default();
-                    let prev_max_seq = list.iter().map(|e| e.seq).max().unwrap_or(0);
-                    let batch_max_seq = events.iter().map(|e| e.seq).max();
-                    let mut seq_to_idx: HashMap<u64, usize> = list
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, e)| (e.seq, idx))
-                        .collect();
-                    let mut logical_to_idx: HashMap<(&'static str, String), usize> = list
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, e)| {
-                            provider_subagent_logical_key(&e.payload).map(|k| (k, idx))
-                        })
-                        .collect();
-                    let mut advanced = false;
-                    let mut inserted_any = false;
-                    for ev in events {
-                        if ev.seq > prev_max_seq {
-                            advanced = true;
-                        }
-                        let lkey = provider_subagent_logical_key(&ev.payload);
-                        if let Some(&idx) = seq_to_idx.get(&ev.seq) {
-                            list[idx] = ev;
-                            if let Some(k) = lkey {
-                                logical_to_idx.insert(k, idx);
-                            }
-                        } else if let Some(ref k) = lkey
-                            && let Some(&idx) = logical_to_idx.get(k)
-                        {
-                            if ev.seq >= list[idx].seq {
-                                seq_to_idx.remove(&list[idx].seq);
-                                seq_to_idx.insert(ev.seq, idx);
-                                if ev.seq > list[idx].seq {
-                                    inserted_any = true;
-                                }
-                                list[idx] = ev;
-                            }
-                        } else {
-                            let idx = list.len();
-                            seq_to_idx.insert(ev.seq, idx);
-                            if let Some(k) = lkey {
-                                logical_to_idx.insert(k, idx);
-                            }
-                            list.push(ev);
-                            inserted_any = true;
-                        }
+                    if !state.wants_provider_subagent(&key) {
+                        return;
                     }
-                    list.sort_by_key(|e| e.seq);
-                    if has_more
-                        && let Some(next_since) = batch_max_seq
-                        && next_since > 0
-                        && (advanced || inserted_any)
-                    {
-                        continue_subagent_catchup =
-                            Some((key.0.clone(), key.1.clone(), next_since));
-                    }
-                    state.touch_provider_subagent_lru(&key);
-                    state.enforce_provider_subagent_timeline_bounds(Some(&key));
-                    if state.active_provider_subagent.as_ref() == Some(&key)
-                        || state.subscribed_provider_subagents.contains(&key)
-                    {
-                        notify_host = true;
-                    }
+                    continue_subagent_catchup = state
+                        .apply_provider_subagent_page(&key, events, has_more, page)
+                        .map(|(since_seq, after_seq)| (key, since_seq, after_seq));
+                    notify_host = true;
                 }
                 WireMessage::ProviderSubagentTimelineLive { event } => {
-                    let key = (event.parent_agent_id.clone(), event.subagent_id.clone());
-                    let list = state
-                        .provider_subagent_timelines
-                        .entry(key.clone())
-                        .or_default();
-                    let lkey = provider_subagent_logical_key(&event.payload);
-                    if let Some(slot) = list.iter_mut().find(|e| e.seq == event.seq) {
-                        *slot = *event;
-                    } else if let Some(ref k) = lkey
-                        && let Some(slot) = list
-                            .iter_mut()
-                            .find(|e| provider_subagent_logical_key(&e.payload).as_ref() == Some(k))
-                    {
-                        if event.seq >= slot.seq {
-                            *slot = *event;
-                            list.sort_by_key(|e| e.seq);
-                        }
-                    } else {
-                        list.push(*event);
+                    if !state.apply_provider_subagent_live(*event) {
+                        return;
                     }
-                    state.touch_provider_subagent_lru(&key);
-                    state.enforce_provider_subagent_timeline_bounds(Some(&key));
-                    if state.active_provider_subagent.as_ref() == Some(&key)
-                        || state.subscribed_provider_subagents.contains(&key)
-                    {
-                        notify_host = true;
-                    }
+                    notify_host = true;
                 }
                 WireMessage::RewindPreviewResult {
                     request_id,
@@ -2947,7 +2838,9 @@ impl OrbitAppCore {
         for gap_agent_id in gap_watchdog_agents {
             self.schedule_timeline_gap_watchdog(host_id.to_string(), gap_agent_id);
         }
-        if let Some((parent_agent_id, subagent_id, since_seq)) = continue_subagent_catchup {
+        if let Some(((parent_agent_id, subagent_id), since_seq, after_seq)) =
+            continue_subagent_catchup
+        {
             self.dispatch_wire_queued(
                 host_id,
                 WireMessage::SubscribeProviderSubagent {
@@ -2955,6 +2848,7 @@ impl OrbitAppCore {
                     parent_agent_id,
                     subagent_id,
                     since_seq,
+                    after_seq,
                 },
             );
         }

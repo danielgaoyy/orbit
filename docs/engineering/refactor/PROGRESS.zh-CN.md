@@ -2701,3 +2701,292 @@ CI 49694232106 第二次执行中，R19-02 在重启前未观察到等待权限�
 | `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 268–302、377–392 | 权限事件分发与落库入口 |
 
 同一管道复现连续 5 次收到初始化回复和编号 9001 的权限请求。原 R19 完整用例连续两次通过，Daemon 全目标 Clippy 及整仓格式检查通过。运行时代码、超时和断言均未改，等待新一轮 CI。
+
+## 上游增量 · `8b1aec1d` 版本同步
+
+子代理时间线独立工作树以 `05d06eab` 为起点，在 `ee66ddc9` 无冲突合入 #294。已对照 v0.15.33 的版本声明、锁文件、各端回退值、Smoke 夹具和变更说明，版本同步检查通过。没有改动 #295 分支。
+
+### `e3eabb0e` → `8b1aec1d`
+
+| 文件 | 原 Blob · 实读行 | 新 Blob · 实读行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `d6262156f24919fa7442c0eb3b88a26de9597fa8` · — | `377377b285447697dcea422ba6142bb1eaac3543` · 13–21 |
+| `Cargo.lock` | `9ee4395b41c31ae3a353ad73c0b851e2d28e86c4` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 | `46e7ecfa4dac3aa5577091721c7c0eb763744c3e` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 |
+| `Cargo.toml` | `9513de9f5d1908c0678b9efcb98b44a79b2ea22b` · 24 | `862f750cec14fd288ee8d1adeabb98fb99bf3b23` · 24 |
+| `apps/android/app/build.gradle.kts` | `9185a3562cc842d2597768228d7c9ab51c10a835` · 49–50 | `4b670e288ee3e04f47583ce642ac57285c21df64` · 49–50 |
+| `apps/desktop/package-lock.json` | `725033e5e33467c973b56b1b4c52a70b3d1dae23` · 3、9 | `05629a12b603af1acb6f685e914a4b96d1688b37` · 3、9 |
+| `apps/desktop/package.json` | `2365905e8e70febdd6f6fdb5609ea8474f67cbb4` · 4 | `e1a1e1cd26e3ab876d1c37e94eb9c48686e0e41b` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `506f290d9cd8489a287142393ba65c8d54843519` · 60、223、225 | `93e2c5457fea7d62cb15cd6863e69690e05da4ab` · 60、223、225 |
+| `apps/desktop/src-tauri/Cargo.lock` | `c7c13b5d9a58e281df83da274333458a5ef288a3` · 3890、3922、3943、3979、3991、4012、4029、4047 | `5d2978c848beab177cddb63e2a2250e701076d23` · 3890、3922、3943、3979、3991、4012、4029、4047 |
+| `apps/desktop/src-tauri/Cargo.toml` | `44a8ab4193a4be059d39a073bd2067eeae779149` · 3 | `3af46d4e5c7f4c7452ace5b9cd5fed73def7f67b` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `4dddc08cc62098b691be974c3b98ae62dfe082ee` · 4 | `d7f2cd8ddf4a16dc60da01d26114cebc50334c6d` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `24a94d1982e0fcd1887387faa1e5dd855b393504` · 51 | `e33fa7e44c23eb046125432c1b494cfd02090f9d` · 51 |
+| `apps/desktop/src/lib/ipc/client.ts` | `e5a277ffbcfc2ed8654042348909acdf512bf36b` · 840 | `454e540d5116f6101eda22ae33188894aa6df3cf` · 840 |
+| `apps/docs/package-lock.json` | `59b9ed9044b54c4df5bab34124dcacf55f07f7f4` · 3、9 | `e97466d2a67d31e7b0017e0e4aa34436e776e956` · 3、9 |
+| `apps/docs/package.json` | `442bdac8f6693ae11727b1a2d1774cef6c0a7d79` · 4 | `92916edca65be9ca89990232c0f584583eb9aed7` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `18020722ebc56a2c3271d35383ade7e917265e86` · 3 | `594be9217019afc5f52dc028dfcc675aebf5b907` · 3 |
+| `apps/harmony/AppScope/app.json5` | `c5478321f0e9920603635d1c0fd25f7476457def` · 5–6 | `637e151309daae4efc7c73e4388aaf224d4ba843` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `c37d232b76d63a4ccafb73e4d67840ddcf585f73` · 10562 | `888c444698b3655310e4604d9facd81bfb3dd9cd` · 10562 |
+| `apps/ios/project.yml` | `9132a69440dab67dff95335276b4fd1a8153276c` · 13–14 | `1fb3dd29dd2f2ca0308035dadfa33eff76109efc` · 13–14 |
+
+## 接手批次一百三十七 · 子代理历史中跳过无法读取的记录
+
+旧查询在解码之前做 SQL LIMIT，遇到多个较新版本才认识的载荷时会误报末页。改用原有按父代理、子代理和序号排序的索引逐行读，获得一页加一条可解码事件即停止，继续跳过不兼容 JSON，沿用 SQL 错误传播。返回记录共用请求的父子标识。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `94953e53cfc37b86c1a480adadb1806a5a294246` | 320–380 | 原查询、序号分配和解码顺序 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `f477988fc847be821fcca57900f9bc5ad3176ad9` | 320–357 | 读取可解码事件和下一页标记 |
+| `crates/orbit-store/src/orchestration/provider_subagents/tests.rs` | `637047705af19ffe01fc04e7fd224ff08909a2d2` | 534–558 | 两行不可解码后两条有效事件逐页返回 |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 155–173 | 事件表、顺序索引和旧库兼容列 |
+
+首轮单测第一页得到 []，预期 [3]。修复后第二页返回 [4]，Store 140 项通过，全部目标 Clippy 无警告。连续无效记录会延长扫描，缓存仅保留当前页。另已提取旧 SQL 复现更新后重读第一页问题，后续独立处理。上一模块 05d06eab 的 Linux 整仓四线程测试 2,004 项通过、10 忽略，排除五个已计入父测试的子进程结果，临时目录 doctor 通过。
+
+## 接手批次一百三十八 · 让子代理时间线读过整页原位更新
+
+用旧查询构造 1,001 条事件，前 1,000 条随后更新。首次读到 1–1,000，再传 1,000 仍读到 1–1,000，客户端发现没有新增即停止。现将初始更新过滤值与顺序翻页位置分开，复用现有索引。新服务端在还有下一页时回显本页边界。客户端在主机锁内判断本页是否前进，锁外按同一主机、父代理、子代理请求下一页。无分页字段时沿用旧版防重复逻辑。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `f477988fc847be821fcca57900f9bc5ad3176ad9` | 320–357 | 原单游标读取 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `ec2fd386dc56cb6e5ab74bf9fd18c4efe255cf96` | 1–5、320–381 | 旧接口和顺序翻页 |
+| `crates/orbit-store/src/orchestration/provider_subagents/tests.rs` | `1dd93d07b7222b1731b94522e657aa8443a93eda` | 559–591 | 逆序原位更新、跳过未修改行、尾部新增 |
+| `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 1768–1796 | 原订阅和回复 |
+| `crates/orbit-protocol/src/wire.rs` | `785d6a24aae690f5b78ff00adcafd485da47acba` | 1781–1802 | 默认省略的续页字段 |
+| `crates/orbit-protocol/src/orchestration.rs` | `0e44a5ae5fad942cc83336e086ddf62b10e82651` | 282–297 | 边界和事件 |
+| `crates/orbit-protocol/src/tests.rs` | `a3ff11e90223aff74d6ead1b6e68adb45cedf2aa` | 4210–4225 | 原版 JSON 往返 |
+| `crates/orbit-daemon/src/server/policy.rs` | `fdb39c487a19b5ee646197440248ae19ec365706` | 88–102 | 订阅父代理范围 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `85c994af6486b8e6b634398f9f2bd93821880e9c` | 736–758 | 原 RPC |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `0aebbd81d2de5283c82055e9d5c6b9f73717371a` | 736–764 | 按页查询与响应 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `fcf105261c5535ff4f7b04c5060ec63f02b57999` | 31–47、3215–3280 | 实际 RPC 的 1,001 行用例 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `d91d8edcabf054c3f921db0b272e589df00378f1` | 132、1046–1150、2950–2960 | 原入站逻辑和补拉 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `51863944d581780319ebea5012fcf919969a3d45` | 132、1051、1106–1123、2960–2973 | 新旧分页判定与锁外请求 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `ef799e2f47aaeb6275ebcc2ec332c060f09048d3` | 267–287、1640–1735 | 打开、预热和重连起点 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `c11c5fcacf5b43a30404d20bd7c0b4ce424b3e38` | 877–890 | 首次订阅不带位置 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `37ba4ff3f5be87138882f3b45367843e47b50e36` | 7545–7665、7671、7746 | 旧版、缓存全命中及不前进页 |
+| `docs/architecture/daemon-and-shim.md` | `b4d47bf48e4fab3ec7d5f2b12002d16be5827d4b` | 71–73 | 服务端翻页 |
+| `docs/architecture/client-bridge.md` | `2144af756556a224dbf83ac6a64784be01ca77ee` | 13–15 | 客户端回退 |
+| `docs/README.md` | `54e18d80ca9a427d3f6245f22c17d8f4743db7af` | 35–37 | 索引 |
+
+Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入式守护进程千行更新 RPC 用例均通过。用 git archive e30b743f 的原协议编译解码器，确认新请求和响应均可解码。整仓 Clippy、WASM 目标、Desktop / Mobile / Windows 守卫、文档和版本检查通过。双游标需要两端都更新，混用旧端仍受旧分页限制。跨掉线与实时事件交错的连续性继续审阅。
+
+## 接手批次一百三十九 · 重连时保留未读完的子代理事件
+
+回归用例先接收第 1 条、再收到实时第 3 条，旧客户端从 3 继续，遗漏第 2 条。把未完成页的重启位置放入原有按主机隔离的订阅表。双游标保留初始过滤值，旧协议沿用已推进的页尾。打开、预热和重连共用同一读取路径，末页释放位置，LRU 或父代理删除同步移除订阅，严重内存压力时清零。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/state.rs` | `65e3f4f2b5b1418902622ac5d8fa34d25f9d01da` | 905–932、1742–1876 | 旧订阅与内存回收 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `290cf055772b36dd6b0303dac5cca7b30de3fe82` | 920–921、1272、1753–1766、1878–1882 | 订阅表与恢复起点 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `ef799e2f47aaeb6275ebcc2ec332c060f09048d3` | 267–287、1630–1754 | 原打开、预热、重连与读取 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `b2eb275027e3e5e9bb635389687def32ae9add83` | 267–283、1649–1657、1689–1714 | 复用恢复起点 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `51863944d581780319ebea5012fcf919969a3d45` | 89–103、160–181、414–445、747–778、1046–1160、2960–2973 | 代际、删除与锁外发送 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `a2f25ffca323c39df7fbdd29c724a482258b2024` | 435、771、1120–1135、1164 | 更新和释放位置 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `c11c5fcacf5b43a30404d20bd7c0b4ce424b3e38` | 538–540、545–616、877–890、900–905、1867–1940 | 换代重订与暂存 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `2717bfcb1ed1a3c6e7ff83dfe60958c652a390b8` | 7473–7792、7807–7842、8529–8583、25751–25835 | 新旧分页、过期代际、非零起点与内存回收 |
+| `docs/architecture/client-bridge.md` | `2a785273ae99f85cc0f502f6f17910360d240cf8` | 14 | 断线语义 |
+| `docs/README.md` | `cfbaa1ccd4515428960022e88edaa411143541f3` | 37 | 索引 |
+
+旧值 3、新值 0，收到末页后恢复为 3，补齐顺序 1、2、3。客户端相关 13 项、Clippy、文档与版本检查通过。未改序列化协议。后续检查锁持有范围和重复分配。
+
+## 接手批次一百四十 · 子代理订阅、投影与回归用例归位
+
+将订阅、重连和逐主机 LRU 从 Stage 与通用状态实现移至同一模块，重试归并和共享 Stage 渲染独立成文件。七个测试一起迁移，六份主机配置合并为同一个构造器，保留原主机名、端口和断言。比对移动前后六个函数区段及未移动测试，除缩小重试函数可见性外内容一致。基线复用逐行相同区间并单读差异。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `a0172de0b65de8439c06efcedc8c9dd94e54a0c1` | 108–285、3595–3861 | 基线订阅与投影 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `5bc9ef51d6acf7df8c564f2d7845fef1ce59a8dc` | 1724–1814 | 基线缓存管理 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `f250265a1465305443b5b99bea8eac785d85b74b` | 4929–5368、7668–7983 | 基线展示、淘汰与分页 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `b2eb275027e3e5e9bb635389687def32ae9add83` | 1–5、110–284、1626–1889 | 原函数 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `0ff2ca81c0af612003cb0bbbf8e8518143daf1cd` | 1–5 | 更新职责说明 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `290cf055772b36dd6b0303dac5cca7b30de3fe82` | 1742–1847 | 迁移的主机方法 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `42f96d4ae4c03f9f6b3400adc0efa39fe2682012` | 1–3 | 主机状态入口 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `2717bfcb1ed1a3c6e7ff83dfe60958c652a390b8` | 1–9、4713–5152、7473–7844、25750–25835 | 迁移的七个场景 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `464205c2bd03be7478fd22d9676ab3ad31a21249` | 8–10 | 测试入口 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `3ac6f77da5eca68a4b973cdd8856828798975d58` | 138、158 | 模块接线 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `2410d8ee20e66bab880e28389452dc6a15efdda1` | 1–271 | 订阅和 LRU |
+| `crates/orbit-client-core/src/app_core/provider_subagents/projection.rs` | `1169f07f0546a26bf620601f69530d726703e035` | 1–288 | 重试和 Stage |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `7c140462b85249e4b9c5d96ac4eaa11952aa292b` | 1–828 | 等价搬移、共用配置 |
+
+相关 13 项测试和 Client Core 全目标 Clippy 通过。继续检查按逻辑 ID 匹配时的分配和主机锁。
+
+## 接手批次一百四十一 · 统一子代理事件标识
+
+存储层和客户端各自匹配思考、消息、工具和用户输入。将同一组键前缀与非空判断放回 TimelinePayload。实时比较借用字符串，按序号已命中时跳过逻辑键；只在批量修改期间存活的索引和 SQLite 键上构造所有权。通知仍按步骤或尾行处理。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `2410d8ee20e66bab880e28389452dc6a15efdda1` | 7–26 | 原客户端键 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `8e3a619c4645c07a2dae975e5df8faf6a7a78d5c` | 1–6 | 移除重复定义 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `a2f25ffca323c39df7fbdd29c724a482258b2024` | 1063–1080、1143–1155 | 原匹配 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `d024699e980226c4edde1bef8b567a6a6d464683` | 1063–1083、1147–1158 | 批量索引与实时借用 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `ec2fd386dc56cb6e5ab74bf9fd18c4efe255cf96` | 183–210、395–415 | 原持久化键和覆盖优先级 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `c9074ed7179d6a02c51c43b71c2076dfd13e1492` | 196–207 | 原字符串格式 |
+| `crates/orbit-protocol/src/orchestration.rs` | `2b6d64a56fb6bb75d6c1319bf24d815dd0f87586` | 266–313 | 共享标识与类型 |
+| `crates/orbit-protocol/src/tests.rs` | `3bb2841cb7b82bfd8c8ab74fc276d8a303542f2f` | 4227–4274 | 四种前缀、冒号、多字节、空值与通知 |
+
+四线程单元测试 Client Core 400 通过、1 忽略，Protocol 117 通过、Store 141 通过。三包 Clippy 全目标通过。未变更线上消息或数据库格式，耗时尚待实测。
+
+## 接手批次一百四十二 · 子代理等待 Markdown 时允许其他主机继续更新
+
+在渲染前锁住 Markdown 缓存，旧实现五秒内始终不能同时观察到 LRU 已更新和主机表可写。采用主会话的顺序，在同一把写锁下取得目录、事件、描述与该主机的缓存句柄，更新 LRU 后释放写锁，锁外生成回合。无回写。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `0ff2ca81c0af612003cb0bbbf8e8518143daf1cd` | 1349–1365 | 主时间线已有的缓存锁顺序 |
+| `crates/orbit-client-core/src/app_core/provider_subagents/projection.rs` | `1169f07f0546a26bf620601f69530d726703e035` | 149–185、241–288 | 跨渲染持有主机锁 |
+| `crates/orbit-client-core/src/app_core/provider_subagents/projection.rs` | `5a4cce569fe197d52a2dcf71dd6ce561bd878046` | 180–189、251–256 | 提前释放锁 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `f2dbc59a7fbbb2ba2d3f380834bc915562b1f7d1` | 830–880 | 阻塞缓存时可写，最终保留回复 |
+
+原代码测试在 5.08 秒时失败。修复后 15 项主会话与子代理用例共 0.71 秒通过，Client Core Clippy 通过。测试中的五秒是竞争检测上限，不代表实际页面延时。
+
+## 接手批次一百四十三 · 复用子代理历史的读取快照
+
+保留主机读锁内生成的独立快照，在锁外原地压缩相邻重试。只在出现合并空位后移动后续事件，保留首条序号、最后时间戳、最高尝试次数与恢复判据。原始缓存不变。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/provider_subagents/projection.rs` | `5a4cce569fe197d52a2dcf71dd6ce561bd878046` | 1–145 | 快照后再次逐条复制 |
+| `crates/orbit-client-core/src/app_core/provider_subagents/projection.rs` | `2860cc33002915451e816cb36b9aea13d30188b7` | 1–111 | 原地压缩与恢复分界 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `1964c1d9e39a79d63f44bb5469e061988e115236` | 882–956 | 普通通知、重试、用户输入、错误、原始顺序与时间戳 |
+| `crates/orbit-protocol/src/runtime_notice.rs` | `b704833dd244abca03b1863873282337f829010a` | 1–105、285–314 | 既有通知语法与格式化 |
+
+新增对照用例在原实现和候选上均通过，主会话重试与子代理相关 16 项和 Client Core Clippy 通过。下一步单独测量快照与查找开销。
+
+## 接手批次一百四十四 · 阻止迟到的历史和实时消息重建已淘汰的子代理缓存
+
+模拟守护进程在客户端 LRU 淘汰后继续投递，原实现立即重建了 sub_evict_0。现在先检查该主机的当前标签和订阅，再插入事件或继续翻页。删除父代理时同时清理尚未发送的列表及历史请求，其他主机与其他父代理不受影响。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `d024699e980226c4edde1bef8b567a6a6d464683` | 728–778、1046–1170 | 删除和插入时序 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4e3a7b794f4e0e5d2c8af9a4d0ffd77c36a1300a` | 755、1030–1046、1117–1153 | 先判断订阅再修改缓存 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `5a1212429b97f92b1b7f6e4472c8a1a360e12a92` | 42–72 | 父代理清理及订阅判定 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `ab3f5fe67c30fce4e8f480b87c764145cec4295c` | 676–770 | 淘汰后迟到、父代理删除后再投递 |
+| `crates/orbit-daemon/src/server/session.rs` | `b6f592a4b7c6a02c2e6877e04e4e42abb6091e96` | 1326–1333 | 会话仍会向已订阅方广播事件 |
+
+原测试加迟到帧后在 739 行失败。修复后 15 项相关测试与 Client Core Clippy 通过。继续核对主机快照先于子代理描述到达的情况。
+
+## 接手批次一百四十五 · 父代理列表刷新保留尚未收到描述的子代理订阅
+
+现存父代理先打开子代理历史，另一父代理随后从列表消失。旧实现按子代理描述表裁剪所有订阅，连现存父代理的未完成历史也一起移除。以同一主机的父代理列表为准，分别裁剪描述和订阅。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4e3a7b794f4e0e5d2c8af9a4d0ffd77c36a1300a` | 355–444 | 主机快照与旧裁剪 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `f06e199b482aabdb8523ca15d0582e07c3d27b48` | 426 | 裁剪入口 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `2552bccccc8aa76e68b92686ec2bc12e618bec9e` | 48–59 | 使用父代理生命周期 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `619b6ada023dc5b7478e347ecb8cb2a1b9374859` | 443–467 | 保留有效游标并移除失效订阅 |
+
+旧用例返回空订阅列表，修复后保留 ag_p1 的起点 1。相关 15 项和 Client Core 全目标 Clippy 通过。
+
+## 子代理时间线 · Linux 快照与查找测量
+
+从冻结基线 d5fd60e9 与候选 2465b413 提取真实快照归并和逻辑键函数，使用各自 Protocol 和锁文件、相同 release 配置编译。Linux x86-64、Xeon E5-2686 v4、Rust 1.100.1，采样进程固定到同一 CPU。每场景每规模交替 100 对进程，计时从已有原始缓存开始，JSON 逐字节一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `docs/engineering/refactor/evidence/subagent-projection.py` | `0b37ba8eb6810b78184f8420ecb9f237415b35ab` | 1–95 | 复算脚本 |
+| `docs/engineering/refactor/evidence/subagent-projection-linux-x86_64.csv` | `d77257309d847c63f03b4f7dbe0e75d1d5a42f8a` | 1–1201 | 原始样本 |
+
+4,096 行场景 p50/p95/p99（毫秒，最近秩）：普通快照 8.5467/9.5901/9.8281 → 4.0300/4.6870/5.1238，含重试 8.0109/9.1339/9.5437 → 4.0653/4.8294/4.9930，32 次逻辑键未命中 2.6927/3.1874/3.4127 → 0.1766/0.4208/0.8688。VmHWM 中位数（KiB）依次 22,352 → 15,696、20,720 → 14,724、8,880 → 8,876。包含初始缓存和进程开销。与磁盘、网络、Markdown、UI 帧和实机耗电分开验收。
+
+## 接手批次一百四十六 · 连接恢复时重建子代理订阅
+
+新连接已根据本机缓存重建订阅。清理发送队列中旧连接留下的同类订阅和分页请求，避免重复补页，同时保留其他临时请求。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `c11c5fcacf5b43a30404d20bd7c0b4ce424b3e38` | 525–631、690–818、866–937、1340–1383、1858–1941 | 连接代际、会话队列、重订阅及离线发送 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `40bb497c316cb3f0b749d5fb0c415205f9c1b5f5` | 1–12、567–632、880–913 | 重建订阅时清理遗留请求 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `619b6ada023dc5b7478e347ecb8cb2a1b9374859` | 730–877 | 淘汰、删除、断线期间的旧页和实时消息 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `c3006ad745aeb9d72077912a06bad5d38a37beb0` | 1014–1052 | 验证独立列表请求与两条旧分页请求 |
+| `docs/architecture/client-bridge.md` | `00e142795e3800e948c31653ba7ff5c8664cf22d` | 14 | 重连行为 |
+
+原行为在测试中送出两条重复订阅，其中一条带有断线前的分页位置。修复后 Client Core 16 项定向测试及全目标 Clippy 通过。前一提交 `4b2ae414` 的 Linux 整仓测试 2,012 通过、10 忽略（排除 5 次嵌套子进程），整仓 Clippy 和 doctor 通过。
+
+## 接手批次一百四十七 · 归拢子代理历史与实时消息合并
+
+将原生子代理分页、实时更新、订阅状态和缓存放在同一模块。入站分发保留连接代际过滤、通知和锁外续页发送。审阅相邻的跨主机托管子代理谱系、SQLite 迁移和 Daemon 提交路径。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `f06e199b482aabdb8523ca15d0582e07c3d27b48` | 960–1142、2942–2955 | 描述更新、分页、实时合并、锁外续页 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4ec1ba72e3ec4de956ac0350e5b592771ce3912c` | 1019–1041、2841–2854 | 按主机进入合并并发送续页 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `7936bc83df25a74bd0c20b2b9d78d666e1a7640e` | 41–165 | 合并、去重、游标和 LRU |
+| `crates/orbit-client-core/src/subagents.rs` | `d6856f65c8ef703a66edeb9106c0cf655a16eaf3` | 1–657 | 谱系、排序、环和深度限制、跨端头像一致性 |
+| `crates/orbit-client-core/src/stage/mod.rs` | `cafa5b1e6688f4d1a179d10f752688fb80ae2536` | 496–768 | 匹配派发工具调用与托管子代理投影 |
+| `crates/orbit-client-wasm/src/host.rs` | `483c98b2b2bb37c3c08684281a364112dba8b2c8` | 297–317、630–662、744–792 | 描述缓存、Stage 谱系、待办状态投影 |
+| `crates/orbit-store/src/orchestration/provider_subagents.rs` | `a808a9933f400f812e0f294321b77ae289ea96c7` | 1–295 | 描述录入、回放检查点、失败启动和运行结束 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `c9074ed7179d6a02c51c43b71c2076dfd13e1492` | 1–543 | 写入、原位合并、旧库和分页查询 |
+| `crates/orbit-store/src/orchestration/provider_subagents/tests.rs` | `1dd93d07b7222b1731b94522e657aa8443a93eda` | 1–591 | 失败启动、父代理隔离、重试和补页 |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 142–210 | 表、索引和旧库迁移 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 1388–1483 | 事务提交后才发送实时事件，严格回放路径传播错误 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `0aebbd81d2de5283c82055e9d5c6b9f73717371a` | 735–765 | 按父代理与子代理订阅并读一页 |
+
+Client Core 全套 403 通过、1 忽略，Client Core Clippy 及 WASM 编译通过。记录待复验的相邻边界为跨主机同名代理投影，以及推送排队期间收到同序号的更新。
+
+## 接手批次一百四十八 · 按所属主机匹配托管子代理
+
+两条回归先在 6ffc35ee 失败。同 ID 的远端任务排到前面后抢走本地调用预览，另一主机还可把已结束的历史项标成 Running。祖先与子项共用主机和代理的联合索引，去掉重复的已领取集合。无主机的初始记录优先匹配本机直接子项，否则只接受唯一 ID。同级排序在其他条件相同时以主机 ID 收尾。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/stage/mod.rs` | `cafa5b1e6688f4d1a179d10f752688fb80ae2536` | 1–18、391–419、496–768 | 原匹配、未领取行状态与头像 |
+| `crates/orbit-client-core/src/stage/mod.rs` | `1a7d082d4ddf154007c5d7fcf964e00ecad347f2` | 5、530–740 | 保留历史行和本地主机的调用身份 |
+| `crates/orbit-client-core/src/subagents.rs` | `d6856f65c8ef703a66edeb9106c0cf655a16eaf3` | 1–657 | DFS、祖先和原有夹具 |
+| `crates/orbit-client-core/src/subagents.rs` | `6b8a62c0067da693cf76dc277805c0ebd9b6e5ba` | 164–182、251–265、556–622 | 祖先索引复用、同级顺序和跨主机回归 |
+| `crates/orbit-client-core/src/stage/tests.rs` | `db686470dbd1ff639caef82ffc10a7bbdcfe3f9e` | 4244–4317、4370–4478、4581–4654 | 状态、头像与归档用例 |
+| `crates/orbit-client-core/src/stage/insights.rs` | `bff3af70df871f7190433fb951ca5a3ab7957dcd` | 1–42、1631–1666、1827–1876、2052–2208 | 未标主机的派发条目与本机卡片、原生描述 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `0ff2ca81c0af612003cb0bbbf8e8518143daf1cd` | 446–504、845–856、1063–1075、1099–1111 | 主机与全局卡片来源、三条投影路径 |
+| `crates/orbit-client-wasm/src/host.rs` | `483c98b2b2bb37c3c08684281a364112dba8b2c8` | 601–669 | 单主机 Stage 调用 |
+
+Client Core 全套 405 通过、1 忽略，所有目标 Clippy 通过。公开接口和序列化不变。平台行为仍需对照。
+
+## 接手批次一百四十九 · 在发出订阅前保存起点
+
+在 8b1b758e 将实时序号 3 放在第一页之前，断开时得到 3，预期 0。打开、预热和重连现在共用同一处写锁内起点记录，收到末页才解锁。保留旧守护进程单游标路径和预热命中时的零请求。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `7936bc83df25a74bd0c20b2b9d78d666e1a7640e` | 23–39、41–165、214–226、310–402 | 订阅和分页切换时机 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `ea34921d4ff4d2a0ce9c7b9aa658dc2f3581971d` | 23–39、214–226、327–338、375–388 | 三处起点调用和统一保存 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `c3006ad745aeb9d72077912a06bad5d38a37beb0` | 430–657、802–887、1016–1051 | 已有回放、重连与淘汰用例 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `a0899bb3acf41d946c4b74f17132d58e154a951d` | 459–467、823–901 | 首帧抢先、非零起点与内存压力 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `42f96d4ae4c03f9f6b3400adc0efa39fe2682012` | 907–925、1762–1782 | 挂起游标和清理 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `40bb497c316cb3f0b749d5fb0c415205f9c1b5f5` | 545–628、865–912 | 重连期加锁与发送顺序 |
+| `docs/architecture/client-bridge.md` | `da6a1e06d77844f17d60fc02788984cdf9b2c8ac` | 14 | 补充首个回复前断连的恢复语义 |
+
+16 项定向测试与 Client Core 全目标 Clippy 通过。无新字段和依赖。待核对通道丢帧后的原地恢复。
+
+## 接手批次一百五十 · 补齐接收通道丢帧后的时间线同步
+
+复用原丢帧分支，在同一出站测试通道复现两处缺口。旧连接会清掉新连接的追赶标记，当前连接只补主时间线和子代理描述。重连与丢帧共用订阅收集和发送，检查连接代际后在锁内准备，释放锁再经所选连接发送。当前子代理按各自的挂起游标补页。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `40bb497c316cb3f0b749d5fb0c415205f9c1b5f5` | 505–628、680–806、809–912、2208–2312、2382–2472 | 原连接、丢帧、前后台与网络切换 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `b111ba691e0aad9ff7d58c59c2a8bdb701796bef` | 187–297、617–630、707–718、806–865 | 共同准备和发送订阅，代际校验 |
+| `crates/orbit-client-core/src/app_core/timeline_sync.rs` | `60c0a919d3a8516746bd483553e9cc0bf30417b1` | 1–158 | 主时间线的连续副本游标与缺口看门狗 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `1b66fdb786d0eef8b9a304993ca7570f0d55dfb2` | 1069–1118 | 测试通道验证旧代无写入、当前代同时补两类时间线 |
+| `docs/architecture/client-bridge.md` | `7097a532c6b2ad3dca3ddfa665198cbedafa061c` | 14 | 同连接丢帧后的补页 |
+
+Client Core 406 通过、1 忽略，Clippy、WASM、格式、文档索引与 Desktop、Windows、Mobile guard 通过。测试直接驱动真实丢帧处理函数，未以外网负载模拟慢接收端。
+
+## 接手批次一百五十一 · 复核 Stage 的公共投影类型与导出
+
+沿同一基线复核 Stage 的数据类型、可选字段、旧默认值、分段序列化、折叠和停滞阈值。主 Stage 的整页、增量和头部拼接继续沿公开导出区进入各端，托管子代理身份处理在输出前完成。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/stage/mod.rs` | `cafa5b1e6688f4d1a179d10f752688fb80ae2536` | 19–390、420–495、769–913 | 基线剩余段，序列化契约、切片与导出 |
+| `crates/orbit-client-core/src/stage/mod.rs` | `1a7d082d4ddf154007c5d7fcf964e00ecad347f2` | 19–390、420–495、788–932 | 当前 DTO 与导出，字段和序列化属性与基线逐项对照 |
+
+本批次只记录审阅。统计覆盖 stage/mod.rs 全部 913 条基线行。功能测试沿用一百五十批记录，整仓复验仍在运行。
+
+## 子代理时间线模块 · 集成验证
+
+`1dd9d158` 的 Linux 四线程整仓测试通过 2,016 项，忽略 10 项，失败 0 项，包含 406 项 Client Core 测试和 22 项编排端到端测试。统计时仅累加 `test result` 中 filtered out 为 0 的顶层结果，排除 5 条嵌套测试进程结果。整仓全目标 Clippy、格式、文档、版本、Windows 守卫、doctor 和 wasm32 检查通过。
+
+编排存储 PR #295 的 13 项检查通过后合入 `1b40c979`。将子代理模块的 18 个提交移到这个基线后，`git diff 67230402 78a848ba` 只包含 R19、R36 的测试夹具和两批台账。复跑两项恢复测试与千条子代理消息分页端到端测试，三项通过。跨平台 CI 和实机功耗仍待验证。

@@ -2,6 +2,13 @@
 
 use super::*;
 
+pub(super) fn take_reconnect_requests(host: &mut HostMemoryState) -> Vec<WireMessage> {
+    let mut requests = std::mem::take(&mut host.transient_requests);
+    // Subscriptions are rebuilt from the host's current cursor and cache state.
+    requests.retain(|request| !matches!(request, WireMessage::SubscribeProviderSubagent { .. }));
+    requests
+}
+
 pub(super) fn has_usable_direct_endpoints(profile: &SavedHostProfile) -> bool {
     profile
         .custom_direct_endpoint
@@ -177,7 +184,118 @@ pub(super) fn should_adopt_daemon_relay(
     is_local && !is_legacy_ssh_relay_without_ft(daemon_trimmed)
 }
 
+struct TimelineSubscriptions {
+    timelines: Vec<(String, u64)>,
+    parents: Vec<String>,
+    subagents: Vec<(String, String, u64)>,
+}
+
+impl TimelineSubscriptions {
+    async fn send(self, handle: &HostSessionHandle) {
+        for (agent_id, since_seq) in self.timelines {
+            let _ = handle
+                .send_wire(WireMessage::SubscribeTimeline {
+                    request_id: Uuid::new_v4(),
+                    agent_id,
+                    since_seq,
+                    tail_limit: Some(300),
+                })
+                .await;
+        }
+        for parent_agent_id in self.parents {
+            let _ = handle
+                .send_wire(WireMessage::ListProviderSubagents {
+                    request_id: Uuid::new_v4(),
+                    parent_agent_id,
+                })
+                .await;
+        }
+        for (parent_agent_id, subagent_id, since_seq) in self.subagents {
+            let _ = handle
+                .send_wire(WireMessage::SubscribeProviderSubagent {
+                    request_id: Uuid::new_v4(),
+                    parent_agent_id,
+                    subagent_id,
+                    since_seq,
+                    after_seq: None,
+                })
+                .await;
+        }
+    }
+}
+
+async fn refresh_host_state(handle: &HostSessionHandle) {
+    let _ = handle
+        .send_wire(WireMessage::GetHostSyncState {
+            request_id: Uuid::new_v4(),
+        })
+        .await;
+    let _ = handle
+        .send_wire(WireMessage::ListWorkspaces {
+            request_id: Uuid::new_v4(),
+            include_archived: true,
+            include_background: false,
+        })
+        .await;
+    let _ = handle
+        .send_wire(WireMessage::ListAgents {
+            request_id: Uuid::new_v4(),
+            workspace_id: None,
+            include_archived: true,
+            include_background: false,
+            parent_agent_id: None,
+        })
+        .await;
+    let _ = handle
+        .send_wire(WireMessage::ListPendingPermissions {
+            request_id: Uuid::new_v4(),
+            agent_id: None,
+        })
+        .await;
+}
+
 impl OrbitAppCore {
+    // Update catchup state while the host generation is locked. Send only after unlocking.
+    fn prepare_timeline_subscriptions(&self, host: &mut HostMemoryState) -> TimelineSubscriptions {
+        let timelines = self.collect_timeline_resubscriptions(host);
+        for (aid, since_seq) in &timelines {
+            host.caught_up_agents.remove(aid);
+            if *since_seq == 0 {
+                host.pending_tail_catchups.insert(aid.clone());
+            }
+        }
+        TimelineSubscriptions {
+            timelines,
+            parents: collect_running_provider_subagent_parents(host),
+            subagents: collect_provider_subagent_resubscriptions(host),
+        }
+    }
+
+    pub(super) async fn resync_after_lag(
+        &self,
+        host_id: &str,
+        conn_gen: u64,
+        handle: &HostSessionHandle,
+    ) {
+        let (draft_sync_ok, subscriptions) = {
+            let Ok(mut hosts) = self.hosts.write() else {
+                return;
+            };
+            let Some(h) = hosts.get_mut(host_id).filter(|h| h.session_gen == conn_gen) else {
+                return;
+            };
+            (
+                h.composer_draft_sync_supported,
+                self.prepare_timeline_subscriptions(h),
+            )
+        };
+        refresh_host_state(handle).await;
+        subscriptions.send(handle).await;
+        if draft_sync_ok {
+            let _ = handle.send_wire(WireMessage::ListComposerDrafts).await;
+        }
+    }
+
     pub fn connect_all_hosts(self: &Arc<Self>) {
         let ids: Vec<String> = self
             .hosts
@@ -496,14 +614,7 @@ impl OrbitAppCore {
                 let mut wire_rx = handle.subscribe_wire();
                 let mut term_rx = handle.subscribe_terminal();
                 let welcome_host = handle.welcome_host.clone();
-                let (
-                    queued_outbox,
-                    resub_timelines,
-                    resync_provider_subagent_parents,
-                    resub_provider_subagents,
-                    resub_terminals,
-                    conn_gen,
-                ) = {
+                let (queued_outbox, subscriptions, resub_terminals, conn_gen) = {
                     let Ok(mut guard) = self.hosts.write() else {
                         return;
                     };
@@ -570,7 +681,7 @@ impl OrbitAppCore {
                     h.blocked_terminal_slots.clear();
                     prune_pending_git_diff_requests_not_queued(h);
 
-                    let outbox = std::mem::take(&mut h.transient_requests);
+                    let outbox = take_reconnect_requests(h);
                     let queued_create_ids: HashSet<Uuid> = outbox
                         .iter()
                         .filter_map(|m| match m {
@@ -599,24 +710,10 @@ impl OrbitAppCore {
                         .retain(|req_id, _| queued_create_ids.contains(req_id));
                     h.rebinding_drop_slots
                         .retain(|_, req_id| queued_create_ids.contains(req_id));
-                    let resubs = self.collect_timeline_resubscriptions(h);
-                    for (aid, since_seq) in &resubs {
-                        if *since_seq == 0 {
-                            h.pending_tail_catchups.insert(aid.clone());
-                        }
-                    }
-                    let resync_subagent_parents = collect_running_provider_subagent_parents(h);
-                    let resub_subagents = collect_provider_subagent_resubscriptions(h);
+                    let subscriptions = self.prepare_timeline_subscriptions(h);
                     let resub_terms =
                         self.collect_reconnect_terminal_attaches(host_id, h, conn_gen, &outbox);
-                    (
-                        outbox,
-                        resubs,
-                        resync_subagent_parents,
-                        resub_subagents,
-                        resub_terms,
-                        conn_gen,
-                    )
+                    (outbox, subscriptions, resub_terms, conn_gen)
                 };
                 if let Some(host_info) = welcome_host {
                     self.handle_inbound_wire_for_gen(
@@ -716,79 +813,9 @@ impl OrbitAppCore {
                                     skipped,
                                     "Host inbound event channel lagged; requesting in-place authoritative resync without dropping connection"
                                 );
-                                let _ = loop_handle
-                                    .send_wire(WireMessage::GetHostSyncState {
-                                        request_id: Uuid::new_v4(),
-                                    })
+                                loop_core
+                                    .resync_after_lag(&owned_host_id, conn_gen, &loop_handle)
                                     .await;
-                                let _ = loop_handle
-                                    .send_wire(WireMessage::ListWorkspaces {
-                                        request_id: Uuid::new_v4(),
-                                        include_archived: true,
-                                        include_background: false,
-                                    })
-                                    .await;
-                                let _ = loop_handle
-                                    .send_wire(WireMessage::ListAgents {
-                                        request_id: Uuid::new_v4(),
-                                        workspace_id: None,
-                                        include_archived: true,
-                                        include_background: false,
-                                        parent_agent_id: None,
-                                    })
-                                    .await;
-                                let _ = loop_handle
-                                    .send_wire(WireMessage::ListPendingPermissions {
-                                        request_id: Uuid::new_v4(),
-                                        agent_id: None,
-                                    })
-                                    .await;
-                                let (draft_sync_ok, lagged_subagent_parents, lagged_resubs) =
-                                    loop_core
-                                        .hosts
-                                        .write()
-                                        .ok()
-                                        .and_then(|mut g| {
-                                            g.get_mut(&owned_host_id).map(|h| {
-                                                let resubs =
-                                                    loop_core.collect_timeline_resubscriptions(h);
-                                                for (aid, since_seq) in &resubs {
-                                                    h.caught_up_agents.remove(aid);
-                                                    if *since_seq == 0 {
-                                                        h.pending_tail_catchups.insert(aid.clone());
-                                                    }
-                                                }
-                                                (
-                                                    h.composer_draft_sync_supported,
-                                                    collect_running_provider_subagent_parents(h),
-                                                    resubs,
-                                                )
-                                            })
-                                        })
-                                        .unwrap_or((false, Vec::new(), Vec::new()));
-                                for (agent_id, since_seq) in lagged_resubs {
-                                    let _ = loop_handle
-                                        .send_wire(WireMessage::SubscribeTimeline {
-                                            request_id: Uuid::new_v4(),
-                                            agent_id,
-                                            since_seq,
-                                            tail_limit: Some(300),
-                                        })
-                                        .await;
-                                }
-                                for parent_agent_id in lagged_subagent_parents {
-                                    let _ = loop_handle
-                                        .send_wire(WireMessage::ListProviderSubagents {
-                                            request_id: Uuid::new_v4(),
-                                            parent_agent_id,
-                                        })
-                                        .await;
-                                }
-                                if draft_sync_ok {
-                                    let _ = loop_handle
-                                        .send_wire(WireMessage::ListComposerDrafts)
-                                        .await;
-                                }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                 loop_core
@@ -801,33 +828,7 @@ impl OrbitAppCore {
 
                 // Tier 1 (Immediate): fast SQLite state, active sessions, timelines & pending permissions
                 // so the sidebar and active conversation hydrate in the very first RTT!
-                let _ = handle
-                    .send_wire(WireMessage::GetHostSyncState {
-                        request_id: Uuid::new_v4(),
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListWorkspaces {
-                        request_id: Uuid::new_v4(),
-                        include_archived: true,
-                        include_background: false,
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListAgents {
-                        request_id: Uuid::new_v4(),
-                        workspace_id: None,
-                        include_archived: true,
-                        include_background: false,
-                        parent_agent_id: None,
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListPendingPermissions {
-                        request_id: Uuid::new_v4(),
-                        agent_id: None,
-                    })
-                    .await;
+                refresh_host_state(&handle).await;
                 let _ = handle
                     .send_wire(WireMessage::ListGoalRuns {
                         request_id: Uuid::new_v4(),
@@ -857,34 +858,7 @@ impl OrbitAppCore {
                     let _ = handle.send_wire(WireMessage::ListComposerDrafts).await;
                 }
 
-                for (agent_id, since_seq) in resub_timelines {
-                    let _ = handle
-                        .send_wire(WireMessage::SubscribeTimeline {
-                            request_id: Uuid::new_v4(),
-                            agent_id,
-                            since_seq,
-                            tail_limit: Some(300),
-                        })
-                        .await;
-                }
-                for parent_agent_id in resync_provider_subagent_parents {
-                    let _ = handle
-                        .send_wire(WireMessage::ListProviderSubagents {
-                            request_id: Uuid::new_v4(),
-                            parent_agent_id,
-                        })
-                        .await;
-                }
-                for (parent_agent_id, subagent_id, since_seq) in resub_provider_subagents {
-                    let _ = handle
-                        .send_wire(WireMessage::SubscribeProviderSubagent {
-                            request_id: Uuid::new_v4(),
-                            parent_agent_id,
-                            subagent_id,
-                            since_seq,
-                        })
-                        .await;
-                }
+                subscriptions.send(&handle).await;
 
                 for (request_id, slot, terminal_id) in resub_terminals {
                     let _ = handle

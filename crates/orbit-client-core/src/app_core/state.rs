@@ -917,7 +917,8 @@ pub(super) struct HostMemoryState {
     pub(super) provider_subagent_timelines: HashMap<(String, String), Vec<ProviderSubagentEvent>>,
     pub(super) provider_subagent_access_order: VecDeque<(String, String)>,
     pub(super) active_provider_subagent: Option<(String, String)>,
-    pub(super) subscribed_provider_subagents: HashSet<(String, String)>,
+    // Some(since_seq) pins a catchup's restart point while later live events arrive.
+    pub(super) subscribed_provider_subagents: HashMap<(String, String), Option<u64>>,
     pub(super) acp_agents: Vec<AcpAgentAvailability>,
     pub(super) artifacts: Vec<ArtifactSummary>,
     pub(super) goal_runs: Vec<GoalRunRecord>,
@@ -1268,7 +1269,7 @@ impl HostMemoryState {
             provider_subagent_timelines: HashMap::new(),
             provider_subagent_access_order: VecDeque::new(),
             active_provider_subagent: None,
-            subscribed_provider_subagents: HashSet::new(),
+            subscribed_provider_subagents: HashMap::new(),
             acp_agents: Vec::new(),
             artifacts: Vec::new(),
             goal_runs: Vec::new(),
@@ -1738,97 +1739,6 @@ impl HostMemoryState {
         })
     }
 
-    pub(super) fn touch_provider_subagent_lru(&mut self, key: &(String, String)) {
-        if let Some(pos) = self
-            .provider_subagent_access_order
-            .iter()
-            .position(|k| k == key)
-        {
-            self.provider_subagent_access_order.remove(pos);
-        }
-        self.provider_subagent_access_order.push_back(key.clone());
-    }
-
-    pub(super) fn is_provider_subagent_running(
-        &self,
-        parent_agent_id: &str,
-        subagent_id: &str,
-    ) -> bool {
-        self.provider_subagents
-            .get(parent_agent_id)
-            .is_some_and(|list| {
-                list.iter().any(|ps| {
-                    ps.subagent_id == subagent_id
-                        && ps.status == orbit_protocol::ProviderSubagentStatus::Running
-                })
-            })
-    }
-
-    pub(super) fn enforce_provider_subagent_timeline_bounds(
-        &mut self,
-        keep_key: Option<&(String, String)>,
-    ) {
-        const MAX_PROVIDER_SUBAGENT_TIMELINES_PER_HOST: usize = 8;
-
-        // Drop stale access-order entries no longer present in the map.
-        self.provider_subagent_access_order
-            .retain(|k| self.provider_subagent_timelines.contains_key(k));
-
-        if self.provider_subagent_timelines.len() <= MAX_PROVIDER_SUBAGENT_TIMELINES_PER_HOST {
-            return;
-        }
-
-        // First evict oldest finished entries tracked in LRU order.
-        let mut idx = 0;
-        while self.provider_subagent_timelines.len() > MAX_PROVIDER_SUBAGENT_TIMELINES_PER_HOST
-            && idx < self.provider_subagent_access_order.len()
-        {
-            let candidate = self.provider_subagent_access_order[idx].clone();
-            let is_pinned = keep_key.is_some_and(|k| k == &candidate)
-                || self
-                    .active_provider_subagent
-                    .as_ref()
-                    .is_some_and(|active| active == &candidate);
-            if is_pinned || self.is_provider_subagent_running(&candidate.0, &candidate.1) {
-                idx += 1;
-                continue;
-            }
-            self.provider_subagent_access_order.remove(idx);
-            self.provider_subagent_timelines.remove(&candidate);
-            self.subscribed_provider_subagents.remove(&candidate);
-        }
-
-        // Fallback: evict any untracked finished keys (e.g. inserted directly without LRU touch).
-        if self.provider_subagent_timelines.len() > MAX_PROVIDER_SUBAGENT_TIMELINES_PER_HOST {
-            let extra: Vec<(String, String)> = self
-                .provider_subagent_timelines
-                .keys()
-                .filter(|k| {
-                    !keep_key.is_some_and(|keep| keep == *k)
-                        && !self
-                            .active_provider_subagent
-                            .as_ref()
-                            .is_some_and(|active| active == *k)
-                        && !self.is_provider_subagent_running(&k.0, &k.1)
-                        && !self.provider_subagent_access_order.contains(*k)
-                })
-                .cloned()
-                .collect();
-            let mut to_remove = self
-                .provider_subagent_timelines
-                .len()
-                .saturating_sub(MAX_PROVIDER_SUBAGENT_TIMELINES_PER_HOST);
-            for k in extra {
-                if to_remove == 0 {
-                    break;
-                }
-                self.provider_subagent_timelines.remove(&k);
-                self.subscribed_provider_subagents.remove(&k);
-                to_remove -= 1;
-            }
-        }
-    }
-
     pub(super) fn trim_for_memory_pressure(&mut self, critical: bool) {
         let keep_agent = self.active_timeline_agent_id.clone().unwrap_or_default();
         let agents = &self.agents;
@@ -1860,6 +1770,9 @@ impl HostMemoryState {
             self.workspace_files.clear();
             self.workspace_boards.clear();
             self.provider_subagent_timelines.clear();
+            for restart in self.subscribed_provider_subagents.values_mut() {
+                *restart = Some(0);
+            }
             self.provider_subagent_access_order.clear();
         } else {
             self.enforce_memory_cache_bounds(&keep_agent);

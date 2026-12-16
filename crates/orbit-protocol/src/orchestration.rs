@@ -279,6 +279,13 @@ pub struct ProviderSubagentDescriptor {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The update filter stays fixed across pages. Only the chronological position advances.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ProviderSubagentPageCursor {
+    pub since_seq: u64,
+    pub after_seq: u64,
+}
+
 /// Sequenced read-only timeline entry belonging to a provider-native subagent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderSubagentEvent {
@@ -287,6 +294,21 @@ pub struct ProviderSubagentEvent {
     pub subagent_id: String,
     pub timestamp: DateTime<Utc>,
     pub payload: TimelinePayload,
+}
+
+impl TimelinePayload {
+    /// Stable identity within one provider subagent. Tags are also persisted as SQLite key prefixes.
+    /// Notices can recur across steps, so they have no global identity here.
+    pub fn provider_subagent_key(&self) -> Option<(&'static str, &str)> {
+        let (tag, id) = match self {
+            Self::AssistantThinking { item_id, .. } => ("thinking", item_id),
+            Self::AssistantMessage { item_id, .. } => ("msg", item_id),
+            Self::ToolCall { call_id, .. } => ("tool", call_id),
+            Self::UserPrompt { message_id, .. } => ("user", message_id),
+            _ => return None,
+        };
+        (!id.is_empty()).then_some((tag, id.as_str()))
+    }
 }
 
 fn default_true() -> bool {

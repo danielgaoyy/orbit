@@ -1,7 +1,7 @@
 //! Provider timeline writes, replay checkpoints and incremental catchup.
 
 use chrono::Utc;
-use orbit_protocol::{ProviderSubagentEvent, TimelinePayload};
+use orbit_protocol::{ProviderSubagentEvent, ProviderSubagentPageCursor, TimelinePayload};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{OrbitStore, StoreError, parse_ts};
@@ -198,7 +198,11 @@ impl OrbitStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .or_else(|| provider_subagent_dedupe_key(&payload));
+            .or_else(|| {
+                payload
+                    .provider_subagent_key()
+                    .map(|(tag, id)| format!("{tag}:{id}"))
+            });
 
         let existing: Option<(i64, String, String)> = if let Some(ref dkey) = dedupe_key {
             tx.query_row(
@@ -324,47 +328,60 @@ impl OrbitStore {
         since_seq: u64,
         limit: usize,
     ) -> Result<(Vec<ProviderSubagentEvent>, bool), StoreError> {
+        self.fetch_provider_subagent_page(
+            parent_agent_id,
+            subagent_id,
+            ProviderSubagentPageCursor {
+                since_seq,
+                after_seq: 0,
+            },
+            limit,
+        )
+    }
+
+    pub fn fetch_provider_subagent_page(
+        &self,
+        parent_agent_id: &str,
+        subagent_id: &str,
+        page: ProviderSubagentPageCursor,
+        limit: usize,
+    ) -> Result<(Vec<ProviderSubagentEvent>, bool), StoreError> {
         let conn = self.read_conn()?;
-        let fetch_limit = (limit.saturating_add(1)) as i64;
+        // Read in index order until we have one *decodable* event beyond the page.
+        // Older binaries can encounter payload variants written by a newer daemon.
         let mut stmt = conn.prepare(
-            "SELECT seq, parent_agent_id, subagent_id, timestamp, payload_json
+            "SELECT seq, timestamp, payload_json
              FROM provider_subagent_events
              WHERE parent_agent_id = ?1
                AND subagent_id = ?2
                AND COALESCE(updated_seq, seq) > ?3
-             ORDER BY seq ASC
-             LIMIT ?4",
+               AND seq > ?4
+             ORDER BY seq ASC",
         )?;
+        let mut rows = stmt.query(params![
+            parent_agent_id,
+            subagent_id,
+            page.since_seq,
+            page.after_seq
+        ])?;
         let mut events = Vec::new();
-        let rows = stmt.query_map(
-            params![parent_agent_id, subagent_id, since_seq as i64, fetch_limit],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as u64,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            },
-        )?;
-        for r in rows {
-            let (seq, pid, sid, ts_s, payload_s) = r?;
-            if let Ok(payload) = serde_json::from_str::<TimelinePayload>(&payload_s) {
-                events.push(ProviderSubagentEvent {
-                    seq,
-                    parent_agent_id: pid,
-                    subagent_id: sid,
-                    timestamp: parse_ts(&ts_s),
-                    payload,
-                });
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(2)?;
+            let Ok(payload) = serde_json::from_str::<TimelinePayload>(&raw) else {
+                continue;
+            };
+            if events.len() == limit {
+                return Ok((events, true));
             }
+            events.push(ProviderSubagentEvent {
+                seq: row.get::<_, i64>(0)? as u64,
+                parent_agent_id: parent_agent_id.to_owned(),
+                subagent_id: subagent_id.to_owned(),
+                timestamp: parse_ts(&row.get::<_, String>(1)?),
+                payload,
+            });
         }
-        let has_more = events.len() > limit;
-        if has_more {
-            events.truncate(limit);
-        }
-        Ok((events, has_more))
+        Ok((events, false))
     }
 }
 
@@ -377,28 +394,6 @@ fn next_updated_seq(tx: &rusqlite::Transaction<'_>) -> Result<i64, StoreError> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(max_seq.max(max_upd).saturating_add(1))
-}
-
-fn provider_subagent_dedupe_key(payload: &TimelinePayload) -> Option<String> {
-    match payload {
-        TimelinePayload::AssistantThinking { item_id, .. } if !item_id.is_empty() => {
-            Some(format!("thinking:{item_id}"))
-        }
-        TimelinePayload::AssistantMessage { item_id, .. } if !item_id.is_empty() => {
-            Some(format!("msg:{item_id}"))
-        }
-        TimelinePayload::ToolCall { call_id, .. } if !call_id.is_empty() => {
-            Some(format!("tool:{call_id}"))
-        }
-        TimelinePayload::UserPrompt { message_id, .. } if !message_id.is_empty() => {
-            Some(format!("user:{message_id}"))
-        }
-        // Notices intentionally do NOT deduplicate globally by `{level}:{message}`: doing so
-        // causes later retry bursts (`API error (attempt 1..k)`) or repeated compactions to
-        // collide with historical rows from earlier steps. Step/burst-scoped keys are passed via
-        // `dedupe_key_override`, while unkeyed notices coalesce strictly against the trailing row.
-        _ => None,
-    }
 }
 
 fn is_retry_notice_pair(existing: &TimelinePayload, incoming: &TimelinePayload) -> bool {

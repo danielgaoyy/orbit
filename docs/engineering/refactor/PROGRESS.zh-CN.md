@@ -2990,3 +2990,121 @@ Client Core 406 通过、1 忽略，Clippy、WASM、格式、文档索引与 Des
 `1dd9d158` 的 Linux 四线程整仓测试通过 2,016 项，忽略 10 项，失败 0 项，包含 406 项 Client Core 测试和 22 项编排端到端测试。统计时仅累加 `test result` 中 filtered out 为 0 的顶层结果，排除 5 条嵌套测试进程结果。整仓全目标 Clippy、格式、文档、版本、Windows 守卫、doctor 和 wasm32 检查通过。
 
 编排存储 PR #295 的 13 项检查通过后合入 `1b40c979`。将子代理模块的 18 个提交移到这个基线后，`git diff 67230402 78a848ba` 只包含 R19、R36 的测试夹具和两批台账。复跑两项恢复测试与千条子代理消息分页端到端测试，三项通过。跨平台 CI 和实机功耗仍待验证。
+
+## 接手批次一百五十二 · Web 时间线拒绝过期事件的副作用
+
+Web 已经按事件 epoch 拒收旧行，但卡片会先更新，旧补页的大纲和历史标志也会覆盖当前值。用真实 JSON 依次投递旧状态、旧补页、旧历史页，在修复前得到 Running、旧标题和最早可翻页序号 0，期望值为 Idle、当前标题和 10。现在拒收时也跳过通知、revision 递增和投影失效。空页没有事件代际，仍按原协议应用元数据。事件 epoch 与会话 timeline_epoch 独立，不能用后者过滤保留的旧历史。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host.rs` | `483c98b2b2bb37c3c08684281a364112dba8b2c8` | 1–1189 | 整个基线文件，主机副本、消息、时间线、投影和测试 |
+| `crates/orbit-client-wasm/src/host.rs` | `975632dbdcee085c0308d7c38a6b178cb0f2b67d` | 26–31、392–459、1138–1215 | 旧事件、整页过期、同代历史回补 |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `151cbbfa21d1eabb7d08c455aa468fb505ce4651` | 1–58、280–439、492–645、754–859、980–1041 | Web 连接、通知、订阅和翻页调用 |
+| `crates/orbit-protocol/src/agent.rs` | `dd1bbc1f027510a06061b163618c5c8c9ef5b73f` | 935–1036 | 摘要的时间线版本与兼容默认值 |
+| `crates/orbit-protocol/src/wire.rs` | `785d6a24aae690f5b78ff00adcafd485da47acba` | 1277–1309、1355–1406 | 回退、补页、历史页和实时事件 |
+| `crates/orbit-store/src/timeline.rs` | `423d0e241601ab4614c8140720bf752ca79ca59d` | 1750–1908 | 回退时保留行不改事件代际，响应有字节上限 |
+
+WASM crate 5 项通过，包级全目标 Clippy、wasm32 目标、格式、文档和版本检查通过。Web 生产构建通过，有大分包提示。Chrome 在线和断网重载均通过，102 项缓存资源，WASM 12,951,600 字节，配对界面无浏览器错误。尚需验证同代回退截断后的补页和长历史浏览。
+
+## 接手批次一百五十三 · Web 补齐另一台设备回退后的历史
+
+回退广播只内联字节预算以内的事件。原生客户端比较末行与会话 latest_seq 后补页，Web 原先只替换本地副本。双主机模拟 WebSocket 测试在修改前期望一次订阅却收到零次。现在 WASM 应用回退后，只在该主机订阅的会话仍有缺口时沿用现有补页流程。测试确认游标从旧值 99 回到 1，按 1、3 续到 5，完整回退、未订阅会话和同名会话所在的另一主机都没有多发请求。协议、存储与原生端不变。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `151cbbfa21d1eabb7d08c455aa468fb505ce4651` | 59–279、440–491、646–753 | 连接、主机生命周期、消息分发与 RPC |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `8048f1130dec2ace8d8419afe659b4ae54bb549b` | 72–76、566–584 | 回退消息与补页条件 |
+| `apps/desktop/src/lib/wasm-web-backend.test.ts` | `5973e1011f8892d0466d3a2fff537585756d39d9` | 1–100 | 双主机与分段回退 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4ec1ba72e3ec4de956ac0350e5b592771ce3912c` | 1081–1186 | 原生端回退与补页 |
+| `crates/orbit-daemon/src/server/session.rs` | `b6f592a4b7c6a02c2e6877e04e4e42abb6091e96` | 1320–1359 | 向其他已订阅连接广播 |
+| `crates/orbit-daemon/src/server/rpc_collab.rs` | `881ea65823b48ac10edf0bb56eb5e589e36b51d1` | 228–327 | 尾页和前后翻页的不同语义 |
+
+Desktop 类型检查、681 项测试、构建、9 项 Chrome Smoke、IPC 检查和 Tauri 格式通过。Web 构建及 Chrome 在线和离线配对界面通过，102 项缓存，WASM 12,951,600 字节。构建仍有分包和 WASM 特性检测提示。本机缺少 GLib/GObject 开发文件，Tauri Clippy 和测试在编译依赖时停止。模拟测试覆盖真实请求循环，游标与网络使用替身。实时更新穿插分页、重连及真实绑定仍待验证。
+
+## 接手批次一百五十四 · Web 补页在实时消息与重连之间保留进度
+
+同一会话收到序号 8 的直播消息后，序号 3 结束的补页错误地从 8 继续。改成读取响应末行后，断线重连仍从 8 开始。现在每台主机按会话保存未完成的分页进度，并合并同时打开的请求。断开连接保留位置，释放旧连接的任务。完整收齐后重新使用模型游标。回退替换订阅状态，删除会话取消续页和自动重订阅。协议、存储和客户端显示不变。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `8a539a214f369780837470ce09eeac2ecfa64854` | 72–95、181–190、516–530、576–591、603–611、645–656、803–838 | 订阅生命周期和逐页游标 |
+| `apps/desktop/src/lib/wasm-web-backend.test.ts` | `174480140c0f3703ece84b7b65752cbe75d0d143` | 1–140 | 重入、插入实时事件、断线、删除和重订阅 |
+| `crates/orbit-store/src/timeline.rs` | `423d0e241601ab4614c8140720bf752ca79ca59d` | 1496–1586 | 按序读取与大纲 |
+| `crates/orbit-daemon/src/server/session.rs` | `b6f592a4b7c6a02c2e6877e04e4e42abb6091e96` | 1209–1254、1295–1317 | RPC 回包与实时广播 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4857–4965 | 会话回退与可选文件恢复 |
+| `crates/orbit-crypto/src/lib.rs` | `807a314d7574bb35c16420d435dc1b88a8900792` | 352–378 | 配对数据结构 |
+| `crates/orbit-store/src/migrations.rs` | `64e69fc6c5af1f320176829d93dab11712e80a1c` | 232–287 | 临时库工作区、会话和事件结构 |
+| `crates/orbit-cli/src/cli/daemon_cmd.rs` | `f8e945e4dbba3fb92bfaebb528afe28633819900` | 752–797 | 本机配对端点与 JSON 输出 |
+
+- Linux、Node 26、生产 WASM 与模拟 WebSocket。旧游标 5000，回退到 4096，内联 1–96，插入实时 4097，补至 2096 后断开。重连从 2096 续至 4096，最后重放 4097。核对 4097 条连续事件和 4097 个 Stage 回合，无多余请求。
+- 真实 orbit 0.15.33 前台 daemon，临时独立 HOME 与 ORBIT_HOME，仅监听回环。SQLite 中一条 Idle 会话，序号 1–4500，每条 user_prompt 正文为十进制序号、空格和 2048 个 x。Node 加载生产 WASM 与 Web 后端，两条独立连接。第一条打开尾页 4201–4500，第二条发送 rewind_agent，to_before_seq 为 4097，不恢复文件。响应内联 1872 条，接收端最终 4096 条，逐项检查序号和全部正文一致。已关闭临时 daemon。
+- Desktop 681 项、生产构建、IPC 守卫、Chrome 9 项，Web 构建、在线和离线配对检查均通过。Tauri 本机依赖限制同上一批。删除后的迟到页是否仍写回模型需要单独验证。
+
+## 接手批次一百五十五 · Web 重连后恢复其他设备回退过的会话
+
+复用上一批的临时 daemon 和两条独立配对连接。第一端打开 4201–4500 后断线，第二端回退到 4096。修复前第一端重连仍显示截至 4500 的旧消息。现在每台主机跟踪摘要中的 timeline_epoch，版本提高时清除该会话旧历史和 Stage 缓存，Web 对失去游标的订阅重取尾页。保留的事件本身可能仍标注旧 epoch，不能据此判断整个会话的版本。没有新增协议、持久化字段或 UI 状态。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host.rs` | `91a6a41fb579031aabeb3c47e44fbdfd739ccfd5` | 17–98、120–190、210–252、476–486、499–912、914–925、1158–1185 | 版本、卡片、投影、缓存及测试 |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `8a539a214f369780837470ce09eeac2ecfa64854` | 843–918、922–971、976–1027、1044–1072 | 主机、会话和早期历史调用 |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `8311f75e6931df00514626844da22d600ba6a417` | 551–619 | 握手、快照及重新订阅 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4ec1ba72e3ec4de956ac0350e5b592771ce3912c` | 38–97、352–428 | 原生快照对照 |
+| `crates/orbit-client-core/src/viewmodel.rs` | `d5f3d3bbdec80cd541daacee5005cac0ae821161` | 234–288 | 卡片字段 |
+| `crates/orbit-daemon/src/server/rpc_agents.rs` | `738ddb5ba1a1a85056d131f81cf2bb95d724aedc` | 102–139 | 会话列表 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4958–4994 | 回退结果与广播 |
+| `apps/desktop/src/state/slices/stage-stream-slice.ts` | `8ab38573705e779d641619c8e4948267b400111d` | 671–756 | 历史加载 |
+| `apps/web/scripts/build.mjs` | `d4305d079b5022fa6295eb1892b0255ba40cdcca` | 1–78 | 生产绑定与构建 |
+
+- 修复后尾页为 3797–4096，向前取 13 页，逐条验证 4096 条序号和正文。再次断开重连并刷新列表，仍保留 4096 条。Rust 测试另覆盖回退后最新序号超过旧值和版本不变的刷新。
+- WASM 6 项、严格 Clippy、Desktop 681 项、两端生产构建、IPC 检查、Chrome 9 项、PWA 在线与离线配对均通过。WASM 12,954,958 字节，较上一批增加 3,358 字节。构建提示和本机 Tauri 依赖限制同前。
+- 上批删除后迟到页仅由测试手动倒置响应和广播顺序产生，未在实际 daemon 路径复现，不增加防御分支。上游 12550d5e 涉及 Windows 及启动流程，待同步审阅。
+
+## 接手批次一百五十六 · 拆分 Wasm 主机 Stage 投影模块
+
+`WasmHost` 的消息接收、单主机状态副本和 Stage 投影原先同处一个文件。将缓存投影、窗口增量与 turn 投影移到 `host/projection.rs`，由主机公开方法继续调用。事件排序、代次拒收、缓存时机、窗口范围和外部绑定均未改变；没有增加新的状态或兼容逻辑。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host.rs` | `91a6a41fb579031aabeb3c47e44fbdfd739ccfd5` | 17–63、120–178、499–733、827–848、938–1099 | 主机状态、投影入口、Stage 缓存与回归测试 |
+| `crates/orbit-client-wasm/src/host/projection.rs` | `b49e81d2fd0b7b2a7c2935706221f5c9f465c28d` | 1–239 | 完整的新投影与窗口增量模块 |
+
+原文件由 1,332 行减至 1,100 行，新模块 239 行，总量增加 7 行接线与局部可见性。Wasm 6 项测试通过，包级全目标 Clippy 与格式检查通过。
+
+## 接手批次一百五十七 · 独立单主机入站消息 reducer
+
+`WasmHost` 的单条 wire 消息 reducer 与缓存访问、Stage 投影挤在一起。把完整的 `receive_wire` 匹配和状态归并移至 `host/inbound.rs`，保留 `receive` 的绑定入口。消息种类、早退条件、revision 更新和代次过滤逐段原样搬移。没有抽取额外状态机，也没有调整消息处理顺序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host.rs` | `ec325e4fe0cd97a22190251ab867c6bd621825e3` | 1–18、133–191、184–494 | 模块接线、绑定入口和原 reducer |
+| `crates/orbit-client-wasm/src/host/inbound.rs` | `3fb82ae74db6f75c7c796ebee2b1015a61bf35de` | 1–315 | 完整搬移后的 reducer |
+| `crates/orbit-client-wasm/src/host/projection.rs` | `b49e81d2fd0b7b2a7c2935706221f5c9f465c28d` | 1–239 | 同级 Stage 投影依赖 |
+
+主机文件由 1,100 行降至 789 行，入站模块 315 行，既有投影模块 239 行。Wasm 六项回归、包级严格 Clippy、格式检查和 wasm32 发布构建通过。
+
+## 接手批次一百五十八 · 独立 Wasm 时间线状态与入站归并辅助函数
+
+时间线行、事件代次、大纲和历史页标志各自属于每个主机的时间线副本，移入 `host/timeline.rs`。从 `host.rs` 的顶部保留 JS 导出方法，事件列表由时间线模块提供。实时状态更新和 agent 运行标志归并本来就在 reducer 调用链中，随 reducer 一并放到 `host/inbound.rs`。处理顺序、代次比较和运行标志规则保持原样。本批没有基于假设场景新增防御分支。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host.rs` | `760b27d7166fd7561ff134f7ef14bcb62cdfa894` | 1–166 | 状态字段、模块接线、绑定方法和投影入口 |
+| `crates/orbit-client-wasm/src/host.rs` | `2f2de0b66c7968dba237ca8a891a19d5bfb4dd1e` | 1–191 | 拆分前的时间线类型与事件列表实现 |
+| `crates/orbit-client-wasm/src/host/inbound.rs` | `550f7bc8cd055e1949f2341b6158377eba1a5a1b` | 1–315、316–443 | 已审 reducer 与新归并辅助函数 |
+| `crates/orbit-client-wasm/src/host/timeline.rs` | `46aad0ede3b2fc1e1a4512c46c78cdb96450fa57` | 1–42 | 时间线状态与事件访问完整实现 |
+| `crates/orbit-client-wasm/src/host/projection.rs` | `b49e81d2fd0b7b2a7c2935706221f5c9f465c28d` | 1–239 | 时间线读取调用点及 Stage 投影依赖 |
+
+`host.rs` 从 789 行降到 626 行，入站 reducer 从 315 行增至 443 行，时间线状态模块 42 行，Stage 投影模块 239 行。Wasm crate 六项测试通过，全目标严格 Clippy、格式检查与 wasm32 发布构建通过。整体代码量略增，原因是 Rust 模块边界和可见性接线，不宣称本批减重。
+
+## 接手批次一百五十九 · 将 Wasm 主机副本测试移出实现文件
+
+`host.rs` 余下的 420 行是六个 Wasm 主机副本测试，和绑定方法、状态字段放在同一文件。将整个测试模块移到 `host/tests.rs`，只在父模块保留 `#[cfg(test)] mod tests;`。逐段对照旧模块，除去外层模块和缩进后测试主体一致，测试名称、断言和数据均未改变。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host.rs` | `760b27d7166fd7561ff134f7ef14bcb62cdfa894` | 1–206、205–626 | 实现边界及原测试完整模块 |
+| `crates/orbit-client-wasm/src/host.rs` | `6621ecb0c7e8c289f68fde90f2614032c5f0d74d` | 1–206 | 提取后绑定与模块接线 |
+| `crates/orbit-client-wasm/src/host/tests.rs` | `466e6ee3bb1297a2f89687276d664278cf51152a` | 1–420 | 新文件完整测试主体，与原模块逐段对照 |
+
+Wasm crate 六项测试通过，全目标严格 Clippy、格式检查、wasm32 发布构建及 diff 检查通过。`host.rs` 从 626 行减至 206 行，测试逻辑独立为 420 行文件。

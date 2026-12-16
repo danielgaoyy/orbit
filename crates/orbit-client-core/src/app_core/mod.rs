@@ -128,6 +128,7 @@ const MESH_RECONCILE_DEBOUNCE_MS: u64 = 350;
 #[macro_use]
 mod rpc_mux;
 mod automation_ops;
+mod composer_drafts;
 mod composer_ops;
 mod fleet_mesh;
 mod git_review;

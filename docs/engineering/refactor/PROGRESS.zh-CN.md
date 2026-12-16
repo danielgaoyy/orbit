@@ -3304,3 +3304,18 @@ PR #300 的 13 项 CI 检查全部通过。以上区间已纳入台账，其余�
 | `crates/orbit-ffi-uniffi/src/conversions/composer_requests.rs` | `0eaf15cdcc928d0384e6eb7d8f8ae9654ebf04eb` | 1–47 | 平台枚举、命令结果和提交数据映射 |
 
 Composer 15 项测试、Client Core 全目标严格 Clippy 和 WASM 编译通过。Composer 入口减少 652 行，新增命令模块 663 行。
+
+## Composer 草稿保存与同步
+
+将本机 SQLite 草稿、跨设备同步、发送前取消待发草稿和同步状态读取集中到 `app_core/composer_drafts.rs`。移动前后的方法逐字一致。核对了输入后节流、发送后清空，以及切换设备和重连时的更新顺序。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `1fbd5e64505c8111c2ae463582fc743a92ef7149` | 2612–2819、3311–3332 | 草稿同步与 SQLite 接口 |
+| `crates/orbit-client-core/src/app_core/composer_drafts.rs` | `e37e09deea665c3a94b5b770a91f9b0e6748bd82` | 1–234 | 迁移方法与原文对照 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `3ac6f77da5eca68a4b973cdd8856828798975d58` | 1045–1117 | 定时发送批次、锁释放与唤醒 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4ec1ba72e3ec4de956ac0350e5b592771ce3912c` | 2530–2593 | 更新与重连快照应用 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `464205c2bd03be7478fd22d9676ab3ad31a21249` | 21630–21729 | 输入清空、提交时保留清空动作 |
+| `crates/orbit-store/src/workspace_sync.rs` | `b54d89e44528639204653d8ac3b9338dff4764ce` | 1365–1402 | 本地草稿读写与删除 |
+
+3 项现有草稿测试和 Client Core 全目标严格 Clippy 通过。

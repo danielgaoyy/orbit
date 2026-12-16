@@ -583,9 +583,18 @@ impl DaemonRuntime {
         orbit_providers::antigravity::install_log_opener(crate::plugins::open_log);
         let shims_dir = home_dir.join("shims");
         let runtime_dir = home_dir.join("runtime");
-        for dir in [home_dir, shims_dir.as_path(), runtime_dir.as_path()] {
-            crate::platform::reject_link_or_reparse_point(dir)?;
-            std::fs::create_dir_all(dir)?;
+        #[cfg(not(windows))]
+        {
+            ensure_private_dir(home_dir)?;
+            ensure_private_dir(&shims_dir)?;
+            ensure_private_dir(&runtime_dir)?;
+        }
+        #[cfg(windows)]
+        {
+            for dir in [home_dir, shims_dir.as_path(), runtime_dir.as_path()] {
+                crate::platform::reject_link_or_reparse_point(dir)?;
+                std::fs::create_dir_all(dir)?;
+            }
         }
 
         let keypair_path = home_dir.join("host-keypair.json");
@@ -602,11 +611,13 @@ impl DaemonRuntime {
         let pairing_exists = pairing_path.try_exists()?;
         let mcp_exists = mcp_path.try_exists()?;
 
-        let mut bootstrap_batch: Vec<(&Path, bool)> = vec![
-            (home_dir, true),
-            (shims_dir.as_path(), true),
-            (runtime_dir.as_path(), true),
-        ];
+        let mut bootstrap_batch: Vec<(&Path, bool)> = Vec::with_capacity(6);
+        #[cfg(windows)]
+        {
+            bootstrap_batch.push((home_dir, true));
+            bootstrap_batch.push((shims_dir.as_path(), true));
+            bootstrap_batch.push((runtime_dir.as_path(), true));
+        }
         if keypair_exists {
             bootstrap_batch.push((keypair_path.as_path(), false));
         }
@@ -1894,5 +1905,99 @@ mod concurrent_bootstrap_tests {
                 "all concurrent bootstrap callers must converge on the persisted mcp token"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_bootstrap_protects_nested_dirs_and_early_failure_under_permissive_umask() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        const STAGE_ENV: &str = "ORBIT_TEST_UNIX_BOOTSTRAP_UMASK_STAGE";
+        const ROOT_ENV: &str = "ORBIT_TEST_UNIX_BOOTSTRAP_UMASK_ROOT";
+
+        if std::env::var(STAGE_ENV).as_deref() == Ok("child") {
+            let root = PathBuf::from(std::env::var_os(ROOT_ENV).expect("missing test root"));
+
+            // 1. Recursively created intermediate + private directories must all be 0700 under umask 0000.
+            let intermediate = root.join("nested_parent");
+            let nested_home = intermediate.join("orbit_home");
+            let rt = DaemonRuntime::bootstrap(&nested_home)
+                .await
+                .expect("nested bootstrap");
+            drop(rt);
+            for dir in [
+                intermediate.as_path(),
+                nested_home.as_path(),
+                nested_home.join("shims").as_path(),
+                nested_home.join("runtime").as_path(),
+            ] {
+                let mode = std::fs::symlink_metadata(dir)
+                    .expect("stat dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(
+                    mode,
+                    0o700,
+                    "expected 0700 on {} under umask 0000, got {:o}",
+                    dir.display(),
+                    mode
+                );
+            }
+
+            // 2. Premature credential validation failure (symlink at pairing-secret) must leave
+            //    every created/existing private directory at 0700 under umask 0000.
+            let fail_home = root.join("fail_home");
+            std::fs::create_dir(&fail_home).expect("create fail_home");
+            symlink("/dev/null", fail_home.join(PAIRING_SECRET_FILENAME))
+                .expect("plant pairing-secret symlink");
+            let err = DaemonRuntime::bootstrap(&fail_home)
+                .await
+                .err()
+                .expect("symlinked pairing-secret must fail bootstrap");
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("symlink")
+                    || err.to_string().to_ascii_lowercase().contains("reparse"),
+                "unexpected bootstrap error: {err}"
+            );
+            for dir in [
+                fail_home.as_path(),
+                fail_home.join("shims").as_path(),
+                fail_home.join("runtime").as_path(),
+            ] {
+                let mode = std::fs::symlink_metadata(dir)
+                    .expect("stat fail_home dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(
+                    mode,
+                    0o700,
+                    "expected 0700 on {} after early bootstrap failure, got {:o}",
+                    dir.display(),
+                    mode
+                );
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 0000 && exec \"$1\" --exact server::runtime::concurrent_bootstrap_tests::unix_bootstrap_protects_nested_dirs_and_early_failure_under_permissive_umask",
+                "sh",
+            ])
+            .arg(&exe)
+            .env(STAGE_ENV, "child")
+            .env(ROOT_ENV, dir.path())
+            .output()
+            .expect("spawn umask 0000 child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "umask 0000 child test failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
     }
 }

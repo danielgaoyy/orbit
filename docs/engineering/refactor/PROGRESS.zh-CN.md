@@ -3099,7 +3099,7 @@ Desktop 类型检查、681 项测试、构建、9 项 Chrome Smoke、IPC 检查�
 
 ## 接手批次一百五十九 · 将 Wasm 主机副本测试移出实现文件
 
-`host.rs` 余下的 420 行是六个 Wasm 主机副本测试，和绑定方法、状态字段放在同一文件。将整个测试模块移到 `host/tests.rs`，只在父模块保留 `#[cfg(test)] mod tests;`。逐段对照旧模块，除去外层模块和缩进后测试主体一致，测试名称、断言和数据均未改变。
+`host.rs` 余下的 420 行包含五个 Wasm 主机副本测试及其夹具，和绑定方法、状态字段放在同一文件。将整个测试模块移到 `host/tests.rs`，只在父模块保留 `#[cfg(test)] mod tests;`。逐段对照旧模块，除去外层模块和缩进后测试主体一致，测试名称、断言和数据均未改变。
 
 | 文件 | Blob | 实读行 | 审阅范围 |
 | --- | --- | --- | --- |
@@ -3108,3 +3108,15 @@ Desktop 类型检查、681 项测试、构建、9 项 Chrome Smoke、IPC 检查�
 | `crates/orbit-client-wasm/src/host/tests.rs` | `466e6ee3bb1297a2f89687276d664278cf51152a` | 1–420 | 新文件完整测试主体，与原模块逐段对照 |
 
 Wasm crate 六项测试通过，全目标严格 Clippy、格式检查、wasm32 发布构建及 diff 检查通过。`host.rs` 从 626 行减至 206 行，测试逻辑独立为 420 行文件。
+
+## 接手批次一百六十 · 独立原生时间线读取方法
+
+将 Core 的时间线全量视图、增量读取和工具调用 diff 移至 `stage_cache/timeline.rs`。读取按主机访问缓存，在写锁内取得事件快照并消费回退标志，释放主机锁后渲染；工具 diff 在锁外解析，未命中时读取本机副本。三种读取方法的实现逐字节一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `0ff2ca81c0af612003cb0bbbf8e8518143daf1cd` | 236–343、345–675、740–850、923–1100、1234–1450 | 副本加载、快照与投影、增量窗口、原时间线读取 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `dbb3bd902a43521fc995cff1a83fc7268e5b8036` | 1–7、1100–1234 | 模块声明和缓存提交顺序 |
+| `crates/orbit-client-core/src/app_core/stage_cache/timeline.rs` | `8fa34a3ce50acb2f6ca1df34f4381d1ad09730ab` | 1–222 | 三种读取方法 |
+
+Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy、格式与 diff 检查通过。`stage_cache.rs` 从 1,450 行降为 1,234 行，新增的 222 行模块承载时间线读取。

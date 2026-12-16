@@ -2000,4 +2000,162 @@ mod concurrent_bootstrap_tests {
             "umask 0000 child test failed:\nstdout: {stdout}\nstderr: {stderr}"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_bootstrap_hardens_identity_and_serves_healthz_promptly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().to_path_buf();
+        let keypair = HostIdentityKeypair::generate().expect("generate keypair");
+        let expected_host_id = keypair.host_id().expect("host_id");
+        std::fs::write(
+            home.join("host-keypair.json"),
+            serde_json::to_string_pretty(&keypair).expect("serialize keypair"),
+        )
+        .expect("write keypair");
+        std::fs::write(
+            home.join(PAIRING_SECRET_FILENAME),
+            orbit_crypto::generate_pairing_secret(),
+        )
+        .expect("write pairing secret");
+        std::fs::write(
+            home.join("mcp-token"),
+            format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+        )
+        .expect("write mcp token");
+
+        #[cfg(windows)]
+        {
+            let root = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let icacls = root.join(r"System32\icacls.exe");
+            for name in ["host-keypair.json", "pairing-secret", "mcp-token"] {
+                let grant = std::process::Command::new(&icacls)
+                    .arg(home.join(name))
+                    .args(["/grant", "*S-1-1-0:F"])
+                    .output()
+                    .expect("run icacls");
+                assert!(grant.status.success(), "icacls grant failed for {name}");
+            }
+        }
+
+        // First bootstrap (mirrors `orbit daemon up` pre-flight).
+        let pre = DaemonRuntime::bootstrap(&home)
+            .await
+            .expect("bootstrap pre-flight");
+        assert_eq!(pre.host_info.host_id, expected_host_id);
+        drop(pre);
+
+        // Start daemon on ephemeral loopback port and verify `/healthz` responds promptly
+        // without blocking on redundant post-bind ACL work.
+        let startup_started = std::time::Instant::now();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let home_for_server = home.clone();
+        let server_task = tokio::spawn(async move {
+            crate::server::run_daemon_until_with_web(
+                crate::server::DaemonConfig {
+                    home_dir: home_for_server,
+                    listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    relay_url: None,
+                },
+                None,
+                None,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        let startup_budget = Duration::from_secs(15);
+        let bound_addr = loop {
+            if server_task.is_finished() {
+                let res = server_task.await.expect("join exited daemon task");
+                panic!("daemon exited before publishing live listen address: {res:?}");
+            }
+            assert!(
+                startup_started.elapsed() < startup_budget,
+                "daemon did not publish live listen address within {:?}",
+                startup_budget
+            );
+            if let Some(addr) = crate::server::read_live_daemon_addr(&home) {
+                break addr;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build loopback http client");
+        let healthz_url = format!("http://{bound_addr}/healthz");
+        let mut verified = false;
+        while startup_started.elapsed() < startup_budget {
+            if let Ok(resp) = client.get(&healthz_url).send().await
+                && resp.status().is_success()
+                && let Ok(body) = resp.text().await
+                && let Ok(json) = serde_json::from_str::<serde_json::Value>(&body)
+                && json.get("host_id").and_then(|v| v.as_str()) == Some(expected_host_id.as_str())
+            {
+                verified = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            verified,
+            "daemon /healthz did not pass identity check on {bound_addr} within {:?}",
+            startup_budget
+        );
+
+        #[cfg(windows)]
+        {
+            let root = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let ps_exe = root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+            let ps_mods = orbit_shim::windows_powershell5_modules_dir(&root);
+            for rel in [
+                "",
+                "shims",
+                "runtime",
+                "host-keypair.json",
+                "pairing-secret",
+                "mcp-token",
+                "orbit.db",
+            ] {
+                let target = if rel.is_empty() {
+                    home.clone()
+                } else {
+                    home.join(rel)
+                };
+                let check = std::process::Command::new(&ps_exe)
+                    .env("PSModulePath", &ps_mods)
+                    .env("ORBIT_TEST_PATH", &target)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "$ErrorActionPreference='Stop'; $a = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH; if (!$a.AreAccessRulesProtected -or $a.Sddl.Contains(';;;WD)')) { exit 1 }",
+                    ])
+                    .output()
+                    .expect("run Get-Acl check");
+                assert!(
+                    check.status.success(),
+                    "expected protected ACL without Everyone on {}: {}",
+                    target.display(),
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
+        }
+
+        let _ = shutdown_tx.send(());
+        server_task
+            .await
+            .expect("join daemon task")
+            .expect("daemon clean shutdown");
+    }
 }

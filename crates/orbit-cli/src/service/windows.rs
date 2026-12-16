@@ -254,7 +254,7 @@ fn matches_command(
                     std::fs::canonicalize(home).is_ok_and(|wanted| wanted == actual)
                 })
         }))
-        && exe.eq_ignore_ascii_case(&format!("{name}.exe"))
+        && orbit_shim::matches_windows_executable_name(exe, name)
         && !args.is_empty()
         && roles
             .first()
@@ -1150,7 +1150,8 @@ Probe $cmd $sid $local scm-migrate
             process
                 .exe()
                 .and_then(Path::file_name)
-                .is_some_and(|p| p.eq_ignore_ascii_case(format!("{name}.exe")))
+                .and_then(|p| p.to_str())
+                .is_some_and(|p| orbit_shim::matches_windows_executable_name(p, name))
         }) && expected.iter().skip(1).all(|role| {
             process
                 .cmd()
@@ -2028,6 +2029,31 @@ mod tests {
                 expected,
                 home.path()
             ));
+        }
+        // A running daemon whose `orbit.exe` was renamed aside during an NSIS / updater /
+        // install.ps1 / stage_runtime upgrade must still verify for safe shutdown and discovery.
+        for retired in [
+            "orbit.exe.nsisbackup.7184.210406",
+            "orbit.exe.nsisbackup.7184.-987654.bak",
+            "orbit.exe.txbackup.0123456789abcdef01234567",
+            "orbit.exe.old",
+            "orbit.exe.old.6048",
+            "orbit.exe.old.6048.deadbeef",
+        ] {
+            assert!(
+                matches_command(retired, &args, &[], expected, home.path()),
+                "expected renamed daemon exe verified: {retired}"
+            );
+            assert!(
+                matches_identity(retired, &args, &[], 123, Some(123), expected, home.path()),
+                "expected renamed daemon identity verified: {retired}"
+            );
+        }
+        for spoofed in ["orbit.exe.evil.exe", "other.exe", "orbit.exe.nsisbackup.1"] {
+            assert!(
+                !matches_command(spoofed, &args, &[], expected, home.path()),
+                "expected spoofed exe rejected: {spoofed}"
+            );
         }
         Ok(())
     }

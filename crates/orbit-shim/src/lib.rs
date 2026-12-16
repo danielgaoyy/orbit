@@ -47,7 +47,9 @@ pub use private::{
     atomic_replace_file, harden_private_dir, harden_private_file, is_windows_powershell5_program,
     reject_if_symlink, strip_windows_verbatim_prefix, windows_powershell5_modules_dir,
 };
-pub use process::{is_pid_alive, pid_file_path, set_test_parent_pid_watchdog};
+pub use process::{
+    is_pid_alive, matches_windows_executable_name, pid_file_path, set_test_parent_pid_watchdog,
+};
 #[cfg(windows)]
 pub use process::{windows_pid_confirmed_absent, windows_process_start};
 pub use sandbox::{SandboxProbeStatus, probe_sandbox_support};

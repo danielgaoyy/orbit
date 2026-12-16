@@ -2788,3 +2788,25 @@ Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入�
 | `docs/README.md` | `cfbaa1ccd4515428960022e88edaa411143541f3` | 37 | 索引 |
 
 旧值 3、新值 0，收到末页后恢复为 3，补齐顺序 1、2、3。客户端相关 13 项、Clippy、文档与版本检查通过。未改序列化协议。后续检查锁持有范围和重复分配。
+
+## 接手批次一百四十 · 子代理订阅、投影与回归用例归位
+
+将订阅、重连和逐主机 LRU 从 Stage 与通用状态实现移至同一模块，重试归并和共享 Stage 渲染独立成文件。七个测试一起迁移，六份主机配置合并为同一个构造器，保留原主机名、端口和断言。比对移动前后六个函数区段及未移动测试，除缩小重试函数可见性外内容一致。基线复用逐行相同区间并单读差异。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `a0172de0b65de8439c06efcedc8c9dd94e54a0c1` | 108–285、3595–3861 | 基线订阅与投影 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `5bc9ef51d6acf7df8c564f2d7845fef1ce59a8dc` | 1724–1814 | 基线缓存管理 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `f250265a1465305443b5b99bea8eac785d85b74b` | 4929–5368、7668–7983 | 基线展示、淘汰与分页 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `b2eb275027e3e5e9bb635389687def32ae9add83` | 1–5、110–284、1626–1889 | 原函数 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `0ff2ca81c0af612003cb0bbbf8e8518143daf1cd` | 1–5 | 更新职责说明 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `290cf055772b36dd6b0303dac5cca7b30de3fe82` | 1742–1847 | 迁移的主机方法 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `42f96d4ae4c03f9f6b3400adc0efa39fe2682012` | 1–3 | 主机状态入口 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `2717bfcb1ed1a3c6e7ff83dfe60958c652a390b8` | 1–9、4713–5152、7473–7844、25750–25835 | 迁移的七个场景 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `464205c2bd03be7478fd22d9676ab3ad31a21249` | 8–10 | 测试入口 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `3ac6f77da5eca68a4b973cdd8856828798975d58` | 138、158 | 模块接线 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `2410d8ee20e66bab880e28389452dc6a15efdda1` | 1–271 | 订阅和 LRU |
+| `crates/orbit-client-core/src/app_core/provider_subagents/projection.rs` | `1169f07f0546a26bf620601f69530d726703e035` | 1–288 | 重试和 Stage |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `7c140462b85249e4b9c5d96ac4eaa11952aa292b` | 1–828 | 等价搬移、共用配置 |
+
+相关 13 项测试和 Client Core 全目标 Clippy 通过。继续检查按逻辑 ID 匹配时的分配和主机锁。

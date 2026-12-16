@@ -10886,7 +10886,7 @@ public final class OrbitIosStore: ObservableObject {
 
                 if let url = URL(string: started.authorizeUrl) {
                     // OAuth sign-in intentionally opens in the system browser.
-                    UIApplication.shared.open(url)
+                    _ = await UIApplication.shared.open(url)
                 }
 
                 var intervalSecs = max(UInt64(2), started.intervalSecs)

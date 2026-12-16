@@ -136,6 +136,7 @@ mod git_review;
 mod inbound;
 mod message_search;
 mod notifications;
+mod outbox;
 mod preview_tunnel;
 mod prompt_queue;
 mod prompt_send;

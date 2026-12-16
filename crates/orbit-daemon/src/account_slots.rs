@@ -18,8 +18,8 @@ use orbit_protocol::{
     AccountFailoverMode, AccountFailoverPolicy, AccountIsolationKind, AccountSlotAuthState,
     ConversationFailoverState, ConversationFailoverStatus, DEFAULT_ACCOUNT_SLOT_ID,
     FailoverCandidateSummary, FailoverReconcileAction, MAX_ACCOUNT_SLOTS_PER_PROVIDER,
-    ProviderAccountSlot, ProviderKind, ProviderMultiAccountCapability, ProviderQuotaSnapshot,
-    QuotaSignal, QuotaSignalKind,
+    ProviderAccountSlot, ProviderKind, ProviderLoginMethodOption, ProviderMultiAccountCapability,
+    ProviderQuotaSnapshot, QuotaSignal, QuotaSignalKind,
 };
 use orbit_providers::{detect_pi_wrapper_override, find_provider_executable};
 use serde::{Deserialize, Serialize};
@@ -196,6 +196,7 @@ pub struct AccountSlotsManager {
     store_data: Arc<RwLock<PersistedAccountsFile>>,
     detected_defaults: Arc<RwLock<HashMap<ProviderKind, DetectedDefaultAccount>>>,
     detected_hermes: Arc<RwLock<Vec<ProviderAccountSlot>>>,
+    detected_hermes_login_methods: Arc<std::sync::RwLock<Vec<ProviderLoginMethodOption>>>,
     last_default_scan_at: Arc<RwLock<Option<Instant>>>,
     failover_states: Arc<RwLock<HashMap<String, ConversationFailoverState>>>,
     blocked_prompts: Arc<RwLock<HashMap<String, BlockedPromptRecord>>>,
@@ -214,6 +215,7 @@ impl AccountSlotsManager {
             store_data: Arc::new(RwLock::new(loaded)),
             detected_defaults: Arc::new(RwLock::new(HashMap::new())),
             detected_hermes: Arc::new(RwLock::new(Vec::new())),
+            detected_hermes_login_methods: Arc::new(std::sync::RwLock::new(Vec::new())),
             last_default_scan_at: Arc::new(RwLock::new(None)),
             failover_states: Arc::new(RwLock::new(HashMap::new())),
             blocked_prompts: Arc::new(RwLock::new(HashMap::new())),
@@ -233,6 +235,7 @@ impl AccountSlotsManager {
             store_data: Arc::new(RwLock::new(loaded)),
             detected_defaults: Arc::new(RwLock::new(HashMap::new())),
             detected_hermes: Arc::new(RwLock::new(Vec::new())),
+            detected_hermes_login_methods: Arc::new(std::sync::RwLock::new(Vec::new())),
             last_default_scan_at: Arc::new(RwLock::new(None)),
             failover_states: Arc::new(RwLock::new(HashMap::new())),
             blocked_prompts: Arc::new(RwLock::new(HashMap::new())),
@@ -266,14 +269,22 @@ impl AccountSlotsManager {
             .join(slot_id)
     }
 
+    pub fn hermes_login_methods(&self) -> Vec<ProviderLoginMethodOption> {
+        self.detected_hermes_login_methods
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
     /// Build honest host capability descriptors for multi-account onboarding UI & validation.
     pub fn capabilities(&self) -> Vec<ProviderMultiAccountCapability> {
         let claude_supported = !cfg!(target_os = "macos");
         let pi_wrapper = find_provider_executable(ProviderKind::Pi)
             .and_then(|exe| detect_pi_wrapper_override(&exe));
         let pi_supported = pi_wrapper.is_none();
+        let hermes_login_methods = self.hermes_login_methods();
 
-        vec![
+        let mut caps = vec![
             ProviderMultiAccountCapability {
                 provider: ProviderKind::Codex,
                 supported: true,
@@ -282,6 +293,7 @@ impl AccountSlotsManager {
                 supported_isolation_kinds: vec![AccountIsolationKind::EnvDir],
                 reason: None,
                 alternatives: Vec::new(),
+                login_methods: Vec::new(),
             },
             ProviderMultiAccountCapability {
                 provider: ProviderKind::ClaudeCode,
@@ -310,6 +322,7 @@ impl AccountSlotsManager {
                 } else {
                     vec!["Multi-Host Fleet (one Claude account per Orbit host)".to_string()]
                 },
+                login_methods: Vec::new(),
             },
             ProviderMultiAccountCapability {
                 provider: ProviderKind::Antigravity,
@@ -323,6 +336,7 @@ impl AccountSlotsManager {
                 ],
                 reason: None,
                 alternatives: Vec::new(),
+                login_methods: Vec::new(),
             },
             ProviderMultiAccountCapability {
                 provider: ProviderKind::Pi,
@@ -352,8 +366,25 @@ impl AccountSlotsManager {
                 } else {
                     vec!["Invoke direct unwrapped Pi CLI binary".to_string()]
                 },
+                login_methods: Vec::new(),
             },
-        ]
+        ];
+        if !hermes_login_methods.is_empty() {
+            caps.push(ProviderMultiAccountCapability {
+                provider: ProviderKind::Acp,
+                supported: true,
+                max_slots: 0,
+                isolation_kind: AccountIsolationKind::EnvDir,
+                supported_isolation_kinds: vec![
+                    AccountIsolationKind::EnvDir,
+                    AccountIsolationKind::ApiKey,
+                ],
+                reason: None,
+                alternatives: Vec::new(),
+                login_methods: hermes_login_methods,
+            });
+        }
+        caps
     }
 
     pub async fn list_slots(&self) -> Vec<ProviderAccountSlot> {
@@ -414,17 +445,28 @@ impl AccountSlotsManager {
         out
     }
 
-    /// Refresh host-managed Hermes credential pools (`hermes auth list`).
-    /// Returns `true` when the detected Hermes credential list changed.
+    /// Refresh host-managed Hermes credential pools (`hermes auth list`) and dynamically
+    /// discovered Hermes login methods. Returns `true` when either changed.
     pub async fn refresh_hermes_credentials(&self) -> bool {
-        let next = crate::account_login::hermes::list_credentials(&self.home_dir).await;
-        let mut guard = self.detected_hermes.write().await;
-        if *guard == next {
-            false
-        } else {
-            *guard = next;
-            true
+        let (next_creds, next_methods) = tokio::join!(
+            crate::account_login::hermes::list_credentials(&self.home_dir),
+            crate::account_login::hermes::discover_login_methods(&self.home_dir),
+        );
+        let mut changed = false;
+        {
+            let mut guard = self.detected_hermes.write().await;
+            if *guard != next_creds {
+                *guard = next_creds;
+                changed = true;
+            }
         }
+        if let Ok(mut guard) = self.detected_hermes_login_methods.write()
+            && *guard != next_methods
+        {
+            *guard = next_methods;
+            changed = true;
+        }
+        changed
     }
 
     /// Return cached `(email, principal_hash)` for the host's default CLI login of `provider`.
@@ -511,11 +553,12 @@ impl AccountSlotsManager {
         *self.last_default_scan_at.write().await = Some(Instant::now());
 
         let agy_exe = self.antigravity_exe();
-        let (agy_res, codex_res, claude_res, hermes_res) = tokio::join!(
+        let (agy_res, codex_res, claude_res, hermes_res, hermes_methods) = tokio::join!(
             probe_default_account_for(ProviderKind::Antigravity, agy_exe.as_deref()),
             probe_default_account_for(ProviderKind::Codex, None),
             probe_default_account_for(ProviderKind::ClaudeCode, None),
             crate::account_login::hermes::list_credentials(&self.home_dir),
+            crate::account_login::hermes::discover_login_methods(&self.home_dir),
         );
 
         let quotas = self.last_known_quotas.read().await.clone();
@@ -527,6 +570,12 @@ impl AccountSlotsManager {
                 *hermes_guard = hermes_res;
                 changed = true;
             }
+        }
+        if let Ok(mut methods_guard) = self.detected_hermes_login_methods.write()
+            && *methods_guard != hermes_methods
+        {
+            *methods_guard = hermes_methods;
+            changed = true;
         }
         {
             let mut map = self.detected_defaults.write().await;

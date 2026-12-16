@@ -382,7 +382,6 @@ pub struct DaemonRuntime {
     relay_task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     catalog_refresh_lock: AsyncMutex<()>,
     quota_refresh_lock: AsyncMutex<()>,
-    cli_harness_update_lock: AsyncMutex<()>,
     pub(crate) upgrade_lock: AsyncMutex<()>,
     /// Internal graceful-shutdown trigger fired by the authenticated loopback
     /// `POST /internal/shutdown` RPC (Windows has no `SIGTERM`; `schtasks /End` and
@@ -958,7 +957,6 @@ impl DaemonRuntime {
             relay_task: AsyncMutex::new(None),
             catalog_refresh_lock: AsyncMutex::new(()),
             quota_refresh_lock: AsyncMutex::new(()),
-            cli_harness_update_lock: AsyncMutex::new(()),
             upgrade_lock: AsyncMutex::new(()),
             graceful_shutdown: crate::server::GracefulShutdownTrigger::default(),
         }))
@@ -1088,6 +1086,12 @@ impl DaemonRuntime {
                 "Login shell environment snapshot warmed"
             );
             let _ = rt_warm.get_or_probe_provider_catalogs(false).await;
+            if rt_warm.account_slots.refresh_detected_accounts(false).await {
+                let _ = rt_warm
+                    .orchestrator
+                    .broadcast_tx
+                    .send(crate::manager::DaemonBroadcast::AccountSlotsUpdated);
+            }
         });
 
         // 6. Refresh installed bundled orchestration skills if previously enabled
@@ -1357,15 +1361,19 @@ impl DaemonRuntime {
         include_acp: bool,
         refresh_models: bool,
     ) -> orbit_protocol::CliHarnessUpdateReport {
-        let _guard = self.cli_harness_update_lock.lock().await;
         let mut report =
             orbit_providers::update_cli_harnesses(&self.home_dir, &harness_ids, include_acp).await;
 
         if refresh_models {
-            // Invalidate in-memory + disk caches and re-probe live models across all harnesses.
-            *self.provider_catalogs.write().await = None;
-            *self.provider_catalogs_auth_fingerprints.write().await = None;
-            let _ = self.get_or_probe_provider_catalogs(true).await;
+            // Only re-probe all native CLI model catalogs when native harnesses were included in
+            // this run; single-ACP updates (e.g. Hermes) only refresh that ACP agent + credentials.
+            let should_refresh_native =
+                harness_ids.is_empty() || report.results.iter().any(|item| item.provider.is_some());
+            if should_refresh_native {
+                *self.provider_catalogs.write().await = None;
+                *self.provider_catalogs_auth_fingerprints.write().await = None;
+                let _ = self.get_or_probe_provider_catalogs(true).await;
+            }
 
             // Refresh live ACP agent models for any ACP registry agent updated in this run.
             for item in &report.results {

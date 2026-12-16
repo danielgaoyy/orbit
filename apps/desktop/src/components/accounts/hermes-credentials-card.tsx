@@ -1,8 +1,9 @@
-import { memo } from "react";
-import { Check, KeyRound, LogIn, Plus, Trash2 } from "lucide-react";
+import { memo, useMemo, useState } from "react";
+import { Check, KeyRound, LogIn, Plus, Search, Trash2 } from "lucide-react";
 import { SettingCard, SettingGroup } from "@/components/settings/settings-primitives";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -21,16 +22,47 @@ import {
   type HermesLoginMethod,
 } from "./hermes-models";
 
-const OAUTH_LOGINS = HERMES_LOGINS.filter((m) => !m.key);
-const API_KEY_LOGINS = HERMES_LOGINS.filter((m) => m.key);
+function partitionMethods(
+  methods: readonly HermesLoginMethod[],
+  query: string,
+): {
+  oauth: HermesLoginMethod[];
+  custom: HermesLoginMethod[];
+  apiKey: HermesLoginMethod[];
+} {
+  const q = query.trim().toLowerCase();
+  const filtered = q
+    ? methods.filter((m) => {
+        const kindTag = m.key ? "api key" : "oauth";
+        return (
+          m.name.toLowerCase().includes(q) ||
+          m.shortName.toLowerCase().includes(q) ||
+          m.id.toLowerCase().includes(q) ||
+          (m.requiresPlugin ?? "").toLowerCase().includes(q) ||
+          kindTag.includes(q)
+        );
+      })
+    : methods;
+  const oauth: HermesLoginMethod[] = [];
+  const custom: HermesLoginMethod[] = [];
+  const apiKey: HermesLoginMethod[] = [];
+  for (const m of filtered) {
+    if (!m.key) oauth.push(m);
+    else if (m.isCustom) custom.push(m);
+    else apiKey.push(m);
+  }
+  return { oauth, custom, apiKey };
+}
 
 export const HermesAddLoginMenu = memo(function HermesAddLoginMenu({
+  loginMethods = HERMES_LOGINS,
   onSelectMethod,
   disabled,
   size = "sm",
   variant = "outline",
   label,
 }: {
+  loginMethods?: readonly HermesLoginMethod[];
   onSelectMethod: (method: HermesLoginMethod) => void;
   disabled?: boolean;
   size?: "xs" | "sm";
@@ -38,8 +70,17 @@ export const HermesAddLoginMenu = memo(function HermesAddLoginMenu({
   label?: string;
 }) {
   const { t } = useI18n();
+  const [query, setQuery] = useState("");
+  const effectiveMethods = loginMethods.length > 0 ? loginMethods : HERMES_LOGINS;
+  const { oauth, custom, apiKey } = useMemo(
+    () => partitionMethods(effectiveMethods, query),
+    [effectiveMethods, query],
+  );
+  const hasAny = oauth.length > 0 || custom.length > 0 || apiKey.length > 0;
+  const showSearch = effectiveMethods.length > 8;
+
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={(open) => { if (!open) setQuery(""); }}>
       <DropdownMenuTrigger asChild>
         <Button
           type="button"
@@ -52,34 +93,100 @@ export const HermesAddLoginMenu = memo(function HermesAddLoginMenu({
           {label ?? t("usage.hermesSignInButton")}
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="min-w-[216px]">
-        <DropdownMenuLabel>OAuth</DropdownMenuLabel>
-        {OAUTH_LOGINS.map((method) => (
-          <DropdownMenuItem
-            key={method.id}
-            data-hermes-login-method={method.id}
-            onSelect={() => onSelectMethod(method)}
-          >
-            <span className="truncate">{method.name}</span>
-            <Badge variant="secondary" className="text-[10px]">
-              OAuth
-            </Badge>
-          </DropdownMenuItem>
-        ))}
-        <DropdownMenuSeparator />
-        <DropdownMenuLabel>API Key</DropdownMenuLabel>
-        {API_KEY_LOGINS.map((method) => (
-          <DropdownMenuItem
-            key={method.id}
-            data-hermes-login-method={method.id}
-            onSelect={() => onSelectMethod(method)}
-          >
-            <span className="truncate">{method.name}</span>
-            <Badge variant="outline" className="text-[10px]">
-              API Key
-            </Badge>
-          </DropdownMenuItem>
-        ))}
+      <DropdownMenuContent align="end" className="w-[272px] p-1">
+        {showSearch && (
+          <div className="px-1.5 pt-1 pb-1.5">
+            <div className="bg-surface-recessed border-border-subtle flex h-[28px] items-center gap-1.5 rounded-[7px] border px-2">
+              <Search className="text-ink-faint size-3 shrink-0" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                placeholder={t("usage.hermesSearchProviders")}
+                className="text-ink-primary placeholder:text-ink-faint min-w-0 flex-1 bg-transparent text-[12px] outline-none"
+              />
+            </div>
+          </div>
+        )}
+        <ScrollArea className="max-h-[320px]" viewportClassName="max-h-[320px]">
+          {!hasAny ? (
+            <div className="text-ink-muted px-2.5 py-3 text-center text-[12px]">
+              {t("usage.hermesNoMatchingProviders")}
+            </div>
+          ) : (
+            <>
+              {oauth.length > 0 && (
+                <>
+                  <DropdownMenuLabel>OAuth</DropdownMenuLabel>
+                  {oauth.map((method) => (
+                    <DropdownMenuItem
+                      key={`${method.id}:oauth`}
+                      data-hermes-login-method={method.id}
+                      onSelect={() => onSelectMethod(method)}
+                    >
+                      <span className="min-w-0 flex-1 truncate">{method.name}</span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        {method.requiresPlugin && (
+                          <Badge variant="outline" className="text-[10px]">
+                            {t("usage.hermesPluginAutoInstall")}
+                          </Badge>
+                        )}
+                        <Badge variant="secondary" className="text-[10px]">
+                          OAuth
+                        </Badge>
+                      </span>
+                    </DropdownMenuItem>
+                  ))}
+                </>
+              )}
+              {custom.length > 0 && (
+                <>
+                  {oauth.length > 0 && <DropdownMenuSeparator />}
+                  <DropdownMenuLabel>{t("usage.hermesCustomEndpoints")}</DropdownMenuLabel>
+                  {custom.map((method) => (
+                    <DropdownMenuItem
+                      key={`${method.id}:custom`}
+                      data-hermes-login-method={method.id}
+                      onSelect={() => onSelectMethod(method)}
+                    >
+                      <span className="min-w-0 flex-1 truncate">{method.name}</span>
+                      <Badge variant="outline" className="shrink-0 text-[10px]">
+                        API Key
+                      </Badge>
+                    </DropdownMenuItem>
+                  ))}
+                </>
+              )}
+              {apiKey.length > 0 && (
+                <>
+                  {(oauth.length > 0 || custom.length > 0) && <DropdownMenuSeparator />}
+                  <DropdownMenuLabel>API Key</DropdownMenuLabel>
+                  {apiKey.map((method) => (
+                    <DropdownMenuItem
+                      key={`${method.id}:key`}
+                      data-hermes-login-method={method.id}
+                      onSelect={() => onSelectMethod(method)}
+                    >
+                      <span className="min-w-0 flex-1 truncate">{method.name}</span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        {method.requiresPlugin && (
+                          <Badge variant="outline" className="text-[10px]">
+                            {t("usage.hermesPluginAutoInstall")}
+                          </Badge>
+                        )}
+                        <Badge variant="outline" className="text-[10px]">
+                          API Key
+                        </Badge>
+                      </span>
+                    </DropdownMenuItem>
+                  ))}
+                </>
+              )}
+            </>
+          )}
+        </ScrollArea>
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -87,6 +194,7 @@ export const HermesAddLoginMenu = memo(function HermesAddLoginMenu({
 
 export const HermesCredentialsSection = memo(function HermesCredentialsSection({
   slots,
+  loginMethods = HERMES_LOGINS,
   allowLogin,
   busy,
   onSelectLoginMethod,
@@ -94,6 +202,7 @@ export const HermesCredentialsSection = memo(function HermesCredentialsSection({
   onRemove,
 }: {
   slots: readonly ProviderAccountSlot[];
+  loginMethods?: readonly HermesLoginMethod[];
   allowLogin: boolean;
   busy: boolean;
   onSelectLoginMethod: (method: HermesLoginMethod) => void;
@@ -101,7 +210,11 @@ export const HermesCredentialsSection = memo(function HermesCredentialsSection({
   onRemove: (slotId: string) => void;
 }) {
   const { t } = useI18n();
-  const groups = groupHermesCredentialsByPool(slots);
+  const effectiveMethods = loginMethods.length > 0 ? loginMethods : HERMES_LOGINS;
+  const groups = useMemo(
+    () => groupHermesCredentialsByPool(slots, effectiveMethods),
+    [slots, effectiveMethods],
+  );
 
   return (
     <SettingGroup
@@ -110,6 +223,7 @@ export const HermesCredentialsSection = memo(function HermesCredentialsSection({
       action={
         allowLogin ? (
           <HermesAddLoginMenu
+            loginMethods={effectiveMethods}
             size="sm"
             variant="default"
             disabled={busy}
@@ -222,6 +336,7 @@ export const HermesCredentialsSection = memo(function HermesCredentialsSection({
 
 export const HermesAccountsInlinePanel = memo(function HermesAccountsInlinePanel({
   slots,
+  loginMethods = HERMES_LOGINS,
   allowLogin,
   busy,
   onSelectLoginMethod,
@@ -230,6 +345,7 @@ export const HermesAccountsInlinePanel = memo(function HermesAccountsInlinePanel
   onManageInSettings,
 }: {
   slots: readonly ProviderAccountSlot[];
+  loginMethods?: readonly HermesLoginMethod[];
   allowLogin: boolean;
   busy: boolean;
   onSelectLoginMethod: (method: HermesLoginMethod) => void;
@@ -238,7 +354,44 @@ export const HermesAccountsInlinePanel = memo(function HermesAccountsInlinePanel
   onManageInSettings?: () => void;
 }) {
   const { t } = useI18n();
-  const groups = groupHermesCredentialsByPool(slots);
+  const [query, setQuery] = useState("");
+  const effectiveMethods = loginMethods.length > 0 ? loginMethods : HERMES_LOGINS;
+  const groups = useMemo(
+    () => groupHermesCredentialsByPool(slots, effectiveMethods),
+    [slots, effectiveMethods],
+  );
+  const { oauth, custom, apiKey } = useMemo(
+    () => partitionMethods(effectiveMethods, query),
+    [effectiveMethods, query],
+  );
+  const hasAnyMethod = oauth.length > 0 || custom.length > 0 || apiKey.length > 0;
+  const showSearch = effectiveMethods.length > 8;
+
+  const renderInlineMethodRow = (method: HermesLoginMethod) => (
+    <button
+      key={`${method.id}:${method.key ? "key" : "oauth"}`}
+      type="button"
+      disabled={busy}
+      data-hermes-inline-add={method.id}
+      data-hermes-inline-kind={method.key ? "api_key" : "oauth"}
+      title={method.id}
+      onClick={() => onSelectLoginMethod(method)}
+      className="text-ink-secondary hover:bg-accent/70 hover:text-ink-primary flex h-[27px] w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-1.5 text-left text-[12.5px] transition-colors disabled:opacity-50"
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <Plus className="text-ink-muted size-3 shrink-0" />
+        <span className="truncate">{method.name}</span>
+      </span>
+      <span className="flex shrink-0 items-center gap-1.5 text-[10.5px]">
+        {method.requiresPlugin && (
+          <span className="text-ink-muted bg-surface-recessed rounded px-1 py-0.25 text-[10px]">
+            {t("usage.hermesPluginAutoInstall")}
+          </span>
+        )}
+        <span className="text-ink-faint">{method.key ? "API Key" : "OAuth"}</span>
+      </span>
+    </button>
+  );
 
   return (
     <div className="flex flex-col gap-2 px-1 py-0.5" data-hermes-accounts-panel="true">
@@ -318,28 +471,53 @@ export const HermesAccountsInlinePanel = memo(function HermesAccountsInlinePanel
       )}
 
       {allowLogin && (
-        <div className="border-border-subtle flex flex-col gap-0.5 border-t pt-1.5">
-          <div className="text-ink-muted px-1.5 pb-0.5 text-[10.5px] font-medium">
+        <div className="border-border-subtle flex flex-col gap-1 border-t pt-1.5">
+          <div className="text-ink-muted px-1.5 text-[10.5px] font-medium">
             {t("settings.hermesAdd")}
           </div>
-          {HERMES_LOGINS.map((method) => (
-            <button
-              key={method.id}
-              type="button"
-              disabled={busy}
-              data-hermes-inline-add={method.id}
-              onClick={() => onSelectLoginMethod(method)}
-              className="text-ink-secondary hover:bg-accent/70 hover:text-ink-primary flex h-[27px] w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-1.5 text-left text-[12.5px] transition-colors disabled:opacity-50"
-            >
-              <span className="flex min-w-0 items-center gap-1.5">
-                <Plus className="text-ink-muted size-3 shrink-0" />
-                <span className="truncate">{method.name}</span>
-              </span>
-              <span className="text-ink-faint shrink-0 text-[10.5px]">
-                {method.key ? "API Key" : "OAuth"}
-              </span>
-            </button>
-          ))}
+          {showSearch && (
+            <div className="px-0.5">
+              <div className="bg-surface-recessed border-border-subtle flex h-[27px] items-center gap-1.5 rounded-[7px] border px-2">
+                <Search className="text-ink-faint size-3 shrink-0" />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t("usage.hermesSearchProviders")}
+                  className="text-ink-primary placeholder:text-ink-faint min-w-0 flex-1 bg-transparent text-[12px] outline-none"
+                />
+              </div>
+            </div>
+          )}
+          <ScrollArea className="max-h-[210px]" viewportClassName="max-h-[210px] flex flex-col gap-0.5 pr-1">
+            {!hasAnyMethod ? (
+              <div className="text-ink-muted px-2 py-2 text-center text-[11.5px]">
+                {t("usage.hermesNoMatchingProviders")}
+              </div>
+            ) : (
+              <>
+                {oauth.map(renderInlineMethodRow)}
+                {custom.length > 0 && (
+                  <>
+                    {oauth.length > 0 && (
+                      <div className="text-ink-faint px-1.5 pt-1 text-[10px] font-medium">
+                        {t("usage.hermesCustomEndpoints")}
+                      </div>
+                    )}
+                    {custom.map(renderInlineMethodRow)}
+                  </>
+                )}
+                {apiKey.length > 0 && (
+                  <>
+                    {(oauth.length > 0 || custom.length > 0) && (
+                      <div className="bg-border-subtle/70 my-1 h-px" />
+                    )}
+                    {apiKey.map(renderInlineMethodRow)}
+                  </>
+                )}
+              </>
+            )}
+          </ScrollArea>
         </div>
       )}
 

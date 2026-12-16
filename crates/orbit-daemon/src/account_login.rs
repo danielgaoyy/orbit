@@ -39,6 +39,9 @@ struct ActiveLoginHandle {
     cleanup_slot_on_abort: bool,
     provider: ProviderKind,
     slot_id: String,
+    isolation_kind: AccountIsolationKind,
+    remote_mode: bool,
+    loopback_callback: Option<hermes::LoopbackCallbackTarget>,
 }
 
 pub struct AccountLoginManager {
@@ -149,46 +152,90 @@ impl AccountLoginManager {
             remote_mode,
         )?;
 
-        let login_command = if provider == ProviderKind::Acp {
-            hermes::command(&self.home_dir, &target_slot_id, target_isolation)
+        let (program, args, env_overrides, initial_needs_code, pipe_stdin) = if provider
+            == ProviderKind::Acp
+        {
+            let cached = slots_mgr.hermes_login_methods();
+            let mut launch = match hermes::prepare_login(
+                &self.home_dir,
+                &target_slot_id,
+                target_isolation,
+                &cached,
+            )
+            .await
+            {
+                Ok(plan) => plan,
+                Err(err) => {
+                    if created_fresh_slot {
+                        let _ = slots_mgr.delete_slot(provider, &target_slot_id).await;
+                        let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(plugin_id) = launch.requires_plugin.take() {
+                if let Err(err) = hermes::install_official_plugin(&self.home_dir, &plugin_id).await
+                {
+                    if created_fresh_slot {
+                        let _ = slots_mgr.delete_slot(provider, &target_slot_id).await;
+                        let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+                    }
+                    return Err(err);
+                }
+                // Refresh Hermes catalog so the newly installed official plugin is active.
+                let _ = slots_mgr.refresh_hermes_credentials().await;
+                let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+                let fresh_cached = slots_mgr.hermes_login_methods();
+                launch = hermes::prepare_login(
+                    &self.home_dir,
+                    &target_slot_id,
+                    target_isolation,
+                    &fresh_cached,
+                )
+                .await?;
+            }
+            (
+                launch.program,
+                launch.args,
+                launch.env_overrides,
+                launch.initial_needs_code,
+                launch.pipe_stdin,
+            )
         } else {
-            build_login_command(
+            match build_login_command(
                 &slots_mgr,
                 provider,
                 &target_slot_id,
                 target_isolation,
                 remote_mode,
                 agy_override.as_deref(),
-            )
-        };
-        let (program, args, env_overrides, initial_needs_code) = match login_command {
-            Ok(spec) => spec,
-            Err(err) => {
-                if created_fresh_slot {
-                    let _ = slots_mgr.delete_slot(provider, &target_slot_id).await;
-                    let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+            ) {
+                Ok((p, a, e, needs_code)) => (p, a, e, needs_code, true),
+                Err(err) => {
+                    if created_fresh_slot {
+                        let _ = slots_mgr.delete_slot(provider, &target_slot_id).await;
+                        let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
         };
 
         let session_id = format!("alogin_{}", Uuid::new_v4().simple());
         let shim_dir = if provider == ProviderKind::Acp {
-            None // Hermes uses --no-browser and device authorization on both local and remote hosts.
+            None // Hermes uses --no-browser and prints OAuth URLs/codes directly to stdout.
         } else {
             create_browser_interceptor_dir(&self.home_dir, &session_id)?
         };
 
         let mut cmd = crate::platform::headless_tokio_command(&program);
         let hermes_key = provider == ProviderKind::Acp && initial_needs_code;
-        // EOF allows Hermes to reuse a shared Nous login if already configured.
-        let device_login = provider == ProviderKind::Acp && !hermes_key;
         cmd.args(&args)
             .env("NO_COLOR", "1")
-            .stdin(if device_login {
-                std::process::Stdio::null()
-            } else {
+            .stdin(if pipe_stdin {
                 std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
             })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -271,11 +318,14 @@ impl AccountLoginManager {
                 session_id.clone(),
                 ActiveLoginHandle {
                     session: initial_session.clone(),
-                    stdin_tx: (!device_login).then_some(stdin_tx),
+                    stdin_tx: pipe_stdin.then_some(stdin_tx),
                     cancel_tx: Some(cancel_tx),
                     cleanup_slot_on_abort: created_fresh_slot,
                     provider,
                     slot_id: target_slot_id.clone(),
+                    isolation_kind: target_isolation,
+                    remote_mode,
+                    loopback_callback: None,
                 },
             );
         }
@@ -509,21 +559,70 @@ impl AccountLoginManager {
         if trimmed.is_empty() {
             anyhow::bail!("authorization code cannot be empty");
         }
+        if trimmed.len() > 8192 || trimmed.contains(char::is_control) {
+            anyhow::bail!("Invalid submission");
+        }
+
+        // Check if this session is waiting for a remote loopback OAuth callback URL relay.
+        let loopback_relay = {
+            let map = self.active.read().await;
+            let handle = map
+                .get(session_id)
+                .ok_or_else(|| anyhow::anyhow!("login session `{session_id}` not found"))?;
+            handle.loopback_callback.clone()
+        };
+        if let Some(target) = loopback_relay
+            && trimmed.starts_with("http://")
+        {
+            let local_url = hermes::validate_loopback_callback_submission(&target, trimmed)?;
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| {
+                    anyhow::anyhow!("Failed to initialize loopback callback client: {e}")
+                })?;
+            let resp = client
+                .get(&local_url)
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to deliver local OAuth callback: {e}"))?;
+            if resp.status().is_server_error() {
+                anyhow::bail!(
+                    "Local OAuth callback endpoint returned HTTP {}",
+                    resp.status()
+                );
+            }
+            let updated = update_session(&self.active, session_id, |s| {
+                s.needs_code_input = false;
+                s.detail = Some("Callback received. Completing sign-in…".to_string());
+            })
+            .await
+            .ok_or_else(|| anyhow::anyhow!("login session `{session_id}` not found"))?;
+            return Ok(updated);
+        }
+
         let (tx, sess) = {
             let mut map = self.active.write().await;
             let handle = map
                 .get_mut(session_id)
                 .ok_or_else(|| anyhow::anyhow!("login session `{session_id}` not found"))?;
             let tx = if handle.provider == ProviderKind::Acp {
-                if handle.session.status != AccountLoginSessionStatus::Starting
-                    || !handle.session.needs_code_input
-                    || trimmed.len() > 8192
-                    || trimmed.contains(char::is_control)
-                {
+                let valid_status = matches!(
+                    handle.session.status,
+                    AccountLoginSessionStatus::Starting
+                        | AccountLoginSessionStatus::WaitingForBrowser
+                );
+                if !valid_status || !handle.session.needs_code_input {
                     anyhow::bail!("Invalid Hermes key submission");
                 }
                 handle.session.needs_code_input = false;
-                handle.stdin_tx.take()
+                if handle.isolation_kind == AccountIsolationKind::ApiKey {
+                    handle.stdin_tx.take()
+                } else {
+                    handle.stdin_tx.clone()
+                }
             } else {
                 handle.stdin_tx.clone()
             };
@@ -752,9 +851,17 @@ async fn apply_login_output_line(
 
     let mut map = active.write().await;
     let handle = map.get_mut(session_id)?;
-    let (url, device_code, asks_code) = if handle.provider == ProviderKind::Acp {
-        let (url, code) = hermes::browser_step(&handle.slot_id, trimmed);
-        (url, code, false)
+    let (url, device_code, asks_code, loopback_cb) = if handle.provider == ProviderKind::Acp {
+        let parsed = hermes::parse_output_line(handle.isolation_kind, trimmed);
+        if let Some(err) = parsed.safe_error {
+            *last_error_line = Some(err);
+        }
+        (
+            parsed.auth_url,
+            parsed.device_code,
+            parsed.asks_code_input,
+            parsed.loopback_callback,
+        )
     } else {
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("error:") || lower.contains("failed to") {
@@ -766,9 +873,19 @@ async fn apply_login_output_line(
             lower.contains("paste the authorization code")
                 || lower.contains("enter the code")
                 || lower.contains("authorization code"),
+            None,
         )
     };
-    if url.is_none() && device_code.is_none() && !asks_code {
+    if let Some(cb) = loopback_cb
+        && handle.loopback_callback.is_none()
+    {
+        handle.loopback_callback = Some(cb);
+    }
+    let needs_remote_loopback_paste = handle.provider == ProviderKind::Acp
+        && handle.remote_mode
+        && handle.loopback_callback.is_some();
+    let effective_asks_code = asks_code || needs_remote_loopback_paste;
+    if url.is_none() && device_code.is_none() && !effective_asks_code {
         return None;
     }
 
@@ -778,8 +895,12 @@ async fn apply_login_output_line(
     {
         handle.session.auth_url = Some(u);
         handle.session.status = AccountLoginSessionStatus::WaitingForBrowser;
-        handle.session.detail =
-            Some("Browser sign-in page ready. Complete authorization in your browser.".to_string());
+        handle.session.detail = Some(if needs_remote_loopback_paste {
+            "Complete sign-in in your browser, then paste the redirected localhost callback URL below."
+                .to_string()
+        } else {
+            "Browser sign-in page ready. Complete authorization in your browser.".to_string()
+        });
         changed = true;
     }
     if let Some(dc) = device_code
@@ -789,9 +910,15 @@ async fn apply_login_output_line(
         handle.session.status = AccountLoginSessionStatus::WaitingForBrowser;
         changed = true;
     }
-    if asks_code && !handle.session.needs_code_input {
+    if effective_asks_code && !handle.session.needs_code_input {
         handle.session.needs_code_input = true;
         handle.session.status = AccountLoginSessionStatus::WaitingForBrowser;
+        if needs_remote_loopback_paste {
+            handle.session.detail = Some(
+                "Complete sign-in in your browser, then paste the redirected localhost callback URL below."
+                    .to_string(),
+            );
+        }
         changed = true;
     }
     if changed {

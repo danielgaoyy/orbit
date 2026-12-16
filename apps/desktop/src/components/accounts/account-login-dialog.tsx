@@ -317,7 +317,9 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
                     {t("accounts.loginStepBrowserTitle")}
                   </div>
                   <p className="text-ink-secondary mt-1 text-[12px] leading-[1.45] text-pretty">
-                    {t(hermesProvider ? "accounts.loginWaiting" : "accounts.loginStepBrowserTip")}
+                    {hermesProvider && liveSession?.needs_code_input && liveSession.detail
+                      ? liveSession.detail
+                      : t(hermesProvider ? "accounts.loginWaiting" : "accounts.loginStepBrowserTip")}
                   </p>
                 </div>
               </div>

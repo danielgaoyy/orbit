@@ -316,51 +316,134 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
 
   const handleUpdateHarnesses = useCallback(async (harnessIds: string[]) => {
     const isAll = harnessIds.length === 0;
-    if (isAll ? updatingAllClis : harnessIds.some((id) => updatingCliIds[id])) return;
+    const targetIds = isAll
+      ? cliHarnesses.filter((h) => h.installed && h.can_update).map((h) => h.harness_id)
+      : harnessIds;
+    if (targetIds.length === 0) return;
+    if (isAll ? updatingAllClis : targetIds.some((id) => updatingCliIds[id])) return;
     const reqHost = hostId;
-    if (isAll) {
-      setUpdatingAllClis(true);
-    } else {
-      setUpdatingCliIds((prev) => {
-        const next = { ...prev };
-        for (const id of harnessIds) next[id] = true;
-        return next;
-      });
-    }
+    if (isAll) setUpdatingAllClis(true);
+    setUpdatingCliIds((prev) => {
+      const next = { ...prev };
+      for (const id of targetIds) next[id] = true;
+      return next;
+    });
     try {
-      const report = await orbitIpc.updateCliHarnesses(reqHost, {
-        harnessIds,
-        includeAcp: isAll,
-        refreshModels: true,
-      });
-      if (!mountedRef.current || activeHostRef.current !== reqHost) return;
-      setCliUpdateResults((prev) => {
-        const next = { ...prev };
-        for (const r of report.results) {
-          next[r.harness_id] = r;
-        }
-        return next;
-      });
-      if (report.failed_count > 0) {
-        orbitActions.showToast(
-          t("settings.agentCliUpdateSummaryWithFailures", {
-            upgraded: report.upgraded_count,
-            upToDate: report.up_to_date_count,
-            failed: report.failed_count,
+      let upgradedCount = 0;
+      let upToDateCount = 0;
+      let failedCount = 0;
+      let modelsRefreshed = false;
+
+      if (targetIds.length === 1) {
+        const singleId = targetIds[0];
+        const report = await orbitIpc.updateCliHarnesses(reqHost, {
+          harnessIds: [singleId],
+          includeAcp: false,
+          refreshModels: true,
+        });
+        if (!mountedRef.current || activeHostRef.current !== reqHost) return;
+        setCliUpdateResults((prev) => {
+          const next = { ...prev };
+          for (const r of report.results) next[r.harness_id] = r;
+          return next;
+        });
+        upgradedCount = report.upgraded_count;
+        upToDateCount = report.up_to_date_count;
+        failedCount = report.failed_count;
+        modelsRefreshed = report.models_refreshed;
+      } else {
+        // Dispatch each installed CLI concurrently so every row updates live the instant it
+        // finishes (package managers still serialize safely inside orbit-providers).
+        let anyNativeSucceeded = false;
+        let anyAcpSucceeded = false;
+        await Promise.all(
+          targetIds.map(async (id) => {
+            try {
+              const report = await orbitIpc.updateCliHarnesses(reqHost, {
+                harnessIds: [id],
+                includeAcp: false,
+                refreshModels: false,
+              });
+              if (!mountedRef.current || activeHostRef.current !== reqHost) return;
+              setCliUpdateResults((prev) => {
+                const next = { ...prev };
+                for (const r of report.results) next[r.harness_id] = r;
+                return next;
+              });
+              upgradedCount += report.upgraded_count;
+              upToDateCount += report.up_to_date_count;
+              failedCount += report.failed_count;
+              for (const r of report.results) {
+                if (r.status === "upgraded" || r.status === "already_up_to_date") {
+                  if (r.provider) anyNativeSucceeded = true;
+                  else if (r.acp_agent_id) anyAcpSucceeded = true;
+                }
+              }
+            } catch (err) {
+              failedCount += 1;
+              if (!mountedRef.current || activeHostRef.current !== reqHost) return;
+              setCliUpdateResults((prev) => ({
+                ...prev,
+                [id]: {
+                  harness_id: id,
+                  provider: null,
+                  acp_agent_id: id.startsWith("acp:") ? id.slice(4) : null,
+                  display_name: id,
+                  status: "failed",
+                  previous_version: null,
+                  new_version: null,
+                  command_preview: null,
+                  summary: null,
+                  error: String(err),
+                  duration_ms: 0,
+                },
+              }));
+            } finally {
+              if (mountedRef.current && activeHostRef.current === reqHost) {
+                setUpdatingCliIds((prev) => {
+                  const next = { ...prev };
+                  delete next[id];
+                  return next;
+                });
+              }
+            }
           }),
         );
-      } else if (report.models_refreshed) {
+        if (!mountedRef.current || activeHostRef.current !== reqHost) return;
+        if (anyNativeSucceeded || anyAcpSucceeded) {
+          await Promise.all([
+            anyNativeSucceeded
+              ? orbitIpc.refreshProviderModelsNow(reqHost, true).catch(() => null)
+              : Promise.resolve(null),
+            anyAcpSucceeded
+              ? orbitIpc.listAccountSlots(reqHost).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          modelsRefreshed = true;
+        }
+      }
+
+      if (!mountedRef.current || activeHostRef.current !== reqHost) return;
+      if (failedCount > 0) {
+        orbitActions.showToast(
+          t("settings.agentCliUpdateSummaryWithFailures", {
+            upgraded: upgradedCount,
+            upToDate: upToDateCount,
+            failed: failedCount,
+          }),
+        );
+      } else if (modelsRefreshed) {
         orbitActions.showToast(
           t("settings.agentCliUpdateAndModelsRefreshed", {
-            upgraded: report.upgraded_count,
-            upToDate: report.up_to_date_count,
+            upgraded: upgradedCount,
+            upToDate: upToDateCount,
           }),
         );
       } else {
         orbitActions.showToast(
           t("settings.agentCliUpdateSummary", {
-            upgraded: report.upgraded_count,
-            upToDate: report.up_to_date_count,
+            upgraded: upgradedCount,
+            upToDate: upToDateCount,
           }),
         );
       }
@@ -377,18 +460,15 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
       }
     } finally {
       if (mountedRef.current && activeHostRef.current === reqHost) {
-        if (isAll) {
-          setUpdatingAllClis(false);
-        } else {
-          setUpdatingCliIds((prev) => {
-            const next = { ...prev };
-            for (const id of harnessIds) delete next[id];
-            return next;
-          });
-        }
+        if (isAll) setUpdatingAllClis(false);
+        setUpdatingCliIds((prev) => {
+          const next = { ...prev };
+          for (const id of targetIds) delete next[id];
+          return next;
+        });
       }
     }
-  }, [hostId, setCliHarnesses, setRoutingSnap, t, updatingAllClis, updatingCliIds]);
+  }, [cliHarnesses, hostId, setCliHarnesses, setRoutingSnap, t, updatingAllClis, updatingCliIds]);
 
   const handlePullRecommendedRouting = useCallback(async (resetCustomOverrides: boolean) => {
     if (pullingRecommended || routingBusy) return;
@@ -496,8 +576,14 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
             const harness = provider.id === "acp" ? hermes : cliHarnessByProvider.get(provider.id);
             const harnessId = harness?.harness_id ?? provider.id;
             const isInstalled = available.includes(provider.id) || Boolean(harness?.installed);
-            const rowUpdating = updatingAllClis || Boolean(updatingCliIds[harnessId]);
+            const rowUpdating = Boolean(updatingCliIds[harnessId]);
             const outcome = cliUpdateResults[harnessId];
+            const elapsedTag =
+              outcome && outcome.duration_ms > 0
+                ? outcome.duration_ms < 1000
+                  ? `${outcome.duration_ms}ms`
+                  : `${(outcome.duration_ms / 1000).toFixed(1)}s`
+                : null;
             const versionTag = harness?.installed_version ? `v${harness.installed_version}` : null;
             const description =
               outcome?.status === "failed" && outcome.error
@@ -520,14 +606,16 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                   {outcome.new_version
                     ? `→ v${outcome.new_version}`
                     : t("settings.agentCliUpgraded")}
+                  {elapsedTag ? ` · ${elapsedTag}` : ""}
                 </Badge>
               ) : outcome?.status === "already_up_to_date" ? (
                 <Badge
                   variant="outline"
                   title={outcome.summary ?? undefined}
-                  className="text-ink-muted text-[11px]"
+                  className="text-ink-muted font-mono text-[11px] tabular-nums"
                 >
                   {t("settings.agentCliUpToDate")}
+                  {elapsedTag ? ` · ${elapsedTag}` : ""}
                 </Badge>
               ) : outcome?.status === "failed" ? (
                 <Button

@@ -9,10 +9,10 @@
 //!   without invoking an interactive shell (`sh -c`), with `Stdio::null()` stdin, non-interactive
 //!   environment flags, bounded output capture, and a hard wall-clock timeout.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use orbit_protocol::{
@@ -20,7 +20,7 @@ use orbit_protocol::{
     CliUpdateMethod, CliUpdateOutcomeStatus, ProviderKind,
 };
 use tokio::io::AsyncReadExt;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use crate::acp_registry::list_acp_agents;
 use crate::readiness::provider_hints;
@@ -30,10 +30,35 @@ use crate::{
 };
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const HERMES_CHECK_TIMEOUT: Duration = Duration::from_secs(65);
 const HARNESS_UPDATE_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_VERSION_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_UPDATE_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_VERSION_PROBES: usize = 6;
+const MAX_CONCURRENT_SELF_UPDATES: usize = 4;
+
+fn package_manager_lock(method: CliUpdateMethod) -> Option<&'static AsyncMutex<()>> {
+    static NPM_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    static BREW_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    static UV_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    match method {
+        CliUpdateMethod::Npm => Some(NPM_LOCK.get_or_init(|| AsyncMutex::new(()))),
+        CliUpdateMethod::Homebrew => Some(BREW_LOCK.get_or_init(|| AsyncMutex::new(()))),
+        CliUpdateMethod::UvTool => Some(UV_LOCK.get_or_init(|| AsyncMutex::new(()))),
+        CliUpdateMethod::SelfUpdate | CliUpdateMethod::Unsupported => None,
+    }
+}
+
+fn harness_target_lock(harness_id: &str) -> Arc<AsyncMutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(harness_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    )
+}
 
 /// Concrete, shell-free executable + arguments resolved server-side for updating a CLI harness.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -484,6 +509,26 @@ async fn read_capped_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap:
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+async fn read_capped_stream_into<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+    shared: Arc<AsyncMutex<Vec<u8>>>,
+) {
+    let mut chunk = [0u8; 1024];
+    let mut captured = 0usize;
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        if captured < cap {
+            let take = (cap - captured).min(n);
+            let mut guard = shared.lock().await;
+            guard.extend_from_slice(&chunk[..take]);
+            captured += take;
+        }
+    }
+}
+
 /// Run `<executable> --version` non-interactively with a strict timeout and bounded output capture.
 pub async fn probe_cli_version(executable: &Path) -> Option<String> {
     let launch = crate::resolve_executable_for_launch(executable);
@@ -495,37 +540,54 @@ pub async fn probe_cli_version(executable: &Path) -> Option<String> {
     crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
     cmd.env("NO_COLOR", "1");
     cmd.env("CI", "1");
+    cmd.env("PYTHONUNBUFFERED", "1");
 
     let mut child = cmd.spawn().ok()?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let stdout_buf = Arc::new(AsyncMutex::new(Vec::<u8>::new()));
+    let stderr_buf = Arc::new(AsyncMutex::new(Vec::<u8>::new()));
 
+    let out_shared = Arc::clone(&stdout_buf);
+    let err_shared = Arc::clone(&stderr_buf);
     let fut = async {
         let out_fut = async {
-            match stdout_pipe {
-                Some(r) => read_capped_stream(r, MAX_VERSION_OUTPUT_BYTES).await,
-                None => String::new(),
+            if let Some(r) = stdout_pipe {
+                read_capped_stream_into(r, MAX_VERSION_OUTPUT_BYTES, out_shared).await;
             }
         };
         let err_fut = async {
-            match stderr_pipe {
-                Some(r) => read_capped_stream(r, MAX_VERSION_OUTPUT_BYTES).await,
-                None => String::new(),
+            if let Some(r) = stderr_pipe {
+                read_capped_stream_into(r, MAX_VERSION_OUTPUT_BYTES, err_shared).await;
             }
         };
-        let (stdout, stderr, status) = tokio::join!(out_fut, err_fut, child.wait());
-        (stdout, stderr, status)
+        let (_, _, status) = tokio::join!(out_fut, err_fut, child.wait());
+        status
     };
 
-    let Ok((stdout, stderr, Ok(status))) = tokio::time::timeout(VERSION_PROBE_TIMEOUT, fut).await
-    else {
-        let _ = child.kill().await;
-        return None;
+    let status_opt = match tokio::time::timeout(VERSION_PROBE_TIMEOUT, fut).await {
+        Ok(Ok(status)) => Some(status),
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            None
+        }
     };
-    if !status.success() && stdout.trim().is_empty() {
-        return None;
+    let stdout = String::from_utf8_lossy(&stdout_buf.lock().await).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_buf.lock().await).into_owned();
+    if let Some(status) = status_opt {
+        if !status.success() && stdout.trim().is_empty() {
+            return None;
+        }
+        parse_cli_version_output(&stdout, &stderr)
+    } else if !stdout.trim().is_empty() {
+        // Some CLIs (e.g. Hermes `--version` on a cold update-check cache) print their version
+        // immediately and then block on a passive network check; recover the already-flushed
+        // version string instead of dropping it on timeout.
+        parse_cli_version_output(&stdout, "")
+    } else {
+        None
     }
-    parse_cli_version_output(&stdout, &stderr)
 }
 
 fn summarize_cli_output(stdout: &str, stderr: &str, max_len: usize) -> Option<String> {
@@ -553,6 +615,9 @@ fn output_indicates_up_to_date(stdout: &str, stderr: &str) -> bool {
     [
         "already up to date",
         "already up-to-date",
+        "up to date with the latest release",
+        "no newer release",
+        "already on the latest version",
         "is up to date",
         "is already the latest",
         "already at latest",
@@ -570,7 +635,16 @@ fn output_indicates_up_to_date(stdout: &str, stderr: &str) -> bool {
 /// Inspect all 13 native CLI harnesses and Hermes (optionally other installed ACP agents), probing
 /// current versions concurrently and resolving safe server-side update plans.
 pub async fn inspect_cli_harnesses(home_dir: &Path, include_acp: bool) -> Vec<CliHarnessStatus> {
+    inspect_cli_harnesses_filtered(home_dir, include_acp, None).await
+}
+
+async fn inspect_cli_harnesses_filtered(
+    home_dir: &Path,
+    include_acp: bool,
+    filter_ids: Option<&HashSet<String>>,
+) -> Vec<CliHarnessStatus> {
     let home_owned = home_dir.to_path_buf();
+    let filter_owned = filter_ids.cloned();
     let (native_entries, acp_entries): (
         Vec<(ProviderKind, Option<PathBuf>)>,
         Vec<AcpAgentAvailability>,
@@ -579,6 +653,11 @@ pub async fn inspect_cli_harnesses(home_dir: &Path, include_acp: bool) -> Vec<Cl
         let natives = ProviderKind::native_all()
             .iter()
             .copied()
+            .filter(|kind| {
+                filter_owned
+                    .as_ref()
+                    .is_none_or(|set| set.contains(kind.slug()))
+            })
             .map(|kind| (kind, find_provider_executable_in(kind, &search_dirs)))
             .collect();
         // Hermes uses ACP for the session, but ships its own CLI and updater. Keep
@@ -586,7 +665,12 @@ pub async fn inspect_cli_harnesses(home_dir: &Path, include_acp: bool) -> Vec<Cl
         let acps = list_acp_agents(&home_owned)
             .into_iter()
             .filter(|a| {
+                let harness_id = format!("acp:{}", a.spec.id);
+                let passes_filter = filter_owned
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&harness_id));
                 a.installed
+                    && passes_filter
                     && (include_acp || (a.spec.id == "hermes" && a.spec.command == "hermes"))
             })
             .collect();
@@ -708,17 +792,31 @@ fn normalize_requested_harness_id(raw: &str) -> String {
 }
 
 /// Execute one-click updates for the requested `harness_ids` (or all installed updatable harnesses
-/// when `harness_ids` is empty). Runs updates sequentially to avoid package-manager lock contention.
+/// when `harness_ids` is empty). Independent self-updating CLIs run concurrently while shared
+/// package managers (`npm`, `brew`, `uv`) serialize per manager to avoid lock contention.
 pub async fn update_cli_harnesses(
     home_dir: &Path,
     harness_ids: &[String],
     include_acp: bool,
 ) -> CliHarnessUpdateReport {
+    let normalized_filter: Option<HashSet<String>> = if harness_ids.is_empty() {
+        None
+    } else {
+        Some(
+            harness_ids
+                .iter()
+                .map(|id| normalize_requested_harness_id(id))
+                .filter(|id| !id.is_empty())
+                .collect(),
+        )
+    };
     let should_include_acp = include_acp
-        || harness_ids
-            .iter()
-            .any(|id| normalize_requested_harness_id(id).starts_with("acp:"));
-    let current = inspect_cli_harnesses(home_dir, should_include_acp).await;
+        || normalized_filter
+            .as_ref()
+            .is_some_and(|set| set.iter().any(|id| id.starts_with("acp:")));
+    let current =
+        inspect_cli_harnesses_filtered(home_dir, should_include_acp, normalized_filter.as_ref())
+            .await;
     let tool_finder = |name: &str| find_executable(name);
 
     let mut targets: Vec<CliHarnessStatus> = Vec::new();
@@ -756,25 +854,30 @@ pub async fn update_cli_harnesses(
         }
     }
 
-    let mut results = Vec::with_capacity(targets.len());
+    let mut ordered_results: Vec<(usize, CliHarnessUpdateItemResult)> =
+        Vec::with_capacity(targets.len());
+    let mut runnable: Vec<(usize, CliHarnessStatus, ResolvedUpdatePlan)> = Vec::new();
     let mut executed_plans: HashSet<(PathBuf, Vec<String>)> = HashSet::new();
 
-    for target in targets {
+    for (idx, target) in targets.into_iter().enumerate() {
         let started = Instant::now();
         if !target.installed {
-            results.push(CliHarnessUpdateItemResult {
-                harness_id: target.harness_id,
-                provider: target.provider,
-                acp_agent_id: target.acp_agent_id,
-                display_name: target.display_name,
-                status: CliUpdateOutcomeStatus::SkippedNotInstalled,
-                previous_version: None,
-                new_version: None,
-                command_preview: None,
-                summary: Some("Not installed on this host".into()),
-                error: None,
-                duration_ms: started.elapsed().as_millis() as u64,
-            });
+            ordered_results.push((
+                idx,
+                CliHarnessUpdateItemResult {
+                    harness_id: target.harness_id,
+                    provider: target.provider,
+                    acp_agent_id: target.acp_agent_id,
+                    display_name: target.display_name,
+                    status: CliUpdateOutcomeStatus::SkippedNotInstalled,
+                    previous_version: None,
+                    new_version: None,
+                    command_preview: None,
+                    summary: Some("Not installed on this host".into()),
+                    error: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                },
+            ));
             continue;
         }
 
@@ -795,19 +898,22 @@ pub async fn update_cli_harnesses(
         };
 
         let Some(plan) = plan else {
-            results.push(CliHarnessUpdateItemResult {
-                harness_id: target.harness_id,
-                provider: target.provider,
-                acp_agent_id: target.acp_agent_id,
-                display_name: target.display_name,
-                status: CliUpdateOutcomeStatus::Unsupported,
-                previous_version: target.installed_version,
-                new_version: None,
-                command_preview: None,
-                summary: Some("Automatic update is not supported for this installation".into()),
-                error: None,
-                duration_ms: started.elapsed().as_millis() as u64,
-            });
+            ordered_results.push((
+                idx,
+                CliHarnessUpdateItemResult {
+                    harness_id: target.harness_id,
+                    provider: target.provider,
+                    acp_agent_id: target.acp_agent_id,
+                    display_name: target.display_name,
+                    status: CliUpdateOutcomeStatus::Unsupported,
+                    previous_version: target.installed_version,
+                    new_version: None,
+                    command_preview: None,
+                    summary: Some("Automatic update is not supported for this installation".into()),
+                    error: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                },
+            ));
             continue;
         };
 
@@ -819,9 +925,40 @@ pub async fn update_cli_harnesses(
             continue;
         }
 
-        let item = execute_update_plan(&target, &plan).await;
-        results.push(item);
+        runnable.push((idx, target, plan));
     }
+
+    if runnable.len() <= 1 {
+        for (idx, target, plan) in runnable {
+            let item = execute_update_plan(&target, &plan).await;
+            ordered_results.push((idx, item));
+        }
+    } else {
+        let self_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SELF_UPDATES));
+        let mut join_set: tokio::task::JoinSet<(usize, CliHarnessUpdateItemResult)> =
+            tokio::task::JoinSet::new();
+        for (idx, target, plan) in runnable {
+            let sem = Arc::clone(&self_sem);
+            join_set.spawn(async move {
+                let _permit = if plan.method == CliUpdateMethod::SelfUpdate {
+                    sem.acquire().await.ok()
+                } else {
+                    None
+                };
+                let item = execute_update_plan(&target, &plan).await;
+                (idx, item)
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(pair) = joined {
+                ordered_results.push(pair);
+            }
+        }
+    }
+
+    ordered_results.sort_by_key(|(idx, _)| *idx);
+    let results: Vec<CliHarnessUpdateItemResult> =
+        ordered_results.into_iter().map(|(_, item)| item).collect();
 
     let upgraded_count = results
         .iter()
@@ -855,11 +992,142 @@ pub async fn update_cli_harnesses(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HermesPreflightOutcome {
+    /// Hermes confirmed it is already on the latest release.
+    AlreadyUpToDate(String),
+    /// An update is available, or this Hermes build does not support `--check`.
+    ProceedToUpdate,
+    /// Release-channel check failed (network/DNS/timeout); fail fast instead of running a redundant full sync.
+    Failed(String),
+}
+
+fn is_unsupported_check_flag_error(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    combined.contains("--check")
+        && (combined.contains("unrecognized argument")
+            || combined.contains("unknown option")
+            || combined.contains("unknown flag")
+            || combined.contains("unexpected argument")
+            || combined.contains("no such option"))
+}
+
+/// Fast preflight check for Hermes (`hermes update --check`, typically ~2s). When Hermes confirms
+/// it is already on the latest release, skip the expensive ~45-120s `hermes update --yes`
+/// bytecode/pnpm sync; when the release channel itself is unreachable, fail fast instead of
+/// burning another ~110s repeating the same network check inside `hermes update --yes`.
+async fn hermes_preflight_check(program: &Path) -> HermesPreflightOutcome {
+    let launch = crate::resolve_executable_for_launch(program);
+    let args = ["update".to_string(), "--check".to_string()];
+    let mut cmd = launch.to_tokio_command(&args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    cmd.env("NO_COLOR", "1");
+    cmd.env("CI", "1");
+    cmd.env("NONINTERACTIVE", "1");
+    cmd.env("PYTHONUNBUFFERED", "1");
+
+    let Ok(mut child) = cmd.spawn() else {
+        return HermesPreflightOutcome::ProceedToUpdate;
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let fut = async {
+        let out_fut = async {
+            match stdout_pipe {
+                Some(r) => read_capped_stream(r, MAX_VERSION_OUTPUT_BYTES).await,
+                None => String::new(),
+            }
+        };
+        let err_fut = async {
+            match stderr_pipe {
+                Some(r) => read_capped_stream(r, MAX_VERSION_OUTPUT_BYTES).await,
+                None => String::new(),
+            }
+        };
+        tokio::join!(out_fut, err_fut, child.wait())
+    };
+    let Ok((stdout, stderr, Ok(status))) = tokio::time::timeout(HERMES_CHECK_TIMEOUT, fut).await
+    else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return HermesPreflightOutcome::Failed(format!(
+            "Hermes update check timed out after {}s — check network/proxy access to GitHub",
+            HERMES_CHECK_TIMEOUT.as_secs()
+        ));
+    };
+    if status.success() {
+        if output_indicates_up_to_date(&stdout, &stderr) {
+            HermesPreflightOutcome::AlreadyUpToDate(
+                summarize_cli_output(&stdout, &stderr, 140)
+                    .unwrap_or_else(|| "Already up to date".to_string()),
+            )
+        } else {
+            HermesPreflightOutcome::ProceedToUpdate
+        }
+    } else if is_unsupported_check_flag_error(&stdout, &stderr) {
+        HermesPreflightOutcome::ProceedToUpdate
+    } else {
+        let detail = summarize_cli_output(&stdout, &stderr, 220)
+            .unwrap_or_else(|| format!("Hermes update check failed (exit {status})"));
+        HermesPreflightOutcome::Failed(detail)
+    }
+}
+
 async fn execute_update_plan(
     target: &CliHarnessStatus,
     plan: &ResolvedUpdatePlan,
 ) -> CliHarnessUpdateItemResult {
+    let target_lock = harness_target_lock(&target.harness_id);
+    let _target_guard = target_lock.lock().await;
+    let _pm_guard = match package_manager_lock(plan.method) {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+
     let started = Instant::now();
+
+    if target.acp_agent_id.as_deref() == Some("hermes")
+        && plan.method == CliUpdateMethod::SelfUpdate
+    {
+        match hermes_preflight_check(&plan.program).await {
+            HermesPreflightOutcome::AlreadyUpToDate(check_summary) => {
+                return CliHarnessUpdateItemResult {
+                    harness_id: target.harness_id.clone(),
+                    provider: target.provider,
+                    acp_agent_id: target.acp_agent_id.clone(),
+                    display_name: target.display_name.clone(),
+                    status: CliUpdateOutcomeStatus::AlreadyUpToDate,
+                    previous_version: target.installed_version.clone(),
+                    new_version: target.installed_version.clone(),
+                    command_preview: Some(plan.preview.clone()),
+                    summary: Some(check_summary),
+                    error: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                };
+            }
+            HermesPreflightOutcome::Failed(err_detail) => {
+                return CliHarnessUpdateItemResult {
+                    harness_id: target.harness_id.clone(),
+                    provider: target.provider,
+                    acp_agent_id: target.acp_agent_id.clone(),
+                    display_name: target.display_name.clone(),
+                    status: CliUpdateOutcomeStatus::Failed,
+                    previous_version: target.installed_version.clone(),
+                    new_version: target.installed_version.clone(),
+                    command_preview: Some(plan.preview.clone()),
+                    summary: None,
+                    error: Some(err_detail),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                };
+            }
+            HermesPreflightOutcome::ProceedToUpdate => {}
+        }
+    }
+
     let launch = crate::resolve_executable_for_launch(&plan.program);
     let mut cmd = launch.to_tokio_command(&plan.args);
     cmd.stdin(Stdio::null())
@@ -1209,5 +1477,217 @@ mod tests {
         assert_eq!(second.new_version.as_deref(), Some("1.1.0"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hermes_preflight_and_parallel_self_updates_avoid_serial_slowdowns() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit_harness_par_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        // 1. Mock Hermes where `update --check` reports already up to date and `update --yes`
+        // would fail loudly if mistakenly executed.
+        let hermes_bin = tmp.join("mock-hermes");
+        std::fs::write(
+            &hermes_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"update\" ] && [ \"$2\" = \"--check\" ]; then\n  echo '✓ Up to date with the latest release (stable v1.0.4).'\n  exit 0\nfi\necho 'should not run full update --yes' >&2\nexit 99\n",
+        )
+        .expect("write mock hermes");
+        std::fs::set_permissions(&hermes_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod hermes");
+
+        let hermes_target = CliHarnessStatus {
+            harness_id: "acp:hermes".into(),
+            provider: None,
+            acp_agent_id: Some("hermes".into()),
+            display_name: "Hermes Agent".into(),
+            binary_name: "hermes".into(),
+            installed: true,
+            executable_path: Some(hermes_bin.to_string_lossy().into_owned()),
+            installed_version: Some("1.0.4".into()),
+            update_method: CliUpdateMethod::SelfUpdate,
+            can_update: true,
+            update_command_preview: Some("hermes update --yes".into()),
+            install_hint: None,
+        };
+        let hermes_plan = self_update_plan(
+            &hermes_bin,
+            &["update", "--yes"],
+            "hermes update --yes".into(),
+        );
+        let hermes_res = execute_update_plan(&hermes_target, &hermes_plan).await;
+        assert_eq!(hermes_res.status, CliUpdateOutcomeStatus::AlreadyUpToDate);
+        assert!(
+            hermes_res
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.contains("Up to date")),
+            "unexpected summary: {:?}",
+            hermes_res.summary
+        );
+
+        // 2. Old Hermes lacking `--check` falls back cleanly to `hermes update --yes`;
+        //    network/channel errors fail fast without running `hermes update --yes`.
+        let legacy_hermes = tmp.join("legacy-hermes");
+        std::fs::write(
+            &legacy_hermes,
+            "#!/bin/sh\nif [ \"$1\" = \"update\" ] && [ \"$2\" = \"--check\" ]; then\n  echo \"hermes update: error: unrecognized arguments: --check\" >&2\n  exit 2\nfi\nif [ \"$1\" = \"update\" ] && [ \"$2\" = \"--yes\" ]; then\n  echo \"Already up to date\"\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then echo \"Hermes Agent v0.9.0\"; exit 0; fi\nexit 1\n",
+        )
+        .expect("write legacy hermes");
+        std::fs::set_permissions(&legacy_hermes, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod legacy");
+        let legacy_target = CliHarnessStatus {
+            executable_path: Some(legacy_hermes.to_string_lossy().into_owned()),
+            installed_version: Some("0.9.0".into()),
+            ..hermes_target.clone()
+        };
+        let legacy_plan = self_update_plan(
+            &legacy_hermes,
+            &["update", "--yes"],
+            "hermes update --yes".into(),
+        );
+        let legacy_res = execute_update_plan(&legacy_target, &legacy_plan).await;
+        assert_eq!(legacy_res.status, CliUpdateOutcomeStatus::AlreadyUpToDate);
+
+        let offline_hermes = tmp.join("offline-hermes");
+        std::fs::write(
+            &offline_hermes,
+            "#!/bin/sh\nif [ \"$1\" = \"update\" ] && [ \"$2\" = \"--check\" ]; then\n  echo \"✗ Could not resolve the stable source channel: timed out\"\n  exit 1\nfi\nif [ \"$1\" = \"update\" ] && [ \"$2\" = \"--yes\" ]; then\n  echo \"SHOULD NOT FALL THROUGH\" >&2\n  exit 99\nfi\nexit 0\n",
+        )
+        .expect("write offline hermes");
+        std::fs::set_permissions(&offline_hermes, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod offline");
+        let offline_target = CliHarnessStatus {
+            executable_path: Some(offline_hermes.to_string_lossy().into_owned()),
+            ..hermes_target.clone()
+        };
+        let offline_plan = self_update_plan(
+            &offline_hermes,
+            &["update", "--yes"],
+            "hermes update --yes".into(),
+        );
+        let offline_res = execute_update_plan(&offline_target, &offline_plan).await;
+        assert_eq!(offline_res.status, CliUpdateOutcomeStatus::Failed);
+        assert!(
+            offline_res
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Could not resolve")),
+            "expected fast channel error without running update --yes, got {:?}",
+            offline_res
+        );
+
+        // 3. Three distinct SelfUpdate targets execute concurrently rather than blocking on one another.
+        let slow_bin = tmp.join("mock-slow-cli");
+        std::fs::write(
+            &slow_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '1.0.0'; exit 0; fi\nsleep 0.35\necho 'Already up to date'\n",
+        )
+        .expect("write slow cli");
+        std::fs::set_permissions(&slow_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod slow");
+
+        let mk_target = |id: &str| CliHarnessStatus {
+            harness_id: id.into(),
+            provider: None,
+            acp_agent_id: Some(id.into()),
+            display_name: id.into(),
+            binary_name: id.into(),
+            installed: true,
+            executable_path: Some(slow_bin.to_string_lossy().into_owned()),
+            installed_version: Some("1.0.0".into()),
+            update_method: CliUpdateMethod::SelfUpdate,
+            can_update: true,
+            update_command_preview: Some(format!("{id} update")),
+            install_hint: None,
+        };
+        let plan = self_update_plan(&slow_bin, &["update"], "mock update".into());
+        let (t1, t2, t3) = (mk_target("par_a"), mk_target("par_b"), mk_target("par_c"));
+        let started = Instant::now();
+        let (r1, r2, r3) = tokio::join!(
+            execute_update_plan(&t1, &plan),
+            execute_update_plan(&t2, &plan),
+            execute_update_plan(&t3, &plan),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(r1.status, CliUpdateOutcomeStatus::AlreadyUpToDate);
+        assert_eq!(r2.status, CliUpdateOutcomeStatus::AlreadyUpToDate);
+        assert_eq!(r3.status, CliUpdateOutcomeStatus::AlreadyUpToDate);
+        assert!(
+            elapsed < Duration::from_millis(950),
+            "expected concurrent self-updates (<950ms), took {:?}",
+            elapsed
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[ignore]
+    #[tokio::test]
+    async fn live_benchmark_hermes_and_parallel_cli_updates() {
+        let hermes = find_executable("hermes").expect("hermes in PATH");
+        let t0 = Instant::now();
+        let pre = hermes_preflight_check(&hermes).await;
+        println!(
+            "[live] hermes_preflight_check({:?}) in {:?} -> {:?}",
+            hermes,
+            t0.elapsed(),
+            pre
+        );
+        assert!(
+            matches!(pre, HermesPreflightOutcome::AlreadyUpToDate(_)),
+            "expected hermes_preflight_check to report AlreadyUpToDate, got {:?}",
+            pre
+        );
+
+        let home =
+            std::env::temp_dir().join(format!("orbit_live_harness_bench_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&home);
+
+        let t1 = Instant::now();
+        let hermes_only = update_cli_harnesses(&home, &["acp:hermes".into()], false).await;
+        println!(
+            "[live] single acp:hermes update in {:?}: {:?}",
+            t1.elapsed(),
+            hermes_only
+        );
+        assert_eq!(hermes_only.results.len(), 1);
+        assert_eq!(
+            hermes_only.results[0].status,
+            CliUpdateOutcomeStatus::AlreadyUpToDate
+        );
+
+        let t2 = Instant::now();
+        let batch = update_cli_harnesses(
+            &home,
+            &[
+                "claude_code".into(),
+                "codex".into(),
+                "antigravity".into(),
+                "acp:hermes".into(),
+            ],
+            false,
+        )
+        .await;
+        println!("[live] parallel 4-CLI update in {:?}:", t2.elapsed());
+        for r in &batch.results {
+            println!(
+                "  - {:12} status={:?} prev={:?} next={:?} duration={}ms summary={:?} err={:?}",
+                r.harness_id,
+                r.status,
+                r.previous_version,
+                r.new_version,
+                r.duration_ms,
+                r.summary,
+                r.error
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

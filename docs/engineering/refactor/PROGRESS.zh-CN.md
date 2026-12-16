@@ -2541,3 +2541,23 @@ Store 136 项、全目标 Clippy 和 Daemon 的 r30_01_02_03_comprehensive_regre
 | `docs/README.md` | `10c6bb20696989c7b75b6f8cc0aa8978e28a3720` | 35 | 索引 |
 
 修复前删除后仍有 1 条事件，预期 0。修复后 Store 137 项、Clippy、Daemon 启动恢复与级联归档回归、文档索引和版本检查通过。
+
+## 接手批次一百三十四 · 原生子代理记录与时间线分离
+
+将子代理描述符、事件和测试从编排入口分出。列表和终态结算共用同一读取函数，结算沿用当前写事务，不重复加锁。保留未知状态按运行中处理、按创建时间排序及终态保护。存在性用 EXISTS，数量接口仍精确计数。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1975–2723、2855–3022、3041–3268、3487–3740 | 子代理写入、检查点、升级兼容、补拉与测试 |
+| `crates/orbit-store/src/orchestration.rs` | `17b85e9b70023daf9d0037166e5267871e958757` | 1–22、125–202、330–354、462–512、774–789、800–825、944–961 | 拆分边界及重复查询 |
+| `crates/orbit-store/src/orchestration.rs` | `012dba5ceb0dd9d2cdc52971b50b76ce5bc9418a` | 1–20 | 导出和子模块 |
+| `crates/orbit-store/src/orchestration/provider_subagents.rs` | `a808a9933f400f812e0f294321b77ae289ea96c7` | 1–24、111–170 | 描述符映射与终态过滤 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `5ef964db3105c671f276f9d8ffb55c1d48700c9e` | 1–33、66–97、122–174 | 存在性、计数和回放入口 |
+| `crates/orbit-store/src/orchestration/provider_subagents/tests.rs` | `f759a454d89590bd84868ee1eab8deeab5062be9` | 1–12 | 独立测试模块 |
+| `crates/orbit-store/src/tests.rs` | `87f9bb2f875cc697887601586277795c0edd3d17` | 2442–2547、2658–2697 | 更新与顺序断言 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `85c994af6486b8e6b634398f9f2bd93821880e9c` | 736–759 | 订阅和分页上限 |
+| `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 1777–1802 | 订阅回复字段 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `d91d8edcabf054c3f921db0b272e589df00378f1` | 1046–1125、2942–2969 | 按主机合并与下一页请求 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `017df7182533c840bfc6fc00042e5a1742463ed2` | 7538–7558、7581–7628、7674–7729 | 翻页防空转和实时事件穿插 |
+
+Store 137 项及全目标 Clippy 通过。基线 orchestration.rs 已读完。更新游标与原始行号不同，密集原位更新时的跨页行为仍需单独验证。

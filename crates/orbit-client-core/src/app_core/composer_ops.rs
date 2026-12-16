@@ -62,15 +62,13 @@ impl OrbitAppCore {
         &self,
         req: &crate::composer::ComposePromptRequest,
     ) -> crate::composer::ComposedPromptView {
-        let fallback_diff = match (req.host_id.as_deref(), req.cwd.as_deref()) {
-            (Some(hid), Some(cwd)) if !hid.is_empty() && !cwd.trim().is_empty() => {
-                let raw = self.git_review(hid, cwd, None).raw_diff;
-                (!raw.trim().is_empty()).then_some(raw)
-            }
-            _ => None,
-        };
-
-        crate::composer::compose_prompt(req, fallback_diff.as_deref(), fallback_diff.as_deref())
+        // All implicit diff references in one prompt share the same host snapshot.
+        let fallback_diff = std::cell::LazyCell::new(|| {
+            let hid = req.host_id.as_deref().filter(|id| !id.is_empty())?;
+            let cwd = req.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty())?;
+            Some(self.git_review(hid, cwd, None).raw_diff)
+        });
+        crate::composer::compose_prompt_with_diff(req, |_| fallback_diff.as_deref())
     }
 
     pub fn rank_mention_candidates(

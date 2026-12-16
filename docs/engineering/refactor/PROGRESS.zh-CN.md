@@ -3406,3 +3406,31 @@ Composer 15 项测试和 Client Core 全目标严格 Clippy 通过。
 | `crates/orbit-client-core/src/app_core/tests.rs` | `81ee174254520efaab60476ba4c6891f033ec286` | 12976–13079、13221–13318 | 换代后新旧通道均无过期发送，旧通道满时仍能取消 |
 
 四项现有立即发送回归通过，Core 全目标严格 Clippy 通过。本批 Rust 净减 102 行。移动端真机验证待补。
+
+## Composer 按需读取主机差异
+
+iOS 和 Android 提交普通消息时会传入主机和目录。先用现有主机测试通道接收 GitDiffResponse，旧实现发送 Continue 后触发了一次与内容无关的 Git 审阅缓存写入。缓存命中也会克隆解析后的文件列表。现在只在需要差异并且用户没有提供有效正文时取一次主机快照。遍历时借用原附件，缺失的 /review 差异按原顺序追加。保留外部 compose_prompt 的两种差异参数和原生端现有的快照选择规则。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `a0cdbbb939dabb3a5a8a76294a1a113fc3ca87bb` | 1–115 | 主机参数与差异准备 |
+| `crates/orbit-client-core/src/app_core/git_review.rs` | `e8a2d819572d8d302d9cd97a6fd62440b792448a` | 1–100、218–463 | 选择变更、加锁、缓存和投影 |
+| `crates/orbit-client-core/src/viewmodel.rs` | `d5f3d3bbdec80cd541daacee5005cac0ae821161` | 3173–3220 | 完整解析与 32 KiB 文本上限 |
+| `crates/orbit-client-core/src/composer.rs` | `d4425cf523499de9d782eab5def1bf1658085dfe` | 1–40、60–202、392–1078、1080–1220 | 请求、附件顺序、差异来源、命令与标签测试 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `81ee174254520efaab60476ba4c6891f033ec286` | 1–34、14138–14230、22772–22870 | 复用 Git 通道与缓存检查 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `f8187dd1ea847879a5c11152c2581d5f1c43e212` | 14192–14240 | 普通发送、指定差异、自动附加 |
+| `apps/ios/Sources/Store/OrbitComposerState.swift` | `dc8f61661d261e321893176021226c8da4ba2cdc` | 800–845、975–1012 | 直接发送与排队 |
+| `apps/android/app/src/main/java/dev/orbit/android/ui/composer/OmniComposer.kt` | `e05df03c239cbe893dcdf4958e3d71020bd376ec` | 509–552 | 组装时传入当前目录与主机 |
+
+同一 Linux x86_64 进程、仓库 release 配置、CPU 7。把 `git diff f7841d61..5645eab3 -- crates/orbit-client-core/src` 的 12 文件、254,991 字节差异注入主机并预热审阅缓存。对照 f7841d61 的两个组装函数和本次候选。组装前准备相同 Codex 请求，每组 5 次取均值，新旧交替先后，预热 10 组后各取 100 组。以下为升序第 50、95、99 个样本，单位 ns。四份完整输出序列化后逐字节一致。仅计组装与返回对象释放，未计渲染、网络和模型响应。
+
+| 请求 | 原 p50 / p95 / p99 | 新 p50 / p95 / p99 | 输出字节 |
+| --- | --- | --- | --- |
+| Continue | 2389270 / 2525468 / 3505311 | 790 / 1030 / 1104 | 202 |
+| /review 自动附加 | 2370895 / 2514353 / 2577823 | 2393984 / 2523102 / 2804090 | 15205 |
+| /review 自带完整 diff | 2413847 / 2519642 / 2983053 | 2216 / 3648 / 30199 | 15194 |
+| Summarize 配图片、PDF、暂存视频与工作区文件 | 2411840 / 2572551 / 2660750 | 2104 / 4051 / 4366 | 653 |
+
+本机 `/tmp/slim-orbit-evidence/composer-compare/` 保留 compare.rs、sample.diff 和 results2。原始结果 SHA-256 为 `c96f73c3069ddcc10db3c0a210549d51932fccb8b97d26babfaab7ace0d8b17e`。自动附加仍承担审阅视图开销。没有推断整机内存或能耗收益。
+
+新增回归先失败后通过。首轮 Core 混合版本组网测试的 fleet ID 比较失败，同参数四线程复跑 Core 407、WASM 6、HarmonyOS 27、UniFFI 12 通过，1 忽略。保留首次失败记录，组网原因未定。整仓严格 Clippy 与 wasm32 编译通过。相对 f7841d61，九批运行时代码合计净减 258 行，测试净增 49 行。

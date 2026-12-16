@@ -418,6 +418,19 @@ pub fn compose_prompt(
     fallback_working_diff: Option<&str>,
     fallback_staged_diff: Option<&str>,
 ) -> ComposedPromptView {
+    compose_prompt_with_diff(req, |staged| {
+        if staged {
+            fallback_staged_diff
+        } else {
+            fallback_working_diff
+        }
+    })
+}
+
+pub(crate) fn compose_prompt_with_diff<'a>(
+    req: &ComposePromptRequest,
+    fallback_diff: impl Fn(bool) -> Option<&'a str>,
+) -> ComposedPromptView {
     let raw_trimmed = req.raw_text.trim();
     if req.explicit_directive.is_none()
         && let Some(fork_cmd) = parse_leading_fork_command(raw_trimmed)
@@ -527,21 +540,19 @@ pub fn compose_prompt(
         };
     }
 
-    let mut contexts = req.contexts.clone();
-    if effective_directive == Some(SlashDirective::Review)
-        && !contexts
+    let review_diff = (effective_directive == Some(SlashDirective::Review)
+        && !req
+            .contexts
             .iter()
-            .any(|c| matches!(c, ComposerContextInput::GitDiff { .. }))
-    {
-        contexts.push(ComposerContextInput::GitDiff {
-            staged: false,
-            label: "Working Tree Diff".into(),
-            diff_text: None,
-        });
-    }
+            .any(|c| matches!(c, ComposerContextInput::GitDiff { .. })))
+    .then(|| ComposerContextInput::GitDiff {
+        staged: false,
+        label: "Working Tree Diff".into(),
+        diff_text: None,
+    });
 
     let has_substantive = !clean_user_text.is_empty()
-        || !contexts.is_empty()
+        || !req.contexts.is_empty()
         || !req.quotes.is_empty()
         || !req.pastes.is_empty();
     if !has_substantive && effective_directive != Some(SlashDirective::Review) {
@@ -579,7 +590,7 @@ pub fn compose_prompt(
     let mut workspace_file_paths = Vec::new();
     let mut context_blocks: Vec<String> = Vec::new();
 
-    for ctx in &contexts {
+    for ctx in req.contexts.iter().chain(review_diff.as_ref()) {
         match ctx {
             ComposerContextInput::Image { path, filename } => {
                 badges.push(attachment_badge("image", filename.clone(), path));
@@ -651,11 +662,7 @@ pub fn compose_prompt(
                 let raw_diff = diff_text
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .or(if *staged {
-                        fallback_staged_diff
-                    } else {
-                        fallback_working_diff
-                    })
+                    .or_else(|| fallback_diff(*staged))
                     .unwrap_or("");
                 if !raw_diff.trim().is_empty() {
                     let clipped = clip_utf8_prefix(raw_diff, 14_000);

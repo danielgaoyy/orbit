@@ -2087,12 +2087,14 @@ mod concurrent_bootstrap_tests {
 
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_millis(500))
             .build()
             .expect("build loopback http client");
         let healthz_url = format!("http://{bound_addr}/healthz");
+        let post_bind_budget = Duration::from_secs(5);
+        let post_bind_started = std::time::Instant::now();
         let mut verified = false;
-        while startup_started.elapsed() < startup_budget {
+        while post_bind_started.elapsed() < post_bind_budget {
             if let Ok(resp) = client.get(&healthz_url).send().await
                 && resp.status().is_success()
                 && let Ok(body) = resp.text().await
@@ -2105,9 +2107,16 @@ mod concurrent_bootstrap_tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(
-            verified,
-            "daemon /healthz did not pass identity check on {bound_addr} within {:?}",
-            startup_budget
+            verified && post_bind_started.elapsed() < post_bind_budget,
+            "daemon /healthz did not pass identity check on {bound_addr} within post-bind budget {:?} (elapsed {:?})",
+            post_bind_budget,
+            post_bind_started.elapsed()
+        );
+        assert!(
+            startup_started.elapsed() < startup_budget,
+            "daemon boot + /healthz exceeded startup budget {:?}: {:?}",
+            startup_budget,
+            startup_started.elapsed()
         );
 
         #[cfg(windows)]

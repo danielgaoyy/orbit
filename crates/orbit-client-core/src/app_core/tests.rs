@@ -1,6 +1,6 @@
 use orbit_protocol::RemoteMessageSearchHit;
 
-use super::composer_ops::version_supports_remote_attachments;
+use super::attachments::version_supports_remote_attachments;
 use super::message_search::{CandidateSearchHit, merge_and_rank_search_candidates};
 use super::preview_tunnel::{await_preview_tunnel_open_ack, enqueue_client_preview_tunnel_data};
 use super::workspace_ops::build_workspace_file_view;

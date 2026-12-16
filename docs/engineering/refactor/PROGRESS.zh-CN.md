@@ -3319,3 +3319,16 @@ Composer 15 项测试、Client Core 全目标严格 Clippy 和 WASM 编译通过
 | `crates/orbit-store/src/workspace_sync.rs` | `b54d89e44528639204653d8ac3b9338dff4764ce` | 1365–1402 | 本地草稿读写与删除 |
 
 3 项现有草稿测试和 Client Core 全目标严格 Clippy 通过。
+
+## Composer 附件上传
+
+将本地附件暂存、远端版本判断和分块确认移到 `app_core/attachments.rs`。用户仍通过原有入口暂存附件。远端断开时返回重连提示，连续分块收到确认后才返回远端路径。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `4c40935b22c08d241f23e3832c58b26d14bcd2ae` | 1–26、2807–3015 | 上传版本判断、本机回退、远端分块确认 |
+| `crates/orbit-client-core/src/app_core/attachments.rs` | `e8534af4c503b4faac6ace827d1c76e320caabef` | 1–237 | 上传方法迁移并收窄模块内部类型可见性 |
+| `crates/orbit-client-core/src/app_core/rpc_mux/replies.rs` | `9fc33a8bfc550685c2521b7b57dc9a1deb040ca1` | 229–231 | 按请求回传分块结果 |
+| `crates/orbit-cli/tests/e2e_relay_and_pty.rs` | `00e03749884167f0670b803494838e55a8cda473` | 380–452 | 实际中继连接上的附件上传 |
+
+旧版本和断开主机的回归测试、Client Core 全目标严格 Clippy、Relay E2E 通过。E2E 验证了单块 PNG 和三块文件的字节一致性、临时文件清理及超限提示。

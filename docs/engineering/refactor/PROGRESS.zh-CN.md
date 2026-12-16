@@ -3247,3 +3247,13 @@ Core 四线程测试通过 406 项，忽略 1 项，包含附加数据变更和�
 | `crates/orbit-client-core/src/app_core/mod.rs` | `3ac6f77da5eca68a4b973cdd8856828798975d58` | 1331–1365 | 主机详情排序调用点 |
 
 Client Core 四线程测试通过 406 项，忽略 1 项，严格 Clippy、格式和 diff 检查通过。
+
+## 侧栏回归用例独立文件
+
+将 16 项侧栏回归用例及其夹具移到 `sidebar/tests.rs`。与移动前的版本对照，差异只有外层缩进和一处格式化换行。侧栏入口现为 1,146 行，模块实现与用例各自可单独阅读。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/sidebar/tests.rs` | `f40cb93cfbf50917eefec4aaab6568cf0443fc0e` | 1–2161 | 由原文件逐行审阅及移动前后对照确认，覆盖项目归属、搜索和排序 |
+
+Client Core 四线程测试通过 406 项，忽略 1 项。全目标严格 Clippy 和 `orbit-client-wasm` 的 wasm32 编译检查通过。

@@ -171,6 +171,14 @@ pub fn collect_ancestor_lineage(
         .map(|n| ((n.host_id.as_str(), n.agent.agent_id.as_str()), n))
         .collect();
 
+    ancestor_lineage_by_key(root_host_id, root_agent_id, &by_key)
+}
+
+pub(crate) fn ancestor_lineage_by_key(
+    root_host_id: &str,
+    root_agent_id: &str,
+    by_key: &HashMap<(&str, &str), &FleetAgentNodeRef>,
+) -> Vec<SubagentLineageStepView> {
     let Some(start) = by_key.get(&(root_host_id, root_agent_id)).copied() else {
         return Vec::new();
     };
@@ -252,6 +260,7 @@ pub fn collect_descendant_subagents(
                 .cmp(&rank(&b.agent))
                 .then_with(|| b.agent.updated_at_rfc3339.cmp(&a.agent.updated_at_rfc3339))
                 .then_with(|| a.agent.agent_id.cmp(&b.agent.agent_id))
+                .then_with(|| a.host_id.cmp(&b.host_id))
         });
     }
 
@@ -542,6 +551,74 @@ mod tests {
             deep_desc.last().map(|d| d.depth),
             Some(MAX_SUBAGENT_LINEAGE_DEPTH)
         );
+    }
+
+    #[test]
+    fn managed_children_keep_host_identity_when_sibling_order_changes() {
+        let root = mk_node("mac", "Mac", "root", "Root", None, None, false);
+        let local = mk_node("mac", "Mac", "ag_child", "Local", None, Some("root"), false);
+        let remote = mk_node(
+            "linux",
+            "Linux",
+            "ag_child",
+            "Remote",
+            Some("mac"),
+            Some("root"),
+            true,
+        );
+        let mut insights = crate::stage::derive_session_insights(
+            &[],
+            None,
+            Some(&root.agent),
+            std::slice::from_ref(&local.agent),
+            &[],
+        );
+        insights.subagents[0].id = "local_call".into();
+        insights.subagents[0].prompt_preview = "local prompt".into();
+        let mut nodes = [root, local, remote];
+        insights.apply_fleet_subagent_lineage("mac", "root", "Root", &nodes);
+        assert_eq!(insights.subagents.len(), 2);
+        assert_eq!(insights.subagents[0].host_id.as_deref(), Some("linux"));
+        assert_eq!(insights.subagents[1].id, "local_call");
+        assert_eq!(insights.subagents[1].prompt_preview, "local prompt");
+
+        insights.subagents[0].prompt_preview = "remote prompt".into();
+        nodes[2].agent.status = AgentStatus::Idle;
+        nodes[2].agent.is_running = false;
+        nodes[2].agent.is_foreground_running = false;
+        insights.apply_fleet_subagent_lineage("mac", "root", "Root", &nodes);
+        assert_eq!(insights.subagents[0].host_id.as_deref(), Some("linux"));
+        assert_eq!(insights.subagents[0].prompt_preview, "remote prompt");
+        assert_eq!(insights.subagents[1].id, "local_call");
+        nodes.swap(1, 2);
+        insights.apply_fleet_subagent_lineage("mac", "root", "Root", &nodes);
+        assert_eq!(insights.subagents[0].prompt_preview, "remote prompt");
+        assert_eq!(insights.subagents[1].prompt_preview, "local prompt");
+    }
+
+    #[test]
+    fn historical_child_ignores_the_same_id_on_another_host() {
+        let root = mk_node("mac", "Mac", "root", "Root", None, None, false);
+        let child = mk_node(
+            "linux",
+            "Linux",
+            "ag_child",
+            "Child",
+            Some("mac"),
+            Some("root"),
+            false,
+        );
+        let mut unrelated = mk_node("other", "Other", "ag_child", "Unrelated", None, None, true);
+        unrelated.agent.model = Some("other-model".into());
+        let mut insights = crate::stage::SessionInsightsView::default();
+        insights.apply_fleet_subagent_lineage("mac", "root", "Root", &[root.clone(), child]);
+        insights.apply_fleet_subagent_lineage("mac", "root", "Root", &[root, unrelated]);
+        assert_eq!(insights.subagents[0].host_id.as_deref(), Some("linux"));
+        assert_eq!(
+            insights.subagents[0].status,
+            orbit_protocol::ToolCallStatus::Completed
+        );
+        assert_eq!(insights.subagents[0].model, None);
     }
 
     #[test]

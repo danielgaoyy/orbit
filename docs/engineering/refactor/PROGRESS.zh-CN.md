@@ -2926,3 +2926,20 @@ Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入�
 | `crates/orbit-daemon/src/server/rpc_fleet.rs` | `0aebbd81d2de5283c82055e9d5c6b9f73717371a` | 735–765 | 按父代理与子代理订阅并读一页 |
 
 Client Core 全套 403 通过、1 忽略，Client Core Clippy 及 WASM 编译通过。记录待复验的相邻边界为跨主机同名代理投影，以及推送排队期间收到同序号的更新。
+
+## 接手批次一百四十八 · 按所属主机匹配托管子代理
+
+两条回归先在 6ffc35ee 失败。同 ID 的远端任务排到前面后抢走本地调用预览，另一主机还可把已结束的历史项标成 Running。祖先与子项共用主机和代理的联合索引，去掉重复的已领取集合。无主机的初始记录优先匹配本机直接子项，否则只接受唯一 ID。同级排序在其他条件相同时以主机 ID 收尾。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/stage/mod.rs` | `cafa5b1e6688f4d1a179d10f752688fb80ae2536` | 1–18、391–419、496–768 | 原匹配、未领取行状态与头像 |
+| `crates/orbit-client-core/src/stage/mod.rs` | `1a7d082d4ddf154007c5d7fcf964e00ecad347f2` | 5、530–740 | 保留历史行和本地主机的调用身份 |
+| `crates/orbit-client-core/src/subagents.rs` | `d6856f65c8ef703a66edeb9106c0cf655a16eaf3` | 1–657 | DFS、祖先和原有夹具 |
+| `crates/orbit-client-core/src/subagents.rs` | `6b8a62c0067da693cf76dc277805c0ebd9b6e5ba` | 164–182、251–265、556–622 | 祖先索引复用、同级顺序和跨主机回归 |
+| `crates/orbit-client-core/src/stage/tests.rs` | `db686470dbd1ff639caef82ffc10a7bbdcfe3f9e` | 4244–4317、4370–4478、4581–4654 | 状态、头像与归档用例 |
+| `crates/orbit-client-core/src/stage/insights.rs` | `bff3af70df871f7190433fb951ca5a3ab7957dcd` | 1–42、1631–1666、1827–1876、2052–2208 | 未标主机的派发条目与本机卡片、原生描述 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `0ff2ca81c0af612003cb0bbbf8e8518143daf1cd` | 446–504、845–856、1063–1075、1099–1111 | 主机与全局卡片来源、三条投影路径 |
+| `crates/orbit-client-wasm/src/host.rs` | `483c98b2b2bb37c3c08684281a364112dba8b2c8` | 601–669 | 单主机 Stage 调用 |
+
+Client Core 全套 405 通过、1 忽略，所有目标 Clippy 通过。公开接口和序列化不变。平台行为仍需对照。

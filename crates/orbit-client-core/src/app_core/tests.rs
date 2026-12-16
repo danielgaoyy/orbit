@@ -7548,7 +7548,7 @@ fn provider_subagent_catchup_paginates_resubscribes_and_cleans_on_agent_deleted(
         let h = hosts.get_mut(host_id).expect("host");
         assert!(
             h.subscribed_provider_subagents
-                .contains(&("ag_p1".to_string(), "sub_a".to_string()))
+                .contains_key(&("ag_p1".to_string(), "sub_a".to_string()))
         );
         // Clear initial outbox so we can observe follow-up pagination messages cleanly
         h.transient_requests.clear();
@@ -7809,7 +7809,7 @@ fn provider_subagent_catchup_paginates_resubscribes_and_cleans_on_agent_deleted(
                 updated_at: now,
             });
             let k = ("ag_p1".to_string(), sid);
-            h.subscribed_provider_subagents.insert(k.clone());
+            h.subscribed_provider_subagents.insert(k.clone(), None);
             h.provider_subagent_timelines.insert(k.clone(), Vec::new());
             h.touch_provider_subagent_lru(&k);
         }
@@ -7817,7 +7817,7 @@ fn provider_subagent_catchup_paginates_resubscribes_and_cleans_on_agent_deleted(
         h.enforce_provider_subagent_timeline_bounds(None);
         assert!(
             !h.subscribed_provider_subagents
-                .contains(&("ag_p1".to_string(), "sub_evict_0".to_string())),
+                .contains_key(&("ag_p1".to_string(), "sub_evict_0".to_string())),
             "evicted finished subagent must also be removed from subscribed_provider_subagents"
         );
     }
@@ -25746,4 +25746,90 @@ fn reconnect_preserves_full_slots_and_pending_creation() {
             assert!(!h.pending_slot_attach_by_slot.contains_key(&1));
         }
     }
+}
+
+#[test]
+fn provider_subagent_reconnect_does_not_skip_unfinished_history_after_live_event() {
+    let core = core_with_stage_turns(0);
+    let event = |seq| ProviderSubagentEvent {
+        seq,
+        parent_agent_id: "ag_win".into(),
+        subagent_id: "child".into(),
+        timestamp: Utc::now(),
+        payload: TimelinePayload::AssistantMessage {
+            item_id: format!("m{seq}"),
+            text: format!("message {seq}"),
+            streaming: false,
+        },
+    };
+    let catchup = |events, page: Option<orbit_protocol::ProviderSubagentPageCursor>| {
+        WireMessage::ProviderSubagentTimelineCatchup {
+            request_id: Uuid::new_v4(),
+            parent_agent_id: "ag_win".into(),
+            subagent_id: "child".into(),
+            events,
+            has_more: page.is_some(),
+            page,
+        }
+    };
+    let resubscribe = || {
+        let hosts = core.hosts.read().expect("hosts");
+        collect_provider_subagent_resubscriptions(&hosts["h_win"])
+    };
+    core.open_provider_subagent_timeline("h_win", "ag_win", "child");
+    let first = orbit_protocol::ProviderSubagentPageCursor {
+        since_seq: 0,
+        after_seq: 0,
+    };
+    core.handle_inbound_wire("h_win", catchup(vec![event(1)], Some(first)));
+    core.handle_inbound_wire(
+        "h_win",
+        WireMessage::ProviderSubagentTimelineLive {
+            event: Box::new(event(3)),
+        },
+    );
+    assert_eq!(resubscribe(), vec![("ag_win".into(), "child".into(), 0)]);
+    core.open_provider_subagent_timeline("h_win", "ag_win", "child");
+    assert!(matches!(
+        core.hosts.read().expect("hosts")["h_win"]
+            .transient_requests
+            .last(),
+        Some(WireMessage::SubscribeProviderSubagent {
+            since_seq: 0,
+            after_seq: None,
+            ..
+        })
+    ));
+    let old_gen = core.hosts.read().expect("hosts")["h_win"]
+        .session_gen
+        .wrapping_sub(1);
+    core.handle_inbound_wire_for_gen("h_win", Some(old_gen), catchup(vec![], None));
+    assert_eq!(resubscribe(), vec![("ag_win".into(), "child".into(), 0)]);
+    core.handle_inbound_wire("h_win", catchup(vec![event(1), event(2)], None));
+    assert_eq!(resubscribe(), vec![("ag_win".into(), "child".into(), 3)]);
+    let events = core.provider_subagent_timeline("h_win", "ag_win", "child");
+    assert_eq!(
+        events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    let edits = orbit_protocol::ProviderSubagentPageCursor {
+        since_seq: 3,
+        after_seq: 0,
+    };
+    core.handle_inbound_wire("h_win", catchup(vec![event(1)], Some(edits)));
+    core.handle_inbound_wire(
+        "h_win",
+        WireMessage::ProviderSubagentTimelineLive {
+            event: Box::new(event(5)),
+        },
+    );
+    assert_eq!(resubscribe(), vec![("ag_win".into(), "child".into(), 3)]);
+    core.hosts
+        .write()
+        .expect("hosts")
+        .get_mut("h_win")
+        .expect("host")
+        .trim_for_memory_pressure(true);
+    assert_eq!(resubscribe(), vec![("ag_win".into(), "child".into(), 0)]);
 }

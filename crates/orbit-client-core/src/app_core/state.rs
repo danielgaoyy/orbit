@@ -917,7 +917,8 @@ pub(super) struct HostMemoryState {
     pub(super) provider_subagent_timelines: HashMap<(String, String), Vec<ProviderSubagentEvent>>,
     pub(super) provider_subagent_access_order: VecDeque<(String, String)>,
     pub(super) active_provider_subagent: Option<(String, String)>,
-    pub(super) subscribed_provider_subagents: HashSet<(String, String)>,
+    // Some(since_seq) pins a catchup's restart point while later live events arrive.
+    pub(super) subscribed_provider_subagents: HashMap<(String, String), Option<u64>>,
     pub(super) acp_agents: Vec<AcpAgentAvailability>,
     pub(super) artifacts: Vec<ArtifactSummary>,
     pub(super) goal_runs: Vec<GoalRunRecord>,
@@ -1268,7 +1269,7 @@ impl HostMemoryState {
             provider_subagent_timelines: HashMap::new(),
             provider_subagent_access_order: VecDeque::new(),
             active_provider_subagent: None,
-            subscribed_provider_subagents: HashSet::new(),
+            subscribed_provider_subagents: HashMap::new(),
             acp_agents: Vec::new(),
             artifacts: Vec::new(),
             goal_runs: Vec::new(),
@@ -1749,6 +1750,21 @@ impl HostMemoryState {
         self.provider_subagent_access_order.push_back(key.clone());
     }
 
+    pub(super) fn provider_subagent_since(&self, key: &(String, String)) -> u64 {
+        self.subscribed_provider_subagents
+            .get(key)
+            .copied()
+            .flatten()
+            .or_else(|| {
+                self.provider_subagent_timelines
+                    .get(key)?
+                    .iter()
+                    .map(|e| e.seq)
+                    .max()
+            })
+            .unwrap_or(0)
+    }
+
     pub(super) fn is_provider_subagent_running(
         &self,
         parent_agent_id: &str,
@@ -1860,6 +1876,9 @@ impl HostMemoryState {
             self.workspace_files.clear();
             self.workspace_boards.clear();
             self.provider_subagent_timelines.clear();
+            for restart in self.subscribed_provider_subagents.values_mut() {
+                *restart = Some(0);
+            }
             self.provider_subagent_access_order.clear();
         } else {
             self.enforce_memory_cache_bounds(&keep_agent);

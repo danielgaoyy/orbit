@@ -267,7 +267,7 @@ pub(super) fn collect_running_provider_subagent_parents(h: &HostMemoryState) -> 
 pub(super) fn collect_provider_subagent_resubscriptions(
     h: &HostMemoryState,
 ) -> Vec<(String, String, u64)> {
-    let mut keys: Vec<(String, String)> = h.subscribed_provider_subagents.iter().cloned().collect();
+    let mut keys: Vec<(String, String)> = h.subscribed_provider_subagents.keys().cloned().collect();
     if let Some(ref active) = h.active_provider_subagent
         && !keys.contains(active)
     {
@@ -275,13 +275,9 @@ pub(super) fn collect_provider_subagent_resubscriptions(
     }
     keys.sort();
     keys.into_iter()
-        .map(|(parent_id, sub_id)| {
-            let since_seq = h
-                .provider_subagent_timelines
-                .get(&(parent_id.clone(), sub_id.clone()))
-                .and_then(|list| list.iter().map(|e| e.seq).max())
-                .unwrap_or(0);
-            (parent_id, sub_id, since_seq)
+        .map(|key| {
+            let since_seq = h.provider_subagent_since(&key);
+            (key.0, key.1, since_seq)
         })
         .collect()
 }
@@ -1651,14 +1647,14 @@ impl OrbitAppCore {
             .and_then(|mut g| {
                 let host_state = g.get_mut(host_id)?;
                 host_state.active_provider_subagent = Some(key.clone());
-                host_state.subscribed_provider_subagents.insert(key.clone());
+                host_state
+                    .subscribed_provider_subagents
+                    .entry(key.clone())
+                    .or_default();
                 if host_state.provider_subagent_timelines.contains_key(&key) {
                     host_state.touch_provider_subagent_lru(&key);
                 }
-                host_state
-                    .provider_subagent_timelines
-                    .get(&key)
-                    .and_then(|list| list.iter().map(|e| e.seq).max())
+                Some(host_state.provider_subagent_since(&key))
             })
             .unwrap_or(0);
         self.dispatch_wire_queued(
@@ -1692,17 +1688,9 @@ impl OrbitAppCore {
         let key = (parent_agent_id.to_string(), subagent_id.to_string());
         let decision = self.hosts.write().ok().and_then(|mut g| {
             let host_state = g.get_mut(host_id)?;
-            let had_entry = host_state.provider_subagent_timelines.contains_key(&key);
-            let (has_events, since_seq) = host_state
-                .provider_subagent_timelines
-                .get(&key)
-                .map(|list| {
-                    (
-                        !list.is_empty(),
-                        list.iter().map(|e| e.seq).max().unwrap_or(0),
-                    )
-                })
-                .unwrap_or((false, 0));
+            let cached = host_state.provider_subagent_timelines.get(&key);
+            let had_entry = cached.is_some();
+            let has_events = cached.is_some_and(|list| !list.is_empty());
             if only_if_empty && has_events {
                 host_state.touch_provider_subagent_lru(&key);
                 return Some((true, None));
@@ -1710,11 +1698,14 @@ impl OrbitAppCore {
             if host_state.session.is_none() {
                 return Some((has_events, None));
             }
-            host_state.subscribed_provider_subagents.insert(key.clone());
+            host_state
+                .subscribed_provider_subagents
+                .entry(key.clone())
+                .or_default();
             if had_entry {
                 host_state.touch_provider_subagent_lru(&key);
             }
-            Some((has_events, Some(since_seq)))
+            Some((has_events, Some(host_state.provider_subagent_since(&key))))
         });
         let Some((has_events, maybe_since)) = decision else {
             return false;

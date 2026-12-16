@@ -432,7 +432,7 @@ impl OrbitAppCore {
                     if state.provider_subagents.len() != before_ps {
                         state
                             .subscribed_provider_subagents
-                            .retain(|(pid, _)| state.provider_subagents.contains_key(pid));
+                            .retain(|(pid, _), _| state.provider_subagents.contains_key(pid));
                         state.enforce_provider_subagent_timeline_bounds(None);
                     }
                     state
@@ -768,7 +768,7 @@ impl OrbitAppCore {
                     }
                     state
                         .subscribed_provider_subagents
-                        .retain(|(pid, _)| pid != &agent_id);
+                        .retain(|(pid, _), _| pid != &agent_id);
                     state.stage_cache.remove(&agent_id);
                     state.stage_access_order.retain(|id| id != &agent_id);
                     state.stage_dirty.remove(&agent_id);
@@ -1118,13 +1118,21 @@ impl OrbitAppCore {
                             _ => None,
                         };
                         if let Some((since_seq, after_seq)) = next {
+                            if let Some(restart) = state.subscribed_provider_subagents.get_mut(&key)
+                            {
+                                *restart = Some(since_seq);
+                            }
                             continue_subagent_catchup = Some((key.clone(), since_seq, after_seq));
                         }
+                    } else if !has_more
+                        && let Some(restart) = state.subscribed_provider_subagents.get_mut(&key)
+                    {
+                        *restart = None;
                     }
                     state.touch_provider_subagent_lru(&key);
                     state.enforce_provider_subagent_timeline_bounds(Some(&key));
                     if state.active_provider_subagent.as_ref() == Some(&key)
-                        || state.subscribed_provider_subagents.contains(&key)
+                        || state.subscribed_provider_subagents.contains_key(&key)
                     {
                         notify_host = true;
                     }
@@ -1153,7 +1161,7 @@ impl OrbitAppCore {
                     state.touch_provider_subagent_lru(&key);
                     state.enforce_provider_subagent_timeline_bounds(Some(&key));
                     if state.active_provider_subagent.as_ref() == Some(&key)
-                        || state.subscribed_provider_subagents.contains(&key)
+                        || state.subscribed_provider_subagents.contains_key(&key)
                     {
                         notify_host = true;
                     }

@@ -2769,3 +2769,22 @@ CI 49694232106 第二次执行中，R19-02 在重启前未观察到等待权限�
 | `docs/README.md` | `54e18d80ca9a427d3f6245f22c17d8f4743db7af` | 35–37 | 索引 |
 
 Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入式守护进程千行更新 RPC 用例均通过。用 git archive e30b743f 的原协议编译解码器，确认新请求和响应均可解码。整仓 Clippy、WASM 目标、Desktop / Mobile / Windows 守卫、文档和版本检查通过。双游标需要两端都更新，混用旧端仍受旧分页限制。跨掉线与实时事件交错的连续性继续审阅。
+
+## 接手批次一百三十九 · 重连时保留未读完的子代理事件
+
+回归用例先接收第 1 条、再收到实时第 3 条，旧客户端从 3 继续，遗漏第 2 条。把未完成页的重启位置放入原有按主机隔离的订阅表。双游标保留初始过滤值，旧协议沿用已推进的页尾。打开、预热和重连共用同一读取路径，末页释放位置，LRU 或父代理删除同步移除订阅，严重内存压力时清零。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/state.rs` | `65e3f4f2b5b1418902622ac5d8fa34d25f9d01da` | 905–932、1742–1876 | 旧订阅与内存回收 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `290cf055772b36dd6b0303dac5cca7b30de3fe82` | 920–921、1272、1753–1766、1878–1882 | 订阅表与恢复起点 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `ef799e2f47aaeb6275ebcc2ec332c060f09048d3` | 267–287、1630–1754 | 原打开、预热、重连与读取 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `b2eb275027e3e5e9bb635389687def32ae9add83` | 267–283、1649–1657、1689–1714 | 复用恢复起点 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `51863944d581780319ebea5012fcf919969a3d45` | 89–103、160–181、414–445、747–778、1046–1160、2960–2973 | 代际、删除与锁外发送 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `a2f25ffca323c39df7fbdd29c724a482258b2024` | 435、771、1120–1135、1164 | 更新和释放位置 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `c11c5fcacf5b43a30404d20bd7c0b4ce424b3e38` | 538–540、545–616、877–890、900–905、1867–1940 | 换代重订与暂存 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `2717bfcb1ed1a3c6e7ff83dfe60958c652a390b8` | 7473–7792、7807–7842、8529–8583、25751–25835 | 新旧分页、过期代际、非零起点与内存回收 |
+| `docs/architecture/client-bridge.md` | `2a785273ae99f85cc0f502f6f17910360d240cf8` | 14 | 断线语义 |
+| `docs/README.md` | `cfbaa1ccd4515428960022e88edaa411143541f3` | 37 | 索引 |
+
+旧值 3、新值 0，收到末页后恢复为 3，补齐顺序 1、2、3。客户端相关 13 项、Clippy、文档与版本检查通过。未改序列化协议。后续检查锁持有范围和重复分配。

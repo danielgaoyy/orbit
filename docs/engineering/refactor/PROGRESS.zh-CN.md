@@ -2728,3 +2728,16 @@ CI 49694232106 第二次执行中，R19-02 在重启前未观察到等待权限�
 | `apps/harmony/AppScope/app.json5` | `c5478321f0e9920603635d1c0fd25f7476457def` · 5–6 | `637e151309daae4efc7c73e4388aaf224d4ba843` · 5–6 |
 | `apps/ios/Sources/Store/OrbitIosStore.swift` | `c37d232b76d63a4ccafb73e4d67840ddcf585f73` · 10562 | `888c444698b3655310e4604d9facd81bfb3dd9cd` · 10562 |
 | `apps/ios/project.yml` | `9132a69440dab67dff95335276b4fd1a8153276c` · 13–14 | `1fb3dd29dd2f2ca0308035dadfa33eff76109efc` · 13–14 |
+
+## 接手批次一百三十七 · 子代理历史中跳过无法读取的记录
+
+旧查询在解码之前做 SQL LIMIT，遇到多个较新版本才认识的载荷时会误报末页。改用原有按父代理、子代理和序号排序的索引逐行读，获得一页加一条可解码事件即停止，继续跳过不兼容 JSON，沿用 SQL 错误传播。返回记录共用请求的父子标识。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `94953e53cfc37b86c1a480adadb1806a5a294246` | 320–380 | 原查询、序号分配和解码顺序 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `f477988fc847be821fcca57900f9bc5ad3176ad9` | 320–357 | 读取可解码事件和下一页标记 |
+| `crates/orbit-store/src/orchestration/provider_subagents/tests.rs` | `637047705af19ffe01fc04e7fd224ff08909a2d2` | 534–558 | 两行不可解码后两条有效事件逐页返回 |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 155–173 | 事件表、顺序索引和旧库兼容列 |
+
+首轮单测第一页得到 []，预期 [3]。修复后第二页返回 [4]，Store 140 项通过，全部目标 Clippy 无警告。连续无效记录会延长扫描，缓存仅保留当前页。另已提取旧 SQL 复现更新后重读第一页问题，后续独立处理。上一模块 05d06eab 的 Linux 整仓四线程测试 2,004 项通过、10 忽略，排除五个已计入父测试的子进程结果，临时目录 doctor 通过。

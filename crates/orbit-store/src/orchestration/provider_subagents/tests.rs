@@ -531,3 +531,28 @@ fn replayed_notices_advance_the_checkpoint_without_replacing_a_later_attempt()
     assert_eq!(store.provider_subagent_event_count("parent", "worker")?, 3);
     Ok(())
 }
+
+#[test]
+fn catchup_counts_readable_events_across_incompatible_payloads() -> Result<(), StoreError> {
+    let store = OrbitStore::open_in_memory()?;
+    for id in ["a", "b", "c", "d"] {
+        store.append_provider_subagent_event(
+            "parent",
+            "worker",
+            TimelinePayload::AssistantThinking {
+                item_id: id.into(),
+                text: id.into(),
+            },
+        )?;
+    }
+    store.execute_raw_sql_batch(
+        "UPDATE provider_subagent_events SET payload_json = '{}' WHERE seq IN (1, 2)",
+    )?;
+    let (page, more) = store.fetch_provider_subagent_events_since("parent", "worker", 0, 1)?;
+    assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), [3]);
+    assert!(more);
+    let (last, more) = store.fetch_provider_subagent_events_since("parent", "worker", 3, 1)?;
+    assert_eq!(last.iter().map(|e| e.seq).collect::<Vec<_>>(), [4]);
+    assert!(!more);
+    Ok(())
+}

@@ -3005,3 +3005,18 @@ Web 已经按事件 epoch 拒收旧行，但卡片会先更新，旧补页的大
 | `crates/orbit-store/src/timeline.rs` | `423d0e241601ab4614c8140720bf752ca79ca59d` | 1750–1908 | 回退时保留行不改事件代际，响应有字节上限 |
 
 WASM crate 5 项通过，包级全目标 Clippy、wasm32 目标、格式、文档和版本检查通过。Web 生产构建通过，有大分包提示。Chrome 在线和断网重载均通过，102 项缓存资源，WASM 12,951,600 字节，配对界面无浏览器错误。尚需验证同代回退截断后的补页和长历史浏览。
+
+## 接手批次一百五十三 · Web 补齐另一台设备回退后的历史
+
+回退广播只内联字节预算以内的事件。原生客户端比较末行与会话 latest_seq 后补页，Web 原先只替换本地副本。双主机模拟 WebSocket 测试在修改前期望一次订阅却收到零次。现在 WASM 应用回退后，只在该主机订阅的会话仍有缺口时沿用现有补页流程。测试确认游标从旧值 99 回到 1，按 1、3 续到 5，完整回退、未订阅会话和同名会话所在的另一主机都没有多发请求。协议、存储与原生端不变。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `151cbbfa21d1eabb7d08c455aa468fb505ce4651` | 59–279、440–491、646–753 | 连接、主机生命周期、消息分发与 RPC |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `8048f1130dec2ace8d8419afe659b4ae54bb549b` | 72–76、566–584 | 回退消息与补页条件 |
+| `apps/desktop/src/lib/wasm-web-backend.test.ts` | `5973e1011f8892d0466d3a2fff537585756d39d9` | 1–100 | 双主机与分段回退 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4ec1ba72e3ec4de956ac0350e5b592771ce3912c` | 1081–1186 | 原生端回退与补页 |
+| `crates/orbit-daemon/src/server/session.rs` | `b6f592a4b7c6a02c2e6877e04e4e42abb6091e96` | 1320–1359 | 向其他已订阅连接广播 |
+| `crates/orbit-daemon/src/server/rpc_collab.rs` | `881ea65823b48ac10edf0bb56eb5e589e36b51d1` | 228–327 | 尾页和前后翻页的不同语义 |
+
+Desktop 类型检查、681 项测试、构建、9 项 Chrome Smoke、IPC 检查和 Tauri 格式通过。Web 构建及 Chrome 在线和离线配对界面通过，102 项缓存，WASM 12,951,600 字节。构建仍有分包和 WASM 特性检测提示。本机缺少 GLib/GObject 开发文件，Tauri Clippy 和测试在编译依赖时停止。模拟测试覆盖真实请求循环，游标与网络使用替身。实时更新穿插分页、重连及真实绑定仍待验证。

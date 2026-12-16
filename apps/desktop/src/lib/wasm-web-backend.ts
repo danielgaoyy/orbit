@@ -72,7 +72,7 @@ export interface BrowserBindings {
 type Wire = Args & {
   op: string;
   request_id?: string;
-  agent?: { agent_id: string };
+  agent?: { agent_id: string; latest_seq?: number };
 };
 type Reply = {
   resolve: (msg: Wire) => void;
@@ -568,6 +568,14 @@ export class WasmWebBackend implements OrbitTransportBackend {
           if (phase === "welcome" && msg.op !== "welcome")
             throw new Error("Expected authenticated host welcome");
           const changed = h.model.receive(json);
+          if (
+            msg.op === "agent_rewound" &&
+            msg.agent &&
+            h.subscriptions.has(msg.agent.agent_id) &&
+            h.model.cursor(msg.agent.agent_id) < (msg.agent.latest_seq ?? 0)
+          ) {
+            void this.timeline(h, msg.agent.agent_id).catch(() => undefined);
+          }
           if (phase === "welcome") {
             phase = "online";
             h.noise = noise;

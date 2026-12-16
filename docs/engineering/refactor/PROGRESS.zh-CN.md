@@ -2810,3 +2810,20 @@ Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入�
 | `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `7c140462b85249e4b9c5d96ac4eaa11952aa292b` | 1–828 | 等价搬移、共用配置 |
 
 相关 13 项测试和 Client Core 全目标 Clippy 通过。继续检查按逻辑 ID 匹配时的分配和主机锁。
+
+## 接手批次一百四十一 · 统一子代理事件标识
+
+存储层和客户端各自匹配思考、消息、工具和用户输入。将同一组键前缀与非空判断放回 TimelinePayload。实时比较借用字符串，按序号已命中时跳过逻辑键；只在批量修改期间存活的索引和 SQLite 键上构造所有权。通知仍按步骤或尾行处理。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `2410d8ee20e66bab880e28389452dc6a15efdda1` | 7–26 | 原客户端键 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `8e3a619c4645c07a2dae975e5df8faf6a7a78d5c` | 1–6 | 移除重复定义 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `a2f25ffca323c39df7fbdd29c724a482258b2024` | 1063–1080、1143–1155 | 原匹配 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `d024699e980226c4edde1bef8b567a6a6d464683` | 1063–1083、1147–1158 | 批量索引与实时借用 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `ec2fd386dc56cb6e5ab74bf9fd18c4efe255cf96` | 183–210、395–415 | 原持久化键和覆盖优先级 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `c9074ed7179d6a02c51c43b71c2076dfd13e1492` | 196–207 | 原字符串格式 |
+| `crates/orbit-protocol/src/orchestration.rs` | `2b6d64a56fb6bb75d6c1319bf24d815dd0f87586` | 266–313 | 共享标识与类型 |
+| `crates/orbit-protocol/src/tests.rs` | `3bb2841cb7b82bfd8c8ab74fc276d8a303542f2f` | 4227–4274 | 四种前缀、冒号、多字节、空值与通知 |
+
+四线程单元测试 Client Core 400 通过、1 忽略，Protocol 117 通过、Store 141 通过。三包 Clippy 全目标通过。未变更线上消息或数据库格式，耗时尚待实测。

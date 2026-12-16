@@ -1063,12 +1063,16 @@ impl OrbitAppCore {
                         .enumerate()
                         .map(|(idx, e)| (e.seq, idx))
                         .collect();
-                    let mut logical_to_idx: HashMap<(&'static str, String), usize> = list
+                    // The index outlives edits to the backing events. Live comparisons can borrow.
+                    let owned_key = |payload: &TimelinePayload| {
+                        payload
+                            .provider_subagent_key()
+                            .map(|(tag, id)| (tag, id.to_owned()))
+                    };
+                    let mut logical_to_idx: HashMap<_, usize> = list
                         .iter()
                         .enumerate()
-                        .filter_map(|(idx, e)| {
-                            provider_subagent_logical_key(&e.payload).map(|k| (k, idx))
-                        })
+                        .filter_map(|(idx, e)| owned_key(&e.payload).map(|k| (k, idx)))
                         .collect();
                     let mut advanced = false;
                     let mut inserted_any = false;
@@ -1076,7 +1080,7 @@ impl OrbitAppCore {
                         if ev.seq > prev_max_seq {
                             advanced = true;
                         }
-                        let lkey = provider_subagent_logical_key(&ev.payload);
+                        let lkey = owned_key(&ev.payload);
                         if let Some(&idx) = seq_to_idx.get(&ev.seq) {
                             list[idx] = ev;
                             if let Some(k) = lkey {
@@ -1143,13 +1147,12 @@ impl OrbitAppCore {
                         .provider_subagent_timelines
                         .entry(key.clone())
                         .or_default();
-                    let lkey = provider_subagent_logical_key(&event.payload);
                     if let Some(slot) = list.iter_mut().find(|e| e.seq == event.seq) {
                         *slot = *event;
-                    } else if let Some(ref k) = lkey
+                    } else if let Some(k) = event.payload.provider_subagent_key()
                         && let Some(slot) = list
                             .iter_mut()
-                            .find(|e| provider_subagent_logical_key(&e.payload).as_ref() == Some(k))
+                            .find(|e| e.payload.provider_subagent_key() == Some(k))
                     {
                         if event.seq >= slot.seq {
                             *slot = *event;

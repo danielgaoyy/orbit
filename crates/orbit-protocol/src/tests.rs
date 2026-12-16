@@ -4223,3 +4223,52 @@ fn provider_subagent_legacy_pages_round_trip_without_cursor_fields() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn provider_subagent_keys_preserve_stored_tags_and_opaque_ids() {
+    let id = "step:同";
+    let thinking = |item_id: &str| TimelinePayload::AssistantThinking {
+        item_id: item_id.into(),
+        text: String::new(),
+    };
+    for (tag, payload) in [
+        ("thinking", thinking(id)),
+        (
+            "msg",
+            TimelinePayload::AssistantMessage {
+                item_id: id.into(),
+                text: String::new(),
+                streaming: true,
+            },
+        ),
+        (
+            "tool",
+            TimelinePayload::ToolCall {
+                call_id: id.into(),
+                status: ToolCallStatus::Running,
+                detail: ToolCallDetail::FileRead {
+                    path: "a".into(),
+                    start_line: None,
+                    end_line: None,
+                },
+                background_task: None,
+            },
+        ),
+        (
+            "user",
+            TimelinePayload::UserPrompt {
+                message_id: id.into(),
+                text: String::new(),
+                badges: vec![],
+            },
+        ),
+    ] {
+        assert_eq!(payload.provider_subagent_key(), Some((tag, id)));
+    }
+    assert_eq!(thinking("").provider_subagent_key(), None);
+    let notice = TimelinePayload::Notice {
+        level: "warning".into(),
+        message: id.into(),
+    };
+    assert_eq!(notice.provider_subagent_key(), None);
+}

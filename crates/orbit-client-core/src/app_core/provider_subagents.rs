@@ -4,26 +4,6 @@ use super::*;
 
 mod projection;
 
-pub(super) fn provider_subagent_logical_key(
-    payload: &TimelinePayload,
-) -> Option<(&'static str, String)> {
-    match payload {
-        TimelinePayload::AssistantThinking { item_id, .. } if !item_id.is_empty() => {
-            Some(("thinking", item_id.clone()))
-        }
-        TimelinePayload::AssistantMessage { item_id, .. } if !item_id.is_empty() => {
-            Some(("msg", item_id.clone()))
-        }
-        TimelinePayload::ToolCall { call_id, .. } if !call_id.is_empty() => {
-            Some(("tool", call_id.clone()))
-        }
-        TimelinePayload::UserPrompt { message_id, .. } if !message_id.is_empty() => {
-            Some(("user", message_id.clone()))
-        }
-        _ => None,
-    }
-}
-
 pub(super) fn collect_running_provider_subagent_parents(h: &HostMemoryState) -> Vec<String> {
     let mut parents: Vec<String> = h
         .provider_subagents

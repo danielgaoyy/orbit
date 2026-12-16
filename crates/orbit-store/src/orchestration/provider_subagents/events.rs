@@ -198,7 +198,11 @@ impl OrbitStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .or_else(|| provider_subagent_dedupe_key(&payload));
+            .or_else(|| {
+                payload
+                    .provider_subagent_key()
+                    .map(|(tag, id)| format!("{tag}:{id}"))
+            });
 
         let existing: Option<(i64, String, String)> = if let Some(ref dkey) = dedupe_key {
             tx.query_row(
@@ -390,28 +394,6 @@ fn next_updated_seq(tx: &rusqlite::Transaction<'_>) -> Result<i64, StoreError> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(max_seq.max(max_upd).saturating_add(1))
-}
-
-fn provider_subagent_dedupe_key(payload: &TimelinePayload) -> Option<String> {
-    match payload {
-        TimelinePayload::AssistantThinking { item_id, .. } if !item_id.is_empty() => {
-            Some(format!("thinking:{item_id}"))
-        }
-        TimelinePayload::AssistantMessage { item_id, .. } if !item_id.is_empty() => {
-            Some(format!("msg:{item_id}"))
-        }
-        TimelinePayload::ToolCall { call_id, .. } if !call_id.is_empty() => {
-            Some(format!("tool:{call_id}"))
-        }
-        TimelinePayload::UserPrompt { message_id, .. } if !message_id.is_empty() => {
-            Some(format!("user:{message_id}"))
-        }
-        // Notices intentionally do NOT deduplicate globally by `{level}:{message}`: doing so
-        // causes later retry bursts (`API error (attempt 1..k)`) or repeated compactions to
-        // collide with historical rows from earlier steps. Step/burst-scoped keys are passed via
-        // `dedupe_key_override`, while unkeyed notices coalesce strictly against the trailing row.
-        _ => None,
-    }
 }
 
 fn is_retry_notice_pair(existing: &TimelinePayload, incoming: &TimelinePayload) -> bool {

@@ -3277,3 +3277,17 @@ Client Core 四线程测试通过 406 项，忽略 1 项。全目标严格 Clipp
 | `crates/orbit-cli/tests/e2e_orchestration.rs` | `886c7f99e0758c5de747fdb69982e49388167a08` | 3228–3475 | 运行中、完成、重连、追问和归档的 daemon 集成验证 |
 
 PR #300 的 13 项 CI 检查全部通过。以上区间已纳入台账，其余新增测试和未列出的行随对应模块补审。上游改变的文件与原生 Stage 缓存及侧栏文件无交集。
+
+## 侧栏合入前复验与上游变更
+
+[原生 Stage PR #303](https://github.com/danielgaoyy/orbit/pull/303) 的 13 项检查全部通过，合入提交为 `851d0def`，合并结果与本地预检的树 `04f41d1220df09cc3eb3a49108f28d6b04ab1033` 一致。侧栏分支接到该提交后，Client Core 与重放前的 `2f34c0a8` 逐文件相同。解决了两段台账的追加冲突。
+
+[上游 #302](https://github.com/danielgaoyy/orbit/pull/302) 新增了按主机更新 Web ACP 可用列表的处理。核对重复快照、其他主机和清空列表。其余登录、更新和平台界面变更留给对应模块审阅。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host/inbound.rs` | `50285dc895c3628b788d8927a2cbcd8534b299dd` | 172–202 | 可用 Provider 及目录快照 |
+| `crates/orbit-client-wasm/src/host/tests.rs` | `1693981d20be89cec2fab902d34c48231c77943d` | 20–61 | 两台主机的 ACP 目录隔离 |
+| `crates/orbit-protocol/src/wire.rs` | `2ffc25db4045e9981d29c10202c3099334a4d8bc` | 3287–3295、3384–3390 | 既有查询和登录消息注释 |
+
+重放后 Core 406 项通过、1 项忽略，WASM 主机测试 7 项通过。Core 全目标严格 Clippy、wasm32 编译、工作区格式、文档索引与版本同步通过。侧栏入口由 4,059 行减至 1,146 行。计入拆出的实现与测试后 Rust 共净增 43 行。设备渲染与能耗仍待测量。

@@ -647,6 +647,11 @@ impl OrbitStore {
             "DELETE FROM turn_lifecycle WHERE agent_id = ?1",
             params![agent_id],
         )?;
+        // Provider timelines can precede their descriptor and have no cascading foreign key.
+        tx.execute(
+            "DELETE FROM provider_subagent_events WHERE parent_agent_id = ?1",
+            params![agent_id],
+        )?;
         tx.execute(
             "DELETE FROM provider_bg_tasks WHERE agent_id = ?1",
             params![agent_id],

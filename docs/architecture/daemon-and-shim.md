@@ -69,6 +69,7 @@ Protocol types separate foreground execution from passive background waits:
 ## 4. Tail-First Pagination & Binary Multimodal Range Streaming
 
 - **Wire pagination**: `WireMessage::SubscribeTimeline` accepts `tail_limit`, returning only the tail window plus `has_older_history` (stale cursors jump directly to the tail window rather than replaying O(N) history, verified by `pitfall_03` / `pitfall_15`). `WireMessage::FetchTimelineBefore` loads earlier `TimelineHistoryPage` chunks on demand.
+- Archiving an agent keeps its provider subagent timelines available for restore. Deleting the parent removes its provider events in the same transaction, including events received before a descriptor. Other parents may use the same subagent IDs.
 - **Zero-Base64 binary Range streaming & server-side media acceleration**:
   - `WireMessage::ReadMediaRange`, `WireMessage::ReadMediaPreview` (`ImageThumbnail`, `VideoPoster`, `VideoFastStream`), `WireMessage::CancelMediaStream`, and `MediaBinaryFrame` (`DIRECT_BIN_MEDIA = 0x4D`, `E2EE_FRAME_MEDIA = 0x03`, `256 KiB` fast streaming chunk / `1 MiB` max chunk, up to 2 GiB media files) stream images, video, audio, and PDFs directly without Base64 expansion.
   - `orbit-daemon` enforces `WorkspaceFileReadScope` authorization (accelerated by a 5 s host-roots / 15 s media-auth cache so multi-chunk reads stay O(1)), temp-file ownership checks, 4 KiB magic-byte sniffing (rejecting non-media source files), and O(1) `stat` ETag validation.

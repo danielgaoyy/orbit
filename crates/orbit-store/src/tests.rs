@@ -3412,6 +3412,34 @@ fn store_with_tail_agent() -> OrbitStore {
 }
 
 #[test]
+fn deleting_an_agent_removes_only_its_provider_timelines() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    let mut other = store.get_agent("ag_tail")?.expect("parent");
+    other.agent_id = "other".into();
+    store.upsert_agent(&other, None)?;
+    for parent in ["ag_tail", "other"] {
+        for sub in ["one", "two"] {
+            store.append_provider_subagent_event(
+                parent,
+                sub,
+                TimelinePayload::AssistantThinking {
+                    item_id: "step".into(),
+                    text: parent.into(),
+                },
+            )?;
+        }
+    }
+    store.archive_agent_soft("ag_tail")?;
+    assert_eq!(store.provider_subagent_event_count("ag_tail", "one")?, 1);
+    store.delete_agent("ag_tail")?;
+    for sub in ["one", "two"] {
+        assert_eq!(store.provider_subagent_event_count("ag_tail", sub)?, 0);
+        assert_eq!(store.provider_subagent_event_count("other", sub)?, 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn status_only_updates_track_wakeups_without_appending_timeline_events() -> Result<(), StoreError> {
     let store = store_with_tail_agent();
     let agent = "ag_tail";

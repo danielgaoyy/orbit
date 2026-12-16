@@ -2523,3 +2523,21 @@ Store 134 项通过，全目标 Clippy 通过。版本与 Windows 守卫检查�
 | `crates/orbit-store/src/tests.rs` | `f49619466bf707423244d7cb205d67af4e0945ab` | 3414–3450 | 唤醒取代前一轮、空闲结束和时间线无新增 |
 
 Store 136 项、全目标 Clippy 和 Daemon 的 r30_01_02_03_comprehensive_regressions 通过。未更改前台计时和结束原因规则。
+
+## 接手批次一百三十三 · 删除父代理时清理其原生子代理事件
+
+子代理描述符有级联外键，事件表允许先于描述符写入。永久删除父代理时按父 ID 在现有事务里清理事件，避免时间线及临时文件引用残留。软归档保留记录，不批量追溯历史孤立行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/workspaces/agents.rs` | `54ebdeacbeafa0951e6ee8d0a9dfd9b8825b6a45` | 602–658 | 原删除事务 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `ddf6368893349cbb8b6551eda5bd78190c5b6e03` | 646–661 | 清理顺序 |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 140–167、199–211 | 外键和按父 ID 的索引 |
+| `crates/orbit-store/src/temp_refs.rs` | `fe4732fa658f75b80b716680e8eaffedc6550ec5` | 646–686 | 临时文件引用查询 |
+| `crates/orbit-store/src/tests.rs` | `4202c5836bc2cbe130b2f3a5a61f4c2d6eb95186` | 3414–3441 | 两个父代理下各两条子代理时间线 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4534–4617 | 区分删除和子代理归档 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part4.rs` | `aa6ac96b75f04363f4f1a3543876c5209b5ec0ef` | 7514–7591 | 删除父代理和本地子代理归档 |
+| `docs/architecture/daemon-and-shim.md` | `249bc4e0b6260704175236e4361f9c6cffdbe720` | 67–73 | 事件保留说明 |
+| `docs/README.md` | `10c6bb20696989c7b75b6f8cc0aa8978e28a3720` | 35 | 索引 |
+
+修复前删除后仍有 1 条事件，预期 0。修复后 Store 137 项、Clippy、Daemon 启动恢复与级联归档回归、文档索引和版本检查通过。

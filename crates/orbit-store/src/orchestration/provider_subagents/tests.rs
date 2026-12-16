@@ -482,3 +482,52 @@ fn provider_subagent_retry_bursts_coalesce_in_place_without_swallowing_later_bur
         .expect("fetch all");
     assert_eq!(all.len(), 3, "expected [burst1, thinking, burst2]");
 }
+
+#[test]
+fn replayed_notices_advance_the_checkpoint_without_replacing_a_later_attempt()
+-> Result<(), StoreError> {
+    let store = OrbitStore::open_in_memory()?;
+    let append = |index, message: &str| {
+        store.append_provider_subagent_timeline_event_with_replay_checkpoint(
+            "parent",
+            "worker",
+            TimelinePayload::Notice {
+                level: "warning".into(),
+                message: message.into(),
+            },
+            "message",
+            "turn",
+            index,
+            10 * index,
+        )
+    };
+    let first = "API error (attempt 1): HTTP 503 No capacity";
+    let second = "API error (attempt 2): HTTP 503 No capacity";
+    let (start, inserted) = append(1, first)?.expect("first attempt");
+    assert!(inserted);
+    let (latest, updated) = append(2, second)?.expect("second attempt");
+    assert!(updated);
+    assert_eq!((latest.seq, latest.timestamp), (start.seq, start.timestamp));
+    for (index, replay) in [(3, first), (4, second)] {
+        let (saved, changed) = append(index, replay)?.expect("replayed notice");
+        assert!(!changed);
+        assert_eq!(saved.seq, start.seq);
+        assert!(
+            matches!(saved.payload, TimelinePayload::Notice { message, .. } if message == second)
+        );
+        let cp = store
+            .get_turn_replay_checkpoint("parent", "message")?
+            .expect("checkpoint");
+        assert_eq!(
+            (cp.committed_spill_count, cp.committed_byte_offset),
+            (index, 10 * index)
+        );
+        assert!(append(index, "already committed")?.is_none());
+    }
+    let (separator, _) = append(5, "connected")?.expect("separator");
+    let (new_burst, changed) = append(6, first)?.expect("new burst");
+    assert!(changed);
+    assert!(new_burst.seq > separator.seq && separator.seq > start.seq);
+    assert_eq!(store.provider_subagent_event_count("parent", "worker")?, 3);
+    Ok(())
+}

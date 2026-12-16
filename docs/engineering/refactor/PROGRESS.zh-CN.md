@@ -2561,3 +2561,18 @@ Store 136 项、全目标 Clippy 和 Daemon 的 r30_01_02_03_comprehensive_regre
 | `crates/orbit-client-core/src/app_core/tests.rs` | `017df7182533c840bfc6fc00042e5a1742463ed2` | 7538–7558、7581–7628、7674–7729 | 翻页防空转和实时事件穿插 |
 
 Store 137 项及全目标 Clippy 通过。基线 orchestration.rs 已读完。更新游标与原始行号不同，密集原位更新时的跨页行为仍需单独验证。
+
+## 接手批次一百三十五 · 合并原生子代理事件的重放与提交路径
+
+九处重复的检查点写入和提交收敛到同一事务出口。只在新增或实际更新事件时查询下一序号。保留可见事件原序号和时间戳、更新序号单调性、旧格式通知和已结束尝试的重放规则。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `5ef964db3105c671f276f9d8ffb55c1d48700c9e` | 66–97、122–174、198–202、247–262、274–282、296–301、310–320、327–332、378–418 | 原重复路径，完整逻辑见基线批次一百三十四 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `94953e53cfc37b86c1a480adadb1806a5a294246` | 69–93、120–322、368–389 | 重放判定、写入与统一提交 |
+| `crates/orbit-store/src/orchestration/provider_subagents/tests.rs` | `645bf4a27dfc4414a49a7fc32901f0e30c1ca694` | 485–533 | 重复回放仅推进检查点，独立重试段保持原样 |
+| `crates/orbit-store/src/shim_recovery/replay.rs` | `b4540a65c8414611f382a0f1c101ddb113f4feef` | 42–111 | 检查点接口 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 1410–1482 | 真实变化才推送 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part1.rs` | `e700f3642175870c28d476e3507db268b6ec117a` | 7523–7592 | 注入检查点失败及重试 |
+
+验证通过 Store 138 项单测、全部目标 Clippy 和 Daemon R11 原子重放集成测试，覆盖检查点失败回滚、重试及广播去重。密集原位更新下的跨页补拉仍需对照客户端游标验证。

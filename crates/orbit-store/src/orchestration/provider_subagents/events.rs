@@ -74,19 +74,18 @@ impl OrbitStore {
         payload: TimelinePayload,
         dedupe_key_override: Option<&str>,
     ) -> Result<(ProviderSubagentEvent, bool), StoreError> {
-        let (ev_opt, mutated) = self.append_provider_subagent_event_upsert_inner(
+        self.append_provider_subagent_event_upsert_inner(
             parent_agent_id,
             subagent_id,
             payload,
             dedupe_key_override,
             None,
-        )?;
-        let ev = ev_opt.ok_or_else(|| {
+        )?
+        .ok_or_else(|| {
             StoreError::InvalidArgument(
                 "uncheckpointed provider subagent timeline append returned None".into(),
             )
-        })?;
-        Ok((ev, mutated))
+        })
     }
 
     /// Appends/upserts a provider subagent timeline event AND advances
@@ -131,7 +130,7 @@ impl OrbitStore {
         spill_index: u64,
         next_byte_offset: u64,
     ) -> Result<Option<(ProviderSubagentEvent, bool)>, StoreError> {
-        let (ev_opt, mutated) = self.append_provider_subagent_event_upsert_inner(
+        self.append_provider_subagent_event_upsert_inner(
             parent_agent_id,
             subagent_id,
             payload,
@@ -142,8 +141,7 @@ impl OrbitStore {
                 spill_index,
                 next_byte_offset,
             )),
-        )?;
-        Ok(ev_opt.map(|ev| (ev, mutated)))
+        )
     }
 
     fn append_provider_subagent_event_upsert_inner(
@@ -153,7 +151,7 @@ impl OrbitStore {
         payload: TimelinePayload,
         dedupe_key_override: Option<&str>,
         replay_cp: Option<(&str, &str, u64, u64)>,
-    ) -> Result<(Option<ProviderSubagentEvent>, bool), StoreError> {
+    ) -> Result<Option<(ProviderSubagentEvent, bool)>, StoreError> {
         let mut conn = self.write_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some((cp_msg_id, _, spill_index, _)) = replay_cp
@@ -165,10 +163,36 @@ impl OrbitStore {
             )?
         {
             tx.commit()?;
-            return Ok((None, false));
+            return Ok(None);
         }
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
+
+        // Replays can advance the checkpoint even when they leave the event unchanged.
+        let result = Self::write_provider_subagent_event_in_tx(
+            &tx,
+            parent_agent_id,
+            subagent_id,
+            payload,
+            dedupe_key_override,
+        )?;
+        Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
+        tx.commit()?;
+        Ok(Some(result))
+    }
+
+    fn write_provider_subagent_event_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        parent_agent_id: &str,
+        subagent_id: &str,
+        payload: TimelinePayload,
+        dedupe_key_override: Option<&str>,
+    ) -> Result<(ProviderSubagentEvent, bool), StoreError> {
+        let event = |seq: i64, timestamp, payload| ProviderSubagentEvent {
+            seq: seq as u64,
+            parent_agent_id: parent_agent_id.to_string(),
+            subagent_id: subagent_id.to_string(),
+            timestamp,
+            payload,
+        };
         let payload_json = serde_json::to_string(&payload)?;
         let dedupe_key = dedupe_key_override
             .map(str::trim)
@@ -176,211 +200,100 @@ impl OrbitStore {
             .map(ToString::to_string)
             .or_else(|| provider_subagent_dedupe_key(&payload));
 
-        let (max_seq, max_upd): (i64, i64) = tx.query_row(
-            "SELECT
-                 COALESCE((SELECT MAX(seq) FROM provider_subagent_events), 0),
-                 COALESCE((SELECT MAX(updated_seq) FROM provider_subagent_events), 0)",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let next_updated_seq = max_seq.max(max_upd).saturating_add(1);
-
-        if let Some(ref dkey) = dedupe_key {
-            let existing: Option<(i64, String, String)> = tx
-                .query_row(
-                    "SELECT seq, payload_json, timestamp
+        let existing: Option<(i64, String, String)> = if let Some(ref dkey) = dedupe_key {
+            tx.query_row(
+                "SELECT seq, payload_json, timestamp
                      FROM provider_subagent_events
                      WHERE parent_agent_id = ?1 AND subagent_id = ?2 AND dedupe_key = ?3
                      LIMIT 1",
-                    params![parent_agent_id, subagent_id, dkey],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            if let Some((existing_seq, existing_json, existing_ts)) = existing {
-                if existing_json == payload_json {
-                    Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
-                    tx.commit()?;
-                    return Ok((
-                        Some(ProviderSubagentEvent {
-                            seq: existing_seq as u64,
-                            parent_agent_id: parent_agent_id.to_string(),
-                            subagent_id: subagent_id.to_string(),
-                            timestamp: parse_ts(&existing_ts),
-                            payload,
-                        }),
-                        false,
-                    ));
-                }
-                if let Ok(existing_payload) =
-                    serde_json::from_str::<TimelinePayload>(&existing_json)
-                    && should_ignore_provider_subagent_downgrade(&existing_payload, &payload)
-                {
-                    Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
-                    tx.commit()?;
-                    return Ok((
-                        Some(ProviderSubagentEvent {
-                            seq: existing_seq as u64,
-                            parent_agent_id: parent_agent_id.to_string(),
-                            subagent_id: subagent_id.to_string(),
-                            timestamp: parse_ts(&existing_ts),
-                            payload: existing_payload,
-                        }),
-                        false,
-                    ));
-                }
-                tx.execute(
-                    "UPDATE provider_subagent_events
-                     SET payload_json = ?1, updated_seq = ?2
-                     WHERE seq = ?3",
-                    params![payload_json, next_updated_seq, existing_seq],
-                )?;
-                Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
-                tx.commit()?;
-                return Ok((
-                    Some(ProviderSubagentEvent {
-                        seq: existing_seq as u64,
-                        parent_agent_id: parent_agent_id.to_string(),
-                        subagent_id: subagent_id.to_string(),
-                        timestamp: parse_ts(&existing_ts),
-                        payload,
-                    }),
-                    true,
-                ));
-            } else {
-                // Pre-upgrade replay guard: if an upgraded daemon replays an earlier transcript step
-                // (`notice:error_burst:<N>` / `notice:compaction:<N>` / `notice:step:<N>`) against a
-                // pre-existing subagent that already persisted legacy `notice:{level}:{message}` rows
-                // AND already advanced past step `N`, do not append out-of-order rows at the tail.
-                if let Some(notice_step) = extract_scoped_notice_step(dkey)
-                    && let Some((legacy_seq, legacy_ts)) = find_pre_upgrade_replayed_notice_in_tx(
-                        &tx,
-                        parent_agent_id,
-                        subagent_id,
-                        notice_step,
-                    )?
-                {
-                    Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
-                    tx.commit()?;
-                    return Ok((
-                        Some(ProviderSubagentEvent {
-                            seq: legacy_seq as u64,
-                            parent_agent_id: parent_agent_id.to_string(),
-                            subagent_id: subagent_id.to_string(),
-                            timestamp: parse_ts(&legacy_ts),
-                            payload,
-                        }),
-                        false,
-                    ));
-                }
-
-                // Self-heal legacy pre-dedupe_key rows when an identical non-notice payload is
-                // replayed on restart. Notice rows are intentionally excluded because unkeyed
-                // notices live with `dedupe_key IS NULL` and pre-upgrade notice replay is already
-                // guarded by `find_pre_upgrade_replayed_notice_in_tx`.
-                if !matches!(payload, TimelinePayload::Notice { .. }) {
-                    let legacy_match: Option<(i64, String)> = tx
-                        .query_row(
-                            "SELECT seq, timestamp
-                             FROM provider_subagent_events
-                             WHERE parent_agent_id = ?1
-                               AND subagent_id = ?2
-                               AND dedupe_key IS NULL
-                               AND payload_json = ?3
-                             ORDER BY seq DESC
-                             LIMIT 1",
-                            params![parent_agent_id, subagent_id, payload_json],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .optional()?;
-                    if let Some((legacy_seq, legacy_ts)) = legacy_match {
-                        tx.execute(
-                            "UPDATE provider_subagent_events SET dedupe_key = ?1 WHERE seq = ?2",
-                            params![dkey, legacy_seq],
-                        )?;
-                        Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
-                        tx.commit()?;
-                        return Ok((
-                            Some(ProviderSubagentEvent {
-                                seq: legacy_seq as u64,
-                                parent_agent_id: parent_agent_id.to_string(),
-                                subagent_id: subagent_id.to_string(),
-                                timestamp: parse_ts(&legacy_ts),
-                                payload,
-                            }),
-                            false,
-                        ));
-                    }
-                }
-            }
+                params![parent_agent_id, subagent_id, dkey],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
         } else if matches!(payload, TimelinePayload::Notice { .. }) {
-            // Unkeyed notices coalesce ONLY against the immediately preceding trailing row so
-            // consecutive retry attempts update one row in place while separated bursts never
-            // swallow attempts 1..k into an earlier historical burst.
-            let trailing: Option<(i64, String, String)> = tx
-                .query_row(
-                    "SELECT seq, payload_json, timestamp
+            // Only adjacent unkeyed notices may belong to the same retry burst.
+            tx.query_row(
+                "SELECT seq, payload_json, timestamp
                      FROM provider_subagent_events
                      WHERE parent_agent_id = ?1 AND subagent_id = ?2
                      ORDER BY seq DESC
                      LIMIT 1",
-                    params![parent_agent_id, subagent_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            if let Some((last_seq, last_json, last_ts)) = trailing {
-                if last_json == payload_json {
-                    Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
-                    tx.commit()?;
-                    return Ok((
-                        Some(ProviderSubagentEvent {
-                            seq: last_seq as u64,
-                            parent_agent_id: parent_agent_id.to_string(),
-                            subagent_id: subagent_id.to_string(),
-                            timestamp: parse_ts(&last_ts),
-                            payload,
-                        }),
-                        false,
-                    ));
-                }
-                if let Ok(last_payload) = serde_json::from_str::<TimelinePayload>(&last_json)
-                    && is_retry_notice_pair(&last_payload, &payload)
+                params![parent_agent_id, subagent_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+
+        if let Some((seq, json, timestamp)) = existing {
+            let timestamp = parse_ts(&timestamp);
+            if json == payload_json {
+                return Ok((event(seq, timestamp, payload), false));
+            }
+            let previous = serde_json::from_str::<TimelinePayload>(&json).ok();
+            if dedupe_key.is_some()
+                || previous
+                    .as_ref()
+                    .is_some_and(|old| is_retry_notice_pair(old, &payload))
+            {
+                if let Some(old) = previous
+                    && should_ignore_provider_subagent_downgrade(&old, &payload)
                 {
-                    if should_ignore_provider_subagent_downgrade(&last_payload, &payload) {
-                        Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
-                        tx.commit()?;
-                        return Ok((
-                            Some(ProviderSubagentEvent {
-                                seq: last_seq as u64,
-                                parent_agent_id: parent_agent_id.to_string(),
-                                subagent_id: subagent_id.to_string(),
-                                timestamp: parse_ts(&last_ts),
-                                payload: last_payload,
-                            }),
-                            false,
-                        ));
-                    }
+                    return Ok((event(seq, timestamp, old), false));
+                }
+                tx.execute(
+                    "UPDATE provider_subagent_events SET payload_json = ?1, updated_seq = ?2 WHERE seq = ?3",
+                    params![payload_json, next_updated_seq(tx)?, seq],
+                )?;
+                return Ok((event(seq, timestamp, payload), true));
+            }
+        } else if let Some(ref dkey) = dedupe_key {
+            // Pre-upgrade replay guard: if an upgraded daemon replays an earlier transcript step
+            // (`notice:error_burst:<N>` / `notice:compaction:<N>` / `notice:step:<N>`) against a
+            // pre-existing subagent that already persisted legacy `notice:{level}:{message}` rows
+            // AND already advanced past step `N`, do not append out-of-order rows at the tail.
+            if let Some(notice_step) = extract_scoped_notice_step(dkey)
+                && let Some((legacy_seq, legacy_ts)) = find_pre_upgrade_replayed_notice_in_tx(
+                    tx,
+                    parent_agent_id,
+                    subagent_id,
+                    notice_step,
+                )?
+            {
+                return Ok((event(legacy_seq, parse_ts(&legacy_ts), payload), false));
+            }
+
+            // Self-heal legacy pre-dedupe_key rows when an identical non-notice payload is
+            // replayed on restart. Notice rows are intentionally excluded because unkeyed
+            // notices live with `dedupe_key IS NULL` and pre-upgrade notice replay is already
+            // guarded by `find_pre_upgrade_replayed_notice_in_tx`.
+            if !matches!(payload, TimelinePayload::Notice { .. }) {
+                let legacy_match: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT seq, timestamp
+                         FROM provider_subagent_events
+                         WHERE parent_agent_id = ?1
+                           AND subagent_id = ?2
+                           AND dedupe_key IS NULL
+                           AND payload_json = ?3
+                         ORDER BY seq DESC
+                         LIMIT 1",
+                        params![parent_agent_id, subagent_id, payload_json],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((legacy_seq, legacy_ts)) = legacy_match {
                     tx.execute(
-                        "UPDATE provider_subagent_events
-                         SET payload_json = ?1, updated_seq = ?2
-                         WHERE seq = ?3",
-                        params![payload_json, next_updated_seq, last_seq],
+                        "UPDATE provider_subagent_events SET dedupe_key = ?1 WHERE seq = ?2",
+                        params![dkey, legacy_seq],
                     )?;
-                    Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
-                    tx.commit()?;
-                    return Ok((
-                        Some(ProviderSubagentEvent {
-                            seq: last_seq as u64,
-                            parent_agent_id: parent_agent_id.to_string(),
-                            subagent_id: subagent_id.to_string(),
-                            timestamp: parse_ts(&last_ts),
-                            payload,
-                        }),
-                        true,
-                    ));
+                    return Ok((event(legacy_seq, parse_ts(&legacy_ts), payload), false));
                 }
             }
         }
-
+        let next_updated_seq = next_updated_seq(tx)?;
+        let now = Utc::now();
         tx.execute(
             "INSERT INTO provider_subagent_events
                 (parent_agent_id, subagent_id, timestamp, payload_json, dedupe_key, updated_seq)
@@ -388,31 +301,20 @@ impl OrbitStore {
             params![
                 parent_agent_id,
                 subagent_id,
-                now_str,
+                now.to_rfc3339(),
                 payload_json,
                 dedupe_key.as_deref(),
                 next_updated_seq
             ],
         )?;
-        let seq = tx.last_insert_rowid() as u64;
-        if (seq as i64) > next_updated_seq {
+        let seq = tx.last_insert_rowid();
+        if seq > next_updated_seq {
             tx.execute(
                 "UPDATE provider_subagent_events SET updated_seq = ?1 WHERE seq = ?2",
-                params![seq as i64, seq as i64],
+                params![seq, seq],
             )?;
         }
-        Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
-        tx.commit()?;
-        Ok((
-            Some(ProviderSubagentEvent {
-                seq,
-                parent_agent_id: parent_agent_id.to_string(),
-                subagent_id: subagent_id.to_string(),
-                timestamp: now,
-                payload,
-            }),
-            true,
-        ))
+        Ok((event(seq, now, payload), true))
     }
 
     pub fn fetch_provider_subagent_events_since(
@@ -464,6 +366,17 @@ impl OrbitStore {
         }
         Ok((events, has_more))
     }
+}
+
+fn next_updated_seq(tx: &rusqlite::Transaction<'_>) -> Result<i64, StoreError> {
+    let (max_seq, max_upd): (i64, i64) = tx.query_row(
+        "SELECT
+             COALESCE((SELECT MAX(seq) FROM provider_subagent_events), 0),
+             COALESCE((SELECT MAX(updated_seq) FROM provider_subagent_events), 0)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(max_seq.max(max_upd).saturating_add(1))
 }
 
 fn provider_subagent_dedupe_key(payload: &TimelinePayload) -> Option<String> {

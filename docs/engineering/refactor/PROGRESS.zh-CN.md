@@ -3195,3 +3195,99 @@ Core 四线程测试通过 406 项，忽略 1 项，包含附加数据变更和�
 ## Web 历史恢复合入
 
 [PR #301](https://github.com/danielgaoyy/orbit/pull/301) 于 2026 年 12 月 16 日合入 `main`，提交 `38e06947`。六项必需检查、Windows Rust 与 Tauri 打包通过。合入树与评审分支 `d559a4a4` 一致。原生 Stage 提交接到该合入点后逐文件对照，与原分支 `ccbe06b5` 内容一致。
+
+## 侧栏项目归属与路径
+
+侧栏创建项目组和归属现有工作区共用同一套根目录优先级。项目名与旧 worktree 路径匹配共用目录名提取。移动路径、归属和 Git 元数据函数到 `sidebar/projects.rs`，保留公共入口。Launchpad 的候选项目筛选仍按原有条件执行。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/sidebar.rs` | `6c8533a9246b8f693c5aee6d8823ecee0884719f` | 1–1899、1970–2369、3283–3430、3778–3826 | 侧栏投影、项目归属、会话与工作区折叠、目录格式 |
+| `crates/orbit-client-core/src/sidebar/projects.rs` | `17ac496b4fc524d12b1e80d01c55e71c26d76ca4` | 1–299 | 提取后的路径匹配、工作区归属和 Git 元数据 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `3ac6f77da5eca68a4b973cdd8856828798975d58` | 1450–1660 | 主机快照、分支状态与释放读锁后的侧栏投影 |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `1fbd5e64505c8111c2ae463582fc743a92ef7149` | 205–245 | 侧问题上下文复用分支解析 |
+| `crates/orbit-client-core/src/viewmodel.rs` | `d5f3d3bbdec80cd541daacee5005cac0ae821161` | 888–1020 | 路径规范化与等价比较 |
+
+侧栏 16 项测试和 Client Core 全目标严格 Clippy 通过。测试覆盖嵌套 worktree 归属、Windows 路径、项目列表和 Launchpad，以及切换筛选条件。侧栏入口由 4,059 行减到 3,770 行，新增模块 299 行。
+
+## 侧栏搜索和筛选
+
+将查询词解析、主机与 Provider 过滤、会话和项目匹配，以及「活跃与未读」筛选移到 `sidebar/search.rs`。保留 `ParsedSidebarQuery` 的导入路径和匹配顺序。iOS 消费 Core 搜索结果，Desktop 的标题高亮与模糊匹配仍由其侧栏模型处理。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/sidebar.rs` | `6c8533a9246b8f693c5aee6d8823ecee0884719f` | 557–757、2369–2828、2932–3084 | 搜索、工作区和项目列显示、跨主机查询用例 |
+| `crates/orbit-client-core/src/sidebar/search.rs` | `8a1f77c42ce39b2d638adc0e603c58593c8723ae` | 1–196 | 提取后的解析、筛选与匹配 |
+| `apps/desktop/src/components/sidebar/sidebar-model.ts` | `bfc51bc81a472c3ca4e2292f37a260a1d2a80f62` | 338–433 | Desktop 查询词与标题高亮 |
+| `apps/ios/Sources/Store/OrbitIosStore+Parity.swift` | `b31931f8f632b4b3d7ddc2f721ca4b1f2ffbf59b` | 1927–1971 | iOS 接收 Core 搜索结果并整理列表 |
+
+侧栏 16 项测试及 Client Core 全目标严格 Clippy 通过。测试覆盖同一查询词在不同主机上的匹配、分支名与工作区标题，以及置顶和待审批会话。
+
+## 新会话的项目候选
+
+把 Launchpad 的项目候选构建移到 `sidebar/launchpad.rs`。新会话仍按主机筛选项目，同目录候选按置顶项目、活跃工作区、发现目录和当前目录的顺序去重。Desktop 和 iOS 的候选读取路径均已对照。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/sidebar.rs` | `6c8533a9246b8f693c5aee6d8823ecee0884719f` | 1644–1801、2471–2602、2731–2828 | 候选顺序、目录名、多主机列表 |
+| `crates/orbit-client-core/src/sidebar/launchpad.rs` | `d985158f1fe292d872127f6908eee0a7363e1840` | 1–165 | 提取后的候选构建 |
+| `apps/desktop/src/components/composer/composer-hero-header.tsx` | `3f1a1c58d5360af52f5af974aeccc0ec83547a30` | 132–175、307–332 | 项目选择与 Git 能力 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `f10c2744a7255815f536315d3687f71791d5d2e7` | 2045–2069 | 当前主机的项目候选 |
+
+侧栏 16 项测试、全目标严格 Clippy、格式和 diff 检查通过。
+
+## 侧栏和主机详情的会话排序
+
+把排序与手动顺序应用放到 `sidebar/ordering.rs`。侧栏与主机详情共用用户发言时间和创建时间的提取逻辑。主机详情继续只在发言时间相同时解析第二个排序键，侧栏继续为每条会话预先计算时间键。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/sidebar.rs` | `6c8533a9246b8f693c5aee6d8823ecee0884719f` | 1–4059 | 侧栏生产代码、测试夹具及 16 项回归，含跨主机审批、项目归属、排序与偏好 |
+| `crates/orbit-client-core/src/sidebar/ordering.rs` | `77dcc1008d01e205aa749fb47e4aafb253240d60` | 1–135 | 手动排序、稳定顺序、共用时间键 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `3ac6f77da5eca68a4b973cdd8856828798975d58` | 1331–1365 | 主机详情排序调用点 |
+
+Client Core 四线程测试通过 406 项，忽略 1 项，严格 Clippy、格式和 diff 检查通过。
+
+## 侧栏回归用例独立文件
+
+将 16 项侧栏回归用例及其夹具移到 `sidebar/tests.rs`。与移动前的版本对照，差异只有外层缩进和一处格式化换行。侧栏入口现为 1,146 行，模块实现与用例各自可单独阅读。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/sidebar/tests.rs` | `f40cb93cfbf50917eefec4aaab6568cf0443fc0e` | 1–2161 | 由原文件逐行审阅及移动前后对照确认，覆盖项目归属、搜索和排序 |
+
+Client Core 四线程测试通过 406 项，忽略 1 项。全目标严格 Clippy 和 `orbit-client-wasm` 的 wasm32 编译检查通过。
+
+## 上游 Overview 子代理修复
+
+`102f6914` 合入 [PR #300](https://github.com/danielgaoyy/orbit/pull/300)。已完成的交互子代理仍显示在父会话 Overview。空闲运行时关闭前检查待发消息和运行代际，后续提示词可以恢复会话，用户仍可手动归档。ACP 工具更新和 Desktop 历史记录都读取延迟加载的 Orbit 工具参数。Android、iOS 和 HarmonyOS 对照了显式归档的过滤逻辑。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `3c2df79f195082de21859ca8b25423f7469cd41c` | 3270–3271、3380–3381、3573–3637 | 完成通知、后台归档与交互子代理休眠 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `8263bf8e081972fa2ae5774af395a6ebfb70fe00` | 1326–1335、1603–1609、1654 | 交互子代理分类与后台标志 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `0265a13500c75b3cd6868e018a9432af8cd10055` | 1818–1946 | 运行时休眠、提示词锁顺序和进程清理 |
+| `crates/orbit-daemon/src/manager/spill_journal.rs` | `eb4b33ec48c4c0280f7656050bd089576035efae` | 1331–1339 | 尚未确认和持久化的投递 |
+| `crates/orbit-providers/src/managed_dispatch.rs` | `7016301f75b3121888fc5bf28875609d25443930` | 2–395 | 工具参数解析及已有字段在后续事件中的保留 |
+| `apps/desktop/src/lib/subagents.ts` | `fab611bd03e51feb2884beb1e0b37f2db2a72042` | 898–923、979–1065、1204–1221、1284 | 旧工具记录的解析和子代理匹配 |
+| `apps/ios/Sources/Sheets/SessionOverviewSheet.swift` | `90b3526ce72501d34348d04d59a539299905c0a3` | 174–192 | 子代理去重与归档过滤 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `115169f26e698d2e320eba1c4e7df43f80ba39b6` | 9419–9441 | 收集本机和其他主机已归档子代理 |
+| `apps/android/app/src/main/java/dev/orbit/android/ui/stage/StageRows.kt` | `a0f5bebf08b15d96a8bfb5bc6e4179d41c13a4fa` | 1589–1612、1626–1630 | 按主机过滤归档子代理 |
+| `apps/harmony/entry/src/main/ets/model/stores/OrbitSubagentCrewStore.ets` | `251b8e76949ec34bb765309d1363184193f64cca` | 210、484、588 | 仅按显式归档状态隐藏会话 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `886c7f99e0758c5de747fdb69982e49388167a08` | 3228–3475 | 运行中、完成、重连、追问和归档的 daemon 集成验证 |
+
+PR #300 的 13 项 CI 检查全部通过。以上区间已纳入台账，其余新增测试和未列出的行随对应模块补审。上游改变的文件与原生 Stage 缓存及侧栏文件无交集。
+
+## 侧栏合入前复验与上游变更
+
+[原生 Stage PR #303](https://github.com/danielgaoyy/orbit/pull/303) 的 13 项检查全部通过，合入提交为 `851d0def`，合并结果与本地预检的树 `04f41d1220df09cc3eb3a49108f28d6b04ab1033` 一致。侧栏分支接到该提交后，Client Core 与重放前的 `2f34c0a8` 逐文件相同。解决了两段台账的追加冲突。
+
+[上游 #302](https://github.com/danielgaoyy/orbit/pull/302) 新增了按主机更新 Web ACP 可用列表的处理。核对重复快照、其他主机和清空列表。其余登录、更新和平台界面变更留给对应模块审阅。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host/inbound.rs` | `50285dc895c3628b788d8927a2cbcd8534b299dd` | 172–202 | 可用 Provider 及目录快照 |
+| `crates/orbit-client-wasm/src/host/tests.rs` | `1693981d20be89cec2fab902d34c48231c77943d` | 20–61 | 两台主机的 ACP 目录隔离 |
+| `crates/orbit-protocol/src/wire.rs` | `2ffc25db4045e9981d29c10202c3099334a4d8bc` | 3287–3295、3384–3390 | 既有查询和登录消息注释 |
+
+重放后 Core 406 项通过、1 项忽略，WASM 主机测试 7 项通过。Core 全目标严格 Clippy、wasm32 编译、工作区格式、文档索引与版本同步通过。侧栏入口由 4,059 行减至 1,146 行。计入拆出的实现与测试后 Rust 共净增 43 行。设备渲染与能耗仍待测量。

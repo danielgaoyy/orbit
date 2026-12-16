@@ -2590,3 +2590,90 @@ Store 137 项及全目标 Clippy 通过。基线 orchestration.rs 已读完。�
 | `crates/orbit-store/src/tests.rs` | `75d0eb3c24e0be186a3a32af874aea8149dc3e59` | 3414–3441 | 两个代理的归档、删除和后续写入顺序 |
 
 修复前回归用例在删除后读到 Some(2)，预期 None。修复后 Store 单测 139 项、Store 与整仓全目标 Clippy、格式、文档索引、版本和 Windows 守卫全部通过。整仓运行态测试正在进行。
+
+## 上游增量 · 编排存储模块同步至 `e3eabb0e`
+
+逐项对照 #289 和 #292 的版本更新与变更说明、#291 的 Windows PowerShell 5.1 模块目录隔离和更新器环境恢复、#293 的升级后可执行文件名匹配与测试。表中仅计入实际读过的增删行。#290 合并后的 Store 及重构文档与 `fc75d1be` 一致。前 15 个本地提交移至合入点后，`git range-diff fc75d1be..d80e01f0 e3eabb0e..903f9b2f` 逐项等价。
+
+### `f313043f` → `83462308`
+
+| 文件 | 原 Blob · 实读行 | 新 Blob · 实读行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `c7e1686647366596768968e08eb2231db834f72d` · — | `0cba295af9e5c357f1298798e0bcad4c2f8e10ca` · 13–22 |
+| `Cargo.lock` | `30ad1194db0b0607e7bfb666ef183dede8188d5e` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 | `e055d883bebc1d54cb2f5f5411cddda372657455` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 |
+| `Cargo.toml` | `7f72656eb4fed4f153028185eee29136e42762a7` · 24 | `11e289ef65580e8cbdf947656bea888eee41472c` · 24 |
+| `apps/android/app/build.gradle.kts` | `9febde68028ce9a3119ec1c0670a887dcfd0129c` · 49–50 | `153d65895405828847ea3f404876e8ad60405e72` · 49–50 |
+| `apps/desktop/package-lock.json` | `0ebd20c7a6918068fc3e35fd0ada206f3ace8326` · 3、9 | `99b5299cd13f467f4cb9a55785486726ab9d85e6` · 3、9 |
+| `apps/desktop/package.json` | `9e51f4dc4620e980b5b1812679f00c439057e884` · 4 | `5bd46f85b668ac2aad58333224a3fa141c45528c` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `08d9747c00fb9624bf441f19364ea512f6469674` · 60、223、225 | `52bab1488e18138afbf875bd4b3a6f848efe4b58` · 60、223、225 |
+| `apps/desktop/src-tauri/Cargo.lock` | `37bbebda9e68bd3aca0e3b832df5e768bfddad81` · 3890、3922、3943、3979、3991、4012、4029、4047 | `4e0198a9b12aa44ed5db33f41d84e0fd408cee53` · 3890、3922、3943、3979、3991、4012、4029、4047 |
+| `apps/desktop/src-tauri/Cargo.toml` | `af082595871f4aae1dd94a169e5ef40d96860715` · 3 | `653405b159ff67383c84687ce693b2d50f75445b` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `79af7e2f479327abf9294865744723f4ad31fc7b` · 4 | `30b5d629858ba00fad8cd2bb5c44e8b3d6cccac2` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `daf473995fcdf8287d8e4753b1993d9b6b885f4d` · 51 | `209e9f312ecc0713d5c6e78da8a4bd44e43daec8` · 51 |
+| `apps/desktop/src/lib/ipc/client.ts` | `43a6cc52a1611a3803e94e13b41edeedcc804f00` · 840 | `14f07563ce0e88138ebc04a893ff45d273e616e8` · 840 |
+| `apps/docs/package-lock.json` | `876326bd3ff8313e6a36b9efbe4b5b98a1316e1b` · 3、9 | `c3ad65fb2a37217d1c82e51dc95e98b6a74901d2` · 3、9 |
+| `apps/docs/package.json` | `a232a5a5afda433007c514be22df7d622f96e380` · 4 | `6368d3f27725ba9daf47259e5bd9e1458ea178d4` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `1d5b2924aa8b16bdbfab35b22bd18292f69c4965` · 3 | `a794ad78092eb5a45517371899a761eab352a00b` · 3 |
+| `apps/harmony/AppScope/app.json5` | `8c4ec7a2a752564c5b57c2dca5dd1c85da74f401` · 5–6 | `cf70d3c8a8b7c29563aad1f14bc57a0ddf9bcd25` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `d2e9c6d528bdce1c2a93b2997ad1dbbf16583bde` · 10562 | `a12bfa0e64227648aef42a8912a6614686788df8` · 10562 |
+| `apps/ios/project.yml` | `e9ffcf10869dfdeb9943479917a78411ff6436c0` · 13–14 | `27fb4fe53ffef996063142a2a796800a25a369ab` · 13–14 |
+
+### `83462308` → `23db660d`
+
+| 文件 | 原 Blob · 实读行 | 新 Blob · 实读行 |
+| --- | --- | --- |
+| `apps/desktop/src-tauri/src/shell_prefs.rs` | `4a24e9cc413a1ed69ee36144ea8528cccf46b3c5` · 260–261、307–308、320 | `d51f4c9ca01e4b985a7299d840e9f32d7341d599` · 260、306 |
+| `apps/desktop/src-tauri/src/updater.rs` | `1e200825a202d82dedd820cbb82327125f51b123` · 2098、2361–2367、2588–2593、5265、5306、5606、5770 | `e3bdb9a426ebb0f9a9d92294c17584eafc33e48e` · 2089–2114、2124–2127、2390–2400、2402–2403、2509–2529、2630–2642、5328、5369、5669、5681–5823、5976 |
+| `crates/orbit-cli/src/service/windows.rs` | `c9067c54a101445a5d4a377ddc79a466e3ce174f` · 649–653、685、921–928、973–980、996、1032、1218、1251、1281–1288 | `628dda53126fc843385e1279932ac2285fffaed5` · 648–653、655、663–667、692、928、973、989、1025、1031–1111、1292、1325、1355–1360 |
+| `crates/orbit-client-core/src/desktop_ops.rs` | `553559c8bd9d41c5f25a94dc7ace927c0fb66805` · — | `7fb79a3d53b8655796167cf08a1bab4afe47beb5` · 2433 |
+| `crates/orbit-client-core/src/windows_acl.rs` | `4695b7ebf1ad76da613d31117d2cf4a526ddfebc` · 10–11、13–14、75、151、172、177 | `eb3710d632c6acd9f7101a9420fff0dfd6962416` · 10–11、13–18、23–35、92、168、189、194、206–310 |
+| `crates/orbit-daemon/src/hooks.rs` | `ab92347f11c16a2ee5057a932ceb5e0da289b848` · 2106–2107 | `dafc55f2fef8316d4675755184d2a14a0eb63d89` · 2103–2106、2110–2114、2116 |
+| `crates/orbit-daemon/src/server/upgrade.rs` | `54ddcb73e1bcda0e1f37e40ef1b6b4de1b1ab8a0` · — | `064687bac990397b9c66099ef9e30e088c90ce4b` · 517、520–522 |
+| `crates/orbit-daemon/src/voice/local.rs` | `3d0fb27ce9112641ec2a47bc60a0e47a4a90c612` · 24–33、43–51、263、311–314 | `968801c1e372af606224ddff4d067004d1269ff8` · 24–60、70–75、269–276、295–296、344–379 |
+| `crates/orbit-providers/src/acp_callbacks.rs` | `3079f57127fbfca3a855861b888e9b80b3376b4d` · 440–454 | `590643e4a97012494f5a8265a74312b06f8d1b7a` · 400、441、883–908、2320–2398 |
+| `crates/orbit-providers/src/lib.rs` | `521ca955250fbcf39cc0cc88d0e3a61fa6c94710` · — | `f479bc7297ac1761e3164d7663cbe335fa35641c` · 628、642、648–661、3727–3769 |
+| `crates/orbit-providers/src/side_session/process.rs` | `1dde82df51a0db9351f87412805b6bca51ceadd5` · — | `76ce9f338a2d443d5620ee47d27a305ab8f4bfa6` · 180–199、222、232、239–346 |
+| `crates/orbit-relay/src/lib.rs` | `1eaafcf41c3bce9904998720cb47cd5ddc0db84d` · 1165–1179 | `0e27325adc1e9d34ad968cecea69a37043272778` · 1165–1184、1209–1297 |
+| `crates/orbit-shim/src/lib.rs` | `1e11d4e378b5c4072cdbae8c6d37625db2787d7f` · 47–48 | `8ad951e686c5418a6ba93a2a02c88453f39db465` · 47–48 |
+| `crates/orbit-shim/src/private.rs` | `a37d38f0046165aa6925c7fce930754744285535` · — | `05aaf9fb427b1f33227a38f922283e2c61bf96bb` · 126–148、159、208–237、251–335 |
+| `crates/orbit-shim/src/pty.rs` | `11bc728d4263d5c2d4a5cda26d6c893947decffc` · — | `fa5411eea58dc6166d305b423a785c45480c3d21` · 349–369、403–404 |
+| `crates/orbit-shim/src/stdio.rs` | `7b31f5305165a752f60143390d16768ec1105c31` · — | `18b344a29e30035a86477a05cf5dd861ecb3c85c` · 520–523 |
+| `crates/orbit-shim/src/tests.rs` | `43cb962df467cede4ad27e4763609b6bd1b55615` · — | `8740beed50ac1520d05a589d5d814902e2f731b8` · 5026–5064 |
+| `scripts/check-windows-guards.mjs` | `8ea949a186f3159668acb93cee85f63d33544166` · — | `a1a5d6ff8d794431d99e15053b449d3ab5ec9c6a` · 11–12、492–893 |
+
+### `23db660d` → `d4a7baad`
+
+| 文件 | 原 Blob · 实读行 | 新 Blob · 实读行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `0cba295af9e5c357f1298798e0bcad4c2f8e10ca` · — | `d6262156f24919fa7442c0eb3b88a26de9597fa8` · 13–21 |
+| `Cargo.lock` | `e055d883bebc1d54cb2f5f5411cddda372657455` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 | `9ee4395b41c31ae3a353ad73c0b851e2d28e86c4` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 |
+| `Cargo.toml` | `11e289ef65580e8cbdf947656bea888eee41472c` · 24 | `9513de9f5d1908c0678b9efcb98b44a79b2ea22b` · 24 |
+| `apps/android/app/build.gradle.kts` | `153d65895405828847ea3f404876e8ad60405e72` · 49–50 | `9185a3562cc842d2597768228d7c9ab51c10a835` · 49–50 |
+| `apps/desktop/package-lock.json` | `99b5299cd13f467f4cb9a55785486726ab9d85e6` · 3、9 | `725033e5e33467c973b56b1b4c52a70b3d1dae23` · 3、9 |
+| `apps/desktop/package.json` | `5bd46f85b668ac2aad58333224a3fa141c45528c` · 4 | `2365905e8e70febdd6f6fdb5609ea8474f67cbb4` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `52bab1488e18138afbf875bd4b3a6f848efe4b58` · 60、223、225 | `506f290d9cd8489a287142393ba65c8d54843519` · 60、223、225 |
+| `apps/desktop/src-tauri/Cargo.lock` | `4e0198a9b12aa44ed5db33f41d84e0fd408cee53` · 3890、3922、3943、3979、3991、4012、4029、4047 | `c7c13b5d9a58e281df83da274333458a5ef288a3` · 3890、3922、3943、3979、3991、4012、4029、4047 |
+| `apps/desktop/src-tauri/Cargo.toml` | `653405b159ff67383c84687ce693b2d50f75445b` · 3 | `44a8ab4193a4be059d39a073bd2067eeae779149` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `30b5d629858ba00fad8cd2bb5c44e8b3d6cccac2` · 4 | `4dddc08cc62098b691be974c3b98ae62dfe082ee` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `209e9f312ecc0713d5c6e78da8a4bd44e43daec8` · 51 | `24a94d1982e0fcd1887387faa1e5dd855b393504` · 51 |
+| `apps/desktop/src/lib/ipc/client.ts` | `14f07563ce0e88138ebc04a893ff45d273e616e8` · 840 | `e5a277ffbcfc2ed8654042348909acdf512bf36b` · 840 |
+| `apps/docs/package-lock.json` | `c3ad65fb2a37217d1c82e51dc95e98b6a74901d2` · 3、9 | `59b9ed9044b54c4df5bab34124dcacf55f07f7f4` · 3、9 |
+| `apps/docs/package.json` | `6368d3f27725ba9daf47259e5bd9e1458ea178d4` · 4 | `442bdac8f6693ae11727b1a2d1774cef6c0a7d79` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `a794ad78092eb5a45517371899a761eab352a00b` · 3 | `18020722ebc56a2c3271d35383ade7e917265e86` · 3 |
+| `apps/harmony/AppScope/app.json5` | `cf70d3c8a8b7c29563aad1f14bc57a0ddf9bcd25` · 5–6 | `c5478321f0e9920603635d1c0fd25f7476457def` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `a12bfa0e64227648aef42a8912a6614686788df8` · 10562 | `c37d232b76d63a4ccafb73e4d67840ddcf585f73` · 10562 |
+| `apps/ios/project.yml` | `27fb4fe53ffef996063142a2a796800a25a369ab` · 13–14 | `9132a69440dab67dff95335276b4fd1a8153276c` · 13–14 |
+
+### `d4a7baad` → `111415d0`
+
+| 文件 | 原 Blob · 实读行 | 新 Blob · 实读行 |
+| --- | --- | --- |
+| `crates/orbit-cli/src/service/windows.rs` | `628dda53126fc843385e1279932ac2285fffaed5` · 257、1153 | `1a5e1e5cb5af85ee28043424edeffbd7f23aa91f` · 257、1153–1154、2033–2057 |
+| `crates/orbit-shim/src/lib.rs` | `8ad951e686c5418a6ba93a2a02c88453f39db465` · 50 | `a909142dd0dcf4500398e4ae946dda90f451904e` · 50–52 |
+| `crates/orbit-shim/src/process.rs` | `d20cbd9a6acf55b1a7f457aaab49eada56bcacf4` · 342、366 | `b752664b60ca1f0b30708728f12e5c1d12df8587` · 336–416、423–424、448–451、1378–1539 |
+
+主线 CI 49686343300 的六项必需检查、Android、macOS Tauri、iOS 设备 Release 与模拟器检查已通过，Windows 当时仍在运行。本地版本检查、Windows 守卫和整仓 Clippy 通过。Linux 运行结果另记。
+
+## 编排存储模块 · 代码规模
+
+按 `git diff --name-only e3eabb0e f253be8f -- crates` 的 23 个 Rust 文件统计，保留注释和空行。测试目录、tests.rs、文件末尾的内联测试模块和两行测试模块声明计入测试。运行时代码 10,478 → 10,419 行（−59），测试 15,706 → 16,345 行（+639）。原编排文件冻结基线 3,834 行，合入点 3,904 行，拆分后入口 20 行。其余实现计入各子模块，移动不计为删减。额外证据为 87 行复算脚本和 600 条原始样本加表头，依赖与生成绑定未变。

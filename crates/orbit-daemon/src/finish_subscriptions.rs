@@ -118,22 +118,21 @@ impl FinishSubscriptionManager {
         let mut grouped: HashMap<WatchKey, Vec<StoredFinishSubscription>> = HashMap::new();
         let mut cleaned_callers: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        for mut row in rows {
+        for row in rows {
             let normalized_host = self.normalize_target_host(row.target_host_id.as_deref());
             if normalized_host.is_none() && row.caller_agent_id == row.child_agent_id {
                 let _ = self.store.delete_finish_subscription(&row.id);
                 cleaned_callers.insert(row.caller_agent_id);
                 continue;
             }
-            row.target_host_id = normalized_host;
             let key = WatchKey {
                 caller_agent_id: row.caller_agent_id.clone(),
                 child_agent_id: row.child_agent_id.clone(),
-                target_host_id: row.target_host_id.clone(),
+                target_host_id: normalized_host,
             };
             grouped.entry(key).or_default().push(row);
         }
-        for (_, mut group) in grouped {
+        for (key, mut group) in grouped {
             if let Some(mut primary) = group.pop() {
                 let had_extras = !group.is_empty();
                 for extra in group {
@@ -152,8 +151,13 @@ impl FinishSubscriptionManager {
                     }
                     let _ = self.store.delete_finish_subscription(&extra.id);
                 }
-                if had_extras {
+                // Cancellation uses the normalized watch key. Persist it even for a
+                // single legacy row that explicitly named this host.
+                if had_extras || primary.target_host_id != key.target_host_id {
+                    primary.target_host_id = key.target_host_id;
                     let _ = self.store.upsert_finish_subscription(&primary);
+                }
+                if had_extras {
                     cleaned_callers.insert(primary.caller_agent_id.clone());
                 }
                 self.spawn_watch(primary, true, None).await;

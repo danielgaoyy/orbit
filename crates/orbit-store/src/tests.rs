@@ -308,6 +308,14 @@ fn orchestration_tables_soft_archive_detach_and_receipts() {
     store.upsert_profile(&profile).expect("upsert profile");
     assert_eq!(
         store
+            .get_profile(&profile.profile_id)
+            .expect("by id")
+            .as_ref(),
+        Some(&profile)
+    );
+    assert_eq!(store.list_profiles().expect("profiles"), [profile]);
+    assert_eq!(
+        store
             .get_profile_by_name("independent reviewer")
             .expect("by name")
             .expect("found")
@@ -3401,6 +3409,207 @@ fn store_with_tail_agent() -> OrbitStore {
         .expect("upsert");
 
     store
+}
+
+#[test]
+fn deleting_an_agent_clears_its_field_versions_and_preserves_host_order() -> Result<(), StoreError>
+{
+    let store = store_with_tail_agent();
+    let mut other = store.get_agent("ag_tail")?.expect("agent");
+    other.agent_id = "other".into();
+    store.upsert_agent(&other, None)?;
+    let version = |id: &str| -> Result<Option<i64>, StoreError> {
+        Ok(store.read_conn()?.query_row(
+            "SELECT MAX(version) FROM agent_field_versions WHERE agent_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?)
+    };
+    store.update_agent_model("other", Some("first"), None)?;
+    let first = version("other")?.expect("first version");
+    store.update_agent_model("ag_tail", Some("second"), Some(true))?;
+    let second = version("ag_tail")?.expect("second version");
+    assert!(second > first);
+    store.archive_agent_soft("ag_tail")?;
+    assert_eq!(version("ag_tail")?, Some(second));
+    store.delete_agent("ag_tail")?;
+    assert_eq!(version("ag_tail")?, None);
+    assert_eq!(version("other")?, Some(first));
+    store.update_agent_model("other", Some("third"), None)?;
+    assert!(version("other")?.expect("third version") > second);
+    Ok(())
+}
+
+#[test]
+fn deleting_an_agent_removes_only_its_provider_timelines() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    let mut other = store.get_agent("ag_tail")?.expect("parent");
+    other.agent_id = "other".into();
+    store.upsert_agent(&other, None)?;
+    for parent in ["ag_tail", "other"] {
+        for sub in ["one", "two"] {
+            store.append_provider_subagent_event(
+                parent,
+                sub,
+                TimelinePayload::AssistantThinking {
+                    item_id: "step".into(),
+                    text: parent.into(),
+                },
+            )?;
+        }
+    }
+    store.archive_agent_soft("ag_tail")?;
+    assert_eq!(store.provider_subagent_event_count("ag_tail", "one")?, 1);
+    store.delete_agent("ag_tail")?;
+    for sub in ["one", "two"] {
+        assert_eq!(store.provider_subagent_event_count("ag_tail", sub)?, 0);
+        assert_eq!(store.provider_subagent_event_count("other", sub)?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn status_only_updates_track_wakeups_without_appending_timeline_events() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    let agent = "ag_tail";
+    store.update_agent_status(
+        agent,
+        &AgentStatus::Running {
+            turn_id: "first".into(),
+        },
+    )?;
+    let wakeup = AgentStatus::AutonomousWakeup {
+        turn_id: "second".into(),
+        source: "timer".into(),
+    };
+    let active = store
+        .update_agent_status_without_timeline(agent, &wakeup)?
+        .expect("active");
+    assert_eq!(active.status, wakeup);
+    assert!(active.foreground_started_at_ms.is_some());
+    let settled = store
+        .update_agent_status_without_timeline(agent, &AgentStatus::Idle)?
+        .expect("idle");
+    assert_eq!(settled.status, AgentStatus::Idle);
+    assert!(settled.foreground_started_at_ms.is_none());
+    assert_eq!(settled.latest_seq, 0);
+    assert!(store.fetch_timeline_since(agent, 0, 10)?.0.is_empty());
+    let conn = store.read_conn()?;
+    for (turn, reason) in [("first", "superseded"), ("second", "idle")] {
+        let ended: String = conn.query_row(
+            "SELECT end_reason FROM turn_lifecycle WHERE agent_id = ?1 AND turn_id = ?2 AND state = 'ended'",
+            params![agent, turn], |row| row.get(0),
+        )?;
+        assert_eq!(ended, reason);
+    }
+    Ok(())
+}
+
+#[test]
+fn agent_filters_combine_parent_workspace_and_visibility() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    let mut child = store.get_agent("ag_tail")?.expect("parent");
+    child.agent_id = "child".into();
+    child.parent_agent_id = Some("ag_tail".into());
+    child.background = true;
+    store.upsert_agent(&child, None)?;
+    let children = |ws, parent| store.list_agents_filtered(ws, false, true, parent);
+    assert_eq!(children(None, None)?.len(), 2);
+    assert_eq!(children(Some("ws_1"), None)?.len(), 2);
+    assert_eq!(store.list_child_agents("ag_tail")?[0].agent_id, "child");
+    assert_eq!(children(Some("ws_1"), Some("ag_tail"))?.len(), 1);
+    assert!(children(Some("other"), Some("ag_tail"))?.is_empty());
+    assert!(children(Some("ws_1"), Some("other"))?.is_empty());
+    assert_eq!(store.list_agents(None)?.len(), 1);
+    store.archive_agent_soft("child")?;
+    assert!(store.list_child_agents("ag_tail")?.is_empty());
+    assert_eq!(
+        store
+            .list_agents_filtered(Some("ws_1"), true, true, Some("ag_tail"))?
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn local_edits_version_only_the_requested_config_fields() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    let versions = || -> Result<Vec<(String, i64, String, String)>, StoreError> {
+        let conn = store.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT field, version, updated_at, source_op_id FROM agent_field_versions
+             WHERE agent_id = 'ag_tail' ORDER BY field",
+        )?;
+        Ok(stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?)
+    };
+    store.update_agent_fields(
+        "ag_tail",
+        None,
+        Some(Some("model-a")),
+        Some(None),
+        None,
+        None,
+        None,
+        None,
+        Some(false),
+    )?;
+    let first = versions()?;
+    assert_eq!(first.len(), 3);
+    let (_, version, timestamp, _) = &first[0];
+    assert!(*version > 0);
+    for ((field, v, ts, op), expected) in first.iter().zip(["effort", "fast_mode", "model"]) {
+        assert_eq!(field, expected);
+        assert_eq!((v, ts), (version, timestamp));
+        assert!(op.is_empty());
+    }
+    store.update_agent_fields(
+        "ag_tail",
+        Some("renamed"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    assert_eq!(versions()?, first);
+    store.update_agent_model("ag_tail", None, None)?;
+    let second = versions()?;
+    assert_eq!(second.len(), 3);
+    assert_eq!(second[..2], first[..2]);
+    assert_eq!(second[2].1, version + 1);
+    Ok(())
+}
+
+#[test]
+fn repeated_archive_keeps_the_original_attention_until_restore() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    store.set_agent_attention("ag_tail", AttentionState::Finished)?;
+    store.archive_agent_soft("ag_tail")?;
+    store.archive_agent_soft("ag_tail")?;
+    store.unarchive_agent("ag_tail")?;
+    let restored = store.get_agent("ag_tail")?.expect("agent");
+    assert_eq!(restored.attention, AttentionState::Finished);
+    assert!(!restored.labels.contains_key("orbit.pre_archive_attention"));
+    Ok(())
+}
+
+#[test]
+fn repeated_unarchive_preserves_new_attention() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    store.archive_agent_soft("ag_tail")?;
+    store.unarchive_agent("ag_tail")?;
+    store.set_agent_attention("ag_tail", AttentionState::Permission)?;
+    store.unarchive_agent("ag_tail")?;
+    let active = store.get_agent("ag_tail")?.expect("agent");
+    assert_eq!(active.attention, AttentionState::Permission);
+    Ok(())
 }
 
 #[test]

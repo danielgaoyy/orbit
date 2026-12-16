@@ -2,7 +2,9 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use orbit_protocol::{GitCollabQueryResult, GitMutationOutcome, MeshScope, WireMessage};
+use orbit_protocol::{
+    GitCollabQueryResult, GitMutationOutcome, MeshScope, WireMessage, WorkspaceSummary,
+};
 use orbit_providers::catalogs_to_model_map;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -404,7 +406,7 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
         WireMessage::Ping { ts_ms } => Some(WireMessage::Pong { ts_ms }),
         WireMessage::CreateWorkspace(boxed) => {
             let r = *boxed;
-            let reserved_key = match check_idempotency_receipt(
+            let reserved_key = match check_idempotency_receipt::<Box<WorkspaceSummary>>(
                 &runtime.store,
                 "ws_create",
                 r.idempotency_key.as_deref(),
@@ -417,14 +419,11 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                 },
                 r.request_id,
             ) {
-                Ok(IdempotencyCheck::Committed(json)) => {
-                    if let Ok(workspace) = serde_json::from_str(&json) {
-                        return Ok(Some(WireMessage::WorkspaceCreated {
-                            request_id: r.request_id,
-                            workspace,
-                        }));
-                    }
-                    None
+                Ok(IdempotencyCheck::Committed(workspace)) => {
+                    return Ok(Some(WireMessage::WorkspaceCreated {
+                        request_id: r.request_id,
+                        workspace,
+                    }));
                 }
                 Ok(IdempotencyCheck::Reserved(k)) => Some(k),
                 Ok(IdempotencyCheck::None) => None,

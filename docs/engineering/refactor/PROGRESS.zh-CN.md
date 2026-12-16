@@ -2227,3 +2227,477 @@ Linux x86_64 的 1、16、128、1024 次取消后，旧版分别留有 1、16、
 | `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `370159507c4b6dd3de38802ec05bc11beb64dcce` | 1–171 | 核对登记、重复 ID、重连通知及剩余预算 |
 
 `bfd4afff` 对 `87a2cdbc` 复算时，首次因归档保留旧时间戳导致 Cargo 沿用旧 Store。修正后，独立构建目录内两次编译和测试成功，八行 CSV 校验通过，取消 1024 次后旧版保留 1024 项，候选 0 项。`TMPDIR=/tmp cargo test --locked --workspace -- --test-threads=4` 1987 通过、0 失败、10 忽略，含编排 20、网格 7、Relay 与 PTY 12、回归 23、工作区 8。独立复跑所有文档测试成功。全仓格式、Clippy 全目标拒绝警告、doctor、文档索引、版本同步、Windows guard 和差异检查通过。平台 CI、实机峰值内存和能耗另验。
+
+## 接手批次一百一十四 · 分离编排表升级步骤
+
+把表创建、兼容补列、索引安装和 v3 版本推进放到同一份 schema.rs 中。保留原入口和调用顺序，仍在旧副本修复之后、协作表升级之前执行。没有改动字段、事务或缺省值。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1–350 | 核对编排类型、旧库补列顺序及版本边界 |
+| `crates/orbit-store/src/orchestration.rs` | `382b1c40e031b7a47d91c525083210a7c1f37198` | 129–348 | 移动前的整段迁移入口 |
+| `crates/orbit-store/src/orchestration.rs` | `805ffacb7a297efe56ecf2f7cc4a720839d291b8` | 1–28 | 声明子模块并保留迁移入口 |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 1–224 | 表、索引、补列及版本检查，函数体与旧版逐字节一致 |
+| `crates/orbit-store/src/migrations.rs` | `64e69fc6c5af1f320176829d93dab11712e80a1c` | 1–78、731–808 | ColumnCache、v2 至 v5 的顺序和多主机迁移调用点 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 1–68 | 原模块与公开类型的导出范围 |
+
+`cmp` 核对移动前后 220 行一致。`cargo test --locked -p orbit-store --lib -- --test-threads=4` 的 124 项全部通过，含旧表冷升级、重复打开和主机登记保存。编排其他读写和上层 E2E 待续。
+
+## 接手批次一百一十五 · 网格登记与删除记录归到同一模块
+
+主机登记、删除时间和网格令牌共用网格作用域，连同各自行映射移入 mesh.rs。现有调用继续从 crate 根或 orchestration 使用相同公开类型。保留按注册 ID 更新、按网格隔离和删除时间取最大值的查询，原跨表流程测试整体移入 mesh/tests.rs。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 38–114、1464–1910、2803–2854、3270–3486 | 基线表记录、主机和网格操作、解析及生命周期用例 |
+| `crates/orbit-store/src/orchestration.rs` | `805ffacb7a297efe56ecf2f7cc4a720839d291b8` | 42–118、1247–1713、2607–2657、3074–3338 | 含新增缓存更新和回归的迁移前区段 |
+| `crates/orbit-store/src/orchestration.rs` | `36eace31eec9e6e494afcdff7ebcb26fef8c282f` | 1–30 | 模块入口和类型再导出 |
+| `crates/orbit-store/src/orchestration/mesh.rs` | `59ac664a0711ab6137dca6bd4ef43c36d15afe8c` | 1–613 | 类型、方法、行映射和模块连接 |
+| `crates/orbit-store/src/orchestration/mesh/tests.rs` | `5916103a33ab06542bc9d6b260fc24dc6d2997d3` | 1–268 | 缓存竞争和作用域、删除时间及计划作用域往返 |
+
+Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测试仅去掉一层缩进。Store 124 项全部通过。五条主机查询和四条令牌查询中的重复列清单待收敛。
+
+## 接手批次一百一十六 · 统一网格查询的列顺序
+
+五处读取登记、四处读取网格令牌，按各自的行映射共享一份查询前缀。使用 Store 里的常量与 format! 写法。条件和排序保持在调用点，仍由 SQLite 参数传入标识，过期清理仍仅读取所需两列。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/mesh.rs` | `59ac664a0711ab6137dca6bd4ef43c36d15afe8c` | 154–253、387–423、455–468、563–613 | 核对九处完整行查询和按列号读取的映射 |
+| `crates/orbit-store/src/orchestration/mesh.rs` | `bf62b31e6619905f29f5d9ca1999a1bb28299f71` | 92–104、165–168、176–180、206–208、220–222、235–237、381–391、399–403、443–445 | 两个共享前缀和原筛选条件、排序及 LIMIT |
+| `crates/orbit-store/src/orchestration/mesh/tests.rs` | `b939219bd2c54e2d41e04330b6b49757a6d2df21` | 44–65、230–236 | 不同主机入口比对全部字段，网格和全量列表分别断言 |
+| `crates/orbit-store/src/workspaces.rs` | `0cd3497d197311052f74119b3fd23d69fdb070ed` | 1–30 | 现有列常量和行映射模式 |
+| `crates/orbit-store/src/workflows.rs` | `68e12f660cbef2c7230087c421a0e34105a24a53` | 75–94 | 工作流的共享字段定义 |
+
+展开九个查询的常量并归一化空白，逐个与旧版 SQL 比对一致。Store 四线程 124 项及全目标 Clippy 通过。这里减少可漂移的列定义，运行时组装 SQL 可能多一次字符串分配，未作速度或内存收益推断。
+
+## 接手批次一百一十七 · 旧订阅的本机标识在恢复和取消时保持一致
+
+恢复时把显式写有本机 ID 的单条旧订阅归为本地监听，数据库却仍保留原始 ID。取消时内存按本地键删除成功，SQLite 按空值删除未命中，旧订阅会在下次启动时重新出现。先用真实临时库复现取消后 `has_pending_for_caller` 仍为真。现在只在合并重复订阅或主机标识发生变化时保存规范化结果，保留原有归属要求、已通知记录和进度。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `9560ee4ce7579d7d51403d6c165e99c08c654242` | 87–225、232–251、331–432 | 恢复归组、注册、按目标取消、任务清理 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `c676d01f554b601ae7dda8debacf3c9dcd02dc1e` | 111–165 | 保留原字段用于比对，恢复时将监听键同步到 SQLite |
+| `crates/orbit-daemon/src/finish_subscriptions/tests.rs` | `2ac316080f496ca04ab9a5c9ab242a6c2797c37d` | 1–159、188–206、324–359 | 本机夹具与已有旧记录用例 |
+| `crates/orbit-daemon/src/finish_subscriptions/tests.rs` | `1cdb36f64a21a7862c7dd0ff137ce63ad6a313e5` | 324–371 | 单条本地记录恢复、取消、再恢复 |
+| `crates/orbit-daemon/src/server/runtime.rs` | `69fa7581859a448920ee71c6cd7f3d146d1658c2` | 891–900 | 重接、建立网格和恢复顺序 |
+| `crates/orbit-daemon/src/manager/async_work.rs` | `fe034a04ffedc5d8d220dea59a9080040cf3a567` | 516–561 | 订阅参与调用方活动状态计算的条件 |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 922–1150、3741–3834 | 订阅持久化、删除、读取和本地远端共存测试 |
+
+新用例修复前 0 通过、1 失败，修复后 Daemon `finish_subscriptions::` 11 项通过。新增断言核对整行只变更目标标识。上游 `83462308` 为 v0.15.31 版本同步，已读增量，待合入复验。
+
+## 接手批次一百一十八 · 登记和取消订阅时使用一致的主机标识
+
+同一对调用方和子任务可在多台主机上有独立订阅。登记时会去掉主机名首尾空白，原取消路径只检查了是否为空，导致用相同带空格的主机名取消时删除 0 行。第二次单独复现了旧数据用空格表示本机时传入 `None` 也删除 0 行。现在两条路径共用输入规整，取消本机订阅使用与登记相同的 NULL 和空格条件。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `36eace31eec9e6e494afcdff7ebcb26fef8c282f` | 653–685、823–843 | 原登记与取消条件 |
+| `crates/orbit-store/src/orchestration.rs` | `d5654aa18ec9f2338c6dc9d8ad863e993fe11b7e` | 57–60、663、830–843、2734–2772 | 规整、删除条件及三主机回归 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 330–350 | 测试注入旧记录及连接访问 |
+
+修改前两次独立断言均为预期 1、实际 0。修改后 `cargo test --locked -p orbit-store --lib -- --test-threads=4` 125 项全过，Store 全目标 Clippy 严格检查通过。重复取消返回 0，其他远端记录保留。未改表结构，旧库端到端验收待续。
+
+## 接手批次一百一十九 · 集中完成通知的持久化与解码
+
+把本机和远端的订阅、通知摘要、已送达权限标识与测试移入同一模块。全量恢复和按调用方读取共用八列查询和行映射，序列界限、时间和损坏 JSON 的回退行为一致。仍由原路径导出 `StoredFinishSubscription`，五个写入口沿用 Store 的写锁方法。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `d5654aa18ec9f2338c6dc9d8ad863e993fe11b7e` | 30–43、57–59、634–858、2734–2865 | 拆分前的声明、订阅操作和用例 |
+| `crates/orbit-store/src/orchestration.rs` | `b400a2e535ac74bd777eeb0dd7b56593586263c7` | 1–30 | 模块入口和类型导出 |
+| `crates/orbit-store/src/orchestration/finish_subscriptions.rs` | `cb4e4856ffd7d135a5475cfceae1e68abb44152f` | 1–377 | 共同映射、查询、写锁和迁入的两项测试 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 329–341 | 核对读池和写锁委托 |
+
+将两处 SELECT 展开并折叠空白后逐条对照旧 SQL，筛选和排序相同。列表查询各多一次短字符串格式化。Store 125 项全过，全目标 Clippy 严格检查通过。调用方存在性检查仍遍历全部匹配项，下一步对照 SQLite 指令数。
+
+## 接手批次一百二十 · 空闲回收时只查询首个匹配的完成订阅
+
+空闲回收沿代理树逐个判断是否有未完订阅。用 `idx_finsub_pair` 的调用方前缀取一条，交给 `Statement::exists` 判断，避免统计该代理的全部子任务。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/finish_subscriptions.rs` | `cb4e4856ffd7d135a5475cfceae1e68abb44152f` | 228–240 | COUNT 后取布尔值 |
+| `crates/orbit-store/src/orchestration/finish_subscriptions.rs` | `65535f154ee0fb722993347ef5a6a2dbfc645630` | 28–30、231–278 | 首行查询和同库新旧指令数对照 |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 30–44 | 订阅表和已有索引 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `c676d01f554b601ae7dda8debacf3c9dcd02dc1e` | 220–251 | 查询调用方及错误返回 |
+| `crates/orbit-daemon/src/idle_cleanup.rs` | `d546e8af53acd78ebbc167625e183795daa6f0bb` | 105–157 | 家族遍历与回收前条件 |
+
+复算 `cargo test --locked -p orbit-store --lib caller_watch_exists -- --nocapture`。同一内存库保留另一父代理的记录，匹配 0、1、16、128、1024、4096 项时布尔结果相同，SQLite VM 步数依次从 12、14、59、395、3083、12299 降至 10、11、11、11、11。也试过外层 SELECT EXISTS，零命中 15 步、有命中 17 步。Store 126 项及全目标 Clippy 严格检查通过。此处仅衡量 SQL 执行步数，延迟、耗电仍待实测。
+
+## 接手批次一百二十一 · 主机内的代理配置读写
+
+按 ID、按名称和列表读取统一使用一份 13 列投影，保留大小写处理、ACP 标识、快速模式与旧字段缺失时的回退。写入和删除沿用写锁方法。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1151–1251、2724–2755 | 原配置存取和反序列化 |
+| `crates/orbit-protocol/src/orchestration.rs` | `db506b86db4e2ac04dadf951d3a64df79cf8b59b` | 393–425 | 配置结构与缺省字段 |
+| `crates/orbit-store/src/orchestration.rs` | `53a0a8c7427cdbd60a6ad581684efd0633bdc5a2` | 9–23 | 模块声明和依赖 |
+| `crates/orbit-store/src/orchestration/profiles.rs` | `92b4402b48edfd08b79db34b820c528f128f6baf` | 1–130 | 配置读写与列顺序 |
+| `crates/orbit-store/src/tests.rs` | `87f9bb2f875cc697887601586277795c0edd3d17` | 279–335 | 已有跨域测试和配置样本 |
+| `crates/orbit-store/src/tests.rs` | `867a6ec3e0b4b91a174e1cb38db4be3f20944703` | 279–387 | 完整对象回读及后续收据、子任务测试 |
+
+逐条展开新 SQL 与旧版比对，三个查询仅空白不同。给原例补 ID 和列表的完整字段比较，保留名称忽略大小写断言。Clippy 首次指出测试中可省去一次 clone，移除后 Store 126 项及全目标 Clippy 严格检查通过。单次查询多一次短字符串格式化，未测配置加载延迟。
+
+## 接手批次一百二十二 · 定时任务、心跳和运行日志
+
+将计划生命周期与历史记录集中到 schedules。按 ID 与两类列表共用 17 列查询，保留完成状态过滤、运行状态兼容值和更新时已有 Mesh 范围。补充无范围更新、关联代理和工作区保留、级联删除的持久化验证。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1249–1463、2755–2802、3023–3040 | 原计划读写、字段回退和运行状态编解码 |
+| `crates/orbit-protocol/src/orchestration.rs` | `db506b86db4e2ac04dadf951d3a64df79cf8b59b` | 1–46、490–627 | Mesh 范围、计划目标与运行记录 |
+| `crates/orbit-store/src/orchestration.rs` | `48988bcd776b4acdb5f8c8591749192e58b560e2` | 9–23 | 入口及导入 |
+| `crates/orbit-store/src/orchestration/schedules.rs` | `dbcd46b9b7c5720833210cad4dece65b55ea8714` | 1–291 | 计划存取、运行历史和共用字段 |
+| `crates/orbit-store/src/orchestration/schedules/tests.rs` | `ff6dbd809b609d4507b29fafcda63ecbd35f7b11` | 1–75 | 保留范围、完成过滤和运行日志测试 |
+
+三处 SELECT 展开后逐条核对仅空白不同，增加一次查询字符串构造。Store 128 项通过，全目标 Clippy 严格检查通过。心跳判断和清理仍会取回所有计划，下批继续核对。
+
+## 接手批次一百二十三 · 清理心跳失败时回滚整组删除
+
+归档和删除代理都按存储层返回的 ID 广播计划删除。注入第二条删除失败时，原实现已提交第一条，调用方只得到错误，无法广播先前的删除。现在在一次立即事务内筛选心跳、确认目标、按原时间顺序删除，提交成功后才返回 ID。保留现有目标 JSON 回退。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/schedules.rs` | `dbcd46b9b7c5720833210cad4dece65b55ea8714` | 21–49、180–201 | 原始目标解析和逐条提交 |
+| `crates/orbit-store/src/orchestration/schedules.rs` | `ad8170eca96d27ffc9a0ea4123b8f4649a0a90af` | 21–45、187–214 | 事务内筛选、重用删除语句和统一提交 |
+| `crates/orbit-store/src/orchestration/schedules/tests.rs` | `e0e05e104f364d70b42793e41688ad95aeda81e2` | 76–97 | 触发器中断第二次删除、回滚及重试顺序 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4309–4369、4562–4603 | 归档与删除完成后的通知调用 |
+
+旧实现下 `heartbeat_cleanup_rolls_back_all_deletes_on_error` 预期余下 2 行，实际 1 行。修改后该例与其余 Store 测试共 129 项通过，全目标 Clippy 严格检查通过。一次清理占用写锁直到事务提交，避免并发修改目标后误删。原有上层尽力清理策略未动，整次归档与心跳清理仍是不同事务。
+
+## 接手批次一百二十四 · 空闲回收时按需读取心跳目标
+
+原实现为每个代理回读、排序并构造所有未完成的计划及其提示词。改为 SQLite 筛出可能活跃的心跳，逐行解码目标并在首次匹配时返回。沿用按类型解析，保留旧状态默认活跃的规则。未新增索引或列。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/schedules.rs` | `ad8170eca96d27ffc9a0ea4123b8f4649a0a90af` | 214–221 | 原列表查询及判断 |
+| `crates/orbit-store/src/orchestration/schedules.rs` | `42a09594db96feb39e7ea84ff439c2c882617e5c` | 21–29、214–229 | 复用目标匹配和只读查询 |
+| `crates/orbit-store/src/orchestration/schedules/tests.rs` | `eb00b6da0e26266180fecb9f8cef921679e4a0af` | 98–130 | 普通计划、其他代理、暂停、完成、旧状态和重排后的 JSON |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 60–85 | 心跳类型与状态非空约束 |
+
+固定样本先在旧实现通过，再在候选通过，Store 共 130 项和全目标 Clippy 严格检查通过。查询不再读取无关列，因此损坏的无关字段不会阻止本次判断。无匹配时仍需扫描计划表，性能收益另行测量。
+
+## 接手批次一百二十五 · 分离创建操作的幂等收据
+
+保留 `(scope, key)` 判重和立即事务，将收据结果与预留、提交、失败释放放在同一文件。新增同一键跨工作区和代理创建域的验证。修正批次一百二十中 idle_cleanup.rs 文件末行记录为 157。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 116–127、1911–1974 | 旧枚举及三类写操作 |
+| `crates/orbit-store/src/orchestration.rs` | `400f7c5ae2b4ef3faaa1925f99ed2e7959d92876` | 9–34 | 声明与导出 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 24–51 | 包级转导出 |
+| `crates/orbit-store/src/orchestration/receipts.rs` | `b894a5643d75e2744d565aeeedda9cd69ff9916c` | 1–106 | 迁入的收据实现和按域重试测试 |
+| `crates/orbit-daemon/src/server/session.rs` | `4080eb9814fadb47590c207440e44f44b6f225fe` | 362–411 | 收据状态映射 |
+| `crates/orbit-daemon/src/server/rpc_workspace.rs` | `1859a5a9c528a824ca94e800d4a38b70ce938206` | 397–480 | 工作区缓存回读和失败释放 |
+| `crates/orbit-daemon/src/server/rpc_agents.rs` | `ddd02cd2f241cc985b0887a9d5535e73ba9d05a1` | 145–213、307–342 | 代理缓存回读与提交、失败释放 |
+
+Store 131 项及全目标 Clippy 严格检查通过，coverage.py 可完整解析台账。两种创建 RPC 读到已提交但无法解码的结果时仍可能继续创建，待单独复现。
+
+## 接手批次一百二十六 · 心跳读取的时间和进程内存对照
+
+在 Linux x86_64、rustc 1.100.1、仓库 release 配置下分别编译 `f313043f` 与 `d7ba9062`。每档共用一个临时文件库，每个计划含 4 KiB 提示词，另有一个指向其他代理的活跃心跳。对每个版本启动 100 个独立进程，按样本交替次序，绑定 CPU 7。每次先断言命中，再计时 8 次未命中。VmHWM 含启动、打开库和预热。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `docs/engineering/refactor/evidence/heartbeat-lookup.py` | `c304caa197980a94621d447b04de3759ce6f7b0d` | 1–87 | 隔离构建、固定数据、调用 Store 及采样 |
+| `docs/engineering/refactor/evidence/heartbeat-lookup-linux-x86_64.csv` | `181c3ddf6185eca1d9f3a503a616fbff5833152e` | 1–3、600–601 | 人工核对头尾，程序校验 600 行数据的分组与样本编号 |
+
+复算 `python3 docs/engineering/refactor/evidence/heartbeat-lookup.py d7ba9062`，候选也可传当前提交。每组分别升序取第 50、95、99 个值。下表从原版到候选，耗时单位毫秒。
+
+| 普通计划数 | 8 次未命中 p50 / p95 / p99 | 进程峰值 RSS 中位数（KiB） |
+| --- | --- | --- |
+| 0 | 0.157 / 0.364 / 0.932 → 0.066 / 0.080 / 0.663 | 5868 → 5824 |
+| 128 | 4.970 / 5.508 / 5.729 → 0.165 / 0.825 / 0.979 | 7080 → 5864 |
+| 1024 | 41.252 / 45.677 / 52.828 → 1.065 / 1.640 / 1.901 | 15544 → 6380 |
+
+初测未固定 CPU，0 档 p95 从 0.209 升至 0.278 ms，p99 从 0.602 升至 0.733 ms，固定后未复现。小样本尾延迟受调度影响。只据此判断普通计划较多时该查询的用时与峰值变化，未覆盖多心跳密集匹配、整轮回收及能耗。
+
+## 接手批次一百二十七 · 无法读取已提交结果时防止重复创建
+
+创建工作区和代理的两个 RPC 在缓存结果无法解码时回到了新建分支。统一在收据检查时按响应类型反序列化，失败返回带原请求 ID 的 `store_error`，不暴露原始结果。正常代理回放保留可见性检查和订阅。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/server/session.rs` | `4080eb9814fadb47590c207440e44f44b6f225fe` | 1–94、366–401、2291–2297 | 原回执处理和错误包装 |
+| `crates/orbit-daemon/src/server/session.rs` | `b6f592a4b7c6a02c2e6877e04e4e42abb6091e96` | 366–409 | 统一解码已提交结果 |
+| `crates/orbit-daemon/src/server/rpc_workspace.rs` | `7fba3ed151544501baeaff174b6a3bdef7aaaa8a` | 1–7、409–431 | 成功回放和失败返回 |
+| `crates/orbit-daemon/src/server/rpc_agents.rs` | `738ddb5ba1a1a85056d131f81cf2bb95d724aedc` | 1–18、165–195 | 权限检查和订阅 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `dee82edd23c5be776f8af6e7e9e582d1c5f093eb` | 1–59、865–961 | 原正常回放和冲突断言 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `e98ff28f5116d49fbf538ed100c1234b778cb725` | 955–1022 | 向两个作用域写入不兼容结果再走创建 RPC |
+| `crates/orbit-cli/tests/common/rpc.rs` | `6b3dd965479a22c34cad5ed6fbb99b73dd347ede` | 1–134 | 请求默认值和回复关联 |
+| `docs/architecture/daemon-and-shim.md` | `0b03284872f4f615703b35a8d89f001ecab07f5d` | 98–100 | 重试行为说明 |
+| `docs/README.md` | `c67a389b872513d07d7be154edd225fdb4120cff` | 35 | 索引 |
+
+修改前 `unreadable_committed_receipts_never_repeat_create_requests` 工作区和代理均从 1 变 2，修改后数量不变、错误码符合预期。两轮编排 E2E 各 21 项全过，Daemon 与 CLI 全目标 Clippy、文档索引及版本检查通过。未改变请求哈希和存储格式，仍需整仓与平台验证。
+
+## 接手批次一百二十八 · 重试归档和恢复时保留提示
+
+重复归档仍需清理队列和运行状态，只在第一次归档时暂存原提示。恢复只更新尚在归档的行，避免重试覆盖刚出现的提示。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `400f7c5ae2b4ef3faaa1925f99ed2e7959d92876` | 236–320 | 归档清理和恢复 |
+| `crates/orbit-store/src/orchestration.rs` | `4f5fd20127dcdad2e37ffa9ae1924819240c8f97` | 273–282、317–322 | 按归档状态保存和恢复 |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 553–637 | 原有归档行为 |
+| `crates/orbit-store/src/tests.rs` | `87f9bb2f875cc697887601586277795c0edd3d17` | 163–279、3332–3405 | 归档行为及代理夹具 |
+| `crates/orbit-store/src/tests.rs` | `2130a2e2361c0f703a695a4812c6732b1f1acb24` | 3340–3438 | 夹具和两条重试路径 |
+| `crates/orbit-store/src/workspace_sync.rs` | `b54d89e44528639204653d8ac3b9338dff4764ce` | 1874–1914 | 同步路径 |
+| `crates/orbit-protocol/src/orchestration.rs` | `db506b86db4e2ac04dadf951d3a64df79cf8b59b` | 125–151 | 状态类型 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4462–4505 | 生命周期调用 |
+
+修复前两条回归分别得到 None，预期为 Finished 和 Permission。修复后 Store 133 项通过，全目标 Clippy 无警告。仍待整仓复验。
+
+## 接手批次一百二十九 · 统一代理本地配置的版本写入
+
+同步到 e3eabb0e 后逐个比对 15 份本地补丁，内容一致。代理编辑在构建更新语句时收集受影响的配置项。时间戳和版本共用这个列表，审批和直接改模式在调用者的事务里复用同一写法。保留 Shim 回执的独立操作序号和来源。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 351–552、638–921 | 工作区和代理的查询、状态、编辑和别名 |
+| `crates/orbit-store/src/orchestration.rs` | `4f5fd20127dcdad2e37ffa9ae1924819240c8f97` | 435–608 | 原字段判定与写入 |
+| `crates/orbit-store/src/orchestration.rs` | `0b87a5faf2cce85f04d9aa9262647b3c4b26cbf9` | 439–575 | 配置列表及更新顺序 |
+| `crates/orbit-store/src/workspaces.rs` | `0cd3497d197311052f74119b3fd23d69fdb070ed` | 1–97、276–577 | 工作区、单调时间戳、相邻写路径 |
+| `crates/orbit-store/src/workspaces.rs` | `026956290325a2adbdbeeb649871aa0f0ef9fafc` | 443–585 | 配置事务与模式写入 |
+| `crates/orbit-store/src/permissions.rs` | `08a2f6da9f440fb622067cfbd142dbc342124cac` | 217–251 | 已处理及新审批 |
+| `crates/orbit-store/src/permissions.rs` | `73200b25fcbc9a2959055436a3633c2dc0d716c0` | 234–236 | 复用事务内模式写入 |
+| `crates/orbit-store/src/control_ops.rs` | `4ca01acb22af90a9f77a374cd359dd3cf82d76f7` | 996–1042 | 独立处理 Shim 操作 |
+| `crates/orbit-store/src/tests.rs` | `87f9bb2f875cc697887601586277795c0edd3d17` | 2135–2262 | 控制操作测试 |
+| `crates/orbit-store/src/tests.rs` | `a692f972c3a597ac3c028e096bfcf699f23f7c9f` | 2143–2270、3414–3468 | 校验清空字段、显式关闭、只改名及仅更新模型 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 330–334 | 写锁封装 |
+
+Store 134 项通过，全目标 Clippy 通过。版本与 Windows 守卫检查通过。上游 Windows 增量另记，整仓和平台验证待续。
+
+## 接手批次一百三十 · 工作区和代理操作按记录归位
+
+将工作区过滤和归档归入 workspaces，代理记录与配置分别置于其子模块。代理列表用借用的字符串按条件顺序绑定，去掉两次字符串复制和参数引用列表。保留队列及前台运行时间的批量回填。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `0b87a5faf2cce85f04d9aa9262647b3c4b26cbf9` | 1–437 | 工作区与代理操作、归档及状态更新 |
+| `crates/orbit-store/src/workspaces.rs` | `026956290325a2adbdbeeb649871aa0f0ef9fafc` | 1–755 | 代理记录、设置和交接 |
+| `crates/orbit-store/src/workspaces.rs` | `fb11dbcc18c2ac676c4863dd4969a9ac904075f1` | 1–24 | 模块入口与投影 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `c94b0a12fda8fdd5526b412b81de8d01e660b9a6` | 147–148、174–178、198–277、476–527 | 过滤、回填与相邻状态更新 |
+| `crates/orbit-store/src/workspaces/config.rs` | `cae489655ebb2874479abe8dbab11733c565318c` | 1–32 | 配置模块和版本来源 |
+| `crates/orbit-store/src/orchestration.rs` | `17b85e9b70023daf9d0037166e5267871e958757` | 1–36 | 保留对外导出 |
+| `crates/orbit-store/src/tests.rs` | `13673ad3af5e6302b901d8a2664b1589b6258a13` | 3414–3440 | 工作区、父代理、后台和归档组合过滤 |
+| `crates/orbit-store/src/workspaces.rs` | `0cd3497d197311052f74119b3fd23d69fdb070ed` | 98–275、577–745 | 原代理记录、交接和清理 |
+
+规范化锁调用、限定名、空白与尾逗号后比对 65 个方法，只有 list_agents_filtered 发生其他变化。Store 全部 135 项及全目标 Clippy 通过。两个状态写入口仍有相同 SQL，待核对调用者后合并。
+
+## 接手批次一百三十一 · 主线同步后复测心跳查询
+
+本地提交在 #290 合入后重放，原 d7ba9062 对应 9adf9dc8。更新随库原始样本，复算使用 `python3 docs/engineering/refactor/evidence/heartbeat-lookup.py 9adf9dc8`，也可使用含本次修改的 HEAD。测试步骤及统计口径同批次一百二十六。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `docs/engineering/refactor/evidence/heartbeat-lookup.py` | `c304caa197980a94621d447b04de3759ce6f7b0d` | 1–87 | 编译固定版本、轮换采样和峰值读取 |
+| `docs/engineering/refactor/evidence/heartbeat-lookup-linux-x86_64.csv` | `fe19fb8fe0a19ede32d336b7917f5663218eb2eb` | 1–3、600–601 | 核对首尾及脚本校验各档样本号 |
+
+两版各三组，每组 100 个样本。8 次未命中的 p50 / p95 / p99（毫秒）及进程峰值 RSS 中位（KiB）如下，差异只代表这个 Linux 文件库场景，未测设备能耗。
+
+| 普通计划 | f313043f | 9adf9dc8 | 峰值 RSS |
+| --- | --- | --- | --- |
+| 0 | 0.158 / 0.447 / 0.882 | 0.066 / 0.076 / 0.250 | 5852 → 5828 |
+| 128 | 5.076 / 7.590 / 8.216 | 0.164 / 0.389 / 0.559 | 7068 → 5896 |
+| 1024 | 40.785 / 44.348 / 45.746 | 1.097 / 1.603 / 1.663 | 15556 → 6368 |
+
+## 接手批次一百三十二 · 合并不追加时间线的状态写入
+
+冲突隔离后的收尾与普通状态更新执行相同事务。复用写入方法，提交并释放写锁后再读取摘要。Running 和 AutonomousWakeup 两段 SQL 比对一致，合并匹配分支。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/workspaces.rs` | `fb11dbcc18c2ac676c4863dd4969a9ac904075f1` | 366–493 | 两种启动、等待授权和终止处理 |
+| `crates/orbit-store/src/workspaces.rs` | `38559c29f096aa5e9fdc023310411357fa7805dc` | 366–380、397–412 | 共用前台启动分支 |
+| `crates/orbit-store/src/workspaces.rs` | `0cd3497d197311052f74119b3fd23d69fdb070ed` | 914–1041 | 基线生命周期同步 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `c94b0a12fda8fdd5526b412b81de8d01e660b9a6` | 481–525 | 两个状态写入口 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `54ebdeacbeafa0951e6ee8d0a9dfd9b8825b6a45` | 497–512 | 提交之后读取 |
+| `crates/orbit-store/src/timeline.rs` | `423d0e241601ab4614c8140720bf752ca79ca59d` | 1466–1501 | 事件读取检查 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 2805–2833 | 冲突时跳过时间线 |
+| `crates/orbit-daemon/src/manager/prompt_recovery.rs` | `667cb5e92f3b230018b41633c072f1a00abb4ed4` | 786–805 | 离线恢复关闭 |
+| `crates/orbit-protocol/src/agent.rs` | `dd1bbc1f027510a06061b163618c5c8c9ef5b73f` | 614–630、648–662 | 前台与唤醒语义 |
+| `crates/orbit-store/src/tests.rs` | `f49619466bf707423244d7cb205d67af4e0945ab` | 3414–3450 | 唤醒取代前一轮、空闲结束和时间线无新增 |
+
+Store 136 项、全目标 Clippy 和 Daemon 的 r30_01_02_03_comprehensive_regressions 通过。未更改前台计时和结束原因规则。
+
+## 接手批次一百三十三 · 删除父代理时清理其原生子代理事件
+
+子代理描述符有级联外键，事件表允许先于描述符写入。永久删除父代理时按父 ID 在现有事务里清理事件，避免时间线及临时文件引用残留。软归档保留记录，不批量追溯历史孤立行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/workspaces/agents.rs` | `54ebdeacbeafa0951e6ee8d0a9dfd9b8825b6a45` | 602–658 | 原删除事务 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `ddf6368893349cbb8b6551eda5bd78190c5b6e03` | 646–661 | 清理顺序 |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 140–167、199–211 | 外键和按父 ID 的索引 |
+| `crates/orbit-store/src/temp_refs.rs` | `fe4732fa658f75b80b716680e8eaffedc6550ec5` | 646–686 | 临时文件引用查询 |
+| `crates/orbit-store/src/tests.rs` | `4202c5836bc2cbe130b2f3a5a61f4c2d6eb95186` | 3414–3441 | 两个父代理下各两条子代理时间线 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4534–4617 | 区分删除和子代理归档 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part4.rs` | `aa6ac96b75f04363f4f1a3543876c5209b5ec0ef` | 7514–7591 | 删除父代理和本地子代理归档 |
+| `docs/architecture/daemon-and-shim.md` | `249bc4e0b6260704175236e4361f9c6cffdbe720` | 67–73 | 事件保留说明 |
+| `docs/README.md` | `10c6bb20696989c7b75b6f8cc0aa8978e28a3720` | 35 | 索引 |
+
+修复前删除后仍有 1 条事件，预期 0。修复后 Store 137 项、Clippy、Daemon 启动恢复与级联归档回归、文档索引和版本检查通过。
+
+## 接手批次一百三十四 · 原生子代理记录与时间线分离
+
+将子代理描述符、事件和测试从编排入口分出。列表和终态结算共用同一读取函数，结算沿用当前写事务，不重复加锁。保留未知状态按运行中处理、按创建时间排序及终态保护。存在性用 EXISTS，数量接口仍精确计数。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1975–2723、2855–3022、3041–3268、3487–3740 | 子代理写入、检查点、升级兼容、补拉与测试 |
+| `crates/orbit-store/src/orchestration.rs` | `17b85e9b70023daf9d0037166e5267871e958757` | 1–22、125–202、330–354、462–512、774–789、800–825、944–961 | 拆分边界及重复查询 |
+| `crates/orbit-store/src/orchestration.rs` | `012dba5ceb0dd9d2cdc52971b50b76ce5bc9418a` | 1–20 | 导出和子模块 |
+| `crates/orbit-store/src/orchestration/provider_subagents.rs` | `a808a9933f400f812e0f294321b77ae289ea96c7` | 1–24、111–170 | 描述符映射与终态过滤 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `5ef964db3105c671f276f9d8ffb55c1d48700c9e` | 1–33、66–97、122–174 | 存在性、计数和回放入口 |
+| `crates/orbit-store/src/orchestration/provider_subagents/tests.rs` | `f759a454d89590bd84868ee1eab8deeab5062be9` | 1–12 | 独立测试模块 |
+| `crates/orbit-store/src/tests.rs` | `87f9bb2f875cc697887601586277795c0edd3d17` | 2442–2547、2658–2697 | 更新与顺序断言 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `85c994af6486b8e6b634398f9f2bd93821880e9c` | 736–759 | 订阅和分页上限 |
+| `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 1777–1802 | 订阅回复字段 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `d91d8edcabf054c3f921db0b272e589df00378f1` | 1046–1125、2942–2969 | 按主机合并与下一页请求 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `017df7182533c840bfc6fc00042e5a1742463ed2` | 7538–7558、7581–7628、7674–7729 | 翻页防空转和实时事件穿插 |
+
+Store 137 项及全目标 Clippy 通过。基线 orchestration.rs 已读完。更新游标与原始行号不同，密集原位更新时的跨页行为仍需单独验证。
+
+## 接手批次一百三十五 · 合并原生子代理事件的重放与提交路径
+
+九处重复的检查点写入和提交收敛到同一事务出口。只在新增或实际更新事件时查询下一序号。保留可见事件原序号和时间戳、更新序号单调性、旧格式通知和已结束尝试的重放规则。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `5ef964db3105c671f276f9d8ffb55c1d48700c9e` | 66–97、122–174、198–202、247–262、274–282、296–301、310–320、327–332、378–418 | 原重复路径，完整逻辑见基线批次一百三十四 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `94953e53cfc37b86c1a480adadb1806a5a294246` | 69–93、120–322、368–389 | 重放判定、写入与统一提交 |
+| `crates/orbit-store/src/orchestration/provider_subagents/tests.rs` | `645bf4a27dfc4414a49a7fc32901f0e30c1ca694` | 485–533 | 重复回放仅推进检查点，独立重试段保持原样 |
+| `crates/orbit-store/src/shim_recovery/replay.rs` | `b4540a65c8414611f382a0f1c101ddb113f4feef` | 42–111 | 检查点接口 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 1410–1482 | 真实变化才推送 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part1.rs` | `e700f3642175870c28d476e3507db268b6ec117a` | 7523–7592 | 注入检查点失败及重试 |
+
+验证通过 Store 138 项单测、全部目标 Clippy 和 Daemon R11 原子重放集成测试，覆盖检查点失败回滚、重试及广播去重。密集原位更新下的跨页补拉仍需对照客户端游标验证。
+
+## 接手批次一百三十六 · 永久删除代理时清理字段版本
+
+代理字段版本按代理和字段建主键，没有级联外键。永久删除时与控制操作在同一事务清理，保留主机级序号。归档和已有库升级均沿用原行为，不批量清理历史记录。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/migrations.rs` | `64e69fc6c5af1f320176829d93dab11712e80a1c` | 516–550 | 控制操作和字段版本主键 |
+| `crates/orbit-store/src/workspaces/config.rs` | `cae489655ebb2874479abe8dbab11733c565318c` | 11–52、257–285 | 序号分配、模型和快速模式的本地更新 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `ddf6368893349cbb8b6551eda5bd78190c5b6e03` | 602–663 | 原删除事务 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `1553f13e7801214d31ec820015cdb5316978332d` | 638–649 | 清理该代理的字段版本 |
+| `crates/orbit-store/src/tests.rs` | `75d0eb3c24e0be186a3a32af874aea8149dc3e59` | 3414–3441 | 两个代理的归档、删除和后续写入顺序 |
+
+修复前回归用例在删除后读到 Some(2)，预期 None。修复后 Store 单测 139 项、Store 与整仓全目标 Clippy、格式、文档索引、版本和 Windows 守卫全部通过。整仓运行态测试正在进行。
+
+## 上游增量 · 编排存储模块同步至 `e3eabb0e`
+
+逐项对照 #289 和 #292 的版本更新与变更说明、#291 的 Windows PowerShell 5.1 模块目录隔离和更新器环境恢复、#293 的升级后可执行文件名匹配与测试。表中仅计入实际读过的增删行。#290 合并后的 Store 及重构文档与 `fc75d1be` 一致。前 15 个本地提交移至合入点后，`git range-diff fc75d1be..d80e01f0 e3eabb0e..903f9b2f` 逐项等价。
+
+### `f313043f` → `83462308`
+
+| 文件 | 原 Blob · 实读行 | 新 Blob · 实读行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `c7e1686647366596768968e08eb2231db834f72d` · — | `0cba295af9e5c357f1298798e0bcad4c2f8e10ca` · 13–22 |
+| `Cargo.lock` | `30ad1194db0b0607e7bfb666ef183dede8188d5e` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 | `e055d883bebc1d54cb2f5f5411cddda372657455` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 |
+| `Cargo.toml` | `7f72656eb4fed4f153028185eee29136e42762a7` · 24 | `11e289ef65580e8cbdf947656bea888eee41472c` · 24 |
+| `apps/android/app/build.gradle.kts` | `9febde68028ce9a3119ec1c0670a887dcfd0129c` · 49–50 | `153d65895405828847ea3f404876e8ad60405e72` · 49–50 |
+| `apps/desktop/package-lock.json` | `0ebd20c7a6918068fc3e35fd0ada206f3ace8326` · 3、9 | `99b5299cd13f467f4cb9a55785486726ab9d85e6` · 3、9 |
+| `apps/desktop/package.json` | `9e51f4dc4620e980b5b1812679f00c439057e884` · 4 | `5bd46f85b668ac2aad58333224a3fa141c45528c` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `08d9747c00fb9624bf441f19364ea512f6469674` · 60、223、225 | `52bab1488e18138afbf875bd4b3a6f848efe4b58` · 60、223、225 |
+| `apps/desktop/src-tauri/Cargo.lock` | `37bbebda9e68bd3aca0e3b832df5e768bfddad81` · 3890、3922、3943、3979、3991、4012、4029、4047 | `4e0198a9b12aa44ed5db33f41d84e0fd408cee53` · 3890、3922、3943、3979、3991、4012、4029、4047 |
+| `apps/desktop/src-tauri/Cargo.toml` | `af082595871f4aae1dd94a169e5ef40d96860715` · 3 | `653405b159ff67383c84687ce693b2d50f75445b` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `79af7e2f479327abf9294865744723f4ad31fc7b` · 4 | `30b5d629858ba00fad8cd2bb5c44e8b3d6cccac2` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `daf473995fcdf8287d8e4753b1993d9b6b885f4d` · 51 | `209e9f312ecc0713d5c6e78da8a4bd44e43daec8` · 51 |
+| `apps/desktop/src/lib/ipc/client.ts` | `43a6cc52a1611a3803e94e13b41edeedcc804f00` · 840 | `14f07563ce0e88138ebc04a893ff45d273e616e8` · 840 |
+| `apps/docs/package-lock.json` | `876326bd3ff8313e6a36b9efbe4b5b98a1316e1b` · 3、9 | `c3ad65fb2a37217d1c82e51dc95e98b6a74901d2` · 3、9 |
+| `apps/docs/package.json` | `a232a5a5afda433007c514be22df7d622f96e380` · 4 | `6368d3f27725ba9daf47259e5bd9e1458ea178d4` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `1d5b2924aa8b16bdbfab35b22bd18292f69c4965` · 3 | `a794ad78092eb5a45517371899a761eab352a00b` · 3 |
+| `apps/harmony/AppScope/app.json5` | `8c4ec7a2a752564c5b57c2dca5dd1c85da74f401` · 5–6 | `cf70d3c8a8b7c29563aad1f14bc57a0ddf9bcd25` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `d2e9c6d528bdce1c2a93b2997ad1dbbf16583bde` · 10562 | `a12bfa0e64227648aef42a8912a6614686788df8` · 10562 |
+| `apps/ios/project.yml` | `e9ffcf10869dfdeb9943479917a78411ff6436c0` · 13–14 | `27fb4fe53ffef996063142a2a796800a25a369ab` · 13–14 |
+
+### `83462308` → `23db660d`
+
+| 文件 | 原 Blob · 实读行 | 新 Blob · 实读行 |
+| --- | --- | --- |
+| `apps/desktop/src-tauri/src/shell_prefs.rs` | `4a24e9cc413a1ed69ee36144ea8528cccf46b3c5` · 260–261、307–308、320 | `d51f4c9ca01e4b985a7299d840e9f32d7341d599` · 260、306 |
+| `apps/desktop/src-tauri/src/updater.rs` | `1e200825a202d82dedd820cbb82327125f51b123` · 2098、2361–2367、2588–2593、5265、5306、5606、5770 | `e3bdb9a426ebb0f9a9d92294c17584eafc33e48e` · 2089–2114、2124–2127、2390–2400、2402–2403、2509–2529、2630–2642、5328、5369、5669、5681–5823、5976 |
+| `crates/orbit-cli/src/service/windows.rs` | `c9067c54a101445a5d4a377ddc79a466e3ce174f` · 649–653、685、921–928、973–980、996、1032、1218、1251、1281–1288 | `628dda53126fc843385e1279932ac2285fffaed5` · 648–653、655、663–667、692、928、973、989、1025、1031–1111、1292、1325、1355–1360 |
+| `crates/orbit-client-core/src/desktop_ops.rs` | `553559c8bd9d41c5f25a94dc7ace927c0fb66805` · — | `7fb79a3d53b8655796167cf08a1bab4afe47beb5` · 2433 |
+| `crates/orbit-client-core/src/windows_acl.rs` | `4695b7ebf1ad76da613d31117d2cf4a526ddfebc` · 10–11、13–14、75、151、172、177 | `eb3710d632c6acd9f7101a9420fff0dfd6962416` · 10–11、13–18、23–35、92、168、189、194、206–310 |
+| `crates/orbit-daemon/src/hooks.rs` | `ab92347f11c16a2ee5057a932ceb5e0da289b848` · 2106–2107 | `dafc55f2fef8316d4675755184d2a14a0eb63d89` · 2103–2106、2110–2114、2116 |
+| `crates/orbit-daemon/src/server/upgrade.rs` | `54ddcb73e1bcda0e1f37e40ef1b6b4de1b1ab8a0` · — | `064687bac990397b9c66099ef9e30e088c90ce4b` · 517、520–522 |
+| `crates/orbit-daemon/src/voice/local.rs` | `3d0fb27ce9112641ec2a47bc60a0e47a4a90c612` · 24–33、43–51、263、311–314 | `968801c1e372af606224ddff4d067004d1269ff8` · 24–60、70–75、269–276、295–296、344–379 |
+| `crates/orbit-providers/src/acp_callbacks.rs` | `3079f57127fbfca3a855861b888e9b80b3376b4d` · 440–454 | `590643e4a97012494f5a8265a74312b06f8d1b7a` · 400、441、883–908、2320–2398 |
+| `crates/orbit-providers/src/lib.rs` | `521ca955250fbcf39cc0cc88d0e3a61fa6c94710` · — | `f479bc7297ac1761e3164d7663cbe335fa35641c` · 628、642、648–661、3727–3769 |
+| `crates/orbit-providers/src/side_session/process.rs` | `1dde82df51a0db9351f87412805b6bca51ceadd5` · — | `76ce9f338a2d443d5620ee47d27a305ab8f4bfa6` · 180–199、222、232、239–346 |
+| `crates/orbit-relay/src/lib.rs` | `1eaafcf41c3bce9904998720cb47cd5ddc0db84d` · 1165–1179 | `0e27325adc1e9d34ad968cecea69a37043272778` · 1165–1184、1209–1297 |
+| `crates/orbit-shim/src/lib.rs` | `1e11d4e378b5c4072cdbae8c6d37625db2787d7f` · 47–48 | `8ad951e686c5418a6ba93a2a02c88453f39db465` · 47–48 |
+| `crates/orbit-shim/src/private.rs` | `a37d38f0046165aa6925c7fce930754744285535` · — | `05aaf9fb427b1f33227a38f922283e2c61bf96bb` · 126–148、159、208–237、251–335 |
+| `crates/orbit-shim/src/pty.rs` | `11bc728d4263d5c2d4a5cda26d6c893947decffc` · — | `fa5411eea58dc6166d305b423a785c45480c3d21` · 349–369、403–404 |
+| `crates/orbit-shim/src/stdio.rs` | `7b31f5305165a752f60143390d16768ec1105c31` · — | `18b344a29e30035a86477a05cf5dd861ecb3c85c` · 520–523 |
+| `crates/orbit-shim/src/tests.rs` | `43cb962df467cede4ad27e4763609b6bd1b55615` · — | `8740beed50ac1520d05a589d5d814902e2f731b8` · 5026–5064 |
+| `scripts/check-windows-guards.mjs` | `8ea949a186f3159668acb93cee85f63d33544166` · — | `a1a5d6ff8d794431d99e15053b449d3ab5ec9c6a` · 11–12、492–893 |
+
+### `23db660d` → `d4a7baad`
+
+| 文件 | 原 Blob · 实读行 | 新 Blob · 实读行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `0cba295af9e5c357f1298798e0bcad4c2f8e10ca` · — | `d6262156f24919fa7442c0eb3b88a26de9597fa8` · 13–21 |
+| `Cargo.lock` | `e055d883bebc1d54cb2f5f5411cddda372657455` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 | `9ee4395b41c31ae3a353ad73c0b851e2d28e86c4` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 |
+| `Cargo.toml` | `11e289ef65580e8cbdf947656bea888eee41472c` · 24 | `9513de9f5d1908c0678b9efcb98b44a79b2ea22b` · 24 |
+| `apps/android/app/build.gradle.kts` | `153d65895405828847ea3f404876e8ad60405e72` · 49–50 | `9185a3562cc842d2597768228d7c9ab51c10a835` · 49–50 |
+| `apps/desktop/package-lock.json` | `99b5299cd13f467f4cb9a55785486726ab9d85e6` · 3、9 | `725033e5e33467c973b56b1b4c52a70b3d1dae23` · 3、9 |
+| `apps/desktop/package.json` | `5bd46f85b668ac2aad58333224a3fa141c45528c` · 4 | `2365905e8e70febdd6f6fdb5609ea8474f67cbb4` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `52bab1488e18138afbf875bd4b3a6f848efe4b58` · 60、223、225 | `506f290d9cd8489a287142393ba65c8d54843519` · 60、223、225 |
+| `apps/desktop/src-tauri/Cargo.lock` | `4e0198a9b12aa44ed5db33f41d84e0fd408cee53` · 3890、3922、3943、3979、3991、4012、4029、4047 | `c7c13b5d9a58e281df83da274333458a5ef288a3` · 3890、3922、3943、3979、3991、4012、4029、4047 |
+| `apps/desktop/src-tauri/Cargo.toml` | `653405b159ff67383c84687ce693b2d50f75445b` · 3 | `44a8ab4193a4be059d39a073bd2067eeae779149` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `30b5d629858ba00fad8cd2bb5c44e8b3d6cccac2` · 4 | `4dddc08cc62098b691be974c3b98ae62dfe082ee` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `209e9f312ecc0713d5c6e78da8a4bd44e43daec8` · 51 | `24a94d1982e0fcd1887387faa1e5dd855b393504` · 51 |
+| `apps/desktop/src/lib/ipc/client.ts` | `14f07563ce0e88138ebc04a893ff45d273e616e8` · 840 | `e5a277ffbcfc2ed8654042348909acdf512bf36b` · 840 |
+| `apps/docs/package-lock.json` | `c3ad65fb2a37217d1c82e51dc95e98b6a74901d2` · 3、9 | `59b9ed9044b54c4df5bab34124dcacf55f07f7f4` · 3、9 |
+| `apps/docs/package.json` | `6368d3f27725ba9daf47259e5bd9e1458ea178d4` · 4 | `442bdac8f6693ae11727b1a2d1774cef6c0a7d79` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `a794ad78092eb5a45517371899a761eab352a00b` · 3 | `18020722ebc56a2c3271d35383ade7e917265e86` · 3 |
+| `apps/harmony/AppScope/app.json5` | `cf70d3c8a8b7c29563aad1f14bc57a0ddf9bcd25` · 5–6 | `c5478321f0e9920603635d1c0fd25f7476457def` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `a12bfa0e64227648aef42a8912a6614686788df8` · 10562 | `c37d232b76d63a4ccafb73e4d67840ddcf585f73` · 10562 |
+| `apps/ios/project.yml` | `27fb4fe53ffef996063142a2a796800a25a369ab` · 13–14 | `9132a69440dab67dff95335276b4fd1a8153276c` · 13–14 |
+
+### `d4a7baad` → `111415d0`
+
+| 文件 | 原 Blob · 实读行 | 新 Blob · 实读行 |
+| --- | --- | --- |
+| `crates/orbit-cli/src/service/windows.rs` | `628dda53126fc843385e1279932ac2285fffaed5` · 257、1153 | `1a5e1e5cb5af85ee28043424edeffbd7f23aa91f` · 257、1153–1154、2033–2057 |
+| `crates/orbit-shim/src/lib.rs` | `8ad951e686c5418a6ba93a2a02c88453f39db465` · 50 | `a909142dd0dcf4500398e4ae946dda90f451904e` · 50–52 |
+| `crates/orbit-shim/src/process.rs` | `d20cbd9a6acf55b1a7f457aaab49eada56bcacf4` · 342、366 | `b752664b60ca1f0b30708728f12e5c1d12df8587` · 336–416、423–424、448–451、1378–1539 |
+
+主线 CI 49686343300 的六项必需检查、Android、macOS Tauri、iOS 设备 Release 与模拟器检查已通过，Windows 当时仍在运行。本地版本检查、Windows 守卫和整仓 Clippy 通过。Linux 运行结果另记。
+
+## 编排存储模块 · 代码规模
+
+按 `git diff --name-only e3eabb0e f253be8f -- crates` 的 23 个 Rust 文件统计，保留注释和空行。测试目录、tests.rs、文件末尾的内联测试模块和两行测试模块声明计入测试。运行时代码 10,478 → 10,419 行（−59），测试 15,706 → 16,345 行（+639）。原编排文件冻结基线 3,834 行，合入点 3,904 行，拆分后入口 20 行。其余实现计入各子模块，移动不计为删减。额外证据为 87 行复算脚本和 600 条原始样本加表头，依赖与生成绑定未变。
+
+## 编排存储模块复验 · R36 模拟进程原子发布 RPC 编号
+
+PR #295 首轮 CI 在读取 interrupt_seen 时得到空串，预期为 1001。在模拟进程打开文件后、写入前同步观察路径，原实现已能读到空串。沿用相邻测试的同目录临时文件替换方式，六处编号文件都在关闭后才可见，保留原有断言、超时和等待顺序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part3.rs` | `899eee46c02e34447e8d4aef4c03b4a7f47a45d9` | 12597–12706、12896–12985、13036–13055 | 旧模拟器与精确 ID、水位断言 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part3.rs` | `5263c1e73f1ff150c210bdcbe441705c263e79e1` | 12621–12628、12641、12648、12675、12679、12690、12701 | 同目录关闭后替换六个 RPC 文件 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part4.rs` | `aa6ac96b75f04363f4f1a3543876c5209b5ec0ef` | 1437–1447 | 既有保存模式 |
+
+05d06eab 的 Linux 四线程整仓测试 2,004 通过、10 忽略（排除嵌套进程重复统计），临时目录 doctor 通过。CI 49690865938 中 Daemon 725 通过、1 失败、1 忽略。修复后同一时序下目标从不存在变为完整的 1001，R36 连续四次通过，Daemon Clippy 和整仓格式检查通过。新增第 24 个 Rust 文件变更，测试净增改为 641 行，运行时仍减少 59 行。待复验远端 CI。
+
+## 编排存储模块复验 · R19 模拟进程读取缓冲行
+
+CI 49694232106 第二次执行中，R19-02 在重启前未观察到等待权限。把初始化帧和权限场景的提示帧放进同一次管道写入，旧夹具只回复了初始化帧。Python 的文本缓冲区可以预读下一行，文件描述符此时没有新数据。读取线程改用标准输入迭代器，仍按原队列顺序交付，并保留 EOF 信号。远端日志没有记录原始输入分组，不能确认是完全相同的时序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part2.rs` | `26fb66fe418336549291e7669dcd6617e74bfb3c` | 1350–1810、2050–2255 | 会话夹具、等待权限、重启与恢复断言 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part2.rs` | `48ad47ffd826c7a262a34751968db668771c6d96` | 1393–1420 | 读取缓冲行及 EOF 信号 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 268–302、377–392 | 权限事件分发与落库入口 |
+
+同一管道复现连续 5 次收到初始化回复和编号 9001 的权限请求。原 R19 完整用例连续两次通过，Daemon 全目标 Clippy 及整仓格式检查通过。运行时代码、超时和断言均未改，等待新一轮 CI。

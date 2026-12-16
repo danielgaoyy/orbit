@@ -232,14 +232,7 @@ impl OrbitStore {
         //    event, remove pending row, and clear attention/status atomically.
         let mut pre_updated = None;
         if let Some(md) = target_mode_if_approve {
-            let mode_json = serde_json::to_string(md)?;
-            let now = Self::next_monotonic_field_timestamp_tx(&tx, agent_id, &["mode"])?;
-            tx.execute(
-                "UPDATE agents SET mode_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
-                params![mode_json, now, agent_id],
-            )?;
-            let ver = Self::allocate_next_field_version_tx(&tx)?;
-            Self::advance_agent_field_version_tx(&tx, agent_id, "mode", ver, &now, "")?;
+            Self::update_agent_mode_tx(&tx, agent_id, md)?;
             let sql = format!("SELECT {AGENT_SELECT_COLS} FROM agents WHERE agent_id = ?1");
             let mut ag = tx
                 .query_row(&sql, params![agent_id], map_agent_row)

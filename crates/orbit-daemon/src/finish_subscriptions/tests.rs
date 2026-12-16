@@ -322,6 +322,54 @@ async fn mutual_peer_finish_subscriptions_settle_without_deadlock_on_recovery() 
 }
 
 #[tokio::test]
+async fn cancelled_local_watch_stays_cancelled_after_recovering_an_explicit_host_id() {
+    let (dir, store, _orch, manager, _, _) =
+        setup_test_finish_subs("local_host", Arc::new(AtomicBool::new(false))).await;
+    let cwd = dir.to_string_lossy();
+    seed_ws_and_agent(&store, "ws", &cwd, "parent", AgentStatus::Idle, None);
+    seed_ws_and_agent(
+        &store,
+        "ws",
+        &cwd,
+        "child",
+        AgentStatus::Running {
+            turn_id: "t".into(),
+        },
+        Some("parent"),
+    );
+    let sub = StoredFinishSubscription {
+        id: "local".into(),
+        caller_agent_id: "parent".into(),
+        child_agent_id: "child".into(),
+        target_host_id: Some("host_local".into()),
+        require_parent_owner: true,
+        delivered_perm_ids: vec!["seen".into()],
+        created_at: Utc::now(),
+        min_settled_seq: Some(5),
+    };
+    store
+        .upsert_finish_subscription(&sub)
+        .expect("seed explicit local host");
+
+    manager.start_recovery().await;
+    assert!(manager.has_active_watch("parent", "child", None).await);
+    assert_eq!(
+        store.list_finish_subscriptions().expect("recovered row"),
+        [StoredFinishSubscription {
+            target_host_id: None,
+            ..sub
+        }]
+    );
+    manager.cancel_for_pair("parent", "child", None).await;
+    assert!(!manager.has_active_watch("parent", "child", None).await);
+    assert!(!manager.has_pending_for_caller("parent"));
+
+    manager.start_recovery().await;
+    assert!(!manager.has_active_watch("parent", "child", None).await);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn register_rejects_self_subscription_and_recovery_purges_legacy_self_rows() {
     let fail = Arc::new(AtomicBool::new(false));
     let (dir, store, _orch, finish_subs, _, _) = setup_test_finish_subs("self_guard", fail).await;

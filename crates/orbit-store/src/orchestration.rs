@@ -453,6 +453,7 @@ impl OrbitStore {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
+        let mut fields = Vec::new();
         let mut set_clauses: Vec<String> = Vec::new();
         let mut bind_vals: Vec<SqlValue> = Vec::new();
         let mut push_field = |col: &'static str, val: SqlValue| {
@@ -464,6 +465,7 @@ impl OrbitStore {
             push_field("title", SqlValue::Text(t.to_string()));
         }
         if let Some(m) = model {
+            fields.push("model");
             push_field(
                 "model",
                 match m {
@@ -473,6 +475,7 @@ impl OrbitStore {
             );
         }
         if let Some(e) = effort {
+            fields.push("effort");
             let eff_val = match e {
                 Some(eff) => SqlValue::Text(serde_json::to_string(&eff)?),
                 None => SqlValue::Null,
@@ -480,6 +483,7 @@ impl OrbitStore {
             push_field("effort_json", eff_val);
         }
         if let Some(md) = mode {
+            fields.push("mode");
             push_field("mode_json", SqlValue::Text(serde_json::to_string(md)?));
         }
         if labels.is_some() || handle.is_some() {
@@ -546,6 +550,7 @@ impl OrbitStore {
             );
         }
         if let Some(fm) = fast_mode {
+            fields.push("fast_mode");
             push_field("fast_mode", SqlValue::Integer(i64::from(fm)));
         }
 
@@ -554,24 +559,7 @@ impl OrbitStore {
             return Ok(());
         }
 
-        let mut ts_fields: Vec<&str> = Vec::new();
-        if model.is_some() {
-            ts_fields.push("model");
-        }
-        if effort.is_some() {
-            ts_fields.push("effort");
-        }
-        if mode.is_some() {
-            ts_fields.push("mode");
-        }
-        if fast_mode.is_some() {
-            ts_fields.push("fast_mode");
-        }
-        let now_str = if ts_fields.is_empty() {
-            Utc::now().to_rfc3339()
-        } else {
-            Self::next_monotonic_field_timestamp_tx(&tx, agent_id, &ts_fields)?
-        };
+        let now_str = Self::next_monotonic_field_timestamp_tx(&tx, agent_id, &fields)?;
         bind_vals.push(SqlValue::Text(now_str.clone()));
         set_clauses.push(format!("updated_at = ?{}", bind_vals.len()));
         bind_vals.push(SqlValue::Text(agent_id.to_string()));
@@ -581,28 +569,7 @@ impl OrbitStore {
             bind_vals.len()
         );
         tx.execute(&sql, rusqlite::params_from_iter(bind_vals))?;
-        if model.is_some() || effort.is_some() || mode.is_some() || fast_mode.is_some() {
-            let ver = Self::allocate_next_field_version_tx(&tx)?;
-            if model.is_some() {
-                Self::advance_agent_field_version_tx(&tx, agent_id, "model", ver, &now_str, "")?;
-            }
-            if effort.is_some() {
-                Self::advance_agent_field_version_tx(&tx, agent_id, "effort", ver, &now_str, "")?;
-            }
-            if mode.is_some() {
-                Self::advance_agent_field_version_tx(&tx, agent_id, "mode", ver, &now_str, "")?;
-            }
-            if fast_mode.is_some() {
-                Self::advance_agent_field_version_tx(
-                    &tx,
-                    agent_id,
-                    "fast_mode",
-                    ver,
-                    &now_str,
-                    "",
-                )?;
-            }
-        }
+        Self::advance_local_agent_fields_tx(&tx, agent_id, &fields, &now_str)?;
         tx.commit()?;
         Ok(())
     }

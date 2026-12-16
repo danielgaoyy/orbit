@@ -3412,6 +3412,61 @@ fn store_with_tail_agent() -> OrbitStore {
 }
 
 #[test]
+fn local_edits_version_only_the_requested_config_fields() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    let versions = || -> Result<Vec<(String, i64, String, String)>, StoreError> {
+        let conn = store.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT field, version, updated_at, source_op_id FROM agent_field_versions
+             WHERE agent_id = 'ag_tail' ORDER BY field",
+        )?;
+        Ok(stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?)
+    };
+    store.update_agent_fields(
+        "ag_tail",
+        None,
+        Some(Some("model-a")),
+        Some(None),
+        None,
+        None,
+        None,
+        None,
+        Some(false),
+    )?;
+    let first = versions()?;
+    assert_eq!(first.len(), 3);
+    let (_, version, timestamp, _) = &first[0];
+    assert!(*version > 0);
+    for ((field, v, ts, op), expected) in first.iter().zip(["effort", "fast_mode", "model"]) {
+        assert_eq!(field, expected);
+        assert_eq!((v, ts), (version, timestamp));
+        assert!(op.is_empty());
+    }
+    store.update_agent_fields(
+        "ag_tail",
+        Some("renamed"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    assert_eq!(versions()?, first);
+    store.update_agent_model("ag_tail", None, None)?;
+    let second = versions()?;
+    assert_eq!(second.len(), 3);
+    assert_eq!(second[..2], first[..2]);
+    assert_eq!(second[2].1, version + 1);
+    Ok(())
+}
+
+#[test]
 fn repeated_archive_keeps_the_original_attention_until_restore() -> Result<(), StoreError> {
     let store = store_with_tail_agent();
     store.set_agent_attention("ag_tail", AttentionState::Finished)?;

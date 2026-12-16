@@ -2450,3 +2450,23 @@ Store 131 项及全目标 Clippy 严格检查通过，coverage.py 可完整解�
 | `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4462–4505 | 生命周期调用 |
 
 修复前两条回归分别得到 None，预期为 Finished 和 Permission。修复后 Store 133 项通过，全目标 Clippy 无警告。仍待整仓复验。
+
+## 接手批次一百二十九 · 统一代理本地配置的版本写入
+
+同步到 e3eabb0e 后逐个比对 15 份本地补丁，内容一致。代理编辑在构建更新语句时收集受影响的配置项。时间戳和版本共用这个列表，审批和直接改模式在调用者的事务里复用同一写法。保留 Shim 回执的独立操作序号和来源。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 351–552、638–921 | 工作区和代理的查询、状态、编辑和别名 |
+| `crates/orbit-store/src/orchestration.rs` | `4f5fd20127dcdad2e37ffa9ae1924819240c8f97` | 435–608 | 原字段判定与写入 |
+| `crates/orbit-store/src/orchestration.rs` | `0b87a5faf2cce85f04d9aa9262647b3c4b26cbf9` | 439–575 | 配置列表及更新顺序 |
+| `crates/orbit-store/src/workspaces.rs` | `0cd3497d197311052f74119b3fd23d69fdb070ed` | 1–97、276–577 | 工作区、单调时间戳、相邻写路径 |
+| `crates/orbit-store/src/workspaces.rs` | `026956290325a2adbdbeeb649871aa0f0ef9fafc` | 443–585 | 配置事务与模式写入 |
+| `crates/orbit-store/src/permissions.rs` | `08a2f6da9f440fb622067cfbd142dbc342124cac` | 217–251 | 已处理及新审批 |
+| `crates/orbit-store/src/permissions.rs` | `73200b25fcbc9a2959055436a3633c2dc0d716c0` | 234–236 | 复用事务内模式写入 |
+| `crates/orbit-store/src/control_ops.rs` | `4ca01acb22af90a9f77a374cd359dd3cf82d76f7` | 996–1042 | 独立处理 Shim 操作 |
+| `crates/orbit-store/src/tests.rs` | `87f9bb2f875cc697887601586277795c0edd3d17` | 2135–2262 | 控制操作测试 |
+| `crates/orbit-store/src/tests.rs` | `a692f972c3a597ac3c028e096bfcf699f23f7c9f` | 2143–2270、3414–3468 | 校验清空字段、显式关闭、只改名及仅更新模型 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 330–334 | 写锁封装 |
+
+Store 134 项通过，全目标 Clippy 通过。版本与 Windows 守卫检查通过。上游 Windows 增量另记，整仓和平台验证待续。

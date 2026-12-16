@@ -440,19 +440,44 @@ impl OrbitStore {
         )?;
         Ok(())
     }
+
+    pub(crate) fn advance_local_agent_fields_tx(
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        fields: &[&str],
+        now: &str,
+    ) -> Result<(), StoreError> {
+        if fields.is_empty() {
+            return Ok(());
+        }
+        let version = Self::allocate_next_field_version_tx(tx)?;
+        for &field in fields {
+            Self::advance_agent_field_version_tx(tx, agent_id, field, version, now, "")?;
+        }
+        Ok(())
+    }
+
     pub fn update_agent_mode(&self, agent_id: &str, mode: &SessionMode) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut conn = self.write_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::update_agent_mode_tx(&tx, agent_id, mode)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn update_agent_mode_tx(
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        mode: &SessionMode,
+    ) -> Result<(), StoreError> {
         let mode_json = serde_json::to_string(mode)?;
-        let now = Self::next_monotonic_field_timestamp_tx(&tx, agent_id, &["mode"])?;
+        let fields = &["mode"];
+        let now = Self::next_monotonic_field_timestamp_tx(tx, agent_id, fields)?;
         tx.execute(
             "UPDATE agents SET mode_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
             params![mode_json, now, agent_id],
         )?;
-        let ver = Self::allocate_next_field_version_tx(&tx)?;
-        Self::advance_agent_field_version_tx(&tx, agent_id, "mode", ver, &now, "")?;
-        tx.commit()?;
-        Ok(())
+        Self::advance_local_agent_fields_tx(tx, agent_id, fields, &now)
     }
     pub fn update_agent_config(
         &self,
@@ -461,7 +486,7 @@ impl OrbitStore {
         effort: Option<ReasoningEffort>,
         fast_mode: Option<bool>,
     ) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut conn = self.write_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let effort_json = effort.as_ref().map(serde_json::to_string).transpose()?;
         let fields: &[&str] = if fast_mode.is_some() {
@@ -481,12 +506,7 @@ impl OrbitStore {
                 params![model, effort_json, now, agent_id],
             )?;
         }
-        let ver = Self::allocate_next_field_version_tx(&tx)?;
-        Self::advance_agent_field_version_tx(&tx, agent_id, "model", ver, &now, "")?;
-        Self::advance_agent_field_version_tx(&tx, agent_id, "effort", ver, &now, "")?;
-        if fast_mode.is_some() {
-            Self::advance_agent_field_version_tx(&tx, agent_id, "fast_mode", ver, &now, "")?;
-        }
+        Self::advance_local_agent_fields_tx(&tx, agent_id, fields, &now)?;
         tx.commit()?;
         Ok(())
     }
@@ -496,7 +516,7 @@ impl OrbitStore {
         model: Option<&str>,
         fast_mode: Option<bool>,
     ) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut conn = self.write_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let fields: &[&str] = if fast_mode.is_some() {
             &["model", "fast_mode"]
@@ -515,11 +535,7 @@ impl OrbitStore {
                 params![model, now, agent_id],
             )?;
         }
-        let ver = Self::allocate_next_field_version_tx(&tx)?;
-        Self::advance_agent_field_version_tx(&tx, agent_id, "model", ver, &now, "")?;
-        if fast_mode.is_some() {
-            Self::advance_agent_field_version_tx(&tx, agent_id, "fast_mode", ver, &now, "")?;
-        }
+        Self::advance_local_agent_fields_tx(&tx, agent_id, fields, &now)?;
         tx.commit()?;
         Ok(())
     }
@@ -532,16 +548,13 @@ impl OrbitStore {
         fast_mode: bool,
         acp_agent_id: Option<&str>,
     ) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut conn = self.write_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let provider_json = serde_json::to_string(&provider)?;
         let effort_json = effort.as_ref().map(serde_json::to_string).transpose()?;
         let status_json = serde_json::to_string(&AgentStatus::Idle)?;
-        let now = Self::next_monotonic_field_timestamp_tx(
-            &tx,
-            agent_id,
-            &["model", "effort", "fast_mode"],
-        )?;
+        let fields = &["model", "effort", "fast_mode"];
+        let now = Self::next_monotonic_field_timestamp_tx(&tx, agent_id, fields)?;
         let clean_acp_id = if provider == ProviderKind::Acp {
             acp_agent_id
                 .map(str::trim)
@@ -566,10 +579,7 @@ impl OrbitStore {
                 agent_id
             ],
         )?;
-        let ver = Self::allocate_next_field_version_tx(&tx)?;
-        Self::advance_agent_field_version_tx(&tx, agent_id, "model", ver, &now, "")?;
-        Self::advance_agent_field_version_tx(&tx, agent_id, "effort", ver, &now, "")?;
-        Self::advance_agent_field_version_tx(&tx, agent_id, "fast_mode", ver, &now, "")?;
+        Self::advance_local_agent_fields_tx(&tx, agent_id, fields, &now)?;
         tx.commit()?;
         Ok(())
     }

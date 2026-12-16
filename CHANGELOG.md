@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.36] - 2026-12-16
+
+### Fixed
+- **Suppress Inter-Agent Peer Chatter on Primary Conversation Stages**: stop rendering `peer_message` envelopes and follow-up direct messages from non-router agents as right-aligned user prompt bubbles or outline jump entries on primary user-facing conversation stages across Desktop, Web WASM, iOS, Android, and HarmonyOS, while preserving delegated prompt bubbles on subagent/automation sessions, `initial_prompt`, `workspace_broadcast`, external triggers, Personal Router directives, permission requests, and failed finish alerts ([#306](https://github.com/danielgaoyy/orbit/pull/306)).
+
+### Changed
+- Skip loading unused host Git diffs on composer prompt sends that do not need review context, and consolidate prompt delivery and Fleet sidebar project grouping / conversation ordering inside `orbit-client-core` ([#305](https://github.com/danielgaoyy/orbit/pull/305), [#307](https://github.com/danielgaoyy/orbit/pull/307)).
+
+---
+
 ## [0.15.35] - 2026-12-16
 
 ### Added
@@ -266,7 +276,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Earlier releases (`v0.1.0` – `v0.15.3`) are listed with full auto-generated notes on [GitHub Releases](https://github.com/danielgaoyy/orbit/releases).
 
-[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.15.35...HEAD
+[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.15.36...HEAD
+[0.15.36]: https://github.com/danielgaoyy/orbit/compare/v0.15.35...v0.15.36
 [0.15.35]: https://github.com/danielgaoyy/orbit/compare/v0.15.34...v0.15.35
 [0.15.16]: https://github.com/danielgaoyy/orbit/compare/v0.15.15...v0.15.16
 [0.15.15]: https://github.com/danielgaoyy/orbit/compare/v0.15.14...v0.15.15

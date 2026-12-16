@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.33] - 2026-12-16
+
+*(Supersedes unpublished `v0.15.30`–`v0.15.32` tags after `windows-release-smoke` Phase 2 caught Windows reporting renamed backup filenames for live pre-upgrade `orbit.exe` processes during `orbit daemon up` handoff.)*
+
+### Fixed
+- **Windows Retired-Image Process Identity Verification**: added a strict shared matcher (`orbit_shim::matches_windows_executable_name`) recognizing `<name>.exe` and (strictly for `orbit`) Orbit's exact rename-aside backup filenames (`orbit.exe.nsisbackup.<pid>.<ticks>[.bak]`, `orbit.exe.txbackup.<24hex>`, `orbit.exe.old[.<pid>[.<8hex>]]`) reported by Windows after an in-place NTFS upgrade renames a live running `orbit.exe`; wired into `orbit-cli` (`discover`, `matches_command`, `verify_listener`, `stop_verified`) and `orbit-shim` (`matches_shim_command`, `verified_shim`) so both `orbit daemon up` upgrade handoff and surviving detached shims stay verified without weakening spoofed-binary checks; added live Windows NTFS rename-while-running regression coverage ([#293](https://github.com/danielgaoyy/orbit/pull/293)).
+
+---
+
 ## [0.15.32] - 2026-12-16
 
 *(Supersedes unpublished `v0.15.30` and `v0.15.31` tags after `windows-release-smoke` Phase 2 caught the Windows PowerShell 5.1 `PSModulePath` inheritance failure when `orbit` runs under PowerShell 7.)*

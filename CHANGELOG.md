@@ -10,6 +10,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.37] - 2026-12-16
+
+### Added
+- **Hermes Account & Credential Switching**: inspect pooled Hermes credentials (`hermes auth list`), switch the active credential (`hermes auth priority <pool> <id> 0`), remove or log out credentials (`hermes auth remove` / `logout`), and add OAuth or API key sign-ins directly from **Settings → Usage & Accounts** or inline inside the conversation model picker ([#310](https://github.com/danielgaoyy/orbit/pull/310)).
+
+### Changed
+- **Simplified Desktop Settings & Hermes Model Picker**: removed the 35-agent ACP Registry wall (`HostAcpSection`) and `"ACP Agents"` jargon from Desktop UI (preserving backend/CLI compatibility), promoted Hermes as a first-class engine alongside Claude Code / Codex / Antigravity, reordered **Settings → Agents** around Installed Engines and Personal Agent, widened the Hermes model picker (`304px`), stripped verbose `"ChatGPT or Codex Subscription · "` prefixes into clean model names with provider filter pills and badges, and enabled direct Hermes model selection on new draft sessions ([#310](https://github.com/danielgaoyy/orbit/pull/310)).
+
+### Fixed
+- **Stale Hermes Runtime Recovery & Control Error Deduplication**: preserve JSON-RPC `error.data.details` in `orbit-providers` and `orbit-shim`, suppress duplicate timeline warning banners when an interactive caller is already waiting on the RPC, deduplicate and auto-clear local `set_config_failed` notices on subsequent `Ack`, and automatically recycle verified-idle Hermes shims on recoverable stale-runtime `session/set_model` failures or after `acp:hermes` CLI upgrades ([#310](https://github.com/danielgaoyy/orbit/pull/310)).
+
+---
+
+## [0.15.36] - 2026-12-16
+
+### Fixed
+- **Suppress Inter-Agent Peer Chatter on Primary Conversation Stages**: stop rendering `peer_message` envelopes and follow-up direct messages from non-router agents as right-aligned user prompt bubbles or outline jump entries on primary user-facing conversation stages across Desktop, Web WASM, iOS, Android, and HarmonyOS, while preserving delegated prompt bubbles on subagent/automation sessions, `initial_prompt`, `workspace_broadcast`, external triggers, Personal Router directives, permission requests, and failed finish alerts ([#306](https://github.com/danielgaoyy/orbit/pull/306)).
+
+### Changed
+- Skip loading unused host Git diffs on composer prompt sends that do not need review context, and consolidate prompt delivery and Fleet sidebar project grouping / conversation ordering inside `orbit-client-core` ([#305](https://github.com/danielgaoyy/orbit/pull/305), [#307](https://github.com/danielgaoyy/orbit/pull/307)).
+
+---
+
 ## [0.15.35] - 2026-12-16
 
 ### Added
@@ -266,7 +289,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Earlier releases (`v0.1.0` – `v0.15.3`) are listed with full auto-generated notes on [GitHub Releases](https://github.com/danielgaoyy/orbit/releases).
 
-[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.15.35...HEAD
+[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.15.36...HEAD
+[0.15.36]: https://github.com/danielgaoyy/orbit/compare/v0.15.35...v0.15.36
 [0.15.35]: https://github.com/danielgaoyy/orbit/compare/v0.15.34...v0.15.35
 [0.15.16]: https://github.com/danielgaoyy/orbit/compare/v0.15.15...v0.15.16
 [0.15.15]: https://github.com/danielgaoyy/orbit/compare/v0.15.14...v0.15.15

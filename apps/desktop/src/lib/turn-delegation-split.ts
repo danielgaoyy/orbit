@@ -68,27 +68,65 @@ export function peerFinishStatus(item: AgentMessage, cleanBody?: string): Coales
   return null;
 }
 
+const PERSONAL_ROUTER_SOURCE_TITLE_RE =
+  /^(?:personal\s+(?:router|agent)|@?router|个人代理|パーソナルエージェント)$/i;
+
+export interface AgentMessageSessionOptions {
+  /**
+   * True when rendering an internal delegated session (`Subagent` / `Automation` / provider subagent)
+   * where incoming peer/parent direct messages remain visible as prompt bubbles.
+   * Defaults to `false` (primary conversation), where `peer_message` chatter and non-router
+   * follow-up direct messages stay hidden.
+   */
+  isDelegatedSession?: boolean;
+}
+
 /**
- * Returns true when an incoming `agent_message` is a real dispatched prompt/instruction
- * (`create_agent`, `spawn_workspace_peer`, `send_agent_prompt`, `message_peer`) that
- * should render inside the recipient timeline using the shared `UserPromptBubble`.
+ * Returns true when an incoming `agent_message` is a visible dispatched prompt/instruction
+ * that should render inside the recipient timeline using the shared `UserPromptBubble`.
  *
- * Strictly excludes notifications, heartbeats, permission checkpoints, and pure
- * protocol/system noise (`<orbit-fleet-state>`, `<orbit-fleet-delta>`, control signals).
+ * When Rust `item.visibility` is present (authoritative across Desktop, Web, iOS, Android,
+ * HarmonyOS), it is respected directly. For synthetic/legacy items without `visibility`,
+ * mirrors `orbit_protocol::should_show_direct_agent_message_in_session`:
+ * - On primary conversations (`!isDelegatedSession`): preserves `initial_prompt`,
+ *   `workspace_broadcast`, external triggers (no `source_agent_id`), and Personal Router
+ *   follow-ups while suppressing `peer_message` and non-router inter-agent chatter.
+ * - On delegated sessions (`isDelegatedSession`): preserves all readable `direct_message` items.
  */
-export function isDirectAgentPromptBubble(item: AgentMessage): boolean {
+export function isDirectAgentPromptBubble(
+  item: AgentMessage,
+  options?: AgentMessageSessionOptions,
+): boolean {
   if (item.visibility !== undefined) {
     return item.visibility === "direct_prompt_bubble";
   }
   if (item.kind !== "direct_message") return false;
   if (item.permission_context) return false;
   const parsed = extractDirectAgentMessagePresentation(item.text, item);
-  return !parsed.isSystemNoise && parsed.cleanText.length > 0;
+  if (parsed.isSystemNoise || parsed.cleanText.length === 0) return false;
+  if (options?.isDelegatedSession) return true;
+  const normEvent = (parsed.event ?? item.display_event ?? item.event ?? "").trim().toLowerCase();
+  if (normEvent === "peer_message") return false;
+  if (normEvent === "initial_prompt" || normEvent === "workspace_broadcast") return true;
+  const sourceAgentId = (
+    parsed.sourceAgentId ??
+    item.display_source_agent_id ??
+    item.source_agent_id ??
+    ""
+  ).trim();
+  if (!sourceAgentId) return true;
+  const sourceTitle = (
+    parsed.sourceTitle ??
+    item.display_source_title ??
+    item.source_title ??
+    ""
+  ).trim();
+  return PERSONAL_ROUTER_SOURCE_TITLE_RE.test(sourceTitle);
 }
 
 /**
- * Returns true when an incoming `agent_message` is routine system noise that should stay
- * silent across both main stage and subagent/peer conversation streams.
+ * Returns true when an incoming `agent_message` is routine system/inter-agent noise that
+ * should stay silent in the current conversation stream.
  *
  * Preserves:
  * - visible `direct_message` dispatch prompts (rendered via right-aligned `DelegatedDirectiveCard` / `UserPromptBubble` with outside top-right source provenance)
@@ -96,7 +134,10 @@ export function isDirectAgentPromptBubble(item: AgentMessage): boolean {
  * - `permission_context` approval checkpoints (rendered via `AgentMessageCard` while pending)
  * - failed `finish_notification` alerts (rendered via `AgentMessageCard`)
  */
-export function isTimelineAgentMessageHidden(item: AgentMessage): boolean {
+export function isTimelineAgentMessageHidden(
+  item: AgentMessage,
+  options?: AgentMessageSessionOptions,
+): boolean {
   if (item.visibility !== undefined) {
     return item.visibility === "hidden";
   }
@@ -116,21 +157,21 @@ export function isTimelineAgentMessageHidden(item: AgentMessage): boolean {
     return peerFinishStatus(item) !== "failed";
   }
   if (item.kind === "direct_message") {
-    return !isDirectAgentPromptBubble(item);
+    return !isDirectAgentPromptBubble(item, options);
   }
   return true;
 }
 
 /**
  * Suppress hidden incoming `agent_message` segments (routine/queued finish callbacks and
- * inter-agent direct messages) and rejoin adjacent `step_group` segments split across
+ * suppressed inter-agent direct messages) and rejoin adjacent `step_group` segments split across
  * those now-invisible boundaries.
  */
 export function coalescePeerFinishes(
   _openingMessage: StageTurnView["agent_message"],
   segments: readonly TurnLiveSegmentView[],
   _hostId: string,
-  options?: { preserveFinishReports?: boolean },
+  options?: { preserveFinishReports?: boolean; isDelegatedSession?: boolean },
 ) {
   const preserveFinishReports = Boolean(options?.preserveFinishReports);
   const finishStatuses = new Map<AgentMessage, CoalescedFinishStatus>();
@@ -144,7 +185,7 @@ export function coalescePeerFinishes(
         seg.item.kind === "finish_notification" &&
         !seg.item.permission_context
       ) &&
-      isTimelineAgentMessageHidden(seg.item)
+      isTimelineAgentMessageHidden(seg.item, options)
     ) {
       continue;
     }

@@ -3515,6 +3515,10 @@ impl AgentOrchestrator {
         let aid = agent_id.to_string();
         let existing_opt = self.try_store(move |s| s.get_agent(&aid)).await?;
         let existing_provider = existing_opt.as_ref().map(|a| a.provider);
+        let existing_acp_id = existing_opt.as_ref().and_then(|a| a.acp_agent_id.clone());
+        let existing_is_idle = existing_opt
+            .as_ref()
+            .is_some_and(|a| matches!(a.status, AgentStatus::Idle));
         let existing_mode = existing_opt.as_ref().map(|a| a.mode.clone());
         let effective_fast = if let Some(existing) = existing_opt {
             let supports_fast = self
@@ -3543,7 +3547,7 @@ impl AgentOrchestrator {
         let mut persisted = orbit_providers::driver::ControlPersistedFields::default();
         if let Some((tx, true)) = self.live_agent_tx_with_real_flag(agent_id).await {
             let model_wire = model.clone();
-            persisted = self
+            match self
                 .dispatch_live_control_command(
                     agent_id,
                     &tx,
@@ -3556,7 +3560,30 @@ impl AgentOrchestrator {
                         ack: Some(receipt),
                     },
                 )
-                .await?;
+                .await
+            {
+                Ok(p) => {
+                    persisted = p;
+                }
+                Err(err) => {
+                    let is_idle_hermes = existing_provider == Some(ProviderKind::Acp)
+                        && existing_acp_id.as_deref() == Some("hermes")
+                        && existing_is_idle;
+                    let err_msg = err.to_string();
+                    if is_idle_hermes
+                        && is_recoverable_stale_hermes_config_error(&err_msg)
+                        && self.close_idle_runtime(agent_id).await
+                    {
+                        tracing::warn!(
+                            agent_id = %agent_id,
+                            error = %err_msg,
+                            "Recycled stale idle Hermes ACP runtime after model-switch internal error; new model will apply on next turn"
+                        );
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
         }
         let write_model = if persisted.model {
             None
@@ -5003,5 +5030,63 @@ impl AgentOrchestrator {
             .send(DaemonBroadcast::AgentUpdated(rewound.agent));
 
         Ok(outcome)
+    }
+}
+
+/// Returns true when a live Hermes ACP `session/set_model` rejection indicates a stale runtime
+/// (e.g., pre-upgrade Python code skew, dropped gateway session `not_found`, or generic `-32603`
+/// internal error) that can be safely healed on an idle session by retiring the stale shim so the
+/// next turn boots fresh on the newly requested model. Explicit user/request rejections
+/// (`session_busy`, `model_resolution_failed`, `model_switch_cancelled`, `-32602` invalid params)
+/// are never recycled.
+pub(crate) fn is_recoverable_stale_hermes_config_error(error_msg: &str) -> bool {
+    let lower = error_msg.to_ascii_lowercase();
+    if lower.contains("session is busy")
+        || lower.contains("session_busy")
+        || lower.contains("model_resolution_failed")
+        || lower.contains("model_switch_cancelled")
+        || lower.contains("invalid_params")
+        || lower.contains("invalid params")
+        || lower.contains("(-32602)")
+    {
+        return false;
+    }
+    lower.contains("(-32603)")
+        || lower.contains("internal error")
+        || lower.contains("not_found")
+        || lower.contains("profile_mismatch")
+        || lower.contains("gateway disconnected")
+        || lower.contains("importerror")
+        || lower.contains("modulenotfounderror")
+        || lower.contains("attributeerror")
+}
+
+#[cfg(test)]
+mod hermes_config_recovery_tests {
+    use super::is_recoverable_stale_hermes_config_error;
+
+    #[test]
+    fn classifies_stale_hermes_internal_errors_without_masking_model_rejections() {
+        assert!(is_recoverable_stale_hermes_config_error(
+            "session/set_model rejected (-32603): Internal error"
+        ));
+        assert!(is_recoverable_stale_hermes_config_error(
+            "session/set_model rejected (-32603): Internal error: not_found"
+        ));
+        assert!(is_recoverable_stale_hermes_config_error(
+            "session/set_model rejected (-32603): Internal error: ImportError: cannot import name"
+        ));
+        assert!(!is_recoverable_stale_hermes_config_error(
+            "session/set_model rejected (-32603): Internal error: model_resolution_failed"
+        ));
+        assert!(!is_recoverable_stale_hermes_config_error(
+            "session/set_model rejected (-32603): Session is busy; switch models while the session is idle"
+        ));
+        assert!(!is_recoverable_stale_hermes_config_error(
+            "session/set_model rejected (-32603): Internal error: model_switch_cancelled"
+        ));
+        assert!(!is_recoverable_stale_hermes_config_error(
+            "session/set_model rejected (-32602): Invalid params: unknown model"
+        ));
     }
 }

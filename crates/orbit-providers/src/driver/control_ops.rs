@@ -81,7 +81,48 @@ pub async fn write_control_to_shim_idempotent(
 /// (`R39-03` / `R39-04` / `R40-03`).
 pub use orbit_shim::extract_control_rpc_response_from_stdout_line;
 
-/// Formats a JSON-RPC 2.0 `error` object returned by a peer for a control RPC (`R37-01`).
+fn truncate_error_detail(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+fn extract_jsonrpc_error_detail(err_val: &serde_json::Value) -> Option<String> {
+    let data = err_val.get("data").filter(|v| !v.is_null())?;
+    match data {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| truncate_error_detail(trimmed, 240))
+        }
+        serde_json::Value::Object(map) => {
+            for key in ["details", "detail", "reason", "error", "message"] {
+                if let Some(s) = map.get(key).and_then(|v| v.as_str()) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(truncate_error_detail(trimmed, 240));
+                    }
+                }
+            }
+            if map.is_empty() {
+                None
+            } else {
+                Some(truncate_error_detail(&data.to_string(), 240))
+            }
+        }
+        other => {
+            let rendered = other.to_string();
+            let trimmed = rendered.trim();
+            (!trimmed.is_empty()).then(|| truncate_error_detail(trimmed, 240))
+        }
+    }
+}
+
+/// Formats a JSON-RPC 2.0 `error` object returned by a peer for a control RPC (`R37-01`),
+/// preserving structured `error.data.details` (e.g. Hermes ACP rejection reasons) when present.
 pub fn format_jsonrpc_control_error(method: &str, err_val: &serde_json::Value) -> String {
     let code = err_val.get("code").and_then(|v| v.as_i64());
     let msg = err_val
@@ -91,9 +132,19 @@ pub fn format_jsonrpc_control_error(method: &str, err_val: &serde_json::Value) -
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| err_val.to_string());
+    let combined = match extract_jsonrpc_error_detail(err_val) {
+        Some(detail)
+            if !msg
+                .to_ascii_lowercase()
+                .contains(&detail.to_ascii_lowercase()) =>
+        {
+            format!("{msg}: {detail}")
+        }
+        _ => msg,
+    };
     match code {
-        Some(c) => format!("{method} rejected ({c}): {msg}"),
-        None => format!("{method} rejected: {msg}"),
+        Some(c) => format!("{method} rejected ({c}): {combined}"),
+        None => format!("{method} rejected: {combined}"),
     }
 }
 
@@ -593,7 +644,7 @@ where
                         rpc_registry.rollback_control_rpc(&rem.rpc_key).await;
                     }
                 }
-                if emit_rejection_notice {
+                if emit_rejection_notice && !batch.ack.has_live_waiter() {
                     let _ = evt_tx
                         .send(DriverEvent::Notice {
                             level: "warning".into(),

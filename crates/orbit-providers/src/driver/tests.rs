@@ -1847,3 +1847,52 @@ fn reattach_prefers_exact_dispatch_and_keeps_persisted_order_on_ties() {
     assert!(!router.has_pending_turns());
     assert!(seen.contains(Some("c")));
 }
+
+#[tokio::test]
+async fn jsonrpc_control_error_includes_data_details_and_receipt_tracks_live_waiter() {
+    use super::control_ops::format_jsonrpc_control_error;
+    use super::receipts::{ControlCommandOutcome, ControlCommandReceipt};
+
+    let with_details = serde_json::json!({
+        "code": -32603,
+        "message": "Internal error",
+        "data": { "details": "No module named 'hermes_old'" }
+    });
+    assert_eq!(
+        format_jsonrpc_control_error("session/set_model", &with_details),
+        "session/set_model rejected (-32603): Internal error: No module named 'hermes_old'"
+    );
+
+    let plain = serde_json::json!({
+        "code": -32603,
+        "message": "Internal error"
+    });
+    assert_eq!(
+        format_jsonrpc_control_error("session/set_model", &plain),
+        "session/set_model rejected (-32603): Internal error"
+    );
+
+    let with_str_data = serde_json::json!({
+        "code": -32000,
+        "message": "Failed",
+        "data": "model_resolution_failed"
+    });
+    assert_eq!(
+        format_jsonrpc_control_error("session/set_model", &with_str_data),
+        "session/set_model rejected (-32000): Failed: model_resolution_failed"
+    );
+
+    // Live waiter is tracked accurately until consumed or dropped.
+    let (receipt, mut handle) = ControlCommandReceipt::new();
+    assert!(receipt.has_live_waiter());
+    receipt.send(ControlCommandOutcome::Applied {
+        persisted: Default::default(),
+    });
+    assert!(!receipt.has_live_waiter());
+    assert!((&mut handle.rx).await.is_ok());
+
+    let (receipt_dropped, handle_dropped) = ControlCommandReceipt::new();
+    assert!(receipt_dropped.has_live_waiter());
+    drop(handle_dropped);
+    assert!(!receipt_dropped.has_live_waiter());
+}

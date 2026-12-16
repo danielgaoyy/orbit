@@ -228,7 +228,59 @@ impl TimelineOutlinePrompt {
         raw: &str,
         has_permission_context: bool,
     ) -> Option<Self> {
+        Self::from_agent_message_in_session(
+            seq,
+            kind,
+            raw,
+            None,
+            None,
+            None,
+            has_permission_context,
+            AgentMessageSessionKind::DelegatedSession,
+            false,
+        )
+    }
+
+    /// Session-aware variant of [`Self::from_agent_message`] that suppresses inter-agent peer
+    /// chatter (`peer_message`) and non-router follow-up direct messages on primary user-facing
+    /// conversations while preserving genuine top-down dispatches (`initial_prompt`,
+    /// `workspace_broadcast`, external triggers, Personal Router directives) and delegated
+    /// subagent prompts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_agent_message_in_session(
+        seq: u64,
+        kind: AgentMessageKind,
+        raw: &str,
+        event: Option<&str>,
+        source_agent_id: Option<&str>,
+        source_title: Option<&str>,
+        has_permission_context: bool,
+        session_kind: AgentMessageSessionKind,
+        source_is_personal_router: bool,
+    ) -> Option<Self> {
         if kind != AgentMessageKind::DirectMessage || has_permission_context {
+            return None;
+        }
+        let env_meta = extract_orbit_system_envelope_brief(raw);
+        let eff_event = event
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(env_meta.event.as_deref());
+        let eff_source_agent_id = source_agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(env_meta.source_agent_id.as_deref());
+        let eff_source_title = source_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(env_meta.source_title.as_deref());
+        if !should_show_direct_agent_message_in_session(
+            session_kind,
+            eff_event,
+            eff_source_agent_id,
+            eff_source_title,
+            source_is_personal_router,
+        ) {
             return None;
         }
         let cleaned = clean_agent_message_display_body(raw)?;
@@ -238,6 +290,172 @@ impl TimelineOutlinePrompt {
         } else {
             Some(Self { seq, preview })
         }
+    }
+}
+
+/// Recipient session tier category governing whether incoming non-permission
+/// `AgentMessageKind::DirectMessage` events surface as delegated prompt bubbles or stay hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentMessageSessionKind {
+    /// Primary user-facing conversation (`SessionTier::Conversation`): only top-down/human/external
+    /// dispatches (`initial_prompt`, `workspace_broadcast`, external triggers without a
+    /// `source_agent_id`, or non-peer directives from a Personal Router) surface as bubbles.
+    /// Peer-to-peer chatter (`peer_message`) and follow-ups from non-router agents stay hidden.
+    PrimaryConversation,
+    /// Internal child subagent or automation session (`SessionTier::Subagent` /
+    /// `SessionTier::Automation`): delegated dispatches and peer inputs remain visible when
+    /// inspecting the worker timeline.
+    DelegatedSession,
+    /// Personal Router session (`SessionTier::PersonalRouter`): incoming reports use the
+    /// dedicated Personal Agent report surface.
+    PersonalRouter,
+}
+
+impl AgentMessageSessionKind {
+    pub const fn from_session_tier(tier: crate::SessionTier) -> Self {
+        match tier {
+            crate::SessionTier::Conversation => Self::PrimaryConversation,
+            crate::SessionTier::Subagent | crate::SessionTier::Automation => Self::DelegatedSession,
+            crate::SessionTier::PersonalRouter => Self::PersonalRouter,
+        }
+    }
+}
+
+/// Returns `true` when `source_title` identifies a Personal Router / Personal Agent sender.
+pub fn is_personal_router_source_title(source_title: Option<&str>) -> bool {
+    let Some(title) = source_title.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = title.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "personal router" | "personal agent" | "router" | "@router"
+    ) || title == "个人代理"
+        || title == "パーソナルエージェント"
+}
+
+/// Authoritative session-aware visibility rule for non-permission `AgentMessageKind::DirectMessage`
+/// items shared across `orbit-store` outline projection, `orbit-client-core`, and clients.
+pub fn should_show_direct_agent_message_in_session(
+    session_kind: AgentMessageSessionKind,
+    event: Option<&str>,
+    source_agent_id: Option<&str>,
+    source_title: Option<&str>,
+    source_is_personal_router: bool,
+) -> bool {
+    match session_kind {
+        AgentMessageSessionKind::DelegatedSession | AgentMessageSessionKind::PersonalRouter => true,
+        AgentMessageSessionKind::PrimaryConversation => {
+            let norm_event = event.map(str::trim).filter(|s| !s.is_empty());
+            if norm_event.is_some_and(|e| e.eq_ignore_ascii_case("peer_message")) {
+                return false;
+            }
+            if norm_event.is_some_and(|e| {
+                e.eq_ignore_ascii_case("initial_prompt")
+                    || e.eq_ignore_ascii_case("workspace_broadcast")
+            }) {
+                return true;
+            }
+            let has_source_agent = source_agent_id.is_some_and(|s| !s.trim().is_empty());
+            if !has_source_agent {
+                // External triggers (e.g. GitHub/Linear/Webhook triggers) carry no source_agent_id.
+                return true;
+            }
+            source_is_personal_router || is_personal_router_source_title(source_title)
+        }
+    }
+}
+
+#[derive(Default)]
+struct OrbitSystemEnvelopeBrief {
+    event: Option<String>,
+    source_agent_id: Option<String>,
+    source_title: Option<String>,
+}
+
+fn extract_orbit_system_envelope_brief(raw: &str) -> OrbitSystemEnvelopeBrief {
+    let mut rest = raw.trim();
+    while let Some(tag) = rest.strip_prefix('<') {
+        let name = tag
+            .split(['>', ' ', '\n', '\t', '\r'])
+            .next()
+            .unwrap_or_default();
+        let close = match name {
+            "orbit-context" => "</orbit-context>",
+            "orbit-workspace" => "</orbit-workspace>",
+            "orbit-workspace-delta" => "</orbit-workspace-delta>",
+            "orbit-fleet-state" => "</orbit-fleet-state>",
+            "orbit-fleet-delta" => "</orbit-fleet-delta>",
+            "WORKSPACE_RULES" => "</WORKSPACE_RULES>",
+            "WORKFLOW_INSTRUCTION" => "</WORKFLOW_INSTRUCTION>",
+            "ATTACHED_CONTEXT" => "</ATTACHED_CONTEXT>",
+            _ => break,
+        };
+        let Some((_, tail)) = tag.split_once(close) else {
+            break;
+        };
+        rest = tail.trim_start();
+    }
+    let Some(after_open_name) = rest.strip_prefix("<orbit-system") else {
+        return OrbitSystemEnvelopeBrief::default();
+    };
+    if !after_open_name.starts_with([' ', '>', '\n', '\t', '\r']) {
+        return OrbitSystemEnvelopeBrief::default();
+    }
+    let Some((opening, _)) = after_open_name.split_once('>') else {
+        return OrbitSystemEnvelopeBrief::default();
+    };
+    let extract_attr = |key: &str| -> Option<String> {
+        let bytes = opening.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let name_start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            let name = &opening[name_start..i];
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'=' {
+                if i == name_start {
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'"' {
+                continue;
+            }
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let val = &opening[val_start..i];
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+            if name == key {
+                let unescaped = unescape_basic_xml_entities(val);
+                let trimmed = unescaped.trim();
+                return (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+        }
+        None
+    };
+    OrbitSystemEnvelopeBrief {
+        event: extract_attr("event"),
+        source_agent_id: extract_attr("source-agent-id"),
+        source_title: extract_attr("source-agent-title"),
     }
 }
 

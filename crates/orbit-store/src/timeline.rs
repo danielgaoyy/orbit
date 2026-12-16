@@ -1530,20 +1530,61 @@ impl OrbitStore {
         agent_id: &str,
     ) -> Result<Vec<TimelineOutlinePrompt>, StoreError> {
         let conn = self.read_conn()?;
+        let (session_kind, routed_by_agent_id) =
+            Self::resolve_agent_outline_session(&conn, agent_id)?;
         let mut stmt = conn.prepare_cached(
             "SELECT seq, payload_json FROM timeline_events
              WHERE agent_id = ?1 AND event_type IN ('user_prompt', 'agent_message') ORDER BY seq ASC",
         )?;
-        Self::collect_outline_prompts(&mut stmt, params![agent_id])
+        Self::collect_outline_prompts(
+            &mut stmt,
+            params![agent_id],
+            session_kind,
+            routed_by_agent_id.as_deref(),
+        )
     }
     pub fn has_prompt_history(&self, agent_id: &str) -> Result<bool, StoreError> {
         let conn = self.read_conn()?;
         Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM timeline_events WHERE agent_id=?1 AND event_type IN ('user_prompt','agent_message'))",
             [agent_id], |row| row.get(0))?)
     }
+    fn resolve_agent_outline_session(
+        conn: &Connection,
+        agent_id: &str,
+    ) -> Result<(orbit_protocol::AgentMessageSessionKind, Option<String>), StoreError> {
+        let row: Option<(i64, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT background, parent_agent_id, labels_json FROM agents WHERE agent_id = ?1",
+                params![agent_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((bg, parent_agent_id, labels_json)) = row else {
+            return Ok((
+                orbit_protocol::AgentMessageSessionKind::PrimaryConversation,
+                None,
+            ));
+        };
+        let labels: HashMap<String, String> = labels_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let tier =
+            orbit_protocol::resolve_session_tier(bg != 0, parent_agent_id.as_deref(), &labels);
+        let routed_by = labels
+            .get(orbit_protocol::LABEL_ROUTED_BY_AGENT)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok((
+            orbit_protocol::AgentMessageSessionKind::from_session_tier(tier),
+            routed_by,
+        ))
+    }
     pub(crate) fn collect_outline_prompts<P: rusqlite::Params>(
         stmt: &mut rusqlite::CachedStatement<'_>,
         query_params: P,
+        session_kind: orbit_protocol::AgentMessageSessionKind,
+        routed_by_agent_id: Option<&str>,
     ) -> Result<Vec<TimelineOutlinePrompt>, StoreError> {
         let mut rows = stmt.query(query_params)?;
         let mut prompts = Vec::new();
@@ -1559,15 +1600,27 @@ impl OrbitStore {
                 }
                 Ok(TimelinePayload::AgentMessage {
                     kind,
+                    source_agent_id,
+                    source_title,
+                    event,
                     text,
                     permission_context,
                     ..
-                }) => TimelineOutlinePrompt::from_agent_message(
-                    seq,
-                    kind,
-                    &text,
-                    permission_context.is_some(),
-                ),
+                }) => {
+                    let source_is_router = routed_by_agent_id.is_some()
+                        && source_agent_id.as_deref() == routed_by_agent_id;
+                    TimelineOutlinePrompt::from_agent_message_in_session(
+                        seq,
+                        kind,
+                        &text,
+                        event.as_deref(),
+                        source_agent_id.as_deref(),
+                        source_title.as_deref(),
+                        permission_context.is_some(),
+                        session_kind,
+                        source_is_router,
+                    )
+                }
                 _ => None,
             };
             if let Some(prompt) = maybe_prompt {

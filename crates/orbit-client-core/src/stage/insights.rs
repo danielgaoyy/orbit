@@ -1684,9 +1684,11 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                 kind,
                 text,
                 permission_context,
+                visibility,
                 ..
             } => {
                 if *seq > 0
+                    && *visibility == super::AgentMessageVisibility::DirectPromptBubble
                     && let Some(prompt) = TimelineOutlinePrompt::from_agent_message(
                         *seq,
                         *kind,

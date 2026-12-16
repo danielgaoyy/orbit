@@ -9,7 +9,7 @@
 //!   and are deleted immediately on completion, cancellation, or error.
 //! - `AccountLoginSession` NEVER carries OAuth access/refresh tokens, API keys, or local paths.
 
-mod hermes;
+pub(crate) mod hermes;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -414,6 +414,8 @@ impl AccountLoginManager {
                             broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(sess));
                     }
                     if provider == ProviderKind::Acp {
+                        let _ = slots_mgr.refresh_hermes_credentials().await;
+                        let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
                         crate::personal_router::refresh_acp_models(
                             home,
                             "hermes".into(),

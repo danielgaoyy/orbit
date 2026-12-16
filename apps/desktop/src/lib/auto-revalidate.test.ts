@@ -344,7 +344,6 @@ describe("Zero-manual-refresh structural contracts", () => {
       "components/settings/host-rules-section.tsx",
       "components/settings/host-plugins-section.tsx",
       "components/settings/host-im-channels-section.tsx",
-      "components/settings/host-acp-section.tsx",
       "components/settings/host-voice-section.tsx",
       "components/settings/host-memory-section.tsx",
       "components/settings/instructions-section.tsx",

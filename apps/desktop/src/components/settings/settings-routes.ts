@@ -56,7 +56,6 @@ export type HostSettingsTab = keyof typeof HOST_ROUTES;
 export type SettingsSubTabId = HostSettingsTab | "add_host";
 
 export const LEGACY_SETTING_ANCHORS: Partial<Record<SettingsSubTabId, MessageKey>> = {
-  acp: "settings.subTabAcpRegistry",
   router: "settings.personalAgentChooseHost",
   guardian: "guardian.groupPolicy",
   hooks: "hooks.title",

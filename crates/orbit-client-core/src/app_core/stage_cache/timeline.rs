@@ -185,6 +185,10 @@ impl OrbitAppCore {
             })
         };
         let agent_cwd = agent_card.as_ref().map(|a| a.cwd.clone());
+        let agent_message_context = stage::AgentMessageRenderContext::from_summary_iter(
+            host_state.agents.get(agent_id),
+            host_state.agents.values(),
+        );
         let timeline = host_state.timelines.get(agent_id);
         let events = timeline
             .map(|timeline| timeline.events.clone())
@@ -261,7 +265,7 @@ impl OrbitAppCore {
                 {
                     continue;
                 }
-                if let Some(item) = render_timeline_event_view(
+                if let Some(item) = render_timeline_event_view_in_session(
                     agent_id,
                     agent_cwd.as_deref(),
                     ev,
@@ -271,6 +275,7 @@ impl OrbitAppCore {
                     ev_idx >= highlight_floor,
                     settled,
                     streaming,
+                    &agent_message_context,
                 ) {
                     upserted_items.push(item);
                 }

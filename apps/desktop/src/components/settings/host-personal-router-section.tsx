@@ -1,5 +1,5 @@
 import { HermesSourceSelect } from "@/components/accounts/hermes-source-select";
-import { hermesSource } from "@/components/accounts/hermes-models";
+import { formatHermesModelDisplay, hermesSource } from "@/components/accounts/hermes-models";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Check, ChevronRight, Copy, ExternalLink, Server } from "lucide-react";
 import { getCatalogForProvider } from "@/lib/model-catalog";
@@ -211,14 +211,21 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
       { value: "", label: t("common.default") },
     ];
     const seen = new Set<string>([""]);
+    const formatOptLabel = (m: { id: string; label?: string | null }) => {
+      if (!isHermes) return m.label || m.id;
+      const display = formatHermesModelDisplay(m);
+      return !activeSource && display.shortSource
+        ? `${display.name} · ${display.shortSource}`
+        : display.name;
+    };
     if (!pickingModel && currentRouterModel && !availableRouterModels.some((m) => m.id === currentRouterModel)) {
-      opts.push({ value: currentRouterModel, label: currentRouterModel });
+      opts.push({ value: currentRouterModel, label: formatOptLabel({ id: currentRouterModel }) });
       seen.add(currentRouterModel);
     }
     for (const m of availableRouterModels) {
       if (activeSource && hermesSource(m.id) !== activeSource) continue;
       if (!seen.has(m.id)) {
-        opts.push({ value: m.id, label: m.label || m.id });
+        opts.push({ value: m.id, label: formatOptLabel(m) });
         seen.add(m.id);
       }
     }
@@ -336,7 +343,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
 
   const engine = draft.provider === "acp" ? `acp:${draft.acp_agent_id ?? "hermes"}` : draft.provider;
   const engines = [
-    { value: "acp:hermes", label: "Hermes Agent (ACP)" },
+    { value: "acp:hermes", label: "Hermes" },
     { value: "claude_code", label: "Claude Code" },
     { value: "codex", label: "OpenAI Codex" },
     { value: "antigravity", label: "Antigravity (agy)" },

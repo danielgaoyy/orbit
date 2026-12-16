@@ -1376,12 +1376,46 @@ impl DaemonRuntime {
                             | orbit_protocol::CliUpdateOutcomeStatus::AlreadyUpToDate
                     )
                 {
+                    if acp_id == "hermes"
+                        && item.status == orbit_protocol::CliUpdateOutcomeStatus::Upgraded
+                    {
+                        // Retire idle pre-upgrade Hermes shims so subsequent model switches and
+                        // prompts boot cleanly on the updated Python checkout (never interrupting
+                        // active turns or awaiting-permission sessions).
+                        let idle_hermes_ids: Vec<String> = tokio::task::spawn_blocking({
+                            let store = Arc::clone(&self.store);
+                            move || {
+                                store
+                                    .list_agents_filtered(None, false, true, None)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|a| {
+                                        a.provider == ProviderKind::Acp
+                                            && a.acp_agent_id.as_deref() == Some("hermes")
+                                            && matches!(a.status, orbit_protocol::AgentStatus::Idle)
+                                    })
+                                    .map(|a| a.agent_id)
+                                    .collect()
+                            }
+                        })
+                        .await
+                        .unwrap_or_default();
+                        for aid in idle_hermes_ids {
+                            let _ = self.orchestrator.close_idle_runtime(&aid).await;
+                        }
+                    }
                     crate::personal_router::refresh_acp_models(
                         self.home_dir.clone(),
                         acp_id.to_string(),
                         &self.orchestrator.broadcast_tx,
                     )
                     .await;
+                    if acp_id == "hermes" && self.account_slots.refresh_hermes_credentials().await {
+                        let _ = self
+                            .orchestrator
+                            .broadcast_tx
+                            .send(crate::manager::DaemonBroadcast::AccountSlotsUpdated);
+                    }
                 }
             }
             report.models_refreshed = true;

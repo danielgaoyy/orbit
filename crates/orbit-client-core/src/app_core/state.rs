@@ -393,6 +393,9 @@ pub(super) struct CachedAgentStage {
     /// Snapshot `stage_input_epoch` from which this stage was projected.
     /// Used to guarantee monotonic forward progress under concurrent streaming deltas.
     pub(super) built_epoch: u64,
+    /// Session visibility context used to classify incoming `AgentMessage` items.
+    /// Forces a full rebuild if session tier or router metadata changes (e.g. cold hydration or detach).
+    pub(super) agent_message_context: crate::stage::AgentMessageRenderContext,
 }
 
 #[derive(Default)]
@@ -1558,27 +1561,59 @@ impl HostMemoryState {
         }
     }
 
-    pub(super) fn observe_outline_prompt(&mut self, event: &TimelineEvent) -> bool {
+    pub(super) fn outline_prompt_for_event(
+        &self,
+        agent_id: &str,
+        event: &TimelineEvent,
+    ) -> Option<TimelineOutlinePrompt> {
         if event.seq == 0 {
-            return false;
+            return None;
         }
-        let next_prompt = match &event.payload {
+        match &event.payload {
             TimelinePayload::UserPrompt { text, badges, .. } => {
                 TimelineOutlinePrompt::from_user_prompt(event.seq, text, badges)
             }
             TimelinePayload::AgentMessage {
                 kind,
+                source_agent_id,
+                source_title,
+                event: msg_event,
                 text,
                 permission_context,
                 ..
-            } => TimelineOutlinePrompt::from_agent_message(
-                event.seq,
-                *kind,
-                text,
-                permission_context.is_some(),
-            ),
-            _ => return false,
-        };
+            } => {
+                let ctx = crate::stage::AgentMessageRenderContext::from_summary_iter(
+                    self.agents.get(agent_id),
+                    self.agents.values(),
+                );
+                let source_is_router = ctx.is_source_personal_router(source_agent_id.as_deref());
+                TimelineOutlinePrompt::from_agent_message_in_session(
+                    event.seq,
+                    *kind,
+                    text,
+                    msg_event.as_deref(),
+                    source_agent_id.as_deref(),
+                    source_title.as_deref(),
+                    permission_context.is_some(),
+                    ctx.session_kind,
+                    source_is_router,
+                )
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn observe_outline_prompt(&mut self, event: &TimelineEvent) -> bool {
+        if event.seq == 0 {
+            return false;
+        }
+        if !matches!(
+            event.payload,
+            TimelinePayload::UserPrompt { .. } | TimelinePayload::AgentMessage { .. }
+        ) {
+            return false;
+        }
+        let next_prompt = self.outline_prompt_for_event(&event.agent_id, event);
         let prompts = self
             .full_outline_prompts
             .entry(event.agent_id.clone())
@@ -1648,27 +1683,7 @@ impl HostMemoryState {
         }
         if let Some(events) = self.timelines.get(agent_id) {
             for ev in events.iter() {
-                if ev.seq == 0 {
-                    continue;
-                }
-                let maybe_prompt = match &ev.payload {
-                    TimelinePayload::UserPrompt { text, badges, .. } => {
-                        TimelineOutlinePrompt::from_user_prompt(ev.seq, text, badges)
-                    }
-                    TimelinePayload::AgentMessage {
-                        kind,
-                        text,
-                        permission_context,
-                        ..
-                    } => TimelineOutlinePrompt::from_agent_message(
-                        ev.seq,
-                        *kind,
-                        text,
-                        permission_context.is_some(),
-                    ),
-                    _ => None,
-                };
-                if let Some(prompt) = maybe_prompt {
+                if let Some(prompt) = self.outline_prompt_for_event(agent_id, ev) {
                     combined.push(prompt);
                 }
             }
@@ -2320,261 +2335,6 @@ pub(super) fn host_agent_has_unresolved_questions(h: &HostMemoryState, agent_id:
                 if !resolved.contains(request_id.as_str())
         )
     })
-}
-
-pub(super) fn reconcile_pending_queue_ops(state: &mut HostMemoryState, agent: &mut AgentSummary) {
-    let ag_id = agent.agent_id.as_str();
-    if let Some(rejs) = state.rejected_queue_add_ids.get_mut(ag_id) {
-        rejs.retain(|rid| !agent.queued_prompts.iter().any(|q| &q.queue_id == rid));
-        if rejs.is_empty() {
-            state.rejected_queue_add_ids.remove(ag_id);
-        }
-    }
-    if let Some(opt_ids) = state.optimistic_queue_add_ids.get_mut(ag_id) {
-        let mut lost_after_disconnect = Vec::new();
-        opt_ids.retain(|qid| {
-            // Daemon authoritative snapshot confirms this row -> no longer optimistic.
-            if agent.queued_prompts.iter().any(|q| &q.queue_id == qid) {
-                return false;
-            }
-            // Still awaiting confirmation on an active in-flight EnqueuePrompt -> stay optimistic.
-            let still_pending = state
-                .pending_queue_adds
-                .get(ag_id)
-                .is_some_and(|adds| adds.iter().any(|(_, pq)| &pq.queue_id == qid));
-            if still_pending {
-                return true;
-            }
-            // Disconnected before daemon confirmed AND absent from the new authoritative snapshot:
-            // mark rejected unless authoritative timeline already recorded `u_q_<qid>` (R6-03).
-            let expected_msg_id = format!("u_q_{qid}");
-            let already_on_timeline = state.timelines.get(ag_id).is_some_and(|evs| {
-                evs.iter().any(|ev| {
-                    ev.seq > 0
-                        && matches!(
-                            &ev.payload,
-                            TimelinePayload::UserPrompt { message_id, .. }
-                                if message_id == &expected_msg_id
-                        )
-                })
-            });
-            if !already_on_timeline {
-                lost_after_disconnect.push(qid.clone());
-            }
-            false
-        });
-        if opt_ids.is_empty() {
-            state.optimistic_queue_add_ids.remove(ag_id);
-        }
-        if !lost_after_disconnect.is_empty() {
-            let rejs = state
-                .rejected_queue_add_ids
-                .entry(ag_id.to_string())
-                .or_default();
-            for qid in lost_after_disconnect {
-                if !rejs.iter().any(|existing| existing == &qid) {
-                    rejs.push(qid);
-                }
-            }
-        }
-    }
-    if let Some(adds) = state.pending_queue_adds.get_mut(ag_id) {
-        adds.retain(|(_, qv)| {
-            !agent
-                .queued_prompts
-                .iter()
-                .any(|q| q.queue_id == qv.queue_id)
-        });
-        for (_, qv) in adds.iter() {
-            agent.queued_prompts.push(qv.clone());
-        }
-        if adds.is_empty() {
-            state.pending_queue_adds.remove(ag_id);
-        }
-    }
-    if let Some(removals) = state.pending_queue_removals.get_mut(ag_id) {
-        removals.retain(|(_, qid, _)| agent.queued_prompts.iter().any(|q| q.queue_id == *qid));
-        for (_, qid, _) in removals.iter() {
-            agent.queued_prompts.retain(|q| q.queue_id != *qid);
-        }
-        if removals.is_empty() {
-            state.pending_queue_removals.remove(ag_id);
-        }
-    }
-    if let Some((_, desired_ids, _)) = state.pending_queue_reorders.get(ag_id) {
-        let matches_desired = {
-            let mut desired_iter = desired_ids
-                .iter()
-                .filter(|id| agent.queued_prompts.iter().any(|q| q.queue_id == **id));
-            agent
-                .queued_prompts
-                .iter()
-                .all(|q| desired_iter.next().is_none_or(|want| q.queue_id == *want))
-        };
-        if matches_desired {
-            state.pending_queue_reorders.remove(ag_id);
-        } else if agent.queued_prompts.len() >= 2 {
-            let desired = desired_ids.clone();
-            let mut by_id: HashMap<String, QueuedPromptView> = agent
-                .queued_prompts
-                .drain(..)
-                .map(|q| (q.queue_id.clone(), q))
-                .collect();
-            let mut reordered = Vec::with_capacity(by_id.len());
-            for qid in &desired {
-                if let Some(item) = by_id.remove(qid) {
-                    reordered.push(item);
-                }
-            }
-            let mut remaining: Vec<_> = by_id.into_values().collect();
-            remaining.sort_by_key(|q| q.created_at);
-            reordered.extend(remaining);
-            agent.queued_prompts = reordered;
-        }
-    }
-}
-
-pub(super) fn clear_pending_queue_op_by_req(
-    state: &mut HostMemoryState,
-    req_id: Uuid,
-    rollback_failed_op: bool,
-) -> bool {
-    let mut changed = false;
-    let mut empty_add_keys = Vec::new();
-    let mut dirty_add_agents = Vec::new();
-    for (ag_id, list) in state.pending_queue_adds.iter_mut() {
-        let mut acked_qids = Vec::new();
-        let mut rolled_back_qids = Vec::new();
-        list.retain(|(rid, qv)| {
-            if *rid == req_id {
-                if rollback_failed_op {
-                    rolled_back_qids.push(qv.queue_id.clone());
-                } else {
-                    acked_qids.push(qv.queue_id.clone());
-                }
-                false
-            } else {
-                true
-            }
-        });
-        if !acked_qids.is_empty()
-            && let Some(opt_ids) = state.optimistic_queue_add_ids.get_mut(ag_id)
-        {
-            for qid in &acked_qids {
-                opt_ids.remove(qid);
-            }
-            if opt_ids.is_empty() {
-                state.optimistic_queue_add_ids.remove(ag_id);
-            }
-        }
-        if !rolled_back_qids.is_empty() {
-            if let Some(opt_ids) = state.optimistic_queue_add_ids.get_mut(ag_id) {
-                for qid in &rolled_back_qids {
-                    opt_ids.remove(qid);
-                }
-                if opt_ids.is_empty() {
-                    state.optimistic_queue_add_ids.remove(ag_id);
-                }
-            }
-            if let Some(ag) = state.agents.get_mut(ag_id) {
-                ag.queued_prompts
-                    .retain(|q| !rolled_back_qids.iter().any(|id| id == &q.queue_id));
-                let rejs = state
-                    .rejected_queue_add_ids
-                    .entry(ag_id.clone())
-                    .or_default();
-                for qid in &rolled_back_qids {
-                    if !rejs.iter().any(|existing| existing == qid) {
-                        rejs.push(qid.clone());
-                    }
-                }
-                dirty_add_agents.push(ag_id.clone());
-                changed = true;
-            }
-        }
-        if list.is_empty() {
-            empty_add_keys.push(ag_id.clone());
-        }
-    }
-    for k in empty_add_keys {
-        state.pending_queue_adds.remove(&k);
-    }
-    for ag_id in dirty_add_agents {
-        state.mark_stage_meta_dirty(&ag_id);
-    }
-
-    let mut empty_rem_keys = Vec::new();
-    let mut dirty_rem_agents = Vec::new();
-    for (ag_id, list) in state.pending_queue_removals.iter_mut() {
-        let mut restored_items: Vec<(usize, QueuedPromptView)> = Vec::new();
-        list.retain(|(rid, _, backup)| {
-            if *rid == req_id {
-                if rollback_failed_op && let Some(item) = backup.clone() {
-                    restored_items.push(item);
-                }
-                false
-            } else {
-                true
-            }
-        });
-        if !restored_items.is_empty()
-            && let Some(ag) = state.agents.get_mut(ag_id)
-        {
-            for (orig_idx, qv) in restored_items {
-                if !ag.queued_prompts.iter().any(|q| q.queue_id == qv.queue_id) {
-                    let insert_at = orig_idx.min(ag.queued_prompts.len());
-                    ag.queued_prompts.insert(insert_at, qv);
-                    changed = true;
-                }
-            }
-            dirty_rem_agents.push(ag_id.clone());
-        }
-        if list.is_empty() {
-            empty_rem_keys.push(ag_id.clone());
-        }
-    }
-    for k in empty_rem_keys {
-        state.pending_queue_removals.remove(&k);
-    }
-    for ag_id in dirty_rem_agents {
-        state.mark_stage_meta_dirty(&ag_id);
-    }
-    let reorder_agents: Vec<String> = state
-        .pending_queue_reorders
-        .iter()
-        .filter(|(_, (rid, _, _))| *rid == req_id)
-        .map(|(ag_id, _)| ag_id.clone())
-        .collect();
-    for ag_id in reorder_agents {
-        if let Some((_, _, previous_order)) = state.pending_queue_reorders.remove(&ag_id)
-            && rollback_failed_op
-            && let Some(ag) = state.agents.get_mut(&ag_id)
-        {
-            // Restore only the relative ordering of still-present items from `previous_order`
-            // while preserving any concurrently enqueued items (e.g. item C) at the tail (R3-06).
-            let mut current_by_id: HashMap<String, QueuedPromptView> = HashMap::new();
-            let mut current_order_ids: Vec<String> = Vec::with_capacity(ag.queued_prompts.len());
-            for q in ag.queued_prompts.drain(..) {
-                current_order_ids.push(q.queue_id.clone());
-                current_by_id.insert(q.queue_id.clone(), q);
-            }
-            let mut restored = Vec::with_capacity(current_by_id.len());
-            for prev in &previous_order {
-                if let Some(item) = current_by_id.remove(&prev.queue_id) {
-                    restored.push(item);
-                }
-            }
-            for qid in current_order_ids {
-                if let Some(item) = current_by_id.remove(&qid) {
-                    restored.push(item);
-                }
-            }
-            ag.queued_prompts = restored;
-            state.mark_stage_meta_dirty(&ag_id);
-            changed = true;
-        }
-    }
-    changed
 }
 
 pub(super) fn upsert_cached_artifact(list: &mut Vec<ArtifactSummary>, artifact: ArtifactSummary) {

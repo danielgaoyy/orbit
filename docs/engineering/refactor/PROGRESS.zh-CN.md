@@ -3500,3 +3500,9 @@ iOS 和 Android 提交普通消息时会传入主机和目录。先用现有主�
 - 审阅 `outbox.rs` blob `831f6242844e1c48618899d594144c585713f508` 行 1–295，`transport.rs` blob `b6c16c64169da5a476d8cbd8a89d402803bb29b2` 行 1–1590、1880–2130 及被移出段在变更前的行 1590–1879，`mod.rs` blob `1c97e68dd03a98fbb05df69cbf52a5994ba967a1` 行 136–154。核对已有回执及重开、拒绝后后续消息继续投递测试 `tests.rs` blob `f8187dd1ea847879a5c11152c2581d5f1c43e212` 行 762–890、24724–24769。检查客户端桥接约定 `client-bridge.md` 的离线队列契约行 1–15、106。
 - 验证：发件箱筛选测试 4 项通过；Client Core 全套 410 项通过、1 项忽略；`cargo clippy -p orbit-client-core --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 通过。
 - 上游合并期间 `tests.rs` 增加了 3 项 Stage 回归；Client Core 总测试数相较合并前有所变化，未见发件箱行为冲突。重连时旧连接回执迟到的场景尚未证实会在实际连接生命周期中发生，当前未对此添加超时或取消逻辑。
+
+### 发件箱回归用例归档
+
+- 将离线重开与回执、拒绝提示后继续投递、乐观提示回滚三项发件箱测试从总测试文件移至 `tests/outbox.rs`，共 263 行，保留现有测试逻辑和共享测试夹具。其余横跨多功能的用例继续留在原文件。
+- 审阅 `tests/outbox.rs` blob `bea73b48741f0a4e6aa1702c256d2b0558fd9df5` 行 1–265；改动前 `tests.rs` blob `f8187dd1ea847879a5c11152c2581d5f1c43e212` 行 762–894、24724–24853；当前 `tests.rs` blob `b7f6156275cd0e57939255373cc9a655f34cf1a9` 行 1–14。确认移出的范围只包含这三项独立队列测试。文件范围限定为当前顶层 app_core 测试模块。
+- 验证：筛选后的 3 项发件箱测试通过；全目标严格 Client Core Clippy、格式检查、差异空白检查及文档索引检查通过。上一步全套 Client Core 测试 410 项通过、1 项忽略；此次只移动测试，没有改动生产逻辑。

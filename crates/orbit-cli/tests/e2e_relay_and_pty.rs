@@ -1355,10 +1355,10 @@ async fn full_stack_e2ee_relay_media_preview_and_streaming() {
     let mp4_path = repo_dir.join("clip.mp4");
     std::fs::write(&mp4_path, &mp4_bytes).expect("write test mp4");
 
-    // 3. Non-media text file and outside-workspace PNG for security boundary verification.
+    // 3. Non-media text file and outside-workspace PNG for boundary & read-only access verification.
     std::fs::write(repo_dir.join("secret.txt"), b"top-secret-token=12345").expect("write secret");
     let outside_png = work_parent.join("outside.png");
-    std::fs::write(&outside_png, &orig_png_bytes[..1024]).expect("write outside png");
+    std::fs::write(&outside_png, &orig_png_bytes).expect("write outside png");
 
     // 4. Connect OrbitAppCore over Relay-only route.
     let core = OrbitAppCore::open_in_memory().expect("open core");
@@ -1478,7 +1478,9 @@ async fn full_stack_e2ee_relay_media_preview_and_streaming() {
     let full_mp4_bytes = full_mp4_resp.bytes().await.expect("full mp4 body");
     assert_eq!(full_mp4_bytes.as_ref(), mp4_bytes.as_slice());
 
-    // 8. Security boundaries: non-media text file & outside-workspace file must be strictly denied!
+    // 8. Media boundaries & unrestricted read-only access:
+    //    - Non-media text file must still be rejected by 4 KiB magic-byte media sniffing.
+    //    - Outside-workspace PNG resolves and previews cleanly for Master sessions.
     let secret_media = core
         .resolve_media_url(&host_id, &repo_cwd, "secret.txt")
         .expect("resolve secret ticket");
@@ -1501,15 +1503,29 @@ async fn full_stack_e2ee_relay_media_preview_and_streaming() {
         .send()
         .await
         .expect("get outside preview");
-    assert!(
-        outside_resp.status().is_client_error(),
-        "outside-workspace path must be denied, got {}",
-        outside_resp.status()
+    assert_eq!(
+        outside_resp.status(),
+        reqwest::StatusCode::OK,
+        "Master-authenticated outside-workspace PNG must preview over E2EE Relay"
     );
 
-    // 9. Agent-referenced outside-workspace media (e.g. `~/.cache/.../DD10105266-2_diff6x.jpg`
-    //    linked in an assistant_message) must preview cleanly over E2EE Relay, while a spoofed
-    //    plaintext `.jpg` linked in the same message stays strictly denied by magic-byte sniff!
+    let missing_media = core
+        .resolve_media_url(&host_id, &repo_cwd, "../does_not_exist.png")
+        .expect("resolve missing ticket");
+    let missing_resp = http
+        .get(format!("{}?preview=1&w=640", missing_media.url))
+        .send()
+        .await
+        .expect("get missing preview");
+    assert!(
+        missing_resp.status().is_client_error(),
+        "missing media file must return 4xx, got {}",
+        missing_resp.status()
+    );
+
+    // 9. Outside-workspace media (e.g. `~/.cache/.../DD10105266-2_diff6x.jpg`) previews cleanly
+    //    over E2EE Relay, while a spoofed plaintext `.jpg` stays denied by magic-byte sniffing on
+    //    media endpoints and opens as read-only text via `ReadWorkspaceFile`.
     let cache_dir = work_parent.join("external_cache").join("diffs");
     std::fs::create_dir_all(&cache_dir).expect("mkdir external cache");
     let linked_outside_jpg = cache_dir.join("DD10105266-2_diff6x.jpg");
@@ -1654,15 +1670,47 @@ async fn full_stack_e2ee_relay_media_preview_and_streaming() {
         .expect("get spoofed preview");
     assert!(
         spoofed_resp.status().is_client_error(),
-        "spoofed plaintext .jpg linked in assistant_message must be denied, got {}",
+        "spoofed plaintext .jpg must be rejected by media preview sniffing, got {}",
         spoofed_resp.status()
     );
+    let spoofed_ws_view = core
+        .read_workspace_file_on_host(&host_id, &repo_cwd, &spoofed_path_str)
+        .await
+        .expect("Master-authenticated ReadWorkspaceFile reads any existing host file read-only");
+    assert_eq!(spoofed_ws_view.content_kind, "text");
     assert!(
-        core.read_workspace_file_on_host(&host_id, &repo_cwd, &spoofed_path_str)
-            .await
-            .is_err(),
-        "spoofed plaintext .jpg must also be denied by ReadWorkspaceFile"
+        !spoofed_ws_view.writable,
+        "out-of-workspace file must stay read-only"
     );
+
+    // Unreferenced out-of-workspace files (e.g. account-slot artifacts) also open read-only over E2EE Relay.
+    let unreferenced_outside_md = work_parent
+        .join("account_slots")
+        .join("antigravity")
+        .join("slot_3")
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join("conv-e2e")
+        .join("proposal.md");
+    std::fs::create_dir_all(unreferenced_outside_md.parent().expect("proposal parent"))
+        .expect("mkdir unreferenced slot dir");
+    std::fs::write(&unreferenced_outside_md, "# Proposal\nhello from slot\n")
+        .expect("write unreferenced slot proposal");
+    let unreferenced_ws_view = core
+        .read_workspace_file_on_host(
+            &host_id,
+            &repo_cwd,
+            &unreferenced_outside_md.to_string_lossy(),
+        )
+        .await
+        .expect("unreferenced out-of-workspace markdown must open read-only over E2EE Relay");
+    assert_eq!(unreferenced_ws_view.content_kind, "text");
+    assert_eq!(
+        unreferenced_ws_view.content,
+        "# Proposal\nhello from slot\n"
+    );
+    assert!(!unreferenced_ws_view.writable);
 
     drop_core(core).await;
 }

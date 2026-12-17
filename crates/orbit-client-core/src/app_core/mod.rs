@@ -3055,15 +3055,13 @@ impl OrbitAppCore {
             return None;
         }
         let canonical_target = std::fs::canonicalize(&candidate).ok()?;
-        if crate::desktop_ops::is_sensitive_local_read_only_path(&canonical_target)
-            || canonical_target.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::Normal(seg)
-                        if seg.to_string_lossy().eq_ignore_ascii_case(".git")
-                )
-            })
-        {
+        if canonical_target.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(seg)
+                    if seg.to_string_lossy().eq_ignore_ascii_case(".git")
+            )
+        }) {
             return None;
         }
         let canon_orbit_home = crate::desktop_ops::resolve_orbit_home_dir()

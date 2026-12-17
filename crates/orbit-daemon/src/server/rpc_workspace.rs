@@ -716,70 +716,51 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
             max_bytes,
             offset_bytes,
             expected_etag,
-        } => {
-            let attachments_dir = runtime.attachments.attachments_dir().to_path_buf();
-            let store = Arc::clone(&runtime.store);
-            let roots_cache = Arc::clone(&runtime.media_preview.host_roots_cache);
-            ctx.spawn_res(
-                request_id,
-                "read_file_failed",
-                async move {
-                    let extra = roots_cache
-                        .resolve_extra_scope(
-                            &store,
-                            &path,
-                            crate::media_preview::ExtraScopeRequestKind::WorkspaceFile,
-                        )
-                        .await;
-                    let res = git::read_workspace_file_chunk_with_scope(
-                        &expand_host_path(&cwd),
-                        &path,
-                        offset_bytes,
-                        max_bytes,
-                        expected_etag.as_deref(),
-                        git::WorkspaceFileReadScope {
-                            extra_attachments_dir: Some(&attachments_dir),
-                            extra_allowed_roots: &extra.roots,
-                            extra_allowed_temp_files: &[],
-                            extra_allowed_referenced_files: &extra.referenced_files,
-                            extra_allowed_media_files: &extra.media_files,
-                        },
-                    )
-                    .await;
-                    if let Err(ref err) = res {
-                        tracing::warn!(
-                            cwd = %cwd,
-                            path = %path,
-                            error = %err,
-                            "ReadWorkspaceFile failed"
-                        );
-                    }
-                    res.map(|f| (cwd, path, f))
-                },
-                move |(cwd, path, f)| {
-                    WireMessage::WorkspaceFileContentResponse(Box::new(
-                        orbit_protocol::WorkspaceFileContentResponsePayload {
-                            request_id,
-                            cwd,
-                            path,
-                            resolved_path: f.resolved_path,
-                            content_kind: f.content_kind,
-                            mime_type: f.mime_type,
-                            content: f.content,
-                            size_bytes: f.size_bytes,
-                            truncated: f.truncated,
-                            etag: f.etag,
-                            mtime_unix_ms: f.mtime_unix_ms,
-                            writable: f.writable,
-                            line_ending: f.line_ending,
-                            offset_bytes: f.offset_bytes,
-                            next_offset_bytes: f.next_offset_bytes,
-                            etag_mismatch: f.etag_mismatch,
-                        },
-                    ))
-                },
-            )
-        }
+        } => ctx.spawn_res(
+            request_id,
+            "read_file_failed",
+            async move {
+                let res = git::read_workspace_file_chunk(
+                    &expand_host_path(&cwd),
+                    &path,
+                    offset_bytes,
+                    max_bytes,
+                    expected_etag.as_deref(),
+                )
+                .await;
+                if let Err(ref err) = res {
+                    tracing::warn!(
+                        cwd = %cwd,
+                        path = %path,
+                        error = %err,
+                        "ReadWorkspaceFile failed"
+                    );
+                }
+                res.map(|f| (cwd, path, f))
+            },
+            move |(cwd, path, f)| {
+                WireMessage::WorkspaceFileContentResponse(Box::new(
+                    orbit_protocol::WorkspaceFileContentResponsePayload {
+                        request_id,
+                        cwd,
+                        path,
+                        resolved_path: f.resolved_path,
+                        content_kind: f.content_kind,
+                        mime_type: f.mime_type,
+                        content: f.content,
+                        size_bytes: f.size_bytes,
+                        truncated: f.truncated,
+                        etag: f.etag,
+                        mtime_unix_ms: f.mtime_unix_ms,
+                        writable: f.writable,
+                        line_ending: f.line_ending,
+                        offset_bytes: f.offset_bytes,
+                        next_offset_bytes: f.next_offset_bytes,
+                        etag_mismatch: f.etag_mismatch,
+                    },
+                ))
+            },
+        ),
         WireMessage::ReadMediaRange {
             request_id,
             cwd,
@@ -789,8 +770,6 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
             expected_etag,
             stream_id,
         } => {
-            let attachments_dir = runtime.attachments.attachments_dir().to_path_buf();
-            let store = Arc::clone(&runtime.store);
             let media_preview = Arc::clone(&runtime.media_preview);
             let out_tx = ctx.out_tx.clone();
             let zstd = ctx.zstd;
@@ -803,8 +782,6 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                 }
                 match media_preview
                     .read_media_range_fast(
-                        &store,
-                        &attachments_dir,
                         &expand_host_path(&cwd),
                         &cwd,
                         &path,
@@ -865,8 +842,6 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                 expected_etag,
                 stream_id,
             } = *req;
-            let attachments_dir = runtime.attachments.attachments_dir().to_path_buf();
-            let store = Arc::clone(&runtime.store);
             let media_preview = Arc::clone(&runtime.media_preview);
             let out_tx = ctx.out_tx.clone();
             let zstd = ctx.zstd;
@@ -879,8 +854,6 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                 }
                 match media_preview
                     .read_media_preview(
-                        &store,
-                        &attachments_dir,
                         &expand_host_path(&cwd),
                         &cwd,
                         &path,

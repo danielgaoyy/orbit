@@ -2800,12 +2800,6 @@ impl ManagedLocalWorktreeRoots {
             orbit_worktree_roots,
         }
     }
-
-    fn all_roots(&self) -> impl Iterator<Item = &PathBuf> {
-        self.agy_worktree_roots
-            .iter()
-            .chain(self.orbit_worktree_roots.iter())
-    }
 }
 
 fn canonicalize_local_existing_prefix(path: &Path) -> Option<PathBuf> {
@@ -2897,128 +2891,6 @@ fn extract_deleted_local_worktree_relative_path(
         }
     }
     None
-}
-
-fn resolve_local_git_common_dir(start: &Path, stop_root: Option<&Path>) -> Option<PathBuf> {
-    let mut cur = if start.is_dir() {
-        start
-    } else {
-        start.parent()?
-    };
-    loop {
-        if let Some(bound) = stop_root
-            && (cur == bound || !cur.starts_with(bound))
-        {
-            return None;
-        }
-        let dot_git = cur.join(".git");
-        if let Ok(meta) = fs::symlink_metadata(&dot_git) {
-            if meta.is_dir() {
-                return fs::canonicalize(&dot_git).ok();
-            }
-            if meta.is_file() {
-                let raw = fs::read_to_string(&dot_git).ok()?;
-                let first_line = raw.lines().next()?.trim();
-                let gitdir_raw = first_line
-                    .strip_prefix("gitdir:")
-                    .or_else(|| first_line.strip_prefix("GITDIR:"))?
-                    .trim();
-                if gitdir_raw.is_empty() {
-                    return None;
-                }
-                let gitdir_path = {
-                    let p = Path::new(gitdir_raw);
-                    if p.is_absolute() {
-                        p.to_path_buf()
-                    } else {
-                        cur.join(p)
-                    }
-                };
-                let canon_gitdir = fs::canonicalize(&gitdir_path).ok()?;
-                let commondir_file = canon_gitdir.join("commondir");
-                if let Ok(common_raw) = fs::read_to_string(&commondir_file) {
-                    let common_trim = common_raw.trim();
-                    if !common_trim.is_empty() {
-                        let common_path = {
-                            let p = Path::new(common_trim);
-                            if p.is_absolute() {
-                                p.to_path_buf()
-                            } else {
-                                canon_gitdir.join(p)
-                            }
-                        };
-                        return fs::canonicalize(&common_path).ok();
-                    }
-                }
-                return Some(canon_gitdir);
-            }
-        }
-        cur = cur.parent()?;
-    }
-}
-
-pub(crate) fn is_sensitive_local_read_only_path(canonical: &Path) -> bool {
-    let canon_home =
-        resolve_user_home().map(|h| orbit_store::temp_refs::canonicalize_clean(&h).unwrap_or(h));
-    let canon_oh = resolve_orbit_home_dir()
-        .map(|oh| orbit_store::temp_refs::canonicalize_clean(&oh).unwrap_or(oh));
-    let orbit_homes: Vec<&Path> = canon_oh.as_deref().into_iter().collect();
-    orbit_store::temp_refs::is_sensitive_read_only_path_with(
-        canonical,
-        canon_home.as_deref(),
-        &orbit_homes,
-        cfg!(windows),
-    )
-}
-
-fn is_same_repo_local_worktree_file(
-    canonical_cwd: &Path,
-    canonical_target: &Path,
-    worktree_roots: &ManagedLocalWorktreeRoots,
-) -> bool {
-    if is_sensitive_local_read_only_path(canonical_target) {
-        return false;
-    }
-    let Some(cwd_common) = resolve_local_git_common_dir(canonical_cwd, None) else {
-        return false;
-    };
-    if canonical_target.starts_with(&cwd_common)
-        || canonical_target.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::Normal(seg)
-                    if seg.to_string_lossy().eq_ignore_ascii_case(".git")
-            )
-        })
-    {
-        return false;
-    }
-    for wt_root in worktree_roots.all_roots() {
-        let Ok(canon_wt_root) = fs::canonicalize(wt_root) else {
-            continue;
-        };
-        if !canonical_target.starts_with(&canon_wt_root) {
-            continue;
-        }
-        if let Some(target_common) =
-            resolve_local_git_common_dir(canonical_target, Some(&canon_wt_root))
-            && target_common == cwd_common
-        {
-            return true;
-        }
-    }
-    // Bidirectional: allow worktree sessions to read files in the same repo's primary checkout
-    // or another linked worktree sharing the exact same canonical `.git` common dir.
-    let is_primary_checkout_target = cwd_common
-        .parent()
-        .is_some_and(|primary_root| canonical_target.starts_with(primary_root));
-    if (is_primary_checkout_target || canonical_cwd != canonical_target)
-        && let Some(target_common) = resolve_local_git_common_dir(canonical_target, None)
-        && target_common == cwd_common
-    {
-        return true;
-    }
-    false
 }
 
 #[cfg(unix)]
@@ -3124,313 +2996,82 @@ fn open_validated_local_regular_file(
     Ok((file, fmeta))
 }
 
-fn resolve_local_registered_root_file_if_allowed(
-    trimmed: &str,
-    allow_agent_log_roots: bool,
-    extra_allowed_roots: &[PathBuf],
-) -> Option<PathBuf> {
-    use std::path::Component;
-
-    if !allow_agent_log_roots || extra_allowed_roots.is_empty() {
-        return None;
+fn expand_local_cwd(raw_cwd: &str) -> PathBuf {
+    let trimmed = raw_cwd.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        resolve_user_home().unwrap_or_else(|| PathBuf::from("."))
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
+    {
+        resolve_user_home()
+            .map(|h| h.join(rest))
+            .unwrap_or_else(|| PathBuf::from(trimmed))
+    } else {
+        PathBuf::from(trimmed)
     }
+}
+
+/// Resolve any existing regular file path for local read-only viewing (`file://` URIs, `~/` home
+/// paths, absolute paths, or paths relative to `cwd`), with graceful fallback to `cwd` when a
+/// path points into a cleaned-up managed worktree.
+fn resolve_readable_local_file_path_with_roots(
+    cwd: Option<&str>,
+    raw_path: &str,
+    worktree_roots: &ManagedLocalWorktreeRoots,
+) -> Result<PathBuf, String> {
+    let normalized = orbit_protocol::media::normalize_media_path_input(raw_path);
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err("File path cannot be empty".into());
+    }
+
     let candidate = if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix(r"~\"))
     {
-        resolve_user_home()?.join(rest)
+        resolve_user_home()
+            .map(|h| h.join(rest))
+            .ok_or_else(|| "Cannot resolve home directory".to_string())?
     } else {
         let p = Path::new(trimmed);
-        if !p.is_absolute() {
-            return None;
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let raw_cwd = cwd.ok_or_else(|| "Workspace directory unavailable".to_string())?;
+            let canonical_cwd =
+                orbit_store::permission_rules::canonicalize_clean(&expand_local_cwd(raw_cwd))
+                    .map_err(|e| format!("Workspace directory unavailable: {e}"))?;
+            canonical_cwd.join(p)
         }
-        p.to_path_buf()
     };
-    if candidate
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    let canonical = fs::canonicalize(&candidate).ok()?;
-    if is_sensitive_local_read_only_path(&canonical) {
-        return None;
-    }
-    let canon_home = resolve_user_home().and_then(|h| fs::canonicalize(h).ok());
-    let canon_orbit_home = resolve_orbit_home_dir().and_then(|oh| fs::canonicalize(oh).ok());
-    for root in extra_allowed_roots {
-        let Ok(canon_root) = fs::canonicalize(root) else {
-            continue;
-        };
-        if canon_root.parent().is_none()
-            || canon_home.as_ref().is_some_and(|ch| canon_root == *ch)
-            || canon_orbit_home
-                .as_ref()
-                .is_some_and(|oh| canon_root == *oh)
-        {
-            continue;
-        }
-        if canonical.starts_with(&canon_root) && !is_local_path_inside_git(&canon_root, &canonical)
-        {
-            return Some(canonical);
-        }
-    }
-    None
-}
 
-/// Additional read-only authorization scopes permitted when resolving local workspace files.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LocalFileReadScope<'a> {
-    pub extra_allowed_roots: &'a [PathBuf],
-    /// Exact canonicalized system-temp regular files authorized read-only because an agent
-    /// session on this local host explicitly referenced them.
-    pub extra_allowed_temp_files: &'a [PathBuf],
-    /// Exact canonicalized regular files (owned by the current user, excluding sensitive
-    /// directories/files and `.git` internals) authorized read-only because an agent session
-    /// on this local host explicitly referenced them in structured timeline metadata.
-    pub extra_allowed_referenced_files: &'a [PathBuf],
-    /// Exact canonicalized regular media files authorized read-only ONLY after 4 KiB
-    /// magic-byte sniffing confirms viewer-safe media, because an agent message linked them.
-    pub extra_allowed_media_files: &'a [PathBuf],
-}
-
-fn is_any_local_git_component(path: &Path) -> bool {
-    path.components().any(|c| match c {
-        std::path::Component::Normal(part) => part.to_string_lossy().eq_ignore_ascii_case(".git"),
-        _ => false,
-    })
-}
-
-fn resolve_local_allowed_temp_file_if_authorized(
-    trimmed: &str,
-    allow_agent_log_roots: bool,
-    extra_allowed_temp_files: &[PathBuf],
-) -> Option<PathBuf> {
-    use std::path::Component;
-
-    if !allow_agent_log_roots || extra_allowed_temp_files.is_empty() {
-        return None;
-    }
-    let candidate = Path::new(trimmed);
-    if !candidate.is_absolute()
-        || candidate
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    let lmeta_cand = fs::symlink_metadata(candidate).ok()?;
-    if lmeta_cand.file_type().is_symlink() || !lmeta_cand.is_file() {
-        return None;
-    }
-    let canonical = orbit_store::temp_refs::canonicalize_clean(candidate).ok()?;
-    if !orbit_store::temp_refs::is_path_strictly_inside_system_temp(&canonical) {
-        return None;
-    }
-    if is_sensitive_local_read_only_path(&canonical) || is_any_local_git_component(&canonical) {
-        return None;
-    }
-    let lmeta_canon = fs::symlink_metadata(&canonical).ok()?;
-    if lmeta_canon.file_type().is_symlink() || !lmeta_canon.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    if !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&lmeta_canon) {
-        return None;
-    }
-    extra_allowed_temp_files
-        .iter()
-        .any(|allowed| allowed == &canonical)
-        .then_some(canonical)
-}
-
-fn resolve_local_allowed_referenced_file_if_authorized(
-    trimmed: &str,
-    allow_agent_log_roots: bool,
-    allowed_files: &[PathBuf],
-) -> Option<PathBuf> {
-    use std::path::Component;
-
-    if !allow_agent_log_roots || allowed_files.is_empty() {
-        return None;
-    }
-    let candidate = if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix(r"~\"))
-    {
-        resolve_user_home()?.join(rest)
-    } else {
-        let p = Path::new(trimmed);
-        if !p.is_absolute() {
-            return None;
-        }
-        p.to_path_buf()
-    };
-    if candidate
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    let lmeta_cand = fs::symlink_metadata(&candidate).ok()?;
-    if lmeta_cand.file_type().is_symlink() || !lmeta_cand.is_file() {
-        return None;
-    }
-    let canonical = orbit_store::temp_refs::canonicalize_clean(&candidate).ok()?;
-    if is_sensitive_local_read_only_path(&canonical) || is_any_local_git_component(&canonical) {
-        return None;
-    }
-    let lmeta_canon = fs::symlink_metadata(&canonical).ok()?;
-    if lmeta_canon.file_type().is_symlink() || !lmeta_canon.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    if !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&lmeta_canon) {
-        return None;
-    }
-    allowed_files
-        .iter()
-        .any(|allowed| allowed == &canonical)
-        .then_some(canonical)
-}
-
-struct ResolvedLocalFileAccess {
-    canonical: PathBuf,
-    require_media_sniff: bool,
-    #[cfg_attr(not(unix), allow(dead_code))]
-    require_current_user_owner: bool,
-}
-
-impl ResolvedLocalFileAccess {
-    fn standard(canonical: PathBuf) -> Self {
-        Self {
-            canonical,
-            require_media_sniff: false,
-            require_current_user_owner: false,
-        }
-    }
-
-    fn referenced_file(canonical: PathBuf) -> Self {
-        Self {
-            canonical,
-            require_media_sniff: false,
-            require_current_user_owner: true,
-        }
-    }
-
-    fn referenced_media(canonical: PathBuf) -> Self {
-        Self {
-            canonical,
-            require_media_sniff: true,
-            require_current_user_owner: true,
+    match orbit_store::permission_rules::canonicalize_clean(&candidate) {
+        Ok(canon) => Ok(canon),
+        Err(orig_err) => {
+            if let Some(raw_cwd) = cwd
+                && let Some(rel) =
+                    extract_deleted_local_worktree_relative_path(&candidate, worktree_roots)
+                && let Ok(canonical_cwd) =
+                    orbit_store::permission_rules::canonicalize_clean(&expand_local_cwd(raw_cwd))
+                && let Ok(fallback) =
+                    orbit_store::permission_rules::canonicalize_clean(&canonical_cwd.join(&rel))
+                && fallback.starts_with(&canonical_cwd)
+            {
+                return Ok(fallback);
+            }
+            Err(format!("Cannot read `{trimmed}`: {orig_err}"))
         }
     }
 }
 
-fn resolve_local_extra_file_access(
-    trimmed: &str,
-    allow_agent_log_roots: bool,
-    scope: LocalFileReadScope<'_>,
-) -> Option<ResolvedLocalFileAccess> {
-    if let Some(reg_path) = resolve_local_registered_root_file_if_allowed(
-        trimmed,
-        allow_agent_log_roots,
-        scope.extra_allowed_roots,
-    ) {
-        return Some(ResolvedLocalFileAccess::standard(reg_path));
-    }
-    if let Some(temp_path) = resolve_local_allowed_temp_file_if_authorized(
-        trimmed,
-        allow_agent_log_roots,
-        scope.extra_allowed_temp_files,
-    ) {
-        return Some(ResolvedLocalFileAccess::referenced_file(temp_path));
-    }
-    if let Some(ref_path) = resolve_local_allowed_referenced_file_if_authorized(
-        trimmed,
-        allow_agent_log_roots,
-        scope.extra_allowed_referenced_files,
-    ) {
-        return Some(ResolvedLocalFileAccess::referenced_file(ref_path));
-    }
-    if let Some(media_path) = resolve_local_allowed_referenced_file_if_authorized(
-        trimmed,
-        allow_agent_log_roots,
-        scope.extra_allowed_media_files,
-    ) {
-        return Some(ResolvedLocalFileAccess::referenced_media(media_path));
-    }
-    None
-}
-
-fn resolve_allowed_local_file_path(
+/// Strict path containment strictly for launching external OS handlers (`open` / `xdg-open` /
+/// `ShellExecute`): permits only files inside a registered non-root `cwd` (without `..`
+/// traversal) or strictly inside `$ORBIT_HOME/attachments`.
+fn resolve_external_open_local_file_path(
     cwd: Option<&str>,
     raw_path: &str,
-    allow_agent_log_roots: bool,
 ) -> Result<PathBuf, String> {
-    resolve_allowed_local_file_path_with_extra_roots(cwd, raw_path, allow_agent_log_roots, &[])
-}
-
-fn resolve_allowed_local_file_path_with_extra_roots(
-    cwd: Option<&str>,
-    raw_path: &str,
-    allow_agent_log_roots: bool,
-    extra_allowed_roots: &[PathBuf],
-) -> Result<PathBuf, String> {
-    let home = resolve_user_home();
-    let worktree_roots = ManagedLocalWorktreeRoots::from_env(home.as_deref());
-    resolve_allowed_local_file_path_with_roots_and_scope(
-        cwd,
-        raw_path,
-        allow_agent_log_roots,
-        &worktree_roots,
-        LocalFileReadScope {
-            extra_allowed_roots,
-            ..Default::default()
-        },
-    )
-}
-
-#[cfg(test)]
-fn resolve_allowed_local_file_path_with_roots(
-    cwd: Option<&str>,
-    raw_path: &str,
-    allow_agent_log_roots: bool,
-    worktree_roots: &ManagedLocalWorktreeRoots,
-) -> Result<PathBuf, String> {
-    resolve_allowed_local_file_path_with_roots_and_scope(
-        cwd,
-        raw_path,
-        allow_agent_log_roots,
-        worktree_roots,
-        LocalFileReadScope::default(),
-    )
-}
-
-fn resolve_allowed_local_file_path_with_roots_and_scope(
-    cwd: Option<&str>,
-    raw_path: &str,
-    allow_agent_log_roots: bool,
-    worktree_roots: &ManagedLocalWorktreeRoots,
-    scope: LocalFileReadScope<'_>,
-) -> Result<PathBuf, String> {
-    resolve_allowed_local_file_access_with_roots_and_scope(
-        cwd,
-        raw_path,
-        allow_agent_log_roots,
-        worktree_roots,
-        scope,
-    )
-    .map(|access| access.canonical)
-}
-
-fn resolve_allowed_local_file_access_with_roots_and_scope(
-    cwd: Option<&str>,
-    raw_path: &str,
-    allow_agent_log_roots: bool,
-    worktree_roots: &ManagedLocalWorktreeRoots,
-    scope: LocalFileReadScope<'_>,
-) -> Result<ResolvedLocalFileAccess, String> {
     use std::path::Component;
 
     let normalized = orbit_protocol::media::normalize_media_path_input(raw_path);
@@ -3439,127 +3080,40 @@ fn resolve_allowed_local_file_access_with_roots_and_scope(
         return Err("File path cannot be empty".into());
     }
 
-    let attachment_root = managed_attachment_root();
-    let mut agent_artifact_roots: Vec<PathBuf> = Vec::new();
-    if allow_agent_log_roots {
-        if let Some(h) = resolve_user_home() {
-            agent_artifact_roots.push(h.join(".gemini").join("antigravity-cli").join("brain"));
-            agent_artifact_roots.push(h.join(".gemini").join("antigravity").join("brain"));
-            agent_artifact_roots.push(h.join(".claude").join("projects"));
-            agent_artifact_roots.push(h.join(".claude").join("plans"));
-        }
-        agent_artifact_roots.push(std::env::temp_dir().join("claude"));
-        let tmp_claude = PathBuf::from("/tmp/claude");
-        if !agent_artifact_roots.contains(&tmp_claude) {
-            agent_artifact_roots.push(tmp_claude);
-        }
-    }
-    let canon_orbit_home = resolve_orbit_home_dir()
-        .map(|oh| orbit_store::temp_refs::canonicalize_clean(&oh).unwrap_or(oh));
-
-    let resolve_managed_access = |canon: &Path| -> Option<ResolvedLocalFileAccess> {
-        if let Some(ref att_root) = attachment_root
-            && fs::canonicalize(att_root)
-                .ok()
-                .is_some_and(|canon_root| canon.starts_with(&canon_root))
-        {
-            return Some(ResolvedLocalFileAccess::standard(canon.to_path_buf()));
-        }
-        if !allow_agent_log_roots {
-            return None;
-        }
-        let is_secret_or_git = is_any_local_git_component(canon)
-            || canon
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| {
-                    orbit_store::temp_refs::is_sensitive_secret_filename(&name.to_ascii_lowercase())
-                });
-        if is_secret_or_git {
-            return None;
-        }
-        if agent_artifact_roots.iter().any(|root| {
-            fs::canonicalize(root)
-                .ok()
-                .is_some_and(|canon_root| canon.starts_with(&canon_root))
-        }) {
-            return Some(ResolvedLocalFileAccess::standard(canon.to_path_buf()));
-        }
-        let orbit_homes: Vec<&Path> = canon_orbit_home.as_deref().into_iter().collect();
-        if orbit_store::temp_refs::is_safe_account_slot_artifact_path_with(
-            canon,
-            &orbit_homes,
-            cfg!(windows),
-        ) {
-            return Some(ResolvedLocalFileAccess::referenced_file(
-                canon.to_path_buf(),
-            ));
-        }
-        None
+    let canon_attachment_root = managed_attachment_root()
+        .and_then(|root| orbit_store::permission_rules::canonicalize_clean(&root).ok());
+    let is_in_attachments = |canon: &Path| -> bool {
+        canon_attachment_root
+            .as_ref()
+            .is_some_and(|root| canon.starts_with(root))
     };
 
-    let artifact_direct = (|| -> Option<ResolvedLocalFileAccess> {
-        let cand = if let Some(rest) = trimmed
-            .strip_prefix("~/")
-            .or_else(|| trimmed.strip_prefix(r"~\"))
-        {
-            resolve_user_home()?.join(rest)
-        } else {
-            let p = Path::new(trimmed);
-            if !p.is_absolute() {
-                return None;
-            }
-            p.to_path_buf()
-        };
-        let canon_cand = fs::canonicalize(&cand).ok()?;
-        let access = resolve_managed_access(&canon_cand)?;
-        if access.require_current_user_owner {
-            let lmeta = fs::symlink_metadata(&cand).ok()?;
-            if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-                return None;
-            }
-        }
-        Some(access)
-    })();
-
-    if let Some(att_access) = artifact_direct {
-        return Ok(att_access);
+    if let Some(cand) = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
+    {
+        resolve_user_home().map(|h| h.join(rest))
+    } else {
+        let p = Path::new(trimmed);
+        p.is_absolute().then(|| p.to_path_buf())
+    } && let Ok(canon_cand) = orbit_store::permission_rules::canonicalize_clean(&cand)
+        && is_in_attachments(&canon_cand)
+    {
+        return Ok(canon_cand);
     }
 
     let Some(raw_cwd) = cwd else {
-        if let Some(extra) = resolve_local_extra_file_access(trimmed, allow_agent_log_roots, scope)
-        {
-            return Ok(extra);
-        }
         return Err(format!(
             "Access denied: `{trimmed}` is outside the allowed attachments directory"
         ));
     };
-
-    let resolved_cwd = if raw_cwd.trim().is_empty() || raw_cwd.trim() == "~" {
-        if !allow_agent_log_roots {
-            return Err("Workspace directory is not registered for external opening".into());
-        }
-        resolve_user_home().unwrap_or_else(|| PathBuf::from("."))
-    } else if let Some(rest) = raw_cwd.trim().strip_prefix("~/") {
-        resolve_user_home()
-            .map(|h| h.join(rest))
-            .unwrap_or_else(|| PathBuf::from(raw_cwd.trim()))
-    } else {
-        PathBuf::from(raw_cwd.trim())
-    };
-    let canonical_cwd = match fs::canonicalize(&resolved_cwd) {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(extra) =
-                resolve_local_extra_file_access(trimmed, allow_agent_log_roots, scope)
-            {
-                return Ok(extra);
-            }
-            return Err(format!("Workspace directory unavailable: {e}"));
-        }
-    };
-    if !allow_agent_log_roots && canonical_cwd.parent().is_none() {
+    if raw_cwd.trim().is_empty() || raw_cwd.trim() == "~" {
+        return Err("Workspace directory is not registered for external opening".into());
+    }
+    let canonical_cwd =
+        orbit_store::permission_rules::canonicalize_clean(&expand_local_cwd(raw_cwd))
+            .map_err(|e| format!("Workspace directory unavailable: {e}"))?;
+    if canonical_cwd.parent().is_none() {
         return Err("Refusing to open external files from filesystem root".into());
     }
 
@@ -3584,43 +3138,10 @@ fn resolve_allowed_local_file_access_with_roots_and_scope(
         }
     };
 
-    let canon = match fs::canonicalize(&candidate) {
-        Ok(c) => c,
-        Err(orig_err) => {
-            if allow_agent_log_roots
-                && let Some(rel) =
-                    extract_deleted_local_worktree_relative_path(&candidate, worktree_roots)
-                && let Ok(fallback) = fs::canonicalize(canonical_cwd.join(&rel))
-                && fallback.starts_with(&canonical_cwd)
-            {
-                return Ok(ResolvedLocalFileAccess::standard(fallback));
-            }
-            return Err(format!("Cannot read `{trimmed}`: {orig_err}"));
-        }
-    };
-    if canon.starts_with(&canonical_cwd)
-        || (allow_agent_log_roots
-            && is_same_repo_local_worktree_file(&canonical_cwd, &canon, worktree_roots))
-    {
-        return Ok(ResolvedLocalFileAccess::standard(canon));
-    }
-    if let Some(managed_access) = resolve_managed_access(&canon) {
-        let leaf_ok = if managed_access.require_current_user_owner {
-            fs::symlink_metadata(&candidate)
-                .ok()
-                .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
-        } else {
-            true
-        };
-        if leaf_ok {
-            return Ok(managed_access);
-        }
-    }
-    if let Some(mut extra) = resolve_local_extra_file_access(trimmed, allow_agent_log_roots, scope)
-        && fs::canonicalize(&extra.canonical).ok().as_ref() == Some(&canon)
-    {
-        extra.canonical = canon;
-        return Ok(extra);
+    let canon = orbit_store::permission_rules::canonicalize_clean(&candidate)
+        .map_err(|e| format!("Cannot read `{trimmed}`: {e}"))?;
+    if canon.starts_with(&canonical_cwd) || is_in_attachments(&canon) {
+        return Ok(canon);
     }
     Err(format!(
         "Access denied: `{trimmed}` is outside the workspace directory"
@@ -3643,35 +3164,43 @@ fn compute_local_file_writable(
     canonical: &Path,
     meta: &fs::Metadata,
 ) -> bool {
-    // Mutations strictly require relative workspace paths; never mark absolute or `~/` reads writable.
+    use std::path::Component;
+
+    // Mutations strictly require clean relative workspace paths; never mark absolute, `~/`,
+    // `file://`, or `..` traversal reads writable.
+    let normalized = orbit_protocol::media::normalize_media_path_input(trimmed);
+    let norm_trimmed = normalized.trim();
     if trimmed.is_empty()
+        || norm_trimmed.is_empty()
         || trimmed.starts_with('/')
         || trimmed == "~"
         || trimmed.starts_with("~/")
+        || trimmed.starts_with(r"~\")
+        || trimmed.to_ascii_lowercase().starts_with("file:")
         || Path::new(trimmed).is_absolute()
+        || Path::new(norm_trimmed).is_absolute()
+        || Path::new(norm_trimmed)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
     {
         return false;
     }
     if meta.permissions().readonly() {
         return false;
     }
-    let resolved_cwd = if cwd.trim().is_empty() || cwd.trim() == "~" {
+    if cwd.trim().is_empty() || cwd.trim() == "~" {
         return false;
-    } else if let Some(rest) = cwd.trim().strip_prefix("~/") {
-        resolve_user_home()
-            .map(|h| h.join(rest))
-            .unwrap_or_else(|| PathBuf::from(cwd.trim()))
-    } else {
-        PathBuf::from(cwd.trim())
-    };
-    let Ok(canonical_cwd) = fs::canonicalize(&resolved_cwd) else {
+    }
+    let Ok(canonical_cwd) =
+        orbit_store::permission_rules::canonicalize_clean(&expand_local_cwd(cwd))
+    else {
         return false;
     };
     if !canonical.starts_with(&canonical_cwd) || is_local_path_inside_git(&canonical_cwd, canonical)
     {
         return false;
     }
-    let direct_candidate = canonical_cwd.join(Path::new(trimmed));
+    let direct_candidate = canonical_cwd.join(Path::new(norm_trimmed));
     if let Ok(sym_meta) = fs::symlink_metadata(&direct_candidate)
         && sym_meta.file_type().is_symlink()
     {
@@ -3742,54 +3271,7 @@ pub fn read_local_workspace_file_with_writable(
     )
 }
 
-/// Local filesystem reader supporting bounded chunked text continuation (`offset_bytes`) and
-/// full-file SHA-256 `expected_etag` verification matching the daemon implementation.
-pub fn read_local_workspace_file_chunk_with_writable(
-    cwd: &str,
-    raw_path: &str,
-    offset_bytes: Option<u64>,
-    max_bytes: Option<u64>,
-    expected_etag: Option<&str>,
-    allow_writable: bool,
-) -> Result<LocalFileReadPayload, String> {
-    read_local_workspace_file_chunk_with_roots(
-        cwd,
-        raw_path,
-        offset_bytes,
-        max_bytes,
-        expected_etag,
-        allow_writable,
-        &[],
-    )
-}
-
-/// Local filesystem reader supporting bounded chunked text continuation (`offset_bytes`),
-/// full-file SHA-256 `expected_etag` verification, and read-only reads into registered local
-/// project roots (`extra_allowed_roots`) for absolute or `~/` file paths.
-pub fn read_local_workspace_file_chunk_with_roots(
-    cwd: &str,
-    raw_path: &str,
-    offset_bytes: Option<u64>,
-    max_bytes: Option<u64>,
-    expected_etag: Option<&str>,
-    allow_writable: bool,
-    extra_allowed_roots: &[PathBuf],
-) -> Result<LocalFileReadPayload, String> {
-    read_local_workspace_file_chunk_with_scope(
-        cwd,
-        raw_path,
-        offset_bytes,
-        max_bytes,
-        expected_etag,
-        allow_writable,
-        LocalFileReadScope {
-            extra_allowed_roots,
-            ..Default::default()
-        },
-    )
-}
-
-/// Authorized local media file metadata for zero-copy HTTP/1.1 Range streaming on local hosts.
+/// Resolved local media file metadata for zero-copy HTTP/1.1 Range streaming on local hosts.
 #[derive(Debug, Clone)]
 pub struct LocalMediaFileResolved {
     pub canonical_path: PathBuf,
@@ -3798,35 +3280,20 @@ pub struct LocalMediaFileResolved {
     pub etag: String,
 }
 
-/// Authorize and sniff a local viewer-safe media file (image, video, audio, PDF) without
+/// Resolve and sniff a local viewer-safe media file (image, video, audio, PDF) without
 /// loading its contents or Base64-encoding it into memory.
-pub fn resolve_local_media_file_with_scope(
+pub fn resolve_local_media_file(
     cwd: &str,
     raw_path: &str,
-    scope: LocalFileReadScope<'_>,
 ) -> Result<LocalMediaFileResolved, String> {
     use std::io::Read;
 
     let home = resolve_user_home();
     let worktree_roots = ManagedLocalWorktreeRoots::from_env(home.as_deref());
     let trimmed = raw_path.trim();
-    let access = resolve_allowed_local_file_access_with_roots_and_scope(
-        Some(cwd),
-        trimmed,
-        true,
-        &worktree_roots,
-        scope,
-    )?;
-    let canonical = access.canonical;
+    let canonical =
+        resolve_readable_local_file_path_with_roots(Some(cwd), trimmed, &worktree_roots)?;
     let (mut file, meta) = open_validated_local_regular_file(&canonical, trimmed)?;
-    #[cfg(unix)]
-    if access.require_current_user_owner
-        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
-    {
-        return Err(format!(
-            "Access denied: `{trimmed}` is not owned by the current user"
-        ));
-    }
 
     let size_bytes = meta.len();
     if size_bytes > orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES {
@@ -3858,18 +3325,15 @@ pub fn resolve_local_media_file_with_scope(
     })
 }
 
-/// Local filesystem reader supporting bounded chunked text continuation (`offset_bytes`),
-/// full-file SHA-256 `expected_etag` verification, and an explicit [`LocalFileReadScope`]
-/// permitting read-only reads into agent-referenced temporary files alongside registered local
-/// project roots.
-pub fn read_local_workspace_file_chunk_with_scope(
+/// Local filesystem reader supporting bounded chunked text continuation (`offset_bytes`) and
+/// full-file SHA-256 `expected_etag` verification matching the daemon implementation.
+pub fn read_local_workspace_file_chunk_with_writable(
     cwd: &str,
     raw_path: &str,
     offset_bytes: Option<u64>,
     max_bytes: Option<u64>,
     expected_etag: Option<&str>,
     allow_writable: bool,
-    scope: LocalFileReadScope<'_>,
 ) -> Result<LocalFileReadPayload, String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
     use std::io::{Read, Seek, SeekFrom};
@@ -3883,23 +3347,9 @@ pub fn read_local_workspace_file_chunk_with_scope(
     let home = resolve_user_home();
     let worktree_roots = ManagedLocalWorktreeRoots::from_env(home.as_deref());
     let trimmed = raw_path.trim();
-    let access = resolve_allowed_local_file_access_with_roots_and_scope(
-        Some(cwd),
-        trimmed,
-        true,
-        &worktree_roots,
-        scope,
-    )?;
-    let canonical = access.canonical;
+    let canonical =
+        resolve_readable_local_file_path_with_roots(Some(cwd), trimmed, &worktree_roots)?;
     let (mut file, meta) = open_validated_local_regular_file(&canonical, trimmed)?;
-    #[cfg(unix)]
-    if access.require_current_user_owner
-        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
-    {
-        return Err(format!(
-            "Access denied: `{trimmed}` is not owned by the current user"
-        ));
-    }
 
     let size_bytes = meta.len();
     let mtime_unix_ms = local_metadata_mtime_unix_ms(&meta);
@@ -3909,11 +3359,6 @@ pub fn read_local_workspace_file_chunk_with_scope(
     let clean_expected_etag = expected_etag.map(str::trim).filter(|s| !s.is_empty());
 
     if start_offset > 0 {
-        if access.require_media_sniff {
-            return Err(format!(
-                "Access denied: `{trimmed}` is outside the workspace directory"
-            ));
-        }
         if start_offset > LOCAL_CHUNKED_MAX_FILE_BYTES {
             return Err(format!(
                 "Chunk offset `{start_offset}` exceeds maximum chunked read limit ({LOCAL_CHUNKED_MAX_FILE_BYTES} bytes)"
@@ -4121,12 +3566,6 @@ pub fn read_local_workspace_file_chunk_with_scope(
         });
     }
 
-    if access.require_media_sniff {
-        return Err(format!(
-            "Access denied: `{trimmed}` is outside the workspace directory"
-        ));
-    }
-
     let cap = max_bytes
         .unwrap_or(LOCAL_DEFAULT_MAX_READ_BYTES)
         .clamp(4096, LOCAL_HARD_MAX_READ_BYTES);
@@ -4272,7 +3711,7 @@ fn is_safe_external_preview_extension(path: &Path) -> bool {
 pub fn validate_external_local_file(cwd: Option<&str>, raw_path: &str) -> Result<PathBuf, String> {
     use std::io::Read;
 
-    let canonical = resolve_allowed_local_file_path(cwd, raw_path, false)?;
+    let canonical = resolve_external_open_local_file_path(cwd, raw_path)?;
     let (file, _meta) = open_validated_local_regular_file(&canonical, raw_path.trim())?;
     if !is_safe_external_preview_extension(&canonical) {
         return Err("Only PDF, image, audio, and video files can be opened externally".into());
@@ -4408,7 +3847,7 @@ fn resolve_local_git_repo_root(cwd: &str) -> Result<PathBuf, String> {
     if trimmed.is_empty() {
         return Err("Repository path cannot be empty".to_string());
     }
-    let candidate = orbit_store::temp_refs::canonicalize_clean(Path::new(trimmed))
+    let candidate = orbit_store::permission_rules::canonicalize_clean(Path::new(trimmed))
         .unwrap_or_else(|_| PathBuf::from(trimmed));
     if !candidate.is_dir() {
         return Err(format!("Directory `{trimmed}` does not exist"));
@@ -4425,7 +3864,7 @@ fn resolve_local_git_repo_root(cwd: &str) -> Result<PathBuf, String> {
         return Err(format!("Unable to resolve Git root for `{trimmed}`"));
     }
     Ok(
-        orbit_store::temp_refs::canonicalize_clean(Path::new(&toplevel))
+        orbit_store::permission_rules::canonicalize_clean(Path::new(&toplevel))
             .unwrap_or_else(|_| PathBuf::from(toplevel)),
     )
 }
@@ -4462,9 +3901,9 @@ fn local_git_is_worktree(repo_root: &Path) -> bool {
     let git_dir_path = resolve(raw_git_dir);
     let common_dir_path = resolve(raw_common_dir);
     let canon_git =
-        orbit_store::temp_refs::canonicalize_clean(&git_dir_path).unwrap_or(git_dir_path);
-    let canon_common =
-        orbit_store::temp_refs::canonicalize_clean(&common_dir_path).unwrap_or(common_dir_path);
+        orbit_store::permission_rules::canonicalize_clean(&git_dir_path).unwrap_or(git_dir_path);
+    let canon_common = orbit_store::permission_rules::canonicalize_clean(&common_dir_path)
+        .unwrap_or(common_dir_path);
     canon_git != canon_common
 }
 
@@ -4586,7 +4025,7 @@ pub fn local_git_list_branches(cwd: &str) -> Result<orbit_protocol::GitBranchLis
 
         let is_current = head_marker == "*" || current_branch.as_deref() == Some(name);
         let checked_out_worktree_path = if !is_current && let Some(wt) = wt_raw {
-            let wt_canon = orbit_store::temp_refs::canonicalize_clean(Path::new(wt))
+            let wt_canon = orbit_store::permission_rules::canonicalize_clean(Path::new(wt))
                 .unwrap_or_else(|_| PathBuf::from(wt));
             if head_marker == "+" || wt_canon != repo_root {
                 Some(wt.to_string())
@@ -4976,84 +4415,52 @@ mod tests {
     }
 
     #[test]
-    fn local_subagent_worktree_reads_allow_live_and_deleted_fallback_and_block_escapes() {
+    fn local_subagent_worktree_reads_allow_live_and_deleted_fallback_readonly() {
         let root =
             std::env::temp_dir().join(format!("orbit_local_wt_read_{}", uuid::Uuid::new_v4()));
         let ws = root.join("repo_a");
-        let repo_b = root.join("repo_b");
         let agy_wt_root = root.join("agy_data").join("worktrees");
         let agy_live_wt = agy_wt_root.join("conv-123").join("subagent-track-1-repo-a");
-        let agy_other_repo_wt = agy_wt_root.join("conv-456").join("subagent-other-repo-b");
         let orbit_wt_root = root.join("orbit_home").join("worktrees");
         let orbit_live_wt = orbit_wt_root.join("repo-a-feat-foo");
-        let orbit_other_repo_wt = orbit_wt_root.join("repo-b-feat-bar");
-        let outside = root.join("outside_secrets");
-
-        let ws_git = ws.join(".git");
-        let ws_wt_agy_gitdir = ws_git.join("worktrees").join("subagent-track-1-repo-a");
-        let ws_wt_orbit_gitdir = ws_git.join("worktrees").join("repo-a-feat-foo");
-        let repo_b_git = repo_b.join(".git");
-        let repo_b_wt_agy_gitdir = repo_b_git.join("worktrees").join("subagent-other-repo-b");
-        let repo_b_wt_orbit_gitdir = repo_b_git.join("worktrees").join("repo-b-feat-bar");
+        let outside = root.join("outside_dir");
 
         for dir in [
             ws.join("src"),
-            ws_wt_agy_gitdir.clone(),
-            ws_wt_orbit_gitdir.clone(),
-            repo_b.join("src"),
-            repo_b_wt_agy_gitdir.clone(),
-            repo_b_wt_orbit_gitdir.clone(),
             agy_live_wt.join("src"),
-            agy_other_repo_wt.join("src"),
             orbit_live_wt.join("src"),
-            orbit_other_repo_wt.join("src"),
             outside.clone(),
         ] {
             fs::create_dir_all(&dir).expect("mkdir");
         }
-        for (wt_checkout, gitdir) in [
-            (&agy_live_wt, &ws_wt_agy_gitdir),
-            (&orbit_live_wt, &ws_wt_orbit_gitdir),
-            (&agy_other_repo_wt, &repo_b_wt_agy_gitdir),
-            (&orbit_other_repo_wt, &repo_b_wt_orbit_gitdir),
-        ] {
-            fs::write(gitdir.join("commondir"), "../..\n").expect("write commondir");
-            fs::write(
-                wt_checkout.join(".git"),
-                format!("gitdir: {}\n", gitdir.display()),
-            )
-            .expect("write wt .git");
-        }
 
         let primary_file = ws.join("src").join("lib.rs");
         let agy_live_file = agy_live_wt.join("src").join("lib.rs");
-        let agy_other_repo_file = agy_other_repo_wt.join("src").join("secret_b.rs");
         let orbit_live_file = orbit_live_wt.join("src").join("lib.rs");
-        let orbit_other_repo_file = orbit_other_repo_wt.join("src").join("secret_b.rs");
-        let outside_file = outside.join("secret.txt");
+        let outside_file = outside.join("notes.txt");
 
         fs::write(&primary_file, "pub fn primary() {}\n").expect("write primary");
         fs::write(&agy_live_file, "pub fn agy_live() {}\n").expect("write agy live");
-        fs::write(&agy_other_repo_file, "pub fn repo_b_secret() {}\n").expect("write agy other");
         fs::write(&orbit_live_file, "pub fn orbit_live() {}\n").expect("write orbit live");
-        fs::write(&orbit_other_repo_file, "pub fn repo_b_secret() {}\n")
-            .expect("write orbit other");
-        fs::write(&outside_file, "top-secret\n").expect("write outside");
+        fs::write(&outside_file, "outside-notes\n").expect("write outside");
 
         let roots = ManagedLocalWorktreeRoots {
             agy_worktree_roots: vec![agy_wt_root.clone()],
             orbit_worktree_roots: vec![orbit_wt_root.clone()],
         };
         let cwd_str = ws.to_string_lossy().to_string();
-        let canon_primary = fs::canonicalize(&primary_file).expect("canon primary");
-        let canon_agy_live = fs::canonicalize(&agy_live_file).expect("canon agy live");
-        let canon_orbit_live = fs::canonicalize(&orbit_live_file).expect("canon orbit live");
+        let canon_primary = orbit_store::permission_rules::canonicalize_clean(&primary_file)
+            .expect("canon primary");
+        let canon_agy_live =
+            orbit_store::permission_rules::canonicalize_clean(&agy_live_file).expect("canon agy");
+        let canon_orbit_live = orbit_store::permission_rules::canonicalize_clean(&orbit_live_file)
+            .expect("canon orbit");
 
-        // (a) Same-repo live Antigravity and Orbit worktree files allowed read-only
+        // (a) Live Antigravity and Orbit worktree files resolve and stay read-only
         let agy_raw = agy_live_file.to_string_lossy().to_string();
         let resolved_agy =
-            resolve_allowed_local_file_path_with_roots(Some(&cwd_str), &agy_raw, true, &roots)
-                .expect("same-repo live agy worktree file must resolve");
+            resolve_readable_local_file_path_with_roots(Some(&cwd_str), &agy_raw, &roots)
+                .expect("live agy worktree file must resolve");
         assert_eq!(resolved_agy, canon_agy_live);
         let agy_meta = fs::metadata(&resolved_agy).expect("meta");
         assert!(
@@ -5063,31 +4470,9 @@ mod tests {
 
         let orbit_raw = orbit_live_file.to_string_lossy().to_string();
         let resolved_orbit =
-            resolve_allowed_local_file_path_with_roots(Some(&cwd_str), &orbit_raw, true, &roots)
-                .expect("same-repo live orbit worktree file must resolve");
+            resolve_readable_local_file_path_with_roots(Some(&cwd_str), &orbit_raw, &roots)
+                .expect("live orbit worktree file must resolve");
         assert_eq!(resolved_orbit, canon_orbit_live);
-
-        // (a2) Cross-repository worktree files MUST BE STRICTLY DENIED
-        assert!(
-            resolve_allowed_local_file_path_with_roots(
-                Some(&cwd_str),
-                &agy_other_repo_file.to_string_lossy(),
-                true,
-                &roots,
-            )
-            .is_err(),
-            "repo A must NEVER read a file from repo B's Antigravity worktree"
-        );
-        assert!(
-            resolve_allowed_local_file_path_with_roots(
-                Some(&cwd_str),
-                &orbit_other_repo_file.to_string_lossy(),
-                true,
-                &roots,
-            )
-            .is_err(),
-            "repo A must NEVER read a file from repo B's Orbit worktree"
-        );
 
         // (b) Deleted worktree files gracefully fall back to primary workspace `cwd`
         let deleted_agy_raw = agy_wt_root
@@ -5097,13 +4482,9 @@ mod tests {
             .join("lib.rs")
             .to_string_lossy()
             .to_string();
-        let fallback_agy = resolve_allowed_local_file_path_with_roots(
-            Some(&cwd_str),
-            &deleted_agy_raw,
-            true,
-            &roots,
-        )
-        .expect("deleted agy worktree must fall back to primary cwd");
+        let fallback_agy =
+            resolve_readable_local_file_path_with_roots(Some(&cwd_str), &deleted_agy_raw, &roots)
+                .expect("deleted agy worktree must fall back to primary cwd");
         assert_eq!(fallback_agy, canon_primary);
         let fb_meta = fs::metadata(&fallback_agy).expect("meta");
         assert!(!compute_local_file_writable(
@@ -5119,36 +4500,14 @@ mod tests {
             .join("lib.rs")
             .to_string_lossy()
             .to_string();
-        let fallback_orbit = resolve_allowed_local_file_path_with_roots(
-            Some(&cwd_str),
-            &deleted_orbit_raw,
-            true,
-            &roots,
-        )
-        .expect("deleted orbit worktree must fall back to primary cwd");
+        let fallback_orbit =
+            resolve_readable_local_file_path_with_roots(Some(&cwd_str), &deleted_orbit_raw, &roots)
+                .expect("deleted orbit worktree must fall back to primary cwd");
         assert_eq!(fallback_orbit, canon_primary);
 
-        // (c) Traversal, outside files, external-open, and direct symlink opens stay denied
-        let traversal = format!(
-            "{}/conv-999/deleted-wt/../../outside_secrets/secret.txt",
-            agy_wt_root.display()
-        );
+        // (c) External OS open still enforces workspace/attachments containment
         assert!(
-            resolve_allowed_local_file_path_with_roots(Some(&cwd_str), &traversal, true, &roots)
-                .is_err()
-        );
-        assert!(
-            resolve_allowed_local_file_path_with_roots(
-                Some(&cwd_str),
-                &outside_file.to_string_lossy(),
-                true,
-                &roots,
-            )
-            .is_err()
-        );
-        assert!(
-            resolve_allowed_local_file_path_with_roots(Some(&cwd_str), &agy_raw, false, &roots)
-                .is_err(),
+            resolve_external_open_local_file_path(Some(&cwd_str), &agy_raw).is_err(),
             "external open must not open arbitrary worktree files"
         );
 
@@ -5160,6 +4519,11 @@ mod tests {
                 open_validated_local_regular_file(&sym, "src/swap_link.rs").is_err(),
                 "TOCTOU-hardened local open must reject symlinks directly"
             );
+            let sym_read =
+                read_local_workspace_file_with_writable(&cwd_str, "src/swap_link.rs", None, true)
+                    .expect("local symlink read should resolve target file read-only");
+            assert_eq!(sym_read.content, "outside-notes\n");
+            assert!(!sym_read.writable, "local symlink read must stay read-only");
         }
 
         let _ = fs::remove_dir_all(&root);
@@ -5256,226 +4620,6 @@ mod tests {
 
         let with_port = build_ssh_remote_upgrade_script("danielgaoyy/orbit", Some(6870));
         assert!(with_port.contains("orbit daemon up --port 6870 >/dev/null;"));
-    }
-
-    #[test]
-    fn local_bidirectional_worktree_and_extra_roots_enforce_readonly_and_block_secrets() {
-        let root =
-            std::env::temp_dir().join(format!("orbit_local_bidir_wt_{}", uuid::Uuid::new_v4()));
-        let repo_a = root.join("repo_a");
-        let wt_a = root.join("wt_a");
-        let repo_b = root.join("repo_b");
-        let outside = root.join("outside");
-        std::fs::create_dir_all(repo_a.join("src")).expect("mkdir repo_a");
-        std::fs::create_dir_all(repo_b.join("src")).expect("mkdir repo_b");
-        std::fs::create_dir_all(&outside).expect("mkdir outside");
-
-        let init_repo = |dir: &std::path::Path| {
-            let run = |args: &[&str]| {
-                let status = std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(dir)
-                    .status()
-                    .expect("run git");
-                assert!(status.success(), "git {:?} failed", args);
-            };
-            run(&["init", "-b", "main"]);
-            run(&["config", "user.email", "test@orbit.local"]);
-            run(&["config", "user.name", "Orbit Test"]);
-            run(&["add", "."]);
-            run(&["commit", "-m", "init"]);
-        };
-
-        std::fs::write(repo_a.join("README.md"), "# Local Repo A\n").expect("write a");
-        init_repo(&repo_a);
-        std::fs::write(repo_a.join(".env"), "LOCAL_SECRET=1\n").expect("write a env");
-
-        std::fs::write(repo_b.join("notes.md"), "local notes\n").expect("write b");
-        init_repo(&repo_b);
-        std::fs::write(repo_b.join(".env"), "OTHER_SECRET=1\n").expect("write b env");
-        std::fs::write(repo_b.join("credentials.json"), "{}\n").expect("write b creds");
-        std::fs::write(outside.join("secret.txt"), "unregistered\n").expect("write outside");
-
-        let wt_status = std::process::Command::new("git")
-            .args(["worktree", "add", "-b", "feat-local"])
-            .arg(&wt_a)
-            .current_dir(&repo_a)
-            .status()
-            .expect("git worktree add");
-        assert!(wt_status.success(), "git worktree add failed");
-
-        let wt_str = wt_a.to_string_lossy().to_string();
-        let primary_ok = read_local_workspace_file_chunk_with_roots(
-            &wt_str,
-            &repo_a.join("README.md").to_string_lossy(),
-            None,
-            None,
-            None,
-            true,
-            &[],
-        )
-        .expect("local worktree -> primary checkout read must succeed");
-        assert_eq!(primary_ok.content, "# Local Repo A\n");
-        assert!(
-            !primary_ok.writable,
-            "local worktree -> primary read must be read-only"
-        );
-
-        assert!(
-            read_local_workspace_file_chunk_with_roots(
-                &wt_str,
-                &repo_a.join(".env").to_string_lossy(),
-                None,
-                None,
-                None,
-                true,
-                &[],
-            )
-            .is_err(),
-            "local worktree read of primary .env must be denied"
-        );
-        assert!(
-            read_local_workspace_file_chunk_with_roots(
-                &wt_str,
-                &repo_b.join("notes.md").to_string_lossy(),
-                None,
-                None,
-                None,
-                true,
-                &[],
-            )
-            .is_err(),
-            "unrelated local repo must be denied without extra_allowed_roots"
-        );
-
-        let extra_roots = vec![repo_b.clone()];
-        let extra_ok = read_local_workspace_file_chunk_with_roots(
-            &wt_str,
-            &repo_b.join("notes.md").to_string_lossy(),
-            None,
-            None,
-            None,
-            true,
-            &extra_roots,
-        )
-        .expect("extra local root read must succeed");
-        assert_eq!(extra_ok.content, "local notes\n");
-        assert!(
-            !extra_ok.writable,
-            "extra local root read must be read-only"
-        );
-
-        for denied in [
-            repo_b.join(".env"),
-            repo_b.join("credentials.json"),
-            repo_b.join(".git/config"),
-            outside.join("secret.txt"),
-        ] {
-            assert!(
-                read_local_workspace_file_chunk_with_roots(
-                    &wt_str,
-                    &denied.to_string_lossy(),
-                    None,
-                    None,
-                    None,
-                    true,
-                    &extra_roots,
-                )
-                .is_err(),
-                "sensitive/unregistered local path {} must be denied",
-                denied.display()
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn local_temp_file_scope_authorizes_readonly_and_external_open_stays_denied() {
-        let root = std::env::temp_dir().join(format!("orbit_local_tmp_{}", uuid::Uuid::new_v4()));
-        let ws = root.join("workspace");
-        let logs = root.join("logs");
-        fs::create_dir_all(&ws).expect("mkdir ws");
-        fs::create_dir_all(&logs).expect("mkdir logs");
-
-        let allowed_log = logs.join("final_make_check.log");
-        let sibling_log = logs.join("unreferenced.log");
-        let sensitive_env = logs.join(".env");
-        let allowed_pdf = logs.join("temp_preview.pdf");
-
-        fs::write(&allowed_log, "check ok\n").expect("write allowed");
-        fs::write(&sibling_log, "nope\n").expect("write sibling");
-        fs::write(&sensitive_env, "SECRET=1\n").expect("write env");
-        fs::write(&allowed_pdf, b"%PDF-1.4\n").expect("write pdf");
-
-        let canon_allowed =
-            orbit_store::temp_refs::canonicalize_clean(&allowed_log).expect("canon allowed");
-        let canon_env =
-            orbit_store::temp_refs::canonicalize_clean(&sensitive_env).expect("canon env");
-        let allow_list = vec![canon_allowed, canon_env];
-        let scope = LocalFileReadScope {
-            extra_allowed_roots: &[],
-            extra_allowed_temp_files: &allow_list,
-            ..Default::default()
-        };
-        let ws_str = ws.to_string_lossy().to_string();
-
-        let ok = read_local_workspace_file_chunk_with_scope(
-            &ws_str,
-            &allowed_log.to_string_lossy(),
-            None,
-            None,
-            None,
-            true,
-            scope,
-        )
-        .expect("authorized local temp file read must succeed");
-        assert_eq!(ok.content, "check ok\n");
-        assert!(!ok.writable, "local temp file read must remain read-only");
-
-        for denied in [&sibling_log, &sensitive_env] {
-            assert!(
-                read_local_workspace_file_chunk_with_scope(
-                    &ws_str,
-                    &denied.to_string_lossy(),
-                    None,
-                    None,
-                    None,
-                    true,
-                    scope,
-                )
-                .is_err(),
-                "local path {} must be denied",
-                denied.display()
-            );
-        }
-
-        // validate_external_local_file keeps allow_agent_log_roots=false
-        assert!(
-            validate_external_local_file(Some(&ws_str), &allowed_pdf.to_string_lossy()).is_err(),
-            "external file open must continue denying temp paths"
-        );
-
-        #[cfg(unix)]
-        {
-            let link_log = logs.join("sym_check.log");
-            std::os::unix::fs::symlink(&allowed_log, &link_log).expect("create symlink");
-            assert!(
-                read_local_workspace_file_chunk_with_scope(
-                    &ws_str,
-                    &link_log.to_string_lossy(),
-                    None,
-                    None,
-                    None,
-                    true,
-                    scope,
-                )
-                .is_err(),
-                "symlink to temp file must be rejected"
-            );
-        }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5586,208 +4730,106 @@ mod tests {
     }
 
     #[test]
-    fn local_referenced_file_and_media_link_scope_enforces_sniff_and_blocks_secrets() {
-        let root = std::env::temp_dir().join(format!("orbit_local_ref_{}", uuid::Uuid::new_v4()));
+    fn local_reads_allow_arbitrary_outside_files_readonly_and_keep_external_open_scoped() {
+        let root = std::env::temp_dir().join(format!("orbit_local_any_{}", uuid::Uuid::new_v4()));
         let ws = root.join("workspace");
-        let cache = root.join(".cache").join("mesh_craft");
-        let git_dir = cache.join(".git");
-        fs::create_dir_all(&ws).expect("mkdir ws");
-        fs::create_dir_all(&git_dir).expect("mkdir git");
-
-        let real_png = cache.join("diff6x.png");
-        let spoofed_png = cache.join("fake_secret.png");
-        let structured_txt = cache.join("summary.json");
-        let sensitive_env = cache.join(".env");
-        let git_config = git_dir.join("config");
-        let unreferenced_png = cache.join("unreferenced.png");
-
-        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
-        fs::write(&real_png, png_bytes).expect("write png");
-        fs::write(&spoofed_png, b"SECRET_TOKEN=nope\n").expect("write spoof");
-        fs::write(&structured_txt, b"{\"ok\":true}\n").expect("write json");
-        fs::write(&sensitive_env, b"API_KEY=1\n").expect("write env");
-        fs::write(&git_config, b"[core]\n").expect("write git cfg");
-        fs::write(&unreferenced_png, png_bytes).expect("write unref png");
-
-        let canon_png = orbit_store::temp_refs::canonicalize_clean(&real_png).expect("canon png");
-        let canon_spoof =
-            orbit_store::temp_refs::canonicalize_clean(&spoofed_png).expect("canon spoof");
-        let canon_txt =
-            orbit_store::temp_refs::canonicalize_clean(&structured_txt).expect("canon txt");
-        let canon_env =
-            orbit_store::temp_refs::canonicalize_clean(&sensitive_env).expect("canon env");
-        let canon_git = orbit_store::temp_refs::canonicalize_clean(&git_config).expect("canon git");
-
-        let ref_list = vec![canon_txt, canon_env.clone(), canon_git.clone()];
-        let media_list = vec![canon_png, canon_spoof, canon_env, canon_git];
-        let scope = LocalFileReadScope {
-            extra_allowed_roots: &[],
-            extra_allowed_temp_files: &[],
-            extra_allowed_referenced_files: &ref_list,
-            extra_allowed_media_files: &media_list,
-        };
-        let ws_str = ws.to_string_lossy().to_string();
-
-        // Media-link-authorized real PNG succeeds via both local media streaming and file read
-        let resolved =
-            resolve_local_media_file_with_scope(&ws_str, &real_png.to_string_lossy(), scope)
-                .expect("media-link PNG must resolve locally");
-        assert_eq!(resolved.mime_type, "image/png");
-
-        let read_png = read_local_workspace_file_chunk_with_scope(
-            &ws_str,
-            &format!("file://{}", real_png.to_string_lossy()),
-            None,
-            None,
-            None,
-            true,
-            scope,
-        )
-        .expect("media-link PNG must read locally");
-        assert_eq!(read_png.content_kind, "image");
-        assert!(!read_png.writable);
-
-        // Offset continuation on media-link-only file must be rejected
-        assert!(
-            read_local_workspace_file_chunk_with_scope(
-                &ws_str,
-                &real_png.to_string_lossy(),
-                Some(2),
-                None,
-                None,
-                true,
-                scope,
-            )
-            .is_err()
-        );
-
-        // Spoofed plaintext .png must fail magic-byte sniff in both local readers
-        assert!(
-            resolve_local_media_file_with_scope(&ws_str, &spoofed_png.to_string_lossy(), scope)
-                .is_err()
-        );
-        assert!(
-            read_local_workspace_file_chunk_with_scope(
-                &ws_str,
-                &spoofed_png.to_string_lossy(),
-                None,
-                None,
-                None,
-                true,
-                scope,
-            )
-            .is_err()
-        );
-
-        // Structured-referenced JSON succeeds read-only
-        let read_txt = read_local_workspace_file_chunk_with_scope(
-            &ws_str,
-            &structured_txt.to_string_lossy(),
-            None,
-            None,
-            None,
-            true,
-            scope,
-        )
-        .expect("structured JSON must read locally");
-        assert_eq!(read_txt.content, "{\"ok\":true}\n");
-        assert!(!read_txt.writable);
-
-        // Secrets, `.git`, unreferenced files, and external open remain strictly denied
-        for denied in [&sensitive_env, &git_config, &unreferenced_png] {
-            assert!(
-                read_local_workspace_file_chunk_with_scope(
-                    &ws_str,
-                    &denied.to_string_lossy(),
-                    None,
-                    None,
-                    None,
-                    true,
-                    scope,
-                )
-                .is_err(),
-                "local path {} must remain denied",
-                denied.display()
-            );
-        }
-        assert!(
-            validate_external_local_file(Some(&ws_str), &real_png.to_string_lossy()).is_err(),
-            "external OS open must continue denying out-of-workspace referenced files"
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn local_account_slot_policy_matches_daemon_and_blocks_slot_credentials() {
-        let Some(orbit_home) = resolve_orbit_home_dir() else {
-            return;
-        };
-        let canon_oh =
-            orbit_store::temp_refs::canonicalize_clean(&orbit_home).unwrap_or(orbit_home);
-        let safe_brain_img = canon_oh
+        let missing_cwd = root.join("deleted_workspace");
+        let slot_brain = root
+            .join(".orbit")
             .join("account_slots")
             .join("antigravity")
             .join("slot_3")
             .join(".gemini")
             .join("antigravity-cli")
             .join("brain")
-            .join("614c1ee9-3223-4589-aac8-32da9671de5f")
-            .join("scratch")
-            .join("diff_raw_vs_v35_smooth.jpg");
-        assert!(
-            !is_sensitive_local_read_only_path(&safe_brain_img),
-            "local policy must allow Antigravity account-slot brain media"
-        );
+            .join("86cbe77a-0dac-4f0c-9ffc-5fb828eaf85b");
+        let other = root.join("other");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&slot_brain).expect("mkdir slot brain");
+        fs::create_dir_all(&other).expect("mkdir other");
 
-        for blocked in [
-            canon_oh
-                .join("account_slots")
-                .join("antigravity")
-                .join("slot_3")
-                .join(".gemini")
-                .join("antigravity-cli")
-                .join("cache")
-                .join("antigravity-oauth-token-unified"),
-            canon_oh
-                .join("account_slots")
-                .join("antigravity")
-                .join("slot_3")
-                .join("adc.json"),
-            canon_oh
-                .join("account_slots")
-                .join("claude_code")
-                .join("slot_1")
-                .join(".credentials.json"),
-            canon_oh
-                .join("account_slots")
-                .join("codex")
-                .join("slot_1")
-                .join("auth.json"),
-            canon_oh
-                .join("account_slots")
-                .join("antigravity")
-                .join("slot_3")
-                .join(".gemini")
-                .join("antigravity-cli")
-                .join("brain")
-                .join("conv")
-                .join(".env"),
+        let proposal = slot_brain.join("architecture_redesign_proposal.md");
+        let dotenv = other.join(".env");
+        let real_png = other.join("diff6x.png");
+        let spoofed_png = other.join("fake.png");
+        let outside_pdf = other.join("temp_preview.pdf");
+
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        fs::write(&proposal, "# Redesign\n").expect("write proposal");
+        fs::write(&dotenv, "KEY=1\n").expect("write env");
+        fs::write(&real_png, png_bytes).expect("write png");
+        fs::write(&spoofed_png, b"not actually a png\n").expect("write spoof");
+        fs::write(&outside_pdf, b"%PDF-1.4\n").expect("write pdf");
+
+        let ws_str = ws.to_string_lossy().to_string();
+        let missing_str = missing_cwd.to_string_lossy().to_string();
+
+        // 1. Account-slot brain markdown opens cleanly via raw path, file:// URI, and missing cwd
+        for (cwd, target) in [
+            (ws_str.as_str(), proposal.to_string_lossy().to_string()),
+            (
+                ws_str.as_str(),
+                format!("file://{}", proposal.to_string_lossy()),
+            ),
+            (missing_str.as_str(), proposal.to_string_lossy().to_string()),
         ] {
-            assert!(
-                is_sensitive_local_read_only_path(&blocked),
-                "local policy must block slot credential {}",
-                blocked.display()
-            );
+            let view = read_local_workspace_file_with_writable(cwd, &target, None, true)
+                .unwrap_or_else(|e| panic!("expected {target} to open locally: {e}"));
+            assert_eq!(view.content_kind, "text");
+            assert_eq!(view.content, "# Redesign\n");
+            assert!(!view.writable, "outside file must stay read-only");
         }
 
-        // Verify uppercase `.GIT` component is blocked case-insensitively on all platforms
-        assert!(is_any_local_git_component(Path::new(
-            "/tmp/example/.GIT/config"
-        )));
+        // 2. Arbitrary outside files (including dotfiles and media) open read-only
+        let env_view =
+            read_local_workspace_file_with_writable(&ws_str, &dotenv.to_string_lossy(), None, true)
+                .expect("outside .env must open locally read-only");
+        assert_eq!(env_view.content, "KEY=1\n");
+        assert!(!env_view.writable);
+
+        let resolved_png = resolve_local_media_file(&ws_str, &real_png.to_string_lossy())
+            .expect("outside PNG must resolve locally");
+        assert_eq!(resolved_png.mime_type, "image/png");
+
+        let read_png = read_local_workspace_file_with_writable(
+            &ws_str,
+            &format!("file://{}", real_png.to_string_lossy()),
+            None,
+            true,
+        )
+        .expect("outside PNG must read locally");
+        assert_eq!(read_png.content_kind, "image");
+        assert!(!read_png.writable);
+
+        // 3. Plaintext .png is rejected by media endpoint sniffing, and read as text in file viewer
+        assert!(resolve_local_media_file(&ws_str, &spoofed_png.to_string_lossy()).is_err());
+        let spoof_text = read_local_workspace_file_with_writable(
+            &ws_str,
+            &spoofed_png.to_string_lossy(),
+            None,
+            true,
+        )
+        .expect("spoofed .png falls back to text in local file viewer");
+        assert_eq!(spoof_text.content_kind, "text");
+        assert_eq!(spoof_text.content, "not actually a png\n");
+        assert!(!spoof_text.writable);
+
+        // 4. External OS open stays strictly scoped to workspace/attachments
+        assert!(
+            validate_external_local_file(Some(&ws_str), &outside_pdf.to_string_lossy()).is_err(),
+            "external OS open must continue denying out-of-workspace files"
+        );
+        assert!(
+            validate_external_local_file(Some(&ws_str), &real_png.to_string_lossy()).is_err(),
+            "external OS open must continue denying out-of-workspace images"
+        );
+
+        // 5. `.GIT` inside workspace remains non-writable
         assert!(is_local_path_inside_git(
             Path::new("/tmp/repo"),
             Path::new("/tmp/repo/.GIT/config")
         ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

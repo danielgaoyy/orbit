@@ -361,7 +361,7 @@ async fn handle_single_request(
             .await;
         }
         let resolved = core
-            .resolve_local_media_file_async(&ticket.host_id, &ticket.cwd, &ticket.path)
+            .resolve_local_media_file_async(&ticket.cwd, &ticket.path)
             .await;
         match resolved {
             Ok(local) => {
@@ -383,9 +383,8 @@ async fn handle_single_request(
             }
             Err(_) => {
                 // Fall through to the connected local daemon (`ReadMediaPreview` /
-                // `ReadMediaRange`) so daemon-only scopes (`--home` account slots,
-                // persisted `artifact_revisions`, and `/btw` side-question media links)
-                // achieve full parity with remote hosts and `read_workspace_file`.
+                // `ReadMediaRange`) so worktree fallback under a custom daemon `--home`
+                // still works transparently.
             }
         }
     }

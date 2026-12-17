@@ -22128,150 +22128,54 @@ fn resolve_registered_local_cwd_for_external_open_handles_tilde_and_registered_r
 }
 
 #[test]
-fn local_host_read_workspace_file_authorizes_agent_referenced_temp_files_across_memory_and_replica()
-{
+fn local_host_read_workspace_file_reads_arbitrary_host_files_read_only() {
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
     let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
     let offer_local = PairingOffer {
         host_id: "host_local_tmp_test".into(),
         hostname: "macbook".into(),
         label: None,
-        daemon_pubkey_b64: kp.public_key_b64.clone(),
+        daemon_pubkey_b64: kp.public_key_b64,
         direct_endpoints: Vec::new(),
         relay_url: None,
         pairing_secret: "sec".into(),
     };
     core.pair_host(&offer_local.to_qr_uri().expect("uri"))
         .expect("pair local");
-    let offer_other = PairingOffer {
-        host_id: "host_other_tmp_test".into(),
-        hostname: "devbox".into(),
-        label: None,
-        daemon_pubkey_b64: kp.public_key_b64,
-        direct_endpoints: Vec::new(),
-        relay_url: None,
-        pairing_secret: "sec2".into(),
-    };
-    core.pair_host(&offer_other.to_qr_uri().expect("uri"))
-        .expect("pair other");
 
     let root = std::env::temp_dir().join(format!("orbit_app_tmp_{}", uuid::Uuid::new_v4()));
     let ws = root.join("workspace");
     let logs = root.join("logs");
+    let slot_brain = root
+        .join("account_slots")
+        .join("antigravity")
+        .join("slot_3")
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join("conv-1");
     std::fs::create_dir_all(&ws).expect("mkdir ws");
     std::fs::create_dir_all(&logs).expect("mkdir logs");
+    std::fs::create_dir_all(&slot_brain).expect("mkdir slot brain");
 
-    let mem_log = logs.join("mem_check.log");
-    let subagent_log = logs.join("subagent_check.log");
-    let replica_log = logs.join("replica_check.log");
-    let other_host_log = logs.join("other_host.log");
     let unreferenced_log = logs.join("unreferenced.log");
+    let slot_doc = slot_brain.join("architecture_redesign_proposal.md");
+    let missing_file = logs.join("does_not_exist.txt");
 
-    std::fs::write(&mem_log, "mem ok\n").expect("write mem");
-    std::fs::write(&subagent_log, "sub ok\n").expect("write sub");
-    std::fs::write(&replica_log, "replica ok\n").expect("write replica");
-    std::fs::write(&other_host_log, "other host ok\n").expect("write other host");
-    std::fs::write(&unreferenced_log, "denied\n").expect("write unref");
+    std::fs::write(&unreferenced_log, "unreferenced ok\n").expect("write unref");
+    std::fs::write(&slot_doc, "# Proposal\n").expect("write slot doc");
 
-    let now = Utc::now();
     {
         let mut hosts = core.hosts.write().expect("hosts");
         let h = hosts.get_mut("host_local_tmp_test").expect("local host");
         h.is_local = true;
-
-        let mut mem_tl = CachedTimeline::default();
-        mem_tl.push(TimelineEvent {
-            seq: 1,
-            epoch: 1,
-            agent_id: "ag_mem".into(),
-            turn_id: None,
-            timestamp: now,
-            payload: TimelinePayload::ToolCall {
-                call_id: "call_mem".into(),
-                status: ToolCallStatus::Completed,
-                detail: ToolCallDetail::FileRead {
-                    path: mem_log.to_string_lossy().to_string(),
-                    start_line: None,
-                    end_line: None,
-                },
-                background_task: None,
-            },
-        });
-        h.timelines.insert("ag_mem".into(), mem_tl);
-
-        h.provider_subagent_timelines.insert(
-            ("ag_mem".into(), "sub_1".into()),
-            vec![ProviderSubagentEvent {
-                seq: 1,
-                parent_agent_id: "ag_mem".into(),
-                subagent_id: "sub_1".into(),
-                timestamp: now,
-                payload: TimelinePayload::ToolCall {
-                    call_id: "call_sub".into(),
-                    status: ToolCallStatus::Completed,
-                    detail: ToolCallDetail::FileRead {
-                        path: subagent_log.to_string_lossy().to_string(),
-                        start_line: None,
-                        end_line: None,
-                    },
-                    background_task: None,
-                },
-            }],
-        );
     }
-
-    // Populate client_replica_events for replica_log (host_local_tmp_test) and other_host_log (host_other_tmp_test)
-    core.store
-        .upsert_replica_timeline_event_for_host(
-            "host_local_tmp_test",
-            &TimelineEvent {
-                seq: 10,
-                epoch: 1,
-                agent_id: "ag_old".into(),
-                turn_id: None,
-                timestamp: now,
-                payload: TimelinePayload::ToolCall {
-                    call_id: "call_replica".into(),
-                    status: ToolCallStatus::Completed,
-                    detail: ToolCallDetail::FileRead {
-                        path: replica_log.to_string_lossy().to_string(),
-                        start_line: None,
-                        end_line: None,
-                    },
-                    background_task: None,
-                },
-            },
-        )
-        .expect("insert replica event");
-    core.store
-        .upsert_replica_timeline_event_for_host(
-            "host_other_tmp_test",
-            &TimelineEvent {
-                seq: 1,
-                epoch: 1,
-                agent_id: "ag_other".into(),
-                turn_id: None,
-                timestamp: now,
-                payload: TimelinePayload::ToolCall {
-                    call_id: "call_other".into(),
-                    status: ToolCallStatus::Completed,
-                    detail: ToolCallDetail::FileRead {
-                        path: other_host_log.to_string_lossy().to_string(),
-                        start_line: None,
-                        end_line: None,
-                    },
-                    background_task: None,
-                },
-            },
-        )
-        .expect("insert other host replica event");
 
     let ws_str = ws.to_string_lossy().to_string();
     core.runtime.block_on(async {
         for (path, expected_content) in [
-            (&mem_log, "mem ok\n"),
-            (&subagent_log, "sub ok\n"),
-            (&replica_log, "replica ok\n"),
+            (&unreferenced_log, "unreferenced ok\n"),
+            (&slot_doc, "# Proposal\n"),
         ] {
             let view = core
                 .read_workspace_file_on_host(
@@ -22282,22 +22186,33 @@ fn local_host_read_workspace_file_authorizes_agent_referenced_temp_files_across_
                 .await
                 .unwrap_or_else(|e| panic!("expected {} to succeed: {e}", path.display()));
             assert_eq!(view.content, expected_content);
-            assert!(!view.writable, "temp file view must remain read-only");
-        }
-
-        for denied in [&unreferenced_log, &other_host_log] {
             assert!(
-                core.read_workspace_file_on_host(
-                    "host_local_tmp_test",
-                    &ws_str,
-                    &denied.to_string_lossy(),
-                )
-                .await
-                .is_err(),
-                "expected {} to remain denied",
-                denied.display()
+                !view.writable,
+                "out-of-workspace file view must remain read-only"
             );
         }
+
+        // Reading a directory or nonexistent path still fails cleanly.
+        assert!(
+            core.read_workspace_file_on_host(
+                "host_local_tmp_test",
+                &ws_str,
+                &logs.to_string_lossy(),
+            )
+            .await
+            .is_err(),
+            "directory must not be readable as a regular file"
+        );
+        assert!(
+            core.read_workspace_file_on_host(
+                "host_local_tmp_test",
+                &ws_str,
+                &missing_file.to_string_lossy(),
+            )
+            .await
+            .is_err(),
+            "missing file must return an error"
+        );
     });
 
     let _ = std::fs::remove_dir_all(&root);

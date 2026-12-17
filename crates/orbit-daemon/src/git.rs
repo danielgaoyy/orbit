@@ -602,12 +602,6 @@ impl ManagedWorktreeRoots {
             orbit_worktree_roots,
         }
     }
-
-    fn all_roots(&self) -> impl Iterator<Item = &PathBuf> {
-        self.agy_worktree_roots
-            .iter()
-            .chain(self.orbit_worktree_roots.iter())
-    }
 }
 
 fn canonicalize_existing_prefix_sync(path: &Path) -> Option<PathBuf> {
@@ -698,186 +692,6 @@ fn extract_deleted_worktree_relative_path(
         }
     }
     None
-}
-
-fn resolve_git_common_dir(start: &Path, stop_root: Option<&Path>) -> Option<PathBuf> {
-    let mut cur = if start.is_dir() {
-        start
-    } else {
-        start.parent()?
-    };
-    loop {
-        if let Some(bound) = stop_root
-            && (cur == bound || !cur.starts_with(bound))
-        {
-            return None;
-        }
-        let dot_git = cur.join(".git");
-        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
-            if meta.is_dir() {
-                return crate::platform::canonicalize_clean(&dot_git).ok();
-            }
-            if meta.is_file() {
-                let raw = std::fs::read_to_string(&dot_git).ok()?;
-                let first_line = raw.lines().next()?.trim();
-                let gitdir_raw = first_line
-                    .strip_prefix("gitdir:")
-                    .or_else(|| first_line.strip_prefix("GITDIR:"))?
-                    .trim();
-                if gitdir_raw.is_empty() {
-                    return None;
-                }
-                let gitdir_path = {
-                    let p = Path::new(gitdir_raw);
-                    if p.is_absolute() {
-                        p.to_path_buf()
-                    } else {
-                        cur.join(p)
-                    }
-                };
-                let canon_gitdir = crate::platform::canonicalize_clean(&gitdir_path).ok()?;
-                let commondir_file = canon_gitdir.join("commondir");
-                if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
-                    let common_trim = common_raw.trim();
-                    if !common_trim.is_empty() {
-                        let common_path = {
-                            let p = Path::new(common_trim);
-                            if p.is_absolute() {
-                                p.to_path_buf()
-                            } else {
-                                canon_gitdir.join(p)
-                            }
-                        };
-                        return crate::platform::canonicalize_clean(&common_path).ok();
-                    }
-                }
-                return Some(canon_gitdir);
-            }
-        }
-        cur = cur.parent()?;
-    }
-}
-
-fn resolve_orbit_home_candidates(
-    home: Option<&Path>,
-    extra_attachments_dir: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut out = Vec::with_capacity(2);
-    let env_or_default = std::env::var_os("ORBIT_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| home.map(|h| h.join(".orbit")))
-        .map(|oh| crate::platform::canonicalize_clean(&oh).unwrap_or(oh));
-    if let Some(oh) = env_or_default {
-        out.push(oh);
-    }
-    if let Some(att_dir) = extra_attachments_dir
-        && att_dir
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("attachments"))
-        && let Some(parent) = att_dir.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let canon_parent =
-            crate::platform::canonicalize_clean(parent).unwrap_or_else(|_| parent.to_path_buf());
-        if !out.contains(&canon_parent) {
-            out.push(canon_parent);
-        }
-    }
-    out
-}
-
-/// Block read-only access outside the active workspace to OS/cloud/Orbit credential stores,
-/// `.env` secrets, and private keys, while permitting files strictly inside `$ORBIT_HOME/worktrees`,
-/// `$ORBIT_HOME/attachments`, or an isolated account slot's non-credential artifact/brain/plan dir.
-fn is_sensitive_read_only_path(
-    canonical: &Path,
-    home: Option<&Path>,
-    extra_attachments_dir: Option<&Path>,
-) -> bool {
-    let canon_home =
-        home.map(|h| crate::platform::canonicalize_clean(h).unwrap_or_else(|_| h.to_path_buf()));
-    let orbit_homes = resolve_orbit_home_candidates(home, extra_attachments_dir);
-    let orbit_home_refs: Vec<&Path> = orbit_homes.iter().map(PathBuf::as_path).collect();
-    orbit_store::temp_refs::is_sensitive_read_only_path_with(
-        canonical,
-        canon_home.as_deref(),
-        &orbit_home_refs,
-        cfg!(windows),
-    )
-}
-
-#[cfg(test)]
-fn is_sensitive_read_only_path_with(
-    canonical: &Path,
-    home: Option<&Path>,
-    orbit_home: Option<&Path>,
-    case_insensitive: bool,
-) -> bool {
-    let orbit_homes: Vec<&Path> = orbit_home.into_iter().collect();
-    orbit_store::temp_refs::is_sensitive_read_only_path_with(
-        canonical,
-        home,
-        &orbit_homes,
-        case_insensitive,
-    )
-}
-
-/// Verify that `canonical_target` belongs to the exact same Git repository (identical
-/// canonicalized Git common dir) as `canonical_cwd`:
-/// - Primary workspace / worktree -> managed Orbit or Antigravity worktree of the same repo
-/// - Managed or linked worktree -> primary checkout or sibling worktree of the same repo
-///
-/// Never permits reading `.git` internals, nested submodules, or other repositories' worktrees.
-fn is_same_repo_worktree_file(
-    canonical_cwd: &Path,
-    canonical_target: &Path,
-    worktree_roots: &ManagedWorktreeRoots,
-    home: Option<&Path>,
-    extra_attachments_dir: Option<&Path>,
-) -> bool {
-    let Ok(raw_canon_cwd) = crate::platform::canonicalize_clean(canonical_cwd) else {
-        return false;
-    };
-    let Ok(raw_canon_target) = crate::platform::canonicalize_clean(canonical_target) else {
-        return false;
-    };
-    if is_sensitive_read_only_path(&raw_canon_target, home, extra_attachments_dir) {
-        return false;
-    }
-    let Some(cwd_common) = resolve_git_common_dir(&raw_canon_cwd, None) else {
-        return false;
-    };
-    if raw_canon_target.starts_with(&cwd_common)
-        || is_path_inside_git(&raw_canon_target, &raw_canon_target)
-    {
-        return false;
-    }
-    for wt_root in worktree_roots.all_roots() {
-        let Ok(canon_wt_root) = crate::platform::canonicalize_clean(wt_root) else {
-            continue;
-        };
-        if !raw_canon_target.starts_with(&canon_wt_root) {
-            continue;
-        }
-        if let Some(target_common) = resolve_git_common_dir(&raw_canon_target, Some(&canon_wt_root))
-            && target_common == cwd_common
-        {
-            return true;
-        }
-    }
-    // Bidirectional: allow worktree sessions to read files in the same repo's primary checkout
-    // or another linked worktree sharing the exact same canonical `.git` common dir.
-    let is_primary_checkout_target = cwd_common
-        .parent()
-        .is_some_and(|primary_root| raw_canon_target.starts_with(primary_root));
-    if (is_primary_checkout_target || raw_canon_cwd != raw_canon_target)
-        && let Some(target_common) = resolve_git_common_dir(&raw_canon_target, None)
-        && target_common == cwd_common
-    {
-        return true;
-    }
-    false
 }
 
 #[cfg(unix)]
@@ -986,450 +800,20 @@ pub(crate) async fn open_validated_regular_file_async(
     Ok((file, fmeta))
 }
 
-fn managed_attachment_roots(
-    home: Option<&Path>,
-    extra_attachments_dir: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(extra) = extra_attachments_dir {
-        roots.push(extra.to_path_buf());
-    }
-    for oh in resolve_orbit_home_candidates(home, extra_attachments_dir) {
-        let att = oh.join("attachments");
-        if !roots.contains(&att) {
-            roots.push(att);
-        }
-    }
-    roots
-}
-
-fn managed_agent_artifact_roots(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(h) = home {
-        roots.push(h.join(".gemini").join("antigravity-cli").join("brain"));
-        roots.push(h.join(".gemini").join("antigravity").join("brain"));
-        roots.push(h.join(".claude").join("projects"));
-        roots.push(h.join(".claude").join("plans"));
-    }
-    roots.push(std::env::temp_dir().join("claude"));
-    let tmp_claude = PathBuf::from("/tmp/claude");
-    if !roots.contains(&tmp_claude) {
-        roots.push(tmp_claude);
-    }
-    roots
-}
-
-async fn resolve_managed_artifact_access_for_canonical(
-    canonical: &Path,
-    home: Option<&Path>,
-    extra_attachments_dir: Option<&Path>,
-) -> Option<ResolvedFileAccess> {
-    for root in managed_attachment_roots(home, extra_attachments_dir) {
-        if let Ok(canon_root) = crate::platform::canonicalize_clean_async(&root).await
-            && canonical.starts_with(&canon_root)
-        {
-            return Some(ResolvedFileAccess::standard(canonical.to_path_buf()));
-        }
-    }
-
-    let is_secret_or_git = is_any_git_component(canonical)
-        || canonical
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| {
-                orbit_store::temp_refs::is_sensitive_secret_filename(&name.to_ascii_lowercase())
-            });
-    if is_secret_or_git {
-        return None;
-    }
-
-    for root in managed_agent_artifact_roots(home) {
-        if let Ok(canon_root) = crate::platform::canonicalize_clean_async(&root).await
-            && canonical.starts_with(&canon_root)
-        {
-            return Some(ResolvedFileAccess::standard(canonical.to_path_buf()));
-        }
-    }
-
-    let orbit_homes = resolve_orbit_home_candidates(home, extra_attachments_dir);
-    let orbit_home_refs: Vec<&Path> = orbit_homes.iter().map(PathBuf::as_path).collect();
-    if orbit_store::temp_refs::is_safe_account_slot_artifact_path_with(
-        canonical,
-        &orbit_home_refs,
-        cfg!(windows),
-    ) {
-        return Some(ResolvedFileAccess::referenced_file(canonical.to_path_buf()));
-    }
-
-    None
-}
-
-/// Resolve a path that points directly into an explicitly allowed read-only agent artifact/log
-/// root (such as `$ORBIT_HOME/attachments`, default or account-slot Antigravity `brain/`, or
-/// Claude Code `projects/` / `plans/` outputs) even when `cwd` is `"~"` or outside that root.
-/// Managed worktrees are NOT included here; they are strictly scoped to the same Git repository as
-/// `cwd` in [`resolve_contained_file_access_with_roots`].
-async fn resolve_managed_artifact_file_if_allowed(
-    trimmed: &str,
-    allow_managed_artifacts: bool,
-    home: Option<&Path>,
-    extra_attachments_dir: Option<&Path>,
-) -> Option<ResolvedFileAccess> {
-    if !allow_managed_artifacts {
-        return None;
-    }
-    let candidate = if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix(r"~\"))
-    {
-        home?.join(rest)
-    } else {
-        let p = Path::new(trimmed);
-        if !p.is_absolute() {
-            return None;
-        }
-        p.to_path_buf()
-    };
-
-    let canonical = crate::platform::canonicalize_clean_async(&candidate)
-        .await
-        .ok()?;
-    let access =
-        resolve_managed_artifact_access_for_canonical(&canonical, home, extra_attachments_dir)
-            .await?;
-    if access.require_current_user_owner {
-        let lmeta = tokio::fs::symlink_metadata(&candidate).await.ok()?;
-        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-            return None;
-        }
-    }
-    Some(access)
-}
-
-async fn resolve_registered_root_file_if_allowed(
-    trimmed: &str,
-    allow_managed_artifacts: bool,
-    extra_allowed_roots: &[PathBuf],
-    home: Option<&Path>,
-    extra_attachments_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    if !allow_managed_artifacts || extra_allowed_roots.is_empty() {
-        return None;
-    }
-    let candidate = if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix(r"~\"))
-    {
-        home?.join(rest)
-    } else {
-        let p = Path::new(trimmed);
-        if !p.is_absolute() {
-            return None;
-        }
-        p.to_path_buf()
-    };
-    if candidate
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    let canonical = crate::platform::canonicalize_clean_async(&candidate)
-        .await
-        .ok()?;
-    if is_sensitive_read_only_path(&canonical, home, extra_attachments_dir) {
-        return None;
-    }
-    let canon_home =
-        home.map(|h| crate::platform::canonicalize_clean(h).unwrap_or_else(|_| h.to_path_buf()));
-    let orbit_homes = resolve_orbit_home_candidates(home, extra_attachments_dir);
-    for root in extra_allowed_roots {
-        let Ok(canon_root) = crate::platform::canonicalize_clean_async(root).await else {
-            continue;
-        };
-        if crate::platform::is_filesystem_root_path(&canon_root)
-            || canon_home.as_ref().is_some_and(|ch| canon_root == *ch)
-            || orbit_homes.contains(&canon_root)
-        {
-            continue;
-        }
-        if canonical.starts_with(&canon_root) && !is_path_inside_git(&canon_root, &canonical) {
-            return Some(canonical);
-        }
-    }
-    None
-}
-
-/// Additional read-only authorization scopes permitted when resolving workspace file reads.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct WorkspaceFileReadScope<'a> {
-    pub extra_attachments_dir: Option<&'a Path>,
-    pub extra_allowed_roots: &'a [PathBuf],
-    /// Exact canonicalized system-temp regular files authorized read-only because an agent
-    /// session on this host explicitly referenced them in structured timeline metadata.
-    pub extra_allowed_temp_files: &'a [PathBuf],
-    /// Exact canonicalized regular files (owned by the current user, excluding sensitive
-    /// directories/files and `.git` internals) authorized read-only because an agent session
-    /// on this host explicitly referenced them in structured timeline metadata.
-    pub extra_allowed_referenced_files: &'a [PathBuf],
-    /// Exact canonicalized regular media files authorized read-only ONLY after 4 KiB
-    /// magic-byte sniffing confirms viewer-safe media, because an agent message linked them.
-    pub extra_allowed_media_files: &'a [PathBuf],
-}
-
-fn is_any_git_component(path: &Path) -> bool {
-    path.components().any(|c| match c {
-        Component::Normal(part) => part.to_string_lossy().eq_ignore_ascii_case(".git"),
-        _ => false,
-    })
-}
-
-async fn resolve_allowed_temp_file_if_authorized(
-    trimmed: &str,
-    allow_managed_artifacts: bool,
-    extra_allowed_temp_files: &[PathBuf],
-    home: Option<&Path>,
-    extra_attachments_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    if !allow_managed_artifacts || extra_allowed_temp_files.is_empty() {
-        return None;
-    }
-    let candidate = Path::new(trimmed);
-    if !candidate.is_absolute()
-        || candidate
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    let lmeta_cand = tokio::fs::symlink_metadata(candidate).await.ok()?;
-    if lmeta_cand.file_type().is_symlink() || !lmeta_cand.is_file() {
-        return None;
-    }
-    let canonical = crate::platform::canonicalize_clean_async(candidate)
-        .await
-        .ok()?;
-    if !orbit_store::temp_refs::is_path_strictly_inside_system_temp(&canonical) {
-        return None;
-    }
-    if is_sensitive_read_only_path(&canonical, home, extra_attachments_dir)
-        || is_any_git_component(&canonical)
-    {
-        return None;
-    }
-    let lmeta_canon = tokio::fs::symlink_metadata(&canonical).await.ok()?;
-    if lmeta_canon.file_type().is_symlink() || !lmeta_canon.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    if !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&lmeta_canon) {
-        return None;
-    }
-    extra_allowed_temp_files
-        .iter()
-        .any(|allowed| allowed == &canonical)
-        .then_some(canonical)
-}
-
-async fn resolve_allowed_referenced_file_if_authorized(
-    trimmed: &str,
-    allow_managed_artifacts: bool,
-    allowed_files: &[PathBuf],
-    home: Option<&Path>,
-    extra_attachments_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    if !allow_managed_artifacts || allowed_files.is_empty() {
-        return None;
-    }
-    let candidate = if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix(r"~\"))
-    {
-        home?.join(rest)
-    } else {
-        let p = Path::new(trimmed);
-        if !p.is_absolute() {
-            return None;
-        }
-        p.to_path_buf()
-    };
-    if candidate
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    let lmeta_cand = tokio::fs::symlink_metadata(&candidate).await.ok()?;
-    if lmeta_cand.file_type().is_symlink() || !lmeta_cand.is_file() {
-        return None;
-    }
-    let canonical = crate::platform::canonicalize_clean_async(&candidate)
-        .await
-        .ok()?;
-    if is_sensitive_read_only_path(&canonical, home, extra_attachments_dir)
-        || is_any_git_component(&canonical)
-    {
-        return None;
-    }
-    let lmeta_canon = tokio::fs::symlink_metadata(&canonical).await.ok()?;
-    if lmeta_canon.file_type().is_symlink() || !lmeta_canon.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    if !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&lmeta_canon) {
-        return None;
-    }
-    allowed_files
-        .iter()
-        .any(|allowed| allowed == &canonical)
-        .then_some(canonical)
-}
-
-struct ResolvedFileAccess {
-    canonical: PathBuf,
-    require_media_sniff: bool,
-    require_current_user_owner: bool,
-}
-
-impl ResolvedFileAccess {
-    fn standard(canonical: PathBuf) -> Self {
-        Self {
-            canonical,
-            require_media_sniff: false,
-            require_current_user_owner: false,
-        }
-    }
-
-    fn referenced_file(canonical: PathBuf) -> Self {
-        Self {
-            canonical,
-            require_media_sniff: false,
-            require_current_user_owner: true,
-        }
-    }
-
-    fn referenced_media(canonical: PathBuf) -> Self {
-        Self {
-            canonical,
-            require_media_sniff: true,
-            require_current_user_owner: true,
-        }
-    }
-}
-
-async fn resolve_extra_file_access(
-    trimmed: &str,
-    allow_managed_artifacts: bool,
-    scope: WorkspaceFileReadScope<'_>,
-    home: Option<&Path>,
-) -> Option<ResolvedFileAccess> {
-    if let Some(reg_path) = resolve_registered_root_file_if_allowed(
-        trimmed,
-        allow_managed_artifacts,
-        scope.extra_allowed_roots,
-        home,
-        scope.extra_attachments_dir,
-    )
-    .await
-    {
-        return Some(ResolvedFileAccess::standard(reg_path));
-    }
-    if let Some(temp_path) = resolve_allowed_temp_file_if_authorized(
-        trimmed,
-        allow_managed_artifacts,
-        scope.extra_allowed_temp_files,
-        home,
-        scope.extra_attachments_dir,
-    )
-    .await
-    {
-        return Some(ResolvedFileAccess::referenced_file(temp_path));
-    }
-    if let Some(ref_path) = resolve_allowed_referenced_file_if_authorized(
-        trimmed,
-        allow_managed_artifacts,
-        scope.extra_allowed_referenced_files,
-        home,
-        scope.extra_attachments_dir,
-    )
-    .await
-    {
-        return Some(ResolvedFileAccess::referenced_file(ref_path));
-    }
-    if let Some(media_path) = resolve_allowed_referenced_file_if_authorized(
-        trimmed,
-        allow_managed_artifacts,
-        scope.extra_allowed_media_files,
-        home,
-        scope.extra_attachments_dir,
-    )
-    .await
-    {
-        return Some(ResolvedFileAccess::referenced_media(media_path));
-    }
-    None
-}
-
-async fn resolve_contained_file_access(
-    cwd: &Path,
-    raw_path: &str,
-    allow_managed_artifacts: bool,
-    scope: WorkspaceFileReadScope<'_>,
-) -> Result<ResolvedFileAccess, String> {
+async fn resolve_readable_file_path(cwd: &Path, raw_path: &str) -> Result<PathBuf, String> {
     let home = crate::platform::resolve_user_home_dir();
     let worktree_roots = ManagedWorktreeRoots::from_env(home.as_deref());
-    resolve_contained_file_access_with_roots(
-        cwd,
-        raw_path,
-        allow_managed_artifacts,
-        &worktree_roots,
-        scope,
-    )
-    .await
+    resolve_readable_file_path_with_roots(cwd, raw_path, &worktree_roots).await
 }
 
-/// Resolve a canonical file path strictly contained inside `cwd` (or an explicitly allowed
-/// read-only agent artifact/log root, same-repository managed worktree/primary checkout,
-/// registered project root, or agent-referenced file when `allow_managed_artifacts` is
-/// true), blocking path-traversal, credential stores, and symlink escapes.
-#[cfg(test)]
-async fn resolve_contained_file_path(
+/// Resolve any existing regular file path for Master-authenticated read-only viewing
+/// (`file://` URIs, `~/` home paths, absolute paths, or paths relative to `cwd`), with
+/// graceful fallback to `cwd` when a path points into a cleaned-up managed worktree.
+async fn resolve_readable_file_path_with_roots(
     cwd: &Path,
     raw_path: &str,
-    allow_managed_artifacts: bool,
-    scope: WorkspaceFileReadScope<'_>,
-) -> Result<PathBuf, String> {
-    resolve_contained_file_access(cwd, raw_path, allow_managed_artifacts, scope)
-        .await
-        .map(|access| access.canonical)
-}
-
-#[cfg(test)]
-async fn resolve_contained_file_path_with_roots(
-    cwd: &Path,
-    raw_path: &str,
-    allow_managed_artifacts: bool,
     worktree_roots: &ManagedWorktreeRoots,
-    scope: WorkspaceFileReadScope<'_>,
 ) -> Result<PathBuf, String> {
-    resolve_contained_file_access_with_roots(
-        cwd,
-        raw_path,
-        allow_managed_artifacts,
-        worktree_roots,
-        scope,
-    )
-    .await
-    .map(|access| access.canonical)
-}
-
-async fn resolve_contained_file_access_with_roots(
-    cwd: &Path,
-    raw_path: &str,
-    allow_managed_artifacts: bool,
-    worktree_roots: &ManagedWorktreeRoots,
-    scope: WorkspaceFileReadScope<'_>,
-) -> Result<ResolvedFileAccess, String> {
     let normalized = orbit_protocol::media::normalize_media_path_input(raw_path);
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
@@ -1437,30 +821,6 @@ async fn resolve_contained_file_access_with_roots(
     }
 
     let home = crate::platform::resolve_user_home_dir();
-    if let Some(artifact_access) = resolve_managed_artifact_file_if_allowed(
-        trimmed,
-        allow_managed_artifacts,
-        home.as_deref(),
-        scope.extra_attachments_dir,
-    )
-    .await
-    {
-        return Ok(artifact_access);
-    }
-
-    let canonical_cwd = match crate::platform::canonicalize_clean_async(cwd).await {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(extra) =
-                resolve_extra_file_access(trimmed, allow_managed_artifacts, scope, home.as_deref())
-                    .await
-            {
-                return Ok(extra);
-            }
-            return Err(format!("Workspace directory unavailable: {e}"));
-        }
-    };
-
     let candidate = if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix(r"~\"))
@@ -1473,75 +833,27 @@ async fn resolve_contained_file_access_with_roots(
         if p.is_absolute() {
             p.to_path_buf()
         } else {
-            if p.components()
-                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-            {
-                return Err(format!("Path `{trimmed}` escapes the workspace directory"));
-            }
+            let canonical_cwd = crate::platform::canonicalize_clean_async(cwd)
+                .await
+                .map_err(|e| format!("Workspace directory unavailable: {e}"))?;
             canonical_cwd.join(p)
         }
     };
 
-    let canonical = match crate::platform::canonicalize_clean_async(&candidate).await {
-        Ok(canon) => canon,
+    match crate::platform::canonicalize_clean_async(&candidate).await {
+        Ok(canonical) => Ok(canonical),
         Err(orig_err) => {
-            if allow_managed_artifacts
-                && let Some(rel) =
-                    extract_deleted_worktree_relative_path(&candidate, worktree_roots)
+            if let Some(rel) = extract_deleted_worktree_relative_path(&candidate, worktree_roots)
+                && let Ok(canonical_cwd) = crate::platform::canonicalize_clean_async(cwd).await
                 && let Ok(fallback) =
                     crate::platform::canonicalize_clean_async(&canonical_cwd.join(&rel)).await
                 && fallback.starts_with(&canonical_cwd)
             {
-                return Ok(ResolvedFileAccess::standard(fallback));
+                return Ok(fallback);
             }
-            return Err(format!("Cannot read `{trimmed}`: {orig_err}"));
-        }
-    };
-
-    if canonical.starts_with(&canonical_cwd) {
-        return Ok(ResolvedFileAccess::standard(canonical));
-    }
-
-    if allow_managed_artifacts {
-        if let Some(artifact_access) = resolve_managed_artifact_access_for_canonical(
-            &canonical,
-            home.as_deref(),
-            scope.extra_attachments_dir,
-        )
-        .await
-        {
-            let leaf_ok = if artifact_access.require_current_user_owner {
-                tokio::fs::symlink_metadata(&candidate)
-                    .await
-                    .ok()
-                    .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
-            } else {
-                true
-            };
-            if leaf_ok {
-                return Ok(artifact_access);
-            }
-        }
-        if is_same_repo_worktree_file(
-            &canonical_cwd,
-            &canonical,
-            worktree_roots,
-            home.as_deref(),
-            scope.extra_attachments_dir,
-        ) {
-            return Ok(ResolvedFileAccess::standard(canonical));
-        }
-        if let Some(extra) =
-            resolve_extra_file_access(trimmed, allow_managed_artifacts, scope, home.as_deref())
-                .await
-        {
-            return Ok(extra);
+            Err(format!("Cannot read `{trimmed}`: {orig_err}"))
         }
     }
-
-    Err(format!(
-        "Access denied: `{trimmed}` is outside the workspace directory"
-    ))
 }
 
 async fn compute_workspace_file_writable(
@@ -1550,12 +862,22 @@ async fn compute_workspace_file_writable(
     canonical: &Path,
     meta: &std::fs::Metadata,
 ) -> bool {
-    // Mutations strictly require relative workspace paths; never mark absolute or `~/` reads writable.
+    // Mutations strictly require clean relative workspace paths; never mark absolute, `~/`,
+    // `file://`, or `..` traversal reads writable.
+    let normalized = orbit_protocol::media::normalize_media_path_input(trimmed);
+    let norm_trimmed = normalized.trim();
     if trimmed.is_empty()
+        || norm_trimmed.is_empty()
         || trimmed.starts_with('/')
         || trimmed == "~"
         || trimmed.starts_with("~/")
+        || trimmed.starts_with(r"~\")
+        || trimmed.to_ascii_lowercase().starts_with("file:")
         || Path::new(trimmed).is_absolute()
+        || Path::new(norm_trimmed).is_absolute()
+        || Path::new(norm_trimmed)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
     {
         return false;
     }
@@ -1568,7 +890,7 @@ async fn compute_workspace_file_writable(
     if !canonical.starts_with(&canonical_cwd) || is_path_inside_git(&canonical_cwd, canonical) {
         return false;
     }
-    let direct_candidate = canonical_cwd.join(Path::new(trimmed));
+    let direct_candidate = canonical_cwd.join(Path::new(norm_trimmed));
     if let Ok(sym_meta) = tokio::fs::symlink_metadata(&direct_candidate).await
         && sym_meta.file_type().is_symlink()
     {
@@ -1577,14 +899,14 @@ async fn compute_workspace_file_writable(
     true
 }
 
-/// Read a single workspace file safely on the host (UTF-8 source/text, raster image, PDF,
+/// Read a single file safely on the host (UTF-8 source/text, raster image, PDF,
 /// audio, video base64, or binary marker).
 pub async fn read_workspace_file(
     cwd: &Path,
     raw_path: &str,
     max_bytes: Option<u64>,
 ) -> Result<WorkspaceFilePayload, String> {
-    read_workspace_file_with_attachments_dir(cwd, raw_path, max_bytes, None).await
+    read_workspace_file_chunk(cwd, raw_path, None, max_bytes, None).await
 }
 
 async fn stream_file_sha256_hex(
@@ -1621,97 +943,18 @@ async fn stream_file_sha256_hex(
     Ok(Some(out))
 }
 
-/// Read a single workspace or staged attachment file safely on the host, strictly enforcing
-/// canonicalized containment inside `cwd` or managed artifact/attachment roots.
-pub async fn read_workspace_file_with_attachments_dir(
-    cwd: &Path,
-    raw_path: &str,
-    max_bytes: Option<u64>,
-    extra_attachments_dir: Option<&Path>,
-) -> Result<WorkspaceFilePayload, String> {
-    read_workspace_file_chunk_with_attachments_dir(
-        cwd,
-        raw_path,
-        None,
-        max_bytes,
-        None,
-        extra_attachments_dir,
-    )
-    .await
-}
-
-/// Read a single workspace file or bounded UTF-8 text chunk safely on the host, supporting
-/// `offset_bytes` continuation bound to `expected_etag` for multi-megabyte text files.
-pub async fn read_workspace_file_chunk_with_attachments_dir(
+/// Read a single file or bounded UTF-8 text chunk safely on the host, supporting `offset_bytes`
+/// continuation bound to `expected_etag` for multi-megabyte text files.
+pub async fn read_workspace_file_chunk(
     cwd: &Path,
     raw_path: &str,
     offset_bytes: Option<u64>,
     max_bytes: Option<u64>,
     expected_etag: Option<&str>,
-    extra_attachments_dir: Option<&Path>,
-) -> Result<WorkspaceFilePayload, String> {
-    read_workspace_file_chunk_with_roots(
-        cwd,
-        raw_path,
-        offset_bytes,
-        max_bytes,
-        expected_etag,
-        extra_attachments_dir,
-        &[],
-    )
-    .await
-}
-
-/// Read a single workspace file or bounded UTF-8 text chunk safely on the host, also permitting
-/// read-only access into explicit host-authorized project roots (`extra_allowed_roots`) for
-/// absolute or `~/` file paths while strictly blocking sensitive credential directories.
-pub async fn read_workspace_file_chunk_with_roots(
-    cwd: &Path,
-    raw_path: &str,
-    offset_bytes: Option<u64>,
-    max_bytes: Option<u64>,
-    expected_etag: Option<&str>,
-    extra_attachments_dir: Option<&Path>,
-    extra_allowed_roots: &[PathBuf],
-) -> Result<WorkspaceFilePayload, String> {
-    read_workspace_file_chunk_with_scope(
-        cwd,
-        raw_path,
-        offset_bytes,
-        max_bytes,
-        expected_etag,
-        WorkspaceFileReadScope {
-            extra_attachments_dir,
-            extra_allowed_roots,
-            ..Default::default()
-        },
-    )
-    .await
-}
-
-/// Read a single workspace file or bounded UTF-8 text chunk safely on the host using an explicit
-/// [`WorkspaceFileReadScope`], permitting read-only access into agent-referenced temporary files
-/// alongside workspace, attachment, worktree, and registered host roots.
-pub async fn read_workspace_file_chunk_with_scope(
-    cwd: &Path,
-    raw_path: &str,
-    offset_bytes: Option<u64>,
-    max_bytes: Option<u64>,
-    expected_etag: Option<&str>,
-    scope: WorkspaceFileReadScope<'_>,
 ) -> Result<WorkspaceFilePayload, String> {
     let trimmed = raw_path.trim();
-    let access = resolve_contained_file_access(cwd, trimmed, true, scope).await?;
-    let canonical = access.canonical;
+    let canonical = resolve_readable_file_path(cwd, trimmed).await?;
     let (mut file, meta) = open_validated_regular_file_async(&canonical, trimmed).await?;
-    #[cfg(unix)]
-    if access.require_current_user_owner
-        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
-    {
-        return Err(format!(
-            "Access denied: `{trimmed}` is not owned by the current user"
-        ));
-    }
 
     let size_bytes = meta.len();
     let mtime_unix_ms = metadata_mtime_unix_ms(&meta);
@@ -1723,11 +966,6 @@ pub async fn read_workspace_file_chunk_with_scope(
     // Chunked text continuation (`offset_bytes > 0`): validate live full-file ETag first so
     // disk mutations never silently stitch stale and new halves together.
     if start_offset > 0 {
-        if access.require_media_sniff {
-            return Err(format!(
-                "Access denied: `{trimmed}` is outside the workspace directory"
-            ));
-        }
         if start_offset > CHUNKED_READ_MAX_FILE_BYTES {
             return Err(format!(
                 "Chunk offset `{start_offset}` exceeds maximum chunked read limit ({CHUNKED_READ_MAX_FILE_BYTES} bytes)"
@@ -1942,12 +1180,6 @@ pub async fn read_workspace_file_chunk_with_scope(
         });
     }
 
-    if access.require_media_sniff {
-        return Err(format!(
-            "Access denied: `{trimmed}` is outside the workspace directory"
-        ));
-    }
-
     let cap = max_bytes
         .unwrap_or(DEFAULT_MAX_READ_BYTES)
         .clamp(4096, HARD_MAX_READ_BYTES);
@@ -2059,36 +1291,24 @@ pub async fn read_workspace_file_chunk_with_scope(
     })
 }
 
-/// Verified media descriptor returned by [`authorize_media_file_with_scope`].
+/// Verified media descriptor returned by [`authorize_media_file`].
 #[derive(Debug, Clone)]
 pub(crate) struct AuthorizedMediaDescriptor {
     pub canonical_path: PathBuf,
     pub size_bytes: u64,
     pub etag: String,
     pub mime_type: String,
-    pub require_current_user_owner: bool,
 }
 
-/// Authorize a viewer-safe media file (containment, regular file, Unix owner check for
-/// out-of-workspace referenced files, and 4 KiB magic-byte sniffing) without reading the file body.
-pub(crate) async fn authorize_media_file_with_scope(
+/// Resolve and sniff a viewer-safe media file (regular file + 4 KiB magic-byte sniffing)
+/// without loading the file body.
+pub(crate) async fn authorize_media_file(
     cwd: &Path,
     raw_path: &str,
-    scope: WorkspaceFileReadScope<'_>,
 ) -> Result<AuthorizedMediaDescriptor, String> {
     let trimmed = raw_path.trim();
-    let access = resolve_contained_file_access(cwd, trimmed, true, scope).await?;
-    let canonical = access.canonical;
+    let canonical = resolve_readable_file_path(cwd, trimmed).await?;
     let (mut file, meta) = open_validated_regular_file_async(&canonical, trimmed).await?;
-    let require_current_user_owner = access.require_current_user_owner;
-    #[cfg(unix)]
-    if require_current_user_owner
-        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
-    {
-        return Err(format!(
-            "Access denied: `{trimmed}` is not owned by the current user"
-        ));
-    }
 
     let size_bytes = meta.len();
     if size_bytes > orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES {
@@ -2120,7 +1340,6 @@ pub(crate) async fn authorize_media_file_with_scope(
         size_bytes,
         etag,
         mime_type: sniffed.mime_type.to_string(),
-        require_current_user_owner,
     })
 }
 
@@ -2129,12 +1348,11 @@ pub(crate) struct DirectMediaRangeTarget<'a> {
     pub canonical: &'a Path,
     pub display_label: &'a str,
     pub mime_type: &'a str,
-    pub require_current_user_owner: bool,
     pub override_etag: Option<&'a str>,
 }
 
-/// Fast O(1) range read on an already-authorized canonical media file (or cached derived preview),
-/// re-verifying regular file metadata, optional Unix owner check, and stat ETag on every call.
+/// Fast O(1) range read on a resolved canonical media file (or cached derived preview),
+/// re-verifying regular file metadata and stat ETag on every call.
 pub(crate) async fn read_authorized_media_range_direct(
     target: DirectMediaRangeTarget<'_>,
     offset_bytes: u64,
@@ -2145,20 +1363,9 @@ pub(crate) async fn read_authorized_media_range_direct(
         canonical,
         display_label,
         mime_type,
-        require_current_user_owner,
         override_etag,
     } = target;
     let (mut file, meta) = open_validated_regular_file_async(canonical, display_label).await?;
-    #[cfg(unix)]
-    if require_current_user_owner
-        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
-    {
-        return Err(format!(
-            "Access denied: `{display_label}` is not owned by the current user"
-        ));
-    }
-    #[cfg(not(unix))]
-    let _ = require_current_user_owner;
 
     let size_bytes = meta.len();
     if size_bytes > orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES {
@@ -2231,7 +1438,7 @@ pub(crate) async fn read_authorized_media_range_direct(
     })
 }
 
-/// Raw binary media Range payload returned by [`read_media_range_with_scope`].
+/// Raw binary media Range payload returned by [`read_media_range`].
 #[derive(Debug, Clone)]
 pub struct MediaRangePayload {
     pub offset_bytes: u64,
@@ -2243,28 +1450,18 @@ pub struct MediaRangePayload {
     pub data: Vec<u8>,
 }
 
-/// Read an authorized byte range of a viewer-safe media file (image, video, audio, PDF)
+/// Read a byte range of a viewer-safe media file (image, video, audio, PDF)
 /// directly into raw bytes with O(1) stat-based ETag validation and zero Base64 overhead.
-pub async fn read_media_range_with_scope(
+pub async fn read_media_range(
     cwd: &Path,
     raw_path: &str,
     offset_bytes: u64,
     max_bytes: u32,
     expected_etag: Option<&str>,
-    scope: WorkspaceFileReadScope<'_>,
 ) -> Result<MediaRangePayload, String> {
     let trimmed = raw_path.trim();
-    let access = resolve_contained_file_access(cwd, trimmed, true, scope).await?;
-    let canonical = access.canonical;
+    let canonical = resolve_readable_file_path(cwd, trimmed).await?;
     let (mut file, meta) = open_validated_regular_file_async(&canonical, trimmed).await?;
-    #[cfg(unix)]
-    if access.require_current_user_owner
-        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
-    {
-        return Err(format!(
-            "Access denied: `{trimmed}` is not owned by the current user"
-        ));
-    }
 
     let size_bytes = meta.len();
     if size_bytes > orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES {
@@ -3383,68 +2580,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sensitive_read_only_path_blocks_windows_verbatim_and_case_variants() {
-        let home = Path::new(r"C:\Users\alice");
-        let orbit_home = Path::new(r"\\?\C:\Users\alice\.orbit");
-        let blocked = [
-            r"\\?\C:\Users\alice\.ssh\id_rsa",
-            r"c:\users\alice\.orbit\pairing-secret",
-            r"\\?\C:\USERS\ALICE\.AWS\config",
-            r"c:/users/alice/.config/GH/hosts.yml",
-            r"C:\Users\alice\.orbit\orbit.db",
-            r"\\?\c:\users\alice\.orbit",
-        ];
-        for raw in blocked {
-            assert!(
-                is_sensitive_read_only_path_with(
-                    Path::new(raw),
-                    Some(home),
-                    Some(orbit_home),
-                    true
-                ),
-                "{raw} must be blocked"
-            );
-        }
-        let allowed = [
-            r"\\?\C:\Users\alice\.orbit\worktrees\wt1\src\main.rs",
-            r"c:\users\alice\.orbit\attachments\a.png",
-            r"C:\Users\alice\code\orbit\README.md",
-            r"C:\Users\alice\.sshconfig-notes.txt",
-        ];
-        for raw in allowed {
-            assert!(
-                !is_sensitive_read_only_path_with(
-                    Path::new(raw),
-                    Some(home),
-                    Some(orbit_home),
-                    true
-                ),
-                "{raw} must stay readable"
-            );
-        }
-        // POSIX keeps case-sensitive semantics.
-        let unix_home = Path::new("/home/alice");
-        assert!(is_sensitive_read_only_path_with(
-            Path::new("/home/alice/.ssh/config"),
-            Some(unix_home),
-            Some(Path::new("/home/alice/.orbit")),
-            false
-        ));
-        assert!(!is_sensitive_read_only_path_with(
-            Path::new("/home/alice/.SSH-notes/readme.md"),
-            Some(unix_home),
-            Some(Path::new("/home/alice/.orbit")),
-            false
-        ));
-        assert!(is_sensitive_read_only_path_with(
-            Path::new("/etc/shadow"),
-            None,
-            None,
-            false
-        ));
-    }
-
-    #[test]
     fn parse_nul_separated_git_paths_preserves_special_filenames() {
         let raw =
             "src/a b.rs\0docs/\u{4e2d}\u{6587}.md\0weird\\back\"quote.txt\0line\nbreak.txt\0\0";
@@ -3681,30 +2816,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_read_and_fallback_rewind_block_path_traversal() {
+    async fn fallback_rewind_blocks_path_traversal_while_outside_reads_stay_readonly() {
         let root = std::env::temp_dir().join(format!("orbit_sec_test_{}", Uuid::new_v4()));
         let ws = root.join("workspace");
         tokio::fs::create_dir_all(&ws).await.expect("mkdir ws");
-        let outside = root.join("secret.txt");
-        tokio::fs::write(&outside, "top-secret\n")
+        let outside = root.join("outside.txt");
+        tokio::fs::write(&outside, "outside-content\n")
             .await
             .expect("write outside");
 
+        let rel_outside = read_workspace_file(&ws, "../outside.txt", None)
+            .await
+            .expect("relative parent read should succeed read-only");
+        assert_eq!(rel_outside.content, "outside-content\n");
         assert!(
-            read_workspace_file(&ws, "../secret.txt", None)
-                .await
-                .is_err()
-        );
-        assert!(
-            read_workspace_file(&ws, outside.to_str().unwrap_or(""), None)
-                .await
-                .is_err()
+            !rel_outside.writable,
+            "parent-dir traversal read must remain strictly read-only"
         );
 
-        let fake_new_diff = "--- /dev/null\n+++ b/secret.txt\n@@ -0,0 +1 @@\n+top-secret\n";
+        let abs_outside = read_workspace_file(&ws, outside.to_str().unwrap_or(""), None)
+            .await
+            .expect("absolute outside read should succeed read-only");
+        assert_eq!(abs_outside.content, "outside-content\n");
+        assert!(
+            !abs_outside.writable,
+            "absolute outside read must remain strictly read-only"
+        );
+
+        let fake_new_diff = "--- /dev/null\n+++ b/outside.txt\n@@ -0,0 +1 @@\n+outside-content\n";
         let count = reverse_apply_file_edit_diffs(
             &ws,
-            &[("../secret.txt".to_string(), fake_new_diff.to_string())],
+            &[("../outside.txt".to_string(), fake_new_diff.to_string())],
         )
         .await;
         assert_eq!(count, 0);
@@ -3714,7 +2856,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_workspace_file_classifies_pdf_audio_video_and_enforces_caps_and_allowlist() {
+    async fn read_workspace_file_classifies_pdf_audio_video_and_enforces_caps() {
         let root = std::env::temp_dir().join(format!("orbit_media_read_{}", Uuid::new_v4()));
         let ws = root.join("workspace");
         let att_dir = root.join("staged_attachments");
@@ -3752,23 +2894,19 @@ mod tests {
         assert_eq!(mp3_res.mime_type.as_deref(), Some("audio/mpeg"));
         assert_eq!(mp3_res.content, B64.encode(mp3_bytes));
 
-        // 3. Video (MP4) staged in attachments_dir (outside workspace cwd, explicitly allowlisted)
+        // 3. Video (MP4) outside workspace cwd opens read-only
         let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isomvideo";
         let staged_video = att_dir.join("demo.mp4");
         tokio::fs::write(&staged_video, mp4_bytes)
             .await
             .expect("write staged mp4");
-        let vid_res = read_workspace_file_with_attachments_dir(
-            &ws,
-            staged_video.to_str().unwrap_or(""),
-            None,
-            Some(&att_dir),
-        )
-        .await
-        .expect("read staged video");
+        let vid_res = read_workspace_file(&ws, staged_video.to_str().unwrap_or(""), None)
+            .await
+            .expect("read staged video");
         assert_eq!(vid_res.content_kind, "video");
         assert_eq!(vid_res.mime_type.as_deref(), Some("video/mp4"));
         assert_eq!(vid_res.content, B64.encode(mp4_bytes));
+        assert!(!vid_res.writable);
 
         // 4. Size cap enforcement returns media content_kind with truncated = true and empty body
         let mut large_wav = b"RIFF\x00\x00\x00\x00WAVEfmt ".to_vec();
@@ -3793,84 +2931,43 @@ mod tests {
             .expect("read fake pdf");
         assert_eq!(fake_res.content_kind, "text");
 
-        // 6. Outside PDF blocked even when extra_attachments_dir is configured
-        let secret_pdf = outside.join("secret.pdf");
-        tokio::fs::write(&secret_pdf, pdf_bytes)
+        // 6. Outside PDF is readable read-only
+        let outside_pdf = outside.join("report.pdf");
+        tokio::fs::write(&outside_pdf, pdf_bytes)
             .await
             .expect("write outside pdf");
-        assert!(
-            read_workspace_file_with_attachments_dir(
-                &ws,
-                secret_pdf.to_str().unwrap_or(""),
-                None,
-                Some(&att_dir),
-            )
+        let outside_pdf_res = read_workspace_file(&ws, outside_pdf.to_str().unwrap_or(""), None)
             .await
-            .is_err()
-        );
+            .expect("read outside pdf");
+        assert_eq!(outside_pdf_res.content_kind, "pdf");
+        assert!(!outside_pdf_res.writable);
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
     #[tokio::test]
-    async fn subagent_worktree_reads_allow_live_and_deleted_fallback_readonly_and_block_escapes() {
+    async fn subagent_worktree_reads_allow_live_and_deleted_fallback_readonly() {
         let root = std::env::temp_dir().join(format!("orbit_wt_read_{}", Uuid::new_v4()));
         let ws = root.join("repo_a");
-        let repo_b = root.join("repo_b");
         let agy_wt_root = root.join("agy_data").join("worktrees");
         let agy_live_wt = agy_wt_root.join("conv-123").join("subagent-track-1-repo-a");
-        let agy_other_repo_wt = agy_wt_root.join("conv-456").join("subagent-other-repo-b");
         let orbit_wt_root = root.join("orbit_home").join("worktrees");
         let orbit_live_wt = orbit_wt_root.join("repo-a-feat-foo");
-        let orbit_other_repo_wt = orbit_wt_root.join("repo-b-feat-bar");
-        let outside = root.join("outside_secrets");
-
-        // Set up real Git common dir + worktree gitdir/commondir links for repo_a and repo_b
-        let ws_git = ws.join(".git");
-        let ws_wt_agy_gitdir = ws_git.join("worktrees").join("subagent-track-1-repo-a");
-        let ws_wt_orbit_gitdir = ws_git.join("worktrees").join("repo-a-feat-foo");
-        let repo_b_git = repo_b.join(".git");
-        let repo_b_wt_agy_gitdir = repo_b_git.join("worktrees").join("subagent-other-repo-b");
-        let repo_b_wt_orbit_gitdir = repo_b_git.join("worktrees").join("repo-b-feat-bar");
+        let outside = root.join("outside_dir");
 
         for dir in [
             ws.join("src"),
-            ws_wt_agy_gitdir.clone(),
-            ws_wt_orbit_gitdir.clone(),
-            repo_b.join("src"),
-            repo_b_wt_agy_gitdir.clone(),
-            repo_b_wt_orbit_gitdir.clone(),
             agy_live_wt.join("src"),
-            agy_other_repo_wt.join("src"),
             orbit_live_wt.join("src"),
-            orbit_other_repo_wt.join("src"),
             outside.clone(),
         ] {
             tokio::fs::create_dir_all(&dir).await.expect("mkdir");
         }
-        for (wt_checkout, gitdir) in [
-            (&agy_live_wt, &ws_wt_agy_gitdir),
-            (&orbit_live_wt, &ws_wt_orbit_gitdir),
-            (&agy_other_repo_wt, &repo_b_wt_agy_gitdir),
-            (&orbit_other_repo_wt, &repo_b_wt_orbit_gitdir),
-        ] {
-            tokio::fs::write(gitdir.join("commondir"), "../..\n")
-                .await
-                .expect("write commondir");
-            tokio::fs::write(
-                wt_checkout.join(".git"),
-                format!("gitdir: {}\n", gitdir.display()),
-            )
-            .await
-            .expect("write wt .git");
-        }
 
         let primary_file = ws.join("src").join("lib.rs");
         let agy_live_file = agy_live_wt.join("src").join("lib.rs");
-        let agy_other_repo_file = agy_other_repo_wt.join("src").join("secret_b.rs");
         let orbit_live_file = orbit_live_wt.join("src").join("lib.rs");
-        let orbit_other_repo_file = orbit_other_repo_wt.join("src").join("secret_b.rs");
-        let outside_file = outside.join("secret.txt");
+        let outside_file = outside.join("notes.txt");
 
         tokio::fs::write(&primary_file, "pub fn primary() {}\n")
             .await
@@ -3878,16 +2975,10 @@ mod tests {
         tokio::fs::write(&agy_live_file, "pub fn agy_live() {}\n")
             .await
             .expect("write agy live");
-        tokio::fs::write(&agy_other_repo_file, "pub fn repo_b_secret() {}\n")
-            .await
-            .expect("write agy other");
         tokio::fs::write(&orbit_live_file, "pub fn orbit_live() {}\n")
             .await
             .expect("write orbit live");
-        tokio::fs::write(&orbit_other_repo_file, "pub fn repo_b_secret() {}\n")
-            .await
-            .expect("write orbit other");
-        tokio::fs::write(&outside_file, "top-secret\n")
+        tokio::fs::write(&outside_file, "outside-notes\n")
             .await
             .expect("write outside");
 
@@ -3905,17 +2996,11 @@ mod tests {
             .await
             .expect("canon orbit live");
 
-        // (a) Same-repo live Antigravity and Orbit worktree files are allowed and strictly read-only
+        // (a) Live Antigravity and Orbit worktree files resolve and remain strictly read-only
         let agy_raw = agy_live_file.to_string_lossy().to_string();
-        let resolved_agy = resolve_contained_file_path_with_roots(
-            &ws,
-            &agy_raw,
-            true,
-            &roots,
-            WorkspaceFileReadScope::default(),
-        )
-        .await
-        .expect("same-repo live agy worktree file must resolve");
+        let resolved_agy = resolve_readable_file_path_with_roots(&ws, &agy_raw, &roots)
+            .await
+            .expect("live agy worktree file must resolve");
         assert_eq!(resolved_agy, canon_agy_live);
         let agy_meta = tokio::fs::metadata(&resolved_agy).await.expect("meta");
         assert!(
@@ -3924,46 +3009,14 @@ mod tests {
         );
 
         let orbit_raw = orbit_live_file.to_string_lossy().to_string();
-        let resolved_orbit = resolve_contained_file_path_with_roots(
-            &ws,
-            &orbit_raw,
-            true,
-            &roots,
-            WorkspaceFileReadScope::default(),
-        )
-        .await
-        .expect("same-repo live orbit worktree file must resolve");
+        let resolved_orbit = resolve_readable_file_path_with_roots(&ws, &orbit_raw, &roots)
+            .await
+            .expect("live orbit worktree file must resolve");
         assert_eq!(resolved_orbit, canon_orbit_live);
         let orbit_meta = tokio::fs::metadata(&resolved_orbit).await.expect("meta");
         assert!(
             !compute_workspace_file_writable(&ws, &orbit_raw, &resolved_orbit, &orbit_meta).await,
             "live orbit worktree read must remain strictly read-only"
-        );
-
-        // (a2) Cross-repository worktree files MUST BE STRICTLY DENIED (repo_a cannot read repo_b's worktree!)
-        assert!(
-            resolve_contained_file_path_with_roots(
-                &ws,
-                &agy_other_repo_file.to_string_lossy(),
-                true,
-                &roots,
-                WorkspaceFileReadScope::default(),
-            )
-            .await
-            .is_err(),
-            "repo A must NEVER read a file from repo B's Antigravity worktree"
-        );
-        assert!(
-            resolve_contained_file_path_with_roots(
-                &ws,
-                &orbit_other_repo_file.to_string_lossy(),
-                true,
-                &roots,
-                WorkspaceFileReadScope::default(),
-            )
-            .await
-            .is_err(),
-            "repo A must NEVER read a file from repo B's Orbit worktree"
         );
 
         // (b) Deleted worktree files gracefully fall back to primary workspace `cwd` (read-only)
@@ -3973,15 +3026,9 @@ mod tests {
             .join("src")
             .join("lib.rs");
         let deleted_agy_raw = deleted_agy_path.to_string_lossy().to_string();
-        let fallback_agy = resolve_contained_file_path_with_roots(
-            &ws,
-            &deleted_agy_raw,
-            true,
-            &roots,
-            WorkspaceFileReadScope::default(),
-        )
-        .await
-        .expect("deleted agy worktree must fall back to primary cwd");
+        let fallback_agy = resolve_readable_file_path_with_roots(&ws, &deleted_agy_raw, &roots)
+            .await
+            .expect("deleted agy worktree must fall back to primary cwd");
         assert_eq!(fallback_agy, canon_primary);
         let fb_meta = tokio::fs::metadata(&fallback_agy).await.expect("meta");
         assert!(
@@ -3994,57 +3041,17 @@ mod tests {
             .join("src")
             .join("lib.rs");
         let deleted_orbit_raw = deleted_orbit_path.to_string_lossy().to_string();
-        let fallback_orbit = resolve_contained_file_path_with_roots(
-            &ws,
-            &deleted_orbit_raw,
-            true,
-            &roots,
-            WorkspaceFileReadScope::default(),
-        )
-        .await
-        .expect("deleted orbit worktree must fall back to primary cwd");
+        let fallback_orbit = resolve_readable_file_path_with_roots(&ws, &deleted_orbit_raw, &roots)
+            .await
+            .expect("deleted orbit worktree must fall back to primary cwd");
         assert_eq!(fallback_orbit, canon_primary);
 
-        // (c) Traversal, outside-root escapes, and symlink opens remain strictly denied
-        let traversal_agy = format!(
-            "{}/conv-999/deleted-wt/../../outside_secrets/secret.txt",
-            agy_wt_root.display()
-        );
+        // (c) Direct open_validated_regular_file_async still rejects directories and raw symlinks
         assert!(
-            resolve_contained_file_path_with_roots(
-                &ws,
-                &traversal_agy,
-                true,
-                &roots,
-                WorkspaceFileReadScope::default(),
-            )
-            .await
-            .is_err(),
-            "parent-dir traversal inside worktree path must be denied"
-        );
-        assert!(
-            resolve_contained_file_path_with_roots(
-                &ws,
-                outside_file.to_str().unwrap_or(""),
-                true,
-                &roots,
-                WorkspaceFileReadScope::default(),
-            )
-            .await
-            .is_err(),
-            "outside secret file must remain denied"
-        );
-        assert!(
-            resolve_contained_file_path_with_roots(
-                &ws,
-                &agy_raw,
-                false,
-                &roots,
-                WorkspaceFileReadScope::default(),
-            )
-            .await
-            .is_err(),
-            "worktree read must be denied when allow_managed_artifacts is false"
+            open_validated_regular_file_async(&outside, &outside.to_string_lossy())
+                .await
+                .is_err(),
+            "directory must be rejected as non-regular file"
         );
 
         #[cfg(unix)]
@@ -4056,6 +3063,15 @@ mod tests {
                     .await
                     .is_err(),
                 "TOCTOU-hardened open must reject symlinks directly"
+            );
+            // Reading through a workspace symlink resolves to target file and stays read-only
+            let sym_read = read_workspace_file(&ws, "src/swap_link.rs", None)
+                .await
+                .expect("symlink read should resolve target regular file");
+            assert_eq!(sym_read.content, "outside-notes\n");
+            assert!(
+                !sym_read.writable,
+                "symlink read must remain strictly read-only"
             );
         }
 
@@ -4891,13 +3907,12 @@ mod tests {
         assert!(!chunk0.etag_mismatch);
 
         // 2. Continuation chunk bound to initial ETag loads remaining bytes cleanly to EOF.
-        let chunk1 = read_workspace_file_chunk_with_attachments_dir(
+        let chunk1 = read_workspace_file_chunk(
             &dir,
             "large.log",
             Some(chunk0.next_offset_bytes),
             None,
             Some(&initial_etag),
-            None,
         )
         .await
         .expect("read second chunk");
@@ -4916,13 +3931,12 @@ mod tests {
         tokio::fs::write(&file_path, modified.as_bytes())
             .await
             .expect("overwrite file on disk");
-        let conflict_chunk = read_workspace_file_chunk_with_attachments_dir(
+        let conflict_chunk = read_workspace_file_chunk(
             &dir,
             "large.log",
             Some(chunk0.next_offset_bytes),
             None,
             Some(&initial_etag),
-            None,
         )
         .await
         .expect("read chunk after disk edit");
@@ -4956,13 +3970,12 @@ mod tests {
         assert_eq!(chunk0.next_offset_bytes, 2 * 1024 * 1024);
         let etag0 = chunk0.etag.clone().expect("chunk 0 etag");
 
-        let chunk1 = read_workspace_file_chunk_with_attachments_dir(
+        let chunk1 = read_workspace_file_chunk(
             &dir,
             "mixed_tail.txt",
             Some(chunk0.next_offset_bytes),
             None,
             Some(&etag0),
-            None,
         )
         .await
         .expect("read binary tail chunk");
@@ -5041,348 +4054,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bidirectional_worktree_and_extra_roots_enforce_readonly_and_block_secrets() {
-        let root = std::env::temp_dir().join(format!("orbit_bidir_wt_{}", uuid::Uuid::new_v4()));
-        let repo_a = root.join("repo_a");
-        let wt_a = root.join("wt_a");
-        let wt_a_sib = root.join("wt_a_sib");
-        let repo_b = root.join("repo_b");
-        let outside = root.join("outside");
-        tokio::fs::create_dir_all(repo_a.join("src"))
-            .await
-            .expect("mkdir repo_a");
-        tokio::fs::create_dir_all(repo_b.join("src"))
-            .await
-            .expect("mkdir repo_b");
-        tokio::fs::create_dir_all(&outside)
-            .await
-            .expect("mkdir outside");
-
-        let init_repo = |dir: &std::path::Path| {
-            let run = |args: &[&str]| {
-                let status = std::process::Command::new("git")
-                    .args(args)
-                    .current_dir(dir)
-                    .status()
-                    .expect("run git");
-                assert!(status.success(), "git {:?} failed", args);
-            };
-            run(&["init", "-b", "main"]);
-            run(&["config", "core.autocrlf", "false"]);
-            run(&["config", "user.email", "test@orbit.local"]);
-            run(&["config", "user.name", "Orbit Test"]);
-            run(&["add", "."]);
-            run(&["commit", "-m", "init"]);
-        };
-
-        tokio::fs::write(repo_a.join("README.md"), "# Repo A\n")
-            .await
-            .expect("write a readme");
-        tokio::fs::write(repo_a.join("src/main.rs"), "fn main() {}\n")
-            .await
-            .expect("write a main");
-        init_repo(&repo_a);
-        // Secret files inside primary checkout (untracked)
-        tokio::fs::write(repo_a.join(".env"), "API_KEY=secret\n")
-            .await
-            .expect("write a env");
-
-        tokio::fs::write(repo_b.join("normal.txt"), "repo B content\n")
-            .await
-            .expect("write b normal");
-        init_repo(&repo_b);
-        tokio::fs::write(repo_b.join(".env"), "DB_PASS=secret\n")
-            .await
-            .expect("write b env");
-        tokio::fs::write(repo_b.join("id_rsa"), "PRIVATE KEY\n")
-            .await
-            .expect("write b key");
-        tokio::fs::write(repo_b.join("credentials.json"), "{\"token\":1}\n")
-            .await
-            .expect("write b creds");
-        tokio::fs::write(outside.join("secret.txt"), "unregistered\n")
-            .await
-            .expect("write outside");
-
-        // Create two linked worktrees from repo_a
-        for (wt_path, branch) in [(&wt_a, "feat-a"), (&wt_a_sib, "feat-sib")] {
-            let status = std::process::Command::new("git")
-                .args(["worktree", "add", "-b", branch])
-                .arg(wt_path)
-                .current_dir(&repo_a)
-                .status()
-                .expect("git worktree add");
-            assert!(status.success(), "git worktree add failed");
-        }
-
-        // 1. Bidirectional worktree: cwd inside linked wt_a can read primary checkout & sibling worktree read-only
-        let primary_readme = read_workspace_file_chunk_with_roots(
-            &wt_a,
-            &repo_a.join("README.md").to_string_lossy(),
-            None,
-            None,
-            None,
-            None,
-            &[],
-        )
-        .await
-        .expect("worktree -> primary checkout read must succeed");
-        assert_eq!(primary_readme.content, "# Repo A\n");
-        assert!(
-            !primary_readme.writable,
-            "worktree -> primary checkout must be read-only"
-        );
-
-        let sib_main = read_workspace_file_chunk_with_roots(
-            &wt_a,
-            &wt_a_sib.join("src/main.rs").to_string_lossy(),
-            None,
-            None,
-            None,
-            None,
-            &[],
-        )
-        .await
-        .expect("worktree -> sibling worktree read must succeed");
-        assert_eq!(sib_main.content, "fn main() {}\n");
-        assert!(
-            !sib_main.writable,
-            "worktree -> sibling worktree must be read-only"
-        );
-
-        // Primary checkout sensitive files stay blocked when reading from linked worktree
-        assert!(
-            read_workspace_file_chunk_with_roots(
-                &wt_a,
-                &repo_a.join(".env").to_string_lossy(),
-                None,
-                None,
-                None,
-                None,
-                &[]
-            )
-            .await
-            .is_err(),
-            "worktree read of primary .env must be denied"
-        );
-        assert!(
-            read_workspace_file_chunk_with_roots(
-                &wt_a,
-                &repo_a.join(".git/config").to_string_lossy(),
-                None,
-                None,
-                None,
-                None,
-                &[],
-            )
-            .await
-            .is_err(),
-            "worktree read of .git/config must be denied"
-        );
-
-        // Cross-repo denied without extra_allowed_roots
-        assert!(
-            read_workspace_file_chunk_with_roots(
-                &wt_a,
-                &repo_b.join("normal.txt").to_string_lossy(),
-                None,
-                None,
-                None,
-                None,
-                &[],
-            )
-            .await
-            .is_err(),
-            "unrelated repo must be denied without extra_allowed_roots"
-        );
-
-        // 2. Extra registered host roots allow normal files read-only while blocking secrets
-        let extra_roots = vec![repo_b.clone()];
-        let extra_ok = read_workspace_file_chunk_with_roots(
-            &wt_a,
-            &repo_b.join("normal.txt").to_string_lossy(),
-            None,
-            None,
-            None,
-            None,
-            &extra_roots,
-        )
-        .await
-        .expect("extra registered project file must be readable");
-        assert_eq!(extra_ok.content, "repo B content\n");
-        assert!(
-            !extra_ok.writable,
-            "extra registered root read must be read-only"
-        );
-
-        for denied_path in [
-            repo_b.join(".env"),
-            repo_b.join("id_rsa"),
-            repo_b.join("credentials.json"),
-            repo_b.join(".git/config"),
-            outside.join("secret.txt"),
-        ] {
-            assert!(
-                read_workspace_file_chunk_with_roots(
-                    &wt_a,
-                    &denied_path.to_string_lossy(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    &extra_roots,
-                )
-                .await
-                .is_err(),
-                "sensitive or unregistered path {} must be denied",
-                denied_path.display()
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn read_workspace_file_chunk_with_scope_authorizes_temp_files_readonly_and_blocks_escapes()
-     {
-        let root = std::env::temp_dir().join(format!("orbit_tmp_scope_{}", uuid::Uuid::new_v4()));
-        let ws = root.join("workspace");
-        let tmp_sub = root.join("logs");
-        tokio::fs::create_dir_all(&ws).await.expect("mkdir ws");
-        tokio::fs::create_dir_all(&tmp_sub)
-            .await
-            .expect("mkdir logs");
-
-        let allowed_log = tmp_sub.join("final_make_check.log");
-        let sibling_log = tmp_sub.join("unreferenced.log");
-        let sensitive_env = tmp_sub.join(".env");
-        let sensitive_key = tmp_sub.join("server.key");
-        let sensitive_creds = tmp_sub.join("credentials.json");
-
-        tokio::fs::write(&allowed_log, "make: ok\n")
-            .await
-            .expect("write allowed");
-        tokio::fs::write(&sibling_log, "secret temp\n")
-            .await
-            .expect("write sibling");
-        tokio::fs::write(&sensitive_env, "API_KEY=bad\n")
-            .await
-            .expect("write env");
-        tokio::fs::write(&sensitive_key, "PRIVATE KEY\n")
-            .await
-            .expect("write key");
-        tokio::fs::write(&sensitive_creds, "{}\n")
-            .await
-            .expect("write creds");
-
-        let canon_allowed = crate::platform::canonicalize_clean_async(&allowed_log)
-            .await
-            .expect("canon allowed");
-        let canon_env = crate::platform::canonicalize_clean_async(&sensitive_env)
-            .await
-            .expect("canon env");
-        let canon_key = crate::platform::canonicalize_clean_async(&sensitive_key)
-            .await
-            .expect("canon key");
-        let canon_creds = crate::platform::canonicalize_clean_async(&sensitive_creds)
-            .await
-            .expect("canon creds");
-
-        let allow_list = vec![canon_allowed.clone(), canon_env, canon_key, canon_creds];
-        let scope = WorkspaceFileReadScope {
-            extra_attachments_dir: None,
-            extra_allowed_roots: &[],
-            extra_allowed_temp_files: &allow_list,
-            ..Default::default()
-        };
-
-        // 1. Authorized temp file reads succeed read-only for normal workspace cwd
-        let payload = read_workspace_file_chunk_with_scope(
-            &ws,
-            &allowed_log.to_string_lossy(),
-            None,
-            None,
-            None,
-            scope,
-        )
-        .await
-        .expect("authorized temp file read must succeed");
-        assert_eq!(payload.content, "make: ok\n");
-        assert!(
-            !payload.writable,
-            "temp file read must be strictly read-only"
-        );
-
-        // 2. Authorized temp file also works when cwd is missing / unavailable
-        let missing_cwd = root.join("deleted_workspace");
-        let missing_payload = read_workspace_file_chunk_with_scope(
-            &missing_cwd,
-            &allowed_log.to_string_lossy(),
-            None,
-            None,
-            None,
-            scope,
-        )
-        .await
-        .expect("authorized temp file read must succeed when cwd is unavailable");
-        assert_eq!(missing_payload.content, "make: ok\n");
-        assert!(!missing_payload.writable);
-
-        // 3. Unreferenced sibling and sensitive temp filenames must remain denied
-        for denied in [
-            &sibling_log,
-            &sensitive_env,
-            &sensitive_key,
-            &sensitive_creds,
-        ] {
-            assert!(
-                read_workspace_file_chunk_with_scope(
-                    &ws,
-                    &denied.to_string_lossy(),
-                    None,
-                    None,
-                    None,
-                    scope,
-                )
-                .await
-                .is_err(),
-                "path {} must be denied",
-                denied.display()
-            );
-        }
-
-        // 4. allow_managed_artifacts = false must deny even authorized temp files
-        assert!(
-            resolve_contained_file_path(&ws, &allowed_log.to_string_lossy(), false, scope)
-                .await
-                .is_err(),
-            "allow_managed_artifacts=false must deny temp file reads"
-        );
-
-        // 5. Symlink pointing to an authorized temp file must be rejected
-        #[cfg(unix)]
-        {
-            let link_log = tmp_sub.join("link_make.log");
-            std::os::unix::fs::symlink(&allowed_log, &link_log).expect("create symlink");
-            assert!(
-                read_workspace_file_chunk_with_scope(
-                    &ws,
-                    &link_log.to_string_lossy(),
-                    None,
-                    None,
-                    None,
-                    scope,
-                )
-                .await
-                .is_err(),
-                "symlink to authorized temp file must be rejected"
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
     async fn read_media_range_serves_png_slices_enforces_etag_and_rejects_text() {
         let root = std::env::temp_dir().join(format!("orbit_media_range_{}", Uuid::new_v4()));
         let ws = root.join("repo");
@@ -5397,8 +4068,7 @@ mod tests {
             .await
             .expect("write rs");
 
-        let scope = WorkspaceFileReadScope::default();
-        let first = read_media_range_with_scope(&ws, "shot.png", 0, 4096, None, scope)
+        let first = read_media_range(&ws, "shot.png", 0, 4096, None)
             .await
             .expect("read first range");
         assert_eq!(first.mime_type, "image/png");
@@ -5408,31 +4078,23 @@ mod tests {
         assert!(!first.eof);
         assert!(!first.etag_mismatch);
 
-        let second = read_media_range_with_scope(
-            &ws,
-            "shot.png",
-            4096,
-            8192,
-            Some(first.etag.as_str()),
-            scope,
-        )
-        .await
-        .expect("read tail range");
+        let second = read_media_range(&ws, "shot.png", 4096, 8192, Some(first.etag.as_str()))
+            .await
+            .expect("read tail range");
         assert_eq!(second.offset_bytes, 4096);
         assert_eq!(second.data.as_slice(), &png_bytes[4096..]);
         assert!(second.eof);
         assert!(!second.etag_mismatch);
 
-        let mismatch =
-            read_media_range_with_scope(&ws, "shot.png", 0, 64, Some("wrong-etag"), scope)
-                .await
-                .expect("read with mismatched etag");
+        let mismatch = read_media_range(&ws, "shot.png", 0, 64, Some("wrong-etag"))
+            .await
+            .expect("read with mismatched etag");
         assert!(mismatch.etag_mismatch);
         assert!(mismatch.data.is_empty());
 
         // Non-media text files must be rejected by magic-byte sniffing
         assert!(
-            read_media_range_with_scope(&ws, "notes.rs", 0, 64, None, scope)
+            read_media_range(&ws, "notes.rs", 0, 64, None)
                 .await
                 .is_err()
         );
@@ -5441,420 +4103,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn referenced_file_and_media_link_scope_enforces_sniff_secrets_and_readonly() {
-        let root = std::env::temp_dir().join(format!("orbit_ref_scope_{}", Uuid::new_v4()));
-        let ws = root.join("workspace");
-        let cache = root.join(".cache").join("mesh_craft");
-        let git_dir = cache.join(".git");
-        tokio::fs::create_dir_all(&ws).await.expect("mkdir ws");
-        tokio::fs::create_dir_all(&git_dir)
-            .await
-            .expect("mkdir fake git");
-
-        let real_jpg = cache.join("DD10105266-2_diff6x.jpg");
-        let spoofed_jpg = cache.join("spoofed_secret.jpg");
-        let structured_json = cache.join("metrics.json");
-        let sensitive_env = cache.join(".env");
-        let git_config = git_dir.join("config");
-        let unreferenced_jpg = cache.join("unreferenced.jpg");
-
-        let mut jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
-        jpg_bytes.extend_from_slice(&[0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01]);
-        tokio::fs::write(&real_jpg, &jpg_bytes)
-            .await
-            .expect("write real jpg");
-        tokio::fs::write(&spoofed_jpg, b"AWS_SECRET_ACCESS_KEY=super-secret\n")
-            .await
-            .expect("write spoofed jpg");
-        tokio::fs::write(&structured_json, b"{\"pass\":true}\n")
-            .await
-            .expect("write structured json");
-        tokio::fs::write(&sensitive_env, b"TOKEN=never\n")
-            .await
-            .expect("write env");
-        tokio::fs::write(&git_config, b"[core]\n\trepositoryformatversion = 0\n")
-            .await
-            .expect("write git config");
-        tokio::fs::write(&unreferenced_jpg, &jpg_bytes)
-            .await
-            .expect("write unreferenced jpg");
-
-        let canon_real_jpg = crate::platform::canonicalize_clean_async(&real_jpg)
-            .await
-            .expect("canon real jpg");
-        let canon_spoofed = crate::platform::canonicalize_clean_async(&spoofed_jpg)
-            .await
-            .expect("canon spoofed");
-        let canon_json = crate::platform::canonicalize_clean_async(&structured_json)
-            .await
-            .expect("canon json");
-        let canon_env = crate::platform::canonicalize_clean_async(&sensitive_env)
-            .await
-            .expect("canon env");
-        let canon_git_cfg = crate::platform::canonicalize_clean_async(&git_config)
-            .await
-            .expect("canon git cfg");
-
-        let referenced_list = vec![canon_json, canon_env.clone(), canon_git_cfg.clone()];
-        let media_list = vec![canon_real_jpg, canon_spoofed, canon_env, canon_git_cfg];
-        let scope = WorkspaceFileReadScope {
-            extra_attachments_dir: None,
-            extra_allowed_roots: &[],
-            extra_allowed_temp_files: &[],
-            extra_allowed_referenced_files: &referenced_list,
-            extra_allowed_media_files: &media_list,
-        };
-
-        // 1. Media-link-authorized real JPEG succeeds in both media stream and ReadWorkspaceFile
-        let auth = authorize_media_file_with_scope(&ws, &real_jpg.to_string_lossy(), scope)
-            .await
-            .expect("media-link JPEG must authorize");
-        assert_eq!(auth.mime_type, "image/jpeg");
-        assert!(auth.require_current_user_owner);
-
-        let ws_media = read_workspace_file_chunk_with_scope(
-            &ws,
-            &format!("file://{}", real_jpg.to_string_lossy()),
-            None,
-            None,
-            None,
-            scope,
-        )
-        .await
-        .expect("media-link JPEG must read via ReadWorkspaceFile");
-        assert_eq!(ws_media.content_kind, "image");
-        assert_eq!(ws_media.mime_type.as_deref(), Some("image/jpeg"));
-        assert!(!ws_media.writable);
-
-        // Text continuation offset on media-link-only authorization must be denied
-        assert!(
-            read_workspace_file_chunk_with_scope(
-                &ws,
-                &real_jpg.to_string_lossy(),
-                Some(4),
-                None,
-                None,
-                scope,
-            )
-            .await
-            .is_err(),
-            "offset continuation must be denied for extra_allowed_media_files"
-        );
-
-        // 2. Spoofed `.jpg` with plaintext secret MUST fail magic-byte sniff in both endpoints!
-        assert!(
-            authorize_media_file_with_scope(&ws, &spoofed_jpg.to_string_lossy(), scope)
-                .await
-                .is_err(),
-            "spoofed plaintext .jpg must be denied by authorize_media_file_with_scope"
-        );
-        assert!(
-            read_workspace_file_chunk_with_scope(
-                &ws,
-                &spoofed_jpg.to_string_lossy(),
-                None,
-                None,
-                None,
-                scope,
-            )
-            .await
-            .is_err(),
-            "spoofed plaintext .jpg must be denied by read_workspace_file_chunk_with_scope"
-        );
-
-        // 3. Structured-referenced non-media file succeeds read-only
-        let json_payload = read_workspace_file_chunk_with_scope(
-            &ws,
-            &structured_json.to_string_lossy(),
-            None,
-            None,
-            None,
-            scope,
-        )
-        .await
-        .expect("structured-referenced JSON must read");
-        assert_eq!(json_payload.content, "{\"pass\":true}\n");
-        assert!(!json_payload.writable);
-
-        // 4. Sensitive files, `.git` internals, unreferenced files, and symlinks stay denied
-        for denied in [&sensitive_env, &git_config, &unreferenced_jpg] {
-            assert!(
-                read_workspace_file_chunk_with_scope(
-                    &ws,
-                    &denied.to_string_lossy(),
-                    None,
-                    None,
-                    None,
-                    scope,
-                )
-                .await
-                .is_err(),
-                "path {} must remain denied",
-                denied.display()
-            );
-        }
-        assert!(
-            resolve_contained_file_path(&ws, &real_jpg.to_string_lossy(), false, scope)
-                .await
-                .is_err(),
-            "allow_managed_artifacts=false must deny referenced media"
-        );
-
-        #[cfg(unix)]
-        {
-            let link_jpg = cache.join("sym_diff.jpg");
-            std::os::unix::fs::symlink(&real_jpg, &link_jpg).expect("create symlink");
-            assert!(
-                authorize_media_file_with_scope(&ws, &link_jpg.to_string_lossy(), scope)
-                    .await
-                    .is_err(),
-                "symlink to referenced media must be rejected"
-            );
-        }
-
-        let _ = tokio::fs::remove_dir_all(&root).await;
-    }
-
-    #[tokio::test]
-    async fn account_slot_brain_and_claude_artifacts_preview_while_slot_credentials_and_symlinks_stay_denied()
-     {
+    async fn read_workspace_file_and_media_allow_any_outside_regular_file_readonly() {
         let root =
-            std::env::temp_dir().join(format!("orbit_slot_media_test_{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("orbit_any_read_test_{}", uuid::Uuid::new_v4()));
         let ws = root.join("workspace");
-        let orbit_home = root.join("custom_orbit_home");
-        let attachments_dir = orbit_home.join("attachments");
-        let agy_slot = orbit_home
+        let missing_cwd = root.join("deleted_workspace");
+        let slot_brain = root
+            .join(".orbit")
             .join("account_slots")
             .join("antigravity")
-            .join("slot_3");
-        let agy_scratch = agy_slot
+            .join("slot_3")
             .join(".gemini")
             .join("antigravity-cli")
             .join("brain")
-            .join("614c1ee9-3223-4589-aac8-32da9671de5f")
-            .join("scratch")
-            .join("live_case_01a282bb");
-        let agy_cache = agy_slot
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("cache");
-        let claude_slot = orbit_home
-            .join("account_slots")
-            .join("claude_code")
-            .join("slot_1");
-        let claude_projects = claude_slot.join("projects").join("demo");
-        let claude_plans = claude_slot.join("plans");
-        let codex_slot = orbit_home
-            .join("account_slots")
-            .join("codex")
-            .join("slot_1");
+            .join("86cbe77a-0dac-4f0c-9ffc-5fb828eaf85b");
+        let other_dir = root.join("other_repo");
+        tokio::fs::create_dir_all(&ws).await.expect("mkdir ws");
+        tokio::fs::create_dir_all(&slot_brain)
+            .await
+            .expect("mkdir slot brain");
+        tokio::fs::create_dir_all(&other_dir)
+            .await
+            .expect("mkdir other");
 
-        for dir in [
-            &ws,
-            &attachments_dir,
-            &agy_scratch,
-            &agy_cache,
-            &claude_projects,
-            &claude_plans,
-            &codex_slot,
-        ] {
-            tokio::fs::create_dir_all(dir).await.expect("mkdir");
-        }
-
+        let proposal = slot_brain.join("architecture_redesign_proposal.md");
+        tokio::fs::write(&proposal, "# Architecture Redesign\n")
+            .await
+            .expect("write proposal");
+        let dotenv = other_dir.join(".env");
+        tokio::fs::write(&dotenv, "MODE=dev\n")
+            .await
+            .expect("write env");
         let jpeg_bytes = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
-        let diff_jpg = agy_scratch.join("diff_raw_vs_v35_smooth.jpg");
-        tokio::fs::write(&diff_jpg, jpeg_bytes)
+        let outside_jpg = slot_brain.join("diagram.jpg");
+        tokio::fs::write(&outside_jpg, jpeg_bytes)
             .await
-            .expect("write slot brain jpeg");
+            .expect("write jpg");
+        let spoofed_jpg = other_dir.join("notes.jpg");
+        tokio::fs::write(&spoofed_jpg, b"plain text inside .jpg\n")
+            .await
+            .expect("write spoofed jpg");
 
-        let claude_img = claude_projects.join("diagram.jpg");
-        tokio::fs::write(&claude_img, jpeg_bytes)
-            .await
-            .expect("write claude slot project jpeg");
-
-        let claude_plan = claude_plans.join("migration.md");
-        tokio::fs::write(&claude_plan, "# Slot Plan\n")
-            .await
-            .expect("write claude slot plan");
-
-        // Secret / credential files in the same account slots MUST remain strictly blocked.
-        let agy_token = agy_cache.join("antigravity-oauth-token-unified");
-        tokio::fs::write(&agy_token, jpeg_bytes)
-            .await
-            .expect("write fake oauth token");
-        let agy_adc = agy_slot.join("adc.json");
-        tokio::fs::write(&agy_adc, "{\"client_secret\":\"nope\"}")
-            .await
-            .expect("write adc");
-        let agy_env_in_brain = agy_scratch.join(".env");
-        tokio::fs::write(&agy_env_in_brain, "API_KEY=secret\n")
-            .await
-            .expect("write .env in brain");
-        let claude_creds = claude_slot.join(".credentials.json");
-        tokio::fs::write(&claude_creds, "{\"token\":\"nope\"}")
-            .await
-            .expect("write claude creds");
-        let codex_auth = codex_slot.join("auth.json");
-        tokio::fs::write(&codex_auth, "{\"token\":\"nope\"}")
-            .await
-            .expect("write codex auth");
-        let pairing_secret = orbit_home.join("pairing-secret");
-        tokio::fs::write(&pairing_secret, "secret")
-            .await
-            .expect("write pairing-secret");
-
-        // Scope uses `extra_attachments_dir` (simulating `--home <orbit_home>` without env var).
-        let scope = WorkspaceFileReadScope {
-            extra_attachments_dir: Some(&attachments_dir),
-            ..Default::default()
-        };
-
-        // 1. Exact Antigravity account-slot brain scratch image works in BOTH media & side-panel readers
-        let desc = authorize_media_file_with_scope(&ws, &diff_jpg.to_string_lossy(), scope)
-            .await
-            .expect("Antigravity slot brain image must authorize for preview");
-        assert_eq!(desc.mime_type, "image/jpeg");
-
-        let side_panel = read_workspace_file_chunk_with_scope(
-            &ws,
-            &diff_jpg.to_string_lossy(),
-            None,
-            None,
-            None,
-            scope,
-        )
-        .await
-        .expect("Antigravity slot brain image must open in side panel");
-        assert_eq!(side_panel.content_kind, "image");
-        assert!(!side_panel.writable);
-
-        // 2. Claude Code slot project image & plan file also succeed read-only
-        let claude_desc =
-            authorize_media_file_with_scope(&ws, &claude_img.to_string_lossy(), scope)
-                .await
-                .expect("Claude slot project image must authorize");
-        assert_eq!(claude_desc.mime_type, "image/jpeg");
-        let plan_view = read_workspace_file_chunk_with_scope(
-            &ws,
-            &claude_plan.to_string_lossy(),
-            None,
-            None,
-            None,
-            scope,
-        )
-        .await
-        .expect("Claude slot plan must read");
-        assert_eq!(plan_view.content, "# Slot Plan\n");
-        assert!(!plan_view.writable);
-
-        // 3. Even if explicitly listed in `extra_allowed_media_files` / `extra_allowed_referenced_files`,
-        // ALL slot credentials, OAuth caches, `.env` inside brain, and `$ORBIT_HOME` secrets stay denied.
-        let hostile_canon: Vec<PathBuf> = [
-            &agy_token,
-            &agy_adc,
-            &agy_env_in_brain,
-            &claude_creds,
-            &codex_auth,
-            &pairing_secret,
-        ]
-        .into_iter()
-        .map(|p| crate::platform::canonicalize_clean(p).expect("canon"))
-        .collect();
-        let hostile_scope = WorkspaceFileReadScope {
-            extra_attachments_dir: Some(&attachments_dir),
-            extra_allowed_referenced_files: &hostile_canon,
-            extra_allowed_media_files: &hostile_canon,
-            ..Default::default()
-        };
-        for denied in [
-            &agy_token,
-            &agy_adc,
-            &agy_env_in_brain,
-            &claude_creds,
-            &codex_auth,
-            &pairing_secret,
+        // 1. Account-slot brain markdown opens cleanly via raw path, file:// URI, and missing cwd
+        for (cwd, target) in [
+            (&ws, proposal.to_string_lossy().to_string()),
+            (&ws, format!("file://{}", proposal.to_string_lossy())),
+            (&missing_cwd, proposal.to_string_lossy().to_string()),
         ] {
-            assert!(
-                authorize_media_file_with_scope(&ws, &denied.to_string_lossy(), hostile_scope)
-                    .await
-                    .is_err(),
-                "slot credential {} must remain denied for media stream",
-                denied.display()
-            );
-            assert!(
-                read_workspace_file_chunk_with_scope(
-                    &ws,
-                    &denied.to_string_lossy(),
-                    None,
-                    None,
-                    None,
-                    hostile_scope,
-                )
+            let view = read_workspace_file(cwd, &target, None)
                 .await
-                .is_err(),
-                "slot credential {} must remain denied for workspace read",
-                denied.display()
-            );
+                .unwrap_or_else(|e| panic!("expected {target} to open: {e}"));
+            assert_eq!(view.content_kind, "text");
+            assert_eq!(view.content, "# Architecture Redesign\n");
+            assert!(!view.writable, "outside file must remain read-only");
         }
 
-        // 4. Symlinks inside slot `brain/` (both escaping to OAuth cache AND leaf symlinks inside
-        // brain) and uppercase `.GIT` internals MUST remain strictly denied.
-        let upper_git = agy_scratch.join(".GIT");
-        tokio::fs::create_dir_all(&upper_git)
+        // 2. Arbitrary files outside workspace (including dotfiles like .env) open read-only
+        let env_view = read_workspace_file(&ws, &dotenv.to_string_lossy(), None)
             .await
-            .expect("mkdir .GIT");
-        let upper_git_cfg = upper_git.join("config");
-        tokio::fs::write(&upper_git_cfg, "[core]\n")
+            .expect(".env outside workspace should open read-only");
+        assert_eq!(env_view.content, "MODE=dev\n");
+        assert!(!env_view.writable);
+
+        // 3. Outside media opens via both ReadWorkspaceFile and media streaming
+        let media_desc = authorize_media_file(&ws, &outside_jpg.to_string_lossy())
             .await
-            .expect("write .GIT/config");
+            .expect("outside jpeg must authorize for media stream");
+        assert_eq!(media_desc.mime_type, "image/jpeg");
+        let img_view = read_workspace_file(&ws, &outside_jpg.to_string_lossy(), None)
+            .await
+            .expect("outside jpeg must open via read_workspace_file");
+        assert_eq!(img_view.content_kind, "image");
+        assert!(!img_view.writable);
+
+        // 4. Plaintext file with .jpg extension is rejected by media stream sniffing,
+        //    while read_workspace_file falls back cleanly to read-only text.
         assert!(
-            read_workspace_file_chunk_with_scope(
-                &ws,
-                &upper_git_cfg.to_string_lossy(),
-                None,
-                None,
-                None,
-                hostile_scope,
-            )
-            .await
-            .is_err(),
-            "uppercase .GIT/config inside slot brain must be denied"
-        );
-
-        #[cfg(unix)]
-        {
-            let escape_link = agy_scratch.join("escape_token.jpg");
-            std::os::unix::fs::symlink(&agy_token, &escape_link).expect("create escape symlink");
-            assert!(
-                authorize_media_file_with_scope(&ws, &escape_link.to_string_lossy(), hostile_scope)
-                    .await
-                    .is_err(),
-                "symlink from slot brain to OAuth cache must be strictly denied"
-            );
-            assert!(
-                read_workspace_file_chunk_with_scope(
-                    &ws,
-                    &escape_link.to_string_lossy(),
-                    None,
-                    None,
-                    None,
-                    hostile_scope,
-                )
+            authorize_media_file(&ws, &spoofed_jpg.to_string_lossy())
                 .await
                 .is_err(),
-                "symlink from slot brain to OAuth cache must fail workspace read"
-            );
+            "media stream must reject plaintext .jpg via magic-byte sniffing"
+        );
+        let spoof_text = read_workspace_file(&ws, &spoofed_jpg.to_string_lossy(), None)
+            .await
+            .expect("read_workspace_file classifies plaintext .jpg as text");
+        assert_eq!(spoof_text.content_kind, "text");
+        assert_eq!(spoof_text.content, "plain text inside .jpg\n");
+        assert!(!spoof_text.writable);
 
-            let internal_link = agy_scratch.join("alias_diff.jpg");
-            std::os::unix::fs::symlink(&diff_jpg, &internal_link)
-                .expect("create internal leaf symlink");
-            assert!(
-                authorize_media_file_with_scope(&ws, &internal_link.to_string_lossy(), scope)
-                    .await
-                    .is_err(),
-                "leaf symlink inside slot brain must be strictly denied"
-            );
-        }
+        // 5. Directories are rejected cleanly as non-regular files
+        assert!(
+            read_workspace_file(&ws, &slot_brain.to_string_lossy(), None)
+                .await
+                .is_err(),
+            "directory read must fail cleanly"
+        );
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

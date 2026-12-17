@@ -121,6 +121,7 @@ async fn expect_rpc_err(
                     | WireMessage::AgentCreated { request_id: r, .. }
                     | WireMessage::ConnectedHostsSnapshot { request_id: r, .. }
                     | WireMessage::ConnectedHostAdded { request_id: r, .. }
+                    | WireMessage::MeshScopeMigrated { request_id: r, .. }
                     | WireMessage::MeshTokensSnapshot { request_id: r, .. }
                     | WireMessage::MeshTokenIssued { request_id: r, .. }
                     | WireMessage::ScheduleCreated { request_id: r, .. }
@@ -192,6 +193,15 @@ fn inject_request_id(msg: WireMessage, req_id: Uuid) -> WireMessage {
             mesh_id,
             members,
             removed_hosts,
+        },
+        WireMessage::MigrateMeshScope {
+            from_mesh_id,
+            to_mesh_id,
+            ..
+        } => WireMessage::MigrateMeshScope {
+            request_id: req_id,
+            from_mesh_id,
+            to_mesh_id,
         },
         WireMessage::ListConnectedHosts { mesh_id, .. } => WireMessage::ListConnectedHosts {
             request_id: req_id,
@@ -2130,4 +2140,273 @@ async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
     );
 
     drop((unscoped_client, empty_mesh_client, alice_client));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_mesh_expansion_reuses_token_migrates_sessions_and_adopts_active_mesh() {
+    ensure_mock_claude_installed();
+
+    let d_dev = new_temp_dir("s7_dev");
+    let d_peer_a = new_temp_dir("s7_peer_a");
+    let d_peer_b = new_temp_dir("s7_peer_b");
+
+    let (dev_addr, dev_rt) = spawn_embedded_daemon(d_dev.to_path_buf(), None)
+        .await
+        .expect("spawn dev");
+    let (pa_addr, pa_rt) = spawn_embedded_daemon(d_peer_a.to_path_buf(), None)
+        .await
+        .expect("spawn peer_a");
+    let (pb_addr, pb_rt) = spawn_embedded_daemon(d_peer_b.to_path_buf(), None)
+        .await
+        .expect("spawn peer_b");
+
+    let dev_id = dev_rt.host_info.host_id.clone();
+    let pa_id = pa_rt.host_info.host_id.clone();
+    let pb_id = pb_rt.host_info.host_id.clone();
+    let dev_secret = dev_rt.active_pairing_secret().expect("dev secret");
+
+    let repo_dev = new_temp_dir("s7_repo_dev");
+    init_git_repo_with_files(&repo_dev, "main", &[("f.txt", "dev\n")], "init");
+
+    let master_old = connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, Some("fleet_old")).await;
+
+    let issue_scoped = |client: &HostSessionHandle,
+                        mesh: &str,
+                        peer: &str,
+                        label: &str,
+                        hosts: Vec<String>| {
+        let client = client.clone();
+        let mesh = mesh.to_string();
+        let peer = peer.to_string();
+        let label = label.to_string();
+        async move {
+            let req_id = Uuid::new_v4();
+            let reply = client
+                .request(
+                    WireMessage::IssueMeshToken {
+                        request_id: req_id,
+                        mesh_id: mesh,
+                        peer_host_id: peer,
+                        label: Some(label),
+                        allowed_host_ids: hosts,
+                        ttl_secs: None,
+                    },
+                    Duration::from_secs(5),
+                    |w| matches!(w, WireMessage::MeshTokenIssued { request_id, .. } if *request_id == req_id),
+                )
+                .await
+                .expect("IssueMeshToken wire rpc");
+            match reply {
+                WireMessage::MeshTokenIssued { token, secret, .. } => (*token, secret),
+                other => panic!("expected MeshTokenIssued, got {other:?}"),
+            }
+        }
+    };
+
+    // 1. IssueMeshToken idempotence + in-place expansion vs shrink revocation
+    let (tok_1, sec_1) = issue_scoped(
+        &master_old,
+        "fleet_old",
+        &pa_id,
+        "PeerA",
+        vec![dev_id.clone(), pa_id.clone()],
+    )
+    .await;
+    let tok_sess_1 = connect_direct_scoped(&dev_rt, dev_addr, &sec_1, Some("fleet_old")).await;
+    let sub_1 = tok_sess_1.subscribe();
+
+    // Re-issuing with identical host set (different order) must reuse same token_id & secret
+    // without disconnecting the live session.
+    let (tok_1_same, sec_1_same) = issue_scoped(
+        &master_old,
+        "fleet_old",
+        &pa_id,
+        "PeerA",
+        vec![pa_id.clone(), dev_id.clone()],
+    )
+    .await;
+    assert_eq!(tok_1_same.token_id, tok_1.token_id);
+    assert_eq!(sec_1_same, sec_1);
+    assert!(
+        !wait_session_disconnected(sub_1, Duration::from_millis(600)).await,
+        "idempotent IssueMeshToken must NOT disconnect active peer session"
+    );
+
+    // Expanding the fleet with pb_id must preserve token_id & secret, update allowed_host_ids
+    // in place, and notify the narrow live session so it reconnects with the SAME secret.
+    let sub_exp = tok_sess_1.subscribe();
+    let (tok_exp, sec_exp) = issue_scoped(
+        &master_old,
+        "fleet_old",
+        &pa_id,
+        "PeerA",
+        vec![dev_id.clone(), pa_id.clone(), pb_id.clone()],
+    )
+    .await;
+    assert_eq!(tok_exp.token_id, tok_1.token_id);
+    assert_eq!(sec_exp, sec_1);
+    assert!(tok_exp.allowed_host_ids.contains(&pb_id));
+    assert!(
+        wait_session_disconnected(sub_exp, Duration::from_secs(5)).await,
+        "stale narrow live session must disconnect cleanly to reload expanded allowed_host_ids"
+    );
+    // Reconnecting with the SAME secret must succeed immediately and reflect expanded scope.
+    let tok_sess_reconnected =
+        connect_direct_scoped(&dev_rt, dev_addr, &sec_1, Some("fleet_old")).await;
+    let sub_shrink = tok_sess_reconnected.subscribe();
+
+    // Shrinking the host set (removing pb_id) MUST revoke the old token and mint a new secret.
+    let (tok_shrunk, sec_shrunk) = issue_scoped(
+        &master_old,
+        "fleet_old",
+        &pa_id,
+        "PeerA",
+        vec![dev_id.clone(), pa_id.clone()],
+    )
+    .await;
+    assert_ne!(tok_shrunk.token_id, tok_1.token_id);
+    assert_ne!(sec_shrunk, sec_1);
+    assert!(
+        wait_session_disconnected(sub_shrink, Duration::from_secs(5)).await,
+        "shrinking allowed_host_ids must disconnect old peer session immediately"
+    );
+    assert!(
+        !dev_rt
+            .store
+            .is_mesh_token_active(&tok_1.token_id, &sec_1, chrono::Utc::now())
+            .expect("check revoked"),
+        "old secret must be revoked after shrinking allowed_host_ids"
+    );
+
+    // 2. MeshToken session MUST be denied MigrateMeshScope (`mesh_token_forbidden`)
+    let tok_sess_shrunk =
+        connect_direct_scoped(&dev_rt, dev_addr, &sec_shrunk, Some("fleet_old")).await;
+    expect_rpc_err(
+        &tok_sess_shrunk,
+        WireMessage::MigrateMeshScope {
+            request_id: Uuid::new_v4(),
+            from_mesh_id: "fleet_old".into(),
+            to_mesh_id: "fleet_new".into(),
+        },
+        "mesh_token_forbidden",
+    )
+    .await;
+
+    // 3. Create agents in `fleet_old` and `fleet_other`, wire peer_a & peer_b into `fleet_new`
+    let ag_migrate = create_scoped_agent_via_wire(
+        &master_old,
+        &repo_dev,
+        "Migrate Me",
+        None,
+        MeshScope::new("fleet_old", Vec::<String>::new()),
+    )
+    .await
+    .expect("create ag_migrate");
+    let master_other =
+        connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, Some("fleet_other")).await;
+    let ag_other = create_scoped_agent_via_wire(
+        &master_other,
+        &repo_dev,
+        "Stay In Other",
+        None,
+        MeshScope::new("fleet_other", Vec::<String>::new()),
+    )
+    .await
+    .expect("create ag_other");
+
+    let master_new = connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, Some("fleet_new")).await;
+    let sync_req = Uuid::new_v4();
+    let _ = master_new
+        .request(
+            WireMessage::SyncMeshMembers {
+                request_id: sync_req,
+                mesh_id: "fleet_new".into(),
+                members: vec![
+                    member_spec_direct(&pa_rt, pa_addr, "PeerA", 100),
+                    member_spec_direct(&pb_rt, pb_addr, "PeerB", 100),
+                ],
+                removed_hosts: HashMap::new(),
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::ConnectedHostsSnapshot { request_id, .. } if *request_id == sync_req),
+        )
+        .await
+        .expect("SyncMeshMembers fleet_new");
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            let rows = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh("fleet_new")
+                .await;
+            rows.len() == 2 && rows.iter().all(|r| r.status == ConnectedHostStatus::Online)
+        })
+        .await,
+        "both peers in fleet_new must come online"
+    );
+
+    // Master migrates `fleet_old -> fleet_new`
+    let mig_req = Uuid::new_v4();
+    let mig_resp = master_new
+        .request(
+            WireMessage::MigrateMeshScope {
+                request_id: mig_req,
+                from_mesh_id: "fleet_old".into(),
+                to_mesh_id: "fleet_new".into(),
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::MeshScopeMigrated { request_id, .. } if *request_id == mig_req),
+        )
+        .await
+        .expect("migrate mesh scope");
+    match mig_resp {
+        WireMessage::MeshScopeMigrated {
+            migrated_agents, ..
+        } => assert!(migrated_agents >= 1),
+        other => panic!("expected MeshScopeMigrated, got {other:?}"),
+    }
+
+    // Migrated agent immediately discovers both PeerA and PeerB in `fleet_new` via MCP without restart
+    let hosts_out = exec_tool_ok(
+        &dev_rt,
+        Some(&ag_migrate.agent_id),
+        "orbit_control",
+        json!({"action": "list_hosts"}),
+    )
+    .await;
+    assert!(hosts_out.text.contains(&pa_id));
+    assert!(hosts_out.text.contains(&pb_id));
+
+    // Unrelated tenant agent in `fleet_other` remains untouched by `fleet_old -> fleet_new`
+    let other_after_mig = dev_rt
+        .store
+        .get_agent(&ag_other.agent_id)
+        .expect("get other")
+        .expect("exists");
+    assert_eq!(
+        other_after_mig.mesh_scope(),
+        MeshScope::new("fleet_other", Vec::<String>::new())
+    );
+
+    // 4. Master human SendPrompt from active `fleet_new` session automatically adopts `fleet_new`
+    //    onto a top-level thread still bound to an older mesh (`fleet_other`).
+    send_prompt_rpc(&master_new, &ag_other.agent_id, "[MOCK:QUICK]").await;
+    let other_after_prompt = dev_rt
+        .store
+        .get_agent(&ag_other.agent_id)
+        .expect("get other after prompt")
+        .expect("exists");
+    assert_eq!(
+        other_after_prompt.mesh_scope(),
+        MeshScope::new("fleet_new", Vec::<String>::new()),
+        "human SendPrompt from Master in active fleet_new must move old thread onto fleet_new"
+    );
+
+    drop((
+        master_old,
+        master_other,
+        master_new,
+        tok_sess_1,
+        tok_sess_reconnected,
+        tok_sess_shrunk,
+    ));
 }

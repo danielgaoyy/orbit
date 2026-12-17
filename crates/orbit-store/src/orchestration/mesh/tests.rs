@@ -291,3 +291,211 @@ fn scoped_connected_hosts_tombstones_and_mesh_tokens_lifecycle() {
         .expect("schedule present");
     assert_eq!(loaded_sched.mesh_scope, sched.mesh_scope);
 }
+
+#[test]
+fn migrate_mesh_scope_and_token_scope_matching_preserve_unrelated_meshes() {
+    let store = OrbitStore::open_in_memory().expect("in-memory store");
+    let now = Utc::now();
+
+    let ws = orbit_protocol::WorkspaceSummary {
+        workspace_id: "ws_mig".into(),
+        cwd: "/tmp/mig".into(),
+        title: "mig".into(),
+        project_root: Some("/tmp/mig".into()),
+        git_branch: Some("main".into()),
+        is_worktree: false,
+        source_cwd: None,
+        base_ref: None,
+        parent_workspace_id: None,
+        archived_at: None,
+        background: false,
+        setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+        mission_goal: None,
+        board_revision: 0,
+        title_locked: false,
+        auto_clustered: false,
+        is_curated: false,
+        updated_at: now,
+    };
+    store.upsert_workspace(&ws).expect("upsert ws");
+
+    let mk_agent = |id: &str, mesh_id: &str, hosts: Option<&str>, ts: chrono::DateTime<Utc>| {
+        let mut labels = HashMap::new();
+        labels.insert(orbit_protocol::LABEL_MESH_ID.to_string(), mesh_id.into());
+        if let Some(h) = hosts {
+            labels.insert(orbit_protocol::LABEL_MESH_HOSTS.to_string(), h.into());
+        }
+        orbit_protocol::AgentSummary {
+            agent_id: id.into(),
+            workspace_id: "ws_mig".into(),
+            cwd: "/tmp/mig".into(),
+            title: id.into(),
+            provider: orbit_protocol::ProviderKind::ClaudeCode,
+            acp_agent_id: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::FullAccess,
+            status: orbit_protocol::AgentStatus::Idle,
+            attention: orbit_protocol::AttentionState::None,
+            parent_agent_id: None,
+            parent_host_id: None,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_phase: None,
+            foreground_started_at_ms: None,
+            last_activity_at: Some(ts),
+            last_human_prompt_at: Some(ts),
+            created_at: ts,
+            updated_at: ts,
+        }
+    };
+
+    let older_ts = now - chrono::Duration::hours(2);
+    store
+        .upsert_agent(&mk_agent("ag_old_1", "mesh_old", None, older_ts), None)
+        .expect("ag_old_1");
+    store
+        .upsert_agent(
+            &mk_agent("ag_old_narrow", "mesh_old", Some("host_a"), older_ts),
+            None,
+        )
+        .expect("ag_old_narrow");
+    store
+        .upsert_agent(&mk_agent("ag_bob", "mesh_bob", None, older_ts), None)
+        .expect("ag_bob");
+
+    let mk_sched = |id: &str, mesh_id: &str| ScheduleSpec {
+        schedule_id: id.into(),
+        kind: ScheduleKind::Schedule,
+        name: id.into(),
+        cron_expr: "0 2 * * *".into(),
+        timezone: None,
+        prompt: "Run".into(),
+        status: ScheduleStatus::Active,
+        target: ScheduleTarget::ExistingAgent {
+            agent_id: "ag_old_1".into(),
+        },
+        max_runs: None,
+        run_count: 0,
+        expires_at: None,
+        last_run_at: None,
+        next_run_at: None,
+        created_by_agent: None,
+        mesh_scope: MeshScope::new(mesh_id, vec!["host_a".into()]),
+        created_at: older_ts,
+        updated_at: older_ts,
+    };
+    store
+        .upsert_schedule(&mk_sched("sch_old", "mesh_old"))
+        .expect("sch_old");
+    store
+        .upsert_schedule(&mk_sched("sch_bob", "mesh_bob"))
+        .expect("sch_bob");
+
+    let (mig_agents, mig_scheds) = store
+        .migrate_mesh_scope("mesh_old", "mesh_new")
+        .expect("migrate_mesh_scope");
+    assert_eq!(mig_agents.len(), 2);
+    assert_eq!(mig_scheds.len(), 1);
+
+    let ag1 = store.get_agent("ag_old_1").expect("get").expect("exists");
+    assert_eq!(
+        ag1.mesh_scope(),
+        MeshScope::new("mesh_new", Vec::<String>::new())
+    );
+    assert_eq!(
+        ag1.updated_at, older_ts,
+        "mesh migration must preserve agent updated_at"
+    );
+
+    let ag_narrow = store
+        .get_agent("ag_old_narrow")
+        .expect("get")
+        .expect("exists");
+    assert_eq!(
+        ag_narrow.mesh_scope(),
+        MeshScope::new("mesh_new", vec!["host_a".into()])
+    );
+
+    let ag_bob = store.get_agent("ag_bob").expect("get").expect("exists");
+    assert_eq!(
+        ag_bob.mesh_scope(),
+        MeshScope::new("mesh_bob", Vec::<String>::new()),
+        "unrelated tenant mesh must stay untouched"
+    );
+
+    let sch_old = store.get_schedule("sch_old").expect("get").expect("exists");
+    assert_eq!(
+        sch_old.mesh_scope,
+        MeshScope::new("mesh_new", vec!["host_a".into()])
+    );
+    let sch_bob = store.get_schedule("sch_bob").expect("get").expect("exists");
+    assert_eq!(
+        sch_bob.mesh_scope,
+        MeshScope::new("mesh_bob", vec!["host_a".into()])
+    );
+
+    // Token scope matching check for in-place allowlist expansion
+    let mut tok = StoredMeshToken {
+        token_id: "mt_exp".into(),
+        mesh_id: "mesh_new".into(),
+        peer_host_id: "host_peer".into(),
+        label: "Peer".into(),
+        secret: "secret_expand_token_1234567890".into(),
+        allowed_host_ids: vec!["host_a".into(), "host_b".into()],
+        created_at: now,
+        expires_at: None,
+        revoked_at: None,
+        last_used_at: None,
+    };
+    store.upsert_mesh_token(&tok).expect("upsert tok");
+    assert!(
+        store
+            .is_mesh_token_active_matching_scope(
+                "mt_exp",
+                &tok.secret,
+                &["host_b".into(), "host_a".into()],
+                now,
+            )
+            .expect("match")
+    );
+    tok.allowed_host_ids.push("host_c".into());
+    store.upsert_mesh_token(&tok).expect("expand tok");
+    assert!(
+        !store
+            .is_mesh_token_active_matching_scope(
+                "mt_exp",
+                &tok.secret,
+                &["host_a".into(), "host_b".into()],
+                now,
+            )
+            .expect("stale narrow scope must fail match")
+    );
+    assert!(
+        store
+            .is_mesh_token_active_matching_scope(
+                "mt_exp",
+                &tok.secret,
+                &["host_a".into(), "host_b".into(), "host_c".into()],
+                now,
+            )
+            .expect("expanded scope must match")
+    );
+}

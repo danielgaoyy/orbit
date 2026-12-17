@@ -518,6 +518,7 @@ pub struct AgentOrchestrator {
     message_delivery: RwLock<Option<Arc<AgentMessageDelivery>>>,
     personal_router: RwLock<Option<Arc<crate::personal_router::PersonalRouterManager>>>,
     account_slots: RwLock<Option<Arc<crate::account_slots::AccountSlotsManager>>>,
+    goals: RwLock<Option<std::sync::Weak<crate::goals::GoalMonitorEngine>>>,
     workspace_watcher: RwLock<Option<Arc<crate::workspace_watcher::WorkspaceWatcherManager>>>,
     live_composer_drafts: std::sync::Mutex<LiveComposerDraftStore>,
     pub broadcast_tx: broadcast::Sender<DaemonBroadcast>,
@@ -1214,6 +1215,7 @@ impl AgentOrchestrator {
             message_delivery: RwLock::new(None),
             personal_router: RwLock::new(None),
             account_slots: RwLock::new(None),
+            goals: RwLock::new(None),
             workspace_watcher: RwLock::new(None),
             live_composer_drafts: std::sync::Mutex::new(LiveComposerDraftStore::default()),
             broadcast_tx,
@@ -1423,6 +1425,18 @@ impl AgentOrchestrator {
         &self,
     ) -> Option<Arc<crate::account_slots::AccountSlotsManager>> {
         self.account_slots.read().await.clone()
+    }
+
+    pub async fn set_goals(&self, goals: &Arc<crate::goals::GoalMonitorEngine>) {
+        *self.goals.write().await = Some(Arc::downgrade(goals));
+    }
+
+    pub(crate) async fn goals(&self) -> Option<Arc<crate::goals::GoalMonitorEngine>> {
+        self.goals
+            .read()
+            .await
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
     }
 
     pub async fn set_workspace_watcher(

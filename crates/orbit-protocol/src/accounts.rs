@@ -280,6 +280,17 @@ pub enum ConversationFailoverStatus {
     AllExhausted,
 }
 
+impl ConversationFailoverStatus {
+    /// Returns `true` when the conversation is paused/blocked awaiting an account switch or
+    /// credential reload after quota exhaustion.
+    pub const fn is_quota_blocked(self) -> bool {
+        matches!(
+            self,
+            Self::OfferAvailable | Self::PausedPartialTurn | Self::AllExhausted
+        )
+    }
+}
+
 /// Summary of a ready spare account shown in the one-click failover strip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FailoverCandidateSummary {

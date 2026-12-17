@@ -123,7 +123,9 @@ const MAX_PENDING_GIT_STATUS_REQUESTS: usize = 256;
 const KV_LOCAL_FLEET_ID: &str = "orbit_local_fleet_id_v1";
 const KV_MESH_TOKEN_CACHE: &str = "orbit_mesh_token_cache_v1";
 const KV_MESH_OPT_OUT_TOMBSTONES: &str = "orbit_mesh_opt_out_tombstones_v1";
+const KV_PENDING_MESH_MIGRATIONS: &str = "orbit_pending_mesh_migrations_v1";
 const MESH_RECONCILE_DEBOUNCE_MS: u64 = 350;
+const MESH_AUTH_HEAL_COOLDOWN_SECS: u64 = 15;
 
 #[macro_use]
 mod rpc_mux;
@@ -614,6 +616,7 @@ pub struct OrbitAppCore {
     fleet_relay_auto_attempted: Arc<AtomicBool>,
     mesh_reconcile_scheduled: Arc<AtomicBool>,
     mesh_reconcile_mutex: Arc<tokio::sync::Mutex<()>>,
+    mesh_auth_heal_cooldowns: Mutex<HashMap<(String, String), Instant>>,
     cloud_initial_pull_done: Arc<AtomicBool>,
     last_vault_fingerprint: Arc<RwLock<Option<String>>>,
     account_default_mode: Arc<RwLock<Option<(SessionMode, i64)>>>,
@@ -1039,6 +1042,7 @@ impl OrbitAppCore {
             fleet_relay_auto_attempted: Arc::new(AtomicBool::new(false)),
             mesh_reconcile_scheduled: Arc::new(AtomicBool::new(false)),
             mesh_reconcile_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            mesh_auth_heal_cooldowns: Mutex::new(HashMap::new()),
             cloud_initial_pull_done: Arc::new(AtomicBool::new(false)),
             last_vault_fingerprint: Arc::new(RwLock::new(None)),
             account_default_mode: Arc::new(RwLock::new(initial_account_default_mode)),

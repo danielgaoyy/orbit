@@ -932,13 +932,25 @@ pub(crate) fn extract_slash_goal_objective(
         .filter(|s| !s.is_empty())
 }
 
-/// One-way automatic scope adoption for legacy unscoped threads resumed via human prompt from a
-/// scoped client whose mesh already has at least one active peer registered on this daemon.
-pub(crate) async fn maybe_adopt_session_mesh_scope_for_legacy_agent_async(
+/// Automatic active-mesh scope adoption when the host owner (`SessionAuth::Master`) resumes
+/// a thread via human prompt from a scoped client whose mesh already has at least one active
+/// peer registered on this daemon.
+///
+/// - Unscoped legacy threads adopt `session_scope`.
+/// - Threads previously bound to an older/superseded `mesh_id` migrate their `orbit.mesh_id`
+///   onto `session_scope.mesh_id` so existing conversations stay connected after fleet mesh
+///   transitions or expansions (preserving explicit `orbit.mesh_hosts` narrowing for child
+///   subagents while allowing top-level conversations to see all hosts in the active mesh).
+/// - Strictly denied for `SessionAuth::MeshToken` sessions to preserve multi-tenant walls.
+pub(crate) async fn maybe_adopt_session_mesh_scope_for_master_agent_async(
     runtime: &Arc<DaemonRuntime>,
+    auth: &SessionAuth,
     session_scope: Option<&MeshScope>,
     agent_id: &str,
 ) {
+    if auth.is_mesh_token() {
+        return;
+    }
     let Some(sc) = session_scope.cloned() else {
         return;
     };
@@ -948,7 +960,11 @@ pub(crate) async fn maybe_adopt_session_mesh_scope_for_legacy_agent_async(
         let Ok(Some(agent)) = store.get_agent(&aid) else {
             return None;
         };
-        if agent.mesh_scope().is_some() {
+        let existing_scope = agent.mesh_scope();
+        if existing_scope
+            .as_ref()
+            .is_some_and(|ex| ex.mesh_id == sc.mesh_id)
+        {
             return None;
         }
         let has_active_mesh_peer = store
@@ -957,8 +973,17 @@ pub(crate) async fn maybe_adopt_session_mesh_scope_for_legacy_agent_async(
         if !has_active_mesh_peer {
             return None;
         }
+        let next_scope = match existing_scope {
+            None => sc,
+            Some(ex) if agent.parent_agent_id.is_none() => {
+                // Top-level conversation follows the owner's latest active Fleet Mesh.
+                let _ = ex;
+                sc
+            }
+            Some(ex) => MeshScope::new(sc.mesh_id.clone(), ex.allowed_host_ids).unwrap_or(sc),
+        };
         let mut updated_labels = agent.labels.clone();
-        sc.write_labels(&mut updated_labels);
+        next_scope.write_labels(&mut updated_labels);
         if store
             .update_agent_fields(
                 &aid,

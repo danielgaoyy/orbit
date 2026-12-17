@@ -22,6 +22,8 @@ pub(super) struct CachedMeshToken {
     pub(super) token_id: String,
     pub(super) secret: String,
     pub(super) updated_at_ms: i64,
+    #[serde(default)]
+    pub(super) allowed_host_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

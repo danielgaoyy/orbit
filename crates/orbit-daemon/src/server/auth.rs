@@ -446,6 +446,7 @@ impl SessionAuth {
             Self::MeshToken {
                 token_id,
                 secret,
+                scope,
                 expires_at,
                 ..
             } => {
@@ -458,7 +459,13 @@ impl SessionAuth {
                 if cur_gen == *last_mesh_revocation_gen {
                     return true;
                 }
-                let ok = check_mesh_token_active_async(runtime, token_id, secret).await;
+                let ok = check_mesh_token_active_async(
+                    runtime,
+                    token_id,
+                    secret,
+                    &scope.allowed_host_ids,
+                )
+                .await;
                 if ok {
                     *last_mesh_revocation_gen = cur_gen;
                 }
@@ -474,6 +481,7 @@ impl SessionAuth {
             Self::MeshToken {
                 token_id,
                 secret,
+                scope,
                 expires_at,
                 ..
             } => {
@@ -482,7 +490,8 @@ impl SessionAuth {
                 {
                     return false;
                 }
-                check_mesh_token_active_async(runtime, token_id, secret).await
+                check_mesh_token_active_async(runtime, token_id, secret, &scope.allowed_host_ids)
+                    .await
             }
         }
     }
@@ -492,13 +501,15 @@ async fn check_mesh_token_active_async(
     runtime: &DaemonRuntime,
     token_id: &str,
     secret: &str,
+    allowed_host_ids: &[String],
 ) -> bool {
     let store = Arc::clone(&runtime.store);
     let tid = token_id.to_string();
     let sec = secret.to_string();
+    let allowed = allowed_host_ids.to_vec();
     tokio::task::spawn_blocking(move || {
         store
-            .is_mesh_token_active(&tid, &sec, Utc::now())
+            .is_mesh_token_active_matching_scope(&tid, &sec, &allowed, Utc::now())
             .unwrap_or(false)
     })
     .await

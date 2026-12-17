@@ -148,6 +148,8 @@ impl OrbitAppCore {
         let mut adopted_modern_relay: Option<String> = None;
         let mut request_composer_drafts_after_welcome = false;
         let mut refresh_mesh_labels = false;
+        let mut mesh_auth_failed_peers: Vec<String> = Vec::new();
+        let mut mesh_online_peers: Vec<String> = Vec::new();
         let mut schedule_vault_refresh = false;
         let mut replica_ops: Vec<ReplicaWriteOp> = Vec::new();
         let mut ancestor_seeds_to_dirty: Vec<(String, String)> = Vec::new();
@@ -896,12 +898,32 @@ impl OrbitAppCore {
                     notify_host = true;
                 }
                 WireMessage::ConnectedHostsSnapshot { hosts, .. } => {
+                    for ch in &hosts {
+                        if let Some(ref peer_hid) = ch.host_id {
+                            if ch.status == orbit_protocol::ConnectedHostStatus::Online {
+                                mesh_online_peers.push(peer_hid.clone());
+                            } else if ch.status == orbit_protocol::ConnectedHostStatus::Error
+                                && Self::is_mesh_auth_error(ch.last_error.as_deref())
+                            {
+                                mesh_auth_failed_peers.push(peer_hid.clone());
+                            }
+                        }
+                    }
                     state.connected_hosts = hosts;
                     refresh_mesh_labels = true;
                     notify_host = true;
                 }
                 WireMessage::ConnectedHostAdded { host, .. }
                 | WireMessage::ConnectedHostUpdated { host } => {
+                    if let Some(ref peer_hid) = host.host_id {
+                        if host.status == orbit_protocol::ConnectedHostStatus::Online {
+                            mesh_online_peers.push(peer_hid.clone());
+                        } else if host.status == orbit_protocol::ConnectedHostStatus::Error
+                            && Self::is_mesh_auth_error(host.last_error.as_deref())
+                        {
+                            mesh_auth_failed_peers.push(peer_hid.clone());
+                        }
+                    }
                     if let Some(slot) = state
                         .connected_hosts
                         .iter_mut()
@@ -2895,6 +2917,13 @@ impl OrbitAppCore {
                         .await;
                 }
             });
+        }
+        if !mesh_auth_failed_peers.is_empty() || !mesh_online_peers.is_empty() {
+            self.maybe_heal_mesh_auth_failures(
+                host_id,
+                &mesh_auth_failed_peers,
+                &mesh_online_peers,
+            );
         }
         let mut mesh_label_changed_hosts: Vec<String> = Vec::new();
         if refresh_mesh_labels && let Ok(mut guard) = self.hosts.write() {

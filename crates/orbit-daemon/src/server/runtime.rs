@@ -736,6 +736,7 @@ impl DaemonRuntime {
         goals.set_evaluator(Arc::new(crate::goals::HardenedCliGoalEvaluator::new(Some(
             provider_catalogs.clone(),
         ))));
+        orchestrator.set_goals(&goals).await;
         let triggers = EventTriggerEngine::new(
             store.clone(),
             orchestrator.clone(),
@@ -1279,6 +1280,26 @@ impl DaemonRuntime {
         if !changed.is_empty() {
             self.invalidate_account_caches_for_changed_providers(&changed)
                 .await;
+            // Refresh detected host default logins before reloading live default-slot sessions so
+            // external CLI account switches (`agy login` / `codex login`) automatically propagate.
+            self.account_slots.refresh_detected_accounts(true).await;
+            for prov in &changed {
+                if self
+                    .account_slots
+                    .default_slot_for(*prov)
+                    .await
+                    .as_deref()
+                    .is_none_or(|s| s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID)
+                {
+                    self.orchestrator
+                        .propagate_global_account_switch(
+                            *prov,
+                            Some(orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID.to_string()),
+                            orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID,
+                        )
+                        .await;
+                }
+            }
         }
 
         let (snapshots, freshly_probed) =

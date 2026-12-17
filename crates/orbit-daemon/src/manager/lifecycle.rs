@@ -4072,6 +4072,30 @@ impl AgentOrchestrator {
         String,
         orbit_protocol::ConversationFailoverState,
     )> {
+        self.switch_conversation_account_with_options(
+            agent_id,
+            None,
+            target_slot_id,
+            resume_partial_turn,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn switch_conversation_account_with_options(
+        self: &Arc<Self>,
+        agent_id: &str,
+        from_slot_override: Option<String>,
+        target_slot_id: Option<String>,
+        resume_partial_turn: bool,
+        allow_partial_slot_only_switch: bool,
+    ) -> anyhow::Result<(
+        Option<String>,
+        String,
+        u64,
+        String,
+        orbit_protocol::ConversationFailoverState,
+    )> {
         let mgr = self
             .account_slots()
             .await
@@ -4081,9 +4105,13 @@ impl AgentOrchestrator {
             .try_store(move |s| s.get_agent(&aid))
             .await?
             .ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
-        let from_slot_id = summary
-            .account_slot_id()
-            .map(ToOwned::to_owned)
+        let started_slot = self
+            .slots
+            .with_existing_state(agent_id, |st| st.started_account_slot_id.clone())
+            .flatten();
+        let from_slot_id = from_slot_override
+            .or(started_slot)
+            .or_else(|| summary.account_slot_id().map(ToOwned::to_owned))
             .or(mgr.default_slot_for(summary.provider).await);
 
         let lock_key = format!(
@@ -4103,10 +4131,76 @@ impl AgentOrchestrator {
                 from_slot_id,
                 target_slot_id,
                 resume_partial_turn,
+                allow_partial_slot_only_switch,
             )
             .await;
         mgr.finish_single_flight(&lock_key).await;
         res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_slot_transfer_plan(
+        mgr: &crate::account_slots::AccountSlotsManager,
+        provider: ProviderKind,
+        cwd: &str,
+        from_slot_id: Option<&str>,
+        to_slot_id: &str,
+        pref: Option<&str>,
+        resume_partial_turn: bool,
+        is_default_credential_reload: bool,
+    ) -> (String, bool) {
+        if is_default_credential_reload {
+            return ("tier2_credential_reload".to_string(), true);
+        }
+        let (Some(src_id), Some(session_ref)) = (from_slot_id, pref) else {
+            return ("tier2_tail_handoff".to_string(), true);
+        };
+        let src_dir = if src_id == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID {
+            match provider {
+                ProviderKind::Codex => orbit_providers::resolve_default_codex_home_dir(),
+                _ => mgr.slot_dir(provider, src_id),
+            }
+        } else {
+            mgr.slot_dir(provider, src_id)
+        };
+        let dst_dir = if to_slot_id == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID {
+            match provider {
+                ProviderKind::Codex => orbit_providers::resolve_default_codex_home_dir(),
+                _ => mgr.slot_dir(provider, to_slot_id),
+            }
+        } else {
+            mgr.slot_dir(provider, to_slot_id)
+        };
+        let cwd_buf = PathBuf::from(cwd);
+        match provider {
+            ProviderKind::Codex => {
+                match orbit_providers::transfer_codex_rollout(&src_dir, &dst_dir, session_ref) {
+                    Ok(_) => ("tier1_codex_rollout".to_string(), false),
+                    Err(_) => ("tier2_tail_handoff".to_string(), true),
+                }
+            }
+            ProviderKind::ClaudeCode
+                if src_id != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID
+                    && to_slot_id != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID =>
+            {
+                match orbit_providers::transfer_claude_session(
+                    &src_dir,
+                    &dst_dir,
+                    session_ref,
+                    &cwd_buf,
+                ) {
+                    Ok(report) if !report.mid_tool_loop || resume_partial_turn => {
+                        ("tier1_claude_jsonl".to_string(), false)
+                    }
+                    Ok(report) => {
+                        let _ = std::fs::remove_file(&report.target_jsonl_path);
+                        ("tier2_tail_handoff".to_string(), true)
+                    }
+                    Err(_) => ("tier2_tail_handoff".to_string(), true),
+                }
+            }
+            _ => ("tier2_tail_handoff".to_string(), true),
+        }
     }
 
     pub(super) async fn switch_conversation_account_inner(
@@ -4116,6 +4210,7 @@ impl AgentOrchestrator {
         from_slot_id: Option<String>,
         target_slot_id: Option<String>,
         resume_partial_turn: bool,
+        allow_partial_slot_only_switch: bool,
     ) -> anyhow::Result<(
         Option<String>,
         String,
@@ -4124,13 +4219,20 @@ impl AgentOrchestrator {
         orbit_protocol::ConversationFailoverState,
     )> {
         let agent_id = &summary.agent_id;
+        let mut skip_blocked_replay = false;
         if let Some(state) = mgr.get_failover_state(agent_id).await
             && state.status == orbit_protocol::ConversationFailoverStatus::PausedPartialTurn
             && !resume_partial_turn
         {
-            anyhow::bail!(
-                "conversation `{agent_id}` paused after partial output or side-effecting tool; confirm `resume_partial_turn` to continue"
-            );
+            if allow_partial_slot_only_switch {
+                // Host-wide global switch moves the conversation to the new slot safely without
+                // blindly re-executing a partially completed side-effecting turn.
+                skip_blocked_replay = true;
+            } else {
+                anyhow::bail!(
+                    "conversation `{agent_id}` paused after partial output or side-effecting tool; confirm `resume_partial_turn` to continue"
+                );
+            }
         }
 
         let quotas = mgr.cached_quotas().await;
@@ -4177,6 +4279,8 @@ impl AgentOrchestrator {
         self.slots.with_state_mut(agent_id, |st| {
             st.turn_hit_quota = false;
             st.turn_last_assistant_text = None;
+            st.started_account_slot_id = None;
+            st.pending_account_slot_switch = None;
         });
 
         let aid_pref = agent_id.to_string();
@@ -4186,59 +4290,16 @@ impl AgentOrchestrator {
             .filter(|s| !s.trim().is_empty());
 
         // 2. Attempt Tier-1 native session migration; fall back cleanly to Tier-2 tail handoff.
-        let (transfer_tier, clear_persistence_ref) = if is_default_credential_reload {
-            ("tier2_credential_reload".to_string(), true)
-        } else if let (Some(src_id), Some(session_ref)) = (from_slot_id.as_deref(), pref.as_deref())
-        {
-            let src_dir = if src_id == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID {
-                match summary.provider {
-                    ProviderKind::Codex => orbit_providers::resolve_default_codex_home_dir(),
-                    _ => mgr.slot_dir(summary.provider, src_id),
-                }
-            } else {
-                mgr.slot_dir(summary.provider, src_id)
-            };
-            let dst_dir = if to_slot_id == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID {
-                match summary.provider {
-                    ProviderKind::Codex => orbit_providers::resolve_default_codex_home_dir(),
-                    _ => mgr.slot_dir(summary.provider, &to_slot_id),
-                }
-            } else {
-                mgr.slot_dir(summary.provider, &to_slot_id)
-            };
-            let cwd_buf = PathBuf::from(&summary.cwd);
-            match summary.provider {
-                ProviderKind::Codex => {
-                    match orbit_providers::transfer_codex_rollout(&src_dir, &dst_dir, session_ref) {
-                        Ok(_) => ("tier1_codex_rollout".to_string(), false),
-                        Err(_) => ("tier2_tail_handoff".to_string(), true),
-                    }
-                }
-                ProviderKind::ClaudeCode
-                    if src_id != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID
-                        && to_slot_id != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID =>
-                {
-                    match orbit_providers::transfer_claude_session(
-                        &src_dir,
-                        &dst_dir,
-                        session_ref,
-                        &cwd_buf,
-                    ) {
-                        Ok(report) if !report.mid_tool_loop || resume_partial_turn => {
-                            ("tier1_claude_jsonl".to_string(), false)
-                        }
-                        Ok(report) => {
-                            let _ = tokio::fs::remove_file(&report.target_jsonl_path).await;
-                            ("tier2_tail_handoff".to_string(), true)
-                        }
-                        Err(_) => ("tier2_tail_handoff".to_string(), true),
-                    }
-                }
-                _ => ("tier2_tail_handoff".to_string(), true),
-            }
-        } else {
-            ("tier2_tail_handoff".to_string(), true)
-        };
+        let (transfer_tier, clear_persistence_ref) = Self::resolve_slot_transfer_plan(
+            mgr,
+            summary.provider,
+            &summary.cwd,
+            from_slot_id.as_deref(),
+            &to_slot_id,
+            pref.as_deref(),
+            resume_partial_turn,
+            is_default_credential_reload,
+        );
 
         let next_generation = summary.account_generation().saturating_add(1);
         let aid_upd = agent_id.to_string();
@@ -4252,11 +4313,13 @@ impl AgentOrchestrator {
         };
         let (updated_agent, divider_ev) = self
             .try_store(move |s| -> anyhow::Result<_> {
-                let updated = s.update_agent_account_slot(
+                let updated = s.update_agent_account_slot_with_options(
                     &aid_upd,
                     &to_slot_db,
                     next_generation,
                     clear_persistence_ref,
+                    false,
+                    true,
                 )?;
                 let ev = s
                     .append_timeline_event(
@@ -4289,7 +4352,9 @@ impl AgentOrchestrator {
             .broadcast_tx
             .send(DaemonBroadcast::ConversationFailoverUpdated(state.clone()));
 
-        if let Some(blocked) = mgr.take_blocked_prompt(agent_id).await {
+        let mut replayed_blocked_prompt = false;
+        let blocked_opt = mgr.take_blocked_prompt(agent_id).await;
+        if !skip_blocked_replay && let Some(blocked) = blocked_opt {
             let aid_h = agent_id.to_string();
             // Antigravity & ClaudeCode automatically arm `fallback_handoff_context` when booting
             // with `resume_session_id = None` and `latest_seq > 0`; skip duplicate inline prepend.
@@ -4330,7 +4395,15 @@ impl AgentOrchestrator {
                     error = %err,
                     "failed to replay blocked prompt after account failover switch"
                 );
+            } else {
+                replayed_blocked_prompt = true;
             }
+        }
+
+        if let Some(goals) = self.goals().await {
+            goals
+                .on_agent_account_switched(agent_id, replayed_blocked_prompt)
+                .await;
         }
 
         Ok((
@@ -4340,6 +4413,262 @@ impl AgentOrchestrator {
             transfer_tier,
             state,
         ))
+    }
+
+    pub(super) fn has_pending_account_slot_switch(&self, agent_id: &str) -> bool {
+        self.slots
+            .with_existing_state(agent_id, |st| {
+                st.pending_account_slot_switch.is_some() || st.account_switch_in_flight
+            })
+            .unwrap_or(false)
+    }
+
+    /// Apply any deferred host-wide account switch queued for `agent_id` once its healthy turn has
+    /// settled. Serialized per agent via `account_switch_lock` so concurrent prompt dispatch or
+    /// goal continuations never race onto the old shim.
+    pub(super) async fn apply_pending_account_slot_switch_if_any(
+        self: &Arc<Self>,
+        agent_id: &str,
+    ) -> bool {
+        if !self.has_pending_account_slot_switch(agent_id) {
+            return false;
+        }
+        let lock = {
+            let slot = self.slots.get_or_create(agent_id);
+            Arc::clone(&slot.account_switch_lock)
+        };
+        let _guard = lock.lock().await;
+        let pending_target = self
+            .slots
+            .with_existing_state_mut(agent_id, |st| {
+                let target = st.pending_account_slot_switch.take();
+                if target.is_some() {
+                    st.account_switch_in_flight = true;
+                }
+                target
+            })
+            .flatten();
+        let Some(target_slot_id) = pending_target else {
+            return false;
+        };
+        let res = self
+            .switch_conversation_account_with_options(
+                agent_id,
+                None,
+                Some(target_slot_id.clone()),
+                false,
+                true,
+            )
+            .await;
+        self.slots.with_existing_state_mut(agent_id, |st| {
+            st.account_switch_in_flight = false;
+        });
+        match res {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    target_slot_id = %target_slot_id,
+                    error = %err,
+                    "deferred host-wide account switch failed"
+                );
+                false
+            }
+        }
+    }
+
+    /// Propagate a host-wide account switch (`SetDefaultAccountSlot` or external default CLI
+    /// re-login) to all non-archived same-provider sessions on this host:
+    ///
+    /// - Healthy running / waiting / awaiting-permission turns defer cleanly until turn settle
+    ///   (or switch immediately if the in-flight turn hits quota exhaustion).
+    /// - Live idle shims, quota-blocked sessions, errored sessions, and auto-paused `/goal`
+    ///   sessions switch immediately (stopping old shims, transferring/handing off context,
+    ///   replaying blocked prompts, and auto-resuming auto-paused goals).
+    /// - Cold historical sessions update their target slot silently in SQLite without spawning
+    ///   shims, spamming timeline notices, or disturbing `updated_at`.
+    pub async fn propagate_global_account_switch(
+        self: &Arc<Self>,
+        provider: ProviderKind,
+        prev_default_slot: Option<String>,
+        target_slot_id: &str,
+    ) {
+        let Some(mgr) = self.account_slots().await else {
+            return;
+        };
+        let Some(target_slot) = mgr.get_slot(provider, target_slot_id).await else {
+            return;
+        };
+        if matches!(
+            target_slot.auth_state,
+            orbit_protocol::AccountSlotAuthState::AuthRequired
+                | orbit_protocol::AccountSlotAuthState::Unauthenticated
+        ) {
+            return;
+        }
+        let agents: Vec<AgentSummary> = match self
+            .try_store(|s| s.list_agents_filtered(None, false, true, None))
+            .await
+        {
+            Ok(list) => list
+                .into_iter()
+                .filter(|a| a.provider == provider)
+                .collect(),
+            Err(_) => return,
+        };
+        if agents.is_empty() {
+            return;
+        }
+        let live_ids: std::collections::HashSet<String> =
+            self.live_agents.read().await.keys().cloned().collect();
+
+        let mut immediate_targets: Vec<(String, Option<String>)> = Vec::new();
+        for ag in agents {
+            let aid = ag.agent_id.clone();
+            let is_live = live_ids.contains(&aid);
+            let started_slot = self
+                .slots
+                .with_existing_state(&aid, |st| st.started_account_slot_id.clone())
+                .flatten();
+            let effective_current = started_slot
+                .or_else(|| ag.account_slot_id().map(ToOwned::to_owned))
+                .or_else(|| prev_default_slot.clone());
+            let is_same_slot = effective_current.as_deref() == Some(target_slot_id);
+            let is_default_reload = target_slot_id == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID
+                && effective_current
+                    .as_deref()
+                    .is_none_or(|s| s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID);
+            let failover_state = mgr.get_failover_state(&aid).await;
+            let is_quota_blocked = failover_state
+                .as_ref()
+                .is_some_and(|s| s.status.is_quota_blocked());
+            let aid_goal = aid.clone();
+            let has_auto_paused_goal = self
+                .try_store(move |s| s.get_active_goal_for_agent(&aid_goal))
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|(g, _)| {
+                    g.status == orbit_protocol::GoalStatus::Paused && !g.paused_by_user
+                });
+            let is_errored = matches!(ag.status, AgentStatus::Error { .. });
+            let is_actively_running_healthy = !is_quota_blocked
+                && !is_errored
+                && (ag.status.is_foreground_busy()
+                    || matches!(ag.status, AgentStatus::AwaitingPermission { .. })
+                    || ag.status.is_waiting());
+
+            if is_same_slot && !is_default_reload {
+                self.slots.with_existing_state_mut(&aid, |st| {
+                    st.pending_account_slot_switch = None;
+                });
+                continue;
+            }
+            if is_default_reload
+                && !is_live
+                && !is_quota_blocked
+                && !is_errored
+                && !has_auto_paused_goal
+            {
+                self.slots.with_existing_state_mut(&aid, |st| {
+                    st.pending_account_slot_switch = None;
+                });
+                continue;
+            }
+
+            if is_actively_running_healthy {
+                self.slots.with_state_mut(&aid, |st| {
+                    st.pending_account_slot_switch = Some(target_slot_id.to_string());
+                });
+                continue;
+            }
+
+            if is_live || is_quota_blocked || is_errored || has_auto_paused_goal {
+                self.slots.with_existing_state_mut(&aid, |st| {
+                    st.pending_account_slot_switch = None;
+                });
+                immediate_targets.push((aid, effective_current));
+                continue;
+            }
+
+            // Cold historical session: silently align its stored account slot & persistence_ref
+            // without spawning shims, spamming timeline notices, or bumping `updated_at`.
+            let aid_pref = aid.clone();
+            let pref = self
+                .try_store(move |s| s.get_persistence_ref(&aid_pref))
+                .await
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
+            let (_tier, clear_persistence_ref) = Self::resolve_slot_transfer_plan(
+                &mgr,
+                ag.provider,
+                &ag.cwd,
+                effective_current.as_deref(),
+                target_slot_id,
+                pref.as_deref(),
+                false,
+                is_default_reload,
+            );
+            let next_gen = ag.account_generation().saturating_add(1);
+            let aid_upd = aid.clone();
+            let to_slot_owned = target_slot_id.to_string();
+            if let Ok(Some(updated)) = self
+                .try_store(move |s| {
+                    s.update_agent_account_slot_with_options(
+                        &aid_upd,
+                        &to_slot_owned,
+                        next_gen,
+                        clear_persistence_ref,
+                        true,
+                        false,
+                    )
+                })
+                .await
+            {
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(updated));
+            }
+        }
+
+        if !immediate_targets.is_empty() {
+            let orch = Arc::clone(self);
+            let target_owned = target_slot_id.to_string();
+            tokio::spawn(async move {
+                for (aid, from_slot) in immediate_targets {
+                    let lock = {
+                        let slot = orch.slots.get_or_create(&aid);
+                        Arc::clone(&slot.account_switch_lock)
+                    };
+                    let _guard = lock.lock().await;
+                    orch.slots.with_state_mut(&aid, |st| {
+                        st.account_switch_in_flight = true;
+                        st.pending_account_slot_switch = None;
+                    });
+                    let res = orch
+                        .switch_conversation_account_with_options(
+                            &aid,
+                            from_slot,
+                            Some(target_owned.clone()),
+                            false,
+                            true,
+                        )
+                        .await;
+                    orch.slots.with_existing_state_mut(&aid, |st| {
+                        st.account_switch_in_flight = false;
+                    });
+                    if let Err(err) = res {
+                        tracing::warn!(
+                            agent_id = %aid,
+                            target_slot_id = %target_owned,
+                            error = %err,
+                            "host-wide account switch failed for agent"
+                        );
+                    }
+                }
+            });
+        }
     }
 
     /// Soft-archive an agent, closing its runtime and cascading to same-workspace non-open-tab subagents.

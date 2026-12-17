@@ -2298,7 +2298,47 @@ impl AgentOrchestrator {
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::ConversationFailoverUpdated(fstate));
-        if let crate::account_slots::FailoverDirective::AutoSwitch { target_slot_id } = directive {
+        let pending_global_target = self
+            .slots
+            .with_existing_state_mut(agent_id, |st| st.pending_account_slot_switch.take())
+            .flatten();
+        if let Some(target_slot_id) = pending_global_target {
+            // A host-wide account switch was deferred while this turn ran; now that the turn hit
+            // quota exhaustion, switch immediately regardless of automatic failover policy.
+            let orch_sw = Arc::clone(self);
+            let aid_sw = agent_id.to_string();
+            tokio::spawn(async move {
+                let lock = {
+                    let slot = orch_sw.slots.get_or_create(&aid_sw);
+                    Arc::clone(&slot.account_switch_lock)
+                };
+                let _guard = lock.lock().await;
+                orch_sw.slots.with_state_mut(&aid_sw, |st| {
+                    st.account_switch_in_flight = true;
+                });
+                let res = orch_sw
+                    .switch_conversation_account_with_options(
+                        &aid_sw,
+                        None,
+                        Some(target_slot_id),
+                        false,
+                        true,
+                    )
+                    .await;
+                orch_sw.slots.with_existing_state_mut(&aid_sw, |st| {
+                    st.account_switch_in_flight = false;
+                });
+                if let Err(err) = res {
+                    tracing::warn!(
+                        agent_id = %aid_sw,
+                        error = %err,
+                        "deferred host-wide account switch on quota signal failed"
+                    );
+                }
+            });
+        } else if let crate::account_slots::FailoverDirective::AutoSwitch { target_slot_id } =
+            directive
+        {
             let orch_sw = Arc::clone(self);
             let aid_sw = agent_id.to_string();
             tokio::spawn(async move {
@@ -3267,6 +3307,7 @@ impl AgentOrchestrator {
                     None
                 };
             let ag_status_is_idle = matches!(ag.status, AgentStatus::Idle);
+            let ag_status_is_waiting = ag.status.is_waiting();
             let ag_latest_seq = ag.latest_seq;
             let ag_has_pending_async_work = ag.has_pending_async_work;
             let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
@@ -3402,6 +3443,7 @@ impl AgentOrchestrator {
                     {
                         return;
                     }
+                    let _ = mgr.apply_pending_account_slot_switch_if_any(&aid).await;
                     let aid_peek = aid.clone();
                     let qid_peek = peeked_queue_id.clone();
                     let peeked = mgr
@@ -3635,6 +3677,14 @@ impl AgentOrchestrator {
                         }
                     });
                 }
+            } else if (ag_status_is_idle || ag_status_is_waiting)
+                && self.has_pending_account_slot_switch(agent_id)
+            {
+                let mgr = Arc::clone(self);
+                let aid = agent_id.to_string();
+                tokio::spawn(async move {
+                    let _ = mgr.apply_pending_account_slot_switch_if_any(&aid).await;
+                });
             }
         }
         Ok(())

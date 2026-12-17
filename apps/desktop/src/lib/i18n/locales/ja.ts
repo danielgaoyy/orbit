@@ -3069,6 +3069,9 @@ export const ja: MessageDictionary = {
   "media.streamOriginal": "オリジナル",
   "media.streamFastTooltip": "スムーズなリモート再生向けの最適化プレビューストリーム",
   "media.streamOriginalTooltip": "元の無圧縮動画ストリームに切り替え",
+  "media.unableToLoadImage": "画像を読み込めません",
+  "media.unableToLoadAttachment": "メディア添付ファイルを読み込めません",
+  "media.loadingAttachment": "{name} を読み込み中…",
   "settings.cloudRateLimitWait": "クラウド同期のレート制限に達しました。{seconds} 秒後に再試行してください。",
   "settings.cloudRateLimitNoReauth": "クラウド同期セッションは有効なため、再ログインは不要です。",
 };

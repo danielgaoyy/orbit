@@ -1123,7 +1123,7 @@ fn terminal_incremental_scrollback_matches_bulk_reference_across_overflow_alt_sc
 }
 
 #[test]
-fn parse_markdown_blocks_supports_html_source_tags_and_local_media_link_previews() {
+fn parse_markdown_blocks_supports_html_source_tags_without_auto_promoting_media_links() {
     let md = "\
 <video controls width=\"640\">
   <source src=\"recordings/walkthrough.mp4\" type=\"video/mp4\">
@@ -1135,7 +1135,9 @@ fn parse_markdown_blocks_supports_html_source_tags_and_local_media_link_previews
 
 ![Already embedded](shots/home.png)
 
-Check [Home Again](shots/home.png), [Hero Render](renders/hero.png), [Demo Clip](file:///tmp/demo%20clip.mp4), and [External](https://example.com/pic.png).";
+Check [Home Again](shots/home.png), [Hero Render](renders/hero.png), [Demo Clip](file:///tmp/demo%20clip.mp4), [Voice](voice/note.mp3), [Spec](docs/spec.pdf), and [External](https://example.com/pic.png).
+
+1. List item with [Diff Image](file:///home/user/.cache/diffs/a.jpg) and [Demo Video](file:///home/user/.cache/diffs/b.mp4).";
 
     let blocks = parse_markdown_blocks(md, false);
     let media_blocks: Vec<(&str, &str)> = blocks
@@ -1154,8 +1156,31 @@ Check [Home Again](shots/home.png), [Hero Render](renders/hero.png), [Demo Clip]
             ("recordings/walkthrough.mp4", "video"),
             ("voice/summary.mp3", "audio"),
             ("shots/home.png", "image"),
-            ("renders/hero.png", "image"),
-            ("file:///tmp/demo%20clip.mp4", "video"),
+        ],
+        "only explicit Markdown/HTML media embeds may produce Media blocks; media links must remain inline links"
+    );
+
+    let inline_links: Vec<&str> = blocks
+        .iter()
+        .flat_map(|b| match b {
+            RichBlockView::Paragraph { spans, .. } | RichBlockView::ListItem { spans, .. } => {
+                spans.as_slice()
+            }
+            _ => &[],
+        })
+        .filter_map(|s| s.link_url.as_deref())
+        .collect();
+    assert_eq!(
+        inline_links,
+        vec![
+            "shots/home.png",
+            "renders/hero.png",
+            "file:///tmp/demo%20clip.mp4",
+            "voice/note.mp3",
+            "docs/spec.pdf",
+            "https://example.com/pic.png",
+            "file:///home/user/.cache/diffs/a.jpg",
+            "file:///home/user/.cache/diffs/b.mp4",
         ]
     );
 }

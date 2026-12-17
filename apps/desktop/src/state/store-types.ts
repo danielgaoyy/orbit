@@ -200,6 +200,8 @@ export interface MediaPreviewTarget {
   kind: RichMediaKind | "image";
   filename: string;
   path?: string | null;
+  /** Optional fallback path (e.g. workspace-relative path when a Markdown-relative link fails). */
+  fallbackPath?: string | null;
   hostId?: string | null;
   cwd?: string | null;
   localUrl?: string | null;

@@ -1196,6 +1196,20 @@ pub struct WorkspaceFileReadScope<'a> {
     /// Exact canonicalized system-temp regular files authorized read-only because an agent
     /// session on this host explicitly referenced them in structured timeline metadata.
     pub extra_allowed_temp_files: &'a [PathBuf],
+    /// Exact canonicalized regular files (owned by the current user, excluding sensitive
+    /// directories/files and `.git` internals) authorized read-only because an agent session
+    /// on this host explicitly referenced them in structured timeline metadata.
+    pub extra_allowed_referenced_files: &'a [PathBuf],
+    /// Exact canonicalized regular media files authorized read-only ONLY after 4 KiB
+    /// magic-byte sniffing confirms viewer-safe media, because an agent message linked them.
+    pub extra_allowed_media_files: &'a [PathBuf],
+}
+
+fn is_any_git_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(part) => part == ".git",
+        _ => false,
+    })
 }
 
 async fn resolve_allowed_temp_file_if_authorized(
@@ -1225,7 +1239,7 @@ async fn resolve_allowed_temp_file_if_authorized(
     if !orbit_store::temp_refs::is_path_strictly_inside_system_temp(&canonical) {
         return None;
     }
-    if is_sensitive_read_only_path(&canonical, home) {
+    if is_sensitive_read_only_path(&canonical, home) || is_any_git_component(&canonical) {
         return None;
     }
     let lmeta_canon = tokio::fs::symlink_metadata(&canonical).await.ok()?;
@@ -1242,19 +1256,147 @@ async fn resolve_allowed_temp_file_if_authorized(
         .then_some(canonical)
 }
 
-/// Resolve a canonical file path strictly contained inside `cwd` (or an explicitly allowed
-/// read-only agent artifact/log root, same-repository managed worktree/primary checkout,
-/// registered project root, or agent-referenced temp file when `allow_managed_artifacts` is
-/// true), blocking path-traversal, credential stores, and symlink escapes.
-async fn resolve_contained_file_path(
+async fn resolve_allowed_referenced_file_if_authorized(
+    trimmed: &str,
+    allow_managed_artifacts: bool,
+    allowed_files: &[PathBuf],
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if !allow_managed_artifacts || allowed_files.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
+    {
+        home?.join(rest)
+    } else {
+        let p = Path::new(trimmed);
+        if !p.is_absolute() {
+            return None;
+        }
+        p.to_path_buf()
+    };
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let lmeta_cand = tokio::fs::symlink_metadata(&candidate).await.ok()?;
+    if lmeta_cand.file_type().is_symlink() || !lmeta_cand.is_file() {
+        return None;
+    }
+    let canonical = crate::platform::canonicalize_clean_async(&candidate)
+        .await
+        .ok()?;
+    if is_sensitive_read_only_path(&canonical, home) || is_any_git_component(&canonical) {
+        return None;
+    }
+    let lmeta_canon = tokio::fs::symlink_metadata(&canonical).await.ok()?;
+    if lmeta_canon.file_type().is_symlink() || !lmeta_canon.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&lmeta_canon) {
+        return None;
+    }
+    allowed_files
+        .iter()
+        .any(|allowed| allowed == &canonical)
+        .then_some(canonical)
+}
+
+struct ResolvedFileAccess {
+    canonical: PathBuf,
+    require_media_sniff: bool,
+    require_current_user_owner: bool,
+}
+
+impl ResolvedFileAccess {
+    fn standard(canonical: PathBuf) -> Self {
+        Self {
+            canonical,
+            require_media_sniff: false,
+            require_current_user_owner: false,
+        }
+    }
+
+    fn referenced_file(canonical: PathBuf) -> Self {
+        Self {
+            canonical,
+            require_media_sniff: false,
+            require_current_user_owner: true,
+        }
+    }
+
+    fn referenced_media(canonical: PathBuf) -> Self {
+        Self {
+            canonical,
+            require_media_sniff: true,
+            require_current_user_owner: true,
+        }
+    }
+}
+
+async fn resolve_extra_file_access(
+    trimmed: &str,
+    allow_managed_artifacts: bool,
+    scope: WorkspaceFileReadScope<'_>,
+    home: Option<&Path>,
+) -> Option<ResolvedFileAccess> {
+    if let Some(reg_path) = resolve_registered_root_file_if_allowed(
+        trimmed,
+        allow_managed_artifacts,
+        scope.extra_allowed_roots,
+        home,
+    )
+    .await
+    {
+        return Some(ResolvedFileAccess::standard(reg_path));
+    }
+    if let Some(temp_path) = resolve_allowed_temp_file_if_authorized(
+        trimmed,
+        allow_managed_artifacts,
+        scope.extra_allowed_temp_files,
+        home,
+    )
+    .await
+    {
+        return Some(ResolvedFileAccess::referenced_file(temp_path));
+    }
+    if let Some(ref_path) = resolve_allowed_referenced_file_if_authorized(
+        trimmed,
+        allow_managed_artifacts,
+        scope.extra_allowed_referenced_files,
+        home,
+    )
+    .await
+    {
+        return Some(ResolvedFileAccess::referenced_file(ref_path));
+    }
+    if let Some(media_path) = resolve_allowed_referenced_file_if_authorized(
+        trimmed,
+        allow_managed_artifacts,
+        scope.extra_allowed_media_files,
+        home,
+    )
+    .await
+    {
+        return Some(ResolvedFileAccess::referenced_media(media_path));
+    }
+    None
+}
+
+async fn resolve_contained_file_access(
     cwd: &Path,
     raw_path: &str,
     allow_managed_artifacts: bool,
     scope: WorkspaceFileReadScope<'_>,
-) -> Result<PathBuf, String> {
+) -> Result<ResolvedFileAccess, String> {
     let home = crate::platform::resolve_user_home_dir();
     let worktree_roots = ManagedWorktreeRoots::from_env(home.as_deref());
-    resolve_contained_file_path_with_roots(
+    resolve_contained_file_access_with_roots(
         cwd,
         raw_path,
         allow_managed_artifacts,
@@ -1264,6 +1406,23 @@ async fn resolve_contained_file_path(
     .await
 }
 
+/// Resolve a canonical file path strictly contained inside `cwd` (or an explicitly allowed
+/// read-only agent artifact/log root, same-repository managed worktree/primary checkout,
+/// registered project root, or agent-referenced file when `allow_managed_artifacts` is
+/// true), blocking path-traversal, credential stores, and symlink escapes.
+#[cfg(test)]
+async fn resolve_contained_file_path(
+    cwd: &Path,
+    raw_path: &str,
+    allow_managed_artifacts: bool,
+    scope: WorkspaceFileReadScope<'_>,
+) -> Result<PathBuf, String> {
+    resolve_contained_file_access(cwd, raw_path, allow_managed_artifacts, scope)
+        .await
+        .map(|access| access.canonical)
+}
+
+#[cfg(test)]
 async fn resolve_contained_file_path_with_roots(
     cwd: &Path,
     raw_path: &str,
@@ -1271,6 +1430,24 @@ async fn resolve_contained_file_path_with_roots(
     worktree_roots: &ManagedWorktreeRoots,
     scope: WorkspaceFileReadScope<'_>,
 ) -> Result<PathBuf, String> {
+    resolve_contained_file_access_with_roots(
+        cwd,
+        raw_path,
+        allow_managed_artifacts,
+        worktree_roots,
+        scope,
+    )
+    .await
+    .map(|access| access.canonical)
+}
+
+async fn resolve_contained_file_access_with_roots(
+    cwd: &Path,
+    raw_path: &str,
+    allow_managed_artifacts: bool,
+    worktree_roots: &ManagedWorktreeRoots,
+    scope: WorkspaceFileReadScope<'_>,
+) -> Result<ResolvedFileAccess, String> {
     let normalized = orbit_protocol::media::normalize_media_path_input(raw_path);
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
@@ -1284,32 +1461,18 @@ async fn resolve_contained_file_path_with_roots(
     )
     .await
     {
-        return Ok(artifact_path);
+        return Ok(ResolvedFileAccess::standard(artifact_path));
     }
 
     let home = crate::platform::resolve_user_home_dir();
     let canonical_cwd = match crate::platform::canonicalize_clean_async(cwd).await {
         Ok(c) => c,
         Err(e) => {
-            if let Some(reg_path) = resolve_registered_root_file_if_allowed(
-                trimmed,
-                allow_managed_artifacts,
-                scope.extra_allowed_roots,
-                home.as_deref(),
-            )
-            .await
+            if let Some(extra) =
+                resolve_extra_file_access(trimmed, allow_managed_artifacts, scope, home.as_deref())
+                    .await
             {
-                return Ok(reg_path);
-            }
-            if let Some(temp_path) = resolve_allowed_temp_file_if_authorized(
-                trimmed,
-                allow_managed_artifacts,
-                scope.extra_allowed_temp_files,
-                home.as_deref(),
-            )
-            .await
-            {
-                return Ok(temp_path);
+                return Ok(extra);
             }
             return Err(format!("Workspace directory unavailable: {e}"));
         }
@@ -1346,14 +1509,14 @@ async fn resolve_contained_file_path_with_roots(
                     crate::platform::canonicalize_clean_async(&canonical_cwd.join(&rel)).await
                 && fallback.starts_with(&canonical_cwd)
             {
-                return Ok(fallback);
+                return Ok(ResolvedFileAccess::standard(fallback));
             }
             return Err(format!("Cannot read `{trimmed}`: {orig_err}"));
         }
     };
 
     if canonical.starts_with(&canonical_cwd) {
-        return Ok(canonical);
+        return Ok(ResolvedFileAccess::standard(canonical));
     }
 
     if allow_managed_artifacts {
@@ -1361,31 +1524,17 @@ async fn resolve_contained_file_path_with_roots(
             if let Ok(canon_root) = crate::platform::canonicalize_clean_async(&root).await
                 && canonical.starts_with(&canon_root)
             {
-                return Ok(canonical);
+                return Ok(ResolvedFileAccess::standard(canonical));
             }
         }
         if is_same_repo_worktree_file(&canonical_cwd, &canonical, worktree_roots, home.as_deref()) {
-            return Ok(canonical);
+            return Ok(ResolvedFileAccess::standard(canonical));
         }
-        if let Some(reg_path) = resolve_registered_root_file_if_allowed(
-            trimmed,
-            allow_managed_artifacts,
-            scope.extra_allowed_roots,
-            home.as_deref(),
-        )
-        .await
+        if let Some(extra) =
+            resolve_extra_file_access(trimmed, allow_managed_artifacts, scope, home.as_deref())
+                .await
         {
-            return Ok(reg_path);
-        }
-        if let Some(temp_path) = resolve_allowed_temp_file_if_authorized(
-            trimmed,
-            allow_managed_artifacts,
-            scope.extra_allowed_temp_files,
-            home.as_deref(),
-        )
-        .await
-        {
-            return Ok(temp_path);
+            return Ok(extra);
         }
     }
 
@@ -1533,7 +1682,7 @@ pub async fn read_workspace_file_chunk_with_roots(
         WorkspaceFileReadScope {
             extra_attachments_dir,
             extra_allowed_roots,
-            extra_allowed_temp_files: &[],
+            ..Default::default()
         },
     )
     .await
@@ -1551,13 +1700,11 @@ pub async fn read_workspace_file_chunk_with_scope(
     scope: WorkspaceFileReadScope<'_>,
 ) -> Result<WorkspaceFilePayload, String> {
     let trimmed = raw_path.trim();
-    let canonical = resolve_contained_file_path(cwd, trimmed, true, scope).await?;
+    let access = resolve_contained_file_access(cwd, trimmed, true, scope).await?;
+    let canonical = access.canonical;
     let (mut file, meta) = open_validated_regular_file_async(&canonical, trimmed).await?;
     #[cfg(unix)]
-    if scope
-        .extra_allowed_temp_files
-        .iter()
-        .any(|p| p == &canonical)
+    if access.require_current_user_owner
         && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
     {
         return Err(format!(
@@ -1575,6 +1722,11 @@ pub async fn read_workspace_file_chunk_with_scope(
     // Chunked text continuation (`offset_bytes > 0`): validate live full-file ETag first so
     // disk mutations never silently stitch stale and new halves together.
     if start_offset > 0 {
+        if access.require_media_sniff {
+            return Err(format!(
+                "Access denied: `{trimmed}` is outside the workspace directory"
+            ));
+        }
         if start_offset > CHUNKED_READ_MAX_FILE_BYTES {
             return Err(format!(
                 "Chunk offset `{start_offset}` exceeds maximum chunked read limit ({CHUNKED_READ_MAX_FILE_BYTES} bytes)"
@@ -1789,6 +1941,12 @@ pub async fn read_workspace_file_chunk_with_scope(
         });
     }
 
+    if access.require_media_sniff {
+        return Err(format!(
+            "Access denied: `{trimmed}` is outside the workspace directory"
+        ));
+    }
+
     let cap = max_bytes
         .unwrap_or(DEFAULT_MAX_READ_BYTES)
         .clamp(4096, HARD_MAX_READ_BYTES);
@@ -1907,25 +2065,25 @@ pub(crate) struct AuthorizedMediaDescriptor {
     pub size_bytes: u64,
     pub etag: String,
     pub mime_type: String,
-    pub is_temp_file: bool,
+    pub require_current_user_owner: bool,
 }
 
-/// Authorize a viewer-safe media file (containment, regular file, Unix temp ownership, and 4 KiB
-/// magic-byte sniffing) without reading the file body.
+/// Authorize a viewer-safe media file (containment, regular file, Unix owner check for
+/// out-of-workspace referenced files, and 4 KiB magic-byte sniffing) without reading the file body.
 pub(crate) async fn authorize_media_file_with_scope(
     cwd: &Path,
     raw_path: &str,
     scope: WorkspaceFileReadScope<'_>,
 ) -> Result<AuthorizedMediaDescriptor, String> {
     let trimmed = raw_path.trim();
-    let canonical = resolve_contained_file_path(cwd, trimmed, true, scope).await?;
+    let access = resolve_contained_file_access(cwd, trimmed, true, scope).await?;
+    let canonical = access.canonical;
     let (mut file, meta) = open_validated_regular_file_async(&canonical, trimmed).await?;
-    let is_temp_file = scope
-        .extra_allowed_temp_files
-        .iter()
-        .any(|p| p == &canonical);
+    let require_current_user_owner = access.require_current_user_owner;
     #[cfg(unix)]
-    if is_temp_file && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta) {
+    if require_current_user_owner
+        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
+    {
         return Err(format!(
             "Access denied: `{trimmed}` is not owned by the current user"
         ));
@@ -1961,7 +2119,7 @@ pub(crate) async fn authorize_media_file_with_scope(
         size_bytes,
         etag,
         mime_type: sniffed.mime_type.to_string(),
-        is_temp_file,
+        require_current_user_owner,
     })
 }
 
@@ -1970,12 +2128,12 @@ pub(crate) struct DirectMediaRangeTarget<'a> {
     pub canonical: &'a Path,
     pub display_label: &'a str,
     pub mime_type: &'a str,
-    pub is_temp_file: bool,
+    pub require_current_user_owner: bool,
     pub override_etag: Option<&'a str>,
 }
 
 /// Fast O(1) range read on an already-authorized canonical media file (or cached derived preview),
-/// re-verifying regular file metadata, optional Unix temp ownership, and stat ETag on every call.
+/// re-verifying regular file metadata, optional Unix owner check, and stat ETag on every call.
 pub(crate) async fn read_authorized_media_range_direct(
     target: DirectMediaRangeTarget<'_>,
     offset_bytes: u64,
@@ -1986,18 +2144,20 @@ pub(crate) async fn read_authorized_media_range_direct(
         canonical,
         display_label,
         mime_type,
-        is_temp_file,
+        require_current_user_owner,
         override_etag,
     } = target;
     let (mut file, meta) = open_validated_regular_file_async(canonical, display_label).await?;
     #[cfg(unix)]
-    if is_temp_file && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta) {
+    if require_current_user_owner
+        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
+    {
         return Err(format!(
             "Access denied: `{display_label}` is not owned by the current user"
         ));
     }
     #[cfg(not(unix))]
-    let _ = is_temp_file;
+    let _ = require_current_user_owner;
 
     let size_bytes = meta.len();
     if size_bytes > orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES {
@@ -2093,13 +2253,11 @@ pub async fn read_media_range_with_scope(
     scope: WorkspaceFileReadScope<'_>,
 ) -> Result<MediaRangePayload, String> {
     let trimmed = raw_path.trim();
-    let canonical = resolve_contained_file_path(cwd, trimmed, true, scope).await?;
+    let access = resolve_contained_file_access(cwd, trimmed, true, scope).await?;
+    let canonical = access.canonical;
     let (mut file, meta) = open_validated_regular_file_async(&canonical, trimmed).await?;
     #[cfg(unix)]
-    if scope
-        .extra_allowed_temp_files
-        .iter()
-        .any(|p| p == &canonical)
+    if access.require_current_user_owner
         && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
     {
         return Err(format!(
@@ -5134,6 +5292,7 @@ mod tests {
             extra_attachments_dir: None,
             extra_allowed_roots: &[],
             extra_allowed_temp_files: &allow_list,
+            ..Default::default()
         };
 
         // 1. Authorized temp file reads succeed read-only for normal workspace cwd
@@ -5276,6 +5435,181 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn referenced_file_and_media_link_scope_enforces_sniff_secrets_and_readonly() {
+        let root = std::env::temp_dir().join(format!("orbit_ref_scope_{}", Uuid::new_v4()));
+        let ws = root.join("workspace");
+        let cache = root.join(".cache").join("mesh_craft");
+        let git_dir = cache.join(".git");
+        tokio::fs::create_dir_all(&ws).await.expect("mkdir ws");
+        tokio::fs::create_dir_all(&git_dir)
+            .await
+            .expect("mkdir fake git");
+
+        let real_jpg = cache.join("DD10105266-2_diff6x.jpg");
+        let spoofed_jpg = cache.join("spoofed_secret.jpg");
+        let structured_json = cache.join("metrics.json");
+        let sensitive_env = cache.join(".env");
+        let git_config = git_dir.join("config");
+        let unreferenced_jpg = cache.join("unreferenced.jpg");
+
+        let mut jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpg_bytes.extend_from_slice(&[0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01]);
+        tokio::fs::write(&real_jpg, &jpg_bytes)
+            .await
+            .expect("write real jpg");
+        tokio::fs::write(&spoofed_jpg, b"AWS_SECRET_ACCESS_KEY=super-secret\n")
+            .await
+            .expect("write spoofed jpg");
+        tokio::fs::write(&structured_json, b"{\"pass\":true}\n")
+            .await
+            .expect("write structured json");
+        tokio::fs::write(&sensitive_env, b"TOKEN=never\n")
+            .await
+            .expect("write env");
+        tokio::fs::write(&git_config, b"[core]\n\trepositoryformatversion = 0\n")
+            .await
+            .expect("write git config");
+        tokio::fs::write(&unreferenced_jpg, &jpg_bytes)
+            .await
+            .expect("write unreferenced jpg");
+
+        let canon_real_jpg = crate::platform::canonicalize_clean_async(&real_jpg)
+            .await
+            .expect("canon real jpg");
+        let canon_spoofed = crate::platform::canonicalize_clean_async(&spoofed_jpg)
+            .await
+            .expect("canon spoofed");
+        let canon_json = crate::platform::canonicalize_clean_async(&structured_json)
+            .await
+            .expect("canon json");
+        let canon_env = crate::platform::canonicalize_clean_async(&sensitive_env)
+            .await
+            .expect("canon env");
+        let canon_git_cfg = crate::platform::canonicalize_clean_async(&git_config)
+            .await
+            .expect("canon git cfg");
+
+        let referenced_list = vec![canon_json, canon_env.clone(), canon_git_cfg.clone()];
+        let media_list = vec![canon_real_jpg, canon_spoofed, canon_env, canon_git_cfg];
+        let scope = WorkspaceFileReadScope {
+            extra_attachments_dir: None,
+            extra_allowed_roots: &[],
+            extra_allowed_temp_files: &[],
+            extra_allowed_referenced_files: &referenced_list,
+            extra_allowed_media_files: &media_list,
+        };
+
+        // 1. Media-link-authorized real JPEG succeeds in both media stream and ReadWorkspaceFile
+        let auth = authorize_media_file_with_scope(&ws, &real_jpg.to_string_lossy(), scope)
+            .await
+            .expect("media-link JPEG must authorize");
+        assert_eq!(auth.mime_type, "image/jpeg");
+        assert!(auth.require_current_user_owner);
+
+        let ws_media = read_workspace_file_chunk_with_scope(
+            &ws,
+            &format!("file://{}", real_jpg.to_string_lossy()),
+            None,
+            None,
+            None,
+            scope,
+        )
+        .await
+        .expect("media-link JPEG must read via ReadWorkspaceFile");
+        assert_eq!(ws_media.content_kind, "image");
+        assert_eq!(ws_media.mime_type.as_deref(), Some("image/jpeg"));
+        assert!(!ws_media.writable);
+
+        // Text continuation offset on media-link-only authorization must be denied
+        assert!(
+            read_workspace_file_chunk_with_scope(
+                &ws,
+                &real_jpg.to_string_lossy(),
+                Some(4),
+                None,
+                None,
+                scope,
+            )
+            .await
+            .is_err(),
+            "offset continuation must be denied for extra_allowed_media_files"
+        );
+
+        // 2. Spoofed `.jpg` with plaintext secret MUST fail magic-byte sniff in both endpoints!
+        assert!(
+            authorize_media_file_with_scope(&ws, &spoofed_jpg.to_string_lossy(), scope)
+                .await
+                .is_err(),
+            "spoofed plaintext .jpg must be denied by authorize_media_file_with_scope"
+        );
+        assert!(
+            read_workspace_file_chunk_with_scope(
+                &ws,
+                &spoofed_jpg.to_string_lossy(),
+                None,
+                None,
+                None,
+                scope,
+            )
+            .await
+            .is_err(),
+            "spoofed plaintext .jpg must be denied by read_workspace_file_chunk_with_scope"
+        );
+
+        // 3. Structured-referenced non-media file succeeds read-only
+        let json_payload = read_workspace_file_chunk_with_scope(
+            &ws,
+            &structured_json.to_string_lossy(),
+            None,
+            None,
+            None,
+            scope,
+        )
+        .await
+        .expect("structured-referenced JSON must read");
+        assert_eq!(json_payload.content, "{\"pass\":true}\n");
+        assert!(!json_payload.writable);
+
+        // 4. Sensitive files, `.git` internals, unreferenced files, and symlinks stay denied
+        for denied in [&sensitive_env, &git_config, &unreferenced_jpg] {
+            assert!(
+                read_workspace_file_chunk_with_scope(
+                    &ws,
+                    &denied.to_string_lossy(),
+                    None,
+                    None,
+                    None,
+                    scope,
+                )
+                .await
+                .is_err(),
+                "path {} must remain denied",
+                denied.display()
+            );
+        }
+        assert!(
+            resolve_contained_file_path(&ws, &real_jpg.to_string_lossy(), false, scope)
+                .await
+                .is_err(),
+            "allow_managed_artifacts=false must deny referenced media"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_jpg = cache.join("sym_diff.jpg");
+            std::os::unix::fs::symlink(&real_jpg, &link_jpg).expect("create symlink");
+            assert!(
+                authorize_media_file_with_scope(&ws, &link_jpg.to_string_lossy(), scope)
+                    .await
+                    .is_err(),
+                "symlink to referenced media must be rejected"
+            );
+        }
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

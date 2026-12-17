@@ -68,9 +68,17 @@ pub(super) fn build_workspace_file_view(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalExtraScopeKind {
+    WorkspaceFile,
+    MediaStream,
+}
+
+#[derive(Default, Clone)]
 struct OwnedLocalReadScope {
     extra_allowed_roots: Vec<std::path::PathBuf>,
-    extra_allowed_temp_files: Vec<std::path::PathBuf>,
+    extra_allowed_referenced_files: Vec<std::path::PathBuf>,
+    extra_allowed_media_files: Vec<std::path::PathBuf>,
 }
 
 impl OrbitAppCore {
@@ -1401,75 +1409,142 @@ impl OrbitAppCore {
         .await
     }
 
-    async fn collect_authorized_local_temp_files(
+    async fn collect_authorized_local_referenced_files(
         self: &Arc<Self>,
         host_id: &str,
         raw_path: &str,
-    ) -> Vec<std::path::PathBuf> {
-        let trimmed = raw_path.trim();
-        if !std::path::Path::new(trimmed).is_absolute() {
-            return Vec::new();
+        kind: LocalExtraScopeKind,
+    ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        let normalized = orbit_protocol::media::normalize_media_path_input(raw_path);
+        let trimmed = normalized.trim();
+        let is_external_candidate = std::path::Path::new(trimmed).is_absolute()
+            || trimmed.starts_with("~/")
+            || trimmed.starts_with(r"~\");
+        if !is_external_candidate {
+            return (Vec::new(), Vec::new());
         }
         let raw_owned = trimmed.to_string();
-        let Ok(Some((canon_tmp, matcher))) = tokio::task::spawn_blocking(move || {
-            orbit_store::temp_refs::validate_temp_file_candidate(&raw_owned).and_then(|canon| {
-                orbit_store::temp_refs::TempFileMatcher::new(&canon).map(|m| (canon, m))
-            })
+        let Ok(Some((canon, matcher))) = tokio::task::spawn_blocking(move || {
+            orbit_store::temp_refs::validate_referenced_file_candidate(&raw_owned)
+                .and_then(|c| orbit_store::temp_refs::TempFileMatcher::new(&c).map(|m| (c, m)))
         })
         .await
         else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
 
-        let mut fallback_candidates = Vec::new();
-        let referenced_in_mem = {
-            let Ok(guard) = self.hosts.read() else {
-                return Vec::new();
-            };
-            guard.get(host_id).is_some_and(|h| {
-                h.timelines
-                    .values()
-                    .flat_map(|tl| tl.events.iter())
-                    .any(|ev| matcher.matches_payload_fast(&ev.payload, &mut fallback_candidates))
-                    || h.provider_subagent_timelines
+        let check_in_mem =
+            |mode: orbit_store::temp_refs::FileReferenceMatchMode| -> (bool, Vec<String>) {
+                let mut fallback_candidates = Vec::new();
+                let Ok(guard) = self.hosts.read() else {
+                    return (false, fallback_candidates);
+                };
+                let matched = guard.get(host_id).is_some_and(|h| {
+                    h.timelines
                         .values()
-                        .flat_map(|evs| evs.iter())
+                        .flat_map(|tl| tl.events.iter())
                         .any(|ev| {
-                            matcher.matches_payload_fast(&ev.payload, &mut fallback_candidates)
+                            matcher.matches_payload_with_mode(
+                                &ev.payload,
+                                mode,
+                                &mut fallback_candidates,
+                            )
                         })
-            })
-        };
-        if referenced_in_mem {
-            return vec![canon_tmp];
+                        || h.provider_subagent_timelines
+                            .values()
+                            .flat_map(|evs| evs.iter())
+                            .any(|ev| {
+                                matcher.matches_payload_with_mode(
+                                    &ev.payload,
+                                    mode,
+                                    &mut fallback_candidates,
+                                )
+                            })
+                });
+                (matched, fallback_candidates)
+            };
+
+        // Pass 1: structured tool-call / permission / plan / prompt-badge metadata.
+        let (structured_mem, structured_fallbacks) =
+            check_in_mem(orbit_store::temp_refs::FileReferenceMatchMode::StructuredOnly);
+        if structured_mem {
+            return (vec![canon], Vec::new());
         }
-        if !fallback_candidates.is_empty() {
-            let matcher_fallback = matcher;
+        if !structured_fallbacks.is_empty() {
+            let matcher_fallback = matcher.clone();
             let matched_fallback = tokio::task::spawn_blocking(move || {
-                fallback_candidates
+                structured_fallbacks
                     .into_iter()
                     .any(|candidate| matcher_fallback.matches_fallback_candidate(&candidate))
             })
             .await
             .unwrap_or(false);
             if matched_fallback {
-                return vec![canon_tmp];
+                return (vec![canon], Vec::new());
             }
         }
-
         let store = Arc::clone(&self.store);
         let host_id_owned = host_id.to_string();
-        let canon_check = canon_tmp.clone();
-        let referenced_in_store = tokio::task::spawn_blocking(move || {
+        let canon_check = canon.clone();
+        let structured_in_store = tokio::task::spawn_blocking(move || {
             store
-                .client_replica_references_temp_file(&host_id_owned, &canon_check)
+                .client_replica_references_file(
+                    &host_id_owned,
+                    &canon_check,
+                    orbit_store::temp_refs::FileReferenceMatchMode::StructuredOnly,
+                )
                 .unwrap_or(false)
         })
         .await
         .unwrap_or(false);
-        if referenced_in_store {
-            vec![canon_tmp]
+        if structured_in_store {
+            return (vec![canon], Vec::new());
+        }
+
+        // Pass 2: explicit Markdown/HTML links and `file://` URIs in agent messages (strictly
+        // paired with 4 KiB magic-byte media sniffing inside `desktop_ops`).
+        let allow_media_link = kind == LocalExtraScopeKind::MediaStream
+            || orbit_protocol::media::infer_media_from_path_hint(trimmed).is_some();
+        if !allow_media_link {
+            return (Vec::new(), Vec::new());
+        }
+
+        let (media_mem, media_fallbacks) =
+            check_in_mem(orbit_store::temp_refs::FileReferenceMatchMode::StructuredAndMediaLinks);
+        if media_mem {
+            return (Vec::new(), vec![canon]);
+        }
+        if !media_fallbacks.is_empty() {
+            let matcher_fallback = matcher;
+            let matched_fallback = tokio::task::spawn_blocking(move || {
+                media_fallbacks
+                    .into_iter()
+                    .any(|candidate| matcher_fallback.matches_fallback_candidate(&candidate))
+            })
+            .await
+            .unwrap_or(false);
+            if matched_fallback {
+                return (Vec::new(), vec![canon]);
+            }
+        }
+        let store = Arc::clone(&self.store);
+        let host_id_owned = host_id.to_string();
+        let canon_check = canon.clone();
+        let media_in_store = tokio::task::spawn_blocking(move || {
+            store
+                .client_replica_references_file(
+                    &host_id_owned,
+                    &canon_check,
+                    orbit_store::temp_refs::FileReferenceMatchMode::StructuredAndMediaLinks,
+                )
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+        if media_in_store {
+            (Vec::new(), vec![canon])
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     }
 
@@ -1485,7 +1560,9 @@ impl OrbitAppCore {
         tokio::task::spawn_blocking(move || {
             let scope = crate::desktop_ops::LocalFileReadScope {
                 extra_allowed_roots: &local_scope.extra_allowed_roots,
-                extra_allowed_temp_files: &local_scope.extra_allowed_temp_files,
+                extra_allowed_temp_files: &[],
+                extra_allowed_referenced_files: &local_scope.extra_allowed_referenced_files,
+                extra_allowed_media_files: &local_scope.extra_allowed_media_files,
             };
             let local = crate::desktop_ops::read_local_workspace_file_chunk_with_scope(
                 &cwd,
@@ -1538,22 +1615,31 @@ impl OrbitAppCore {
             (h.session.is_some(), h.is_local)
         };
 
-        let trimmed_path = path.trim();
-        let extra_local_roots = if is_local
-            && (std::path::Path::new(trimmed_path).is_absolute()
-                || trimmed_path.starts_with("~/")
-                || trimmed_path.starts_with(r"~\"))
-        {
+        let normalized_path = orbit_protocol::media::normalize_media_path_input(path);
+        let trimmed_path = normalized_path.trim();
+        let is_external_path = std::path::Path::new(trimmed_path).is_absolute()
+            || trimmed_path.starts_with("~/")
+            || trimmed_path.starts_with(r"~\");
+        let extra_local_roots = if is_local && is_external_path {
             self.collect_registered_local_roots(host_id)
         } else {
             Vec::new()
         };
-        let extra_local_temp_files = if is_local && std::path::Path::new(trimmed_path).is_absolute()
-        {
-            self.collect_authorized_local_temp_files(host_id, trimmed_path)
+        let (extra_local_referenced_files, extra_local_media_files) =
+            if is_local && is_external_path {
+                self.collect_authorized_local_referenced_files(
+                    host_id,
+                    trimmed_path,
+                    LocalExtraScopeKind::WorkspaceFile,
+                )
                 .await
-        } else {
-            Vec::new()
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let local_scope = OwnedLocalReadScope {
+            extra_allowed_roots: extra_local_roots,
+            extra_allowed_referenced_files: extra_local_referenced_files,
+            extra_allowed_media_files: extra_local_media_files,
         };
 
         if is_local {
@@ -1564,10 +1650,7 @@ impl OrbitAppCore {
                 max_bytes,
                 expected_etag.clone(),
                 has_session,
-                OwnedLocalReadScope {
-                    extra_allowed_roots: extra_local_roots.clone(),
-                    extra_allowed_temp_files: extra_local_temp_files.clone(),
-                },
+                local_scope.clone(),
             )
             .await;
             match local_raw {
@@ -1613,10 +1696,7 @@ impl OrbitAppCore {
                     max_bytes,
                     expected_etag,
                     false,
-                    OwnedLocalReadScope {
-                        extra_allowed_roots: extra_local_roots,
-                        extra_allowed_temp_files: extra_local_temp_files,
-                    },
+                    local_scope,
                 )
                 .await
                 .map_err(|_| err)?
@@ -1629,10 +1709,7 @@ impl OrbitAppCore {
                     max_bytes,
                     expected_etag,
                     false,
-                    OwnedLocalReadScope {
-                        extra_allowed_roots: extra_local_roots,
-                        extra_allowed_temp_files: extra_local_temp_files,
-                    },
+                    local_scope,
                 )
                 .await?
             }
@@ -1917,20 +1994,25 @@ impl OrbitAppCore {
         cwd: &str,
         path: &str,
     ) -> Result<crate::desktop_ops::LocalMediaFileResolved, String> {
-        let trimmed_path = path.trim();
-        let extra_local_roots = if std::path::Path::new(trimmed_path).is_absolute()
+        let normalized_path = orbit_protocol::media::normalize_media_path_input(path);
+        let trimmed_path = normalized_path.trim();
+        let is_external_path = std::path::Path::new(trimmed_path).is_absolute()
             || trimmed_path.starts_with("~/")
-            || trimmed_path.starts_with(r"~\")
-        {
+            || trimmed_path.starts_with(r"~\");
+        let extra_local_roots = if is_external_path {
             self.collect_registered_local_roots(host_id)
         } else {
             Vec::new()
         };
-        let extra_local_temp_files = if std::path::Path::new(trimmed_path).is_absolute() {
-            self.collect_authorized_local_temp_files(host_id, trimmed_path)
-                .await
+        let (extra_local_referenced_files, extra_local_media_files) = if is_external_path {
+            self.collect_authorized_local_referenced_files(
+                host_id,
+                trimmed_path,
+                LocalExtraScopeKind::MediaStream,
+            )
+            .await
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let cwd_owned = cwd.to_string();
         let path_owned = path.to_string();
@@ -1940,7 +2022,9 @@ impl OrbitAppCore {
                 &path_owned,
                 crate::desktop_ops::LocalFileReadScope {
                     extra_allowed_roots: &extra_local_roots,
-                    extra_allowed_temp_files: &extra_local_temp_files,
+                    extra_allowed_temp_files: &[],
+                    extra_allowed_referenced_files: &extra_local_referenced_files,
+                    extra_allowed_media_files: &extra_local_media_files,
                 },
             )
         })

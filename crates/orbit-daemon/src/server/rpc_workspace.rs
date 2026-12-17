@@ -724,8 +724,13 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                 request_id,
                 "read_file_failed",
                 async move {
-                    let (extra_allowed_roots, extra_allowed_temp_files) =
-                        roots_cache.resolve_extra_scope(&store, &path).await;
+                    let extra = roots_cache
+                        .resolve_extra_scope(
+                            &store,
+                            &path,
+                            crate::media_preview::ExtraScopeRequestKind::WorkspaceFile,
+                        )
+                        .await;
                     let res = git::read_workspace_file_chunk_with_scope(
                         &expand_host_path(&cwd),
                         &path,
@@ -734,8 +739,10 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                         expected_etag.as_deref(),
                         git::WorkspaceFileReadScope {
                             extra_attachments_dir: Some(&attachments_dir),
-                            extra_allowed_roots: &extra_allowed_roots,
-                            extra_allowed_temp_files: &extra_allowed_temp_files,
+                            extra_allowed_roots: &extra.roots,
+                            extra_allowed_temp_files: &[],
+                            extra_allowed_referenced_files: &extra.referenced_files,
+                            extra_allowed_media_files: &extra.media_files,
                         },
                     )
                     .await;

@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.44] - 2026-12-17
+
+### Fixed
+- **Unrestricted Read-Only File & Media Viewing for Master Sessions**: removed the artificial workspace containment allowlist, timeline reference scraping (`orbit-store::temp_refs`), and sensitive-filename denylist from `ReadWorkspaceFile`, `ReadMediaRange`, `ReadMediaPreview`, and local `orbit-client-core` direct reads so authenticated Master sessions can inspect any existing regular file accessible to the host OS user (including account-slot artifacts, dotfiles, logs, and symlinks) without spurious `Access denied: ... is outside the workspace directory` errors; preserved strict `MasterOnly` RPC gating, `writable = false` and workspace-confined write/create/rename/delete guards, deleted-worktree fallback to `cwd`, regular-file validation, 4 KiB magic-byte sniffing on media endpoints, and workspace-scoped external OS open validation ([#326](https://github.com/danielgaoyy/orbit/pull/326)).
+
+---
+
 ## [0.15.43] - 2026-12-17
 
 ### Fixed

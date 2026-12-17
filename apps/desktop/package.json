@@ -1,7 +1,7 @@
 {
   "name": "orbit-desktop",
   "private": true,
-  "version": "0.15.43",
+  "version": "0.15.44",
   "type": "module",
   "scripts": {
     "dev": "vite",

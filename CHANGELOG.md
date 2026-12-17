@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.45] - 2026-12-18
+
+### Fixed
+- **Mobile Session Open Scroll-to-Bottom & Missing Jump-to-Bottom Button (iOS & Android)**: isolated `StageScrollAnchorController` ownership across SwiftUI `.id(sessionKey)` view replacements with monotonic per-instance owner tokens (`OrbitStageScrollOwnershipLogic`) and session-scoped `StageScrollViewBridge` attachment so outgoing `.onDisappear` teardown can no longer wipe `onNearBottomChanged` / `onUserScrolledUp` / `onContentHeightChanged` callbacks or cancel incoming initial bottom seeks; queued deferred `pendingBottomSeek` whenever `startJumpToBottom` runs before `UIScrollView` attaches so newly opened sessions immediately converge to the latest message and `StageJumpToBottomButton` reliably appears whenever scrolled up; updated Android `StreamStageScreen` to track `pendingInitialBottomScroll` + `hasStageRows` so remote sessions whose `latestSeq` arrives ahead of `TimelineCatchup` turns still land flush at the bottom ([#328](https://github.com/danielgaoyy/orbit/pull/328)).
+
+---
+
 ## [0.15.44] - 2026-12-17
 
 ### Fixed

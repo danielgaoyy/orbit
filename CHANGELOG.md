@@ -10,6 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.41] - 2026-12-17
+
+### Fixed
+- **Automatic Client-Side Remote Loopback OAuth Callback Relay (Hermes & Claude Code)**: when signing in to loopback PKCE OAuth flows on a remote Orbit host (such as Hermes `google-ai-ultra`, `openrouter` OAuth, `openai-codex` browser flow, or Claude Code), `orbit-client-core` now forces `remote_mode = true` and synchronously binds a short-lived local loopback listener (`127.0.0.1` + best-effort `[::1]` for `localhost`) before the UI opens the browser, forwarding the callback over Orbit's Noise E2EE session via `SubmitAccountSlotLoginCode` (compatible with `v0.15.40` daemons) and returning a hardened completion page instead of `ERR_CONNECTION_REFUSED` ([#318](https://github.com/danielgaoyy/orbit/pull/318)).
+- **Daemon Loopback Relay Parity & Web Fallback UX**: extended daemon loopback callback capture/relay to `ClaudeCode` with IPv6 `[::1]` local delivery fallback, applied piped-stdin `getpass` wrapping across all Hermes `pipe_stdin` flows (fixing OpenRouter headless code prompts under SSH), fixed `AccountLoginDialog`'s `isLocalHost` fallback default, and added localized (`en` / `zh-CN` / `ja`) manual-paste guidance before opening the browser when no local loopback listener can bind (e.g. Web or port collision) ([#318](https://github.com/danielgaoyy/orbit/pull/318)).
+
+---
+
 ## [0.15.40] - 2026-12-17
 
 ### Added

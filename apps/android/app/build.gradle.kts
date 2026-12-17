@@ -46,8 +46,8 @@ android {
         applicationId = "dev.orbit.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 15042
-        versionName = "0.15.42"
+        versionCode = 15043
+        versionName = "0.15.43"
 
         ndk {
             abiFilters += configuredAbis

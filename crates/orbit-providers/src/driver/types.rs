@@ -518,6 +518,11 @@ pub struct ReattachPersistenceContext {
     /// (`state = 'delivered'`) at cold-reattach boot, providing positive dispatch proof even if
     /// the daemon crashed before persisting `StatusChanged(Running)`.
     pub active_pending_dispatch_turn_ids: std::collections::HashSet<String>,
+    /// Provider-assigned native turn ID persisted in `turn_lifecycle.provider_turn_id` for
+    /// `persisted_active_turn_id` (e.g. Codex `turn/start` / `turn/started` UUIDv7), hydrated on
+    /// cold reattach so mid-turn `turn/steer` and `turn/interrupt` work immediately across daemon
+    /// restarts without waiting for new stdout frames.
+    pub persisted_native_turn_id: Option<String>,
 }
 
 /// Digest constraint for a persisted conflict frame seq passed into [`ReattachJournalRingMerger`]
@@ -695,6 +700,13 @@ pub enum DriverEvent {
     /// settlement subsequently succeeds, lifting the cursor fence at `frame_seq` (`R38-04`).
     ControlSettlementCleared {
         frame_seq: u64,
+    },
+    /// Internal in-stream FIFO notification binding an active Orbit `turn_id` to its upstream
+    /// provider-assigned turn identifier (e.g. Codex `turnId`) so cold reattach after a daemon
+    /// restart preserves native mid-turn `turn/steer` and `turn/interrupt` targeting.
+    NativeTurnBound {
+        turn_id: String,
+        native_turn_id: String,
     },
     /// Internal in-stream FIFO turn-boundary barrier emitted onto `evt_tx` when a driver dequeues
     /// and activates a `DriverCommand::SendPrompt`. Guarantees that all prior-turn events already

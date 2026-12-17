@@ -606,6 +606,7 @@ impl OrbitStore {
                 agent_id            TEXT NOT NULL,
                 turn_id             TEXT NOT NULL,
                 shim_generation_id  TEXT NOT NULL DEFAULT '',
+                provider_turn_id    TEXT NOT NULL DEFAULT '',
                 state               TEXT NOT NULL,
                 started_at_ms       INTEGER NOT NULL,
                 started_shim_seq    INTEGER NOT NULL DEFAULT 0,
@@ -639,6 +640,11 @@ impl OrbitStore {
         // Non-destructive forward-compatible column migrations checked via cached `PRAGMA table_info`
         // (never swallowing genuine SQLite errors like SQLITE_BUSY or corruption).
         for (table, col, col_def) in [
+            (
+                "turn_lifecycle",
+                "provider_turn_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("provider_bg_tasks", "task_id", "TEXT NOT NULL DEFAULT ''"),
             (
                 "pending_turn_replay_checkpoints",

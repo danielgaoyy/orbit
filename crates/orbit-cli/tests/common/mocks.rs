@@ -721,24 +721,33 @@ while True:
             emit({"method": "turn/completed", "params": {"turn": {"id": nt, "status": "completed"}}})
             continue
 
-        if CODEX_HOME and "ECHO" not in kv and "SLEEP_MS" not in kv and "PROPOSE_PLAN" not in kv:
+        if CODEX_HOME and "ECHO" not in kv and "SLEEP_MS" not in kv and "WAIT_FILE" not in kv and "PROPOSE_PLAN" not in kv:
             reply = f"CODEX_REPLY slot={os.path.basename(CODEX_HOME)} prompt={text[:80]}"
             write_rollout(tid, text, reply)
-            emit({"method": "item/agentMessage/delta", "params": {"itemId": item_id, "delta": reply}})
-            emit({"method": "turn/completed", "params": {"turn": {"id": nt, "status": "completed"}}})
+            emit({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": nt, "itemId": item_id, "delta": reply}})
+            emit({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": nt, "status": "completed"}}})
             continue
 
         echo_tok = kv.get("ECHO", f"TURN_{turn_seq}")
         sleep_ms_str = kv.get("SLEEP_MS")
-        emit({"method": "item/agentMessage/delta", "params": {"itemId": item_id, "delta": f"STREAMING={echo_tok}"}})
+        wait_file = kv.get("WAIT_FILE")
+        emit({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": nt, "itemId": item_id, "delta": f"STREAMING={echo_tok}"}})
 
         interrupted = False
         reply_tokens = [echo_tok]
-        if sleep_ms_str:
-            deadline = time.monotonic() + (float(sleep_ms_str) / 1000.0)
-            while time.monotonic() < deadline:
-                remaining = max(0.0, deadline - time.monotonic())
-                nxt = read_line(min(0.02, remaining))
+        if sleep_ms_str or wait_file:
+            deadline = None if wait_file else (time.monotonic() + (float(sleep_ms_str) / 1000.0))
+            while True:
+                if wait_file:
+                    if os.path.exists(wait_file):
+                        break
+                    wait_slice = 0.02
+                else:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    if remaining <= 0.0:
+                        break
+                    wait_slice = min(0.02, remaining)
+                nxt = read_line(wait_slice)
                 if nxt is None:
                     continue
                 if nxt == "":
@@ -750,36 +759,44 @@ while True:
                 nmethod = nmsg.get("method")
                 nrid = nmsg.get("id")
                 nparams = nmsg.get("params") or {}
-                if nmethod == "turn/interrupt":
+                if nmethod == "thread/turns/list":
+                    if nrid is not None:
+                        emit({"id": nrid, "result": {"data": [{"id": nt, "status": "inProgress", "items": []}]}})
+                elif nmethod == "turn/interrupt":
                     if nrid is not None:
                         emit({"id": nrid, "result": {}})
-                    emit({"method": "turn/completed", "params": {"turn": {"id": nt, "status": "interrupted"}}})
+                    emit({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": nt, "status": "interrupted"}}})
                     interrupted = True
                     break
                 elif nmethod == "turn/steer":
+                    expected_tid = nparams.get("expectedTurnId")
+                    if expected_tid and expected_tid != nt:
+                        if nrid is not None:
+                            emit({"id": nrid, "error": {"code": -32602, "message": f"expectedTurnId mismatch: got {expected_tid}, active {nt}"}})
+                        continue
                     if nrid is not None:
                         emit({"id": nrid, "result": {"turnId": nt}})
                     stok = parse_kv_tokens(extract_input_text(nparams)).get("ECHO", "")
                     if stok:
                         reply_tokens.append(stok)
                         if kv.get("STEER_PROGRESS") == "1":
-                            emit({"method": "item/completed", "params": {"item": {
+                            emit({"method": "item/completed", "params": {"threadId": tid, "turnId": nt, "item": {
                                 "id": item_id, "type": "agentMessage", "text": f"STREAMING={reply_tokens[-2]}",
                             }}})
                             item_id = f"msg_{turn_seq}_{len(reply_tokens)}"
                             emit({"method": "item/agentMessage/delta", "params": {
-                                "itemId": item_id, "delta": f"STREAMING={stok}",
+                                "threadId": tid, "turnId": nt, "itemId": item_id, "delta": f"STREAMING={stok}",
                             }})
 
         if interrupted:
             continue
 
         if kv.get("PROPOSE_PLAN") == "1":
-            emit({"method": "item/completed", "params": {"item": {"id": f"plan_{turn_seq}", "type": "proposedPlan", "text": '# Reg Plan\n\n- Step 1'}}})
+            emit({"method": "item/completed", "params": {"threadId": tid, "turnId": nt, "item": {"id": f"plan_{turn_seq}", "type": "proposedPlan", "text": '# Reg Plan\n\n- Step 1'}}})
 
         joined = "+".join(reply_tokens)
-        emit({"method": "item/completed", "params": {"item": {"id": item_id, "type": "agentMessage", "text": f"REPLY={joined}"}}})
-        emit({"method": "turn/completed", "params": {"turn": {"id": nt, "status": "completed"}}})
+        emit({"method": "item/completed", "params": {"threadId": tid, "turnId": nt, "item": {"id": item_id, "type": "agentMessage", "text": f"REPLY={joined}"}}})
+        emit({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": nt, "status": "completed"}}})
     elif rpc_id is not None:
         emit({"id": rpc_id, "result": {}})
 "#;

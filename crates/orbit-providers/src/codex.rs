@@ -1,6 +1,6 @@
 //! Native Rust driver for OpenAI Codex (`codex app-server` JSON-RPC 2.0 + `~/.codex/auth.json` Wham Usage).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 
 use orbit_protocol::{
@@ -133,7 +133,9 @@ struct CodexActorState {
     pending_questions: HashMap<String, PendingCodexQuestion>,
     pending_gate_order: VecDeque<String>,
     pending_turn_start_rpc_id: Option<u64>,
+    pending_active_turn_probe_rpc_id: Option<u64>,
     pending_interrupt_on_turn_started: bool,
+    pending_native_steer_turn_ids: HashSet<String>,
     thread_observed_active_for_turn: bool,
     pending_fallback_settlement: Option<(tokio::time::Instant, PendingCodexFallbackSettlement)>,
     collab_subagents: CodexCollabSubagentTracker,
@@ -180,6 +182,9 @@ impl CodexActorState {
         self.core.seen_prompt_ids.record(u.message_id.as_deref());
         self.had_plan_collaboration_mode = u.codex_next_had_plan_collab;
         self.pending_turn_start_rpc_id = u.rpc_u64;
+        self.pending_active_turn_probe_rpc_id = None;
+        self.pending_native_steer_turn_ids.clear();
+        self.native_turn_id = None;
         self.client_turn_id = Some(u.turn_id.clone());
         self.core.active_turn_message_ids = u.message_ids;
         self.msg_accum.clear();
@@ -193,8 +198,147 @@ impl CodexActorState {
         .await;
     }
 
+    pub(super) async fn probe_active_native_turn_id_if_needed(&mut self) {
+        if self.native_turn_id.is_some()
+            || self.client_turn_id.is_none()
+            || self.pending_turn_start_rpc_id.is_some()
+            || self.pending_active_turn_probe_rpc_id.is_some()
+            || self.core.active_turn_is_historical_recovery
+            || !self.core.can_resume_control_now()
+            || self.thread_id.is_empty()
+            || self.thread_id == "unknown"
+        {
+            return;
+        }
+        let mut next = self.next_id.max(1) as i64;
+        let Ok(id) = self.core.rpc_registry.reserve_rpc_id(&mut next).await else {
+            return;
+        };
+        self.next_id = next.max(1) as u64;
+        let req_id = id.max(1) as u64;
+        let request = serde_json::json!({
+            "id": req_id,
+            "method": "thread/turns/list",
+            "params": {
+                "threadId": self.thread_id,
+                "limit": 1,
+                "sortDirection": "desc",
+                "itemsView": "notLoaded"
+            }
+        });
+        if self
+            .shim
+            .write_stdin_line(request.to_string())
+            .await
+            .is_ok()
+        {
+            self.pending_active_turn_probe_rpc_id = Some(req_id);
+        }
+    }
+
+    async fn receive_active_turn_probe(&mut self, rid: u64, response: &Value) -> bool {
+        if self.pending_active_turn_probe_rpc_id != Some(rid) {
+            return false;
+        }
+        self.pending_active_turn_probe_rpc_id = None;
+        if self.core.active_turn_is_historical_recovery
+            || self.client_turn_id.is_none()
+            || self.native_turn_id.is_some()
+            || response.get("error").is_some_and(|v| !v.is_null())
+        {
+            return true;
+        }
+        let Some(turn) = response.pointer("/result/data/0") else {
+            return true;
+        };
+        if turn.get("status").and_then(Value::as_str) != Some("inProgress") {
+            return true;
+        }
+        if let Some(tid) = turn
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.native_turn_id = Some(tid.to_string());
+            self.thread_observed_active_for_turn = true;
+            self.pending_fallback_settlement = None;
+            self.on_native_turn_id_bound(tid).await;
+        }
+        true
+    }
+
+    async fn maybe_recover_native_turn_id_from_params(&mut self, params: &Value) {
+        if self.core.active_turn_is_historical_recovery
+            || self.client_turn_id.is_none()
+            || self.native_turn_id.is_some()
+            || self.pending_turn_start_rpc_id.is_some()
+            || !codex_notification_matches_thread(params, &self.thread_id)
+        {
+            return;
+        }
+        if let Some(tid) = notifications::codex_params_turn_id(params) {
+            self.native_turn_id = Some(tid.to_string());
+            self.thread_observed_active_for_turn = true;
+            self.pending_fallback_settlement = None;
+            self.on_native_turn_id_bound(tid).await;
+        }
+    }
+
+    pub(super) async fn on_native_turn_id_bound(&mut self, nat_tid: &str) {
+        self.pending_active_turn_probe_rpc_id = None;
+        if !self.core.active_turn_is_historical_recovery
+            && let Some(ref ctid) = self.client_turn_id
+        {
+            let _ = self
+                .evt_tx
+                .send(DriverEvent::NativeTurnBound {
+                    turn_id: ctid.clone(),
+                    native_turn_id: nat_tid.to_string(),
+                })
+                .await;
+        }
+        if self.pending_interrupt_on_turn_started {
+            self.pending_interrupt_on_turn_started = false;
+            self.pending_native_steer_turn_ids.clear();
+            self.send_turn_interrupt(nat_tid).await;
+            return;
+        }
+        if !self.core.active_turn_is_historical_recovery
+            && self.core.can_resume_control_now()
+            && !self.has_open_gates()
+            && !self.pending_native_steer_turn_ids.is_empty()
+        {
+            self.flush_pending_native_steers(nat_tid).await;
+        }
+    }
+
+    async fn flush_pending_native_steers(&mut self, active_nat_tid: &str) {
+        let mut remaining = VecDeque::with_capacity(self.core.pending_human_steers.len());
+        let mut to_steer = Vec::new();
+        while let Some(q) = self.core.pending_human_steers.pop_front() {
+            if self.pending_native_steer_turn_ids.remove(&q.turn_id) {
+                to_steer.push(q);
+            } else {
+                remaining.push_back(q);
+            }
+        }
+        self.core.pending_human_steers = remaining;
+        for q in to_steer {
+            self.send_native_turn_steer(
+                active_nat_tid,
+                q.prompt,
+                q.message_id,
+                q.message_ids,
+                None,
+            )
+            .await;
+        }
+    }
+
     async fn activate_already_dispatched_turn(&mut self, already: QueuedDriverPrompt) {
         self.pending_interrupt_on_turn_started = false;
+        self.pending_active_turn_probe_rpc_id = None;
         self.core.active_turn_is_historical_recovery = false;
         if self
             .suspended_live_turn
@@ -215,6 +359,7 @@ impl CodexActorState {
             self.deferred_open_segments = suspended.deferred_open_segments;
         } else {
             self.core.active_turn_message_ids = already.message_ids;
+            self.native_turn_id = None;
             self.client_turn_id = Some(already.turn_id.clone());
             hydrate_codex_turn_open_segments(
                 &mut self.msg_accum,
@@ -425,6 +570,16 @@ async fn run_codex_actor_with_readiness(
 
     let had_plan_collaboration_mode = matches!(mode, SessionMode::Plan);
     let thread_observed_active_for_turn = is_reattached && client_turn_id.is_some();
+    let native_turn_id = if is_reattached && client_turn_id.is_some() {
+        cfg.persisted_reattach_state
+            .persisted_native_turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
 
     let mut state = CodexActorState {
         cfg,
@@ -440,7 +595,7 @@ async fn run_codex_actor_with_readiness(
         service_tier_explicitly_controlled,
         inject_handoff_on_next_prompt,
         pending_handoff_context,
-        native_turn_id: None,
+        native_turn_id,
         client_turn_id,
         msg_accum,
         thought_accum: HashMap::new(),
@@ -453,7 +608,9 @@ async fn run_codex_actor_with_readiness(
         pending_questions: HashMap::new(),
         pending_gate_order,
         pending_turn_start_rpc_id,
+        pending_active_turn_probe_rpc_id: None,
         pending_interrupt_on_turn_started: false,
+        pending_native_steer_turn_ids: HashSet::new(),
         thread_observed_active_for_turn,
         pending_fallback_settlement: None,
         collab_subagents: CodexCollabSubagentTracker::default(),
@@ -535,7 +692,9 @@ async fn run_codex_actor_with_readiness(
                             state.native_turn_id = None;
                             state.client_turn_id = None;
                             state.pending_turn_start_rpc_id = None;
+                            state.pending_active_turn_probe_rpc_id = None;
                             state.pending_interrupt_on_turn_started = false;
+                            state.pending_native_steer_turn_ids.clear();
                             state.thread_observed_active_for_turn = false;
                             state.collab_subagents
                                 .settle_all_running(ProviderSubagentStatus::Completed, &state.evt_tx)
@@ -563,7 +722,9 @@ async fn run_codex_actor_with_readiness(
                             state.native_turn_id = None;
                             state.client_turn_id = None;
                             state.pending_turn_start_rpc_id = None;
+                            state.pending_active_turn_probe_rpc_id = None;
                             state.pending_interrupt_on_turn_started = false;
+                            state.pending_native_steer_turn_ids.clear();
                             state.thread_observed_active_for_turn = false;
                             state.collab_subagents
                                 .settle_all_running(ProviderSubagentStatus::Failed, &state.evt_tx)
@@ -821,6 +982,9 @@ async fn handle_codex_stdout_line(
             &state.evt_tx,
         )
         .await;
+        state
+            .maybe_recover_native_turn_id_from_params(&val["params"])
+            .await;
     } else if rpc_id.is_none()
         && val.get("id").is_none_or(Value::is_null)
         && let Some(m) = method
@@ -859,6 +1023,7 @@ async fn handle_codex_stdout_line(
                 .emit_settled_active_turn(tid.as_deref(), &state.evt_tx)
                 .await;
         }
+        let prev_native_turn_id = state.native_turn_id.clone();
         let has_open_gates = state.has_open_gates();
         let notif_outcome = handle_codex_notification(
             &state.cfg.agent_id,
@@ -888,11 +1053,22 @@ async fn handle_codex_stdout_line(
         .await;
         if m == "turn/started"
             && codex_notification_matches_thread(&val["params"], &state.thread_id)
-            && state.pending_interrupt_on_turn_started
-            && let Some(nat_tid) = state.native_turn_id.clone()
         {
-            state.pending_interrupt_on_turn_started = false;
-            state.send_turn_interrupt(&nat_tid).await;
+            if state.native_turn_id != prev_native_turn_id
+                && let Some(nat_tid) = state.native_turn_id.clone()
+            {
+                state.on_native_turn_id_bound(&nat_tid).await;
+            } else if state.pending_interrupt_on_turn_started
+                && let Some(nat_tid) = state.native_turn_id.clone()
+            {
+                state.pending_interrupt_on_turn_started = false;
+                state.pending_native_steer_turn_ids.clear();
+                state.send_turn_interrupt(&nat_tid).await;
+            }
+        } else if !matches!(m, "turn/completed" | "thread/closed" | "thread/started") {
+            state
+                .maybe_recover_native_turn_id_from_params(&val["params"])
+                .await;
         }
         if let CodexNotificationOutcome::ReadSubagent(child) = notif_outcome {
             if !state.core.active_turn_is_historical_recovery && state.core.can_resume_control_now()
@@ -911,7 +1087,9 @@ async fn handle_codex_stdout_line(
             state.native_turn_id = None;
             state.client_turn_id = None;
             state.pending_turn_start_rpc_id = None;
+            state.pending_active_turn_probe_rpc_id = None;
             state.pending_interrupt_on_turn_started = false;
+            state.pending_native_steer_turn_ids.clear();
             state.thread_observed_active_for_turn = false;
             state.pending_fallback_settlement = None;
             state.core.drop_queued_prompts(&state.evt_tx).await;
@@ -928,6 +1106,8 @@ async fn handle_codex_stdout_line(
             let replay_still_pending = state.core.is_replay_still_pending(was_historical_recovery);
             state.pending_interrupt_on_turn_started = false;
             state.pending_turn_start_rpc_id = None;
+            state.pending_active_turn_probe_rpc_id = None;
+            state.pending_native_steer_turn_ids.clear();
             state.thread_observed_active_for_turn = false;
             state.pending_fallback_settlement = None;
             state.core.active_turn_message_ids.clear();
@@ -957,6 +1137,9 @@ async fn handle_codex_stdout_line(
         && method.is_none()
     {
         if state.receive_subagent_items(rid, &val).await {
+            return true;
+        }
+        if state.receive_active_turn_probe(rid, &val).await {
             return true;
         }
         let rpc_key = crate::driver::RpcId::Num(rid as i64).as_key();
@@ -992,7 +1175,9 @@ async fn handle_codex_stdout_line(
             if is_turn_start_resp {
                 let failed_tid = state.client_turn_id.take();
                 state.native_turn_id = None;
+                state.pending_active_turn_probe_rpc_id = None;
                 state.pending_interrupt_on_turn_started = false;
+                state.pending_native_steer_turn_ids.clear();
                 state.thread_observed_active_for_turn = false;
                 state.pending_fallback_settlement = None;
                 state.msg_accum.clear();
@@ -1039,10 +1224,7 @@ async fn handle_codex_stdout_line(
             state.native_turn_id = Some(tid.to_string());
             state.thread_observed_active_for_turn = true;
             state.pending_fallback_settlement = None;
-            if state.pending_interrupt_on_turn_started {
-                state.pending_interrupt_on_turn_started = false;
-                state.send_turn_interrupt(tid).await;
-            }
+            state.on_native_turn_id_bound(tid).await;
         }
     }
     true

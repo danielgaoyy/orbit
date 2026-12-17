@@ -54,6 +54,16 @@ pub(super) fn codex_notification_matches_thread(params: &Value, expected_thread_
     codex_notification_thread(params).is_none_or(|id| id == expected_thread_id)
 }
 
+pub(super) fn codex_params_turn_id(params: &Value) -> Option<&str> {
+    params
+        .get("turnId")
+        .or_else(|| params.get("turn_id"))
+        .or_else(|| params.pointer("/turn/id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_codex_notification(
     parent_agent_id: &str,

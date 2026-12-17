@@ -432,6 +432,26 @@ impl OrbitStore {
         Ok(matched)
     }
 
+    pub fn find_active_mesh_token_for_peer(
+        &self,
+        mesh_id: &str,
+        peer_host_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<StoredMeshToken>, StoreError> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT_MESH_TOKEN} WHERE revoked_at IS NULL AND mesh_id = ?1 AND peer_host_id = ?2 ORDER BY created_at DESC"
+        ))?;
+        let rows = stmt.query_map(params![mesh_id, peer_host_id], map_mesh_token_row)?;
+        for row in rows {
+            let tok = row?;
+            if tok.is_active_at(now) {
+                return Ok(Some(tok));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn is_mesh_token_active(
         &self,
         token_id: &str,
@@ -450,6 +470,137 @@ impl OrbitStore {
             tok.is_active_at(now)
                 && orbit_crypto::constant_time_eq(tok.secret.as_bytes(), secret.as_bytes())
         }))
+    }
+
+    /// Verify that `token_id` is still active with matching `secret` AND that its persisted
+    /// normalized `allowed_host_ids` set still equals `expected_allowed_hosts`. When a token's
+    /// host allowlist expands in place, existing live peer sessions fail this check cleanly and
+    /// immediately reconnect using the same valid secret to load the updated `MeshScope`.
+    pub fn is_mesh_token_active_matching_scope(
+        &self,
+        token_id: &str,
+        secret: &str,
+        expected_allowed_hosts: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let conn = self.read_conn()?;
+        let row: Option<StoredMeshToken> = conn
+            .query_row(
+                &format!("{SELECT_MESH_TOKEN} WHERE token_id = ?1"),
+                params![token_id],
+                map_mesh_token_row,
+            )
+            .optional()?;
+        Ok(row.is_some_and(|tok| {
+            if !tok.is_active_at(now)
+                || !orbit_crypto::constant_time_eq(tok.secret.as_bytes(), secret.as_bytes())
+            {
+                return false;
+            }
+            let persisted: std::collections::BTreeSet<&str> = tok
+                .allowed_host_ids
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let expected: std::collections::BTreeSet<&str> = expected_allowed_hosts
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            persisted == expected
+        }))
+    }
+
+    /// Atomically migrate all agents and schedules bound to `from_mesh_id` onto `to_mesh_id`
+    /// without altering `updated_at` timestamps or sidebar ordering. Preserves explicit
+    /// `orbit.mesh_hosts` / `allowed_host_ids` narrowing when present.
+    pub fn migrate_mesh_scope(
+        &self,
+        from_mesh_id: &str,
+        to_mesh_id: &str,
+    ) -> Result<
+        (
+            Vec<orbit_protocol::AgentSummary>,
+            Vec<orbit_protocol::ScheduleSpec>,
+        ),
+        StoreError,
+    > {
+        let from_clean = from_mesh_id.trim();
+        let to_clean = to_mesh_id.trim();
+        if from_clean.is_empty() || to_clean.is_empty() || from_clean == to_clean {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut migrated_agent_ids: Vec<String> = Vec::new();
+        let mut migrated_schedule_ids: Vec<String> = Vec::new();
+        {
+            let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let agent_rows: Vec<(String, String)> = {
+                let mut stmt = tx.prepare("SELECT agent_id, labels_json FROM agents")?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (agent_id, raw_labels) in agent_rows {
+                let Ok(mut labels) = serde_json::from_str::<HashMap<String, String>>(&raw_labels)
+                else {
+                    continue;
+                };
+                if labels.get(orbit_protocol::LABEL_MESH_ID).map(|v| v.trim()) == Some(from_clean) {
+                    labels.insert(
+                        orbit_protocol::LABEL_MESH_ID.to_string(),
+                        to_clean.to_string(),
+                    );
+                    let next_json = serde_json::to_string(&labels)?;
+                    tx.execute(
+                        "UPDATE agents SET labels_json = ?1 WHERE agent_id = ?2",
+                        params![next_json, agent_id],
+                    )?;
+                    migrated_agent_ids.push(agent_id);
+                }
+            }
+            let sched_rows: Vec<(String, Option<String>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT schedule_id, mesh_scope_json FROM schedules WHERE mesh_scope_json IS NOT NULL",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (schedule_id, raw_scope) in sched_rows {
+                let Some(raw) = raw_scope else {
+                    continue;
+                };
+                let Ok(mut scope) = serde_json::from_str::<orbit_protocol::MeshScope>(&raw) else {
+                    continue;
+                };
+                if scope.mesh_id.trim() == from_clean {
+                    scope.mesh_id = to_clean.to_string();
+                    let next_json = serde_json::to_string(&scope)?;
+                    tx.execute(
+                        "UPDATE schedules SET mesh_scope_json = ?1 WHERE schedule_id = ?2",
+                        params![next_json, schedule_id],
+                    )?;
+                    migrated_schedule_ids.push(schedule_id);
+                }
+            }
+            tx.commit()?;
+        }
+        let mut migrated_agents = Vec::with_capacity(migrated_agent_ids.len());
+        for aid in migrated_agent_ids {
+            if let Some(ag) = self.get_agent(&aid)? {
+                migrated_agents.push(ag);
+            }
+        }
+        let mut migrated_schedules = Vec::with_capacity(migrated_schedule_ids.len());
+        for sid in migrated_schedule_ids {
+            if let Some(sc) = self.get_schedule(&sid)? {
+                migrated_schedules.push(sc);
+            }
+        }
+        Ok((migrated_agents, migrated_schedules))
     }
 
     pub fn touch_mesh_token_last_used(

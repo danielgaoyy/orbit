@@ -1,6 +1,8 @@
 import type {
   AccountSlotAuthState,
   AgentCardView,
+  ConversationFailoverState,
+  FailoverCandidateSummary,
   ProviderAccountSlot,
   ProviderKind,
   ProviderQuotaSnapshot,
@@ -115,6 +117,7 @@ export function getSlotResetAt(
 export function resolveActiveSlotForAgent(
   agent: Pick<AgentCardView, "provider" | "labels"> | null | undefined,
   slotsForProvider: readonly ProviderAccountSlot[],
+  activeFailover?: Pick<ConversationFailoverState, "status" | "current_slot_id"> | null,
 ): ProviderAccountSlot | null {
   if (slotsForProvider.length === 0) return null;
   const pinnedId = agent?.labels?.["orbit.account_slot_id"]?.trim();
@@ -122,12 +125,121 @@ export function resolveActiveSlotForAgent(
     const pinned = slotsForProvider.find((s) => s.slot_id === pinnedId);
     if (pinned) return pinned;
   }
+  const failoverSlotId =
+    activeFailover && activeFailover.status !== "idle"
+      ? activeFailover.current_slot_id?.trim()
+      : undefined;
+  if (failoverSlotId) {
+    const failoverSlot = slotsForProvider.find((s) => s.slot_id === failoverSlotId);
+    if (failoverSlot) return failoverSlot;
+  }
   return (
     slotsForProvider.find((s) => s.is_default) ??
     slotsForProvider.find((s) => s.is_system_default || s.slot_id === DEFAULT_ACCOUNT_SLOT_ID) ??
     slotsForProvider[0] ??
     null
   );
+}
+
+/**
+ * Resolve actionable failover candidates for `QuotaFailoverStrip`. Uses daemon-provided
+ * `failover.candidates` when present and falls back to ready non-exhausted alternative slots from
+ * host state (e.g. when talking to a remote daemon whose failover candidates were not refreshed
+ * after a new account was added or promoted to default).
+ */
+export function resolveEffectiveFailoverCandidates(
+  failover:
+    | Pick<
+        ConversationFailoverState,
+        "provider" | "status" | "current_slot_id" | "candidates" | "default_credential_changed"
+      >
+    | null
+    | undefined,
+  slots: readonly ProviderAccountSlot[],
+  quotas: readonly ProviderQuotaSnapshot[],
+  defaultLabel: string,
+  nowMs = Date.now(),
+): FailoverCandidateSummary[] {
+  if (!failover || failover.status === "idle") return [];
+  if (failover.candidates.length > 0 || failover.default_credential_changed) {
+    return failover.candidates;
+  }
+  if (
+    failover.status !== "paused_partial_turn" &&
+    failover.status !== "all_exhausted" &&
+    failover.status !== "offer_available"
+  ) {
+    return [];
+  }
+  const currentId = failover.current_slot_id?.trim() || DEFAULT_ACCOUNT_SLOT_ID;
+  const synthesized: Array<{ cand: FailoverCandidateSummary; isDefault: boolean }> = [];
+  for (const slot of slots) {
+    if (slot.provider !== failover.provider) continue;
+    if (slot.slot_id === currentId) continue;
+    if (slot.auth_state === "unauthenticated" || slot.auth_state === "auth_required") continue;
+    if (isSlotExhausted(slot, quotas, nowMs)) continue;
+    synthesized.push({
+      isDefault: Boolean(slot.is_default),
+      cand: {
+        slot_id: slot.slot_id,
+        label: formatAccountDisplayName(slot, defaultLabel),
+        remaining_percent: getSlotRemainingPercent(slot, quotas),
+        resets_at: getSlotResetAt(slot, quotas),
+      },
+    });
+  }
+  synthesized.sort((a, b) => {
+    if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+    const remA = a.cand.remaining_percent ?? 50;
+    const remB = b.cand.remaining_percent ?? 50;
+    if (remA !== remB) return remB - remA;
+    const aSys = a.cand.slot_id === DEFAULT_ACCOUNT_SLOT_ID;
+    const bSys = b.cand.slot_id === DEFAULT_ACCOUNT_SLOT_ID;
+    return aSys === bSys ? 0 : aSys ? 1 : -1;
+  });
+  return synthesized.map((entry) => entry.cand);
+}
+
+/**
+ * Determine which account slot `刷新登录态` (`Refresh login`) should switch or reload onto after
+ * refreshing quotas and slots on the host.
+ */
+export function resolveRefreshLoginTargetSlot(
+  failover:
+    | Pick<
+        ConversationFailoverState,
+        "provider" | "status" | "current_slot_id" | "candidates" | "default_credential_changed"
+      >
+    | null
+    | undefined,
+  slots: readonly ProviderAccountSlot[],
+  quotas: readonly ProviderQuotaSnapshot[],
+  nowMs = Date.now(),
+): string | null {
+  if (!failover) return null;
+  const currentId = failover.current_slot_id?.trim() || DEFAULT_ACCOUNT_SLOT_ID;
+  const providerSlots = slots.filter((s) => s.provider === failover.provider);
+  const hostDefault = providerSlots.find((s) => s.is_default) ?? null;
+  if (
+    hostDefault &&
+    hostDefault.slot_id !== currentId &&
+    hostDefault.auth_state !== "unauthenticated" &&
+    hostDefault.auth_state !== "auth_required" &&
+    !isSlotExhausted(hostDefault, quotas, nowMs)
+  ) {
+    return hostDefault.slot_id;
+  }
+  if (currentId === DEFAULT_ACCOUNT_SLOT_ID) {
+    return DEFAULT_ACCOUNT_SLOT_ID;
+  }
+  const fallbackCandidates = resolveEffectiveFailoverCandidates(
+    { ...failover, candidates: [] },
+    slots,
+    quotas,
+    DEFAULT_ACCOUNT_SLOT_ID,
+    nowMs,
+  );
+  return fallbackCandidates[0]?.slot_id ?? null;
 }
 
 export function countSignedInAccounts(

@@ -214,6 +214,115 @@ impl OrbitAppCore {
         }
     }
 
+    pub(super) fn is_mesh_auth_error(err: Option<&str>) -> bool {
+        let Some(raw) = err else {
+            return false;
+        };
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("unauthorized")
+            || lower.contains("authentication rejected")
+            || lower.contains("e2ee mutual authentication failed")
+            || lower.contains("http error: 401")
+            || lower.contains("mesh_token_forbidden")
+    }
+
+    pub(super) fn load_pending_mesh_migrations(store: &OrbitStore) -> HashMap<String, Vec<String>> {
+        store
+            .get_client_kv(KV_PENDING_MESH_MIGRATIONS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn save_pending_mesh_migrations(
+        store: &OrbitStore,
+        map: &HashMap<String, Vec<String>>,
+    ) {
+        if let Ok(raw) = serde_json::to_string(map) {
+            let _ = store.set_client_kv(KV_PENDING_MESH_MIGRATIONS, &raw, now_unix_ms());
+        }
+    }
+
+    pub(super) fn record_pending_mesh_migration_for_hosts(
+        store: &OrbitStore,
+        host_ids: &[String],
+        from_mesh_id: &str,
+        to_mesh_id: &str,
+    ) {
+        let from_clean = from_mesh_id.trim();
+        let to_clean = to_mesh_id.trim();
+        if from_clean.is_empty() || to_clean.is_empty() || from_clean == to_clean {
+            return;
+        }
+        let mut map = Self::load_pending_mesh_migrations(store);
+        let mut changed = false;
+        for hid in host_ids {
+            let entry = map.entry(hid.clone()).or_default();
+            entry.retain(|m| m != to_clean);
+            if !entry.iter().any(|m| m == from_clean) {
+                entry.push(from_clean.to_string());
+                if entry.len() > 16 {
+                    let excess = entry.len() - 16;
+                    entry.drain(0..excess);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            Self::save_pending_mesh_migrations(store, &map);
+        }
+    }
+
+    pub(super) fn maybe_heal_mesh_auth_failures(
+        self: &Arc<Self>,
+        target_host_id: &str,
+        auth_failed_peers: &[String],
+        online_peers: &[String],
+    ) {
+        if !online_peers.is_empty()
+            && let Ok(mut guard) = self.mesh_auth_heal_cooldowns.lock()
+        {
+            for peer_id in online_peers {
+                guard.remove(&(target_host_id.to_string(), peer_id.clone()));
+            }
+        }
+        if auth_failed_peers.is_empty() {
+            return;
+        }
+        let mesh_id = self.active_mesh_id();
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(MESH_AUTH_HEAL_COOLDOWN_SECS);
+        let mut peers_to_heal: Vec<String> = Vec::new();
+        if let Ok(mut guard) = self.mesh_auth_heal_cooldowns.lock() {
+            for peer_id in auth_failed_peers {
+                let key = (target_host_id.to_string(), peer_id.clone());
+                let due = guard
+                    .get(&key)
+                    .is_none_or(|prev| now.duration_since(*prev) >= cooldown);
+                if due {
+                    guard.insert(key, now);
+                    peers_to_heal.push(peer_id.clone());
+                }
+            }
+        }
+        if peers_to_heal.is_empty() {
+            return;
+        }
+        let mut cache = Self::load_mesh_token_cache(&self.store);
+        let mut dirty = false;
+        for peer_id in &peers_to_heal {
+            let cache_key = Self::mesh_token_cache_key(peer_id, &mesh_id, target_host_id);
+            if cache.remove(&cache_key).is_some() {
+                dirty = true;
+            }
+        }
+        if dirty {
+            Self::save_mesh_token_cache(&self.store, &cache);
+        }
+        self.schedule_fleet_mesh_reconcile();
+    }
+
     pub(super) fn load_mesh_opt_out_tombstones(store: &OrbitStore) -> HashMap<String, i64> {
         store
             .get_client_kv(KV_MESH_OPT_OUT_TOMBSTONES)
@@ -384,9 +493,9 @@ impl OrbitAppCore {
             remote_daemon_port: u16,
             available_providers: Vec<ProviderKind>,
             mesh_participate: bool,
-            is_local: bool,
             daemon_version: Option<String>,
             daemon_protocol_version: Option<u32>,
+            connected_hosts: Vec<ConnectedHostSummary>,
             session: Option<HostSessionHandle>,
         }
 
@@ -430,9 +539,9 @@ impl OrbitAppCore {
                     remote_daemon_port: h.profile.remote_daemon_port,
                     available_providers: h.available_providers.clone(),
                     mesh_participate: h.profile.mesh_participate,
-                    is_local: h.is_local,
                     daemon_version: h.daemon_version.clone(),
                     daemon_protocol_version: h.daemon_protocol_version,
+                    connected_hosts: h.connected_hosts.clone(),
                     session: h.session.clone(),
                 })
                 .collect()
@@ -479,8 +588,14 @@ impl OrbitAppCore {
                 removed_hosts.remove(&p.host_id);
             }
         }
-        let allowed_host_ids: Vec<String> =
-            participating.iter().map(|s| s.host_id.clone()).collect();
+        let allowed_host_ids: Vec<String> = {
+            let set: std::collections::BTreeSet<String> = participating
+                .iter()
+                .map(|s| s.host_id.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            set.into_iter().collect()
+        };
 
         let target_hosts: Vec<&HostSnap> = participating
             .iter()
@@ -493,6 +608,75 @@ impl OrbitAppCore {
 
         if target_hosts.is_empty() {
             return 0;
+        }
+
+        // Flush any pending `prev_mesh_id -> active_mesh_id` migrations onto online targets so
+        // pre-existing conversations and schedules follow the latest active Fleet Mesh.
+        let mut pending_migrations = Self::load_pending_mesh_migrations(&self.store);
+        let mut migrations_dirty = false;
+        for target in &target_hosts {
+            if Self::is_pre_scoped_mesh_daemon(
+                target.daemon_version.as_deref(),
+                target.daemon_protocol_version,
+            ) {
+                continue;
+            }
+            let Some(from_list) = pending_migrations.get(&target.host_id).cloned() else {
+                continue;
+            };
+            let mut remaining = Vec::new();
+            for from_mid in from_list {
+                if from_mid.trim().is_empty() || from_mid == mesh_id {
+                    migrations_dirty = true;
+                    continue;
+                }
+                let req_id = Uuid::new_v4();
+                let mig_msg = WireMessage::MigrateMeshScope {
+                    request_id: req_id,
+                    from_mesh_id: from_mid.clone(),
+                    to_mesh_id: mesh_id.clone(),
+                };
+                match self
+                    .correlated_host_rpc(
+                        &target.host_id,
+                        req_id,
+                        mig_msg,
+                        Duration::from_secs(5),
+                        move |m| {
+                            matches!(
+                                m,
+                                WireMessage::MeshScopeMigrated { request_id: rid, .. }
+                                    | WireMessage::RpcError { request_id: Some(rid), .. }
+                                    if *rid == req_id
+                            )
+                        },
+                    )
+                    .await
+                {
+                    Ok(WireMessage::MeshScopeMigrated { .. }) => {
+                        migrations_dirty = true;
+                    }
+                    Ok(WireMessage::RpcError { code, .. })
+                        if code == "unknown_request" || code == "unsupported" =>
+                    {
+                        migrations_dirty = true;
+                    }
+                    Ok(_) | Err(_) => {
+                        remaining.push(from_mid);
+                    }
+                }
+            }
+            if remaining.is_empty() {
+                if pending_migrations.remove(&target.host_id).is_some() {
+                    migrations_dirty = true;
+                }
+            } else if pending_migrations.get(&target.host_id) != Some(&remaining) {
+                pending_migrations.insert(target.host_id.clone(), remaining);
+                migrations_dirty = true;
+            }
+        }
+        if migrations_dirty {
+            Self::save_pending_mesh_migrations(&self.store, &pending_migrations);
         }
 
         let mut token_cache = Self::load_mesh_token_cache(&self.store);
@@ -529,10 +713,29 @@ impl OrbitAppCore {
                 }
                 let cache_key =
                     Self::mesh_token_cache_key(&peer.host_id, &mesh_id, &target.host_id);
-                let cached = token_cache
-                    .get(&cache_key)
-                    .map(|c| (Some(c.token_id.clone()), c.secret.clone()));
+                let target_has_auth_error = target.connected_hosts.iter().any(|ch| {
+                    ch.host_id.as_deref() == Some(peer.host_id.as_str())
+                        && ch.status == orbit_protocol::ConnectedHostStatus::Error
+                        && Self::is_mesh_auth_error(ch.last_error.as_deref())
+                });
+                let cached = token_cache.get(&cache_key).and_then(|c| {
+                    let hosts_match =
+                        !c.allowed_host_ids.is_empty() && c.allowed_host_ids == allowed_host_ids;
+                    if target_has_auth_error || !hosts_match {
+                        None
+                    } else {
+                        Some((Some(c.token_id.clone()), c.secret.clone()))
+                    }
+                });
+                if cached.is_none()
+                    && token_cache.contains_key(&cache_key)
+                    && peer.session.is_some()
+                {
+                    token_cache.remove(&cache_key);
+                    cache_dirty = true;
+                }
 
+                let mut refreshed_token = false;
                 let resolved_cred: Option<(Option<String>, String)> =
                     if Self::is_pre_scoped_mesh_daemon(
                         peer.daemon_version.as_deref(),
@@ -578,9 +781,11 @@ impl OrbitAppCore {
                                         token_id: token.token_id.clone(),
                                         secret: secret.clone(),
                                         updated_at_ms: now_ms,
+                                        allowed_host_ids: allowed_host_ids.clone(),
                                     },
                                 );
                                 cache_dirty = true;
+                                refreshed_token = true;
                                 Some((Some(token.token_id), secret))
                             }
                             Ok(WireMessage::RpcError { code, .. })
@@ -603,9 +808,15 @@ impl OrbitAppCore {
                             }
                         }
                     } else {
-                        // Peer is offline with no cached token; wait until it comes online to issue a token.
-                        let _ = peer.is_local;
-                        None
+                        // Peer is offline with no fresh cached token; fall back to existing cached
+                        // token (if any) when not auth-rejected, otherwise wait until peer comes online.
+                        if !target_has_auth_error {
+                            token_cache
+                                .get(&cache_key)
+                                .map(|c| (Some(c.token_id.clone()), c.secret.clone()))
+                        } else {
+                            None
+                        }
                     };
 
                 let Some((token_id, auth_secret)) = resolved_cred else {
@@ -615,12 +826,16 @@ impl OrbitAppCore {
                     continue;
                 }
 
-                let peer_updated_at = meta
+                let mut peer_updated_at = meta
                     .host_updated_at_ms
                     .get(&peer.host_id)
                     .copied()
                     .unwrap_or(now_ms)
                     .max(1);
+                if refreshed_token || target_has_auth_error {
+                    // Guarantee LWW `SyncMeshMembers` replaces a stale/revoked credential on `target`.
+                    peer_updated_at = peer_updated_at.max(now_ms);
+                }
                 members.push(MeshMemberSpec {
                     host_id: peer.host_id.clone(),
                     label: peer.label.clone(),
@@ -3373,31 +3588,38 @@ impl OrbitAppCore {
         self.cloud_initial_pull_done.store(true, Ordering::SeqCst);
         let next_mesh_id = self.active_mesh_id();
         if next_mesh_id != prev_mesh_id {
-            let online_sessions: Vec<HostSessionHandle> = self
+            let (all_host_ids, online_sessions): (Vec<String>, Vec<HostSessionHandle>) = self
                 .hosts
                 .read()
-                .map(|g| g.values().filter_map(|h| h.session.clone()).collect())
+                .map(|g| {
+                    let ids = g.keys().cloned().collect();
+                    let sessions = g.values().filter_map(|h| h.session.clone()).collect();
+                    (ids, sessions)
+                })
                 .unwrap_or_default();
+            Self::record_pending_mesh_migration_for_hosts(
+                &self.store,
+                &all_host_ids,
+                &prev_mesh_id,
+                &next_mesh_id,
+            );
             for sess in online_sessions {
-                let new_mid = next_mesh_id.clone();
-                self.runtime.spawn(async move {
-                    let _ = sess
-                        .send_wire(WireMessage::Hello {
-                            client_id: Uuid::new_v4().to_string(),
-                            client_name: "orbit-client".into(),
-                            protocol_version: orbit_protocol::PROTOCOL_VERSION,
-                            supports_zstd: true,
-                            mesh_id: Some(new_mid.clone()),
-                            mesh_hosts: None,
-                        })
-                        .await;
-                    let _ = sess
-                        .send_wire(WireMessage::ListConnectedHosts {
-                            request_id: Uuid::new_v4(),
-                            mesh_id: Some(new_mid),
-                        })
-                        .await;
-                });
+                let _ = sess
+                    .send_wire(WireMessage::Hello {
+                        client_id: Uuid::new_v4().to_string(),
+                        client_name: "orbit-client".into(),
+                        protocol_version: orbit_protocol::PROTOCOL_VERSION,
+                        supports_zstd: true,
+                        mesh_id: Some(next_mesh_id.clone()),
+                        mesh_hosts: None,
+                    })
+                    .await;
+                let _ = sess
+                    .send_wire(WireMessage::ListConnectedHosts {
+                        request_id: Uuid::new_v4(),
+                        mesh_id: Some(next_mesh_id.clone()),
+                    })
+                    .await;
             }
         }
         for hid in hosts_to_connect {

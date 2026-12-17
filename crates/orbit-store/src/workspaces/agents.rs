@@ -542,17 +542,39 @@ impl OrbitStore {
         generation: u64,
         clear_persistence_ref: bool,
     ) -> Result<Option<AgentSummary>, StoreError> {
+        self.update_agent_account_slot_with_options(
+            agent_id,
+            slot_id,
+            generation,
+            clear_persistence_ref,
+            false,
+            false,
+        )
+    }
+
+    /// Update an existing agent's active account slot and monotonic generation in `labels_json`
+    /// with optional `updated_at` preservation (for silent cold-thread host switches) and
+    /// stale `AgentStatus::Error` recovery (resetting to `Idle` once credentials are replaced).
+    pub fn update_agent_account_slot_with_options(
+        &self,
+        agent_id: &str,
+        slot_id: &str,
+        generation: u64,
+        clear_persistence_ref: bool,
+        preserve_updated_at: bool,
+        clear_error_status: bool,
+    ) -> Result<Option<AgentSummary>, StoreError> {
         {
             let mut conn = self.write_conn()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let existing_labels: Option<String> = tx
+            let existing: Option<(String, String, String)> = tx
                 .query_row(
-                    "SELECT labels_json FROM agents WHERE agent_id = ?1",
+                    "SELECT labels_json, status_json, attention_state FROM agents WHERE agent_id = ?1",
                     params![agent_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let Some(raw_labels) = existing_labels else {
+            let Some((raw_labels, raw_status, raw_attention)) = existing else {
                 return Ok(None);
             };
             let mut labels: HashMap<String, String> =
@@ -566,21 +588,53 @@ impl OrbitStore {
                 generation.to_string(),
             );
             let next_labels_json = serde_json::to_string(&labels)?;
-            let now = Utc::now().to_rfc3339();
-            if clear_persistence_ref {
-                tx.execute(
-                    "UPDATE agents
-                     SET labels_json = ?1, persistence_ref = NULL, updated_at = ?2
-                     WHERE agent_id = ?3",
-                    params![next_labels_json, now, agent_id],
-                )?;
+            let should_clear_error = clear_error_status
+                && serde_json::from_str::<AgentStatus>(&raw_status)
+                    .is_ok_and(|st| matches!(st, AgentStatus::Error { .. }));
+            let next_status_json = if should_clear_error {
+                serde_json::to_string(&AgentStatus::Idle)?
             } else {
-                tx.execute(
-                    "UPDATE agents
-                     SET labels_json = ?1, updated_at = ?2
-                     WHERE agent_id = ?3",
-                    params![next_labels_json, now, agent_id],
-                )?;
+                raw_status
+            };
+            let next_attention = if should_clear_error && raw_attention == "error" {
+                "none".to_string()
+            } else {
+                raw_attention
+            };
+            let now = Utc::now().to_rfc3339();
+            match (clear_persistence_ref, preserve_updated_at) {
+                (true, true) => {
+                    tx.execute(
+                        "UPDATE agents
+                         SET labels_json = ?1, persistence_ref = NULL, status_json = ?2, attention_state = ?3
+                         WHERE agent_id = ?4",
+                        params![next_labels_json, next_status_json, next_attention, agent_id],
+                    )?;
+                }
+                (true, false) => {
+                    tx.execute(
+                        "UPDATE agents
+                         SET labels_json = ?1, persistence_ref = NULL, status_json = ?2, attention_state = ?3, updated_at = ?4
+                         WHERE agent_id = ?5",
+                        params![next_labels_json, next_status_json, next_attention, now, agent_id],
+                    )?;
+                }
+                (false, true) => {
+                    tx.execute(
+                        "UPDATE agents
+                         SET labels_json = ?1, status_json = ?2, attention_state = ?3
+                         WHERE agent_id = ?4",
+                        params![next_labels_json, next_status_json, next_attention, agent_id],
+                    )?;
+                }
+                (false, false) => {
+                    tx.execute(
+                        "UPDATE agents
+                         SET labels_json = ?1, status_json = ?2, attention_state = ?3, updated_at = ?4
+                         WHERE agent_id = ?5",
+                        params![next_labels_json, next_status_json, next_attention, now, agent_id],
+                    )?;
+                }
             }
             tx.commit()?;
         }

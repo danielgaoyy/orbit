@@ -192,19 +192,54 @@ async fn handle_wire_rpc_fleet_inner(
                     &rt.orchestrator.broadcast_tx,
                 )
                 .await;
+            } else {
+                let quotas = rt.account_slots.cached_quotas().await;
+                for updated in rt.account_slots.reconcile_active_failovers(&quotas).await {
+                    let _ = rt.orchestrator.broadcast_tx.send(
+                        DaemonBroadcast::ConversationFailoverUpdated(updated),
+                    );
+                }
             }
             Ok::<_, anyhow::Error>(())
         };
         SetDefaultAccountSlot { request_id: r, provider, slot_id } => "set_default_slot_failed" => |rt| async move {
             let is_hermes = provider == orbit_protocol::ProviderKind::Acp && slot_id.starts_with("hermes:");
+            let prev_default = if is_hermes {
+                None
+            } else {
+                rt.account_slots.default_slot_for(provider).await
+            };
             rt.account_slots.set_default_slot(provider, &slot_id).await?;
             if is_hermes {
+                let store = Arc::clone(&rt.store);
+                let idle_hermes_ids: Vec<String> = tokio::task::spawn_blocking(move || {
+                    store
+                        .list_agents_filtered(None, false, true, None)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|a| {
+                            a.provider == orbit_protocol::ProviderKind::Acp
+                                && a.acp_agent_id.as_deref() == Some("hermes")
+                                && matches!(a.status, orbit_protocol::AgentStatus::Idle)
+                        })
+                        .map(|a| a.agent_id)
+                        .collect()
+                })
+                .await
+                .unwrap_or_default();
+                for aid in idle_hermes_ids {
+                    let _ = rt.orchestrator.close_idle_runtime(&aid).await;
+                }
                 crate::personal_router::refresh_acp_models(
                     rt.home_dir.clone(),
                     "hermes".into(),
                     &rt.orchestrator.broadcast_tx,
                 )
                 .await;
+            } else {
+                rt.orchestrator
+                    .propagate_global_account_switch(provider, prev_default, &slot_id)
+                    .await;
             }
             Ok::<_, anyhow::Error>(())
         };
@@ -366,6 +401,80 @@ async fn handle_wire_rpc_fleet_inner(
                 },
             )
         }
+        WireMessage::MigrateMeshScope {
+            request_id,
+            from_mesh_id,
+            to_mesh_id,
+        } => {
+            let from_clean = from_mesh_id.trim().to_string();
+            let to_clean = to_mesh_id.trim().to_string();
+            if from_clean.is_empty() || to_clean.is_empty() {
+                return Ok(Some(rpc_err(
+                    request_id,
+                    "invalid_mesh_id",
+                    "from_mesh_id and to_mesh_id cannot be empty in MigrateMeshScope",
+                )));
+            }
+            // Only a Master session can invoke MigrateMeshScope; allow when the Master session's
+            // active scope matches either `to_mesh_id` (post-Hello) or `from_mesh_id` (pre-Hello).
+            if let Some(sc) = session_scope
+                && sc.mesh_id != to_clean
+                && sc.mesh_id != from_clean
+            {
+                return Ok(Some(rpc_err(
+                    request_id,
+                    "mesh_scope_forbidden",
+                    format!(
+                        "cannot migrate mesh `{from_clean}` -> `{to_clean}` from session in `{}`",
+                        sc.mesh_id
+                    ),
+                )));
+            }
+            if from_clean == to_clean {
+                return Ok(Some(WireMessage::MeshScopeMigrated {
+                    request_id,
+                    from_mesh_id: from_clean,
+                    to_mesh_id: to_clean,
+                    migrated_agents: 0,
+                    migrated_schedules: 0,
+                }));
+            }
+            let from_arg = from_clean.clone();
+            let to_arg = to_clean.clone();
+            rpc_map(
+                request_id,
+                "migrate_mesh_scope_failed",
+                run_blocking_store(&runtime.store, move |s| {
+                    s.migrate_mesh_scope(&from_arg, &to_arg)
+                })
+                .await,
+                |(agents, schedules)| {
+                    let migrated_agents = agents.len() as u32;
+                    let migrated_schedules = schedules.len() as u32;
+                    for ag in agents {
+                        if ag.archived_at.is_none() {
+                            let _ = runtime
+                                .orchestrator
+                                .broadcast_tx
+                                .send(DaemonBroadcast::AgentUpdated(ag));
+                        }
+                    }
+                    for sched in schedules {
+                        let _ = runtime
+                            .orchestrator
+                            .broadcast_tx
+                            .send(DaemonBroadcast::ScheduleUpdated(sched));
+                    }
+                    WireMessage::MeshScopeMigrated {
+                        request_id,
+                        from_mesh_id: from_clean,
+                        to_mesh_id: to_clean,
+                        migrated_agents,
+                        migrated_schedules,
+                    }
+                },
+            )
+        }
         WireMessage::IssueMeshToken {
             request_id,
             mesh_id,
@@ -392,58 +501,131 @@ async fn handle_wire_rpc_fleet_inner(
                 return Ok(Some(err));
             }
             let now = chrono::Utc::now();
-            let secret = orbit_crypto::generate_pairing_secret();
             let expires_at =
                 ttl_secs.map(|s| now + chrono::Duration::seconds(s.min(365 * 86_400) as i64));
-            let mesh_for_ev = clean_mesh_id.clone();
-            let stored = StoredMeshToken {
-                token_id: format!("mt_{}", Uuid::new_v4().simple()),
-                mesh_id: clean_mesh_id.clone(),
-                peer_host_id: clean_peer_host_id.clone(),
-                label: label
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| clean_peer_host_id.clone()),
-                secret: secret.clone(),
-                allowed_host_ids,
-                created_at: now,
-                expires_at,
-                revoked_at: None,
-                last_used_at: None,
+            let normalized_allowed: Vec<String> = {
+                let set: std::collections::BTreeSet<String> = allowed_host_ids
+                    .into_iter()
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
+                    .collect();
+                set.into_iter().collect()
             };
+            let clean_label = label
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mesh_for_ev = clean_mesh_id.clone();
             let store = Arc::clone(&runtime.store);
             match tokio::task::spawn_blocking(move || {
                 let _ = store.prune_expired_mesh_tokens(now);
+                // Reuse or expand an existing active token for `(mesh_id, peer_host_id)` in place
+                // so multi-device clients and fleet host additions converge on the same valid
+                // secret instead of gratuitously revoking each other's cached tokens. Shrinking
+                // `allowed_host_ids` or tightening TTL always revokes and rotates a fresh secret.
+                if let Ok(Some(mut existing)) = store.find_active_mesh_token_for_peer(
+                    &clean_mesh_id,
+                    &clean_peer_host_id,
+                    now,
+                ) {
+                    let old_set: std::collections::BTreeSet<&str> = existing
+                        .allowed_host_ids
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let new_set: std::collections::BTreeSet<&str> =
+                        normalized_allowed.iter().map(String::as_str).collect();
+                    let ttl_tightened = match (existing.expires_at, expires_at) {
+                        (None, Some(_)) => true,
+                        (Some(cur), Some(req)) => req < cur,
+                        _ => false,
+                    };
+                    let scope_unchanged = old_set == new_set && !ttl_tightened;
+                    let scope_expanded = !scope_unchanged
+                        && !ttl_tightened
+                        && !old_set.is_empty()
+                        && (new_set.is_empty() || old_set.is_subset(&new_set));
+                    if scope_unchanged || scope_expanded {
+                        let mut mutated = false;
+                        if scope_expanded {
+                            existing.allowed_host_ids = normalized_allowed;
+                            mutated = true;
+                        }
+                        if let Some(ref lbl) = clean_label
+                            && existing.label != *lbl
+                        {
+                            existing.label = lbl.clone();
+                            mutated = true;
+                        }
+                        if let Some(req_exp) = expires_at
+                            && existing.expires_at.is_some_and(|cur| req_exp > cur)
+                        {
+                            existing.expires_at = Some(req_exp);
+                            mutated = true;
+                        }
+                        if mutated && let Err(e) = store.upsert_mesh_token(&existing) {
+                            return (
+                                None,
+                                Err(("issue_mesh_token_failed", e.to_string())),
+                            );
+                        }
+                        let notify = scope_expanded.then(|| (Some(existing.token_id.clone()), true));
+                        let secret = existing.secret.clone();
+                        return (notify, Ok((existing.to_summary(), secret)));
+                    }
+                }
+
+                let secret = orbit_crypto::generate_pairing_secret();
+                let stored = StoredMeshToken {
+                    token_id: format!("mt_{}", Uuid::new_v4().simple()),
+                    mesh_id: clean_mesh_id.clone(),
+                    peer_host_id: clean_peer_host_id.clone(),
+                    label: clean_label.unwrap_or_else(|| clean_peer_host_id.clone()),
+                    secret: secret.clone(),
+                    allowed_host_ids: normalized_allowed,
+                    created_at: now,
+                    expires_at,
+                    revoked_at: None,
+                    last_used_at: None,
+                };
                 let revoked_prev = store
                     .revoke_mesh_tokens(None, Some(&clean_mesh_id), Some(&clean_peer_host_id), now)
                     .unwrap_or(0);
                 let active_count = match store.list_active_mesh_tokens(now) {
                     Ok(list) => list.len(),
-                    Err(e) => return (revoked_prev, Err(("store_error", e.to_string()))),
+                    Err(e) => return (None, Err(("store_error", e.to_string()))),
                 };
                 if active_count >= MAX_ACTIVE_MESH_TOKENS {
+                    let notify = (revoked_prev > 0).then_some((None, false));
                     return (
-                        revoked_prev,
+                        notify,
                         Err((
                             "too_many_mesh_tokens",
                             format!("maximum active scoped mesh tokens ({MAX_ACTIVE_MESH_TOKENS}) reached; revoke unused tokens first"),
                         )),
                     );
                 }
+                let notify = (revoked_prev > 0).then_some((None, false));
                 match store.upsert_mesh_token(&stored) {
-                    Ok(()) => (revoked_prev, Ok(stored.to_summary())),
-                    Err(e) => (revoked_prev, Err(("issue_mesh_token_failed", e.to_string()))),
+                    Ok(()) => (notify, Ok((stored.to_summary(), secret))),
+                    Err(e) => (notify, Err(("issue_mesh_token_failed", e.to_string()))),
                 }
             })
             .await
             {
-                Ok((revoked_prev, outcome)) => {
-                    if revoked_prev > 0 {
+                Ok((notify, outcome)) => {
+                    if let Some((token_id, _scope_expanded)) = notify {
                         runtime.notify_mesh_token_revoked(MeshTokenRevocationEvent::Scoped {
-                            token_id: None, mesh_id: Some(mesh_for_ev),
+                            token_id,
+                            mesh_id: Some(mesh_for_ev),
                         });
                     }
                     match outcome {
-                        Ok(token) => Some(WireMessage::MeshTokenIssued { request_id, token: Box::new(token), secret }),
+                        Ok((token, secret)) => Some(WireMessage::MeshTokenIssued {
+                            request_id,
+                            token: Box::new(token),
+                            secret,
+                        }),
                         Err((code, msg)) => Some(rpc_err(request_id, code, msg)),
                     }
                 }

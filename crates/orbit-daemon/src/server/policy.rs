@@ -319,6 +319,7 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::UpdateConnectedHost { request_id, .. }
         | WireMessage::RemoveConnectedHost { request_id, .. }
         | WireMessage::SyncMeshMembers { request_id, .. }
+        | WireMessage::MigrateMeshScope { request_id, .. }
         | WireMessage::ListConnectedHosts { request_id, .. }
         | WireMessage::UpdateOrchestrationConfig { request_id, .. }
         | WireMessage::SetAccountDefaultMode { request_id, .. }
@@ -645,6 +646,7 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::ScheduleRunsSnapshot { .. }
         | WireMessage::ConnectedHostsSnapshot { .. }
         | WireMessage::ConnectedHostAdded { .. }
+        | WireMessage::MeshScopeMigrated { .. }
         | WireMessage::ConnectedHostUpdated { .. }
         | WireMessage::ConnectedHostRemoved { .. }
         | WireMessage::MeshTokenIssued { .. }

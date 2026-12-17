@@ -199,6 +199,15 @@ pub(crate) async fn connect_peer_e2ee_ws(
     Err(last_err)
 }
 
+fn is_peer_auth_rejection(err: &anyhow::Error) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("unauthorized")
+        || lower.contains("authentication rejected")
+        || lower.contains("e2ee mutual authentication failed")
+        || lower.contains("http error: 401")
+        || lower.contains("mesh_token_forbidden")
+}
+
 /// Connect to a remote peer Orbit Daemon via direct endpoints first, falling back to Noise NK Relay
 /// and then SSH local forwarding if configured.
 pub(super) async fn connect_to_peer_daemon(
@@ -210,6 +219,7 @@ pub(super) async fn connect_to_peer_daemon(
     mpsc::Receiver<WireMessage>,
 )> {
     let mut last_err = anyhow::anyhow!("no reachable endpoints");
+    let mut direct_auth_err: Option<anyhow::Error> = None;
 
     // 1. Direct WebSocket endpoints (Happy-Eyeballs concurrent racing capped at 2.5s)
     let direct_endpoints = prepare_direct_peer_endpoints(&row.direct_endpoints);
@@ -254,7 +264,13 @@ pub(super) async fn connect_to_peer_daemon(
                     set.abort_all();
                     return Ok((info, tx, rx));
                 }
-                Ok(Some(Ok((_, Err(e))))) => last_err = e,
+                Ok(Some(Ok((_, Err(e))))) => {
+                    if is_peer_auth_rejection(&e) && direct_auth_err.is_none() {
+                        direct_auth_err = Some(e);
+                    } else {
+                        last_err = e;
+                    }
+                }
                 Ok(Some(Err(_))) => {}
                 Ok(None) => break,
                 Err(_) => {
@@ -278,8 +294,19 @@ pub(super) async fn connect_to_peer_daemon(
         .await
         {
             Ok(conn) => return Ok(conn),
-            Err(e) => last_err = e,
+            Err(e) => {
+                // An explicit peer authentication rejection (`unauthorized`) means this link's
+                // scoped mesh token / pairing secret was rejected by the remote daemon. Do not
+                // fall through to SSH tunnel (which uses the same credential and masks the auth
+                // failure behind an SSH exit error, preventing client token self-healing).
+                if is_peer_auth_rejection(&e) {
+                    return Err(e);
+                }
+                last_err = e;
+            }
         }
+    } else if let Some(auth_err) = direct_auth_err {
+        return Err(auth_err);
     }
 
     // 3. SSH local forward fallback when no direct/relay route succeeded
@@ -307,6 +334,10 @@ pub(super) async fn connect_to_peer_daemon(
             }
             Err(e) => last_err = e,
         }
+    }
+
+    if let Some(auth_err) = direct_auth_err {
+        return Err(auth_err);
     }
 
     Err(last_err)

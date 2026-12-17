@@ -259,6 +259,14 @@ impl AgentOrchestrator {
                 .await;
             }
         }
+        if existing_agent
+            .as_ref()
+            .is_some_and(|ag| !ag.status.is_foreground_busy())
+        {
+            let _ = self
+                .apply_pending_account_slot_switch_if_any(agent_id)
+                .await;
+        }
         let checked_prompt = self
             .run_pre_prompt_submit_hook(agent_id, existing_agent.as_ref(), prompt)
             .await?;
@@ -2632,6 +2640,11 @@ impl AgentOrchestrator {
                         batch.recipient_id
                     )
                 })?;
+        }
+        if !ag.status.is_foreground_busy() {
+            let _ = self
+                .apply_pending_account_slot_switch_if_any(&batch.recipient_id)
+                .await;
         }
         if batch.active_turn_behavior == ActiveTurnBehavior::Interrupt {
             self.cancel_pending_permissions_and_questions(&batch.recipient_id)

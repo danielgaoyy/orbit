@@ -307,6 +307,16 @@ pub(super) struct AgentSlotState {
     /// Cached `principal_hash` of the host default CLI account observed when this agent's live
     /// shim booted, enabling external re-login detection (`agy login` / `codex login`).
     pub(super) started_account_principal_hash: Option<String>,
+    /// Account slot ID (`"default"`, `"slot_1"`, ...) that this agent's live shim actually booted
+    /// with, so host-wide account switches accurately detect stale running shims even when
+    /// `orbit.account_slot_id` was originally unset.
+    pub(super) started_account_slot_id: Option<String>,
+    /// Deferred target account slot queued by a host-wide account switch while this agent is
+    /// actively executing a healthy turn; applied automatically as soon as the turn settles or
+    /// immediately if the in-flight turn hits quota exhaustion.
+    pub(super) pending_account_slot_switch: Option<String>,
+    /// True while a deferred or host-wide account switch is actively stopping/updating this agent.
+    pub(super) account_switch_in_flight: bool,
     /// Last context compaction timestamp & token count.
     pub(super) last_compaction: Option<(std::time::Instant, u64)>,
     /// Most recent provider-reported instantaneous single-call context telemetry.
@@ -337,6 +347,9 @@ pub(super) struct AgentRuntimeSlot {
     pub(super) gate_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes all prompt queue mutations (`enqueue` / `remove` / `reorder` / `take` / `restore`).
     pub(super) queue_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes deferred / host-wide account slot switches with prompt dispatch so no prompt
+    /// races onto an old shim while a pending slot switch is in progress.
+    pub(super) account_switch_lock: Arc<tokio::sync::Mutex<()>>,
     /// Short-critical-section synchronous state (never held across `.await`).
     pub(super) state: Mutex<AgentSlotState>,
 }
@@ -347,6 +360,7 @@ impl Default for AgentRuntimeSlot {
             start_lock: Arc::new(tokio::sync::Mutex::new(())),
             gate_lock: Arc::new(tokio::sync::Mutex::new(())),
             queue_lock: Arc::new(tokio::sync::Mutex::new(())),
+            account_switch_lock: Arc::new(tokio::sync::Mutex::new(())),
             state: Mutex::new(AgentSlotState::default()),
         }
     }

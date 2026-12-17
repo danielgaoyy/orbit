@@ -106,8 +106,8 @@ export const ComposerAccountPicker = memo(function ComposerAccountPicker({
   );
 
   const activeSlot = useMemo(
-    () => resolveActiveSlotForAgent(currentAgent, providerSlots),
-    [currentAgent, providerSlots],
+    () => resolveActiveSlotForAgent(currentAgent, providerSlots, activeFailover),
+    [activeFailover, currentAgent, providerSlots],
   );
 
   const signedInCount = useMemo(
@@ -228,8 +228,13 @@ export const ComposerAccountPicker = memo(function ComposerAccountPicker({
     ? formatAccountShortLabel(activeSlot, t("accounts.defaultLabel"))
     : t("accounts.switchAccount");
   const activeExhausted =
-    Boolean(activeFailover && activeFailover.status !== "idle") ||
-    Boolean(activeSlot && isSlotExhausted(activeSlot, quotas));
+    Boolean(
+      activeFailover &&
+        activeFailover.status !== "idle" &&
+        (!activeFailover.current_slot_id ||
+          !activeSlot ||
+          activeFailover.current_slot_id === activeSlot.slot_id),
+    ) || Boolean(activeSlot && isSlotExhausted(activeSlot, quotas));
   const autoSwitchEnabled =
     policy.mode === "auto_after_opt_in" && Boolean(policy.opt_in_confirmed);
 
@@ -315,7 +320,13 @@ export const ComposerAccountPicker = memo(function ComposerAccountPicker({
                       type="button"
                       disabled={busySlotId !== null}
                       onClick={() => {
-                        if (isActive && !needsAuth) {
+                        const isSystemDefault =
+                          slot.is_system_default || slot.slot_id === DEFAULT_ACCOUNT_SLOT_ID;
+                        const canReloadDefault =
+                          Boolean(agentId) &&
+                          isSystemDefault &&
+                          Boolean(activeFailover && activeFailover.status !== "idle");
+                        if (isActive && !needsAuth && !canReloadDefault) {
                           setOpen(false);
                           return;
                         }

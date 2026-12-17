@@ -645,3 +645,461 @@ async fn e2e_cli_harnesses_live_models_and_recommended_routing_over_websocket() 
         assert!(catalogs.iter().any(|c| c.provider == ProviderKind::Pi));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_global_set_default_account_slot_propagates_to_blocked_idle_running_cold_and_goals() {
+    ensure_mock_codex_installed();
+    let home = new_temp_dir("oe_global_slot_home");
+    let repo = new_temp_dir("oe_global_slot_repo");
+    init_git_repo_with_files(&repo, "main", &[("main.rs", "fn main() {}\n")], "init");
+
+    let (addr, runtime) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon");
+    let client = connect_direct_daemon(addr, &runtime).await;
+
+    // 1. Provision 2 Codex slots (slot_1 active default, slot_2 spare) under Manual failover mode
+    //    so auto-failover does NOT mask the global SetDefaultAccountSlot propagation behavior.
+    for (idx, label) in [(1, "Codex #1"), (2, "Codex #2")] {
+        let req_id = Uuid::new_v4();
+        let resp = client
+            .request(
+                WireMessage::CreateAccountSlot {
+                    request_id: req_id,
+                    provider: ProviderKind::Codex,
+                    label: label.into(),
+                    isolation_kind: None,
+                },
+                Duration::from_secs(10),
+                |w| matches!(w, WireMessage::AccountSlotCreated { request_id, .. } if *request_id == req_id),
+            )
+            .await
+            .expect("create slot");
+        assert!(matches!(resp, WireMessage::AccountSlotCreated { .. }));
+        runtime
+            .account_slots
+            .mark_slot_auth_state(
+                ProviderKind::Codex,
+                &format!("slot_{idx}"),
+                AccountSlotAuthState::Ready,
+                None,
+            )
+            .await;
+    }
+    let req_def1 = Uuid::new_v4();
+    let _ = client
+        .request(
+            WireMessage::SetDefaultAccountSlot {
+                request_id: req_def1,
+                provider: ProviderKind::Codex,
+                slot_id: "slot_1".into(),
+            },
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::AccountSlotsSnapshot { request_id: Some(rid), .. } if *rid == req_def1),
+        )
+        .await
+        .expect("set slot_1 default");
+
+    let cwd_str = repo.to_string_lossy().to_string();
+
+    // 2. Spawn 5 distinct Codex sessions on slot_1:
+    //    - blocked_goal: hits quota while running a /goal (auto-pauses goal, waits on slot_1)
+    //    - manual_goal: has a user-manually-paused /goal (must stay paused after global switch)
+    //    - live_idle: warm idle shim on slot_1
+    //    - cold_agent: closed/cold idle session on slot_1 (updated_at must not be bumped)
+    //    - running_agent: actively executing a healthy turn (must finish before switching)
+    let blocked_goal = create_codex_agent(&client, &cwd_str, "init blocked_goal", "slot_1").await;
+    let manual_goal = create_codex_agent(&client, &cwd_str, "init manual_goal", "slot_1").await;
+    let live_idle = create_codex_agent(&client, &cwd_str, "init live_idle", "slot_1").await;
+    let cold_agent = create_codex_agent(&client, &cwd_str, "init cold_agent", "slot_1").await;
+    let running_agent = create_codex_agent(&client, &cwd_str, "init running_agent", "slot_1").await;
+
+    assert!(
+        wait_until_sync(Duration::from_secs(20), || {
+            [
+                &blocked_goal,
+                &manual_goal,
+                &live_idle,
+                &cold_agent,
+                &running_agent,
+            ]
+            .iter()
+            .all(|ag| {
+                runtime
+                    .store
+                    .get_agent(&ag.agent_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| matches!(a.status, AgentStatus::Idle))
+            })
+        })
+        .await,
+        "all 5 agents must settle Idle before test scenario"
+    );
+
+    // Hibernate `cold_agent` so it has no live shim, and snapshot its `updated_at`.
+    assert!(
+        runtime
+            .orchestrator
+            .close_idle_runtime(&cold_agent.agent_id)
+            .await,
+        "cold_agent runtime must close cleanly"
+    );
+    let cold_updated_before = runtime
+        .store
+        .get_agent(&cold_agent.agent_id)
+        .expect("get cold")
+        .expect("exists")
+        .updated_at;
+
+    // Start a /goal on `blocked_goal` with a verify_command that passes once `goal_done.txt` exists
+    // (initially fails so goal stays active) and a /goal on `manual_goal` paused by user.
+    let goal_marker = repo.join("goal_done.txt");
+    let verify_cmd = format!("test -f {}", goal_marker.display());
+    let req_g1 = Uuid::new_v4();
+    let g1_resp = client
+        .request(
+            WireMessage::StartGoalRun {
+                request_id: req_g1,
+                agent_id: blocked_goal.agent_id.clone(),
+                objective: "finish image pipeline".into(),
+                criteria: vec!["marker exists".into()],
+                verify_command: Some(verify_cmd.clone()),
+                max_iterations: Some(10),
+                max_duration_secs: Some(0),
+                replace_existing: true,
+                dispatch_initial_prompt: Some(false),
+            },
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::GoalRunUpdated { request_id, .. } if *request_id == req_g1),
+        )
+        .await
+        .expect("start blocked_goal");
+    let WireMessage::GoalRunUpdated { goal: g1, .. } = g1_resp else {
+        panic!("expected GoalRunUpdated");
+    };
+
+    let req_g2 = Uuid::new_v4();
+    let g2_resp = client
+        .request(
+            WireMessage::StartGoalRun {
+                request_id: req_g2,
+                agent_id: manual_goal.agent_id.clone(),
+                objective: "manual paused goal".into(),
+                criteria: vec!["marker exists".into()],
+                verify_command: Some(verify_cmd),
+                max_iterations: Some(10),
+                max_duration_secs: Some(0),
+                replace_existing: true,
+                dispatch_initial_prompt: Some(false),
+            },
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::GoalRunUpdated { request_id, .. } if *request_id == req_g2),
+        )
+        .await
+        .expect("start manual_goal");
+    let WireMessage::GoalRunUpdated { goal: g2, .. } = g2_resp else {
+        panic!("expected GoalRunUpdated");
+    };
+    let req_pause_g2 = Uuid::new_v4();
+    let _ = client
+        .request(
+            WireMessage::ControlGoalRun {
+                request_id: req_pause_g2,
+                goal_id: g2.goal_id.clone(),
+                action: orbit_protocol::GoalControlAction::Pause,
+            },
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::GoalRunUpdated { request_id, .. } if *request_id == req_pause_g2),
+        )
+        .await
+        .expect("manually pause g2");
+
+    // Trigger quota exhaustion on `blocked_goal` (fails on slot_1 -> OfferAvailable + goal auto-pauses)
+    runtime
+        .orchestrator
+        .send_prompt_with_options(
+            &blocked_goal.agent_id,
+            "[MOCK:QUOTA_EXHAUSTED] continue goal work".into(),
+            None,
+            Vec::new(),
+            orbit_protocol::ActiveTurnBehavior::Queue,
+            Some("msg_global_quota_1".into()),
+        )
+        .await
+        .expect("send quota prompt");
+
+    assert!(
+        wait_until_sync(Duration::from_secs(20), || {
+            let g_paused = runtime
+                .store
+                .get_goal_run(&g1.goal_id)
+                .ok()
+                .flatten()
+                .is_some_and(|(g, _)| {
+                    g.status == orbit_protocol::GoalStatus::Paused && !g.paused_by_user
+                });
+            let errored = runtime
+                .store
+                .get_agent(&blocked_goal.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Error { .. }));
+            g_paused && errored
+        })
+        .await,
+        "blocked_goal must enter Error and auto-pause its /goal on quota exhaustion"
+    );
+
+    // Start a healthy 2-second running turn on `running_agent` (still on slot_1).
+    runtime
+        .orchestrator
+        .send_prompt_with_options(
+            &running_agent.agent_id,
+            "SLEEP_MS=2000 ECHO=HEALTHY_RUNNING_SLOT1".into(),
+            None,
+            Vec::new(),
+            orbit_protocol::ActiveTurnBehavior::Queue,
+            Some("msg_running_healthy".into()),
+        )
+        .await
+        .expect("send slow healthy turn");
+    assert!(
+        wait_until_sync(Duration::from_secs(10), || {
+            runtime
+                .store
+                .get_agent(&running_agent.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.status.is_foreground_busy())
+        })
+        .await,
+        "running_agent must be actively running before global switch"
+    );
+
+    // Create the goal marker before switching so once g1 auto-resumes & replays on slot_2,
+    // verification cleanly succeeds (avoiding endless goal loops in the test).
+    std::fs::write(&goal_marker, "done\n").expect("write goal marker");
+
+    // 3. Globally switch Codex on this host to `slot_2`!
+    let req_def2 = Uuid::new_v4();
+    let _ = client
+        .request(
+            WireMessage::SetDefaultAccountSlot {
+                request_id: req_def2,
+                provider: ProviderKind::Codex,
+                slot_id: "slot_2".into(),
+            },
+            Duration::from_secs(15),
+            |w| matches!(w, WireMessage::AccountSlotsSnapshot { request_id: Some(rid), .. } if *rid == req_def2),
+        )
+        .await
+        .expect("global switch to slot_2");
+
+    // 4a. `cold_agent` must already have updated to `slot_2` WITHOUT bumping `updated_at`
+    //     or appending a timeline divider notice.
+    let cold_after = runtime
+        .store
+        .get_agent(&cold_agent.agent_id)
+        .expect("get cold after")
+        .expect("exists");
+    assert_eq!(cold_after.account_slot_id(), Some("slot_2"));
+    assert_eq!(
+        cold_after.updated_at, cold_updated_before,
+        "cold historical session must NOT bump updated_at on global account switch"
+    );
+    let (cold_events, _) = runtime
+        .store
+        .fetch_timeline_since(&cold_agent.agent_id, 0, 200)
+        .expect("cold timeline");
+    assert!(
+        !cold_events.iter().any(|e| matches!(
+            &e.payload,
+            TimelinePayload::Notice { message, .. } if message.contains("Switched to Codex")
+        )),
+        "cold historical session must not receive timeline notice spam"
+    );
+
+    // 4b. `blocked_goal` must switch to `slot_2`, replay its blocked prompt on `slot_2`,
+    //     and automatically resume & complete its auto-paused /goal!
+    assert!(
+        wait_until_sync(Duration::from_secs(25), || {
+            let Some(ag) = runtime
+                .store
+                .get_agent(&blocked_goal.agent_id)
+                .ok()
+                .flatten()
+            else {
+                return false;
+            };
+            let on_slot2 = ag.account_slot_id() == Some("slot_2") && ag.account_generation() >= 1;
+            let goal_resumed_or_done = runtime
+                .store
+                .get_goal_run(&g1.goal_id)
+                .ok()
+                .flatten()
+                .is_some_and(|(g, _)| {
+                    matches!(
+                        g.status,
+                        orbit_protocol::GoalStatus::Running
+                            | orbit_protocol::GoalStatus::Verifying
+                            | orbit_protocol::GoalStatus::Succeeded
+                    )
+                });
+            let has_slot2_reply = runtime
+                .store
+                .fetch_timeline_since(&blocked_goal.agent_id, 0, 200)
+                .ok()
+                .is_some_and(|(evs, _)| {
+                    evs.iter().any(|e| match &e.payload {
+                        TimelinePayload::AssistantMessage { text, .. } => {
+                            text.contains("slot=slot_2")
+                        }
+                        _ => false,
+                    })
+                });
+            on_slot2 && goal_resumed_or_done && has_slot2_reply
+        })
+        .await,
+        "blocked_goal must immediately switch to slot_2, replay blocked prompt, and auto-resume /goal"
+    );
+
+    // 4c. `manual_goal` must switch its account slot to `slot_2` while keeping its manually paused
+    //     /goal strictly `Paused` (`paused_by_user == true`).
+    assert!(
+        wait_until_sync(Duration::from_secs(15), || {
+            runtime
+                .store
+                .get_agent(&manual_goal.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.account_slot_id() == Some("slot_2"))
+        })
+        .await,
+        "manual_goal agent must switch to slot_2"
+    );
+    let (g2_after, _) = runtime
+        .store
+        .get_goal_run(&g2.goal_id)
+        .expect("get g2")
+        .expect("g2 exists");
+    assert_eq!(
+        g2_after.status,
+        orbit_protocol::GoalStatus::Paused,
+        "manually paused /goal must remain Paused after global account switch"
+    );
+    assert!(g2_after.paused_by_user);
+
+    // 4d. `live_idle` must switch immediately to `slot_2` and run its next prompt on `slot_2`.
+    assert!(
+        wait_until_sync(Duration::from_secs(15), || {
+            runtime
+                .store
+                .get_agent(&live_idle.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| {
+                    a.account_slot_id() == Some("slot_2") && a.account_generation() >= 1
+                })
+        })
+        .await,
+        "live_idle must immediately switch to slot_2"
+    );
+    runtime
+        .orchestrator
+        .send_prompt_with_options(
+            &live_idle.agent_id,
+            "verify live_idle on new slot".into(),
+            None,
+            Vec::new(),
+            orbit_protocol::ActiveTurnBehavior::Queue,
+            None,
+        )
+        .await
+        .expect("prompt live_idle");
+    assert!(
+        wait_until_sync(Duration::from_secs(20), || {
+            runtime
+                .store
+                .fetch_timeline_since(&live_idle.agent_id, 0, 200)
+                .ok()
+                .is_some_and(|(evs, _)| {
+                    evs.iter().any(|e| match &e.payload {
+                        TimelinePayload::AssistantMessage { text, .. } => {
+                            text.contains("slot=slot_2")
+                        }
+                        _ => false,
+                    })
+                })
+        })
+        .await,
+        "live_idle follow-up must execute on slot_2"
+    );
+
+    // 4e. `running_agent` must finish its in-flight healthy turn without interruption and then
+    //     automatically switch to `slot_2` upon settlement.
+    assert!(
+        wait_until_sync(Duration::from_secs(20), || {
+            let Some(ag) = runtime
+                .store
+                .get_agent(&running_agent.agent_id)
+                .ok()
+                .flatten()
+            else {
+                return false;
+            };
+            let switched = ag.account_slot_id() == Some("slot_2")
+                && ag.account_generation() >= 1
+                && matches!(ag.status, AgentStatus::Idle);
+            let finished_original = runtime
+                .store
+                .fetch_timeline_since(&running_agent.agent_id, 0, 200)
+                .ok()
+                .is_some_and(|(evs, _)| {
+                    evs.iter().any(|e| match &e.payload {
+                        TimelinePayload::AssistantMessage { text, .. } => {
+                            text.contains("REPLY=HEALTHY_RUNNING_SLOT1")
+                        }
+                        _ => false,
+                    })
+                });
+            switched && finished_original
+        })
+        .await,
+        "running_agent must finish its healthy turn cleanly and then switch to slot_2"
+    );
+
+    // Follow-up prompt on `running_agent` and `cold_agent` must now both execute on `slot_2`.
+    for ag_id in [&running_agent.agent_id, &cold_agent.agent_id] {
+        runtime
+            .orchestrator
+            .send_prompt_with_options(
+                ag_id,
+                "verify post-switch slot".into(),
+                None,
+                Vec::new(),
+                orbit_protocol::ActiveTurnBehavior::Queue,
+                None,
+            )
+            .await
+            .expect("post-switch prompt");
+        assert!(
+            wait_until_sync(Duration::from_secs(20), || {
+                runtime
+                    .store
+                    .fetch_timeline_since(ag_id, 0, 200)
+                    .ok()
+                    .is_some_and(|(evs, _)| {
+                        evs.iter().any(|e| match &e.payload {
+                            TimelinePayload::AssistantMessage { text, .. } => {
+                                text.contains("slot=slot_2")
+                            }
+                            _ => false,
+                        })
+                    })
+            })
+            .await,
+            "post-switch follow-up on {ag_id} must run on slot_2"
+        );
+    }
+}

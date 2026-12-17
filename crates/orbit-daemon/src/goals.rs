@@ -931,6 +931,16 @@ impl GoalMonitorEngine {
                                     saw_busy.remove(&agent_id);
                                     this.on_agent_closed_or_archived(&agent_id).await;
                                 }
+                                Ok(DaemonBroadcast::ConversationFailoverUpdated(state)) => {
+                                    if state.status.is_quota_blocked() {
+                                        saw_busy.remove(&state.agent_id);
+                                        this.on_agent_quota_exhausted(
+                                            &state.agent_id,
+                                            state.detail.as_deref(),
+                                        )
+                                        .await;
+                                    }
+                                }
                                 Ok(_) => {}
                                 Err(broadcast::error::RecvError::Lagged(_)) => {
                                     this.reconcile_after_lag(&mut saw_busy).await;
@@ -1414,6 +1424,71 @@ impl GoalMonitorEngine {
         self.release_goal_keep_awake(&goal.goal_id);
         self.emit_goal_event(&goal);
         self.append_goal_notice(&goal.agent_id, "warn", &reason);
+    }
+
+    /// Auto-pause a running goal when a turn hits account quota exhaustion (including providers
+    /// such as Antigravity that emit a quota banner and transition straight to `Idle` instead of
+    /// `AgentStatus::Error`), preventing verification loops against an exhausted account.
+    async fn on_agent_quota_exhausted(&self, agent_id: &str, detail: Option<&str>) {
+        let Ok(Some((mut goal, failure_hash))) = self.store.get_active_goal_for_agent(agent_id)
+        else {
+            return;
+        };
+        if !goal.status.is_active() {
+            return;
+        }
+        self.abort_active_verification(&goal.goal_id).await;
+        let now_ms = now_unix_ms();
+        let reason = match detail.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(msg) => format!(
+                "Paused after account quota exhaustion: {}",
+                truncate_chars(msg, 220)
+            ),
+            None => "Paused after account quota exhaustion — switch account to resume.".to_string(),
+        };
+        accumulate_active_duration(&mut goal, now_ms);
+        goal.status = GoalStatus::Paused;
+        goal.paused_by_user = false;
+        goal.pause_reason = Some(reason.clone());
+        goal.updated_at_ms = now_ms;
+        let _ = self.store.upsert_goal_run(&goal, failure_hash.as_deref());
+        self.release_goal_keep_awake(&goal.goal_id);
+        self.emit_goal_event(&goal);
+        self.append_goal_notice(&goal.agent_id, "warn", &reason);
+    }
+
+    /// Auto-resume a quota/error auto-paused goal (`paused_by_user == false`) after the owning
+    /// agent switches to a new account slot. Respects explicit user Pause (`paused_by_user == true`).
+    ///
+    /// - When `replayed_blocked_prompt` is `true`, marks the goal `Running` so the in-flight
+    ///   replayed turn naturally triggers goal verification upon settlement.
+    /// - When `replayed_blocked_prompt` is `false` and the agent is `Idle`, immediately spawns
+    ///   goal verification / continuation on the new account slot.
+    pub async fn on_agent_account_switched(
+        self: &Arc<Self>,
+        agent_id: &str,
+        replayed_blocked_prompt: bool,
+    ) {
+        let Ok(Some((mut goal, _failure_hash))) = self.store.get_active_goal_for_agent(agent_id)
+        else {
+            return;
+        };
+        if goal.status != GoalStatus::Paused || goal.paused_by_user {
+            return;
+        }
+        let now_ms = now_unix_ms();
+        Self::prepare_goal_for_resume(&mut goal, now_ms);
+        if self.store.upsert_goal_run(&goal, None).is_err() {
+            return;
+        }
+        self.acquire_goal_keep_awake(&goal.goal_id);
+        self.emit_goal_event(&goal);
+        if !replayed_blocked_prompt
+            && let Ok(Some(ag)) = self.store.get_agent(&goal.agent_id)
+            && ag.status == AgentStatus::Idle
+        {
+            self.spawn_goal_verification(goal.goal_id.clone(), false);
+        }
     }
 
     /// Auto-resume an auto-paused goal when the user sends a follow-up message (Claude Code parity),

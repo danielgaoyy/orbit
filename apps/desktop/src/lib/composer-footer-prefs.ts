@@ -526,3 +526,71 @@ export function resolveQuotaSummary(
     creditsRemaining,
   };
 }
+
+export interface QuotaPillPresentationInput {
+  summary: QuotaSummaryView | null;
+  isSlotExhausted: boolean;
+  hasFailoverForSlot: boolean;
+}
+
+export interface QuotaPillPresentation {
+  visible: boolean;
+  effectiveRemaining: number | null;
+  creditsRemaining: number | null;
+  isZeroExhausted: boolean;
+  severity: QuotaSeverity;
+}
+
+/**
+ * Resolve visual tone and remaining readout for `ComposerQuotaPill`.
+ *
+ * When a ready quota snapshot reports a known remaining percentage for the active model pool
+ * (e.g. `78%`), severity derives strictly from that displayed percentage (`<= 10%` danger,
+ * `<= 25%` warning, otherwise normal) so healthy remaining balance is never painted red due to a
+ * stale failover banner or an unrelated exhausted model pool.
+ */
+export function resolveQuotaPillPresentation({
+  summary,
+  isSlotExhausted,
+  hasFailoverForSlot,
+}: QuotaPillPresentationInput): QuotaPillPresentation {
+  const creditsRemaining = summary?.creditsRemaining ?? null;
+  const knownRemaining = summary?.remainingPercent ?? null;
+  if (knownRemaining !== null) {
+    const isZeroExhausted = knownRemaining <= 0;
+    const severity: QuotaSeverity =
+      knownRemaining <= 10 ? "danger" : knownRemaining <= 25 ? "warning" : "normal";
+    return {
+      visible: true,
+      effectiveRemaining: knownRemaining,
+      creditsRemaining,
+      isZeroExhausted,
+      severity,
+    };
+  }
+  if (isSlotExhausted || hasFailoverForSlot) {
+    return {
+      visible: true,
+      effectiveRemaining: 0,
+      creditsRemaining,
+      isZeroExhausted: true,
+      severity: "danger",
+    };
+  }
+  if (creditsRemaining !== null) {
+    return {
+      visible: true,
+      effectiveRemaining: null,
+      creditsRemaining,
+      isZeroExhausted: false,
+      severity: "normal",
+    };
+  }
+  return {
+    visible: false,
+    effectiveRemaining: null,
+    creditsRemaining: null,
+    isZeroExhausted: false,
+    severity: "normal",
+  };
+}

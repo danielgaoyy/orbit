@@ -19114,6 +19114,279 @@ fn reconcile_fleet_mesh_mixed_version_preserves_legacy_peers_without_leaking_mod
 }
 
 #[test]
+fn reconcile_fleet_mesh_refreshes_tokens_on_expansion_flushes_migration_and_heals_unauthorized() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let kp_a = orbit_crypto::HostIdentityKeypair::generate().expect("kp_a");
+    let kp_b = orbit_crypto::HostIdentityKeypair::generate().expect("kp_b");
+    let kp_c = orbit_crypto::HostIdentityKeypair::generate().expect("kp_c");
+    let h_a = kp_a.host_id().expect("h_a");
+    let h_b = kp_b.host_id().expect("h_b");
+    let h_c = kp_c.host_id().expect("h_c");
+
+    let closed_relay = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
+        l.local_addr().expect("addr")
+    };
+    for (hid, name, pk, sec, ep) in [
+        (
+            &h_a,
+            "host-a",
+            &kp_a.public_key_b64,
+            "sec_a",
+            "ws://192.168.50.20:6868/ws",
+        ),
+        (
+            &h_b,
+            "host-b",
+            &kp_b.public_key_b64,
+            "sec_b",
+            "ws://192.168.50.21:6868/ws",
+        ),
+        (
+            &h_c,
+            "host-c",
+            &kp_c.public_key_b64,
+            "sec_c",
+            "ws://192.168.50.22:6868/ws",
+        ),
+    ] {
+        let offer = orbit_crypto::PairingOffer {
+            host_id: hid.clone(),
+            hostname: name.into(),
+            label: None,
+            daemon_pubkey_b64: pk.clone(),
+            direct_endpoints: vec![ep.into()],
+            relay_url: Some(format!("ws://{closed_relay}")),
+            pairing_secret: sec.into(),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("uri"))
+            .expect("pair");
+    }
+
+    let (s_a, mut out_a) = HostSessionHandle::new_test_channel();
+    let (s_b, mut out_b) = HostSessionHandle::new_test_channel();
+    let (s_c, mut out_c) = HostSessionHandle::new_test_channel();
+    {
+        let mut guard = core.hosts.write().expect("hosts");
+        for (hid, sess) in [
+            (&h_a, s_a.clone()),
+            (&h_b, s_b.clone()),
+            (&h_c, s_c.clone()),
+        ] {
+            let st = guard.get_mut(hid).expect("host state");
+            st.connect_attempt_gen = st.connect_attempt_gen.wrapping_add(1);
+            st.connecting_in_flight = false;
+            if let Some(abort) = st.connect_abort.take() {
+                abort.abort();
+            }
+            st.session = Some(sess);
+            st.daemon_version = Some("0.15.39".into());
+            st.daemon_protocol_version = Some(orbit_protocol::PROTOCOL_VERSION);
+            st.profile.state = HostConnectionState::OnlineRelay;
+        }
+    }
+
+    let mesh_id = core.active_mesh_id();
+    // 1. Pre-populate stale cache entry for (h_b -> h_a) with only 2 hosts (before h_c joined)
+    let stale_key = OrbitAppCore::mesh_token_cache_key(&h_b, &mesh_id, &h_a);
+    let mut cache = HashMap::new();
+    cache.insert(
+        stale_key.clone(),
+        CachedMeshToken {
+            token_id: "mt_old_2hosts".into(),
+            secret: "old_2host_secret".into(),
+            updated_at_ms: 100,
+            allowed_host_ids: {
+                let mut v = vec![h_a.clone(), h_b.clone()];
+                v.sort();
+                v
+            },
+        },
+    );
+    OrbitAppCore::save_mesh_token_cache(&core.store, &cache);
+
+    // 2. Record a pending mesh migration `fleet_prev -> mesh_id` for h_a
+    OrbitAppCore::record_pending_mesh_migration_for_hosts(
+        &core.store,
+        std::slice::from_ref(&h_a),
+        "fleet_prev",
+        &mesh_id,
+    );
+
+    let (saw_migrate, issued_hosts_on_b, synced_members) = core.runtime.block_on(async {
+        let s_a_inj = s_a.clone();
+        let mesh_clone_a = mesh_id.clone();
+        let a_task = tokio::spawn(async move {
+            let mut saw_mig = false;
+            let mut members = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(payload)) =
+                    tokio::time::timeout(Duration::from_millis(50), out_a.recv()).await
+                {
+                    let wire = match payload {
+                        crate::OutboundPayload::Wire(w)
+                        | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                        crate::OutboundPayload::Terminal(_) => continue,
+                    };
+                    match wire {
+                        WireMessage::MigrateMeshScope {
+                            request_id,
+                            from_mesh_id,
+                            to_mesh_id,
+                        } => {
+                            assert_eq!(from_mesh_id, "fleet_prev");
+                            assert_eq!(to_mesh_id, mesh_clone_a);
+                            saw_mig = true;
+                            s_a_inj.inject_test_wire(WireMessage::MeshScopeMigrated {
+                                request_id,
+                                from_mesh_id,
+                                to_mesh_id,
+                                migrated_agents: 2,
+                                migrated_schedules: 1,
+                            });
+                        }
+                        WireMessage::SyncMeshMembers {
+                            request_id,
+                            members: m,
+                            ..
+                        } => {
+                            members = Some(m);
+                            s_a_inj.inject_test_wire(WireMessage::ConnectedHostsSnapshot {
+                                request_id,
+                                hosts: Vec::new(),
+                            });
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (saw_mig, members, out_a)
+        });
+
+        let s_b_inj = s_b.clone();
+        let b_task = tokio::spawn(async move {
+            let mut issued_hosts = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(payload)) =
+                    tokio::time::timeout(Duration::from_millis(50), out_b.recv()).await
+                {
+                    let wire = match payload {
+                        crate::OutboundPayload::Wire(w)
+                        | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                        crate::OutboundPayload::Terminal(_) => continue,
+                    };
+                    if let WireMessage::IssueMeshToken {
+                        request_id,
+                        mesh_id: mid,
+                        peer_host_id,
+                        allowed_host_ids,
+                        ..
+                    } = wire
+                    {
+                        issued_hosts = Some(allowed_host_ids.clone());
+                        s_b_inj.inject_test_wire(WireMessage::MeshTokenIssued {
+                            request_id,
+                            token: Box::new(orbit_protocol::MeshTokenSummary {
+                                token_id: "mt_expanded_3hosts".into(),
+                                mesh_id: mid,
+                                peer_host_id,
+                                label: "host-a".into(),
+                                allowed_host_ids,
+                                created_at: chrono::Utc::now(),
+                                expires_at: None,
+                                revoked_at: None,
+                                last_used_at: None,
+                            }),
+                            secret: "expanded_3host_secret".into(),
+                        });
+                        break;
+                    }
+                }
+            }
+            (issued_hosts, out_b)
+        });
+
+        let s_c_inj = s_c.clone();
+        let c_task = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(payload)) =
+                    tokio::time::timeout(Duration::from_millis(50), out_c.recv()).await
+                {
+                    let wire = match payload {
+                        crate::OutboundPayload::Wire(w)
+                        | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                        crate::OutboundPayload::Terminal(_) => continue,
+                    };
+                    if let WireMessage::IssueMeshToken {
+                        request_id,
+                        mesh_id: mid,
+                        peer_host_id,
+                        allowed_host_ids,
+                        ..
+                    } = wire
+                    {
+                        s_c_inj.inject_test_wire(WireMessage::MeshTokenIssued {
+                            request_id,
+                            token: Box::new(orbit_protocol::MeshTokenSummary {
+                                token_id: "mt_c_3hosts".into(),
+                                mesh_id: mid,
+                                peer_host_id,
+                                label: "host-a".into(),
+                                allowed_host_ids,
+                                created_at: chrono::Utc::now(),
+                                expires_at: None,
+                                revoked_at: None,
+                                last_used_at: None,
+                            }),
+                            secret: "c_3host_secret".into(),
+                        });
+                        break;
+                    }
+                }
+            }
+            out_c
+        });
+
+        let synced = core.reconcile_fleet_mesh_async(Some(&h_a)).await;
+        assert_eq!(synced, 2);
+        let (saw_mig, members, _out_a) = a_task.await.expect("a_task");
+        let (issued_b, _out_b) = b_task.await.expect("b_task");
+        let _out_c = c_task.await.expect("c_task");
+        (saw_mig, issued_b, members)
+    });
+
+    assert!(
+        saw_migrate,
+        "reconcile must flush pending MigrateMeshScope before syncing peers"
+    );
+    assert!(
+        !OrbitAppCore::load_pending_mesh_migrations(&core.store).contains_key(&h_a),
+        "completed migration must be cleared from pending KV map"
+    );
+    let issued_hosts = issued_hosts_on_b.expect("h_b must re-issue token when h_c expanded mesh");
+    assert_eq!(issued_hosts.len(), 3);
+    assert!(issued_hosts.contains(&h_c));
+    let members = synced_members.expect("SyncMeshMembers reached h_a");
+    let b_spec = members.iter().find(|m| m.host_id == h_b).expect("b member");
+    assert_eq!(b_spec.auth_secret, "expanded_3host_secret");
+
+    // 3. Auth rejection (`unauthorized`) on ConnectedHostUpdated must invalidate cached token
+    assert!(
+        OrbitAppCore::load_mesh_token_cache(&core.store).contains_key(&stale_key),
+        "refreshed cache entry should exist before auth failure"
+    );
+    core.maybe_heal_mesh_auth_failures(&h_a, std::slice::from_ref(&h_b), &[]);
+    assert!(
+        !OrbitAppCore::load_mesh_token_cache(&core.store).contains_key(&stale_key),
+        "unauthorized peer error must evict stale token cache entry for self-healing"
+    );
+}
+
+#[test]
 fn connect_host_preempts_stalled_handshake_on_reconnect_and_network_change() {
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
     let (bh_addr, bh_task) = core.runtime.block_on(async {

@@ -1580,6 +1580,21 @@ pub enum WireMessage {
         #[serde(default)]
         removed_hosts: HashMap<String, i64>,
     },
+    /// Master-only migration of existing agents and schedules from `from_mesh_id` to `to_mesh_id`
+    /// when the host owner's active Fleet Mesh transitions (e.g., Cloud Sync canonical `fleet_id`
+    /// convergence or fleet expansion).
+    MigrateMeshScope {
+        request_id: Uuid,
+        from_mesh_id: String,
+        to_mesh_id: String,
+    },
+    MeshScopeMigrated {
+        request_id: Uuid,
+        from_mesh_id: String,
+        to_mesh_id: String,
+        migrated_agents: u32,
+        migrated_schedules: u32,
+    },
     /// Mint a revocable, least-privilege Scoped Mesh Token allowing `peer_host_id` to connect
     /// as a peer within `mesh_id` without receiving the host's master `pairing_secret`.
     IssueMeshToken {
@@ -3544,6 +3559,7 @@ impl WireMessage {
             | Self::ScheduleRunsSnapshot { request_id, .. }
             | Self::ConnectedHostsSnapshot { request_id, .. }
             | Self::ConnectedHostAdded { request_id, .. }
+            | Self::MeshScopeMigrated { request_id, .. }
             | Self::MeshTokenIssued { request_id, .. }
             | Self::MeshTokensSnapshot { request_id, .. }
             | Self::OrchestrationConfigSnapshot { request_id, .. }
@@ -3790,6 +3806,7 @@ impl WireMessage {
             | Self::UpdateConnectedHost { .. }
             | Self::RemoveConnectedHost { .. }
             | Self::SyncMeshMembers { .. }
+            | Self::MigrateMeshScope { .. }
             | Self::IssueMeshToken { .. }
             | Self::ListMeshTokens { .. }
             | Self::RevokeMeshToken { .. }

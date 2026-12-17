@@ -13,7 +13,7 @@ use crate::server::policy::is_agent_visible_to_session;
 use crate::server::session::{
     IdempotencyCheck, RpcCtx, agent_display_title, check_idempotency_receipt,
     ensure_local_agent_visible, extract_slash_goal_objective,
-    maybe_adopt_session_mesh_scope_for_legacy_agent_async, rpc_ack, rpc_dispatch_ack, rpc_err,
+    maybe_adopt_session_mesh_scope_for_master_agent_async, rpc_ack, rpc_dispatch_ack, rpc_err,
     run_blocking_store,
 };
 use crate::server::upgrade::hash_payload;
@@ -469,8 +469,9 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                     }
                 }
             } else {
-                maybe_adopt_session_mesh_scope_for_legacy_agent_async(
+                maybe_adopt_session_mesh_scope_for_master_agent_async(
                     runtime,
+                    auth,
                     session_scope,
                     &r.agent_id,
                 )
@@ -553,8 +554,9 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
             queue_id,
         } => {
             subscribe_agent(subscribed_agents, &agent_id);
-            maybe_adopt_session_mesh_scope_for_legacy_agent_async(
+            maybe_adopt_session_mesh_scope_for_master_agent_async(
                 runtime,
+                auth,
                 session_scope,
                 &agent_id,
             )

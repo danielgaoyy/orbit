@@ -114,12 +114,17 @@ export function defaultMimeForMedia(filename: string, kind: RichMediaKind): stri
 }
 
 export function base64ToBytes(b64: string): Uint8Array {
-  const binary = window.atob(b64);
+  const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+export function base64ToBlob(b64: string, mimeType: string): Blob {
+  const bytes = base64ToBytes(b64);
+  return new Blob([bytes.buffer as ArrayBuffer], { type: mimeType });
 }
 
 export function base64ToBlobUrl(

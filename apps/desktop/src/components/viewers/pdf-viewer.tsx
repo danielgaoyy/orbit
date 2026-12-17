@@ -271,7 +271,7 @@ export const PdfViewer = memo(function PdfViewer({
             </SimpleTooltip>
           )}
 
-          {activeUrl && (
+          {(activeUrl || path) && (
             <SimpleTooltip label="Download PDF">
               <button
                 type="button"
@@ -296,16 +296,28 @@ export const PdfViewer = memo(function PdfViewer({
             {displayName}
             {sizeBytes != null ? ` (${formatFileSizeCompact(sizeBytes)})` : ""}
           </div>
-          {canOpenExternally && (
-            <button
-              type="button"
-              onClick={() => void handleOpenExternally()}
-              className="border-border hover:bg-accent text-foreground mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors"
-            >
-              <ExternalLink className="size-3.5" />
-              Open externally
-            </button>
-          )}
+          <div className="mt-1 flex items-center gap-2">
+            {canOpenExternally && (
+              <button
+                type="button"
+                onClick={() => void handleOpenExternally()}
+                className="border-border hover:bg-accent text-foreground inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors"
+              >
+                <ExternalLink className="size-3.5" />
+                Open externally
+              </button>
+            )}
+            {(activeUrl || path) && (
+              <button
+                type="button"
+                onClick={handleDownload}
+                className="border-border hover:bg-accent text-foreground inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors"
+              >
+                <Download className="size-3.5" />
+                Download
+              </button>
+            )}
+          </div>
         </div>
       ) : decodeError || !activeUrl ? (
         <div className="text-muted-foreground flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">

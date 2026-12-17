@@ -670,6 +670,23 @@ export const orbitIpc = {
       }),
       "Desktop runtime required to save files directly to disk.",
     ),
+  saveLocalFile: (params: {
+    suggestedFilename: string;
+    content?: string | null;
+    contentBase64?: string | null;
+    initialDir?: string | null;
+    dialogTitle?: string | null;
+  }): Promise<string | null> =>
+    invokeRequired(
+      "save_local_file",
+      withDefaults(params, {
+        content: null,
+        contentBase64: null,
+        initialDir: null,
+        dialogTitle: null,
+      }),
+      "Desktop runtime required to save files directly to disk.",
+    ),
   searchWorkspaceSymbols: (hostId: string, cwd: string, query: string, limit = 30): Promise<T.WorkspaceSymbolsView> =>
     invokeOrFallback("search_workspace_symbols", () => ({ host_id: hostId, cwd, symbols: [], truncated: false }), { hostId, cwd, query, limit }),
   writeWorkspaceFile: (p: HostCwd & { path: string; content: string; expectedEtag?: string | null; force?: boolean }): Promise<T.WorkspaceFileWriteResult> =>

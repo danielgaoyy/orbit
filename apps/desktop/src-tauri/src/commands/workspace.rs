@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use base64::Engine as _;
 use orbit_client_core::app_core::WorkspaceFileView;
 use orbit_client_core::contract::{
     CreateWorkspaceEntryRequest, DeletePathRuleRequest, DeleteWorkspaceEntryRequest,
@@ -13,9 +14,8 @@ use orbit_client_core::contract::{
     UpsertProjectMemoryRequest, WorkspaceEntryMutationResultView, WorkspaceFileWriteResultView,
     WorkspaceSymbolsView, WriteWorkspaceFileRequest,
 };
-use orbit_client_core::desktop_ops::{
-    list_local_workspace_files, pick_local_save_file_with_title, resolve_user_downloads_dir,
-};
+use orbit_client_core::desktop_ops::list_local_workspace_files;
+use orbit_client_core::export::write_file_atomically;
 use orbit_client_core::render::{HighlightedLineView, highlight_code_lines_capped};
 use orbit_protocol::{
     FimConfig, InlineEditInput, InlineEditResult, LspCodeAction, LspCompletionItem, LspDiagnostic,
@@ -116,8 +116,94 @@ core_blocking_try! {
         => |c| c.resolve_media_url(&host_id, &cwd, &path);
 }
 
+/// Maximum payload size accepted by `save_local_file` for client-generated or `blob:` saves.
+const MAX_INLINE_SAVE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Open the native OS "Save As" dialog anchored to `window` (in-process macOS `NSSavePanel` sheet,
+/// Windows `SaveFileDialog`, or Linux `zenity`/`kdialog`), defaulting to the user's local Downloads
+/// directory when `initial_dir` is absent or does not exist locally.
+pub(crate) async fn pick_save_path_for_window(
+    window: &tauri::WebviewWindow,
+    default_filename: &str,
+    extension: &str,
+    initial_dir: Option<&str>,
+    dialog_title: &str,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let inputs = orbit_client_core::desktop_ops::prepare_save_dialog_inputs(
+            default_filename,
+            extension,
+            initial_dir,
+            dialog_title,
+        );
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_parent(window)
+            .set_title(&inputs.dialog_title)
+            .set_file_name(&inputs.default_filename);
+        if let Some(dir) = inputs.start_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        Ok(dialog
+            .save_file()
+            .await
+            .map(|handle| handle.path().to_string_lossy().into_owned()))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        let name = default_filename.to_string();
+        let ext = extension.to_string();
+        let dir = initial_dir.map(str::to_string);
+        let title = dialog_title.to_string();
+        crate::commands::run_blocking_try("save_file_dialog", move || {
+            orbit_client_core::desktop_ops::pick_local_save_file_with_title(
+                &name,
+                &ext,
+                dir.as_deref(),
+                &title,
+            )
+        })
+        .await
+    }
+}
+
+fn decode_inline_save_bytes(
+    content: Option<String>,
+    content_base64: Option<String>,
+) -> Result<Vec<u8>, String> {
+    match (content, content_base64) {
+        (Some(text), None) => {
+            if text.len() > MAX_INLINE_SAVE_BYTES {
+                return Err("File content exceeds 128 MiB save limit".to_string());
+            }
+            Ok(text.into_bytes())
+        }
+        (None, Some(b64)) => {
+            let trimmed = b64.trim();
+            let max_b64_len = (MAX_INLINE_SAVE_BYTES / 3 + 2) * 4;
+            if trimmed.len() > max_b64_len {
+                return Err("File content exceeds 128 MiB save limit".to_string());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(trimmed)
+                .map_err(|e| format!("Invalid base64 file content: {e}"))?;
+            if bytes.len() > MAX_INLINE_SAVE_BYTES {
+                return Err("File content exceeds 128 MiB save limit".to_string());
+            }
+            Ok(bytes)
+        }
+        (None, None) => Err("File content cannot be empty".to_string()),
+        (Some(_), Some(_)) => {
+            Err("Provide either `content` or `content_base64`, not both".to_string())
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn save_media_file(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, crate::DesktopAppState>,
     host_id: Option<String>,
     cwd: Option<String>,
@@ -146,17 +232,14 @@ pub async fn save_media_file(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_name);
-    let ext = PathBuf::from(&effective_name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_string();
-    let start_dir = initial_dir
-        .or_else(|| resolve_user_downloads_dir().map(|p| p.to_string_lossy().to_string()));
 
-    let chosen = crate::commands::run_blocking_try("save_media_file_dialog", move || {
-        pick_local_save_file_with_title(&effective_name, &ext, start_dir.as_deref(), "Save File")
-    })
+    let chosen = pick_save_path_for_window(
+        &window,
+        &effective_name,
+        "",
+        initial_dir.as_deref(),
+        "Save File",
+    )
     .await?;
 
     let Some(target) = chosen else {
@@ -172,6 +255,43 @@ pub async fn save_media_file(
             &dest_path,
         )
         .await?;
+    Ok(Some(target))
+}
+
+/// Prompt with the native OS "Save As" dialog and atomically write in-memory text or binary bytes
+/// (diagrams, artifacts, security/diagnostic exports, `blob:` images) to the current local machine.
+#[tauri::command]
+pub async fn save_local_file(
+    window: tauri::WebviewWindow,
+    suggested_filename: String,
+    content: Option<String>,
+    content_base64: Option<String>,
+    initial_dir: Option<String>,
+    dialog_title: Option<String>,
+) -> Result<Option<String>, String> {
+    let bytes = decode_inline_save_bytes(content, content_base64)?;
+    let title = dialog_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Save File");
+    let chosen = pick_save_path_for_window(
+        &window,
+        &suggested_filename,
+        "",
+        initial_dir.as_deref(),
+        title,
+    )
+    .await?;
+
+    let Some(target) = chosen else {
+        return Ok(None);
+    };
+    let dest_path = PathBuf::from(&target);
+    crate::commands::run_blocking_try("save_local_file_write", move || {
+        write_file_atomically(&dest_path, &bytes)
+    })
+    .await?;
     Ok(Some(target))
 }
 
@@ -443,5 +563,22 @@ mod tests {
             rt.block_on(resolve_host_home_dir_impl(&core, "missing-host"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn decode_inline_save_bytes_handles_text_base64_and_rejects_invalid_inputs() {
+        assert_eq!(
+            decode_inline_save_bytes(Some("<svg/>".to_string()), None).expect("utf8 text"),
+            b"<svg/>"
+        );
+        let raw = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        assert_eq!(
+            decode_inline_save_bytes(None, Some(encoded)).expect("base64 binary"),
+            raw
+        );
+        assert!(decode_inline_save_bytes(None, None).is_err());
+        assert!(decode_inline_save_bytes(Some("a".to_string()), Some("YQ==".to_string())).is_err());
+        assert!(decode_inline_save_bytes(None, Some("not-valid-base64!!!".to_string())).is_err());
     }
 }

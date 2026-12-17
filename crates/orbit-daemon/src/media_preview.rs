@@ -289,6 +289,7 @@ impl AuthorizedHostRootsCache {
                 .lock()
                 .ok()
                 .and_then(|g| g.get_fresh(&canon))
+                && (hit == CachedRefKind::Structured || allow_media_link)
             {
                 return Some((canon, hit));
             }

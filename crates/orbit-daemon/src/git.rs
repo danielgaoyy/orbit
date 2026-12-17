@@ -758,149 +758,69 @@ fn resolve_git_common_dir(start: &Path, stop_root: Option<&Path>) -> Option<Path
     }
 }
 
-fn is_sensitive_secret_filename(lower_name: &str) -> bool {
-    if matches!(
-        lower_name,
-        "id_rsa"
-            | "id_ed25519"
-            | "id_ecdsa"
-            | "id_dsa"
-            | "authorized_keys"
-            | "host-keypair.json"
-            | "mcp-token"
-            | "pairing-secret"
-            | ".netrc"
-            | ".npmrc"
-            | ".pypirc"
-            | ".git-credentials"
-            | "secrets.json"
-            | "secrets.yaml"
-            | "secrets.yml"
-            | "credentials.json"
-            | ".envrc"
-    ) {
-        return true;
-    }
-    if lower_name == ".env" || lower_name.starts_with(".env.") {
-        let is_template = matches!(
-            lower_name,
-            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
-        );
-        if !is_template {
-            return true;
-        }
-    }
-    lower_name.ends_with(".pem")
-        || lower_name.ends_with(".key")
-        || lower_name.ends_with(".p12")
-        || lower_name.ends_with(".pfx")
-        || lower_name.ends_with(".p8")
-        || lower_name.ends_with(".jks")
-}
-
-/// Block read-only access outside the active workspace to OS/cloud/Orbit credential stores,
-/// `.env` secrets, and private keys, while permitting files strictly inside `$ORBIT_HOME/worktrees`
-/// or `$ORBIT_HOME/attachments`.
-fn is_sensitive_read_only_path(canonical: &Path, home: Option<&Path>) -> bool {
-    let canon_home =
-        home.map(|h| crate::platform::canonicalize_clean(h).unwrap_or_else(|_| h.to_path_buf()));
-    let orbit_home = std::env::var_os("ORBIT_HOME")
+fn resolve_orbit_home_candidates(
+    home: Option<&Path>,
+    extra_attachments_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(2);
+    let env_or_default = std::env::var_os("ORBIT_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| home.map(|h| h.join(".orbit")))
         .map(|oh| crate::platform::canonicalize_clean(&oh).unwrap_or(oh));
-    is_sensitive_read_only_path_with(
+    if let Some(oh) = env_or_default {
+        out.push(oh);
+    }
+    if let Some(att_dir) = extra_attachments_dir
+        && att_dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("attachments"))
+        && let Some(parent) = att_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let canon_parent =
+            crate::platform::canonicalize_clean(parent).unwrap_or_else(|_| parent.to_path_buf());
+        if !out.contains(&canon_parent) {
+            out.push(canon_parent);
+        }
+    }
+    out
+}
+
+/// Block read-only access outside the active workspace to OS/cloud/Orbit credential stores,
+/// `.env` secrets, and private keys, while permitting files strictly inside `$ORBIT_HOME/worktrees`,
+/// `$ORBIT_HOME/attachments`, or an isolated account slot's non-credential artifact/brain/plan dir.
+fn is_sensitive_read_only_path(
+    canonical: &Path,
+    home: Option<&Path>,
+    extra_attachments_dir: Option<&Path>,
+) -> bool {
+    let canon_home =
+        home.map(|h| crate::platform::canonicalize_clean(h).unwrap_or_else(|_| h.to_path_buf()));
+    let orbit_homes = resolve_orbit_home_candidates(home, extra_attachments_dir);
+    let orbit_home_refs: Vec<&Path> = orbit_homes.iter().map(PathBuf::as_path).collect();
+    orbit_store::temp_refs::is_sensitive_read_only_path_with(
         canonical,
         canon_home.as_deref(),
-        orbit_home.as_deref(),
+        &orbit_home_refs,
         cfg!(windows),
     )
 }
 
-/// Normalize a path into a prefix-comparison key: strips Windows `\\?\` / `\\?\UNC\` verbatim
-/// prefixes, unifies `\` -> `/`, trims trailing separators, and lowercases when
-/// `case_insensitive` (Windows NTFS semantics) so `\\?\C:\Users\Alice` == `c:/users/alice`.
-fn sensitive_path_key(path: &Path, case_insensitive: bool) -> String {
-    let stripped = crate::platform::strip_windows_verbatim_prefix_str(&path.to_string_lossy());
-    let mut key = stripped.replace('\\', "/");
-    while key.len() > 1 && key.ends_with('/') && !key.ends_with(":/") {
-        key.pop();
-    }
-    if case_insensitive {
-        key = key.to_lowercase();
-    }
-    key
-}
-
-/// Component-aware prefix test on normalized keys (`/a/b` contains `/a/b/c`, not `/a/bc`).
-fn sensitive_key_has_prefix(path_key: &str, prefix_key: &str) -> bool {
-    if prefix_key.is_empty() {
-        return false;
-    }
-    path_key == prefix_key
-        || (path_key.starts_with(prefix_key)
-            && (prefix_key.ends_with('/')
-                || path_key.as_bytes().get(prefix_key.len()) == Some(&b'/')))
-}
-
-/// Pure core of [`is_sensitive_read_only_path`] with injectable home / `ORBIT_HOME` and case
-/// sensitivity so the Windows verbatim + case-insensitive bypass is regression-testable on any
-/// host. `home` / `orbit_home` should already be canonicalized (verbatim prefixes are
-/// stripped here regardless).
+#[cfg(test)]
 fn is_sensitive_read_only_path_with(
     canonical: &Path,
     home: Option<&Path>,
     orbit_home: Option<&Path>,
     case_insensitive: bool,
 ) -> bool {
-    let norm = sensitive_path_key(canonical, true);
-    if norm == "/etc/shadow" || norm == "/etc/sudoers" {
-        return true;
-    }
-    let target_key = sensitive_path_key(canonical, case_insensitive);
-    if let Some(h) = home {
-        let home_key = sensitive_path_key(h, case_insensitive);
-        for rel in [
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".kube",
-            ".config/gh",
-            ".config/gcloud",
-            ".config/op",
-            ".azure",
-            ".netrc",
-            ".npmrc",
-            ".pypirc",
-            ".git-credentials",
-            ".docker/config.json",
-        ] {
-            let rel_key = if case_insensitive {
-                rel.to_lowercase()
-            } else {
-                rel.to_string()
-            };
-            let blocked = format!("{}/{rel_key}", home_key.trim_end_matches('/'));
-            if sensitive_key_has_prefix(&target_key, &blocked) {
-                return true;
-            }
-        }
-    }
-    if let Some(oh) = orbit_home {
-        let oh_key = sensitive_path_key(oh, case_insensitive);
-        if sensitive_key_has_prefix(&target_key, &oh_key) {
-            let base = oh_key.trim_end_matches('/');
-            let wt = format!("{base}/worktrees");
-            let att = format!("{base}/attachments");
-            let in_safe_orbit_subdir = sensitive_key_has_prefix(&target_key, &wt)
-                || sensitive_key_has_prefix(&target_key, &att);
-            if !in_safe_orbit_subdir {
-                return true;
-            }
-        }
-    }
-    let file_name = target_key.rsplit('/').next().unwrap_or_default();
-    !file_name.is_empty() && is_sensitive_secret_filename(&file_name.to_ascii_lowercase())
+    let orbit_homes: Vec<&Path> = orbit_home.into_iter().collect();
+    orbit_store::temp_refs::is_sensitive_read_only_path_with(
+        canonical,
+        home,
+        &orbit_homes,
+        case_insensitive,
+    )
 }
 
 /// Verify that `canonical_target` belongs to the exact same Git repository (identical
@@ -914,6 +834,7 @@ fn is_same_repo_worktree_file(
     canonical_target: &Path,
     worktree_roots: &ManagedWorktreeRoots,
     home: Option<&Path>,
+    extra_attachments_dir: Option<&Path>,
 ) -> bool {
     let Ok(raw_canon_cwd) = crate::platform::canonicalize_clean(canonical_cwd) else {
         return false;
@@ -921,7 +842,7 @@ fn is_same_repo_worktree_file(
     let Ok(raw_canon_target) = crate::platform::canonicalize_clean(canonical_target) else {
         return false;
     };
-    if is_sensitive_read_only_path(&raw_canon_target, home) {
+    if is_sensitive_read_only_path(&raw_canon_target, home, extra_attachments_dir) {
         return false;
     }
     let Some(cwd_common) = resolve_git_common_dir(&raw_canon_cwd, None) else {
@@ -1065,24 +986,30 @@ pub(crate) async fn open_validated_regular_file_async(
     Ok((file, fmeta))
 }
 
-fn managed_artifact_roots(extra_attachments_dir: Option<&Path>) -> Vec<PathBuf> {
+fn managed_attachment_roots(
+    home: Option<&Path>,
+    extra_attachments_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(extra) = extra_attachments_dir {
         roots.push(extra.to_path_buf());
     }
-    let home = crate::platform::resolve_user_home_dir();
-    let orbit_home = std::env::var_os("ORBIT_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".orbit")));
-    if let Some(oh) = orbit_home {
+    for oh in resolve_orbit_home_candidates(home, extra_attachments_dir) {
         let att = oh.join("attachments");
         if !roots.contains(&att) {
             roots.push(att);
         }
     }
+    roots
+}
+
+fn managed_agent_artifact_roots(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
     if let Some(h) = home {
         roots.push(h.join(".gemini").join("antigravity-cli").join("brain"));
+        roots.push(h.join(".gemini").join("antigravity").join("brain"));
         roots.push(h.join(".claude").join("projects"));
+        roots.push(h.join(".claude").join("plans"));
     }
     roots.push(std::env::temp_dir().join("claude"));
     let tmp_claude = PathBuf::from("/tmp/claude");
@@ -1092,16 +1019,62 @@ fn managed_artifact_roots(extra_attachments_dir: Option<&Path>) -> Vec<PathBuf> 
     roots
 }
 
+async fn resolve_managed_artifact_access_for_canonical(
+    canonical: &Path,
+    home: Option<&Path>,
+    extra_attachments_dir: Option<&Path>,
+) -> Option<ResolvedFileAccess> {
+    for root in managed_attachment_roots(home, extra_attachments_dir) {
+        if let Ok(canon_root) = crate::platform::canonicalize_clean_async(&root).await
+            && canonical.starts_with(&canon_root)
+        {
+            return Some(ResolvedFileAccess::standard(canonical.to_path_buf()));
+        }
+    }
+
+    let is_secret_or_git = is_any_git_component(canonical)
+        || canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                orbit_store::temp_refs::is_sensitive_secret_filename(&name.to_ascii_lowercase())
+            });
+    if is_secret_or_git {
+        return None;
+    }
+
+    for root in managed_agent_artifact_roots(home) {
+        if let Ok(canon_root) = crate::platform::canonicalize_clean_async(&root).await
+            && canonical.starts_with(&canon_root)
+        {
+            return Some(ResolvedFileAccess::standard(canonical.to_path_buf()));
+        }
+    }
+
+    let orbit_homes = resolve_orbit_home_candidates(home, extra_attachments_dir);
+    let orbit_home_refs: Vec<&Path> = orbit_homes.iter().map(PathBuf::as_path).collect();
+    if orbit_store::temp_refs::is_safe_account_slot_artifact_path_with(
+        canonical,
+        &orbit_home_refs,
+        cfg!(windows),
+    ) {
+        return Some(ResolvedFileAccess::referenced_file(canonical.to_path_buf()));
+    }
+
+    None
+}
+
 /// Resolve a path that points directly into an explicitly allowed read-only agent artifact/log
-/// root (such as `$ORBIT_HOME/attachments`, Antigravity brain task logs, or Claude Code task
-/// outputs) even when `cwd` is `"~"` or outside that root.
+/// root (such as `$ORBIT_HOME/attachments`, default or account-slot Antigravity `brain/`, or
+/// Claude Code `projects/` / `plans/` outputs) even when `cwd` is `"~"` or outside that root.
 /// Managed worktrees are NOT included here; they are strictly scoped to the same Git repository as
-/// `cwd` in [`resolve_contained_file_path_with_roots`].
+/// `cwd` in [`resolve_contained_file_access_with_roots`].
 async fn resolve_managed_artifact_file_if_allowed(
     trimmed: &str,
     allow_managed_artifacts: bool,
+    home: Option<&Path>,
     extra_attachments_dir: Option<&Path>,
-) -> Option<PathBuf> {
+) -> Option<ResolvedFileAccess> {
     if !allow_managed_artifacts {
         return None;
     }
@@ -1109,7 +1082,7 @@ async fn resolve_managed_artifact_file_if_allowed(
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix(r"~\"))
     {
-        crate::platform::resolve_user_home_dir().map(|h| h.join(rest))?
+        home?.join(rest)
     } else {
         let p = Path::new(trimmed);
         if !p.is_absolute() {
@@ -1121,14 +1094,16 @@ async fn resolve_managed_artifact_file_if_allowed(
     let canonical = crate::platform::canonicalize_clean_async(&candidate)
         .await
         .ok()?;
-    for root in managed_artifact_roots(extra_attachments_dir) {
-        if let Ok(canon_root) = crate::platform::canonicalize_clean_async(&root).await
-            && canonical.starts_with(&canon_root)
-        {
-            return Some(canonical);
+    let access =
+        resolve_managed_artifact_access_for_canonical(&canonical, home, extra_attachments_dir)
+            .await?;
+    if access.require_current_user_owner {
+        let lmeta = tokio::fs::symlink_metadata(&candidate).await.ok()?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return None;
         }
     }
-    None
+    Some(access)
 }
 
 async fn resolve_registered_root_file_if_allowed(
@@ -1136,6 +1111,7 @@ async fn resolve_registered_root_file_if_allowed(
     allow_managed_artifacts: bool,
     extra_allowed_roots: &[PathBuf],
     home: Option<&Path>,
+    extra_attachments_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     if !allow_managed_artifacts || extra_allowed_roots.is_empty() {
         return None;
@@ -1161,23 +1137,19 @@ async fn resolve_registered_root_file_if_allowed(
     let canonical = crate::platform::canonicalize_clean_async(&candidate)
         .await
         .ok()?;
-    if is_sensitive_read_only_path(&canonical, home) {
+    if is_sensitive_read_only_path(&canonical, home, extra_attachments_dir) {
         return None;
     }
     let canon_home =
         home.map(|h| crate::platform::canonicalize_clean(h).unwrap_or_else(|_| h.to_path_buf()));
-    let orbit_home = std::env::var_os("ORBIT_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| home.map(|h| h.join(".orbit")))
-        .map(|oh| crate::platform::canonicalize_clean(&oh).unwrap_or(oh));
+    let orbit_homes = resolve_orbit_home_candidates(home, extra_attachments_dir);
     for root in extra_allowed_roots {
         let Ok(canon_root) = crate::platform::canonicalize_clean_async(root).await else {
             continue;
         };
         if crate::platform::is_filesystem_root_path(&canon_root)
             || canon_home.as_ref().is_some_and(|ch| canon_root == *ch)
-            || orbit_home.as_ref().is_some_and(|oh| canon_root == *oh)
+            || orbit_homes.contains(&canon_root)
         {
             continue;
         }
@@ -1207,7 +1179,7 @@ pub struct WorkspaceFileReadScope<'a> {
 
 fn is_any_git_component(path: &Path) -> bool {
     path.components().any(|c| match c {
-        Component::Normal(part) => part == ".git",
+        Component::Normal(part) => part.to_string_lossy().eq_ignore_ascii_case(".git"),
         _ => false,
     })
 }
@@ -1217,6 +1189,7 @@ async fn resolve_allowed_temp_file_if_authorized(
     allow_managed_artifacts: bool,
     extra_allowed_temp_files: &[PathBuf],
     home: Option<&Path>,
+    extra_attachments_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     if !allow_managed_artifacts || extra_allowed_temp_files.is_empty() {
         return None;
@@ -1239,7 +1212,9 @@ async fn resolve_allowed_temp_file_if_authorized(
     if !orbit_store::temp_refs::is_path_strictly_inside_system_temp(&canonical) {
         return None;
     }
-    if is_sensitive_read_only_path(&canonical, home) || is_any_git_component(&canonical) {
+    if is_sensitive_read_only_path(&canonical, home, extra_attachments_dir)
+        || is_any_git_component(&canonical)
+    {
         return None;
     }
     let lmeta_canon = tokio::fs::symlink_metadata(&canonical).await.ok()?;
@@ -1261,6 +1236,7 @@ async fn resolve_allowed_referenced_file_if_authorized(
     allow_managed_artifacts: bool,
     allowed_files: &[PathBuf],
     home: Option<&Path>,
+    extra_attachments_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     if !allow_managed_artifacts || allowed_files.is_empty() {
         return None;
@@ -1290,7 +1266,9 @@ async fn resolve_allowed_referenced_file_if_authorized(
     let canonical = crate::platform::canonicalize_clean_async(&candidate)
         .await
         .ok()?;
-    if is_sensitive_read_only_path(&canonical, home) || is_any_git_component(&canonical) {
+    if is_sensitive_read_only_path(&canonical, home, extra_attachments_dir)
+        || is_any_git_component(&canonical)
+    {
         return None;
     }
     let lmeta_canon = tokio::fs::symlink_metadata(&canonical).await.ok()?;
@@ -1350,6 +1328,7 @@ async fn resolve_extra_file_access(
         allow_managed_artifacts,
         scope.extra_allowed_roots,
         home,
+        scope.extra_attachments_dir,
     )
     .await
     {
@@ -1360,6 +1339,7 @@ async fn resolve_extra_file_access(
         allow_managed_artifacts,
         scope.extra_allowed_temp_files,
         home,
+        scope.extra_attachments_dir,
     )
     .await
     {
@@ -1370,6 +1350,7 @@ async fn resolve_extra_file_access(
         allow_managed_artifacts,
         scope.extra_allowed_referenced_files,
         home,
+        scope.extra_attachments_dir,
     )
     .await
     {
@@ -1380,6 +1361,7 @@ async fn resolve_extra_file_access(
         allow_managed_artifacts,
         scope.extra_allowed_media_files,
         home,
+        scope.extra_attachments_dir,
     )
     .await
     {
@@ -1454,17 +1436,18 @@ async fn resolve_contained_file_access_with_roots(
         return Err("File path cannot be empty".to_string());
     }
 
-    if let Some(artifact_path) = resolve_managed_artifact_file_if_allowed(
+    let home = crate::platform::resolve_user_home_dir();
+    if let Some(artifact_access) = resolve_managed_artifact_file_if_allowed(
         trimmed,
         allow_managed_artifacts,
+        home.as_deref(),
         scope.extra_attachments_dir,
     )
     .await
     {
-        return Ok(ResolvedFileAccess::standard(artifact_path));
+        return Ok(artifact_access);
     }
 
-    let home = crate::platform::resolve_user_home_dir();
     let canonical_cwd = match crate::platform::canonicalize_clean_async(cwd).await {
         Ok(c) => c,
         Err(e) => {
@@ -1520,14 +1503,32 @@ async fn resolve_contained_file_access_with_roots(
     }
 
     if allow_managed_artifacts {
-        for root in managed_artifact_roots(scope.extra_attachments_dir) {
-            if let Ok(canon_root) = crate::platform::canonicalize_clean_async(&root).await
-                && canonical.starts_with(&canon_root)
-            {
-                return Ok(ResolvedFileAccess::standard(canonical));
+        if let Some(artifact_access) = resolve_managed_artifact_access_for_canonical(
+            &canonical,
+            home.as_deref(),
+            scope.extra_attachments_dir,
+        )
+        .await
+        {
+            let leaf_ok = if artifact_access.require_current_user_owner {
+                tokio::fs::symlink_metadata(&candidate)
+                    .await
+                    .ok()
+                    .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+            } else {
+                true
+            };
+            if leaf_ok {
+                return Ok(artifact_access);
             }
         }
-        if is_same_repo_worktree_file(&canonical_cwd, &canonical, worktree_roots, home.as_deref()) {
+        if is_same_repo_worktree_file(
+            &canonical_cwd,
+            &canonical,
+            worktree_roots,
+            home.as_deref(),
+            scope.extra_attachments_dir,
+        ) {
             return Ok(ResolvedFileAccess::standard(canonical));
         }
         if let Some(extra) =
@@ -5608,6 +5609,250 @@ mod tests {
                     .await
                     .is_err(),
                 "symlink to referenced media must be rejected"
+            );
+        }
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn account_slot_brain_and_claude_artifacts_preview_while_slot_credentials_and_symlinks_stay_denied()
+     {
+        let root =
+            std::env::temp_dir().join(format!("orbit_slot_media_test_{}", uuid::Uuid::new_v4()));
+        let ws = root.join("workspace");
+        let orbit_home = root.join("custom_orbit_home");
+        let attachments_dir = orbit_home.join("attachments");
+        let agy_slot = orbit_home
+            .join("account_slots")
+            .join("antigravity")
+            .join("slot_3");
+        let agy_scratch = agy_slot
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("614c1ee9-3223-4589-aac8-32da9671de5f")
+            .join("scratch")
+            .join("live_case_01a282bb");
+        let agy_cache = agy_slot
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("cache");
+        let claude_slot = orbit_home
+            .join("account_slots")
+            .join("claude_code")
+            .join("slot_1");
+        let claude_projects = claude_slot.join("projects").join("demo");
+        let claude_plans = claude_slot.join("plans");
+        let codex_slot = orbit_home
+            .join("account_slots")
+            .join("codex")
+            .join("slot_1");
+
+        for dir in [
+            &ws,
+            &attachments_dir,
+            &agy_scratch,
+            &agy_cache,
+            &claude_projects,
+            &claude_plans,
+            &codex_slot,
+        ] {
+            tokio::fs::create_dir_all(dir).await.expect("mkdir");
+        }
+
+        let jpeg_bytes = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        let diff_jpg = agy_scratch.join("diff_raw_vs_v35_smooth.jpg");
+        tokio::fs::write(&diff_jpg, jpeg_bytes)
+            .await
+            .expect("write slot brain jpeg");
+
+        let claude_img = claude_projects.join("diagram.jpg");
+        tokio::fs::write(&claude_img, jpeg_bytes)
+            .await
+            .expect("write claude slot project jpeg");
+
+        let claude_plan = claude_plans.join("migration.md");
+        tokio::fs::write(&claude_plan, "# Slot Plan\n")
+            .await
+            .expect("write claude slot plan");
+
+        // Secret / credential files in the same account slots MUST remain strictly blocked.
+        let agy_token = agy_cache.join("antigravity-oauth-token-unified");
+        tokio::fs::write(&agy_token, jpeg_bytes)
+            .await
+            .expect("write fake oauth token");
+        let agy_adc = agy_slot.join("adc.json");
+        tokio::fs::write(&agy_adc, "{\"client_secret\":\"nope\"}")
+            .await
+            .expect("write adc");
+        let agy_env_in_brain = agy_scratch.join(".env");
+        tokio::fs::write(&agy_env_in_brain, "API_KEY=secret\n")
+            .await
+            .expect("write .env in brain");
+        let claude_creds = claude_slot.join(".credentials.json");
+        tokio::fs::write(&claude_creds, "{\"token\":\"nope\"}")
+            .await
+            .expect("write claude creds");
+        let codex_auth = codex_slot.join("auth.json");
+        tokio::fs::write(&codex_auth, "{\"token\":\"nope\"}")
+            .await
+            .expect("write codex auth");
+        let pairing_secret = orbit_home.join("pairing-secret");
+        tokio::fs::write(&pairing_secret, "secret")
+            .await
+            .expect("write pairing-secret");
+
+        // Scope uses `extra_attachments_dir` (simulating `--home <orbit_home>` without env var).
+        let scope = WorkspaceFileReadScope {
+            extra_attachments_dir: Some(&attachments_dir),
+            ..Default::default()
+        };
+
+        // 1. Exact Antigravity account-slot brain scratch image works in BOTH media & side-panel readers
+        let desc = authorize_media_file_with_scope(&ws, &diff_jpg.to_string_lossy(), scope)
+            .await
+            .expect("Antigravity slot brain image must authorize for preview");
+        assert_eq!(desc.mime_type, "image/jpeg");
+
+        let side_panel = read_workspace_file_chunk_with_scope(
+            &ws,
+            &diff_jpg.to_string_lossy(),
+            None,
+            None,
+            None,
+            scope,
+        )
+        .await
+        .expect("Antigravity slot brain image must open in side panel");
+        assert_eq!(side_panel.content_kind, "image");
+        assert!(!side_panel.writable);
+
+        // 2. Claude Code slot project image & plan file also succeed read-only
+        let claude_desc =
+            authorize_media_file_with_scope(&ws, &claude_img.to_string_lossy(), scope)
+                .await
+                .expect("Claude slot project image must authorize");
+        assert_eq!(claude_desc.mime_type, "image/jpeg");
+        let plan_view = read_workspace_file_chunk_with_scope(
+            &ws,
+            &claude_plan.to_string_lossy(),
+            None,
+            None,
+            None,
+            scope,
+        )
+        .await
+        .expect("Claude slot plan must read");
+        assert_eq!(plan_view.content, "# Slot Plan\n");
+        assert!(!plan_view.writable);
+
+        // 3. Even if explicitly listed in `extra_allowed_media_files` / `extra_allowed_referenced_files`,
+        // ALL slot credentials, OAuth caches, `.env` inside brain, and `$ORBIT_HOME` secrets stay denied.
+        let hostile_canon: Vec<PathBuf> = [
+            &agy_token,
+            &agy_adc,
+            &agy_env_in_brain,
+            &claude_creds,
+            &codex_auth,
+            &pairing_secret,
+        ]
+        .into_iter()
+        .map(|p| crate::platform::canonicalize_clean(p).expect("canon"))
+        .collect();
+        let hostile_scope = WorkspaceFileReadScope {
+            extra_attachments_dir: Some(&attachments_dir),
+            extra_allowed_referenced_files: &hostile_canon,
+            extra_allowed_media_files: &hostile_canon,
+            ..Default::default()
+        };
+        for denied in [
+            &agy_token,
+            &agy_adc,
+            &agy_env_in_brain,
+            &claude_creds,
+            &codex_auth,
+            &pairing_secret,
+        ] {
+            assert!(
+                authorize_media_file_with_scope(&ws, &denied.to_string_lossy(), hostile_scope)
+                    .await
+                    .is_err(),
+                "slot credential {} must remain denied for media stream",
+                denied.display()
+            );
+            assert!(
+                read_workspace_file_chunk_with_scope(
+                    &ws,
+                    &denied.to_string_lossy(),
+                    None,
+                    None,
+                    None,
+                    hostile_scope,
+                )
+                .await
+                .is_err(),
+                "slot credential {} must remain denied for workspace read",
+                denied.display()
+            );
+        }
+
+        // 4. Symlinks inside slot `brain/` (both escaping to OAuth cache AND leaf symlinks inside
+        // brain) and uppercase `.GIT` internals MUST remain strictly denied.
+        let upper_git = agy_scratch.join(".GIT");
+        tokio::fs::create_dir_all(&upper_git)
+            .await
+            .expect("mkdir .GIT");
+        let upper_git_cfg = upper_git.join("config");
+        tokio::fs::write(&upper_git_cfg, "[core]\n")
+            .await
+            .expect("write .GIT/config");
+        assert!(
+            read_workspace_file_chunk_with_scope(
+                &ws,
+                &upper_git_cfg.to_string_lossy(),
+                None,
+                None,
+                None,
+                hostile_scope,
+            )
+            .await
+            .is_err(),
+            "uppercase .GIT/config inside slot brain must be denied"
+        );
+
+        #[cfg(unix)]
+        {
+            let escape_link = agy_scratch.join("escape_token.jpg");
+            std::os::unix::fs::symlink(&agy_token, &escape_link).expect("create escape symlink");
+            assert!(
+                authorize_media_file_with_scope(&ws, &escape_link.to_string_lossy(), hostile_scope)
+                    .await
+                    .is_err(),
+                "symlink from slot brain to OAuth cache must be strictly denied"
+            );
+            assert!(
+                read_workspace_file_chunk_with_scope(
+                    &ws,
+                    &escape_link.to_string_lossy(),
+                    None,
+                    None,
+                    None,
+                    hostile_scope,
+                )
+                .await
+                .is_err(),
+                "symlink from slot brain to OAuth cache must fail workspace read"
+            );
+
+            let internal_link = agy_scratch.join("alias_diff.jpg");
+            std::os::unix::fs::symlink(&diff_jpg, &internal_link)
+                .expect("create internal leaf symlink");
+            assert!(
+                authorize_media_file_with_scope(&ws, &internal_link.to_string_lossy(), scope)
+                    .await
+                    .is_err(),
+                "leaf symlink inside slot brain must be strictly denied"
             );
         }
 

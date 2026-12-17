@@ -22,7 +22,245 @@ pub use crate::permission_rules::canonicalize_clean;
 
 const MAX_CANDIDATE_EVENT_ROWS: i64 = 256;
 const MAX_CANDIDATE_SIDE_QUESTION_ROWS: i64 = 128;
+const MAX_CANDIDATE_ARTIFACT_ROWS: i64 = 128;
 const MAX_EXTRACTED_TEXT_REFS: usize = 256;
+
+/// Return `true` when `lower_name` (already ASCII-lowercased filename) matches a known secret,
+/// credential, private key, or non-template `.env` file.
+#[must_use]
+pub fn is_sensitive_secret_filename(lower_name: &str) -> bool {
+    if matches!(
+        lower_name,
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "authorized_keys"
+            | "host-keypair.json"
+            | "mcp-token"
+            | "pairing-secret"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "credentials.json"
+            | ".envrc"
+    ) {
+        return true;
+    }
+    if lower_name == ".env" || lower_name.starts_with(".env.") {
+        let is_template = matches!(
+            lower_name,
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+        );
+        if !is_template {
+            return true;
+        }
+    }
+    lower_name.ends_with(".pem")
+        || lower_name.ends_with(".key")
+        || lower_name.ends_with(".p12")
+        || lower_name.ends_with(".pfx")
+        || lower_name.ends_with(".p8")
+        || lower_name.ends_with(".jks")
+}
+
+/// Normalize a path into a prefix-comparison key: strips Windows `\\?\` / `\\?\UNC\` verbatim
+/// prefixes, unifies `\` -> `/`, trims trailing separators, and lowercases when
+/// `case_insensitive` (Windows NTFS semantics) so `\\?\C:\Users\Alice` == `c:/users/alice`.
+#[must_use]
+pub fn sensitive_path_key(path: &Path, case_insensitive: bool) -> String {
+    let raw = path.to_string_lossy();
+    let stripped: std::borrow::Cow<'_, str> = if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix("//?/UNC/"))
+    {
+        std::borrow::Cow::Owned(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        raw
+    };
+    let mut key = stripped.replace('\\', "/");
+    while key.len() > 1 && key.ends_with('/') && !key.ends_with(":/") {
+        key.pop();
+    }
+    if case_insensitive {
+        key = key.to_lowercase();
+    }
+    key
+}
+
+/// Component-aware prefix test on normalized keys (`/a/b` contains `/a/b/c`, not `/a/bc`).
+#[must_use]
+pub fn sensitive_key_has_prefix(path_key: &str, prefix_key: &str) -> bool {
+    if prefix_key.is_empty() {
+        return false;
+    }
+    path_key == prefix_key
+        || (path_key.starts_with(prefix_key)
+            && (prefix_key.ends_with('/')
+                || path_key.as_bytes().get(prefix_key.len()) == Some(&b'/')))
+}
+
+fn is_valid_account_slot_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Return `true` iff `rel_key` (normalized `/` path strictly relative to an `$ORBIT_HOME` root,
+/// already lowercased on case-insensitive platforms via [`sensitive_path_key`]) points strictly
+/// inside an isolated provider account slot's non-credential artifact/brain/plan directory (the
+/// exact mirror of default `~/.gemini/antigravity-cli/brain`, `~/.claude/projects`, and
+/// `~/.claude/plans`), never matching OAuth token caches, `auth.json`, `adc.json`,
+/// `.credentials.json`, `.git`, or any sensitive secret filename.
+#[must_use]
+pub(crate) fn is_safe_account_slot_artifact_relative_key(rel_key: &str) -> bool {
+    let parts: Vec<&str> = rel_key.split('/').collect();
+    if parts.len() < 5 || parts[0] != "account_slots" {
+        return false;
+    }
+    let provider = parts[1];
+    let slot_id = parts[2];
+    if !is_valid_account_slot_segment(slot_id) {
+        return false;
+    }
+    let tail: &[&str] = match provider {
+        "antigravity"
+            if parts.len() >= 7
+                && parts[3] == ".gemini"
+                && parts[4] == "antigravity-cli"
+                && parts[5] == "brain" =>
+        {
+            &parts[6..]
+        }
+        "claude_code" if parts.len() >= 5 && matches!(parts[3], "projects" | "plans") => {
+            &parts[4..]
+        }
+        "claude_code"
+            if parts.len() >= 6
+                && parts[3] == ".claude"
+                && matches!(parts[4], "projects" | "plans") =>
+        {
+            &parts[5..]
+        }
+        _ => return false,
+    };
+    if tail.is_empty()
+        || tail.iter().any(|seg| {
+            seg.is_empty() || *seg == "." || *seg == ".." || seg.eq_ignore_ascii_case(".git")
+        })
+    {
+        return false;
+    }
+    let file_name = tail[tail.len() - 1];
+    !is_sensitive_secret_filename(&file_name.to_ascii_lowercase())
+}
+
+/// Return `true` iff `canonical` points strictly inside a non-credential isolated account-slot
+/// artifact subdirectory under any candidate `orbit_homes` root, excluding `.git` and sensitive
+/// secret filenames.
+#[must_use]
+pub fn is_safe_account_slot_artifact_path_with(
+    canonical: &Path,
+    orbit_homes: &[&Path],
+    case_insensitive: bool,
+) -> bool {
+    let target_key = sensitive_path_key(canonical, case_insensitive);
+    for oh in orbit_homes {
+        let oh_key = sensitive_path_key(oh, case_insensitive);
+        let base = oh_key.trim_end_matches('/');
+        if base.is_empty() || !sensitive_key_has_prefix(&target_key, base) {
+            continue;
+        }
+        if let Some(rel) = target_key
+            .strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix('/'))
+            && is_safe_account_slot_artifact_relative_key(rel)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure SSOT sensitive-path policy shared by `orbit-daemon` and `orbit-client-core`: blocks
+/// read-only access outside the active workspace to OS/cloud/Orbit credential stores, `.env`
+/// secrets, and private keys, while permitting files strictly inside `$ORBIT_HOME/worktrees`,
+/// `$ORBIT_HOME/attachments`, or an isolated account slot's non-credential artifact/brain/plan
+/// subdirectory (never exposing slot OAuth tokens, caches, `auth.json`, `adc.json`, or
+/// `.credentials.json`).
+#[must_use]
+pub fn is_sensitive_read_only_path_with(
+    canonical: &Path,
+    home: Option<&Path>,
+    orbit_homes: &[&Path],
+    case_insensitive: bool,
+) -> bool {
+    let norm = sensitive_path_key(canonical, true);
+    if norm == "/etc/shadow" || norm == "/etc/sudoers" {
+        return true;
+    }
+    let target_key = sensitive_path_key(canonical, case_insensitive);
+    if let Some(h) = home {
+        let home_key = sensitive_path_key(h, case_insensitive);
+        for rel in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".config/gh",
+            ".config/gcloud",
+            ".config/op",
+            ".azure",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            ".docker/config.json",
+        ] {
+            let rel_key = if case_insensitive {
+                rel.to_lowercase()
+            } else {
+                rel.to_string()
+            };
+            let blocked = format!("{}/{rel_key}", home_key.trim_end_matches('/'));
+            if sensitive_key_has_prefix(&target_key, &blocked) {
+                return true;
+            }
+        }
+    }
+    for oh in orbit_homes {
+        let oh_key = sensitive_path_key(oh, case_insensitive);
+        if sensitive_key_has_prefix(&target_key, &oh_key) {
+            let base = oh_key.trim_end_matches('/');
+            let wt = format!("{base}/worktrees");
+            let att = format!("{base}/attachments");
+            let in_safe_slot_artifact = target_key
+                .strip_prefix(base)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(is_safe_account_slot_artifact_relative_key);
+            let in_safe_orbit_subdir = sensitive_key_has_prefix(&target_key, &wt)
+                || sensitive_key_has_prefix(&target_key, &att)
+                || in_safe_slot_artifact;
+            if !in_safe_orbit_subdir {
+                return true;
+            }
+        }
+    }
+    let file_name = target_key.rsplit('/').next().unwrap_or_default();
+    !file_name.is_empty() && is_sensitive_secret_filename(&file_name.to_ascii_lowercase())
+}
 
 /// Controls which timeline surfaces may authorize an agent-referenced file outside the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -662,7 +900,7 @@ fn timeline_payload_matches_with_precomputed(
             plan_approval,
             ..
         } => {
-            tool_call_detail_references_temp_file(
+            if tool_call_detail_references_temp_file(
                 detail,
                 canonical_target,
                 target_file_name,
@@ -678,17 +916,67 @@ fn timeline_payload_matches_with_precomputed(
                         target_aliases,
                     )
                 })
+            {
+                return true;
+            }
+            if mode == FileReferenceMatchMode::StructuredAndMediaLinks
+                && let Some(plan) = plan_approval.as_ref()
+            {
+                if extract_markdown_and_uri_file_refs(&plan.plan_markdown)
+                    .into_iter()
+                    .any(|r| {
+                        referenced_path_matches_target(
+                            &r,
+                            canonical_target,
+                            target_file_name,
+                            target_aliases,
+                        )
+                    })
+                {
+                    return true;
+                }
+                if plan.summary.as_deref().is_some_and(|summary| {
+                    extract_markdown_and_uri_file_refs(summary)
+                        .into_iter()
+                        .any(|r| {
+                            referenced_path_matches_target(
+                                &r,
+                                canonical_target,
+                                target_file_name,
+                                target_aliases,
+                            )
+                        })
+                }) {
+                    return true;
+                }
+            }
+            false
         }
-        TimelinePayload::UserPrompt { badges, .. } => badges.iter().any(|badge| {
-            badge.path.as_deref().is_some_and(|p| {
-                referenced_path_matches_target(
-                    p,
-                    canonical_target,
-                    target_file_name,
-                    target_aliases,
-                )
-            })
-        }),
+        TimelinePayload::UserPrompt { text, badges, .. } => {
+            if badges.iter().any(|badge| {
+                badge.path.as_deref().is_some_and(|p| {
+                    referenced_path_matches_target(
+                        p,
+                        canonical_target,
+                        target_file_name,
+                        target_aliases,
+                    )
+                })
+            }) {
+                return true;
+            }
+            mode == FileReferenceMatchMode::StructuredAndMediaLinks
+                && extract_markdown_and_uri_file_refs(text)
+                    .into_iter()
+                    .any(|r| {
+                        referenced_path_matches_target(
+                            &r,
+                            canonical_target,
+                            target_file_name,
+                            target_aliases,
+                        )
+                    })
+        }
         TimelinePayload::AssistantMessage { text, .. }
         | TimelinePayload::AgentMessage { text, .. } => match mode {
             FileReferenceMatchMode::StructuredOnly => false,
@@ -852,18 +1140,47 @@ impl TempFileMatcher {
                 plan_approval,
                 ..
             } => {
-                self.matches_detail_fast(detail, fallback_candidates)
+                if self.matches_detail_fast(detail, fallback_candidates)
                     || plan_approval
                         .as_ref()
                         .and_then(|p| p.plan_file_path.as_deref())
                         .is_some_and(|p| self.matches_raw_fast(p, fallback_candidates))
+                {
+                    return true;
+                }
+                if mode == FileReferenceMatchMode::StructuredAndMediaLinks
+                    && let Some(plan) = plan_approval.as_ref()
+                {
+                    if extract_markdown_and_uri_file_refs(&plan.plan_markdown)
+                        .into_iter()
+                        .any(|r| self.matches_raw_fast(&r, fallback_candidates))
+                    {
+                        return true;
+                    }
+                    if plan.summary.as_deref().is_some_and(|summary| {
+                        extract_markdown_and_uri_file_refs(summary)
+                            .into_iter()
+                            .any(|r| self.matches_raw_fast(&r, fallback_candidates))
+                    }) {
+                        return true;
+                    }
+                }
+                false
             }
-            TimelinePayload::UserPrompt { badges, .. } => badges.iter().any(|badge| {
-                badge
-                    .path
-                    .as_deref()
-                    .is_some_and(|p| self.matches_raw_fast(p, fallback_candidates))
-            }),
+            TimelinePayload::UserPrompt { text, badges, .. } => {
+                if badges.iter().any(|badge| {
+                    badge
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| self.matches_raw_fast(p, fallback_candidates))
+                }) {
+                    return true;
+                }
+                mode == FileReferenceMatchMode::StructuredAndMediaLinks
+                    && extract_markdown_and_uri_file_refs(text)
+                        .into_iter()
+                        .any(|r| self.matches_raw_fast(&r, fallback_candidates))
+            }
             TimelinePayload::AssistantMessage { text, .. }
             | TimelinePayload::AgentMessage { text, .. } => match mode {
                 FileReferenceMatchMode::StructuredOnly => false,
@@ -955,7 +1272,29 @@ fn percent_encode_uri_filename(text: &str, uppercase_hex: bool) -> String {
     out
 }
 
-/// Build up to 3 filename search needles for SQLite `instr()`:
+/// Build up to 3 raw filename search needles for SQLite `instr()` on non-JSON Markdown columns
+/// (`side_question_entries.answer`, `artifact_revisions.content`).
+fn build_raw_filename_search_needles(file_name_str: &str) -> Option<[String; 3]> {
+    if file_name_str.is_empty() {
+        return None;
+    }
+    let primary = file_name_str.to_string();
+    let pct_upper = percent_encode_uri_filename(file_name_str, true);
+    let needle2 = if !pct_upper.is_empty() && pct_upper != primary {
+        pct_upper
+    } else {
+        String::new()
+    };
+    let pct_lower = percent_encode_uri_filename(file_name_str, false);
+    let needle3 = if !pct_lower.is_empty() && pct_lower != primary && pct_lower != needle2 {
+        pct_lower
+    } else {
+        String::new()
+    };
+    Some([primary, needle2, needle3])
+}
+
+/// Build up to 3 filename search needles for SQLite `instr()` on JSON columns (`payload_json`):
 /// 1. Raw JSON-escaped filename (always non-empty),
 /// 2. Uppercase percent-encoded URI form (only when different from needle 1, else `""`),
 /// 3. Lowercase percent-encoded URI form (only when different from needles 1 & 2, else `""`).
@@ -1118,11 +1457,12 @@ impl OrbitStore {
         }
 
         // Pass 2 (`StructuredAndMediaLinks` only): explicit Markdown/HTML links and `file://` URIs
-        // in agent replies and `/btw` answers (caller still enforces 4 KiB magic-byte media sniff).
+        // in agent replies, plan approvals, user prompts, `/btw` answers, and persisted artifacts
+        // (caller still enforces 4 KiB magic-byte media sniffing + sensitive-path denylist).
         let mut msg_stmt = conn.prepare(
             "SELECT payload_json
              FROM timeline_events
-             WHERE (event_type IS NULL OR event_type IN ('assistant_message', 'agent_message'))
+             WHERE (event_type IS NULL OR event_type IN ('assistant_message', 'agent_message', 'permission_request', 'user_prompt'))
                AND (
                  instr(payload_json, ?1) > 0
                  OR (?2 != '' AND instr(payload_json, ?2) > 0)
@@ -1154,6 +1494,9 @@ impl OrbitStore {
         drop(msg_rows);
         drop(msg_stmt);
 
+        let [raw_n1, raw_n2, raw_n3] = build_raw_filename_search_needles(file_name_str)
+            .unwrap_or_else(|| [needle1.clone(), needle2.clone(), needle3.clone()]);
+
         let mut sq_ans_stmt = conn.prepare(
             "SELECT answer
              FROM side_question_entries
@@ -1164,14 +1507,48 @@ impl OrbitStore {
              LIMIT ?4",
         )?;
         let mut sq_ans_rows = sq_ans_stmt.query(params![
-            &needle1,
-            &needle2,
-            &needle3,
+            &raw_n1,
+            &raw_n2,
+            &raw_n3,
             MAX_CANDIDATE_SIDE_QUESTION_ROWS
         ])?;
         while let Some(row) = sq_ans_rows.next()? {
             let answer: String = row.get(0)?;
             if extract_markdown_and_uri_file_refs(&answer)
+                .into_iter()
+                .any(|r| {
+                    referenced_path_matches_target(
+                        &r,
+                        canonical_target,
+                        target_file_name,
+                        &target_aliases,
+                    )
+                })
+            {
+                return Ok(true);
+            }
+        }
+        drop(sq_ans_rows);
+        drop(sq_ans_stmt);
+
+        let mut art_stmt = conn.prepare(
+            "SELECT content
+             FROM artifact_revisions
+             WHERE instr(content, ?1) > 0
+                OR (?2 != '' AND instr(content, ?2) > 0)
+                OR (?3 != '' AND instr(content, ?3) > 0)
+             ORDER BY created_at DESC
+             LIMIT ?4",
+        )?;
+        let mut art_rows = art_stmt.query(params![
+            &raw_n1,
+            &raw_n2,
+            &raw_n3,
+            MAX_CANDIDATE_ARTIFACT_ROWS
+        ])?;
+        while let Some(row) = art_rows.next()? {
+            let content: String = row.get(0)?;
+            if extract_markdown_and_uri_file_refs(&content)
                 .into_iter()
                 .any(|r| {
                     referenced_path_matches_target(
@@ -1267,7 +1644,7 @@ impl OrbitStore {
             "SELECT payload_json
              FROM client_replica_events
              WHERE host_id = ?1
-               AND (event_type IS NULL OR event_type IN ('assistant_message', 'agent_message'))
+               AND (event_type IS NULL OR event_type IN ('assistant_message', 'agent_message', 'permission_request', 'user_prompt'))
                AND (
                  instr(payload_json, ?2) > 0
                  OR (?3 != '' AND instr(payload_json, ?3) > 0)
@@ -2101,6 +2478,190 @@ mod tests {
                 )
                 .expect("replica host isolation")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_slot_artifact_policy_allows_brain_projects_plans_and_blocks_all_credentials() {
+        let unix_home = Path::new("/home/ec2-user");
+        let unix_oh = Path::new("/home/ec2-user/.orbit");
+        let unix_homes = [unix_oh];
+
+        let allowed_unix = [
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/.gemini/antigravity-cli/brain/614c1ee9-3223-4589-aac8-32da9671de5f/scratch/live_case_01a282bb/diff_raw_vs_v35_smooth.jpg",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_1/.gemini/antigravity-cli/brain/conv-1/walkthrough.md",
+            "/home/ec2-user/.orbit/account_slots/claude_code/slot_1/projects/proj-a/session.jsonl",
+            "/home/ec2-user/.orbit/account_slots/claude_code/slot_2/plans/refactor.md",
+            "/home/ec2-user/.orbit/account_slots/claude_code/slot_2/.claude/projects/proj-a/out.png",
+            "/home/ec2-user/.orbit/account_slots/claude_code/slot_2/.claude/plans/plan.md",
+        ];
+        for raw in allowed_unix {
+            assert!(
+                is_safe_account_slot_artifact_path_with(Path::new(raw), &unix_homes, false),
+                "{raw} must be recognized as a safe account-slot artifact path"
+            );
+            assert!(
+                !is_sensitive_read_only_path_with(
+                    Path::new(raw),
+                    Some(unix_home),
+                    &unix_homes,
+                    false
+                ),
+                "{raw} must not be blocked as sensitive"
+            );
+        }
+
+        let blocked_unix = [
+            "/home/ec2-user/.orbit/accounts.json",
+            "/home/ec2-user/.orbit/pairing-secret",
+            "/home/ec2-user/.orbit/host-keypair.json",
+            "/home/ec2-user/.orbit/mcp-token",
+            "/home/ec2-user/.orbit/orbit.db",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/.gemini/antigravity-cli/cache/antigravity-oauth-token-unified",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/.gemini/antigravity-cli/antigravity-oauth-token",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/.gemini/antigravity-cli/settings.json",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/adc.json",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/gemini_api_key",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/gcloud/credentials.db",
+            "/home/ec2-user/.orbit/account_slots/claude_code/slot_1/.credentials.json",
+            "/home/ec2-user/.orbit/account_slots/claude_code/slot_1/.claude.json",
+            "/home/ec2-user/.orbit/account_slots/codex/slot_1/auth.json",
+            "/home/ec2-user/.orbit/account_slots/pi/slot_1/agent/auth.json",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/.gemini/antigravity-cli/brain",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/.gemini/antigravity-cli/brain/conv/.env",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/.gemini/antigravity-cli/brain/conv/credentials.json",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/.gemini/antigravity-cli/brain/conv/id_ed25519",
+            "/home/ec2-user/.orbit/account_slots/antigravity/slot_3/.gemini/antigravity-cli/brain/conv/.git/config",
+        ];
+        for raw in blocked_unix {
+            assert!(
+                !is_safe_account_slot_artifact_path_with(Path::new(raw), &unix_homes, false),
+                "{raw} must never match safe account-slot artifact allowlist"
+            );
+            assert!(
+                is_sensitive_read_only_path_with(
+                    Path::new(raw),
+                    Some(unix_home),
+                    &unix_homes,
+                    false
+                ),
+                "{raw} must stay blocked as sensitive"
+            );
+        }
+
+        // Windows verbatim + case-insensitive parity
+        let win_home = Path::new(r"C:\Users\Alice");
+        let win_oh = Path::new(r"C:\Users\Alice\.orbit");
+        let win_homes = [win_oh];
+        assert!(is_safe_account_slot_artifact_path_with(
+            Path::new(
+                r"\\?\c:\users\alice\.orbit\account_slots\antigravity\slot_3\.gemini\antigravity-cli\brain\conv\diff.jpg"
+            ),
+            &win_homes,
+            true
+        ));
+        assert!(is_sensitive_read_only_path_with(
+            Path::new(
+                r"\\?\C:\USERS\ALICE\.ORBIT\ACCOUNT_SLOTS\ANTIGRAVITY\SLOT_3\.GEMINI\ANTIGRAVITY-CLI\CACHE\antigravity-oauth-token-unified"
+            ),
+            Some(win_home),
+            &win_homes,
+            true
+        ));
+    }
+
+    #[test]
+    fn host_references_file_matches_artifact_plan_markdown_and_user_prompt_media_links() {
+        let dir = make_temp_dir();
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let ws_dir = dir.join("workspace");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+        seed_agent(&store, "ag_media_surfaces", &ws_dir);
+
+        let art_img = dir.join("artifact_chart.png");
+        let plan_img = dir.join("plan_preview.jpg");
+        let prompt_img = dir.join("user_linked.png");
+        for f in [&art_img, &plan_img, &prompt_img] {
+            std::fs::write(f, b"img").expect("write dummy");
+        }
+
+        // 1. Artifact revision embedding an outside image
+        store
+            .upsert_artifact(crate::artifacts::UpsertArtifactInput {
+                artifact_id: None,
+                workspace_id: "ws_ag_media_surfaces".into(),
+                agent_id: Some("ag_media_surfaces".into()),
+                title: "Visual Diff Report".into(),
+                kind: orbit_protocol::ArtifactKind::Markdown,
+                language: None,
+                mime_type: None,
+                resource_uri: None,
+                mcp_server_name: None,
+                content: format!("![Chart]({})", art_img.display()),
+                summary_note: None,
+            })
+            .expect("upsert artifact");
+
+        // 2. Plan approval markdown embedding an outside image
+        push_event(
+            &store,
+            "ag_media_surfaces",
+            TimelinePayload::PermissionRequest {
+                request_id: "perm_plan_media".into(),
+                title: "Review plan".into(),
+                detail: ToolCallDetail::Generic {
+                    tool_name: "ExitPlanMode".into(),
+                    arguments_json: "{}".into(),
+                },
+                allowed_decisions: vec!["allow".into()],
+                guardian_assessment: None,
+                plan_approval: Some(PlanApprovalPayload {
+                    plan_markdown: format!("# Plan\n\n![Preview]({})", plan_img.display()),
+                    plan_title: Some("Plan".into()),
+                    plan_file_path: None,
+                    summary: None,
+                    plan_file_backed: false,
+                    allowed_prompts: Vec::new(),
+                    source: None,
+                }),
+            },
+        );
+
+        // 3. UserPrompt text linking an RFC 8089 file:// image URI
+        let slash_prompt = prompt_img.to_string_lossy().replace('\\', "/");
+        let prompt_uri = if slash_prompt.starts_with('/') {
+            format!("file://{slash_prompt}")
+        } else {
+            format!("file:///{slash_prompt}")
+        };
+        push_event(
+            &store,
+            "ag_media_surfaces",
+            TimelinePayload::UserPrompt {
+                message_id: "u_media_1".into(),
+                text: format!("Please compare {prompt_uri}"),
+                badges: Vec::new(),
+            },
+        );
+
+        for f in [&art_img, &plan_img, &prompt_img] {
+            let canon = validate_referenced_file_candidate(&f.to_string_lossy()).expect("canon");
+            assert!(
+                !store
+                    .host_references_file(&canon, FileReferenceMatchMode::StructuredOnly)
+                    .expect("structured only"),
+                "{} must NOT match StructuredOnly",
+                f.display()
+            );
+            assert!(
+                store
+                    .host_references_file(&canon, FileReferenceMatchMode::StructuredAndMediaLinks)
+                    .expect("media links"),
+                "{} MUST match StructuredAndMediaLinks",
+                f.display()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

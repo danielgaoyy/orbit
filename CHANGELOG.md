@@ -10,6 +10,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.40] - 2026-12-17
+
+### Added
+- **Automatic Fleet Mesh Migration & Expansion Token Reuse**: when a Fleet Mesh changes or expands to include additional machines, `IssueMeshToken` reuses active peer tokens idempotently on unchanged or expanded allowlists (rotating strictly on shrink/TTL tighten), `MigrateMeshScope` + persistent pending migrations seamlessly move existing agents, workspaces, and schedules onto the latest active `mesh_id`, human prompts on master sessions adopt the active mesh scope, peer auth errors fail fast instead of masking behind SSH fallback, and `orbit-client-core` self-heals stale mesh token auth failures automatically ([#316](https://github.com/danielgaoyy/orbit/pull/316)).
+- **Host-Wide Global Account Switch Propagation & Goal Auto-Resume**: switching a provider's active default account (`SetDefaultAccountSlot`) or re-logging in externally via CLI (`agy login`, `codex login`, `claude auth login`) now propagates across all same-provider sessions on the host — immediately switching idle, errored, quota-blocked, and auto-paused `/goal` sessions (replaying blocked prompts and auto-resuming non-user-paused goals), deferring cleanly until turn settle for healthy running turns (or switching immediately if quota exhausts mid-turn), and silently aligning cold historical threads without bumping `updated_at` ([#316](https://github.com/danielgaoyy/orbit/pull/316)).
+
+### Fixed
+- **External Relogin Propagation, Stale Failover Candidates & Quota Pill Color**: route filesystem auth watcher updates through shared `handle_external_default_auth_change` so external CLI re-logins propagate even headless; clear stale `Exhausted`/`cooldown_until` on `"default"` and isolated slots when live quotas recover (`> 5%`); dynamically reconcile active `ConversationFailoverState` candidates and status on quota refreshes, logins, and slot deletions; derive `ComposerQuotaPill` color strictly from displayed remaining percentage so healthy balance (e.g. `78%`) is never painted danger red; and synthesize ready fallback candidates / host-default switch targets in `QuotaFailoverStrip` and `ComposerAccountPicker` ([#316](https://github.com/danielgaoyy/orbit/pull/316)).
+
+---
+
 ## [0.15.39] - 2026-12-16
 
 ### Added

@@ -2957,96 +2957,18 @@ fn resolve_local_git_common_dir(start: &Path, stop_root: Option<&Path>) -> Optio
     }
 }
 
-fn is_sensitive_local_secret_filename(lower_name: &str) -> bool {
-    if matches!(
-        lower_name,
-        "id_rsa"
-            | "id_ed25519"
-            | "id_ecdsa"
-            | "id_dsa"
-            | "authorized_keys"
-            | "host-keypair.json"
-            | "mcp-token"
-            | "pairing-secret"
-            | ".netrc"
-            | ".npmrc"
-            | ".pypirc"
-            | ".git-credentials"
-            | "secrets.json"
-            | "secrets.yaml"
-            | "secrets.yml"
-            | "credentials.json"
-            | ".envrc"
-    ) {
-        return true;
-    }
-    if lower_name == ".env" || lower_name.starts_with(".env.") {
-        let is_template = matches!(
-            lower_name,
-            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
-        );
-        if !is_template {
-            return true;
-        }
-    }
-    lower_name.ends_with(".pem")
-        || lower_name.ends_with(".key")
-        || lower_name.ends_with(".p12")
-        || lower_name.ends_with(".pfx")
-        || lower_name.ends_with(".p8")
-        || lower_name.ends_with(".jks")
-}
-
 pub(crate) fn is_sensitive_local_read_only_path(canonical: &Path) -> bool {
-    let norm = canonical
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    if norm == "/etc/shadow" || norm == "/etc/sudoers" {
-        return true;
-    }
-    let home = resolve_user_home();
-    if let Some(ref h) = home {
-        let canon_home = fs::canonicalize(h).unwrap_or_else(|_| h.clone());
-        for rel in [
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".kube",
-            ".config/gh",
-            ".config/gcloud",
-            ".config/op",
-            ".azure",
-            ".netrc",
-            ".npmrc",
-            ".pypirc",
-            ".git-credentials",
-            ".docker/config.json",
-        ] {
-            let blocked = canon_home.join(rel);
-            if canonical == blocked || canonical.starts_with(&blocked) {
-                return true;
-            }
-        }
-    }
-    if let Some(oh) = resolve_orbit_home_dir() {
-        let canon_oh = fs::canonicalize(&oh).unwrap_or(oh);
-        if canonical == canon_oh || canonical.starts_with(&canon_oh) {
-            let wt = canon_oh.join("worktrees");
-            let att = canon_oh.join("attachments");
-            let in_safe_orbit_subdir = canonical.starts_with(&wt) || canonical.starts_with(&att);
-            if !in_safe_orbit_subdir {
-                return true;
-            }
-        }
-    }
-    if let Some(name) = canonical.file_name().and_then(|s| s.to_str()) {
-        let lower_name = name.to_ascii_lowercase();
-        if is_sensitive_local_secret_filename(&lower_name) {
-            return true;
-        }
-    }
-    false
+    let canon_home =
+        resolve_user_home().map(|h| orbit_store::temp_refs::canonicalize_clean(&h).unwrap_or(h));
+    let canon_oh = resolve_orbit_home_dir()
+        .map(|oh| orbit_store::temp_refs::canonicalize_clean(&oh).unwrap_or(oh));
+    let orbit_homes: Vec<&Path> = canon_oh.as_deref().into_iter().collect();
+    orbit_store::temp_refs::is_sensitive_read_only_path_with(
+        canonical,
+        canon_home.as_deref(),
+        &orbit_homes,
+        cfg!(windows),
+    )
 }
 
 fn is_same_repo_local_worktree_file(
@@ -3274,7 +3196,7 @@ pub struct LocalFileReadScope<'a> {
 
 fn is_any_local_git_component(path: &Path) -> bool {
     path.components().any(|c| match c {
-        std::path::Component::Normal(part) => part == ".git",
+        std::path::Component::Normal(part) => part.to_string_lossy().eq_ignore_ascii_case(".git"),
         _ => false,
     })
 }
@@ -3517,32 +3439,70 @@ fn resolve_allowed_local_file_access_with_roots_and_scope(
         return Err("File path cannot be empty".into());
     }
 
-    let mut managed_artifact_roots: Vec<PathBuf> = Vec::new();
-    if let Some(att_root) = managed_attachment_root() {
-        managed_artifact_roots.push(att_root);
-    }
+    let attachment_root = managed_attachment_root();
+    let mut agent_artifact_roots: Vec<PathBuf> = Vec::new();
     if allow_agent_log_roots {
         if let Some(h) = resolve_user_home() {
-            managed_artifact_roots.push(h.join(".gemini").join("antigravity-cli").join("brain"));
-            managed_artifact_roots.push(h.join(".claude").join("projects"));
+            agent_artifact_roots.push(h.join(".gemini").join("antigravity-cli").join("brain"));
+            agent_artifact_roots.push(h.join(".gemini").join("antigravity").join("brain"));
+            agent_artifact_roots.push(h.join(".claude").join("projects"));
+            agent_artifact_roots.push(h.join(".claude").join("plans"));
         }
-        managed_artifact_roots.push(std::env::temp_dir().join("claude"));
+        agent_artifact_roots.push(std::env::temp_dir().join("claude"));
         let tmp_claude = PathBuf::from("/tmp/claude");
-        if !managed_artifact_roots.contains(&tmp_claude) {
-            managed_artifact_roots.push(tmp_claude);
+        if !agent_artifact_roots.contains(&tmp_claude) {
+            agent_artifact_roots.push(tmp_claude);
         }
     }
+    let canon_orbit_home = resolve_orbit_home_dir()
+        .map(|oh| orbit_store::temp_refs::canonicalize_clean(&oh).unwrap_or(oh));
 
-    let is_in_managed_root = |canon: &Path| -> bool {
-        managed_artifact_roots.iter().any(|root| {
+    let resolve_managed_access = |canon: &Path| -> Option<ResolvedLocalFileAccess> {
+        if let Some(ref att_root) = attachment_root
+            && fs::canonicalize(att_root)
+                .ok()
+                .is_some_and(|canon_root| canon.starts_with(&canon_root))
+        {
+            return Some(ResolvedLocalFileAccess::standard(canon.to_path_buf()));
+        }
+        if !allow_agent_log_roots {
+            return None;
+        }
+        let is_secret_or_git = is_any_local_git_component(canon)
+            || canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| {
+                    orbit_store::temp_refs::is_sensitive_secret_filename(&name.to_ascii_lowercase())
+                });
+        if is_secret_or_git {
+            return None;
+        }
+        if agent_artifact_roots.iter().any(|root| {
             fs::canonicalize(root)
                 .ok()
                 .is_some_and(|canon_root| canon.starts_with(&canon_root))
-        })
+        }) {
+            return Some(ResolvedLocalFileAccess::standard(canon.to_path_buf()));
+        }
+        let orbit_homes: Vec<&Path> = canon_orbit_home.as_deref().into_iter().collect();
+        if orbit_store::temp_refs::is_safe_account_slot_artifact_path_with(
+            canon,
+            &orbit_homes,
+            cfg!(windows),
+        ) {
+            return Some(ResolvedLocalFileAccess::referenced_file(
+                canon.to_path_buf(),
+            ));
+        }
+        None
     };
 
-    let artifact_direct = (|| -> Option<PathBuf> {
-        let cand = if let Some(rest) = trimmed.strip_prefix("~/") {
+    let artifact_direct = (|| -> Option<ResolvedLocalFileAccess> {
+        let cand = if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix(r"~\"))
+        {
             resolve_user_home()?.join(rest)
         } else {
             let p = Path::new(trimmed);
@@ -3552,11 +3512,18 @@ fn resolve_allowed_local_file_access_with_roots_and_scope(
             p.to_path_buf()
         };
         let canon_cand = fs::canonicalize(&cand).ok()?;
-        is_in_managed_root(&canon_cand).then_some(canon_cand)
+        let access = resolve_managed_access(&canon_cand)?;
+        if access.require_current_user_owner {
+            let lmeta = fs::symlink_metadata(&cand).ok()?;
+            if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+                return None;
+            }
+        }
+        Some(access)
     })();
 
-    if let Some(att_path) = artifact_direct {
-        return Ok(ResolvedLocalFileAccess::standard(att_path));
+    if let Some(att_access) = artifact_direct {
+        return Ok(att_access);
     }
 
     let Some(raw_cwd) = cwd else {
@@ -3632,11 +3599,22 @@ fn resolve_allowed_local_file_access_with_roots_and_scope(
         }
     };
     if canon.starts_with(&canonical_cwd)
-        || is_in_managed_root(&canon)
         || (allow_agent_log_roots
             && is_same_repo_local_worktree_file(&canonical_cwd, &canon, worktree_roots))
     {
         return Ok(ResolvedLocalFileAccess::standard(canon));
+    }
+    if let Some(managed_access) = resolve_managed_access(&canon) {
+        let leaf_ok = if managed_access.require_current_user_owner {
+            fs::symlink_metadata(&candidate)
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+        } else {
+            true
+        };
+        if leaf_ok {
+            return Ok(managed_access);
+        }
     }
     if let Some(mut extra) = resolve_local_extra_file_access(trimmed, allow_agent_log_roots, scope)
         && fs::canonicalize(&extra.canonical).ok().as_ref() == Some(&canon)
@@ -3654,7 +3632,7 @@ fn is_local_path_inside_git(canonical_cwd: &Path, canonical_target: &Path) -> bo
         return false;
     };
     rel.components().any(|c| match c {
-        std::path::Component::Normal(part) => part == ".git",
+        std::path::Component::Normal(part) => part.to_string_lossy().eq_ignore_ascii_case(".git"),
         _ => false,
     })
 }
@@ -5738,5 +5716,78 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_account_slot_policy_matches_daemon_and_blocks_slot_credentials() {
+        let Some(orbit_home) = resolve_orbit_home_dir() else {
+            return;
+        };
+        let canon_oh =
+            orbit_store::temp_refs::canonicalize_clean(&orbit_home).unwrap_or(orbit_home);
+        let safe_brain_img = canon_oh
+            .join("account_slots")
+            .join("antigravity")
+            .join("slot_3")
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("614c1ee9-3223-4589-aac8-32da9671de5f")
+            .join("scratch")
+            .join("diff_raw_vs_v35_smooth.jpg");
+        assert!(
+            !is_sensitive_local_read_only_path(&safe_brain_img),
+            "local policy must allow Antigravity account-slot brain media"
+        );
+
+        for blocked in [
+            canon_oh
+                .join("account_slots")
+                .join("antigravity")
+                .join("slot_3")
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("cache")
+                .join("antigravity-oauth-token-unified"),
+            canon_oh
+                .join("account_slots")
+                .join("antigravity")
+                .join("slot_3")
+                .join("adc.json"),
+            canon_oh
+                .join("account_slots")
+                .join("claude_code")
+                .join("slot_1")
+                .join(".credentials.json"),
+            canon_oh
+                .join("account_slots")
+                .join("codex")
+                .join("slot_1")
+                .join("auth.json"),
+            canon_oh
+                .join("account_slots")
+                .join("antigravity")
+                .join("slot_3")
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("brain")
+                .join("conv")
+                .join(".env"),
+        ] {
+            assert!(
+                is_sensitive_local_read_only_path(&blocked),
+                "local policy must block slot credential {}",
+                blocked.display()
+            );
+        }
+
+        // Verify uppercase `.GIT` component is blocked case-insensitively on all platforms
+        assert!(is_any_local_git_component(Path::new(
+            "/tmp/example/.GIT/config"
+        )));
+        assert!(is_local_path_inside_git(
+            Path::new("/tmp/repo"),
+            Path::new("/tmp/repo/.GIT/config")
+        ));
     }
 }

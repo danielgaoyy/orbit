@@ -363,9 +363,9 @@ async fn handle_single_request(
         let resolved = core
             .resolve_local_media_file_async(&ticket.host_id, &ticket.cwd, &ticket.path)
             .await;
-        return match resolved {
+        match resolved {
             Ok(local) => {
-                serve_local_file(
+                return serve_local_file(
                     stream,
                     method,
                     range_header,
@@ -376,10 +376,18 @@ async fn handle_single_request(
                     download_name.as_deref(),
                     keep_alive,
                 )
-                .await
+                .await;
             }
-            Err(err) => write_simple_status(stream, 404, "Not Found", &err, keep_alive).await,
-        };
+            Err(err) if core.connected_session_for_host(&ticket.host_id).is_none() => {
+                return write_simple_status(stream, 404, "Not Found", &err, keep_alive).await;
+            }
+            Err(_) => {
+                // Fall through to the connected local daemon (`ReadMediaPreview` /
+                // `ReadMediaRange`) so daemon-only scopes (`--home` account slots,
+                // persisted `artifact_revisions`, and `/btw` side-question media links)
+                // achieve full parity with remote hosts and `read_workspace_file`.
+            }
+        }
     }
 
     // Determine effective remote mode (transparently falling back on older daemons).

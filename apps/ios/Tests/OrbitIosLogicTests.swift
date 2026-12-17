@@ -4154,6 +4154,92 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkFalse(OrbitDirectoryPathLogic.isWorktreePath("C:\\Users\\alice\\repos\\orbit"))
         try checkFalse(OrbitDirectoryPathLogic.isWorktreePath("\\\\filesrv\\share\\repos\\orbit"))
     }
+
+    func testStageScrollOwnershipAndDeferredBottomSeekTransitions() throws {
+        // 1. Monotonic non-zero owner tokens survive normal increments and UInt64 wraparound
+        let token1 = OrbitStageScrollOwnershipLogic.nextOwnerToken(current: 0)
+        let token2 = OrbitStageScrollOwnershipLogic.nextOwnerToken(current: token1)
+        let wrapped = OrbitStageScrollOwnershipLogic.nextOwnerToken(current: UInt64.max)
+        try checkEqual(token1, 1)
+        try checkEqual(token2, 2)
+        try checkEqual(wrapped, 1)
+
+        // 2. Outgoing `.onDisappear` after incoming `.onAppear` (.id(sessionKey) race) must NOT release ownership
+        try checkFalse(OrbitStageScrollOwnershipLogic.shouldReleaseOwnership(disappearingToken: token1, activeToken: token2))
+        try checkFalse(OrbitStageScrollOwnershipLogic.shouldReleaseOwnership(disappearingToken: 0, activeToken: 0))
+        try checkFalse(OrbitStageScrollOwnershipLogic.shouldReleaseOwnership(disappearingToken: 0, activeToken: token1))
+        // Normal teardown when disappearing instance is still the active owner releases cleanly
+        try checkTrue(OrbitStageScrollOwnershipLogic.shouldReleaseOwnership(disappearingToken: token2, activeToken: token2))
+
+        // 3. Claiming ownership detaches a stale scroll view from another session but preserves an already-attached matching one
+        try checkTrue(
+            OrbitStageScrollOwnershipLogic.shouldDetachMismatchedScrollView(
+                hasAttachedScrollView: true,
+                attachedSessionId: "host1::agentA",
+                incomingSessionId: "host1::agentB"
+            )
+        )
+        try checkFalse(
+            OrbitStageScrollOwnershipLogic.shouldDetachMismatchedScrollView(
+                hasAttachedScrollView: true,
+                attachedSessionId: "host1::agentB",
+                incomingSessionId: "host1::agentB"
+            )
+        )
+        try checkFalse(
+            OrbitStageScrollOwnershipLogic.shouldDetachMismatchedScrollView(
+                hasAttachedScrollView: false,
+                attachedSessionId: "host1::agentA",
+                incomingSessionId: "host1::agentB"
+            )
+        )
+
+        // 4. Bottom seek drives immediately ONLY when the attached UIScrollView matches the active session owner
+        try checkFalse(
+            OrbitStageScrollOwnershipLogic.canDriveBottomSeekImmediately(
+                hasAttachedScrollView: false,
+                attachedSessionId: nil,
+                activeOwnerSessionId: "host1::agentB"
+            )
+        )
+        try checkFalse(
+            OrbitStageScrollOwnershipLogic.canDriveBottomSeekImmediately(
+                hasAttachedScrollView: true,
+                attachedSessionId: "host1::agentA",
+                activeOwnerSessionId: "host1::agentB"
+            )
+        )
+        try checkTrue(
+            OrbitStageScrollOwnershipLogic.canDriveBottomSeekImmediately(
+                hasAttachedScrollView: true,
+                attachedSessionId: "host1::agentB",
+                activeOwnerSessionId: "host1::agentB"
+            )
+        )
+
+        // 5. Attaching the incoming session's UIScrollView resumes a deferred initial bottom seek only for the matching owner
+        try checkTrue(
+            OrbitStageScrollOwnershipLogic.shouldResumePendingBottomSeekOnAttach(
+                hasPendingBottomSeek: true,
+                attachingSessionId: "host1::agentB",
+                activeOwnerSessionId: "host1::agentB"
+            )
+        )
+        try checkFalse(
+            OrbitStageScrollOwnershipLogic.shouldResumePendingBottomSeekOnAttach(
+                hasPendingBottomSeek: true,
+                attachingSessionId: "host1::agentA",
+                activeOwnerSessionId: "host1::agentB"
+            )
+        )
+        try checkFalse(
+            OrbitStageScrollOwnershipLogic.shouldResumePendingBottomSeekOnAttach(
+                hasPendingBottomSeek: false,
+                attachingSessionId: "host1::agentB",
+                activeOwnerSessionId: "host1::agentB"
+            )
+        )
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -4264,6 +4350,7 @@ enum OrbitLogicCliMain {
             ("testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend", suite.testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend),
             ("testArchivedSessionsLogicTimeBucketsAndScopedFiltering", suite.testArchivedSessionsLogicTimeBucketsAndScopedFiltering),
             ("testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter", suite.testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter),
+            ("testStageScrollOwnershipAndDeferredBottomSeekTransitions", suite.testStageScrollOwnershipAndDeferredBottomSeekTransitions),
         ]
 
         var passed = 0

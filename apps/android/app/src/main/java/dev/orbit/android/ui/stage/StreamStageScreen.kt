@@ -217,6 +217,7 @@ private data class PendingOlderAnchor(
  */
 private class StageScrollFollowState {
     var anchoredAtBottom: Boolean = true
+    var pendingInitialBottomScroll: Boolean = true
     var prevViewportHeightPx: Int = 0
     var prevBottomDeckHeightPx: Int = 0
     var lastAutoScrolledSeq: ULong = 0uL
@@ -601,6 +602,7 @@ fun StreamStageScreen(
                         // unpin auto-follow ONLY on genuine user upward scroll when scrollable.
                         if (listState.canScrollBackward) {
                             scrollFollow.anchoredAtBottom = false
+                            scrollFollow.pendingInitialBottomScroll = false
                         }
                         val nowMs = SystemClock.elapsedRealtime()
                         if (nowMs >= nextPrefetchAllowedAtMs) {
@@ -973,26 +975,54 @@ fun StreamStageScreen(
         }
     }
 
-    // Smart auto-scroll to bottom ONLY when stageSeq advances (never when prepending older history)
+    // Smart auto-scroll to bottom on initial session open/hydration and ONLY when stageSeq advances
+    // (never when prepending older history). Tracking `hasStageRows` ensures remote sessions whose
+    // `latestSeq` is pre-populated from `card.latestSeq` while `turns` are still empty still jump
+    // cleanly to the bottom the instant initial rows arrive.
     val stageSeq = stage?.latestSeq ?: 0uL
+    val hasStageRows = stageRows.isNotEmpty()
     LaunchedEffect(ui.selectedHostId, ui.selectedAgentId) {
         scrollFollow.anchoredAtBottom = true
-        scrollFollow.lastAutoScrolledSeq = stageSeq
+        scrollFollow.pendingInitialBottomScroll = true
+        scrollFollow.lastAutoScrolledSeq = 0uL
         scrollFollow.dismissedImeInCurrentDrag = false
         userArmedOlderPrefetch = false
         disarmedAtTopAfterRestore = false
-        if (latestStageRows.isNotEmpty()) {
+    }
+    LaunchedEffect(ui.selectedHostId, ui.selectedAgentId, hasStageRows) {
+        val expectedHostId = ui.selectedHostId
+        val expectedAgentId = ui.selectedAgentId
+        if (!hasStageRows || !scrollFollow.pendingInitialBottomScroll) return@LaunchedEffect
+        scrollFollow.pendingInitialBottomScroll = false
+        scrollFollow.lastAutoScrolledSeq = stageSeq
+        if (!isLoadingOlderLocal &&
+            !latestIsLoadingOlderTurns &&
+            pendingFallbackAnchor == null &&
+            latestSelectedHostId == expectedHostId &&
+            latestSelectedAgentId == expectedAgentId &&
+            scrollFollow.anchoredAtBottom
+        ) {
             listState.scrollToItem(latestLastListIndex, scrollOffset = 100_000)
+            withFrameNanos { }
+            if (scrollFollow.anchoredAtBottom &&
+                !listState.isScrollInProgress &&
+                listState.canScrollForward &&
+                latestStageRows.isNotEmpty() &&
+                latestSelectedHostId == expectedHostId &&
+                latestSelectedAgentId == expectedAgentId
+            ) {
+                listState.scrollToItem(latestLastListIndex, scrollOffset = 100_000)
+            }
         }
     }
     LaunchedEffect(ui.selectedHostId, ui.selectedAgentId, stageSeq) {
         val expectedHostId = ui.selectedHostId
         val expectedAgentId = ui.selectedAgentId
         val prevSeq = scrollFollow.lastAutoScrolledSeq
+        if (latestStageRows.isEmpty() || scrollFollow.pendingInitialBottomScroll) return@LaunchedEffect
         if (stageSeq > prevSeq) {
             scrollFollow.lastAutoScrolledSeq = stageSeq
-            if (latestStageRows.isNotEmpty() &&
-                !isLoadingOlderLocal &&
+            if (!isLoadingOlderLocal &&
                 !latestIsLoadingOlderTurns &&
                 pendingFallbackAnchor == null &&
                 latestSelectedHostId == expectedHostId &&

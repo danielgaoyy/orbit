@@ -1820,6 +1820,65 @@ public enum OrbitStageDisclosureScrollLogic {
     }
 }
 
+/// Pure ownership & deferred bottom-seek state transitions for `StageScrollAnchorController`.
+/// Prevents SwiftUI `.id(sessionKey)` view replacement races where an outgoing session's `.onDisappear`
+/// runs after the incoming session's `.onAppear` and wipes shared scroll callbacks or detaches the
+/// newly mounted `UIScrollView`, and ensures initial bottom-seeks queued before `StageScrollViewBridge`
+/// attaches resume automatically the instant the session's `UIScrollView` mounts.
+public enum OrbitStageScrollOwnershipLogic {
+    /// Advances a monotonic owner token (`0` is reserved for unowned state).
+    public static func nextOwnerToken(current: UInt64) -> UInt64 {
+        let next = current &+ 1
+        return next == 0 ? 1 : next
+    }
+
+    /// True only when the disappearing view instance still owns the shared scroll controller.
+    public static func shouldReleaseOwnership(
+        disappearingToken: UInt64,
+        activeToken: UInt64
+    ) -> Bool {
+        disappearingToken != 0 && disappearingToken == activeToken
+    }
+
+    /// True when the currently attached `UIScrollView` belongs to a different session than the
+    /// incoming owner and must be detached before starting the incoming session's bottom seek.
+    public static func shouldDetachMismatchedScrollView(
+        hasAttachedScrollView: Bool,
+        attachedSessionId: String?,
+        incomingSessionId: String
+    ) -> Bool {
+        hasAttachedScrollView && attachedSessionId != incomingSessionId
+    }
+
+    /// True when `startJumpToBottom` can drive an attached `UIScrollView` immediately rather than
+    /// deferring into `pendingBottomSeek` until `StageScrollViewBridge` attaches the session's scroll view.
+    public static func canDriveBottomSeekImmediately(
+        hasAttachedScrollView: Bool,
+        attachedSessionId: String?,
+        activeOwnerSessionId: String?
+    ) -> Bool {
+        guard hasAttachedScrollView,
+              let attached = attachedSessionId,
+              let active = activeOwnerSessionId else {
+            return false
+        }
+        return attached == active
+    }
+
+    /// True when attaching a `UIScrollView` for `attachingSessionId` should preserve and immediately
+    /// launch a queued `pendingBottomSeek` for `activeOwnerSessionId`.
+    public static func shouldResumePendingBottomSeekOnAttach(
+        hasPendingBottomSeek: Bool,
+        attachingSessionId: String,
+        activeOwnerSessionId: String?
+    ) -> Bool {
+        guard hasPendingBottomSeek, let active = activeOwnerSessionId else {
+            return false
+        }
+        return attachingSessionId == active
+    }
+}
+
 public enum OrbitBoardLogic {
     /// Converts any legacy localized Shared Blackboard headings into standard English headings matching Desktop.
     public static func englishSectionTitle(_ rawTitle: String) -> String {

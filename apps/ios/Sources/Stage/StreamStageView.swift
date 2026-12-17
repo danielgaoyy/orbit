@@ -6,6 +6,10 @@ import UIKit
 private struct StageSessionKey: Hashable {
     let hostId: String?
     let agentId: String?
+
+    var ownershipId: String {
+        "\(hostId ?? "<nil>")::\(agentId ?? "<nil>")"
+    }
 }
 
 /// Tracks the native viewport without publishing a SwiftUI update for each scroll sample.
@@ -44,6 +48,11 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         var quietFrameCount: Int = 0
         var lastMaterialiseUptime: TimeInterval = 0
         var lastContentHeight: CGFloat
+    }
+
+    private struct PendingBottomSeek {
+        let animated: Bool
+        let materialiseTail: () -> Void
     }
 
     private struct ActivePrependRestore {
@@ -140,6 +149,9 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     }
 
     weak var scrollView: UIScrollView?
+    private var activeOwnerToken: UInt64 = 0
+    private var activeOwnerSessionId: String?
+    private var attachedScrollViewSessionId: String?
     private var panGestureProxy: PanGestureProxy?
     private var contentOffsetObservation: NSKeyValueObservation?
     private var contentSizeObservation: NSKeyValueObservation?
@@ -148,6 +160,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     private var isRestoringAnchor = false
     private var activePrependRestore: ActivePrependRestore?
     private var activeBottomSeek: ActiveBottomSeek?
+    private var pendingBottomSeek: PendingBottomSeek?
     private var prependDisplayLink: CADisplayLink?
     private var bottomFollowTask: Task<Void, Never>?
     private var bottomFollowRetryTask: Task<Void, Never>?
@@ -182,7 +195,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     }
 
     var isBottomSeekActive: Bool {
-        activeBottomSeek != nil
+        activeBottomSeek != nil || pendingBottomSeek != nil
     }
 
     var hasPendingBottomFollow: Bool {
@@ -194,7 +207,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     }
 
     var isUserJumpToBottomInFlight: Bool {
-        activeBottomSeek != nil || OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(
+        isBottomSeekActive || OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(
             nowUptime: ProcessInfo.processInfo.systemUptime,
             suppressUntilUptime: userJumpToBottomUntilUptime
         )
@@ -229,6 +242,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     func startJumpToBottom(animated: Bool, materialiseTail: @escaping () -> Void) {
         cancelPrependRestore()
         cancelBottomFollow()
+        pendingBottomSeek = nil
         suppressBottomFollowUntilUptime = 0
         suppressBottomFollowIsExpansion = false
         userJumpToBottomUntilUptime = 0
@@ -237,7 +251,12 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         lastOffsetChangeWasDownward = true
 
         let now = ProcessInfo.processInfo.systemUptime
-        if let sv = scrollView {
+        let canDriveNow = OrbitStageScrollOwnershipLogic.canDriveBottomSeekImmediately(
+            hasAttachedScrollView: scrollView != nil,
+            attachedSessionId: attachedScrollViewSessionId,
+            activeOwnerSessionId: activeOwnerSessionId
+        )
+        if canDriveNow, let sv = scrollView {
             // Immediately halt any residual upward deceleration so it cannot fight or cancel the jump.
             if sv.isDecelerating {
                 isRestoringAnchor = true
@@ -260,25 +279,33 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
                 lastMaterialiseUptime: now,
                 lastContentHeight: sv.contentSize.height
             )
-            if !hasVisibleTailContent {
-                materialiseTail()
-            }
             if shouldUseUIKitAnimation {
+                if !hasVisibleTailContent {
+                    materialiseTail()
+                }
                 isRestoringAnchor = true
                 lastObservedOffsetY = maxY
                 sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: maxY), animated: true)
                 isRestoringAnchor = false
             } else {
                 applyAnchorOffset(maxY, in: sv)
+                if !hasVisibleTailContent || !isAlreadyFlushAtBottom {
+                    materialiseTail()
+                }
             }
             ensureDisplayLink()
         } else {
+            // Defer bottom seek until `StageScrollViewBridge` attaches this session's UIScrollView.
+            // Keeping `pendingBottomSeek` non-nil preserves `isBottomSeekActive == true` so early
+            // viewport layout checks cannot unpin `wasPinnedToBottom` before convergence starts.
+            pendingBottomSeek = PendingBottomSeek(animated: animated, materialiseTail: materialiseTail)
             materialiseTail()
         }
     }
 
     func cancelBottomSeek() {
         activeBottomSeek = nil
+        pendingBottomSeek = nil
         if activePrependRestore == nil {
             prependDisplayLink?.invalidate()
             prependDisplayLink = nil
@@ -318,10 +345,67 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         deferredPrefetchWorkItem?.cancel()
     }
 
-    func attach(to scrollView: UIScrollView) {
-        guard self.scrollView !== scrollView else { return }
+    func claimOwnership(forSessionId sessionId: String) -> UInt64 {
+        activeOwnerToken = OrbitStageScrollOwnershipLogic.nextOwnerToken(current: activeOwnerToken)
+        activeOwnerSessionId = sessionId
+        resetForSessionSwitch()
+        if OrbitStageScrollOwnershipLogic.shouldDetachMismatchedScrollView(
+            hasAttachedScrollView: scrollView != nil,
+            attachedSessionId: attachedScrollViewSessionId,
+            incomingSessionId: sessionId
+        ) {
+            detach()
+        }
+        return activeOwnerToken
+    }
+
+    @discardableResult
+    func releaseOwnershipAndClearCallbacks(ifOwnerToken token: UInt64) -> Bool {
+        guard OrbitStageScrollOwnershipLogic.shouldReleaseOwnership(
+            disappearingToken: token,
+            activeToken: activeOwnerToken
+        ) else {
+            return false
+        }
+        detachAllAndClearCallbacks()
+        return true
+    }
+
+    @discardableResult
+    private func resumePendingBottomSeekIfReady(
+        for scrollView: UIScrollView,
+        sessionId: String
+    ) -> Bool {
+        guard self.scrollView === scrollView,
+              OrbitStageScrollOwnershipLogic.shouldResumePendingBottomSeekOnAttach(
+                  hasPendingBottomSeek: pendingBottomSeek != nil,
+                  attachingSessionId: sessionId,
+                  activeOwnerSessionId: activeOwnerSessionId
+              ),
+              let pending = pendingBottomSeek else {
+            return false
+        }
+        pendingBottomSeek = nil
+        startJumpToBottom(animated: pending.animated, materialiseTail: pending.materialiseTail)
+        return true
+    }
+
+    func attach(to scrollView: UIScrollView, forSessionId sessionId: String) {
+        if self.scrollView === scrollView {
+            attachedScrollViewSessionId = sessionId
+            resumePendingBottomSeekIfReady(for: scrollView, sessionId: sessionId)
+            return
+        }
+        let preservedPendingSeek: PendingBottomSeek? =
+            OrbitStageScrollOwnershipLogic.shouldResumePendingBottomSeekOnAttach(
+                hasPendingBottomSeek: pendingBottomSeek != nil,
+                attachingSessionId: sessionId,
+                activeOwnerSessionId: activeOwnerSessionId
+            ) ? pendingBottomSeek : nil
         detach()
         self.scrollView = scrollView
+        self.attachedScrollViewSessionId = sessionId
+        self.pendingBottomSeek = preservedPendingSeek
         lastObservedOffsetY = scrollView.contentOffset.y
         let panProxy = PanGestureProxy(owner: self, gesture: scrollView.panGestureRecognizer)
         scrollView.panGestureRecognizer.addTarget(panProxy, action: #selector(PanGestureProxy.handlePan(_:)))
@@ -349,7 +433,9 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
                 }
             }
         }
-        checkViewportAfterLayout()
+        if !resumePendingBottomSeekIfReady(for: scrollView, sessionId: sessionId) {
+            checkViewportAfterLayout()
+        }
     }
 
     func detach(ifMatching target: UIScrollView? = nil) {
@@ -372,6 +458,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         cancelBottomSeek()
         cancelBottomFollow()
         scrollView = nil
+        attachedScrollViewSessionId = nil
         lastBoundsHeight = 0
         lastOffsetChangeWasDownward = false
         lastReportedScrolledFromTop = false
@@ -381,6 +468,8 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     }
 
     func detachAllAndClearCallbacks() {
+        activeOwnerToken = 0
+        activeOwnerSessionId = nil
         resetForSessionSwitch()
         detach()
         rowViews.removeAll()
@@ -1014,7 +1103,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
                 // Detect viewport expansion (e.g., keyboard dismiss) so we don't accidentally re-pin.
                 let boundsGrew = self.lastBoundsHeight > 0 && sv.bounds.height > self.lastBoundsHeight + 20
                 self.lastBoundsHeight = sv.bounds.height
-                if boundsGrew && !interacting && self.activeBottomSeek == nil {
+                if boundsGrew && !interacting && !self.isBottomSeekActive {
                     self.lastOffsetChangeWasDownward = false
                 }
                 let remaining = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.contentOffset.y - sv.bounds.height
@@ -1026,7 +1115,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
                 let nearBottom = OrbitStageDisclosureScrollLogic.effectiveNearBottom(
                     rawNearBottom: rawNearBottom,
                     wasNearBottom: self.lastReportedNearBottom,
-                    isBottomSeekActive: self.activeBottomSeek != nil,
+                    isBottomSeekActive: self.isBottomSeekActive,
                     hasPendingBottomFollow: self.hasPendingBottomFollow,
                     isInteracting: interacting,
                     movedUp: movedUp
@@ -1209,9 +1298,10 @@ private struct StageRowPositionMarker: UIViewRepresentable, Equatable {
 
 private struct StageScrollViewBridge: UIViewRepresentable, Equatable {
     let controller: StageScrollAnchorController
+    let sessionKey: StageSessionKey
 
     static func == (lhs: StageScrollViewBridge, rhs: StageScrollViewBridge) -> Bool {
-        lhs.controller === rhs.controller
+        lhs.controller === rhs.controller && lhs.sessionKey == rhs.sessionKey
     }
 
     func makeUIView(context: Context) -> BridgeView {
@@ -1219,22 +1309,27 @@ private struct StageScrollViewBridge: UIViewRepresentable, Equatable {
         view.backgroundColor = .clear
         view.isUserInteractionEnabled = false
         view.controller = controller
-        view.onResolveScrollView = { [weak controller] sv in
-            controller?.attach(to: sv)
+        view.sessionKey = sessionKey
+        let sessionId = sessionKey.ownershipId
+        view.onResolveScrollView = { [weak controller, sessionId] sv in
+            controller?.attach(to: sv, forSessionId: sessionId)
         }
         return view
     }
 
     func updateUIView(_ uiView: BridgeView, context: Context) {
         if uiView.controller === controller,
+           uiView.sessionKey == sessionKey,
            let resolved = uiView.resolvedScrollView,
            resolved.window != nil,
            controller.scrollView === resolved {
             return
         }
         uiView.controller = controller
-        uiView.onResolveScrollView = { [weak controller] sv in
-            controller?.attach(to: sv)
+        uiView.sessionKey = sessionKey
+        let sessionId = sessionKey.ownershipId
+        uiView.onResolveScrollView = { [weak controller, sessionId] sv in
+            controller?.attach(to: sv, forSessionId: sessionId)
         }
         uiView.tryResolveScrollView()
     }
@@ -1252,17 +1347,29 @@ private struct StageScrollViewBridge: UIViewRepresentable, Equatable {
 
     final class BridgeView: UIView {
         weak var controller: StageScrollAnchorController?
+        var sessionKey: StageSessionKey = StageSessionKey(hostId: nil, agentId: nil)
         weak var resolvedScrollView: UIScrollView?
         var onResolveScrollView: (@MainActor (UIScrollView) -> Void)?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            tryResolveScrollView()
+            if window != nil {
+                tryResolveScrollView()
+            }
         }
 
         override func didMoveToSuperview() {
             super.didMoveToSuperview()
-            tryResolveScrollView()
+            if superview != nil {
+                tryResolveScrollView()
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if window != nil && (resolvedScrollView == nil || resolvedScrollView?.window == nil) {
+                tryResolveScrollView()
+            }
         }
 
         func tryResolveScrollView() {
@@ -1705,6 +1812,8 @@ struct StreamStageView: View {
             }
         }
         .onChange(of: sessionKey) { _ in
+            cancelOlderPrefetch()
+            expansionStore.reset()
             rewindRequest = nil
             imageGalleryPresentation = nil
             store.presentedNativeMedia = nil
@@ -2294,6 +2403,7 @@ struct StreamStageView: View {
                 },
                 onScrolledFromTopChanged: onScrolledFromTopChanged
             )
+            .id(sessionKey)
         }
     }
 
@@ -3122,6 +3232,7 @@ private struct StageTurnStreamView: View {
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showDebouncedOlderSpinner = false
+    @State private var scrollOwnerToken: UInt64 = 0
 
     private let bottomAnchorId = "bottom_anchor"
 
@@ -3166,6 +3277,7 @@ private struct StageTurnStreamView: View {
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: true) {
                     StageFlattenedRowsList(
+                        sessionKey: sessionKey,
                         rows: rows,
                         rowsVersion: rowsVersion,
                         activeCwd: activeCwd,
@@ -3216,13 +3328,15 @@ private struct StageTurnStreamView: View {
                     await onPullToRefresh()
                 }
                 .onAppear {
+                    scrollOwnerToken = scrollController.claimOwnership(forSessionId: sessionKey.ownershipId)
                     configureScrollControllerCallbacks(proxy: proxy)
                     scrollToInitialPosition(proxy: proxy)
                 }
                 .onDisappear {
-                    onCancelOlderPrefetch()
-                    turnActions.onManualDisclosureToggle = nil
-                    scrollController.detachAllAndClearCallbacks()
+                    if scrollController.releaseOwnershipAndClearCallbacks(ifOwnerToken: scrollOwnerToken) {
+                        onCancelOlderPrefetch()
+                        turnActions.onManualDisclosureToggle = nil
+                    }
                 }
                 .onChange(of: outerGeo.size.height) { [previousHeight = outerGeo.size.height] height in
                     if height < previousHeight {
@@ -3263,13 +3377,6 @@ private struct StageTurnStreamView: View {
                     withAnimation(anim) {
                         proxy.scrollTo(targetRowId, anchor: .center)
                     }
-                }
-                .onChange(of: sessionKey) { _ in
-                    onCancelOlderPrefetch()
-                    expansionStore.reset()
-                    scrollController.resetForSessionSwitch()
-                    configureScrollControllerCallbacks(proxy: proxy)
-                    scrollToInitialPosition(proxy: proxy)
                 }
                 .onChange(of: stageState.agentStage?.latestSeq) { _ in
                     scheduleBottomFollow(proxy: proxy)
@@ -3418,7 +3525,6 @@ private struct StageTurnStreamView: View {
                     .padding(.bottom, fabBottomPadding)
                 }
             }
-            .id(sessionKey)
         }
     }
 
@@ -3574,6 +3680,7 @@ private struct StageTurnStreamView: View {
 }
 
 private struct StageFlattenedRowsList: View, Equatable {
+    let sessionKey: StageSessionKey
     let rows: [StageDisplayRow]
     let rowsVersion: UInt64
     let activeCwd: String
@@ -3604,7 +3711,8 @@ private struct StageFlattenedRowsList: View, Equatable {
     @Environment(\.orbitPalette) private var palette
 
     static func == (lhs: StageFlattenedRowsList, rhs: StageFlattenedRowsList) -> Bool {
-        lhs.selectedHostId == rhs.selectedHostId
+        lhs.sessionKey == rhs.sessionKey
+            && lhs.selectedHostId == rhs.selectedHostId
             && lhs.activeCwd == rhs.activeCwd
             && lhs.isHostOnline == rhs.isHostOnline
             && lhs.isActiveAgentTurnBusy == rhs.isActiveAgentTurnBusy
@@ -3714,7 +3822,7 @@ private struct StageFlattenedRowsList: View, Equatable {
                 .background(StageRowPositionMarker(rowId: bottomAnchorId, controller: scrollController).equatable())
         }
         .padding(.horizontal, OrbitSpacing.lg)
-        .background(StageScrollViewBridge(controller: scrollController).equatable())
+        .background(StageScrollViewBridge(controller: scrollController, sessionKey: sessionKey).equatable())
     }
 }
 

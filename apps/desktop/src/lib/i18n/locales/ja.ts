@@ -2969,6 +2969,7 @@ export const ja: MessageDictionary = {
   "accounts.loginStepStarting": "独立したログイン環境を準備中…",
   "accounts.loginStepBrowserTitle": "ブラウザでアカウントを選択して許可してください",
   "accounts.loginStepBrowserTip": "2つ目のアカウントを追加する場合は、ブラウザで別のアカウント（「別のアカウントを使用」）を選んでください。",
+  "accounts.loginRemoteLoopbackTip": "サインインはリモートホスト {host} で実行されます。ブラウザで許可した後に 127.0.0.1 へ遷移して接続拒否ページが表示されるのは正常です。アドレスバーの完全な URL をコピーして下に貼り付けてください。",
   "accounts.loginOpenBrowser": "ブラウザで開く",
   "accounts.loginCopyLink": "リンクをコピー",
   "accounts.loginCopiedLink": "ログインリンクをコピーしました",

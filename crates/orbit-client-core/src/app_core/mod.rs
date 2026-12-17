@@ -136,6 +136,7 @@ mod composer_ops;
 mod fleet_mesh;
 mod git_review;
 mod inbound;
+mod login_loopback;
 mod message_search;
 mod notifications;
 mod preview_tunnel;

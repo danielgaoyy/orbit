@@ -1806,8 +1806,9 @@ impl OrbitAppCore {
                 }
                 WireMessage::AccountLoginSessionUpdated {
                     request_id,
-                    session,
+                    mut session,
                 } => {
+                    self.reconcile_login_loopback_relay_locked(host_id, state, &mut session);
                     state
                         .active_account_logins
                         .retain(|s| s.session_id != session.session_id);

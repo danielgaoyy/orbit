@@ -806,6 +806,8 @@ pub(super) struct HostMemoryState {
     pub(super) background_timer_list_reqs: HashSet<Uuid>,
     pub(super) active_preview_tunnels: HashMap<Uuid, PreviewTunnelSink>,
     pub(super) active_preview_listeners: HashMap<(u16, Option<String>), ActivePreviewListener>,
+    pub(super) active_login_loopback_relays:
+        HashMap<String, super::login_loopback::ActiveLoginLoopbackRelay>,
     pub(super) rewound_agents: std::collections::HashSet<String>,
     pub(super) caught_up_agents: std::collections::HashSet<String>,
     pub(super) timeline_has_older: HashMap<String, bool>,
@@ -1166,6 +1168,7 @@ impl HostMemoryState {
             background_timer_list_reqs: HashSet::new(),
             active_preview_tunnels: HashMap::new(),
             active_preview_listeners: HashMap::new(),
+            active_login_loopback_relays: HashMap::new(),
             rewound_agents: std::collections::HashSet::new(),
             caught_up_agents: std::collections::HashSet::new(),
             timeline_has_older: HashMap::new(),
@@ -2464,6 +2467,7 @@ pub(super) fn fail_pending_host_requests(h: &mut HostMemoryState, reason: &str) 
     for (_, listener) in h.active_preview_listeners.drain() {
         let _ = listener.shutdown_connections();
     }
+    h.active_login_loopback_relays.clear();
     for (req_id, st) in h.pending_side_questions.drain() {
         st.finish(
             &req_id.to_string(),

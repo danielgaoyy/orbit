@@ -9,16 +9,26 @@ import {
 import { AccountLoginDialog } from "@/components/accounts/account-login-dialog";
 import { Button } from "@/components/ui/button";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
-import { DEFAULT_ACCOUNT_SLOT_ID, formatResetRemaining } from "@/lib/accounts";
+import {
+  DEFAULT_ACCOUNT_SLOT_ID,
+  formatResetRemaining,
+  resolveEffectiveFailoverCandidates,
+  resolveRefreshLoginTargetSlot,
+} from "@/lib/accounts";
 import { useI18n } from "@/lib/i18n";
 import {
   type ConversationFailoverState,
   type FailoverReconcileAction,
+  type ProviderAccountSlot,
+  type ProviderQuotaSnapshot,
   formatProviderLabel,
   orbitIpc,
 } from "@/lib/orbit-ipc";
 import { cn } from "@/lib/utils";
-import { orbitActions } from "@/state/orbit-store";
+import { getOrbitState, orbitActions, useOrbitSelector } from "@/state/orbit-store";
+
+const EMPTY_SLOTS: readonly ProviderAccountSlot[] = [];
+const EMPTY_QUOTAS: readonly ProviderQuotaSnapshot[] = [];
 
 export interface QuotaFailoverStripProps {
   hostId: string;
@@ -38,6 +48,13 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
   const { t } = useI18n();
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
+  const allSlots = useOrbitSelector((s) => s.hostDetails[hostId]?.account_slots ?? EMPTY_SLOTS);
+  const quotas = useOrbitSelector((s) => s.hostDetails[hostId]?.quotas ?? EMPTY_QUOTAS);
+  const defaultAccountLabel = t("accounts.defaultLabel");
+  const effectiveCandidates = useMemo(
+    () => resolveEffectiveFailoverCandidates(failover, allSlots, quotas, defaultAccountLabel),
+    [allSlots, defaultAccountLabel, failover, quotas],
+  );
 
   const resetFormatters = useMemo(
     () => ({
@@ -96,20 +113,22 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
   );
 
   const handleRefreshLogin = useCallback(async () => {
-    if (busyKey || !hostId) return;
+    if (busyKey || !hostId || !failover) return;
     setBusyKey("refresh");
     try {
-      await Promise.all([
+      const [, slotsSnap] = await Promise.all([
         orbitIpc.refreshQuotas(hostId).catch(() => null),
         orbitIpc.listAccountSlots(hostId).catch(() => null),
       ]);
-      // Reload the session's default credentials immediately if user just re-logged in via CLI.
-      if (failover?.current_slot_id === DEFAULT_ACCOUNT_SLOT_ID || !failover?.current_slot_id) {
+      const latestQuotas = getOrbitState().hostDetails[hostId]?.quotas ?? quotas;
+      const latestSlots = slotsSnap?.slots ?? allSlots;
+      const targetSlotId = resolveRefreshLoginTargetSlot(failover, latestSlots, latestQuotas);
+      if (targetSlotId) {
         await orbitIpc.switchConversationAccount(
           hostId,
           agentId,
-          DEFAULT_ACCOUNT_SLOT_ID,
-          failover?.status === "paused_partial_turn",
+          targetSlotId,
+          failover.status === "paused_partial_turn",
         );
       }
     } catch (err) {
@@ -117,7 +136,7 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
     } finally {
       setBusyKey(null);
     }
-  }, [agentId, busyKey, failover?.current_slot_id, failover?.status, hostId]);
+  }, [agentId, allSlots, busyKey, failover, hostId, quotas]);
 
   if (!failover || failover.status === "idle") {
     return null;
@@ -127,7 +146,8 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
   const resetDuration = formatResetRemaining(failover.earliest_reset_at, resetFormatters);
   const isDanger = failover.status === "all_exhausted" || failover.status === "delivery_uncertain";
   const isReloginDetected = Boolean(failover.default_credential_changed);
-  const detectedAccount = failover.detected_default_account ?? failover.candidates[0]?.label ?? providerLabel;
+  const detectedAccount =
+    failover.detected_default_account ?? effectiveCandidates[0]?.label ?? providerLabel;
   const effectiveSignedInCount = Math.max(1, slotCountForProvider);
   const isPausedPartial = failover.status === "paused_partial_turn";
 
@@ -247,8 +267,10 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
             )}
 
             {!isReloginDetected &&
-              (failover.status === "offer_available" || failover.status === "paused_partial_turn") &&
-              failover.candidates.map((cand, idx) => (
+              (failover.status === "offer_available" ||
+                failover.status === "paused_partial_turn" ||
+                failover.status === "all_exhausted") &&
+              effectiveCandidates.map((cand, idx) => (
                 <Button
                   key={cand.slot_id}
                   type="button"
@@ -282,8 +304,10 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
                 </Button>
               ))}
 
-            {(failover.status === "all_exhausted" ||
-              (failover.status === "paused_partial_turn" && failover.candidates.length === 0)) && (
+            {!isReloginDetected &&
+              effectiveCandidates.length === 0 &&
+              (failover.status === "all_exhausted" ||
+                failover.status === "paused_partial_turn") && (
               <>
                 <Button
                   type="button"
@@ -312,7 +336,9 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
               </>
             )}
 
-            {failover.status === "offer_available" && !isReloginDetected && (
+            {(failover.status === "offer_available" ||
+              (failover.status === "all_exhausted" && effectiveCandidates.length > 0)) &&
+              !isReloginDetected && (
               <Button
                 type="button"
                 size="xs"

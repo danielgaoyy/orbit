@@ -17,6 +17,7 @@ import {
   normalizeComposerFooterMetrics,
   resolveEffectiveSessionStats,
   resolveFooterDensityTier,
+  resolveQuotaPillPresentation,
   resolveQuotaSummary,
   splitDurationParts,
 } from "./composer-footer-prefs.ts";
@@ -306,6 +307,100 @@ describe("composer-footer-prefs", () => {
         model: "unknown-model",
       }).length,
       4,
+    );
+  });
+
+  it("never paints healthy remaining quota (e.g. 78%) danger red due to stale failover or slot exhaustion", () => {
+    // Regression: 78% remaining alongside active failover / stale slot exhaustion must stay normal.
+    assert.deepEqual(
+      resolveQuotaPillPresentation({
+        summary: { remainingPercent: 78, severity: "normal", creditsRemaining: null },
+        isSlotExhausted: true,
+        hasFailoverForSlot: true,
+      }),
+      {
+        visible: true,
+        effectiveRemaining: 78,
+        creditsRemaining: null,
+        isZeroExhausted: false,
+        severity: "normal",
+      },
+    );
+
+    // Warning and danger thresholds still derive accurately from displayed remaining balance.
+    assert.equal(
+      resolveQuotaPillPresentation({
+        summary: { remainingPercent: 18, severity: "warning", creditsRemaining: null },
+        isSlotExhausted: true,
+        hasFailoverForSlot: true,
+      }).severity,
+      "warning",
+    );
+    assert.equal(
+      resolveQuotaPillPresentation({
+        summary: { remainingPercent: 8, severity: "danger", creditsRemaining: null },
+        isSlotExhausted: false,
+        hasFailoverForSlot: false,
+      }).severity,
+      "danger",
+    );
+
+    // Explicit 0% window marks zero-exhausted warning pill cleanly.
+    assert.deepEqual(
+      resolveQuotaPillPresentation({
+        summary: { remainingPercent: 0, severity: "danger", creditsRemaining: null },
+        isSlotExhausted: false,
+        hasFailoverForSlot: false,
+      }),
+      {
+        visible: true,
+        effectiveRemaining: 0,
+        creditsRemaining: null,
+        isZeroExhausted: true,
+        severity: "danger",
+      },
+    );
+
+    // When quota snapshot is missing, active failover or slot exhaustion falls back to 0% exhausted.
+    assert.deepEqual(
+      resolveQuotaPillPresentation({
+        summary: null,
+        isSlotExhausted: false,
+        hasFailoverForSlot: true,
+      }),
+      {
+        visible: true,
+        effectiveRemaining: 0,
+        creditsRemaining: null,
+        isZeroExhausted: true,
+        severity: "danger",
+      },
+    );
+
+    // Credits-only snapshot stays visible and normal when not exhausted.
+    assert.deepEqual(
+      resolveQuotaPillPresentation({
+        summary: { remainingPercent: null, severity: "normal", creditsRemaining: 12 },
+        isSlotExhausted: false,
+        hasFailoverForSlot: false,
+      }),
+      {
+        visible: true,
+        effectiveRemaining: null,
+        creditsRemaining: 12,
+        isZeroExhausted: false,
+        severity: "normal",
+      },
+    );
+
+    // Empty state stays hidden.
+    assert.equal(
+      resolveQuotaPillPresentation({
+        summary: null,
+        isSlotExhausted: false,
+        hasFailoverForSlot: false,
+      }).visible,
+      false,
     );
   });
 });

@@ -254,8 +254,40 @@ impl AccountSlotsManager {
         find_provider_executable(ProviderKind::Antigravity)
     }
 
-    pub async fn update_cached_quotas(&self, snapshots: &[ProviderQuotaSnapshot]) {
+    pub async fn update_cached_quotas(&self, snapshots: &[ProviderQuotaSnapshot]) -> bool {
         *self.last_known_quotas.write().await = snapshots.to_vec();
+        let mut changed = false;
+        let mut map = self.detected_defaults.write().await;
+        for (&provider, det) in map.iter_mut() {
+            let Some(quota_snap) =
+                find_quota_for_slot(snapshots, provider, DEFAULT_ACCOUNT_SLOT_ID)
+            else {
+                continue;
+            };
+            if quota_snap.error.is_some() {
+                continue;
+            }
+            let Some(rem) = min_remaining_percent(quota_snap) else {
+                continue;
+            };
+            if rem <= 0.01 {
+                let reset = quota_snap.windows.iter().filter_map(|w| w.resets_at).min();
+                if det.auth_state != AccountSlotAuthState::Exhausted || det.cooldown_until != reset
+                {
+                    det.auth_state = AccountSlotAuthState::Exhausted;
+                    det.cooldown_until = reset;
+                    changed = true;
+                }
+            } else if rem > 5.0
+                && (det.auth_state == AccountSlotAuthState::Exhausted
+                    || det.cooldown_until.is_some())
+            {
+                det.auth_state = AccountSlotAuthState::Ready;
+                det.cooldown_until = None;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub async fn cached_quotas(&self) -> Vec<ProviderQuotaSnapshot> {
@@ -599,18 +631,24 @@ impl AccountSlotsManager {
                         let prev = map.get(&provider);
                         let prev_detected_at = prev.map_or(now, |p| p.detected_at);
                         let identity_changed = prev.is_some_and(|p| {
-                            p.principal_hash.is_some() && p.principal_hash != p_hash
+                            (p.principal_hash.is_some()
+                                && p_hash.is_some()
+                                && p.principal_hash != p_hash)
+                                || (p.email.is_some() && email.is_some() && p.email != email)
                         });
-                        let quota_snap = quotas
-                            .iter()
-                            .find(|q| q.provider == provider && q.account_slot_id.is_none());
-                        let rem = quota_snap.and_then(min_remaining_percent);
+                        let quota_snap =
+                            find_quota_for_slot(&quotas, provider, DEFAULT_ACCOUNT_SLOT_ID);
+                        let rem = quota_snap
+                            .filter(|q| q.error.is_none())
+                            .and_then(min_remaining_percent);
                         let (auth_state, cooldown_until) = if identity_changed {
                             (AccountSlotAuthState::Ready, None)
                         } else if rem.is_some_and(|r| r <= 0.01) {
                             let reset = quota_snap
                                 .and_then(|q| q.windows.iter().filter_map(|w| w.resets_at).min());
                             (AccountSlotAuthState::Exhausted, reset)
+                        } else if rem.is_some_and(|r| r > 5.0) {
+                            (AccountSlotAuthState::Ready, None)
                         } else if let Some(p) = prev
                             && p.auth_state == AccountSlotAuthState::Exhausted
                             && p.cooldown_until.is_some_and(|u| u > now)
@@ -822,11 +860,36 @@ impl AccountSlotsManager {
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             });
         }
-        let mut quotas = self.last_known_quotas.write().await;
-        let target_key = (!is_default).then_some(slot_id);
-        quotas.retain(|q| !(q.provider == provider && q.account_slot_id.as_deref() == target_key));
-        quotas.push(snap.clone());
-        orbit_protocol::canonicalize_provider_quotas(&mut quotas);
+        {
+            let mut quotas = self.last_known_quotas.write().await;
+            let target_key = (!is_default).then_some(slot_id);
+            quotas.retain(|q| {
+                !(q.provider == provider && q.account_slot_id.as_deref() == target_key)
+            });
+            quotas.push(snap.clone());
+            orbit_protocol::canonicalize_provider_quotas(&mut quotas);
+        }
+        if snap.error.is_none()
+            && let Some(rem) = min_remaining_percent(&snap)
+        {
+            if rem <= 0.01 {
+                let earliest_reset = snap.windows.iter().filter_map(|w| w.resets_at).min();
+                self.mark_slot_auth_state(
+                    provider,
+                    slot_id,
+                    AccountSlotAuthState::Exhausted,
+                    earliest_reset,
+                )
+                .await;
+            } else if rem > 5.0
+                && let Some(slot_meta) = self.get_slot(provider, slot_id).await
+                && (slot_meta.auth_state == AccountSlotAuthState::Exhausted
+                    || slot_meta.cooldown_until.is_some())
+            {
+                self.mark_slot_auth_state(provider, slot_id, AccountSlotAuthState::Ready, None)
+                    .await;
+            }
+        }
         Some(snap)
     }
 
@@ -1562,50 +1625,14 @@ impl AccountSlotsManager {
         )
         .await;
 
-        let availability = self.routing_slot_availability(quotas).await;
-        let data = self.store_data.read().await;
-        let mut candidates: Vec<FailoverCandidateSummary> = availability
-            .iter()
-            .filter(|a| {
-                a.provider == provider && a.ready && effective_current != a.slot_id.as_str()
-            })
-            .map(|a| {
-                let resets_at = find_quota_for_slot(quotas, provider, &a.slot_id)
-                    .and_then(|q| q.windows.iter().filter_map(|w| w.resets_at).min());
-                FailoverCandidateSummary {
-                    slot_id: a.slot_id.clone(),
-                    label: a.label.clone(),
-                    remaining_percent: a.remaining_percent,
-                    resets_at,
-                }
-            })
-            .collect();
-        candidates.sort_by(|a, b| {
-            b.remaining_percent
-                .unwrap_or(50.0)
-                .total_cmp(&a.remaining_percent.unwrap_or(50.0))
-                .then_with(|| {
-                    let a_is_def = a.slot_id == DEFAULT_ACCOUNT_SLOT_ID;
-                    let b_is_def = b.slot_id == DEFAULT_ACCOUNT_SLOT_ID;
-                    a_is_def.cmp(&b_is_def)
-                })
-        });
-
-        let default_cooldown = self
-            .detected_defaults
-            .read()
-            .await
-            .get(&provider)
-            .and_then(|d| d.cooldown_until);
-        let earliest_reset_at = data
-            .slots
-            .iter()
-            .filter(|s| s.provider == provider)
-            .filter_map(|s| s.cooldown_until)
-            .chain(default_cooldown)
-            .chain(signal.resets_at)
-            .min();
-        drop(data);
+        let (candidates, earliest_reset_at) = self
+            .build_failover_candidates_and_reset(
+                provider,
+                effective_current,
+                quotas,
+                signal.resets_at,
+            )
+            .await;
 
         next.candidates = candidates.clone();
         next.earliest_reset_at = earliest_reset_at;
@@ -1647,6 +1674,153 @@ impl AccountSlotsManager {
         next.detail = Some("All configured account slots are exhausted".to_string());
         states.insert(agent_id.to_string(), next.clone());
         (FailoverDirective::AllExhausted { earliest_reset_at }, next)
+    }
+
+    async fn build_failover_candidates_and_reset(
+        &self,
+        provider: ProviderKind,
+        exclude_slot_id: &str,
+        quotas: &[ProviderQuotaSnapshot],
+        signal_reset_at: Option<DateTime<Utc>>,
+    ) -> (Vec<FailoverCandidateSummary>, Option<DateTime<Utc>>) {
+        let availability = self.routing_slot_availability(quotas).await;
+        let mut candidates: Vec<FailoverCandidateSummary> = availability
+            .iter()
+            .filter(|a| a.provider == provider && a.ready && exclude_slot_id != a.slot_id.as_str())
+            .map(|a| {
+                let resets_at = find_quota_for_slot(quotas, provider, &a.slot_id)
+                    .and_then(|q| q.windows.iter().filter_map(|w| w.resets_at).min());
+                FailoverCandidateSummary {
+                    slot_id: a.slot_id.clone(),
+                    label: a.label.clone(),
+                    remaining_percent: a.remaining_percent,
+                    resets_at,
+                }
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.remaining_percent
+                .unwrap_or(50.0)
+                .total_cmp(&a.remaining_percent.unwrap_or(50.0))
+                .then_with(|| {
+                    let a_is_def = a.slot_id == DEFAULT_ACCOUNT_SLOT_ID;
+                    let b_is_def = b.slot_id == DEFAULT_ACCOUNT_SLOT_ID;
+                    a_is_def.cmp(&b_is_def)
+                })
+        });
+
+        let data = self.store_data.read().await;
+        let default_cooldown = self
+            .detected_defaults
+            .read()
+            .await
+            .get(&provider)
+            .and_then(|d| d.cooldown_until);
+        let earliest_reset_at = data
+            .slots
+            .iter()
+            .filter(|s| s.provider == provider)
+            .filter_map(|s| s.cooldown_until)
+            .chain(default_cooldown)
+            .chain(signal_reset_at)
+            .min();
+        (candidates, earliest_reset_at)
+    }
+
+    /// Reconcile active quota-blocked failover states whenever account slots or quota snapshots
+    /// change (e.g. a new spare account was signed in, a deleted slot disappeared, or an
+    /// exhausted slot recovered quota). Returns only states that actually changed so callers can
+    /// broadcast `ConversationFailoverUpdated`.
+    pub async fn reconcile_active_failovers(
+        &self,
+        quotas: &[ProviderQuotaSnapshot],
+    ) -> Vec<ConversationFailoverState> {
+        let snapshot: Vec<(String, ConversationFailoverState)> = {
+            let states = self.failover_states.read().await;
+            states
+                .iter()
+                .filter(|(_, s)| {
+                    !s.default_credential_changed
+                        && matches!(
+                            s.status,
+                            ConversationFailoverStatus::AllExhausted
+                                | ConversationFailoverStatus::OfferAvailable
+                                | ConversationFailoverStatus::PausedPartialTurn
+                        )
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        if snapshot.is_empty() {
+            return Vec::new();
+        }
+
+        let mut recomputed = Vec::with_capacity(snapshot.len());
+        for (agent_id, prev) in snapshot {
+            let exclude = prev
+                .current_slot_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(DEFAULT_ACCOUNT_SLOT_ID);
+            let (candidates, earliest_reset_at) = self
+                .build_failover_candidates_and_reset(
+                    prev.provider,
+                    exclude,
+                    quotas,
+                    prev.earliest_reset_at,
+                )
+                .await;
+            recomputed.push((agent_id, prev.epoch, candidates, earliest_reset_at));
+        }
+
+        let now = Utc::now();
+        let mut changed = Vec::new();
+        let mut states = self.failover_states.write().await;
+        for (agent_id, prev_epoch, candidates, earliest_reset_at) in recomputed {
+            let Some(state) = states.get_mut(&agent_id) else {
+                continue;
+            };
+            if state.epoch != prev_epoch || state.default_credential_changed {
+                continue;
+            }
+            let next_status = match state.status {
+                ConversationFailoverStatus::AllExhausted if !candidates.is_empty() => {
+                    ConversationFailoverStatus::OfferAvailable
+                }
+                ConversationFailoverStatus::OfferAvailable if candidates.is_empty() => {
+                    ConversationFailoverStatus::AllExhausted
+                }
+                ConversationFailoverStatus::AllExhausted
+                | ConversationFailoverStatus::OfferAvailable
+                | ConversationFailoverStatus::PausedPartialTurn => state.status,
+                _ => continue,
+            };
+            let status_changed = next_status != state.status;
+            let candidates_changed = state.candidates != candidates;
+            let reset_changed = state.earliest_reset_at != earliest_reset_at;
+            if !status_changed && !candidates_changed && !reset_changed {
+                continue;
+            }
+            state.status = next_status;
+            state.candidates = candidates;
+            state.earliest_reset_at = earliest_reset_at;
+            if status_changed {
+                state.detail = match next_status {
+                    ConversationFailoverStatus::OfferAvailable => {
+                        state.candidates.first().map(|c| {
+                            format!("Quota exhausted; `{}` ready for one-click switch", c.label)
+                        })
+                    }
+                    ConversationFailoverStatus::AllExhausted => {
+                        Some("All configured account slots are exhausted".to_string())
+                    }
+                    _ => state.detail.clone(),
+                };
+            }
+            state.updated_at = now;
+            changed.push(state.clone());
+        }
+        changed
     }
 
     /// Pick the highest-remaining READY spare slot for `provider` (excluding `exclude_slot_id`).
@@ -2624,5 +2798,173 @@ mod tests {
                 .exists(),
             "oauth token file must NEVER be shared into isolated slot"
         );
+    }
+
+    #[tokio::test]
+    async fn update_cached_quotas_clears_stale_default_exhausted_and_reconciles_failovers() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_reconcile_failover_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
+
+        // Seed a detected default Antigravity login currently stuck in Exhausted + future cooldown.
+        {
+            let mut map = mgr.detected_defaults.write().await;
+            map.insert(
+                ProviderKind::Antigravity,
+                DetectedDefaultAccount {
+                    email: Some("old@gmail.com".into()),
+                    principal_hash: Some(principal_hash_for_identity("old@gmail.com")),
+                    auth_state: AccountSlotAuthState::Exhausted,
+                    cooldown_until: Some(Utc::now() + chrono::Duration::hours(24)),
+                    detected_at: Utc::now(),
+                },
+            );
+        }
+
+        // Trigger both PausedPartialTurn and AllExhausted on "default" with zero ready spares.
+        let exhausted = QuotaSignal {
+            kind: QuotaSignalKind::EntitlementExhausted,
+            status_code: Some(429),
+            retry_after_secs: None,
+            resets_at: Some(Utc::now() + chrono::Duration::hours(24)),
+            message: "Quota exhausted".into(),
+        };
+        let (_, st_partial) = mgr
+            .on_quota_signal(
+                "ag_partial",
+                ProviderKind::Antigravity,
+                Some(DEFAULT_ACCOUNT_SLOT_ID),
+                &exhausted,
+                true,
+                Some("m_p"),
+                &[],
+            )
+            .await;
+        assert_eq!(
+            st_partial.status,
+            ConversationFailoverStatus::PausedPartialTurn
+        );
+        assert!(st_partial.candidates.is_empty());
+
+        let (_, st_all) = mgr
+            .on_quota_signal(
+                "ag_all",
+                ProviderKind::Antigravity,
+                Some(DEFAULT_ACCOUNT_SLOT_ID),
+                &exhausted,
+                false,
+                Some("m_a"),
+                &[],
+            )
+            .await;
+        assert_eq!(st_all.status, ConversationFailoverStatus::AllExhausted);
+        assert!(st_all.candidates.is_empty());
+
+        // 1. Fresh quota snapshot reporting 78% remaining on "default" MUST clear stale Exhausted + cooldown.
+        let default_recovered = ProviderQuotaSnapshot {
+            provider: ProviderKind::Antigravity,
+            status: Some(orbit_protocol::QuotaProbeStatus::Ready),
+            account_slot_id: None,
+            account_label: Some("new@gmail.com".into()),
+            windows: vec![QuotaWindow {
+                label: "Gemini · Weekly".into(),
+                used_percent: 22.0,
+                resets_at: None,
+                unknown: false,
+            }],
+            credits_remaining: None,
+            error: None,
+            updated_at: Utc::now(),
+        };
+        assert!(
+            mgr.update_cached_quotas(std::slice::from_ref(&default_recovered))
+                .await,
+            "fresh healthy quota should clear stale default Exhausted state"
+        );
+        let default_slot = mgr
+            .get_slot(ProviderKind::Antigravity, DEFAULT_ACCOUNT_SLOT_ID)
+            .await
+            .expect("default slot");
+        assert_eq!(default_slot.auth_state, AccountSlotAuthState::Ready);
+        assert!(default_slot.cooldown_until.is_none());
+
+        // 2. Adding a ready spare slot (`slot_1`) and reconciling active failovers MUST populate
+        //    candidates on `PausedPartialTurn` (keeping PausedPartialTurn) and promote `AllExhausted` -> `OfferAvailable`.
+        let (spare, _, _) = mgr
+            .create_slot(ProviderKind::Antigravity, "Spare".into(), None)
+            .await
+            .expect("create spare");
+        mgr.update_slot_identity(
+            ProviderKind::Antigravity,
+            &spare.slot_id,
+            Some("spare@gmail.com".into()),
+            Some(principal_hash_for_identity("spare@gmail.com")),
+            AccountSlotAuthState::Ready,
+            true,
+        )
+        .await;
+        let spare_quota = ProviderQuotaSnapshot {
+            provider: ProviderKind::Antigravity,
+            status: Some(orbit_protocol::QuotaProbeStatus::Ready),
+            account_slot_id: Some(spare.slot_id.clone()),
+            account_label: Some("spare@gmail.com".into()),
+            windows: vec![QuotaWindow {
+                label: "Gemini · Weekly".into(),
+                used_percent: 22.0,
+                resets_at: None,
+                unknown: false,
+            }],
+            credits_remaining: None,
+            error: None,
+            updated_at: Utc::now(),
+        };
+        let quotas = vec![default_recovered.clone(), spare_quota];
+        let updated = mgr.reconcile_active_failovers(&quotas).await;
+        assert_eq!(updated.len(), 2);
+
+        let partial_after = mgr
+            .get_failover_state("ag_partial")
+            .await
+            .expect("partial after");
+        assert_eq!(
+            partial_after.status,
+            ConversationFailoverStatus::PausedPartialTurn
+        );
+        assert_eq!(partial_after.candidates.len(), 1);
+        assert_eq!(partial_after.candidates[0].slot_id, spare.slot_id);
+        assert_eq!(partial_after.candidates[0].remaining_percent, Some(78.0));
+
+        let all_after = mgr.get_failover_state("ag_all").await.expect("all after");
+        assert_eq!(all_after.status, ConversationFailoverStatus::OfferAvailable);
+        assert_eq!(all_after.candidates.len(), 1);
+        assert_eq!(all_after.candidates[0].slot_id, spare.slot_id);
+
+        // 3. Removing the spare slot and reconciling demotes `OfferAvailable` back to `AllExhausted`
+        //    and clears stale candidates from `PausedPartialTurn`.
+        mgr.delete_slot(ProviderKind::Antigravity, &spare.slot_id)
+            .await
+            .expect("delete spare");
+        let demoted = mgr
+            .reconcile_active_failovers(std::slice::from_ref(&default_recovered))
+            .await;
+        assert_eq!(demoted.len(), 2);
+        assert_eq!(
+            mgr.get_failover_state("ag_all")
+                .await
+                .expect("all demoted")
+                .status,
+            ConversationFailoverStatus::AllExhausted
+        );
+        assert!(
+            mgr.get_failover_state("ag_partial")
+                .await
+                .expect("partial cleared")
+                .candidates
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1235,26 +1235,82 @@ impl DaemonRuntime {
         if !slot_snaps.is_empty() {
             snapshots.extend(slot_snaps);
             orbit_protocol::canonicalize_provider_quotas(&mut snapshots);
-            self.account_slots.update_cached_quotas(&snapshots).await;
-            self.account_slots
+            let _ = self.account_slots.update_cached_quotas(&snapshots).await;
+            let _ = self
+                .account_slots
                 .refresh_detected_accounts(force_spares)
                 .await;
             let _ = self
                 .orchestrator
                 .broadcast_tx
                 .send(crate::manager::DaemonBroadcast::AccountSlotsUpdated);
+            for updated in self
+                .account_slots
+                .reconcile_active_failovers(&snapshots)
+                .await
+            {
+                let _ = self
+                    .orchestrator
+                    .broadcast_tx
+                    .send(crate::manager::DaemonBroadcast::ConversationFailoverUpdated(updated));
+            }
             return (snapshots, true);
         }
         orbit_protocol::canonicalize_provider_quotas(&mut snapshots);
-        self.account_slots.update_cached_quotas(&snapshots).await;
+        let mut slots_updated = self.account_slots.update_cached_quotas(&snapshots).await;
         if force_spares {
-            self.account_slots.refresh_detected_accounts(true).await;
+            slots_updated |= self.account_slots.refresh_detected_accounts(true).await;
+        }
+        if force_spares || slots_updated {
             let _ = self
                 .orchestrator
                 .broadcast_tx
                 .send(crate::manager::DaemonBroadcast::AccountSlotsUpdated);
         }
+        for updated in self
+            .account_slots
+            .reconcile_active_failovers(&snapshots)
+            .await
+        {
+            let _ = self
+                .orchestrator
+                .broadcast_tx
+                .send(crate::manager::DaemonBroadcast::ConversationFailoverUpdated(updated));
+        }
         (snapshots, freshly_probed)
+    }
+
+    /// Invalidate caches, refresh detected default CLI logins, and propagate a host-wide default
+    /// credential change (`agy login`, `codex login`, `claude auth login`) to existing same-provider
+    /// sessions — including headless sessions with no UI client connected.
+    pub(crate) async fn handle_external_default_auth_change(&self, changed: &[ProviderKind]) {
+        if changed.is_empty() {
+            return;
+        }
+        self.invalidate_account_caches_for_changed_providers(changed)
+            .await;
+        self.account_slots.refresh_detected_accounts(true).await;
+        let _ = self
+            .orchestrator
+            .broadcast_tx
+            .send(crate::manager::DaemonBroadcast::AccountSlotsUpdated);
+        for prov in changed {
+            if self
+                .account_slots
+                .default_slot_for(*prov)
+                .await
+                .as_deref()
+                .is_none_or(|s| s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID)
+            {
+                self.orchestrator
+                    .propagate_global_account_switch(
+                        *prov,
+                        Some(orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID.to_string()),
+                        orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID,
+                    )
+                    .await;
+            }
+        }
     }
 
     /// Reconcile host credential switches, refresh quotas (respecting singleflight + TTLs),
@@ -1278,28 +1334,7 @@ impl DaemonRuntime {
             diff
         };
         if !changed.is_empty() {
-            self.invalidate_account_caches_for_changed_providers(&changed)
-                .await;
-            // Refresh detected host default logins before reloading live default-slot sessions so
-            // external CLI account switches (`agy login` / `codex login`) automatically propagate.
-            self.account_slots.refresh_detected_accounts(true).await;
-            for prov in &changed {
-                if self
-                    .account_slots
-                    .default_slot_for(*prov)
-                    .await
-                    .as_deref()
-                    .is_none_or(|s| s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID)
-                {
-                    self.orchestrator
-                        .propagate_global_account_switch(
-                            *prov,
-                            Some(orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID.to_string()),
-                            orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID,
-                        )
-                        .await;
-                }
-            }
+            self.handle_external_default_auth_change(&changed).await;
         }
 
         let (snapshots, freshly_probed) =
@@ -1729,10 +1764,9 @@ fn spawn_provider_auth_watcher(runtime: Arc<DaemonRuntime>) -> Option<notify::Re
             }
             tracing::info!(
                 providers = ?changed.iter().map(|p| p.slug()).collect::<Vec<_>>(),
-                "Detected external provider credential change; invalidating quota & catalog caches"
+                "Detected external provider credential change; invalidating caches & propagating to active sessions"
             );
-            rt.invalidate_account_caches_for_changed_providers(&changed)
-                .await;
+            rt.handle_external_default_auth_change(&changed).await;
             if rt.orchestrator.broadcast_tx.receiver_count() > 0 {
                 let _ = rt.refresh_and_record_provider_quotas(true, None).await;
                 let _ = rt.get_or_probe_provider_catalogs(true).await;
@@ -2216,5 +2250,139 @@ mod concurrent_bootstrap_tests {
             .await
             .expect("join daemon task")
             .expect("daemon clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn handle_external_default_auth_change_clears_paused_partial_turn_headless() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = DaemonRuntime::bootstrap(dir.path())
+            .await
+            .expect("bootstrap runtime");
+
+        // Create a workspace + unpinned Codex agent paused in `PausedPartialTurn` on `"default"`.
+        let now = chrono::Utc::now();
+        let cwd_str = dir.path().to_string_lossy().to_string();
+        rt.store
+            .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+                workspace_id: "ws_ext_relogin".into(),
+                title: "External Relogin Test".into(),
+                cwd: cwd_str.clone(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert workspace");
+        let ag = orbit_protocol::AgentSummary {
+            agent_id: "ag_ext_relogin".into(),
+            workspace_id: "ws_ext_relogin".into(),
+            cwd: cwd_str,
+            title: "Paused Session".into(),
+            provider: ProviderKind::Codex,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::FullAccess,
+            status: orbit_protocol::AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: orbit_protocol::AttentionState::None,
+            last_activity_at: None,
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
+            foreground_phase: None,
+        };
+        rt.store.upsert_agent(&ag, None).expect("upsert agent");
+
+        let exhausted = orbit_protocol::QuotaSignal {
+            kind: orbit_protocol::QuotaSignalKind::EntitlementExhausted,
+            status_code: Some(429),
+            retry_after_secs: None,
+            resets_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
+            message: "usage_limit_reached".into(),
+        };
+        let (_, paused_state) = rt
+            .account_slots
+            .on_quota_signal(
+                &ag.agent_id,
+                ProviderKind::Codex,
+                Some(orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID),
+                &exhausted,
+                true,
+                Some("m_partial"),
+                &[],
+            )
+            .await;
+        assert_eq!(
+            paused_state.status,
+            orbit_protocol::ConversationFailoverStatus::PausedPartialTurn
+        );
+
+        // An external default CLI credential change must propagate directly (even without
+        // waiting for a client-triggered quota refresh) and clear the paused failover state.
+        rt.handle_external_default_auth_change(&[ProviderKind::Codex])
+            .await;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = rt.account_slots.get_failover_state(&ag.agent_id).await;
+            if st
+                .as_ref()
+                .is_some_and(|s| s.status == orbit_protocol::ConversationFailoverStatus::Idle)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected PausedPartialTurn to clear to Idle after external default auth change, got: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let updated = rt
+            .store
+            .get_agent(&ag.agent_id)
+            .expect("get agent")
+            .expect("agent exists");
+        assert_eq!(
+            updated.account_slot_id(),
+            Some(orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID)
+        );
+        assert!(
+            updated.account_generation() >= 1,
+            "expected account generation bump on default credential reload"
+        );
     }
 }

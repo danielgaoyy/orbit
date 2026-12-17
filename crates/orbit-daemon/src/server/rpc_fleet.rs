@@ -192,6 +192,13 @@ async fn handle_wire_rpc_fleet_inner(
                     &rt.orchestrator.broadcast_tx,
                 )
                 .await;
+            } else {
+                let quotas = rt.account_slots.cached_quotas().await;
+                for updated in rt.account_slots.reconcile_active_failovers(&quotas).await {
+                    let _ = rt.orchestrator.broadcast_tx.send(
+                        DaemonBroadcast::ConversationFailoverUpdated(updated),
+                    );
+                }
             }
             Ok::<_, anyhow::Error>(())
         };

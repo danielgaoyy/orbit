@@ -768,6 +768,10 @@ async fn finalize_successful_login(
     // Trigger an immediate background quota refresh for this newly signed-in slot.
     let _ = slots_mgr.probe_single_slot_quota(provider, slot_id).await;
     let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
+    let cached_quotas = slots_mgr.cached_quotas().await;
+    for updated in slots_mgr.reconcile_active_failovers(&cached_quotas).await {
+        let _ = broadcast_tx.send(DaemonBroadcast::ConversationFailoverUpdated(updated));
+    }
 
     {
         let mut map = active.write().await;

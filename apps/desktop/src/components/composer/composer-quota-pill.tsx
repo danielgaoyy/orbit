@@ -10,7 +10,10 @@ import {
   resolveActiveSlotForAgent,
 } from "@/lib/accounts";
 import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
-import { resolveQuotaSummary } from "@/lib/composer-footer-prefs";
+import {
+  resolveQuotaPillPresentation,
+  resolveQuotaSummary,
+} from "@/lib/composer-footer-prefs";
 import { useI18n } from "@/lib/i18n";
 import { scheduleIdleTask } from "@/lib/idle-schedule";
 import {
@@ -66,14 +69,10 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     const ag = s.hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId);
     return ag?.labels?.["orbit.account_slot_id"] ?? null;
   });
-  const hasActiveFailover = useOrbitSelector((s) =>
+  const activeFailover = useOrbitSelector((s) =>
     agentId
-      ? Boolean(
-          s.hostDetails[hostId]?.active_failovers?.some(
-            (f) => f.agent_id === agentId && f.status !== "idle",
-          ),
-        )
-      : false,
+      ? (s.hostDetails[hostId]?.active_failovers?.find((f) => f.agent_id === agentId) ?? null)
+      : null,
   );
 
   const [internalOpen, setInternalOpen] = useState(false);
@@ -126,13 +125,16 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     [t],
   );
 
-  const { activeSlot, snapshot, summary, isExhausted, resetAtIso } = useMemo(() => {
+  const { activeSlot, snapshot, presentation, resetAtIso } = useMemo(() => {
     if (!provider) {
       return {
         activeSlot: null,
         snapshot: null,
-        summary: null,
-        isExhausted: false,
+        presentation: resolveQuotaPillPresentation({
+          summary: null,
+          isSlotExhausted: false,
+          hasFailoverForSlot: false,
+        }),
         resetAtIso: null,
       };
     }
@@ -140,7 +142,7 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     const slotHint = pinnedSlotId
       ? { provider, labels: { "orbit.account_slot_id": pinnedSlotId } }
       : { provider, labels: undefined };
-    const slot = resolveActiveSlotForAgent(slotHint, providerSlots);
+    const slot = resolveActiveSlotForAgent(slotHint, providerSlots, activeFailover);
     const snap = slot
       ? findQuotaSnapshotForSlot(slot, quotas)
       : (quotas.find(
@@ -159,20 +161,26 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
         Date.parse(slot.cooldown_until) > Date.now(),
     );
     const slotExplicitlyExhausted = slot?.auth_state === "exhausted" || slotCooldownActive;
-    const relevantWindowExhausted =
-      resolvedSummary?.remainingPercent !== null &&
-      resolvedSummary?.remainingPercent !== undefined &&
-      resolvedSummary.remainingPercent <= 0;
-    const exhausted = hasActiveFailover || slotExplicitlyExhausted || relevantWindowExhausted;
+    const hasFailoverForSlot = Boolean(
+      activeFailover &&
+        activeFailover.status !== "idle" &&
+        (!activeFailover.current_slot_id ||
+          !slot ||
+          activeFailover.current_slot_id === slot.slot_id),
+    );
+    const resolvedPresentation = resolveQuotaPillPresentation({
+      summary: resolvedSummary,
+      isSlotExhausted: slotExplicitlyExhausted,
+      hasFailoverForSlot,
+    });
     const resetIso = slot ? getSlotResetAt(slot, quotas) : null;
     return {
       activeSlot: slot,
       snapshot: snap,
-      summary: resolvedSummary,
-      isExhausted: exhausted,
+      presentation: resolvedPresentation,
       resetAtIso: resetIso,
     };
-  }, [provider, model, allSlots, pinnedSlotId, quotas, hasActiveFailover]);
+  }, [provider, model, allSlots, pinnedSlotId, quotas, activeFailover]);
 
   const windowGroups = useMemo(
     () => (open && snapshot ? groupQuotaWindows(snapshot.provider, snapshot.windows) : []),
@@ -183,21 +191,14 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     [open, resetAtIso, resetFormatters],
   );
 
-  if (!hostId || !provider) {
+  if (!hostId || !provider || !presentation.visible) {
     return null;
   }
 
-  const effectiveRemaining =
-    summary?.remainingPercent ?? (isExhausted ? 0 : null);
-  const creditsRemaining = summary?.creditsRemaining ?? null;
-
-  if (!isExhausted && effectiveRemaining === null && creditsRemaining === null) {
-    return null;
-  }
-
+  const { effectiveRemaining, creditsRemaining, isZeroExhausted, severity } = presentation;
   const providerLabel = formatProviderLabel(provider);
-  const isDanger = isExhausted || (effectiveRemaining !== null && effectiveRemaining <= 10);
-  const isWarning = !isDanger && effectiveRemaining !== null && effectiveRemaining <= 25;
+  const isDanger = severity === "danger";
+  const isWarning = severity === "warning";
   const creditsLabel =
     creditsRemaining !== null
       ? t("usage.credits", {
@@ -231,7 +232,7 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
           aria-label={ariaLabel}
           className={cn(
             "inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-1.5 font-mono text-[11px] leading-none tabular-nums transition-colors",
-            isExhausted && (effectiveRemaining ?? 0) <= 0
+            isZeroExhausted
               ? "bg-signal-warning-bg text-signal-warning hover:opacity-90"
               : isDanger
                 ? cn(
@@ -369,7 +370,7 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
                 </div>
               ))}
             </div>
-          ) : isExhausted ? (
+          ) : isZeroExhausted ? (
             <div className="border-border-subtle flex items-center justify-between gap-2 border-t pt-2 text-[11px]">
               <span className="text-signal-warning font-medium">
                 {t("accounts.statusExhausted")}

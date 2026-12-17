@@ -4530,15 +4530,21 @@ impl AgentOrchestrator {
                 .slots
                 .with_existing_state(&aid, |st| st.started_account_slot_id.clone())
                 .flatten();
+            let failover_state = mgr.get_failover_state(&aid).await;
             let effective_current = started_slot
                 .or_else(|| ag.account_slot_id().map(ToOwned::to_owned))
+                .or_else(|| {
+                    failover_state
+                        .as_ref()
+                        .filter(|s| s.status != orbit_protocol::ConversationFailoverStatus::Idle)
+                        .and_then(|s| s.current_slot_id.clone())
+                })
                 .or_else(|| prev_default_slot.clone());
             let is_same_slot = effective_current.as_deref() == Some(target_slot_id);
             let is_default_reload = target_slot_id == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID
                 && effective_current
                     .as_deref()
                     .is_none_or(|s| s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID);
-            let failover_state = mgr.get_failover_state(&aid).await;
             let is_quota_blocked = failover_state
                 .as_ref()
                 .is_some_and(|s| s.status.is_quota_blocked());

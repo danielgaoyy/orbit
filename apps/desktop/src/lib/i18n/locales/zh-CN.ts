@@ -3038,6 +3038,9 @@ export const zhCN: MessageDictionary = {
   "media.streamOriginal": "原画",
   "media.streamFastTooltip": "优化后的远程预览流，秒开更丝滑",
   "media.streamOriginalTooltip": "切换为原始未压缩视频流",
+  "media.unableToLoadImage": "无法加载图片",
+  "media.unableToLoadAttachment": "无法加载媒体附件",
+  "media.loadingAttachment": "正在加载 {name}…",
   "settings.cloudRateLimitWait": "已触发云同步速率限制，请在 {seconds} 秒后重试。",
   "settings.cloudRateLimitNoReauth": "你的云同步会话仍然有效，无需重新登录。",
 };

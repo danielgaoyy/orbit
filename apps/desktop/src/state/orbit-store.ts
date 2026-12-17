@@ -7,7 +7,6 @@ import {
   hasNonEmptyScopeDraft,
 } from "@/lib/draft-persistence";
 import { registerOrbitLinkOpener } from "@/lib/file-links";
-import { basenameOfPath, detectAttachmentModality } from "@/lib/media-utils";
 import {
   type NotificationSoundTone,
 } from "@/lib/notification-sound";
@@ -41,7 +40,11 @@ import { createSideQuestionSlice } from "./slices/side-question-slice";
 import { createStageStreamSlice } from "./slices/stage-stream-slice";
 import { createTerminalSlice, terminalOwnerChanged } from "./slices/terminal-slice";
 import { createUpdaterSlice } from "./slices/updater-slice";
-import { createWorkspaceSlice } from "./slices/workspace-slice";
+import {
+  buildMediaLinkPreviewTarget,
+  collectDesktopHostRootEntries,
+  createWorkspaceSlice,
+} from "./slices/workspace-slice";
 import {
   loadPersistedSidePanelSnapshots,
   savePersistedSidePanelSnapshots,
@@ -112,6 +115,7 @@ export {
 export {
   STORE_TOPICS,
   TOPIC_BIT,
+  collectDesktopHostRootEntries,
   composerScopeKey,
   fileCacheKey,
   isSubagentArchived,
@@ -1199,10 +1203,9 @@ if (typeof window !== "undefined" && window.matchMedia) {
 
 registerOrbitLinkOpener({
   openFile(rawPath, opts) {
-    const modality = !opts?.focusLine ? detectAttachmentModality(rawPath) : null;
-    if (modality) {
-      const snap = kernel.getState();
-      orbitActions.openMediaPreview({ kind: modality, filename: basenameOfPath(rawPath), path: rawPath, hostId: opts?.hostId ?? snap.selectedHostId ?? null, cwd: opts?.cwd ?? snap.selectedWorkspaceCwd ?? "~" });
+    const mediaTarget = !opts?.focusLine ? buildMediaLinkPreviewTarget(kernel.getState(), rawPath, opts) : null;
+    if (mediaTarget) {
+      orbitActions.openMediaPreview(mediaTarget);
       return;
     }
     orbitActions.openFileInSidePanel(rawPath, opts);

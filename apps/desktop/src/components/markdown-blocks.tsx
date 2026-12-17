@@ -628,7 +628,7 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
           </button>
         </div>
       )}
-      {alt?.trim() && (
+      {alt?.trim() && (Boolean(resolvedUrl && !failed) || alt.trim() !== label) && (
         <figcaption className="text-ink-tertiary px-0.5 text-[11px]">{alt.trim()}</figcaption>
       )}
     </figure>

@@ -3070,6 +3070,9 @@ export const en = {
   "media.streamOriginal": "Original",
   "media.streamFastTooltip": "Optimized remote preview stream for instant playback",
   "media.streamOriginalTooltip": "Original unmodified video stream",
+  "media.unableToLoadImage": "Unable to load image",
+  "media.unableToLoadAttachment": "Unable to load media attachment",
+  "media.loadingAttachment": "Loading {name}…",
   "settings.cloudRateLimitWait": "Cloud Sync rate limit reached. Try again in {seconds}s.",
   "settings.cloudRateLimitNoReauth": "Your Cloud Sync session is still valid — no need to sign in again.",
 } as const;

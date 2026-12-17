@@ -3183,6 +3183,20 @@ pub struct LocalFileReadScope<'a> {
     /// Exact canonicalized system-temp regular files authorized read-only because an agent
     /// session on this local host explicitly referenced them.
     pub extra_allowed_temp_files: &'a [PathBuf],
+    /// Exact canonicalized regular files (owned by the current user, excluding sensitive
+    /// directories/files and `.git` internals) authorized read-only because an agent session
+    /// on this local host explicitly referenced them in structured timeline metadata.
+    pub extra_allowed_referenced_files: &'a [PathBuf],
+    /// Exact canonicalized regular media files authorized read-only ONLY after 4 KiB
+    /// magic-byte sniffing confirms viewer-safe media, because an agent message linked them.
+    pub extra_allowed_media_files: &'a [PathBuf],
+}
+
+fn is_any_local_git_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(part) => part == ".git",
+        _ => false,
+    })
 }
 
 fn resolve_local_allowed_temp_file_if_authorized(
@@ -3211,7 +3225,7 @@ fn resolve_local_allowed_temp_file_if_authorized(
     if !orbit_store::temp_refs::is_path_strictly_inside_system_temp(&canonical) {
         return None;
     }
-    if is_sensitive_local_read_only_path(&canonical) {
+    if is_sensitive_local_read_only_path(&canonical) || is_any_local_git_component(&canonical) {
         return None;
     }
     let lmeta_canon = fs::symlink_metadata(&canonical).ok()?;
@@ -3226,6 +3240,124 @@ fn resolve_local_allowed_temp_file_if_authorized(
         .iter()
         .any(|allowed| allowed == &canonical)
         .then_some(canonical)
+}
+
+fn resolve_local_allowed_referenced_file_if_authorized(
+    trimmed: &str,
+    allow_agent_log_roots: bool,
+    allowed_files: &[PathBuf],
+) -> Option<PathBuf> {
+    use std::path::Component;
+
+    if !allow_agent_log_roots || allowed_files.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
+    {
+        resolve_user_home()?.join(rest)
+    } else {
+        let p = Path::new(trimmed);
+        if !p.is_absolute() {
+            return None;
+        }
+        p.to_path_buf()
+    };
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let lmeta_cand = fs::symlink_metadata(&candidate).ok()?;
+    if lmeta_cand.file_type().is_symlink() || !lmeta_cand.is_file() {
+        return None;
+    }
+    let canonical = orbit_store::temp_refs::canonicalize_clean(&candidate).ok()?;
+    if is_sensitive_local_read_only_path(&canonical) || is_any_local_git_component(&canonical) {
+        return None;
+    }
+    let lmeta_canon = fs::symlink_metadata(&canonical).ok()?;
+    if lmeta_canon.file_type().is_symlink() || !lmeta_canon.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&lmeta_canon) {
+        return None;
+    }
+    allowed_files
+        .iter()
+        .any(|allowed| allowed == &canonical)
+        .then_some(canonical)
+}
+
+struct ResolvedLocalFileAccess {
+    canonical: PathBuf,
+    require_media_sniff: bool,
+    require_current_user_owner: bool,
+}
+
+impl ResolvedLocalFileAccess {
+    fn standard(canonical: PathBuf) -> Self {
+        Self {
+            canonical,
+            require_media_sniff: false,
+            require_current_user_owner: false,
+        }
+    }
+
+    fn referenced_file(canonical: PathBuf) -> Self {
+        Self {
+            canonical,
+            require_media_sniff: false,
+            require_current_user_owner: true,
+        }
+    }
+
+    fn referenced_media(canonical: PathBuf) -> Self {
+        Self {
+            canonical,
+            require_media_sniff: true,
+            require_current_user_owner: true,
+        }
+    }
+}
+
+fn resolve_local_extra_file_access(
+    trimmed: &str,
+    allow_agent_log_roots: bool,
+    scope: LocalFileReadScope<'_>,
+) -> Option<ResolvedLocalFileAccess> {
+    if let Some(reg_path) = resolve_local_registered_root_file_if_allowed(
+        trimmed,
+        allow_agent_log_roots,
+        scope.extra_allowed_roots,
+    ) {
+        return Some(ResolvedLocalFileAccess::standard(reg_path));
+    }
+    if let Some(temp_path) = resolve_local_allowed_temp_file_if_authorized(
+        trimmed,
+        allow_agent_log_roots,
+        scope.extra_allowed_temp_files,
+    ) {
+        return Some(ResolvedLocalFileAccess::referenced_file(temp_path));
+    }
+    if let Some(ref_path) = resolve_local_allowed_referenced_file_if_authorized(
+        trimmed,
+        allow_agent_log_roots,
+        scope.extra_allowed_referenced_files,
+    ) {
+        return Some(ResolvedLocalFileAccess::referenced_file(ref_path));
+    }
+    if let Some(media_path) = resolve_local_allowed_referenced_file_if_authorized(
+        trimmed,
+        allow_agent_log_roots,
+        scope.extra_allowed_media_files,
+    ) {
+        return Some(ResolvedLocalFileAccess::referenced_media(media_path));
+    }
+    None
 }
 
 fn resolve_allowed_local_file_path(
@@ -3251,7 +3383,7 @@ fn resolve_allowed_local_file_path_with_extra_roots(
         &worktree_roots,
         LocalFileReadScope {
             extra_allowed_roots,
-            extra_allowed_temp_files: &[],
+            ..Default::default()
         },
     )
 }
@@ -3279,6 +3411,23 @@ fn resolve_allowed_local_file_path_with_roots_and_scope(
     worktree_roots: &ManagedLocalWorktreeRoots,
     scope: LocalFileReadScope<'_>,
 ) -> Result<PathBuf, String> {
+    resolve_allowed_local_file_access_with_roots_and_scope(
+        cwd,
+        raw_path,
+        allow_agent_log_roots,
+        worktree_roots,
+        scope,
+    )
+    .map(|access| access.canonical)
+}
+
+fn resolve_allowed_local_file_access_with_roots_and_scope(
+    cwd: Option<&str>,
+    raw_path: &str,
+    allow_agent_log_roots: bool,
+    worktree_roots: &ManagedLocalWorktreeRoots,
+    scope: LocalFileReadScope<'_>,
+) -> Result<ResolvedLocalFileAccess, String> {
     use std::path::Component;
 
     let normalized = orbit_protocol::media::normalize_media_path_input(raw_path);
@@ -3326,23 +3475,13 @@ fn resolve_allowed_local_file_path_with_roots_and_scope(
     })();
 
     if let Some(att_path) = artifact_direct {
-        return Ok(att_path);
+        return Ok(ResolvedLocalFileAccess::standard(att_path));
     }
 
     let Some(raw_cwd) = cwd else {
-        if let Some(reg_path) = resolve_local_registered_root_file_if_allowed(
-            trimmed,
-            allow_agent_log_roots,
-            scope.extra_allowed_roots,
-        ) {
-            return Ok(reg_path);
-        }
-        if let Some(temp_path) = resolve_local_allowed_temp_file_if_authorized(
-            trimmed,
-            allow_agent_log_roots,
-            scope.extra_allowed_temp_files,
-        ) {
-            return Ok(temp_path);
+        if let Some(extra) = resolve_local_extra_file_access(trimmed, allow_agent_log_roots, scope)
+        {
+            return Ok(extra);
         }
         return Err(format!(
             "Access denied: `{trimmed}` is outside the allowed attachments directory"
@@ -3364,19 +3503,10 @@ fn resolve_allowed_local_file_path_with_roots_and_scope(
     let canonical_cwd = match fs::canonicalize(&resolved_cwd) {
         Ok(c) => c,
         Err(e) => {
-            if let Some(reg_path) = resolve_local_registered_root_file_if_allowed(
-                trimmed,
-                allow_agent_log_roots,
-                scope.extra_allowed_roots,
-            ) {
-                return Ok(reg_path);
-            }
-            if let Some(temp_path) = resolve_local_allowed_temp_file_if_authorized(
-                trimmed,
-                allow_agent_log_roots,
-                scope.extra_allowed_temp_files,
-            ) {
-                return Ok(temp_path);
+            if let Some(extra) =
+                resolve_local_extra_file_access(trimmed, allow_agent_log_roots, scope)
+            {
+                return Ok(extra);
             }
             return Err(format!("Workspace directory unavailable: {e}"));
         }
@@ -3415,33 +3545,27 @@ fn resolve_allowed_local_file_path_with_roots_and_scope(
                 && let Ok(fallback) = fs::canonicalize(canonical_cwd.join(&rel))
                 && fallback.starts_with(&canonical_cwd)
             {
-                return Ok(fallback);
+                return Ok(ResolvedLocalFileAccess::standard(fallback));
             }
             return Err(format!("Cannot read `{trimmed}`: {orig_err}"));
         }
     };
-    let allowed = canon.starts_with(&canonical_cwd)
+    if canon.starts_with(&canonical_cwd)
         || is_in_managed_root(&canon)
         || (allow_agent_log_roots
             && is_same_repo_local_worktree_file(&canonical_cwd, &canon, worktree_roots))
-        || resolve_local_registered_root_file_if_allowed(
-            trimmed,
-            allow_agent_log_roots,
-            scope.extra_allowed_roots,
-        )
-        .is_some_and(|reg| reg == canon)
-        || resolve_local_allowed_temp_file_if_authorized(
-            trimmed,
-            allow_agent_log_roots,
-            scope.extra_allowed_temp_files,
-        )
-        .is_some_and(|tmp| std::fs::canonicalize(&tmp).ok().as_ref() == Some(&canon));
-    if !allowed {
-        return Err(format!(
-            "Access denied: `{trimmed}` is outside the workspace directory"
-        ));
+    {
+        return Ok(ResolvedLocalFileAccess::standard(canon));
     }
-    Ok(canon)
+    if let Some(mut extra) = resolve_local_extra_file_access(trimmed, allow_agent_log_roots, scope)
+        && fs::canonicalize(&extra.canonical).ok().as_ref() == Some(&canon)
+    {
+        extra.canonical = canon;
+        return Ok(extra);
+    }
+    Err(format!(
+        "Access denied: `{trimmed}` is outside the workspace directory"
+    ))
 }
 
 fn is_local_path_inside_git(canonical_cwd: &Path, canonical_target: &Path) -> bool {
@@ -3601,7 +3725,7 @@ pub fn read_local_workspace_file_chunk_with_roots(
         allow_writable,
         LocalFileReadScope {
             extra_allowed_roots,
-            extra_allowed_temp_files: &[],
+            ..Default::default()
         },
     )
 }
@@ -3627,19 +3751,17 @@ pub fn resolve_local_media_file_with_scope(
     let home = resolve_user_home();
     let worktree_roots = ManagedLocalWorktreeRoots::from_env(home.as_deref());
     let trimmed = raw_path.trim();
-    let canonical = resolve_allowed_local_file_path_with_roots_and_scope(
+    let access = resolve_allowed_local_file_access_with_roots_and_scope(
         Some(cwd),
         trimmed,
         true,
         &worktree_roots,
         scope,
     )?;
+    let canonical = access.canonical;
     let (mut file, meta) = open_validated_local_regular_file(&canonical, trimmed)?;
     #[cfg(unix)]
-    if scope
-        .extra_allowed_temp_files
-        .iter()
-        .any(|p| p == &canonical)
+    if access.require_current_user_owner
         && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
     {
         return Err(format!(
@@ -3702,19 +3824,17 @@ pub fn read_local_workspace_file_chunk_with_scope(
     let home = resolve_user_home();
     let worktree_roots = ManagedLocalWorktreeRoots::from_env(home.as_deref());
     let trimmed = raw_path.trim();
-    let canonical = resolve_allowed_local_file_path_with_roots_and_scope(
+    let access = resolve_allowed_local_file_access_with_roots_and_scope(
         Some(cwd),
         trimmed,
         true,
         &worktree_roots,
         scope,
     )?;
+    let canonical = access.canonical;
     let (mut file, meta) = open_validated_local_regular_file(&canonical, trimmed)?;
     #[cfg(unix)]
-    if scope
-        .extra_allowed_temp_files
-        .iter()
-        .any(|p| p == &canonical)
+    if access.require_current_user_owner
         && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
     {
         return Err(format!(
@@ -3730,6 +3850,11 @@ pub fn read_local_workspace_file_chunk_with_scope(
     let clean_expected_etag = expected_etag.map(str::trim).filter(|s| !s.is_empty());
 
     if start_offset > 0 {
+        if access.require_media_sniff {
+            return Err(format!(
+                "Access denied: `{trimmed}` is outside the workspace directory"
+            ));
+        }
         if start_offset > LOCAL_CHUNKED_MAX_FILE_BYTES {
             return Err(format!(
                 "Chunk offset `{start_offset}` exceeds maximum chunked read limit ({LOCAL_CHUNKED_MAX_FILE_BYTES} bytes)"
@@ -3935,6 +4060,12 @@ pub fn read_local_workspace_file_chunk_with_scope(
             next_offset_bytes: final_len,
             etag_mismatch: false,
         });
+    }
+
+    if access.require_media_sniff {
+        return Err(format!(
+            "Access denied: `{trimmed}` is outside the workspace directory"
+        ));
     }
 
     let cap = max_bytes
@@ -5164,6 +5295,7 @@ mod tests {
         let scope = LocalFileReadScope {
             extra_allowed_roots: &[],
             extra_allowed_temp_files: &allow_list,
+            ..Default::default()
         };
         let ws_str = ws.to_string_lossy().to_string();
 
@@ -5327,6 +5459,139 @@ mod tests {
         assert_eq!(
             switched.previous_branch.as_deref(),
             Some("feat/local-created")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_referenced_file_and_media_link_scope_enforces_sniff_and_blocks_secrets() {
+        let root = std::env::temp_dir().join(format!("orbit_local_ref_{}", uuid::Uuid::new_v4()));
+        let ws = root.join("workspace");
+        let cache = root.join(".cache").join("mesh_craft");
+        let git_dir = cache.join(".git");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&git_dir).expect("mkdir git");
+
+        let real_png = cache.join("diff6x.png");
+        let spoofed_png = cache.join("fake_secret.png");
+        let structured_txt = cache.join("summary.json");
+        let sensitive_env = cache.join(".env");
+        let git_config = git_dir.join("config");
+        let unreferenced_png = cache.join("unreferenced.png");
+
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        fs::write(&real_png, png_bytes).expect("write png");
+        fs::write(&spoofed_png, b"SECRET_TOKEN=nope\n").expect("write spoof");
+        fs::write(&structured_txt, b"{\"ok\":true}\n").expect("write json");
+        fs::write(&sensitive_env, b"API_KEY=1\n").expect("write env");
+        fs::write(&git_config, b"[core]\n").expect("write git cfg");
+        fs::write(&unreferenced_png, png_bytes).expect("write unref png");
+
+        let canon_png = orbit_store::temp_refs::canonicalize_clean(&real_png).expect("canon png");
+        let canon_spoof =
+            orbit_store::temp_refs::canonicalize_clean(&spoofed_png).expect("canon spoof");
+        let canon_txt =
+            orbit_store::temp_refs::canonicalize_clean(&structured_txt).expect("canon txt");
+        let canon_env =
+            orbit_store::temp_refs::canonicalize_clean(&sensitive_env).expect("canon env");
+        let canon_git = orbit_store::temp_refs::canonicalize_clean(&git_config).expect("canon git");
+
+        let ref_list = vec![canon_txt, canon_env.clone(), canon_git.clone()];
+        let media_list = vec![canon_png, canon_spoof, canon_env, canon_git];
+        let scope = LocalFileReadScope {
+            extra_allowed_roots: &[],
+            extra_allowed_temp_files: &[],
+            extra_allowed_referenced_files: &ref_list,
+            extra_allowed_media_files: &media_list,
+        };
+        let ws_str = ws.to_string_lossy().to_string();
+
+        // Media-link-authorized real PNG succeeds via both local media streaming and file read
+        let resolved =
+            resolve_local_media_file_with_scope(&ws_str, &real_png.to_string_lossy(), scope)
+                .expect("media-link PNG must resolve locally");
+        assert_eq!(resolved.mime_type, "image/png");
+
+        let read_png = read_local_workspace_file_chunk_with_scope(
+            &ws_str,
+            &format!("file://{}", real_png.to_string_lossy()),
+            None,
+            None,
+            None,
+            true,
+            scope,
+        )
+        .expect("media-link PNG must read locally");
+        assert_eq!(read_png.content_kind, "image");
+        assert!(!read_png.writable);
+
+        // Offset continuation on media-link-only file must be rejected
+        assert!(
+            read_local_workspace_file_chunk_with_scope(
+                &ws_str,
+                &real_png.to_string_lossy(),
+                Some(2),
+                None,
+                None,
+                true,
+                scope,
+            )
+            .is_err()
+        );
+
+        // Spoofed plaintext .png must fail magic-byte sniff in both local readers
+        assert!(
+            resolve_local_media_file_with_scope(&ws_str, &spoofed_png.to_string_lossy(), scope)
+                .is_err()
+        );
+        assert!(
+            read_local_workspace_file_chunk_with_scope(
+                &ws_str,
+                &spoofed_png.to_string_lossy(),
+                None,
+                None,
+                None,
+                true,
+                scope,
+            )
+            .is_err()
+        );
+
+        // Structured-referenced JSON succeeds read-only
+        let read_txt = read_local_workspace_file_chunk_with_scope(
+            &ws_str,
+            &structured_txt.to_string_lossy(),
+            None,
+            None,
+            None,
+            true,
+            scope,
+        )
+        .expect("structured JSON must read locally");
+        assert_eq!(read_txt.content, "{\"ok\":true}\n");
+        assert!(!read_txt.writable);
+
+        // Secrets, `.git`, unreferenced files, and external open remain strictly denied
+        for denied in [&sensitive_env, &git_config, &unreferenced_png] {
+            assert!(
+                read_local_workspace_file_chunk_with_scope(
+                    &ws_str,
+                    &denied.to_string_lossy(),
+                    None,
+                    None,
+                    None,
+                    true,
+                    scope,
+                )
+                .is_err(),
+                "local path {} must remain denied",
+                denied.display()
+            );
+        }
+        assert!(
+            validate_external_local_file(Some(&ws_str), &real_png.to_string_lossy()).is_err(),
+            "external OS open must continue denying out-of-workspace referenced files"
         );
 
         let _ = fs::remove_dir_all(&root);

@@ -2238,75 +2238,8 @@ pub fn parse_markdown_blocks_with_options(
         });
     }
 
-    append_inline_media_previews_for_local_links(&mut blocks);
     populate_rich_block_hashes(&mut blocks);
     blocks
-}
-
-fn append_inline_media_previews_for_local_links(blocks: &mut Vec<RichBlockView>) {
-    const MAX_AUTO_PROMOTED_MEDIA_PER_MESSAGE: usize = 8;
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for block in blocks.iter() {
-        if let RichBlockView::Media { url, .. } = block {
-            seen.insert(orbit_protocol::media::normalize_media_path_input(url));
-        }
-    }
-    let mut promoted = 0usize;
-    let mut out = Vec::with_capacity(blocks.len());
-    for block in std::mem::take(blocks) {
-        let mut extras: Vec<RichBlockView> = Vec::new();
-        if promoted < MAX_AUTO_PROMOTED_MEDIA_PER_MESSAGE {
-            let spans_opt = match &block {
-                RichBlockView::Paragraph { spans, .. } | RichBlockView::ListItem { spans, .. } => {
-                    Some(spans.as_slice())
-                }
-                _ => None,
-            };
-            if let Some(spans) = spans_opt {
-                for span in spans {
-                    if promoted >= MAX_AUTO_PROMOTED_MEDIA_PER_MESSAGE {
-                        break;
-                    }
-                    let Some(ref raw_url) = span.link_url else {
-                        continue;
-                    };
-                    let trimmed = raw_url.trim();
-                    let lower = trimmed.to_ascii_lowercase();
-                    if trimmed.is_empty()
-                        || lower.starts_with("http://")
-                        || lower.starts_with("https://")
-                        || lower.starts_with("mailto:")
-                        || lower.starts_with('#')
-                    {
-                        continue;
-                    }
-                    let Some(inferred) = orbit_protocol::media::infer_media_from_path_hint(trimmed)
-                    else {
-                        continue;
-                    };
-                    let media_kind = match inferred.modality {
-                        orbit_protocol::media::AttachmentModality::Image => "image",
-                        orbit_protocol::media::AttachmentModality::Video => "video",
-                        _ => continue,
-                    };
-                    let norm = orbit_protocol::media::normalize_media_path_input(trimmed);
-                    if norm.is_empty() || !seen.insert(norm) {
-                        continue;
-                    }
-                    extras.push(RichBlockView::Media {
-                        url: trimmed.to_string(),
-                        alt: span.text.trim().to_string(),
-                        media_kind: media_kind.to_string(),
-                        content_hash: String::new(),
-                    });
-                    promoted += 1;
-                }
-            }
-        }
-        out.push(block);
-        out.extend(extras);
-    }
-    *blocks = out;
 }
 
 pub(crate) fn heading_level_u8(level: HeadingLevel) -> u8 {

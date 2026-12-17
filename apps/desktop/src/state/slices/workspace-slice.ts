@@ -1,4 +1,5 @@
 import { isAbsoluteHostPath } from "../../lib/host-path.ts";
+import { basenameOfPath, detectAttachmentModality } from "../../lib/media-utils.ts";
 import {
   t,
 } from "@/lib/i18n";
@@ -55,6 +56,7 @@ import type {
   DiffLayoutMode,
   FileEditorDraftState,
   FileViewCacheEntry,
+  MediaPreviewTarget,
   OrbitUiState,
   OverviewSectionId,
   ReviewScope,
@@ -62,7 +64,7 @@ import type {
   SidePanelTab,
 } from "../store-types";
 
-function collectDesktopHostRootEntries(snap: OrbitUiState): CrossHostRootEntry[] {
+export function collectDesktopHostRootEntries(snap: OrbitUiState): CrossHostRootEntry[] {
   const rootsByHost = new Map<string, Set<string>>();
   const pushRoot = (hid: string | undefined | null, candidate: string | undefined | null) => {
     const h = hid?.trim();
@@ -98,6 +100,54 @@ function collectDesktopHostRootEntries(snap: OrbitUiState): CrossHostRootEntry[]
     hostId: hid,
     roots: Array.from(roots),
   }));
+}
+
+export function resolveInitialFileLinkTarget(
+  snap: OrbitUiState,
+  rawPath: string,
+  opts?: { hostId?: string; cwd?: string },
+): { hostId: string; cwd: string; cleanPath: string } | null {
+  const scope = resolveActiveFileTargetScope(snap);
+  const hostId = opts?.hostId ?? scope.hostId ?? snap.selectedHostId;
+  const cwd = opts?.cwd ?? scope.cwd ?? snap.selectedWorkspaceCwd ?? "~";
+  const normalizedCandidate = normalizeWorkspacePathCandidate(rawPath, cwd);
+  if (!hostId || !normalizedCandidate) return null;
+
+  const cachedFiles = snap.workspaceFilesCache[`${hostId}::${cwd}`];
+  const resolvedFromCache =
+    !isAbsoluteHostPath(normalizedCandidate) && !normalizedCandidate.startsWith("~/")
+      ? resolveUniqueWorkspaceFileSuffix(normalizedCandidate, cachedFiles)
+      : null;
+  return {
+    hostId,
+    cwd,
+    cleanPath: resolvedFromCache ?? normalizedCandidate,
+  };
+}
+
+export function buildMediaLinkPreviewTarget(
+  snap: OrbitUiState,
+  rawPath: string,
+  opts?: { hostId?: string; cwd?: string; fallbackPath?: string },
+): MediaPreviewTarget | null {
+  const modality = detectAttachmentModality(rawPath);
+  if (!modality) return null;
+  const resolved = resolveInitialFileLinkTarget(snap, rawPath, opts);
+  if (!resolved) return null;
+  const normalizedFallback = opts?.fallbackPath
+    ? normalizeWorkspacePathCandidate(opts.fallbackPath, resolved.cwd)
+    : null;
+  return {
+    kind: modality,
+    filename: basenameOfPath(resolved.cleanPath || rawPath),
+    path: resolved.cleanPath,
+    fallbackPath:
+      normalizedFallback && normalizedFallback !== resolved.cleanPath
+        ? normalizedFallback
+        : null,
+    hostId: resolved.hostId,
+    cwd: resolved.cwd,
+  };
 }
 
 export function createWorkspaceSlice(ctx: OrbitStoreContext) {
@@ -787,18 +837,9 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       },
     ): void {
       const snap = getState();
-      const scope = resolveActiveFileTargetScope(snap);
-      const hostId = opts?.hostId ?? scope.hostId ?? snap.selectedHostId;
-      const cwd = opts?.cwd ?? scope.cwd ?? snap.selectedWorkspaceCwd ?? "~";
-      const normalizedCandidate = normalizeWorkspacePathCandidate(rawPath, cwd);
-      if (!hostId || !normalizedCandidate) return;
-
-      const cachedFiles = snap.workspaceFilesCache[`${hostId}::${cwd}`];
-      const resolvedFromCache =
-        !isAbsoluteHostPath(normalizedCandidate) && !normalizedCandidate.startsWith("~/")
-          ? resolveUniqueWorkspaceFileSuffix(normalizedCandidate, cachedFiles)
-          : null;
-      const cleanPath = resolvedFromCache ?? normalizedCandidate;
+      const resolved = resolveInitialFileLinkTarget(snap, rawPath, opts);
+      if (!resolved) return;
+      const { hostId, cwd, cleanPath } = resolved;
 
       const focusRange = normalizeLineRange(opts?.focusLine, opts?.focusEndLine);
       const hasExplicitFocus = opts?.focusLine !== undefined || opts?.focusEndLine !== undefined;

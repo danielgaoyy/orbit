@@ -1,9 +1,10 @@
-//! Agent-referenced temporary file validation and structured timeline lookup.
+//! Agent-referenced file validation and timeline reference lookup.
 //!
-//! Never allowlists system temp directories as browsable roots; instead, allows read-only
-//! validation ONLY when an exact canonicalized regular temp file (owned by the current Unix
-//! user, never a symlink) was explicitly referenced in structured timeline, provider subagent,
-//! `/btw` side-question, or client replica metadata.
+//! Never allowlists system temp or arbitrary outside directories as browsable roots; instead,
+//! allows read-only validation ONLY when an exact canonicalized regular file (owned by the
+//! current Unix user, never a symlink) was explicitly referenced in structured timeline,
+//! provider subagent, `/btw` side-question, client replica metadata, or (strictly for
+//! magic-byte-verified media files) an explicit agent message link/URI.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -21,6 +22,20 @@ pub use crate::permission_rules::canonicalize_clean;
 
 const MAX_CANDIDATE_EVENT_ROWS: i64 = 256;
 const MAX_CANDIDATE_SIDE_QUESTION_ROWS: i64 = 128;
+const MAX_EXTRACTED_TEXT_REFS: usize = 256;
+
+/// Controls which timeline surfaces may authorize an agent-referenced file outside the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileReferenceMatchMode {
+    /// Only structured tool-call (`FileRead`/`FileEdit`), background-task log, permission/plan,
+    /// prompt-badge, and `/btw` step/attachment/quote metadata. Never matches prose/stdout.
+    StructuredOnly,
+    /// Structured metadata plus explicit Markdown link/image destinations, HTML `src`/`href`
+    /// attributes, and `file://` URIs in `assistant_message`, `agent_message`, and `/btw`
+    /// answers. Callers MUST pair this mode with 4 KiB magic-byte media sniffing so plaintext
+    /// secrets can never be read through an assistant link.
+    StructuredAndMediaLinks,
+}
 
 #[cfg(unix)]
 static TMP_UID_PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -108,14 +123,36 @@ pub fn is_path_strictly_inside_system_temp(canonical: &Path) -> bool {
         .any(|root| canonical.starts_with(&root) && canonical != root)
 }
 
-/// Validate that `raw_path` points directly (never via a symlink) to an existing regular file
-/// strictly inside a system temporary directory and owned by the current Unix user.
-pub fn validate_temp_file_candidate(raw_path: &str) -> Option<PathBuf> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
-        return None;
+fn resolve_user_home_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+    let userprofile = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty());
+    let ordered = if cfg!(windows) {
+        [userprofile, home]
+    } else {
+        [home, userprofile]
+    };
+    if let Some(found) = ordered.into_iter().flatten().next() {
+        return Some(PathBuf::from(found));
     }
-    let candidate = Path::new(trimmed);
+    #[cfg(windows)]
+    if let (Some(drive), Some(path)) = (
+        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+    ) {
+        let mut combined = drive;
+        combined.push(path);
+        return Some(PathBuf::from(combined));
+    }
+    None
+}
+
+/// Validate that `raw_path` points directly (never via a symlink) to an existing regular file
+/// owned by the current Unix user (accepting `file://` URIs, percent-encoding, and `~/` paths).
+/// Does NOT restrict to system temp roots; callers must still enforce sensitive-path, `.git`,
+/// timeline-reference, and (for link-authorized media) magic-byte sniffing checks.
+pub fn validate_referenced_file_candidate(raw_path: &str) -> Option<PathBuf> {
+    let normalized = normalize_referenced_path(raw_path)?;
+    let candidate = Path::new(&normalized);
     if !candidate.is_absolute()
         || candidate
             .components()
@@ -130,9 +167,6 @@ pub fn validate_temp_file_candidate(raw_path: &str) -> Option<PathBuf> {
     }
 
     let canonical = canonicalize_clean(candidate).ok()?;
-    if !is_path_strictly_inside_system_temp(&canonical) {
-        return None;
-    }
 
     let lmeta_canon = std::fs::symlink_metadata(&canonical).ok()?;
     if lmeta_canon.file_type().is_symlink() || !lmeta_canon.is_file() {
@@ -146,8 +180,15 @@ pub fn validate_temp_file_candidate(raw_path: &str) -> Option<PathBuf> {
     Some(canonical)
 }
 
+/// Validate that `raw_path` points directly (never via a symlink) to an existing regular file
+/// strictly inside a system temporary directory and owned by the current Unix user.
+pub fn validate_temp_file_candidate(raw_path: &str) -> Option<PathBuf> {
+    validate_referenced_file_candidate(raw_path)
+        .filter(|canonical| is_path_strictly_inside_system_temp(canonical))
+}
+
 fn build_target_aliases(canonical_target: &Path) -> Vec<String> {
-    let mut aliases = Vec::with_capacity(3);
+    let mut aliases = Vec::with_capacity(4);
     let canon_str = canonical_target.to_string_lossy().to_string();
     aliases.push(canon_str);
 
@@ -173,29 +214,39 @@ fn build_target_aliases(canonical_target: &Path) -> Vec<String> {
         }
     }
 
+    if let Some(raw_home) = resolve_user_home_dir()
+        && let Ok(canon_home) = canonicalize_clean(&raw_home)
+        && raw_home != canon_home
+        && let Ok(rel) = canonical_target.strip_prefix(&canon_home)
+    {
+        let alt = raw_home.join(rel).to_string_lossy().to_string();
+        if !aliases.iter().any(|a| a == &alt) {
+            aliases.push(alt);
+        }
+    }
+
     aliases
 }
 
-fn normalize_referenced_path(raw: &str) -> Option<&str> {
+fn normalize_referenced_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(rest) = trimmed.strip_prefix("file://") {
-        #[cfg(windows)]
-        {
-            let candidate = rest.strip_prefix('/').unwrap_or(rest);
-            let bytes = candidate.as_bytes();
-            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                return Some(candidate);
-            }
-        }
-        if rest.starts_with('/') {
-            return Some(rest);
-        }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:") {
         return None;
     }
-    Some(trimmed)
+    let normalized = orbit_protocol::media::normalize_media_path_input(trimmed);
+    let norm = normalized.trim();
+    if norm.is_empty() {
+        return None;
+    }
+    if let Some(rest) = norm.strip_prefix("~/").or_else(|| norm.strip_prefix(r"~\")) {
+        let home = resolve_user_home_dir()?;
+        return Some(home.join(rest).to_string_lossy().to_string());
+    }
+    Some(norm.to_string())
 }
 
 fn referenced_path_matches_target(
@@ -207,7 +258,7 @@ fn referenced_path_matches_target(
     let Some(norm) = normalize_referenced_path(raw_ref) else {
         return false;
     };
-    let ref_path = Path::new(norm);
+    let ref_path = Path::new(&norm);
     if !ref_path.is_absolute()
         || ref_path
             .components()
@@ -215,7 +266,7 @@ fn referenced_path_matches_target(
     {
         return false;
     }
-    if target_aliases.iter().any(|alias| alias == norm) {
+    if target_aliases.iter().any(|alias| alias == &norm) {
         return true;
     }
     if ref_path.file_name() != Some(target_file_name) {
@@ -224,6 +275,247 @@ fn referenced_path_matches_target(
     canonicalize_clean(ref_path)
         .ok()
         .is_some_and(|canon| canon == canonical_target)
+}
+
+fn push_unique_ref(out: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
+    if out.len() >= MAX_EXTRACTED_TEXT_REFS {
+        return;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("mailto:")
+        || trimmed.starts_with('#')
+    {
+        return;
+    }
+    if seen.insert(trimmed.to_string()) {
+        out.push(trimmed.to_string());
+    }
+}
+
+/// Strip `#fragment` / `?query` from Markdown link destinations that are non-`file://` paths
+/// (e.g., `/path/to/image.png?v=1#top`), while leaving `file://` URIs intact for
+/// `normalize_media_path_input`.
+fn strip_link_destination_query_fragment(dest: &str) -> &str {
+    let lower = dest.to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        return dest;
+    }
+    let no_frag = dest.split('#').next().unwrap_or(dest);
+    no_frag.split('?').next().unwrap_or(no_frag)
+}
+
+fn extract_markdown_inline_links(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() && out.len() < MAX_EXTRACTED_TEXT_REFS {
+        if bytes[i] == b']' && bytes[i + 1] == b'(' {
+            let mut j = i + 2;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                break;
+            }
+            if bytes[j] == b'<' {
+                let start = j + 1;
+                let mut end = start;
+                while end < bytes.len() && !matches!(bytes[end], b'>' | b'\n' | b'\r') {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'>' {
+                    let dest = strip_link_destination_query_fragment(&text[start..end]);
+                    push_unique_ref(out, seen, dest);
+                    i = end + 1;
+                    continue;
+                }
+            } else {
+                let start = j;
+                let mut end = start;
+                let mut depth = 0usize;
+                while end < bytes.len() {
+                    let b = bytes[end];
+                    if matches!(b, b'\n' | b'\r') {
+                        break;
+                    }
+                    if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    } else if matches!(b, b' ' | b'\t') && depth == 0 {
+                        // Start of optional Markdown link title: `(dest "title")`
+                        break;
+                    }
+                    end += 1;
+                }
+                if end > start && end < bytes.len() && matches!(bytes[end], b')' | b' ' | b'\t') {
+                    let dest = strip_link_destination_query_fragment(&text[start..end]);
+                    push_unique_ref(out, seen, dest);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn extract_markdown_ref_definitions(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    for line in text.lines() {
+        if out.len() >= MAX_EXTRACTED_TEXT_REFS {
+            break;
+        }
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((_, after_colon)) = trimmed.split_once("]:") else {
+            continue;
+        };
+        let rest = after_colon.trim_start();
+        if let Some(after_lt) = rest.strip_prefix('<') {
+            if let Some(end) = after_lt.find('>') {
+                let dest = strip_link_destination_query_fragment(&after_lt[..end]);
+                push_unique_ref(out, seen, dest);
+            }
+        } else if let Some(tok) = rest.split_whitespace().next() {
+            let dest = strip_link_destination_query_fragment(tok);
+            push_unique_ref(out, seen, dest);
+        }
+    }
+}
+
+fn extract_html_src_and_href_attrs(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 5 < bytes.len() && out.len() < MAX_EXTRACTED_TEXT_REFS {
+        let attr_len = if i + 3 < bytes.len()
+            && bytes[i..i + 3].eq_ignore_ascii_case(b"src")
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'<')
+        {
+            3
+        } else if i + 4 < bytes.len()
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"href")
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'<')
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let mut j = i + attr_len;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'=' {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let quote = bytes[j];
+        if quote == b'"' || quote == b'\'' {
+            let start = j + 1;
+            if let Some(rel_end) = text[start..].find(quote as char) {
+                let dest = strip_link_destination_query_fragment(&text[start..start + rel_end]);
+                push_unique_ref(out, seen, dest);
+                i = start + rel_end + 1;
+                continue;
+            }
+        } else {
+            let start = j;
+            let mut end = start;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b'>' | b'"' | b'\'')
+            {
+                end += 1;
+            }
+            if end > start {
+                let dest = strip_link_destination_query_fragment(&text[start..end]);
+                push_unique_ref(out, seen, dest);
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn extract_bare_file_uris(text: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 7 < bytes.len() && out.len() < MAX_EXTRACTED_TEXT_REFS {
+        if bytes[i..i + 7].eq_ignore_ascii_case(b"file://") {
+            let start = i;
+            let mut end = i + 7;
+            let mut paren_depth = 0usize;
+            while let Some(ch) = text[end..].chars().next() {
+                if ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '"' | '\''
+                            | '`'
+                            | '<'
+                            | '>'
+                            | ']'
+                            | ','
+                            | ';'
+                            | '）'
+                            | '】'
+                            | '。'
+                            | '、'
+                            | '，'
+                    )
+                {
+                    break;
+                }
+                if ch == '(' {
+                    paren_depth += 1;
+                } else if ch == ')' {
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    paren_depth -= 1;
+                }
+                end += ch.len_utf8();
+            }
+            let token = text[start..end].trim_end_matches(['.', ':']);
+            if token.len() > 7 {
+                push_unique_ref(out, seen, token);
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Extract explicit file link destinations and `file://` URIs from Markdown/HTML message text
+/// (`[label](dest)`, `![alt](dest)`, `[id]: dest`, `src="..."`/`href="..."`, and bare `file://`).
+pub(crate) fn extract_markdown_and_uri_file_refs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    extract_markdown_inline_links(text, &mut out, &mut seen);
+    extract_markdown_ref_definitions(text, &mut out, &mut seen);
+    extract_html_src_and_href_attrs(text, &mut out, &mut seen);
+    extract_bare_file_uris(text, &mut out, &mut seen);
+    out
 }
 
 fn extract_legacy_log_path_from_line(line: &str) -> Option<&str> {
@@ -322,6 +614,7 @@ fn timeline_payload_matches_with_precomputed(
     canonical_target: &Path,
     target_file_name: &OsStr,
     target_aliases: &[String],
+    mode: FileReferenceMatchMode,
 ) -> bool {
     match payload {
         TimelinePayload::ToolCall {
@@ -396,13 +689,27 @@ fn timeline_payload_matches_with_precomputed(
                 )
             })
         }),
+        TimelinePayload::AssistantMessage { text, .. }
+        | TimelinePayload::AgentMessage { text, .. } => match mode {
+            FileReferenceMatchMode::StructuredOnly => false,
+            FileReferenceMatchMode::StructuredAndMediaLinks => {
+                extract_markdown_and_uri_file_refs(text)
+                    .into_iter()
+                    .any(|r| {
+                        referenced_path_matches_target(
+                            &r,
+                            canonical_target,
+                            target_file_name,
+                            target_aliases,
+                        )
+                    })
+            }
+        },
         TimelinePayload::AssistantThinking { .. }
-        | TimelinePayload::AssistantMessage { .. }
         | TimelinePayload::PermissionResolved { .. }
         | TimelinePayload::QuestionRequest { .. }
         | TimelinePayload::QuestionResolved { .. }
         | TimelinePayload::Notice { .. }
-        | TimelinePayload::AgentMessage { .. }
         | TimelinePayload::AgentMessageDeliveryUpdated { .. }
         | TimelinePayload::StatusChanged { .. } => false,
     }
@@ -428,8 +735,8 @@ pub fn timeline_payload_references_temp_file(
 
 const MAX_FALLBACK_TEMP_CANDIDATES: usize = 32;
 
-/// Precomputed matcher for checking whether structured timeline events reference a canonical temp
-/// file without performing blocking `realpath()` syscalls while holding shared state locks.
+/// Precomputed matcher for checking whether timeline events reference a canonical file without
+/// performing blocking `realpath()` syscalls while holding shared state locks.
 #[derive(Debug, Clone)]
 pub struct TempFileMatcher {
     canonical_target: PathBuf,
@@ -453,7 +760,7 @@ impl TempFileMatcher {
         let Some(norm) = normalize_referenced_path(raw) else {
             return false;
         };
-        let ref_path = Path::new(norm);
+        let ref_path = Path::new(&norm);
         if !ref_path.is_absolute()
             || ref_path
                 .components()
@@ -461,7 +768,7 @@ impl TempFileMatcher {
         {
             return false;
         }
-        if self.target_aliases.iter().any(|alias| alias == norm) {
+        if self.target_aliases.iter().any(|alias| alias == &norm) {
             return true;
         }
         if ref_path.file_name() == Some(self.target_file_name.as_os_str())
@@ -489,12 +796,29 @@ impl TempFileMatcher {
         }
     }
 
-    /// Match `payload` against precomputed aliases with ZERO filesystem syscalls.
+    /// Match `payload` against precomputed aliases with ZERO filesystem syscalls using
+    /// [`FileReferenceMatchMode::StructuredOnly`].
     /// Any basename-matching non-alias paths are collected in `fallback_candidates` for later
     /// off-lock canonicalization via [`Self::matches_fallback_candidate`].
     pub fn matches_payload_fast(
         &self,
         payload: &TimelinePayload,
+        fallback_candidates: &mut Vec<String>,
+    ) -> bool {
+        self.matches_payload_with_mode(
+            payload,
+            FileReferenceMatchMode::StructuredOnly,
+            fallback_candidates,
+        )
+    }
+
+    /// Match `payload` against precomputed aliases with ZERO filesystem syscalls under `mode`.
+    /// Any basename-matching non-alias paths are collected in `fallback_candidates` for later
+    /// off-lock canonicalization via [`Self::matches_fallback_candidate`].
+    pub fn matches_payload_with_mode(
+        &self,
+        payload: &TimelinePayload,
+        mode: FileReferenceMatchMode,
         fallback_candidates: &mut Vec<String>,
     ) -> bool {
         match payload {
@@ -540,13 +864,20 @@ impl TempFileMatcher {
                     .as_deref()
                     .is_some_and(|p| self.matches_raw_fast(p, fallback_candidates))
             }),
+            TimelinePayload::AssistantMessage { text, .. }
+            | TimelinePayload::AgentMessage { text, .. } => match mode {
+                FileReferenceMatchMode::StructuredOnly => false,
+                FileReferenceMatchMode::StructuredAndMediaLinks => {
+                    extract_markdown_and_uri_file_refs(text)
+                        .into_iter()
+                        .any(|r| self.matches_raw_fast(&r, fallback_candidates))
+                }
+            },
             TimelinePayload::AssistantThinking { .. }
-            | TimelinePayload::AssistantMessage { .. }
             | TimelinePayload::PermissionResolved { .. }
             | TimelinePayload::QuestionRequest { .. }
             | TimelinePayload::QuestionResolved { .. }
             | TimelinePayload::Notice { .. }
-            | TimelinePayload::AgentMessage { .. }
             | TimelinePayload::AgentMessageDeliveryUpdated { .. }
             | TimelinePayload::StatusChanged { .. } => false,
         }
@@ -609,38 +940,87 @@ fn json_escaped_fragment(text: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn percent_encode_uri_filename(text: &str, uppercase_hex: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for &b in text.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else if uppercase_hex {
+            let _ = write!(&mut out, "%{b:02X}");
+        } else {
+            let _ = write!(&mut out, "%{b:02x}");
+        }
+    }
+    out
+}
+
+/// Build up to 3 filename search needles for SQLite `instr()`:
+/// 1. Raw JSON-escaped filename (always non-empty),
+/// 2. Uppercase percent-encoded URI form (only when different from needle 1, else `""`),
+/// 3. Lowercase percent-encoded URI form (only when different from needles 1 & 2, else `""`).
+fn build_filename_search_needles(file_name_str: &str) -> Option<[String; 3]> {
+    let primary = json_escaped_fragment(file_name_str)?;
+    if primary.is_empty() {
+        return None;
+    }
+    let pct_upper_raw = percent_encode_uri_filename(file_name_str, true);
+    let pct_upper = json_escaped_fragment(&pct_upper_raw).unwrap_or_default();
+    let needle2 = if !pct_upper.is_empty() && pct_upper != primary {
+        pct_upper
+    } else {
+        String::new()
+    };
+    let pct_lower_raw = percent_encode_uri_filename(file_name_str, false);
+    let pct_lower = json_escaped_fragment(&pct_lower_raw).unwrap_or_default();
+    let needle3 = if !pct_lower.is_empty() && pct_lower != primary && pct_lower != needle2 {
+        pct_lower
+    } else {
+        String::new()
+    };
+    Some([primary, needle2, needle3])
+}
+
 impl OrbitStore {
     /// Return `true` iff any agent timeline, provider subagent timeline, or `/btw` side-question
-    /// entry stored on this host explicitly references `canonical_target` in structured metadata.
-    pub fn host_references_temp_file(&self, canonical_target: &Path) -> Result<bool, StoreError> {
-        if !is_path_strictly_inside_system_temp(canonical_target) {
-            return Ok(false);
-        }
+    /// entry stored on this host references `canonical_target` under `mode`.
+    pub fn host_references_file(
+        &self,
+        canonical_target: &Path,
+        mode: FileReferenceMatchMode,
+    ) -> Result<bool, StoreError> {
         let Some(target_file_name) = canonical_target.file_name() else {
             return Ok(false);
         };
         let Some(file_name_str) = target_file_name.to_str() else {
             return Ok(false);
         };
-        let Some(needle) = json_escaped_fragment(file_name_str) else {
+        let Some([needle1, needle2, needle3]) = build_filename_search_needles(file_name_str) else {
             return Ok(false);
         };
-        if needle.is_empty() {
-            return Ok(false);
-        }
         let target_aliases = build_target_aliases(canonical_target);
 
         let conn = self.read_conn()?;
 
+        // Pass 1: structured timeline, subagent, and `/btw` metadata.
         let mut stmt = conn.prepare(
             "SELECT payload_json
              FROM timeline_events
              WHERE (event_type IS NULL OR event_type IN ('tool_call', 'permission_request', 'user_prompt'))
-               AND instr(payload_json, ?1) > 0
+               AND (
+                 instr(payload_json, ?1) > 0
+                 OR (?2 != '' AND instr(payload_json, ?2) > 0)
+                 OR (?3 != '' AND instr(payload_json, ?3) > 0)
+               )
              ORDER BY seq DESC
-             LIMIT ?2",
+             LIMIT ?4",
         )?;
-        let mut rows = stmt.query(params![&needle, MAX_CANDIDATE_EVENT_ROWS])?;
+        let mut rows = stmt.query(params![
+            &needle1,
+            &needle2,
+            &needle3,
+            MAX_CANDIDATE_EVENT_ROWS
+        ])?;
         while let Some(row) = rows.next()? {
             let raw: String = row.get(0)?;
             if let Ok(payload) = serde_json::from_str::<TimelinePayload>(&raw)
@@ -649,6 +1029,7 @@ impl OrbitStore {
                     canonical_target,
                     target_file_name,
                     &target_aliases,
+                    FileReferenceMatchMode::StructuredOnly,
                 )
             {
                 return Ok(true);
@@ -661,10 +1042,17 @@ impl OrbitStore {
             "SELECT payload_json
              FROM provider_subagent_events
              WHERE instr(payload_json, ?1) > 0
+                OR (?2 != '' AND instr(payload_json, ?2) > 0)
+                OR (?3 != '' AND instr(payload_json, ?3) > 0)
              ORDER BY seq DESC
-             LIMIT ?2",
+             LIMIT ?4",
         )?;
-        let mut sub_rows = sub_stmt.query(params![&needle, MAX_CANDIDATE_EVENT_ROWS])?;
+        let mut sub_rows = sub_stmt.query(params![
+            &needle1,
+            &needle2,
+            &needle3,
+            MAX_CANDIDATE_EVENT_ROWS
+        ])?;
         while let Some(row) = sub_rows.next()? {
             let raw: String = row.get(0)?;
             if let Ok(payload) = serde_json::from_str::<TimelinePayload>(&raw)
@@ -673,6 +1061,7 @@ impl OrbitStore {
                     canonical_target,
                     target_file_name,
                     &target_aliases,
+                    mode,
                 )
             {
                 return Ok(true);
@@ -687,10 +1076,25 @@ impl OrbitStore {
              WHERE instr(steps_json, ?1) > 0
                 OR instr(attachments_json, ?1) > 0
                 OR instr(quotes_json, ?1) > 0
+                OR (?2 != '' AND (
+                    instr(steps_json, ?2) > 0
+                    OR instr(attachments_json, ?2) > 0
+                    OR instr(quotes_json, ?2) > 0
+                ))
+                OR (?3 != '' AND (
+                    instr(steps_json, ?3) > 0
+                    OR instr(attachments_json, ?3) > 0
+                    OR instr(quotes_json, ?3) > 0
+                ))
              ORDER BY updated_at_ms DESC
-             LIMIT ?2",
+             LIMIT ?4",
         )?;
-        let mut sq_rows = sq_stmt.query(params![&needle, MAX_CANDIDATE_SIDE_QUESTION_ROWS])?;
+        let mut sq_rows = sq_stmt.query(params![
+            &needle1,
+            &needle2,
+            &needle3,
+            MAX_CANDIDATE_SIDE_QUESTION_ROWS
+        ])?;
         while let Some(row) = sq_rows.next()? {
             let steps_json: String = row.get(0)?;
             let attachments_json: String = row.get(1)?;
@@ -706,18 +1110,104 @@ impl OrbitStore {
                 return Ok(true);
             }
         }
+        drop(sq_rows);
+        drop(sq_stmt);
+
+        if mode == FileReferenceMatchMode::StructuredOnly {
+            return Ok(false);
+        }
+
+        // Pass 2 (`StructuredAndMediaLinks` only): explicit Markdown/HTML links and `file://` URIs
+        // in agent replies and `/btw` answers (caller still enforces 4 KiB magic-byte media sniff).
+        let mut msg_stmt = conn.prepare(
+            "SELECT payload_json
+             FROM timeline_events
+             WHERE (event_type IS NULL OR event_type IN ('assistant_message', 'agent_message'))
+               AND (
+                 instr(payload_json, ?1) > 0
+                 OR (?2 != '' AND instr(payload_json, ?2) > 0)
+                 OR (?3 != '' AND instr(payload_json, ?3) > 0)
+               )
+             ORDER BY seq DESC
+             LIMIT ?4",
+        )?;
+        let mut msg_rows = msg_stmt.query(params![
+            &needle1,
+            &needle2,
+            &needle3,
+            MAX_CANDIDATE_EVENT_ROWS
+        ])?;
+        while let Some(row) = msg_rows.next()? {
+            let raw: String = row.get(0)?;
+            if let Ok(payload) = serde_json::from_str::<TimelinePayload>(&raw)
+                && timeline_payload_matches_with_precomputed(
+                    &payload,
+                    canonical_target,
+                    target_file_name,
+                    &target_aliases,
+                    FileReferenceMatchMode::StructuredAndMediaLinks,
+                )
+            {
+                return Ok(true);
+            }
+        }
+        drop(msg_rows);
+        drop(msg_stmt);
+
+        let mut sq_ans_stmt = conn.prepare(
+            "SELECT answer
+             FROM side_question_entries
+             WHERE instr(answer, ?1) > 0
+                OR (?2 != '' AND instr(answer, ?2) > 0)
+                OR (?3 != '' AND instr(answer, ?3) > 0)
+             ORDER BY updated_at_ms DESC
+             LIMIT ?4",
+        )?;
+        let mut sq_ans_rows = sq_ans_stmt.query(params![
+            &needle1,
+            &needle2,
+            &needle3,
+            MAX_CANDIDATE_SIDE_QUESTION_ROWS
+        ])?;
+        while let Some(row) = sq_ans_rows.next()? {
+            let answer: String = row.get(0)?;
+            if extract_markdown_and_uri_file_refs(&answer)
+                .into_iter()
+                .any(|r| {
+                    referenced_path_matches_target(
+                        &r,
+                        canonical_target,
+                        target_file_name,
+                        &target_aliases,
+                    )
+                })
+            {
+                return Ok(true);
+            }
+        }
 
         Ok(false)
     }
 
-    /// Return `true` iff the client replica timeline cache for `host_id` explicitly references
-    /// `canonical_target` in structured metadata.
-    pub fn client_replica_references_temp_file(
+    /// Return `true` iff any agent timeline, provider subagent timeline, or `/btw` side-question
+    /// entry stored on this host explicitly references `canonical_target` (strictly inside a
+    /// system temp directory) in structured metadata.
+    pub fn host_references_temp_file(&self, canonical_target: &Path) -> Result<bool, StoreError> {
+        if !is_path_strictly_inside_system_temp(canonical_target) {
+            return Ok(false);
+        }
+        self.host_references_file(canonical_target, FileReferenceMatchMode::StructuredOnly)
+    }
+
+    /// Return `true` iff the client replica timeline cache for `host_id` references
+    /// `canonical_target` under `mode`.
+    pub fn client_replica_references_file(
         &self,
         host_id: &str,
         canonical_target: &Path,
+        mode: FileReferenceMatchMode,
     ) -> Result<bool, StoreError> {
-        if host_id.trim().is_empty() || !is_path_strictly_inside_system_temp(canonical_target) {
+        if host_id.trim().is_empty() {
             return Ok(false);
         }
         let Some(target_file_name) = canonical_target.file_name() else {
@@ -726,12 +1216,9 @@ impl OrbitStore {
         let Some(file_name_str) = target_file_name.to_str() else {
             return Ok(false);
         };
-        let Some(needle) = json_escaped_fragment(file_name_str) else {
+        let Some([needle1, needle2, needle3]) = build_filename_search_needles(file_name_str) else {
             return Ok(false);
         };
-        if needle.is_empty() {
-            return Ok(false);
-        }
         let target_aliases = build_target_aliases(canonical_target);
 
         let conn = self.read_conn()?;
@@ -740,11 +1227,21 @@ impl OrbitStore {
              FROM client_replica_events
              WHERE host_id = ?1
                AND (event_type IS NULL OR event_type IN ('tool_call', 'permission_request', 'user_prompt'))
-               AND instr(payload_json, ?2) > 0
+               AND (
+                 instr(payload_json, ?2) > 0
+                 OR (?3 != '' AND instr(payload_json, ?3) > 0)
+                 OR (?4 != '' AND instr(payload_json, ?4) > 0)
+               )
              ORDER BY seq DESC
-             LIMIT ?3",
+             LIMIT ?5",
         )?;
-        let mut rows = stmt.query(params![host_id, &needle, MAX_CANDIDATE_EVENT_ROWS])?;
+        let mut rows = stmt.query(params![
+            host_id,
+            &needle1,
+            &needle2,
+            &needle3,
+            MAX_CANDIDATE_EVENT_ROWS
+        ])?;
         while let Some(row) = rows.next()? {
             let raw: String = row.get(0)?;
             if let Ok(payload) = serde_json::from_str::<TimelinePayload>(&raw)
@@ -753,6 +1250,48 @@ impl OrbitStore {
                     canonical_target,
                     target_file_name,
                     &target_aliases,
+                    FileReferenceMatchMode::StructuredOnly,
+                )
+            {
+                return Ok(true);
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        if mode == FileReferenceMatchMode::StructuredOnly {
+            return Ok(false);
+        }
+
+        let mut msg_stmt = conn.prepare(
+            "SELECT payload_json
+             FROM client_replica_events
+             WHERE host_id = ?1
+               AND (event_type IS NULL OR event_type IN ('assistant_message', 'agent_message'))
+               AND (
+                 instr(payload_json, ?2) > 0
+                 OR (?3 != '' AND instr(payload_json, ?3) > 0)
+                 OR (?4 != '' AND instr(payload_json, ?4) > 0)
+               )
+             ORDER BY seq DESC
+             LIMIT ?5",
+        )?;
+        let mut msg_rows = msg_stmt.query(params![
+            host_id,
+            &needle1,
+            &needle2,
+            &needle3,
+            MAX_CANDIDATE_EVENT_ROWS
+        ])?;
+        while let Some(row) = msg_rows.next()? {
+            let raw: String = row.get(0)?;
+            if let Ok(payload) = serde_json::from_str::<TimelinePayload>(&raw)
+                && timeline_payload_matches_with_precomputed(
+                    &payload,
+                    canonical_target,
+                    target_file_name,
+                    &target_aliases,
+                    FileReferenceMatchMode::StructuredAndMediaLinks,
                 )
             {
                 return Ok(true);
@@ -760,6 +1299,23 @@ impl OrbitStore {
         }
 
         Ok(false)
+    }
+
+    /// Return `true` iff the client replica timeline cache for `host_id` explicitly references
+    /// `canonical_target` (strictly inside a system temp directory) in structured metadata.
+    pub fn client_replica_references_temp_file(
+        &self,
+        host_id: &str,
+        canonical_target: &Path,
+    ) -> Result<bool, StoreError> {
+        if !is_path_strictly_inside_system_temp(canonical_target) {
+            return Ok(false);
+        }
+        self.client_replica_references_file(
+            host_id,
+            canonical_target,
+            FileReferenceMatchMode::StructuredOnly,
+        )
     }
 }
 
@@ -1274,5 +1830,275 @@ mod tests {
             "/tmp vs canonical path (/private/tmp on macOS) must match"
         );
         let _ = std::fs::remove_file(&raw_tmp_file);
+    }
+
+    #[test]
+    fn host_and_replica_reference_files_via_structured_and_media_links_with_uri_decoding() {
+        let dir = make_temp_dir();
+        let cache_dir = dir.join(".cache").join("mesh_craft_dev").join("diffs");
+        let ws_dir = dir.join("workspace");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir cache");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+
+        let f_read = cache_dir.join("DD10103814-1_diff6x.jpg");
+        let f_link_only = cache_dir.join("DD10105266-2_diff6x.jpg");
+        let f_encoded = cache_dir.join("diff render 1.jpg");
+        let f_angle = cache_dir.join("angle (1).png");
+        let f_html = cache_dir.join("html_img.png");
+        let f_agent_msg = cache_dir.join("peer_bare.jpg");
+        let f_btw_ans = cache_dir.join("btw_answer.png");
+        let f_prose_plain = cache_dir.join("plain_unlinked.jpg");
+        let f_unreferenced = cache_dir.join("sibling_secret.jpg");
+
+        for f in [
+            &f_read,
+            &f_link_only,
+            &f_encoded,
+            &f_angle,
+            &f_html,
+            &f_agent_msg,
+            &f_btw_ans,
+            &f_prose_plain,
+            &f_unreferenced,
+        ] {
+            std::fs::write(f, b"\xFF\xD8\xFF\xE0mock-jpeg").expect("write mock media");
+        }
+
+        let store = OrbitStore::open_in_memory().expect("open store");
+        seed_agent(&store, "ag_media", &ws_dir);
+
+        // Structured tool_call FileRead
+        push_event(
+            &store,
+            "ag_media",
+            TimelinePayload::ToolCall {
+                call_id: "c_read".into(),
+                status: ToolCallStatus::Completed,
+                detail: ToolCallDetail::FileRead {
+                    path: f_read.to_string_lossy().to_string(),
+                    start_line: None,
+                    end_line: None,
+                },
+                background_task: None,
+            },
+        );
+
+        // AssistantMessage with Markdown links (file://, percent-encoded, angle-bracket, HTML <img>)
+        let encoded_uri = format!(
+            "file://{}/diff%20render%201.jpg?v=2#top",
+            cache_dir.to_string_lossy()
+        );
+        let assistant_text = format!(
+            "1. Diffs: [DD10105266-2_diff6x.jpg](file://{}), [Space]({encoded_uri}), [Angle](<{}>), <img src=\"{}\" />\nPlain prose mention without link syntax: {}",
+            f_link_only.to_string_lossy(),
+            f_angle.to_string_lossy(),
+            f_html.to_string_lossy(),
+            f_prose_plain.to_string_lossy(),
+        );
+        push_event(
+            &store,
+            "ag_media",
+            TimelinePayload::AssistantMessage {
+                item_id: "msg_media_1".into(),
+                text: assistant_text.clone(),
+                streaming: false,
+            },
+        );
+
+        // AgentMessage with bare file:// URI
+        push_event(
+            &store,
+            "ag_media",
+            TimelinePayload::AgentMessage {
+                message_id: "am_peer_1".into(),
+                kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                source_agent_id: Some("ag_peer".into()),
+                source_host_id: None,
+                source_title: Some("Peer".into()),
+                event: None,
+                text: format!("See file://localhost{}.", f_agent_msg.to_string_lossy()),
+                permission_context: None,
+                delivery_status: None,
+                delivery_turn_id: None,
+                blocking_turn_id: None,
+                queued_at_ms: None,
+                dispatched_at_ms: None,
+                settled_at_ms: None,
+            },
+        );
+
+        // `/btw` answer with Markdown link
+        store
+            .upsert_side_question_thread(crate::UpsertSideQuestionThreadInput {
+                side_thread_id: "sq_media",
+                scope_key: "agent:ag_media",
+                parent_agent_id: Some("ag_media"),
+                cwd: &ws_dir.to_string_lossy(),
+                provider: ProviderKind::ClaudeCode,
+                acp_agent_id: None,
+                model: None,
+                effort: Some(ReasoningEffort::Medium),
+                strategy: SideQuestionContextStrategy::ContextSnapshot,
+                synced_parent_seq: 0,
+                updated_at_ms: 200,
+            })
+            .expect("upsert side thread");
+        store
+            .upsert_side_question_entry(
+                "sq_media",
+                &SideQuestionEntryRecord {
+                    entry_id: "sq_media_e1".into(),
+                    seq: 1,
+                    question: "show?".into(),
+                    attachments: Vec::new(),
+                    quotes: Vec::new(),
+                    answer: format!(
+                        "Rendered at [preview](file://{}).",
+                        f_btw_ans.to_string_lossy()
+                    ),
+                    thinking: None,
+                    steps: Vec::new(),
+                    write_blocks: Vec::new(),
+                    status: SideQuestionEntryStatus::Done,
+                    error: None,
+                    provider: ProviderKind::ClaudeCode,
+                    acp_agent_id: None,
+                    provider_label: "Claude".into(),
+                    model: None,
+                    strategy: SideQuestionContextStrategy::ContextSnapshot,
+                    synced_parent_seq: 0,
+                    usage: None,
+                    created_at_ms: 200,
+                    updated_at_ms: 200,
+                },
+            )
+            .expect("upsert side entry");
+
+        // validate_referenced_file_candidate accepts file://, percent-encoded spaces, and rejects traversal/symlinks
+        let canon_read = validate_referenced_file_candidate(&f_read.to_string_lossy())
+            .expect("validate read candidate");
+        let canon_encoded = validate_referenced_file_candidate(&encoded_uri)
+            .expect("validate percent-encoded file:// URI");
+        assert_eq!(
+            canon_encoded,
+            canonicalize_clean(&f_encoded).expect("canon encoded")
+        );
+        assert!(
+            validate_referenced_file_candidate(&format!(
+                "file://{}/%2e%2e/escape.jpg",
+                cache_dir.to_string_lossy()
+            ))
+            .is_none(),
+            "percent-encoded parent traversal must be rejected"
+        );
+
+        // StructuredOnly matches FileRead and rejects all message-only links
+        assert!(
+            store
+                .host_references_file(&canon_read, FileReferenceMatchMode::StructuredOnly)
+                .expect("structured read")
+        );
+        for link_only in [
+            &f_link_only,
+            &f_encoded,
+            &f_angle,
+            &f_html,
+            &f_agent_msg,
+            &f_btw_ans,
+            &f_prose_plain,
+            &f_unreferenced,
+        ] {
+            let canon = validate_referenced_file_candidate(&link_only.to_string_lossy())
+                .expect("valid candidate");
+            assert!(
+                !store
+                    .host_references_file(&canon, FileReferenceMatchMode::StructuredOnly)
+                    .expect("structured only check"),
+                "StructuredOnly must reject message-only path {}",
+                link_only.display()
+            );
+        }
+
+        // StructuredAndMediaLinks matches explicit links/URIs while rejecting plain unlinked prose & siblings
+        for expected_yes in [
+            &f_read,
+            &f_link_only,
+            &f_encoded,
+            &f_angle,
+            &f_html,
+            &f_agent_msg,
+            &f_btw_ans,
+        ] {
+            let canon = validate_referenced_file_candidate(&expected_yes.to_string_lossy())
+                .expect("valid candidate");
+            assert!(
+                store
+                    .host_references_file(&canon, FileReferenceMatchMode::StructuredAndMediaLinks)
+                    .expect("media link check"),
+                "StructuredAndMediaLinks must authorize {}",
+                expected_yes.display()
+            );
+        }
+        for expected_no in [&f_prose_plain, &f_unreferenced] {
+            let canon = validate_referenced_file_candidate(&expected_no.to_string_lossy())
+                .expect("valid candidate");
+            assert!(
+                !store
+                    .host_references_file(&canon, FileReferenceMatchMode::StructuredAndMediaLinks)
+                    .expect("media link negative check"),
+                "StructuredAndMediaLinks must reject unlinked path {}",
+                expected_no.display()
+            );
+        }
+
+        // Replica host-scoped check with StructuredAndMediaLinks
+        store
+            .upsert_replica_timeline_event_for_host(
+                "host_local",
+                &TimelineEvent {
+                    seq: 1,
+                    epoch: 1,
+                    agent_id: "ag_media".into(),
+                    turn_id: None,
+                    timestamp: Utc::now(),
+                    payload: TimelinePayload::AssistantMessage {
+                        item_id: "msg_replica_1".into(),
+                        text: assistant_text,
+                        streaming: false,
+                    },
+                },
+            )
+            .expect("insert replica assistant msg");
+        let canon_link_only = validate_referenced_file_candidate(&f_link_only.to_string_lossy())
+            .expect("canon link only");
+        assert!(
+            !store
+                .client_replica_references_file(
+                    "host_local",
+                    &canon_link_only,
+                    FileReferenceMatchMode::StructuredOnly
+                )
+                .expect("replica structured only")
+        );
+        assert!(
+            store
+                .client_replica_references_file(
+                    "host_local",
+                    &canon_link_only,
+                    FileReferenceMatchMode::StructuredAndMediaLinks
+                )
+                .expect("replica media links")
+        );
+        assert!(
+            !store
+                .client_replica_references_file(
+                    "other_host",
+                    &canon_link_only,
+                    FileReferenceMatchMode::StructuredAndMediaLinks
+                )
+                .expect("replica host isolation")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

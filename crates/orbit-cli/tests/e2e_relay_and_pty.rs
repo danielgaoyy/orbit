@@ -1507,5 +1507,162 @@ async fn full_stack_e2ee_relay_media_preview_and_streaming() {
         outside_resp.status()
     );
 
+    // 9. Agent-referenced outside-workspace media (e.g. `~/.cache/.../DD10105266-2_diff6x.jpg`
+    //    linked in an assistant_message) must preview cleanly over E2EE Relay, while a spoofed
+    //    plaintext `.jpg` linked in the same message stays strictly denied by magic-byte sniff!
+    let cache_dir = work_parent.join("external_cache").join("diffs");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir external cache");
+    let linked_outside_jpg = cache_dir.join("DD10105266-2_diff6x.jpg");
+    img.save_with_format(&linked_outside_jpg, image::ImageFormat::Jpeg)
+        .expect("write outside jpeg");
+    let spoofed_outside_jpg = cache_dir.join("spoofed_secret.jpg");
+    std::fs::write(&spoofed_outside_jpg, b"SECRET_API_KEY=must-never-leak\n")
+        .expect("write spoofed outside jpeg");
+
+    let now = chrono::Utc::now();
+    fx.runtime
+        .store
+        .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+            workspace_id: "ws_media_link_e2e".into(),
+            title: "MediaLinkE2E".into(),
+            cwd: repo_cwd.clone(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("seed workspace");
+    fx.runtime
+        .store
+        .upsert_agent(
+            &orbit_protocol::AgentSummary {
+                agent_id: "ag_media_link_e2e".into(),
+                workspace_id: "ws_media_link_e2e".into(),
+                cwd: repo_cwd.clone(),
+                title: "Diff reviewer".into(),
+                provider: orbit_protocol::ProviderKind::ClaudeCode,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: orbit_protocol::SessionMode::Default,
+                status: orbit_protocol::AgentStatus::Idle,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 1,
+                timeline_epoch: 1,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: std::collections::HashMap::new(),
+                attention: orbit_protocol::AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+                has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
+                foreground_phase: None,
+            },
+            None,
+        )
+        .expect("seed agent");
+    fx.runtime
+        .store
+        .append_timeline_event(
+            "ag_media_link_e2e",
+            1,
+            None,
+            orbit_protocol::TimelinePayload::AssistantMessage {
+                item_id: "msg_e2e_media_1".into(),
+                text: format!(
+                    "1. Verified diff ([DD10105266-2_diff6x.jpg](file://{}), [spoof](file://{}))",
+                    linked_outside_jpg.to_string_lossy(),
+                    spoofed_outside_jpg.to_string_lossy(),
+                ),
+                streaming: false,
+            },
+        )
+        .expect("append assistant message with external media links");
+
+    let linked_path_str = linked_outside_jpg.to_string_lossy().to_string();
+    let linked_media = core
+        .resolve_media_url(&host_id, &repo_cwd, &linked_path_str)
+        .expect("resolve linked outside jpeg ticket");
+    let linked_preview_resp = http
+        .get(format!("{}?preview=1&w=640&q=80", linked_media.url))
+        .send()
+        .await
+        .expect("get linked outside jpeg preview");
+    assert_eq!(
+        linked_preview_resp.status(),
+        reqwest::StatusCode::OK,
+        "agent-linked outside JPEG must preview over E2EE Relay"
+    );
+    assert_eq!(
+        linked_preview_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+    let linked_preview_bytes = linked_preview_resp
+        .bytes()
+        .await
+        .expect("linked outside jpeg preview bytes");
+    let decoded_outside =
+        image::load_from_memory(&linked_preview_bytes).expect("decode linked outside preview");
+    assert_eq!(decoded_outside.width().max(decoded_outside.height()), 640);
+
+    let linked_ws_view = core
+        .read_workspace_file_on_host(&host_id, &repo_cwd, &linked_path_str)
+        .await
+        .expect("agent-linked outside JPEG must also load via ReadWorkspaceFile");
+    assert_eq!(linked_ws_view.content_kind, "image");
+    assert!(!linked_ws_view.writable);
+
+    let spoofed_path_str = spoofed_outside_jpg.to_string_lossy().to_string();
+    let spoofed_media = core
+        .resolve_media_url(&host_id, &repo_cwd, &spoofed_path_str)
+        .expect("resolve spoofed ticket");
+    let spoofed_resp = http
+        .get(format!("{}?preview=1&w=640", spoofed_media.url))
+        .send()
+        .await
+        .expect("get spoofed preview");
+    assert!(
+        spoofed_resp.status().is_client_error(),
+        "spoofed plaintext .jpg linked in assistant_message must be denied, got {}",
+        spoofed_resp.status()
+    );
+    assert!(
+        core.read_workspace_file_on_host(&host_id, &repo_cwd, &spoofed_path_str)
+            .await
+            .is_err(),
+        "spoofed plaintext .jpg must also be denied by ReadWorkspaceFile"
+    );
+
     drop_core(core).await;
 }

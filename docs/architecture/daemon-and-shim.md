@@ -42,7 +42,7 @@ Authoritative specification for `crates/orbit-daemon`, `crates/orbit-shim`, `cra
 
 ### Explicit Turn Lifecycle & Background Tracking
 
-- SQLite maintains `turn_lifecycle` (`running` / `awaiting_permission` / `ended`, `foreground_since_ms`, `ended_shim_seq`, `end_reason`) and `provider_bg_tasks` (`(agent_id, call_id)` cross-turn background tool/timer tracking).
+- SQLite maintains `turn_lifecycle` (`running` / `awaiting_permission` / `ended`, `provider_turn_id`, `foreground_since_ms`, `ended_shim_seq`, `end_reason`) and `provider_bg_tasks` (`(agent_id, call_id)` cross-turn background tool/timer tracking).
 - `append_timeline_event_in_tx_with_shim_source` deduplicates `StatusChanged` strictly against the **immediately preceding** status event so `Idle@N -> Running@N -> Idle@N` never swallows the closing `Idle`.
 - Cold reattach decouples frame attribution from live-turn activation (`hydrate_persisted_deferred_prompts_with_settlement`): settled sessions never resurrect historical turns, while legacy phantom-`Running` corruption self-heals to `Idle` only when all 5 mathematical preconditions hold (protecting silent long-thinking turns with zero output frames).
 

@@ -28,6 +28,119 @@ pub(crate) const AGENT_SELECT_COLS: &str =
     handle, cluster_suggestion_json, task_summary, forked_from_agent_id, forked_at_seq, fast_mode, acp_agent_id, last_human_prompt_at";
 
 impl OrbitStore {
+    pub fn set_turn_provider_turn_id(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+        provider_turn_id: &str,
+    ) -> Result<bool, StoreError> {
+        let tid = turn_id.trim();
+        let pid = provider_turn_id.trim();
+        if tid.is_empty() || pid.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.write_conn()?;
+        let updated = conn.execute(
+            "UPDATE turn_lifecycle
+             SET provider_turn_id = ?1
+             WHERE agent_id = ?2 AND turn_id = ?3 AND state != 'ended'",
+            params![pid, agent_id, tid],
+        )?;
+        if updated > 0 {
+            return Ok(true);
+        }
+        let existing_state: Option<String> = conn
+            .query_row(
+                "SELECT state FROM turn_lifecycle WHERE agent_id = ?1 AND turn_id = ?2 LIMIT 1",
+                params![agent_id, tid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_state.is_some() {
+            return Ok(false);
+        }
+        let status_json: Option<String> = conn
+            .query_row(
+                "SELECT status_json FROM agents WHERE agent_id = ?1 LIMIT 1",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let active_state = status_json
+            .and_then(|raw| serde_json::from_str::<AgentStatus>(&raw).ok())
+            .and_then(|status| match status {
+                AgentStatus::Running { turn_id }
+                | AgentStatus::AutonomousWakeup { turn_id, .. }
+                    if turn_id.trim() == tid =>
+                {
+                    Some("running")
+                }
+                AgentStatus::AwaitingPermission { turn_id, .. } if turn_id.trim() == tid => {
+                    Some("awaiting_permission")
+                }
+                _ => None,
+            });
+        let Some(state) = active_state else {
+            return Ok(false);
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        let inserted = conn.execute(
+            "INSERT INTO turn_lifecycle (
+                 agent_id, turn_id, shim_generation_id, provider_turn_id, state,
+                 started_at_ms, started_shim_seq, foreground_since_ms,
+                 ended_at_ms, ended_shim_seq, end_reason
+             )
+             VALUES (?1, ?2, '', ?3, ?4, ?5, 0, ?5, NULL, NULL, NULL)
+             ON CONFLICT(agent_id, turn_id) DO UPDATE SET
+                 provider_turn_id = excluded.provider_turn_id
+             WHERE turn_lifecycle.state != 'ended'",
+            params![agent_id, tid, pid, state, now_ms],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    pub fn get_turn_provider_turn_id(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let tid = turn_id.trim();
+        if tid.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.read_conn()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT provider_turn_id
+                 FROM turn_lifecycle
+                 WHERE agent_id = ?1 AND turn_id = ?2 AND state != 'ended' AND provider_turn_id != ''
+                 LIMIT 1",
+                params![agent_id, tid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.filter(|s| !s.trim().is_empty()))
+    }
+
+    pub fn clear_turn_provider_turn_id(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, StoreError> {
+        let tid = turn_id.trim();
+        if tid.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.write_conn()?;
+        let updated = conn.execute(
+            "UPDATE turn_lifecycle
+             SET provider_turn_id = ''
+             WHERE agent_id = ?1 AND turn_id = ?2",
+            params![agent_id, tid],
+        )?;
+        Ok(updated > 0)
+    }
+
     pub fn upsert_workspace(&self, ws: &WorkspaceSummary) -> Result<(), StoreError> {
         let conn = self.write_conn()?;
         let setup_status_str = serde_json::to_string(&ws.setup_status)?

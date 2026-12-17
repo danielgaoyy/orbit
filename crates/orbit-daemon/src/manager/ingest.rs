@@ -355,7 +355,8 @@ impl AgentOrchestrator {
                 effects = ex_effects;
                 p
             }
-            DriverEvent::TurnActivated { .. }
+            DriverEvent::NativeTurnBound { .. }
+            | DriverEvent::TurnActivated { .. }
             | DriverEvent::ControlOperationSettled { .. }
             | DriverEvent::ControlSettlementFailed { .. }
             | DriverEvent::ControlSettlementCleared { .. }
@@ -880,7 +881,8 @@ impl AgentOrchestrator {
                 | AgentStatus::AwaitingPermission { turn_id, .. }
                 | AgentStatus::AutonomousWakeup { turn_id, .. },
             ) => Some(turn_id.clone()),
-            DriverEvent::PromptDeliveryUpdated { turn_id, .. } => Some(turn_id.clone()),
+            DriverEvent::NativeTurnBound { turn_id, .. }
+            | DriverEvent::PromptDeliveryUpdated { turn_id, .. } => Some(turn_id.clone()),
             _ => None,
         };
         if allow_buffer {
@@ -918,6 +920,22 @@ impl AgentOrchestrator {
                 // turn A retains 100% ownership of live events (`AssistantText`, `QuestionRequest`,
                 // etc.) until B is actually dequeued.
                 tracker.promote_acked_awaiting_prompts(agent_id);
+                if let Some(DriverEvent::PromptDeliveryUpdated { message_ids, .. }) =
+                    pending_evt.as_ref()
+                    && message_ids.len() == 1
+                {
+                    let steer_key = (agent_id.to_string(), message_ids[0].clone());
+                    let should_promote_mid_turn =
+                        tracker.awaiting_ack.get(&steer_key).is_some_and(|entry| {
+                            entry.acked.load(Ordering::Acquire)
+                                && !entry.barrier_emitted.load(Ordering::Acquire)
+                        });
+                    if should_promote_mid_turn
+                        && let Some(awaiting) = tracker.awaiting_ack.remove(&steer_key)
+                    {
+                        tracker.register_dispatched(agent_id, &steer_key.1, awaiting.prompt, false);
+                    }
+                }
                 if let Some(ref tid) = explicit_turn_id
                     && matches!(
                         pending_evt.as_ref(),
@@ -936,12 +954,38 @@ impl AgentOrchestrator {
                     let target_turn_id = explicit_turn_id
                         .clone()
                         .or_else(|| tracker.active_turn_by_agent.get(agent_id).cloned());
-                    if let Some(tid) = target_turn_id
-                        && let Some(msg_id_for_turn) = tracker
-                            .unfinalized_turns
-                            .get(&(agent_id.to_string(), tid.clone()))
-                            .cloned()
-                    {
+                    // Native mid-turn steers emit `PromptDeliveryUpdated` under the
+                    // running turn's `turn_id` while the steer's own `UserPrompt` is
+                    // still unfinalized under its distinct dispatch `turn_id`. Buffer it
+                    // behind that unfinalized prompt first so `UserPrompt` commits strictly
+                    // before `AgentMessageDeliveryUpdated` (preventing tail-window slicing
+                    // from dropping the delivery binding while keeping the prompt).
+                    let steer_prompt_binding =
+                        if let Some(DriverEvent::PromptDeliveryUpdated { message_ids, .. }) =
+                            pending_evt.as_ref()
+                            && message_ids.len() == 1
+                            && let Some(sent) = tracker
+                                .sent
+                                .get(&(agent_id.to_string(), message_ids[0].clone()))
+                            && tracker
+                                .unfinalized_turns
+                                .get(&(agent_id.to_string(), sent.turn_id.clone()))
+                                .is_some_and(|mid| mid == &message_ids[0])
+                        {
+                            Some((sent.turn_id.clone(), message_ids[0].clone()))
+                        } else {
+                            None
+                        };
+                    let buffered_binding = steer_prompt_binding.or_else(|| {
+                        target_turn_id.and_then(|tid| {
+                            tracker
+                                .unfinalized_turns
+                                .get(&(agent_id.to_string(), tid.clone()))
+                                .cloned()
+                                .map(|msg_id| (tid, msg_id))
+                        })
+                    });
+                    if let Some((tid, msg_id_for_turn)) = buffered_binding {
                         if self.conflict_fence_blocks_event(
                             agent_id,
                             &tid,
@@ -1746,6 +1790,27 @@ impl AgentOrchestrator {
                     .await?;
                 Ok(None)
             }
+            DriverEvent::NativeTurnBound {
+                turn_id,
+                native_turn_id,
+            } => {
+                let aid = agent_id.to_string();
+                let tid = turn_id;
+                let ntid = native_turn_id;
+                if let Err(err) = self
+                    .try_store(move |s| -> anyhow::Result<()> {
+                        let _ = s.set_turn_provider_turn_id(&aid, &tid, &ntid)?;
+                        Ok(())
+                    })
+                    .await
+                    && strict_persist
+                {
+                    return Err(err);
+                }
+                self.advance_spill_checkpoint_if_needed(agent_id, spill_checkpoint)
+                    .await?;
+                Ok(None)
+            }
             DriverEvent::PromptDeliveryUpdated {
                 turn_id,
                 message_ids,
@@ -1753,6 +1818,16 @@ impl AgentOrchestrator {
                 blocking_turn_id,
             } => {
                 let timestamp_ms = Utc::now().timestamp_millis();
+                let activated_mids: Vec<String> = if matches!(
+                    status,
+                    AgentMessageDeliveryStatus::Dispatched
+                        | AgentMessageDeliveryStatus::Settled
+                        | AgentMessageDeliveryStatus::Dropped
+                ) {
+                    message_ids.clone()
+                } else {
+                    Vec::new()
+                };
                 let mut payloads = Vec::with_capacity(message_ids.len());
                 for message_id in message_ids {
                     let wait_ms = {
@@ -1802,6 +1877,9 @@ impl AgentOrchestrator {
                 let cp_opt = spill_checkpoint.cloned();
                 match self
                     .try_store(move |s| -> anyhow::Result<Vec<TimelineEvent>> {
+                        for mid in &activated_mids {
+                            let _ = s.mark_driver_deferred_prompt_activated(&aid, Some(mid), "");
+                        }
                         if let Some(ref cp) = cp_opt {
                             Ok(s.append_timeline_events_batch_with_replay_checkpoint(
                                 &aid,

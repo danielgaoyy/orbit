@@ -10946,3 +10946,164 @@ fn outline_prompts_suppress_peer_messages_on_primary_conversation_but_preserve_s
         .expect("child rep outline");
     assert_eq!(child_rep_outline.len(), 2);
 }
+
+#[test]
+fn turn_lifecycle_provider_turn_id_persists_across_active_states_and_clears_on_end() {
+    let store = OrbitStore::open_in_memory().expect("store");
+    seed_ssot_workspace(&store, "ws_prov_tid");
+    store
+        .upsert_agent(
+            &make_ssot_test_agent("ag_prov_tid", "ws_prov_tid", AgentStatus::Idle),
+            None,
+        )
+        .expect("agent");
+
+    // 1. Running creates active turn_lifecycle row; provider_turn_id persists across AwaitingPermission -> Running.
+    store
+        .append_timeline_event_deduped_with_shim_source(
+            "ag_prov_tid",
+            1,
+            Some("turn_live"),
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::Running {
+                    turn_id: "turn_live".into(),
+                },
+            },
+            10,
+            "sgen_prov_1",
+        )
+        .expect("running");
+    assert_eq!(
+        store
+            .get_turn_provider_turn_id("ag_prov_tid", "turn_live")
+            .expect("get empty"),
+        None
+    );
+    assert!(
+        store
+            .set_turn_provider_turn_id("ag_prov_tid", "turn_live", "nat_codex_1")
+            .expect("set provider_turn_id")
+    );
+    assert_eq!(
+        store
+            .get_turn_provider_turn_id("ag_prov_tid", "turn_live")
+            .expect("get bound")
+            .as_deref(),
+        Some("nat_codex_1")
+    );
+
+    store
+        .append_timeline_event_deduped_with_shim_source(
+            "ag_prov_tid",
+            1,
+            Some("turn_live"),
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::AwaitingPermission {
+                    turn_id: "turn_live".into(),
+                    request_id: "req_1".into(),
+                },
+            },
+            11,
+            "sgen_prov_1",
+        )
+        .expect("awaiting perm");
+    assert_eq!(
+        store
+            .get_turn_provider_turn_id("ag_prov_tid", "turn_live")
+            .expect("persisted across awaiting_permission")
+            .as_deref(),
+        Some("nat_codex_1")
+    );
+
+    store
+        .append_timeline_event_deduped_with_shim_source(
+            "ag_prov_tid",
+            1,
+            Some("turn_live"),
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::Running {
+                    turn_id: "turn_live".into(),
+                },
+            },
+            12,
+            "sgen_prov_1",
+        )
+        .expect("running again");
+    assert_eq!(
+        store
+            .get_turn_provider_turn_id("ag_prov_tid", "turn_live")
+            .expect("persisted across resume running")
+            .as_deref(),
+        Some("nat_codex_1")
+    );
+
+    // 2. Once turn ends (Idle), lookup returns None and late set cannot resurrect ended row.
+    store
+        .append_timeline_event_deduped_with_shim_source(
+            "ag_prov_tid",
+            1,
+            Some("turn_live"),
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::Idle,
+            },
+            13,
+            "sgen_prov_1",
+        )
+        .expect("idle");
+    assert_eq!(
+        store
+            .get_turn_provider_turn_id("ag_prov_tid", "turn_live")
+            .expect("ended returns none"),
+        None
+    );
+    assert!(
+        !store
+            .set_turn_provider_turn_id("ag_prov_tid", "turn_live", "nat_late")
+            .expect("late set ignored on ended row")
+    );
+
+    // 3. Legacy DB fallback: active agents.status_json without a turn_lifecycle row can still bind provider_turn_id.
+    store
+        .upsert_agent(
+            &make_ssot_test_agent(
+                "ag_prov_legacy",
+                "ws_prov_tid",
+                AgentStatus::Running {
+                    turn_id: "turn_legacy".into(),
+                },
+            ),
+            None,
+        )
+        .expect("legacy agent");
+    store
+        .write_conn()
+        .expect("conn")
+        .execute(
+            "DELETE FROM turn_lifecycle WHERE agent_id = 'ag_prov_legacy'",
+            [],
+        )
+        .expect("delete lifecycle row");
+    assert!(
+        store
+            .set_turn_provider_turn_id("ag_prov_legacy", "turn_legacy", "nat_legacy")
+            .expect("backfill legacy row")
+    );
+    assert_eq!(
+        store
+            .get_turn_provider_turn_id("ag_prov_legacy", "turn_legacy")
+            .expect("get legacy")
+            .as_deref(),
+        Some("nat_legacy")
+    );
+    assert!(
+        store
+            .clear_turn_provider_turn_id("ag_prov_legacy", "turn_legacy")
+            .expect("clear")
+    );
+    assert_eq!(
+        store
+            .get_turn_provider_turn_id("ag_prov_legacy", "turn_legacy")
+            .expect("get cleared"),
+        None
+    );
+}

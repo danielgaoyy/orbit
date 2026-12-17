@@ -16,6 +16,128 @@ use crate::driver::{
 };
 
 impl CodexActorState {
+    pub(super) async fn send_native_turn_steer(
+        &mut self,
+        active_nat_tid: &str,
+        prompt: String,
+        message_id: Option<String>,
+        message_ids: Vec<String>,
+        delivery_receipt: Option<&crate::driver::PromptDeliveryReceipt>,
+    ) {
+        let input_items =
+            build_codex_input_items_async(prompt, self.cfg.attachments_dir.clone()).await;
+        let reused_req_id = message_id
+            .as_deref()
+            .and_then(|mid| self.core.uncertain_prompts.take_by_message_id(mid))
+            .and_then(|u| u.rpc_u64);
+        let mut next_i64 = self.next_id.max(1) as i64;
+        let (alloc_id, steer_rpc_key) = match self
+            .core
+            .rpc_registry
+            .allocate_or_reuse_control_rpc(
+                &mut next_i64,
+                reused_req_id.map(|id| id as i64),
+                "turn/steer",
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                let msg = format!("failed to persist Codex turn/steer RPC binding: {err}");
+                if let Some(receipt) = delivery_receipt {
+                    receipt.reject_confirmed_unsent(msg.clone());
+                }
+                let _ = self
+                    .evt_tx
+                    .send(DriverEvent::Notice {
+                        level: "error".into(),
+                        message: msg,
+                    })
+                    .await;
+                let target_tid = self.client_turn_id.as_deref().unwrap_or(active_nat_tid);
+                let mut drop_ids = message_ids;
+                if drop_ids.is_empty() && delivery_receipt.is_none() {
+                    drop_ids.extend(message_id);
+                }
+                emit_prompt_delivery(
+                    &self.evt_tx,
+                    target_tid,
+                    &drop_ids,
+                    AgentMessageDeliveryStatus::Dropped,
+                    None,
+                )
+                .await;
+                return;
+            }
+        };
+        self.next_id = next_i64.max(1) as u64;
+        let req_id = alloc_id.max(1) as u64;
+        let steer = json!({
+            "id": req_id,
+            "method": "turn/steer",
+            "params": {
+                "threadId": self.thread_id,
+                "expectedTurnId": active_nat_tid,
+                "input": input_items
+            }
+        });
+        let target_tid = self
+            .client_turn_id
+            .clone()
+            .unwrap_or_else(|| active_nat_tid.to_string());
+        if let Err(err) = crate::driver::write_prompt_to_shim(
+            &self.shim,
+            steer.to_string(),
+            message_id.clone(),
+            Some(target_tid.clone()),
+        )
+        .await
+        {
+            if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                self.core.uncertain_prompts.record(UncertainPromptDispatch {
+                    turn_id: target_tid.clone(),
+                    message_id: message_id.clone(),
+                    prompt: String::new(),
+                    message_ids: message_ids.clone(),
+                    rpc_key: None,
+                    rpc_u64: Some(req_id),
+                    is_mid_turn_inject: true,
+                    codex_next_had_plan_collab: self.had_plan_collaboration_mode,
+                });
+            } else {
+                self.core
+                    .rpc_registry
+                    .rollback_control_rpc(&steer_rpc_key)
+                    .await;
+                let mut drop_ids = message_ids;
+                if drop_ids.is_empty() && delivery_receipt.is_none() {
+                    drop_ids.extend(message_id);
+                }
+                emit_prompt_delivery(
+                    &self.evt_tx,
+                    &target_tid,
+                    &drop_ids,
+                    AgentMessageDeliveryStatus::Dropped,
+                    None,
+                )
+                .await;
+            }
+            if let Some(receipt) = delivery_receipt {
+                crate::driver::reject_prompt_receipt_for_shim_err(receipt, &err);
+            }
+        } else {
+            self.core
+                .confirm_mid_turn_injection(
+                    &self.evt_tx,
+                    &target_tid,
+                    message_id,
+                    message_ids,
+                    delivery_receipt,
+                )
+                .await;
+        }
+    }
+
     fn apply_settings(
         &mut self,
         new_mode: Option<SessionMode>,
@@ -146,123 +268,20 @@ pub(super) async fn handle_codex_driver_command(
                     .or_else(|| Some(active_nat_tid.clone()));
                 match behavior {
                     ActiveTurnBehavior::Steer if !has_pending_gates => {
-                        let input_items = build_codex_input_items_async(
-                            prompt,
-                            state.cfg.attachments_dir.clone(),
-                        )
-                        .await;
-                        let reused_req_id = message_id
-                            .as_deref()
-                            .and_then(|mid| state.core.uncertain_prompts.take_by_message_id(mid))
-                            .and_then(|u| u.rpc_u64);
-                        let mut next_i64 = state.next_id.max(1) as i64;
-                        let (alloc_id, steer_rpc_key) = match state
-                            .core
-                            .rpc_registry
-                            .allocate_or_reuse_control_rpc(
-                                &mut next_i64,
-                                reused_req_id.map(|id| id as i64),
-                                "turn/steer",
+                        state
+                            .send_native_turn_steer(
+                                &active_nat_tid,
+                                prompt,
+                                message_id,
+                                message_ids,
+                                delivery_receipt.as_ref(),
                             )
-                            .await
-                        {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                let msg = format!(
-                                    "failed to persist Codex turn/steer RPC binding: {err}"
-                                );
-                                if let Some(ref receipt) = delivery_receipt {
-                                    receipt.reject_confirmed_unsent(msg.clone());
-                                }
-                                let _ = state
-                                    .evt_tx
-                                    .send(DriverEvent::Notice {
-                                        level: "error".into(),
-                                        message: msg,
-                                    })
-                                    .await;
-                                let target_tid =
-                                    state.client_turn_id.as_deref().unwrap_or(&active_nat_tid);
-                                emit_prompt_delivery(
-                                    &state.evt_tx,
-                                    target_tid,
-                                    &message_ids,
-                                    AgentMessageDeliveryStatus::Dropped,
-                                    None,
-                                )
-                                .await;
-                                return true;
-                            }
-                        };
-                        state.next_id = next_i64.max(1) as u64;
-                        let req_id = alloc_id.max(1) as u64;
-                        let steer = json!({
-                            "id": req_id,
-                            "method": "turn/steer",
-                            "params": {
-                                "threadId": state.thread_id,
-                                "expectedTurnId": active_nat_tid,
-                                "input": input_items
-                            }
-                        });
-                        let target_tid = state.client_turn_id.clone().unwrap_or(active_nat_tid);
-                        if let Err(err) = crate::driver::write_prompt_to_shim(
-                            &state.shim,
-                            steer.to_string(),
-                            message_id.clone(),
-                            Some(target_tid.clone()),
-                        )
-                        .await
-                        {
-                            if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
-                                state
-                                    .core
-                                    .uncertain_prompts
-                                    .record(UncertainPromptDispatch {
-                                        turn_id: target_tid.clone(),
-                                        message_id: message_id.clone(),
-                                        prompt: String::new(),
-                                        message_ids: message_ids.clone(),
-                                        rpc_key: None,
-                                        rpc_u64: Some(req_id),
-                                        is_mid_turn_inject: true,
-                                        codex_next_had_plan_collab: state
-                                            .had_plan_collaboration_mode,
-                                    });
-                            } else {
-                                state
-                                    .core
-                                    .rpc_registry
-                                    .rollback_control_rpc(&steer_rpc_key)
-                                    .await;
-                                emit_prompt_delivery(
-                                    &state.evt_tx,
-                                    &target_tid,
-                                    &message_ids,
-                                    AgentMessageDeliveryStatus::Dropped,
-                                    None,
-                                )
-                                .await;
-                            }
-                            if let Some(ref receipt) = delivery_receipt {
-                                crate::driver::reject_prompt_receipt_for_shim_err(receipt, &err);
-                            }
-                        } else {
-                            state
-                                .core
-                                .confirm_mid_turn_injection(
-                                    &state.evt_tx,
-                                    &target_tid,
-                                    message_id,
-                                    message_ids,
-                                    delivery_receipt.as_ref(),
-                                )
-                                .await;
-                        }
+                            .await;
                         return true;
                     }
                     ActiveTurnBehavior::Interrupt => {
                         state.pending_synthetic_plan_gate = None;
+                        state.pending_native_steer_turn_ids.clear();
                         state.cancel_pending_gates().await;
                         state.send_turn_interrupt(&active_nat_tid).await;
                         state
@@ -304,10 +323,17 @@ pub(super) async fn handle_codex_driver_command(
                     }
                 }
             } else if let Some(blocking_ctid) = state.client_turn_id.clone() {
+                let promote_on_native_turn_id = matches!(behavior, ActiveTurnBehavior::Steer)
+                    && !has_pending_gates
+                    && state.pending_turn_start_rpc_id.is_none()
+                    && matches!(priority, DeferredPromptPriority::HumanSteer);
                 if matches!(behavior, ActiveTurnBehavior::Interrupt) {
                     state.pending_synthetic_plan_gate = None;
                     state.cancel_pending_gates().await;
                     state.pending_interrupt_on_turn_started = true;
+                    state.pending_native_steer_turn_ids.clear();
+                } else if promote_on_native_turn_id {
+                    state.pending_native_steer_turn_ids.insert(turn_id.clone());
                 }
                 state
                     .core
@@ -325,6 +351,9 @@ pub(super) async fn handle_codex_driver_command(
                         false,
                     )
                     .await;
+                if matches!(behavior, ActiveTurnBehavior::Interrupt) || promote_on_native_turn_id {
+                    state.probe_active_native_turn_id_if_needed().await;
+                }
                 return true;
             } else if has_pending_gates {
                 if matches!(behavior, ActiveTurnBehavior::Interrupt) {
@@ -421,6 +450,7 @@ pub(super) async fn handle_codex_driver_command(
         }
         DriverCommand::Interrupt => {
             state.core.uncertain_prompts.clear();
+            state.pending_native_steer_turn_ids.clear();
             state.core.drop_queued_prompts(&state.evt_tx).await;
             let had_rpc_gates =
                 !state.pending_approvals.is_empty() || !state.pending_questions.is_empty();
@@ -431,6 +461,7 @@ pub(super) async fn handle_codex_driver_command(
                 state.send_turn_interrupt(&nat_tid).await;
             } else if state.client_turn_id.is_some() {
                 state.pending_interrupt_on_turn_started = true;
+                state.probe_active_native_turn_id_if_needed().await;
             } else if had_synthetic_gate || had_rpc_gates {
                 let _ = state
                     .evt_tx
@@ -439,6 +470,7 @@ pub(super) async fn handle_codex_driver_command(
             }
         }
         DriverCommand::InterruptAndDrainQueue => {
+            state.pending_native_steer_turn_ids.clear();
             let had_rpc_gates =
                 !state.pending_approvals.is_empty() || !state.pending_questions.is_empty();
             state.cancel_pending_gates().await;
@@ -448,6 +480,7 @@ pub(super) async fn handle_codex_driver_command(
                 state.send_turn_interrupt(&nat_tid).await;
             } else if state.client_turn_id.is_some() {
                 state.pending_interrupt_on_turn_started = true;
+                state.probe_active_native_turn_id_if_needed().await;
             } else if let Some(next_q) = state.core.pop_next_queued_prompt() {
                 if !state.dispatch_queued_turn(next_q, true).await {
                     return false;

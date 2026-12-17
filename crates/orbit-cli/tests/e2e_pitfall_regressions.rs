@@ -16,6 +16,7 @@
 //! 15. Stale cursor reopen tail-jump & backward pagination (`SubscribeTimeline.tail_limit` + `FetchTimelineBefore`)
 //! 16. Daemon hot-upgrade restart clears wedged `AwaitingPermission` shim & stale timeline gate while keeping sibling `Idle` shim alive at original PID
 //! 19. Caller-initiated archive/kill suppresses "was closed" echo, queued mid-turn AgentMessage does not split ToolCall coalescing, and timer-waiting parent settles unbound ghost subagents
+//! 23. Codex cold reattach preserves native mid-turn steer placement below prompt (persisted `provider_turn_id` + rolling-upgrade `thread/turns/list` recovery + `UserPrompt.seq < AgentMessageDeliveryUpdated.seq`)
 
 mod common;
 
@@ -5127,4 +5128,350 @@ async fn pitfall_22_activity_state_machine_schedule_hijack_and_native_subagent_w
     }
     drop_core(core).await;
     drop(rt);
+}
+
+// ============================================================================
+// PITFALL 23: Codex cold reattach preserves native mid-turn steer placement below prompt
+//   1) Hot-restart with persisted `turn_lifecycle.provider_turn_id` -> immediate `turn/steer`
+//   2) Rolling-upgrade hot-restart with empty `provider_turn_id` on quiet turn -> on-demand
+//      `thread/turns/list` recovery promotes steer to `turn/steer` and clears `driver_deferred_prompts`
+//   3) `UserPrompt.seq < AgentMessageDeliveryUpdated.seq` strictly preserved for every native steer
+// ============================================================================
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pitfall_23_codex_reattach_preserves_native_steer_below_prompt() {
+    ensure_mock_codex_installed();
+    let home = new_temp_dir("p23_h");
+    let work = new_temp_dir("p23_w");
+    let gate_file = work.join("p23_release_codex.gate");
+
+    // Helper: assert every UserPrompt containing `needle` has a strictly later
+    // `AgentMessageDeliveryUpdated(Dispatched)` targeting `expected_turn_id`.
+    let assert_steer_delivery_after_prompt =
+        |store: &OrbitStore, aid: &str, needle: &str, expected_turn_id: &str| {
+            let (events, _) = store
+                .fetch_timeline_since(aid, 0, 500)
+                .expect("fetch timeline events");
+            let prompt_ev = events
+                .iter()
+                .find_map(|ev| match &ev.payload {
+                    TimelinePayload::UserPrompt {
+                        message_id, text, ..
+                    } if text.contains(needle) => Some((ev.seq, message_id.clone())),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing UserPrompt containing `{needle}`"));
+            let delivery_seq = events
+                .iter()
+                .find_map(|ev| match &ev.payload {
+                    TimelinePayload::AgentMessageDeliveryUpdated {
+                        message_id,
+                        status: orbit_protocol::AgentMessageDeliveryStatus::Dispatched,
+                        delivery_turn_id,
+                        ..
+                    } if message_id == &prompt_ev.1
+                        && delivery_turn_id.as_deref() == Some(expected_turn_id) =>
+                    {
+                        Some(ev.seq)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing AgentMessageDeliveryUpdated(Dispatched, turn={expected_turn_id}) for `{needle}` (msg={})",
+                        prompt_ev.1
+                    )
+                });
+            assert!(
+                delivery_seq > prompt_ev.0,
+                "AgentMessageDeliveryUpdated (seq={delivery_seq}) MUST commit strictly after UserPrompt (seq={}) for `{needle}`",
+                prompt_ev.0
+            );
+        };
+
+    // --- Phase 1: Daemon #1 starts a long-running Codex turn and persists `provider_turn_id` ---
+    let home_rt1 = home.0.clone();
+    let work_str = work.to_string_lossy().to_string();
+    let gate_str = gate_file.to_string_lossy().to_string();
+    let (agent_id, base_turn_id) = tokio::task::spawn_blocking(move || {
+        let rt1_tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt1 tokio");
+        let out = rt1_tokio.block_on(async move {
+            let (_addr1, rt1, core1, host1) = start_daemon_and_core(&home_rt1, "c23_1.db").await;
+            core1.create_agent(
+                &host1,
+                &work_str,
+                ProviderKind::Codex,
+                SessionMode::FullAccess,
+                &format!("ECHO=BASE STEER_PROGRESS=1 WAIT_FILE={gate_str}"),
+                None,
+            );
+            let mut aid_opt = None;
+            assert_wait_sync(
+                Duration::from_secs(12),
+                || {
+                    aid_opt = rt1
+                        .store
+                        .list_agents_filtered(None, false, false, None)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|a| a.provider == ProviderKind::Codex)
+                        .map(|a| a.agent_id);
+                    aid_opt.is_some()
+                },
+                "p23 codex agent must be created",
+            )
+            .await;
+            let aid = aid_opt.expect("aid");
+            wait_stage_text(
+                &core1,
+                &host1,
+                &aid,
+                "STREAMING=BASE",
+                Duration::from_secs(12),
+                "p23 initial Codex turn must stream STREAMING=BASE",
+            )
+            .await;
+
+            // Confirm `turn_lifecycle.provider_turn_id` is persisted before hot-restart.
+            let mut base_tid_opt = None;
+            assert_wait_sync(
+                Duration::from_secs(8),
+                || {
+                    let ag = rt1.store.get_agent(&aid).ok().flatten();
+                    let active_tid = ag.and_then(|a| match a.status {
+                        AgentStatus::Running { turn_id } => Some(turn_id),
+                        _ => None,
+                    });
+                    if let Some(tid) = active_tid
+                        && rt1
+                            .store
+                            .get_turn_provider_turn_id(&aid, &tid)
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some("nt_1")
+                    {
+                        base_tid_opt = Some(tid);
+                        true
+                    } else {
+                        false
+                    }
+                },
+                "p23 Daemon #1 must persist provider_turn_id=nt_1 in turn_lifecycle",
+            )
+            .await;
+            let base_tid = base_tid_opt.expect("base_tid");
+
+            // Tear down Daemon #1 WITHOUT killing detached Codex shim.
+            drop_core(core1).await;
+            drop(rt1);
+            (aid, base_tid)
+        });
+        rt1_tokio.shutdown_timeout(Duration::from_millis(200));
+        out
+    })
+    .await
+    .expect("daemon 1 thread");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // --- Phase 2: Daemon #2 cold-reattaches with persisted `provider_turn_id`, steers mid-turn ---
+    let home_rt2 = home.0.clone();
+    let aid_rt2 = agent_id.clone();
+    let base_tid_rt2 = base_turn_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let rt2_tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt2 tokio");
+        rt2_tokio.block_on(async move {
+            let (_addr2, rt2, core2, host2) = start_daemon_and_core(&home_rt2, "c23_2.db").await;
+            core2.open_agent_timeline(&host2, &aid_rt2);
+            wait_stage_text(
+                &core2,
+                &host2,
+                &aid_rt2,
+                "STREAMING=BASE",
+                Duration::from_secs(12),
+                "p23 Daemon #2 must hydrate STREAMING=BASE after cold reattach",
+            )
+            .await;
+
+            // Ensure reattached Codex driver is live before sending steer.
+            assert_wait_sync(
+                Duration::from_secs(8),
+                || {
+                    find_agent_card(&core2, &host2, &aid_rt2).is_some_and(|c| c.is_foreground_running)
+                },
+                "p23 agent must remain running after Daemon #2 reattach",
+            )
+            .await;
+
+            core2.send_prompt_with_behavior(
+                &host2,
+                &aid_rt2,
+                "ECHO=AFTER_RESTART",
+                None,
+                Vec::new(),
+                orbit_protocol::ActiveTurnBehavior::Steer,
+            );
+
+            // Progress MUST render BELOW the `ECHO=AFTER_RESTART` prompt bubble, never above it!
+            assert_wait_sync(
+                Duration::from_secs(12),
+                || {
+                    let stage = core2.agent_stage(&host2, &aid_rt2);
+                    stage.turns.len() >= 2
+                        && stage.turns.last().is_some_and(|t| {
+                            turn_user_prompt_text(t) == "ECHO=AFTER_RESTART"
+                                && turn_reply_texts(t) == ["STREAMING=AFTER_RESTART"]
+                        })
+                },
+                "p23 steer after persisted-id reattach must render STREAMING=AFTER_RESTART below ECHO=AFTER_RESTART",
+            )
+            .await;
+            let stage2 = core2.agent_stage(&host2, &aid_rt2);
+            assert_eq!(
+                turn_reply_texts(&stage2.turns[stage2.turns.len() - 2]),
+                ["STREAMING=BASE"],
+                "original turn above steer must stay frozen at STREAMING=BASE"
+            );
+            assert!(
+                rt2.store
+                    .list_driver_deferred_prompts(&aid_rt2)
+                    .expect("deferred")
+                    .is_empty(),
+                "native steer after persisted-id reattach must leave zero driver_deferred_prompts"
+            );
+            assert_steer_delivery_after_prompt(
+                &rt2.store,
+                &aid_rt2,
+                "ECHO=AFTER_RESTART",
+                &base_tid_rt2,
+            );
+
+            // Tear down Daemon #2 WITHOUT killing detached Codex shim.
+            drop_core(core2).await;
+            drop(rt2);
+        });
+        rt2_tokio.shutdown_timeout(Duration::from_millis(200));
+    })
+    .await
+    .expect("daemon 2 thread");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Simulate rolling upgrade from pre-fix daemon: wipe persisted `provider_turn_id` while
+    // the Codex shim stays quiet waiting on `gate_file`!
+    {
+        let store = OrbitStore::open(home.join("orbit.db")).expect("open orbit.db");
+        assert!(
+            store
+                .clear_turn_provider_turn_id(&agent_id, &base_turn_id)
+                .expect("clear provider_turn_id")
+        );
+        assert_eq!(
+            store
+                .get_turn_provider_turn_id(&agent_id, &base_turn_id)
+                .expect("verify cleared"),
+            None
+        );
+    }
+
+    // --- Phase 3: Daemon #3 reattaches with empty `provider_turn_id` on a quiet turn,
+    // steers via on-demand `thread/turns/list` recovery, then finishes the turn ---
+    let (_addr3, rt3, core3, host3) = start_daemon_and_core(&home, "c23_3.db").await;
+    core3.open_agent_timeline(&host3, &agent_id);
+    wait_stage_text(
+        &core3,
+        &host3,
+        &agent_id,
+        "STREAMING=AFTER_RESTART",
+        Duration::from_secs(12),
+        "p23 Daemon #3 must hydrate STREAMING=AFTER_RESTART",
+    )
+    .await;
+
+    core3.send_prompt_with_behavior(
+        &host3,
+        &agent_id,
+        "ECHO=LEGACY_UPGRADE",
+        None,
+        Vec::new(),
+        orbit_protocol::ActiveTurnBehavior::Steer,
+    );
+
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            let stage = core3.agent_stage(&host3, &agent_id);
+            stage.turns.len() >= 3
+                && stage.turns.last().is_some_and(|t| {
+                    turn_user_prompt_text(t) == "ECHO=LEGACY_UPGRADE"
+                        && turn_reply_texts(t) == ["STREAMING=LEGACY_UPGRADE"]
+                })
+        },
+        "p23 quiet rolling-upgrade steer must recover native turn via thread/turns/list and render below ECHO=LEGACY_UPGRADE",
+    )
+    .await;
+
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || {
+            rt3.store
+                .get_turn_provider_turn_id(&agent_id, &base_turn_id)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("nt_1")
+                && rt3
+                    .store
+                    .list_driver_deferred_prompts(&agent_id)
+                    .ok()
+                    .is_some_and(|v| v.is_empty())
+        },
+        "p23 promoted steer must persist recovered provider_turn_id=nt_1 and clear driver_deferred_prompts",
+    )
+    .await;
+    assert_steer_delivery_after_prompt(&rt3.store, &agent_id, "ECHO=LEGACY_UPGRADE", &base_turn_id);
+
+    // Release gate file and verify final combined reply renders cleanly under the last steer!
+    std::fs::write(&gate_file, "release").expect("release codex gate");
+    let final_reply = "REPLY=BASE+AFTER_RESTART+LEGACY_UPGRADE";
+    wait_stage_settled(
+        &core3,
+        &host3,
+        &agent_id,
+        final_reply,
+        Duration::from_secs(12),
+        "p23 steered Codex turn must finish with all three tokens combined",
+    )
+    .await;
+
+    let final_stage = core3.agent_stage(&host3, &agent_id);
+    let mut rev = final_stage.turns.iter().rev();
+    let t_legacy = rev.next().expect("legacy upgrade steer turn");
+    let t_restart = rev.next().expect("after restart steer turn");
+    let t_base = rev.next().expect("base turn");
+    assert_eq!(turn_user_prompt_text(t_legacy), "ECHO=LEGACY_UPGRADE");
+    assert_eq!(turn_reply_texts(t_legacy), [final_reply]);
+    assert_eq!(turn_user_prompt_text(t_restart), "ECHO=AFTER_RESTART");
+    assert_eq!(turn_reply_texts(t_restart), ["STREAMING=AFTER_RESTART"]);
+    assert!(turn_user_prompt_text(t_base).contains("ECHO=BASE"));
+    assert_eq!(turn_reply_texts(t_base), ["STREAMING=BASE"]);
+
+    assert_eq!(
+        rt3.store
+            .get_turn_provider_turn_id(&agent_id, &base_turn_id)
+            .expect("ended provider_turn_id"),
+        None,
+        "completed turn must no longer expose an active provider_turn_id"
+    );
+
+    let _ = rt3.orchestrator.archive_agent(&agent_id).await;
+    drop_core(core3).await;
+    drop(rt3);
 }

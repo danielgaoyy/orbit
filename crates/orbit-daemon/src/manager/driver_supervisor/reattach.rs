@@ -1698,13 +1698,20 @@ impl AgentOrchestrator {
         let fallback_fresh_attribution_journal_prefix = fallback_fresh_shim_generation_id
             .as_deref()
             .map(|g| pending_attribution_journal_prefix(&summary.agent_id, g));
-        let (persisted_rpc_bindings, persisted_pending_control_ops, persisted_rpc_id_watermark): (
+        let (
+            persisted_rpc_bindings,
+            persisted_pending_control_ops,
+            persisted_rpc_id_watermark,
+            persisted_native_turn_id,
+        ): (
             Vec<orbit_providers::driver::PersistedRpcBinding>,
             Vec<orbit_providers::driver::PersistedControlOpItem>,
             Option<i64>,
+            Option<String>,
         ) = if reattach_existing_shim {
             let aid_rpc_boot = summary.agent_id.clone();
             let sgen_rpc_boot = shim_generation_id.to_string();
+            let active_tid_boot = persisted_active_turn_id.map(ToOwned::to_owned);
             let live_inst_boot = shim_reattach_state
                 .shim_instance_id
                 .as_deref()
@@ -1728,12 +1735,17 @@ impl AgentOrchestrator {
                     .map(stored_control_op_to_driver)
                     .collect();
                 let wm = s.get_shim_rpc_id_watermark(&aid_rpc_boot, &sgen_rpc_boot, &sinst);
-                (bindings, pending_ops, wm)
+                let native_tid = active_tid_boot.as_deref().and_then(|tid| {
+                    s.get_turn_provider_turn_id(&aid_rpc_boot, tid)
+                        .ok()
+                        .flatten()
+                });
+                (bindings, pending_ops, wm, native_tid)
             })
             .await
             .unwrap_or_default()
         } else {
-            (Vec::new(), Vec::new(), None)
+            (Vec::new(), Vec::new(), None, None)
         };
         let rpc_binding_store = Some(orbit_providers::driver::RpcBindingStoreHandle::new(
             Arc::new(OrbitStoreRpcBindingAdapter {
@@ -1774,6 +1786,7 @@ impl AgentOrchestrator {
             persisted_status_settled_at_boot,
             max_settled_shim_seq,
             active_pending_dispatch_turn_ids,
+            persisted_native_turn_id,
         };
 
         Ok(HydratedDriverReattach {

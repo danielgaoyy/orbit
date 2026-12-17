@@ -121,6 +121,9 @@ impl CodexActorState {
 
         self.had_plan_collaboration_mode = next_had_plan_collab;
         self.pending_turn_start_rpc_id = Some(req_id);
+        self.pending_active_turn_probe_rpc_id = None;
+        self.pending_native_steer_turn_ids.clear();
+        self.native_turn_id = None;
         self.client_turn_id = Some(turn_id.to_string());
         self.msg_accum.clear();
         self.thought_accum.clear();

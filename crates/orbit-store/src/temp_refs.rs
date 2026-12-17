@@ -1916,7 +1916,10 @@ mod tests {
                 source_host_id: None,
                 source_title: Some("Peer".into()),
                 event: None,
-                text: format!("See file://localhost{}.", f_agent_msg.to_string_lossy()),
+                text: format!(
+                    "See file://localhost/{}.",
+                    f_agent_msg.to_string_lossy().trim_start_matches('/')
+                ),
                 permission_context: None,
                 delivery_status: None,
                 delivery_turn_id: None,

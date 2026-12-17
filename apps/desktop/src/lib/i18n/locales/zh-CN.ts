@@ -2939,6 +2939,7 @@ export const zhCN: MessageDictionary = {
   "accounts.loginStepStarting": "正在准备独立登录环境…",
   "accounts.loginStepBrowserTitle": "请在浏览器中选择账号并点击允许",
   "accounts.loginStepBrowserTip": "想登录第 2 个账号？在浏览器登录页选择另一个账号（或点“使用其他账号”）即可，完全不会影响原账号。",
+  "accounts.loginRemoteLoopbackTip": "此登录运行在远端主机 {host} 上。浏览器授权后会跳转到 127.0.0.1（显示“无法访问此网站”属正常现象），复制浏览器地址栏中的完整链接粘贴到下方即可完成登录。",
   "accounts.loginOpenBrowser": "打开浏览器登录",
   "accounts.loginCopyLink": "复制链接",
   "accounts.loginCopiedLink": "已复制登录链接",

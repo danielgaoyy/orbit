@@ -28,6 +28,10 @@ import {
   orbitIpc,
 } from "@/lib/orbit-ipc";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+import {
+  isRemoteLoopbackManualFallback,
+  shouldAutoOpenLoginUrl,
+} from "./account-login-helpers";
 
 export interface AccountLoginDialogProps {
   open: boolean;
@@ -65,7 +69,8 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
   const attempt = useRef(0);
   const isLocalHost = useOrbitSelector((s) => {
     const h = s.fleet?.hosts.find((item) => item.host_id === hostId);
-    return h ? h.is_local : true;
+    if (h) return Boolean(h.is_local);
+    return Boolean(s.hostDetails[hostId]?.host?.is_local);
   });
   const activeLogins = useOrbitSelector(
     (s) => s.hostDetails[hostId]?.active_account_logins ?? EMPTY_LOGINS,
@@ -158,15 +163,21 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
     return () => { cancelled = true; attempt.current++; };
   }, [open, beginLogin]);
 
-  // Auto-open the browser once as soon as the daemon captures the OAuth URL.
+  const status = liveSession?.status ?? (startError ? "failed" : "starting");
+  const isWaiting = status === "starting" || status === "waiting_for_browser";
+  const remoteLoopbackManual = isRemoteLoopbackManualFallback(liveSession, isLocalHost);
+
+  // Auto-open the browser once as soon as the daemon captures the OAuth URL,
+  // except when falling back to manual remote loopback callback paste.
   useEffect(() => {
-    if (!open || !liveSession?.auth_url) return;
+    if (!open || !isWaiting || !liveSession?.auth_url) return;
+    if (!shouldAutoOpenLoginUrl(liveSession, isLocalHost)) return;
     if (openedUrlRef.current === liveSession.auth_url) return;
     openedUrlRef.current = liveSession.auth_url;
     void orbitIpc.openExternalBrowserUrl(liveSession.auth_url).catch(() => {
       // User can still click "Open browser sign-in" or copy the link manually.
     });
-  }, [liveSession?.auth_url, open]);
+  }, [isLocalHost, isWaiting, liveSession, open]);
 
   // Refresh slots/quotas and optionally auto-switch the exhausted conversation upon completion.
   useEffect(() => {
@@ -267,8 +278,6 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
   );
 
   const providerName = hermesProvider ? `Hermes · ${hermesProvider}` : formatProviderLabel(provider);
-  const status = liveSession?.status ?? (startError ? "failed" : "starting");
-  const isWaiting = status === "starting" || status === "waiting_for_browser";
 
   return (
     <Dialog open={open} onOpenChange={handleCloseChange}>
@@ -317,9 +326,11 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
                     {t("accounts.loginStepBrowserTitle")}
                   </div>
                   <p className="text-ink-secondary mt-1 text-[12px] leading-[1.45] text-pretty">
-                    {hermesProvider && liveSession?.needs_code_input && liveSession.detail
-                      ? liveSession.detail
-                      : t(hermesProvider ? "accounts.loginWaiting" : "accounts.loginStepBrowserTip")}
+                    {remoteLoopbackManual
+                      ? t("accounts.loginRemoteLoopbackTip", { host: hostName })
+                      : hermesProvider && liveSession?.needs_code_input && liveSession.detail
+                        ? liveSession.detail
+                        : t(hermesProvider ? "accounts.loginWaiting" : "accounts.loginStepBrowserTip")}
                   </p>
                 </div>
               </div>

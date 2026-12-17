@@ -611,9 +611,11 @@ pub(super) async fn prepare_login(
         env_overrides.push(("BROWSER".into(), "lynx".into()));
     }
 
-    // For API-key sign-in, wrap Hermes's published runtime command so Python's `getpass.getpass()`
-    // always reads piped stdin cleanly without hanging on `/dev/tty` or Windows console buffers.
-    let (launch_program, launch_args) = if is_api_key
+    // For API-key and piped-code sign-ins (e.g. OpenRouter headless PKCE), wrap Hermes's published
+    // runtime command so Python's `getpass.getpass()` always reads piped stdin cleanly without
+    // hanging on `/dev/tty` or Windows console buffers.
+    let pipe_stdin = is_api_key || accepts_code;
+    let (launch_program, launch_args) = if pipe_stdin
         && let Some((python_exe, bootstrap_prefix)) = probe_hermes_runtime_command(&program).await
     {
         let script = format!("{bootstrap_prefix}{HERMES_STDIN_SAFE_MAIN_PY}");
@@ -629,7 +631,7 @@ pub(super) async fn prepare_login(
         args: launch_args,
         env_overrides,
         initial_needs_code: is_api_key,
-        pipe_stdin: is_api_key || accepts_code,
+        pipe_stdin,
         requires_plugin,
     })
 }
@@ -798,11 +800,11 @@ fn parse_loopback_http_target(raw_url: &str) -> Option<LoopbackCallbackTarget> {
     if parsed.scheme() != "http" {
         return None;
     }
-    if !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
+    if !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
         return None;
     }
     let port = parsed.port()?;
-    if port == 0 {
+    if port < 1024 {
         return None;
     }
     let path = parsed.path().to_string();
@@ -812,7 +814,7 @@ fn parse_loopback_http_target(raw_url: &str) -> Option<LoopbackCallbackTarget> {
     Some(LoopbackCallbackTarget { port, path })
 }
 
-fn extract_loopback_from_auth_url(auth_url: &str) -> Option<LoopbackCallbackTarget> {
+pub(super) fn extract_loopback_from_auth_url(auth_url: &str) -> Option<LoopbackCallbackTarget> {
     let parsed = reqwest::Url::parse(auth_url).ok()?;
     for (k, v) in parsed.query_pairs() {
         if matches!(k.as_ref(), "redirect_uri" | "callback_url")
@@ -961,16 +963,16 @@ pub(super) fn parse_output_line(
     parsed
 }
 
-/// Validate a user-pasted localhost callback URL against this session's exact captured
-/// loopback target and return the canonical `http://127.0.0.1:<port><path>?<query>` URL.
-pub(super) fn validate_loopback_callback_submission(
+/// Validate a user-pasted or relayed localhost callback URL against this session's exact captured
+/// loopback target and return canonical `(ipv4_url, ipv6_url)` loopback delivery targets.
+pub(super) fn validate_loopback_callback_urls(
     target: &LoopbackCallbackTarget,
     submitted: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, String)> {
     let parsed = reqwest::Url::parse(submitted.trim())
         .map_err(|_| anyhow::anyhow!("Invalid callback URL"))?;
     if parsed.scheme() != "http"
-        || !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+        || !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
         || parsed.port() != Some(target.port)
         || parsed.path() != target.path
     {
@@ -980,10 +982,20 @@ pub(super) fn validate_loopback_callback_submission(
         .query()
         .filter(|q| !q.is_empty())
         .ok_or_else(|| anyhow::anyhow!("Callback URL is missing OAuth query parameters"))?;
-    Ok(format!(
-        "http://127.0.0.1:{}{}?{}",
-        target.port, target.path, query
+    Ok((
+        format!("http://127.0.0.1:{}{}?{}", target.port, target.path, query),
+        format!("http://[::1]:{}{}?{}", target.port, target.path, query),
     ))
+}
+
+/// Validate a user-pasted localhost callback URL against this session's exact captured
+/// loopback target and return the canonical `http://127.0.0.1:<port><path>?<query>` URL.
+#[cfg(test)]
+pub(super) fn validate_loopback_callback_submission(
+    target: &LoopbackCallbackTarget,
+    submitted: &str,
+) -> anyhow::Result<String> {
+    validate_loopback_callback_urls(target, submitted).map(|(v4, _)| v4)
 }
 
 #[cfg(test)]

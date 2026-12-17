@@ -574,7 +574,8 @@ impl AccountLoginManager {
         if let Some(target) = loopback_relay
             && trimmed.starts_with("http://")
         {
-            let local_url = hermes::validate_loopback_callback_submission(&target, trimmed)?;
+            let (local_v4_url, local_v6_url) =
+                hermes::validate_loopback_callback_urls(&target, trimmed)?;
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -583,11 +584,15 @@ impl AccountLoginManager {
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to initialize loopback callback client: {e}")
                 })?;
-            let resp = client
-                .get(&local_url)
-                .send()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to deliver local OAuth callback: {e}"))?;
+            let resp = match client.get(&local_v4_url).send().await {
+                Ok(resp) => resp,
+                Err(v4_err) if v4_err.is_connect() => {
+                    client.get(&local_v6_url).send().await.map_err(|_| {
+                        anyhow::anyhow!("Failed to deliver local OAuth callback: {v4_err}")
+                    })?
+                }
+                Err(err) => anyhow::bail!("Failed to deliver local OAuth callback: {err}"),
+            };
             if resp.status().is_server_error() {
                 anyhow::bail!(
                     "Local OAuth callback endpoint returned HTTP {}",
@@ -871,13 +876,21 @@ async fn apply_login_output_line(
         if lower.starts_with("error:") || lower.contains("failed to") {
             *last_error_line = Some(trimmed.to_string());
         }
+        let auth_url = parse_auth_url_from_line(trimmed);
+        let loopback_cb = if handle.provider == ProviderKind::ClaudeCode {
+            auth_url
+                .as_deref()
+                .and_then(hermes::extract_loopback_from_auth_url)
+        } else {
+            None
+        };
         (
-            parse_auth_url_from_line(trimmed),
+            auth_url,
             parse_device_code_from_line(trimmed),
             lower.contains("paste the authorization code")
                 || lower.contains("enter the code")
                 || lower.contains("authorization code"),
-            None,
+            loopback_cb,
         )
     };
     if let Some(cb) = loopback_cb
@@ -885,8 +898,10 @@ async fn apply_login_output_line(
     {
         handle.loopback_callback = Some(cb);
     }
-    let needs_remote_loopback_paste = handle.provider == ProviderKind::Acp
-        && handle.remote_mode
+    let needs_remote_loopback_paste = matches!(
+        handle.provider,
+        ProviderKind::Acp | ProviderKind::ClaudeCode
+    ) && handle.remote_mode
         && handle.loopback_callback.is_some();
     let effective_asks_code = asks_code || needs_remote_loopback_paste;
     if url.is_none() && device_code.is_none() && !effective_asks_code {
@@ -1446,6 +1461,90 @@ fi
             ),
             Some("https://accounts.google.com/o/oauth2/auth?x=1".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn claude_remote_loopback_callback_is_captured_and_relayed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (tx_req, rx_req) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx_req.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                    .await;
+            }
+        });
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let manager = AccountLoginManager::new(root.path());
+        let sid = "alogin_claude_remote";
+        {
+            let mut map = manager.active.write().await;
+            map.insert(
+                sid.to_string(),
+                ActiveLoginHandle {
+                    session: AccountLoginSession {
+                        session_id: sid.to_string(),
+                        provider: ProviderKind::ClaudeCode,
+                        slot_id: "slot_1".to_string(),
+                        status: AccountLoginSessionStatus::Starting,
+                        auth_url: None,
+                        device_code: None,
+                        needs_code_input: false,
+                        account_email: None,
+                        duplicate_of_slot_id: None,
+                        detail: None,
+                        error: None,
+                        updated_at: Utc::now(),
+                    },
+                    stdin_tx: None,
+                    cancel_tx: None,
+                    cleanup_slot_on_abort: false,
+                    provider: ProviderKind::ClaudeCode,
+                    slot_id: "slot_1".to_string(),
+                    isolation_kind: AccountIsolationKind::EnvDir,
+                    remote_mode: true,
+                    loopback_callback: None,
+                },
+            );
+        }
+
+        let mut last_err = None;
+        let line = format!(
+            "ORBIT_AUTH_URL=https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fcallback&state=st_claude"
+        );
+        let updated = apply_login_output_line(&manager.active, sid, &line, &mut last_err)
+            .await
+            .expect("updated session");
+        assert!(updated.needs_code_input);
+        assert!(
+            updated
+                .auth_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://claude.ai/oauth/authorize?"))
+        );
+
+        let submitted = manager
+            .submit_code(
+                sid,
+                &format!("http://127.0.0.1:{port}/callback?code=claude_code_99&state=st_claude"),
+            )
+            .await
+            .expect("submit loopback callback");
+        assert!(!submitted.needs_code_input);
+        let received = tokio::time::timeout(Duration::from_secs(3), rx_req)
+            .await
+            .expect("timeout")
+            .expect("req");
+        assert!(received.starts_with("GET /callback?code=claude_code_99&state=st_claude HTTP/"));
+        let _ = server.await;
     }
 }
 

@@ -2971,6 +2971,7 @@ export const en = {
   "accounts.loginStepStarting": "Preparing isolated sign-in…",
   "accounts.loginStepBrowserTitle": "Finish sign-in in your browser",
   "accounts.loginStepBrowserTip": "Adding a 2nd account? Pick a different account (or \"Use another account\") in the browser — your primary account won't be overwritten.",
+  "accounts.loginRemoteLoopbackTip": "Sign-in runs on {host}. After approving in your browser, the redirect to 127.0.0.1 will show a connection-refused page — that's expected. Copy the full URL from your browser's address bar and paste it below.",
   "accounts.loginOpenBrowser": "Open browser sign-in",
   "accounts.loginCopyLink": "Copy link",
   "accounts.loginCopiedLink": "Copied sign-in link",

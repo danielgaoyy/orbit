@@ -3295,6 +3295,7 @@ fn resolve_local_allowed_referenced_file_if_authorized(
 struct ResolvedLocalFileAccess {
     canonical: PathBuf,
     require_media_sniff: bool,
+    #[cfg_attr(not(unix), allow(dead_code))]
     require_current_user_owner: bool,
 }
 

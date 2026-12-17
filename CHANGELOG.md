@@ -10,6 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.43] - 2026-12-17
+
+### Fixed
+- **Account-Slot Artifact & Media Previews with Credential Isolation**: share a single account-slot artifact and sensitive-path policy in `orbit-store` across daemon and local client previews so agent artifacts inside isolated provider account slots (`.gemini/antigravity-cli/brain`, `.gemini/antigravity/brain`, `.claude/projects`, `.claude/plans`) resolve and stream cleanly without `Access denied`, while continuing to block all slot credentials, tokens, `.git` directories (case-insensitive), and leaf symlinks; added daemon fallback in `orbit-client-core` media server for `--home` local sessions and raw-filename prefiltering for non-JSON `artifact_revisions` and `side_question_entries` ([#324](https://github.com/danielgaoyy/orbit/pull/324)).
+- **Unified Native Save As Sheet & Download Pipeline**: replaced the external `osascript` dialog on macOS with an in-window native `NSSavePanel` sheet and unified Desktop/Web file downloads, exports, diagrams, artifacts, and media previews through `save_local_file` IPC with `~/Downloads` start-directory resolution and atomic file writes ([#323](https://github.com/danielgaoyy/orbit/pull/323)).
+
+---
+
 ## [0.15.42] - 2026-12-17
 
 ### Fixed

@@ -72,18 +72,6 @@ export function estimateTokensApprox(text: string): number {
   return Math.max(1, Math.ceil((cjk * 5 + other) / 4));
 }
 
-export function triggerTextDownload(filename: string, content: string, mimeType: string): void {
-  if (typeof document === "undefined") return;
-  const url = URL.createObjectURL(new Blob([content], { type: mimeType }));
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 const relativeTimeFormatters = new Map<string, Intl.RelativeTimeFormat>();
 
 export function formatRelativeTime(tsMs: number, locale: string): string {

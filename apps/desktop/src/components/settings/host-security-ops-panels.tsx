@@ -26,7 +26,7 @@ import {
   type SandboxPolicy,
   orbitIpc,
 } from "@/lib/orbit-ipc";
-import { triggerTextDownload } from "@/lib/utils";
+import { saveTextFile } from "@/lib/download-media";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const MIGRATION_SOURCE_KEYS: Record<string, MessageKey> = {
@@ -196,8 +196,17 @@ export const HostAuditChainSection = memo(function HostAuditChainSection({ hostI
         if (chunk.next_after_seq === null || chunk.next_after_seq <= afterSeq) break;
         afterSeq = chunk.next_after_seq;
       }
-      triggerTextDownload(`orbit-audit-${hostId}.jsonl`, lines.join("\n") + (lines.length ? "\n" : ""), "application/x-ndjson");
-      orbitActions.showToast(t("securityOps.auditExportedToast"));
+      const saved = await saveTextFile({
+        filename: `orbit-audit-${hostId}.jsonl`,
+        content: lines.join("\n") + (lines.length ? "\n" : ""),
+        mimeType: "application/x-ndjson",
+        dialogTitle: "Export Audit Chain",
+        showToast: false,
+        throwOnError: true,
+      });
+      if (saved) {
+        orbitActions.showToast(t("securityOps.auditExportedToast"));
+      }
     } catch (err) {
       orbitActions.showToast(errorMessage(err));
     } finally {
@@ -273,8 +282,17 @@ export const HostDiagnosticsSection = memo(function HostDiagnosticsSection({ hos
     try {
       const formatted = JSON.stringify(await orbitIpc.exportDiagnosticBundle(hostId), null, 2);
       setLastDiagJson(formatted);
-      triggerTextDownload(`orbit-diagnostics-${hostId}.json`, formatted, "application/json");
-      orbitActions.showToast(t("securityOps.diagExportedToast"));
+      const saved = await saveTextFile({
+        filename: `orbit-diagnostics-${hostId}.json`,
+        content: formatted,
+        mimeType: "application/json",
+        dialogTitle: "Export Diagnostics",
+        showToast: false,
+        throwOnError: true,
+      });
+      if (saved) {
+        orbitActions.showToast(t("securityOps.diagExportedToast"));
+      }
     } catch (err) {
       orbitActions.showToast(errorMessage(err));
     } finally {

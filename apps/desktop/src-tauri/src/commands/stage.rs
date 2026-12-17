@@ -18,7 +18,7 @@ use orbit_client_core::contract::{
     MentionRankRequest, ModelSelectionRequest, RewindPreviewView, SearchMessagesRequest,
     SearchMessagesResponse,
 };
-use orbit_client_core::desktop_ops::{pick_local_save_file, resolve_user_home};
+use orbit_client_core::desktop_ops::resolve_user_home;
 use orbit_client_core::export::{
     ExportOptions, ExportedTranscript, ExtractedCodeBlock, write_file_atomically,
 };
@@ -113,26 +113,6 @@ core_blocking! {
 core_blocking_try! {
     export_agent_transcript(host_id: String, agent_id: String, options: Option<ExportOptions>) -> ExportedTranscript
         => |c| c.export_agent_transcript(&host_id, &agent_id, &options.unwrap_or_default());
-    save_exported_transcript(
-        host_id: String,
-        agent_id: String,
-        options: Option<ExportOptions>,
-        initial_dir: Option<String>
-    ) -> Option<String> => |c| {
-        let opts = options.unwrap_or_default();
-        let exported = c.export_agent_transcript(&host_id, &agent_id, &opts)?;
-        let Some(chosen) = pick_local_save_file(
-            &exported.suggested_filename,
-            opts.format.extension(),
-            initial_dir.as_deref(),
-        )?
-        else {
-            return Ok::<_, String>(None);
-        };
-        let target_path = PathBuf::from(&chosen);
-        write_file_atomically(&target_path, exported.content.as_bytes())?;
-        Ok(Some(chosen))
-    };
     list_agent_code_blocks(host_id: String, agent_id: String) -> Vec<ExtractedCodeBlock>
         => |c| c.list_agent_code_blocks(&host_id, &agent_id);
     get_composer_draft(draft_key: String) -> Option<String>
@@ -141,6 +121,44 @@ core_blocking_try! {
         => |c| c.set_composer_draft(&draft_key, &draft_json);
     delete_composer_draft(draft_key: String) -> ()
         => |c| c.delete_composer_draft(&draft_key);
+}
+
+#[tauri::command]
+pub async fn save_exported_transcript(
+    window: tauri::WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: String,
+    options: Option<ExportOptions>,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let opts = options.unwrap_or_default();
+    let core = state.core.clone();
+    let export_opts = opts.clone();
+    let exported = crate::commands::run_blocking_try("export_agent_transcript", move || {
+        core.export_agent_transcript(&host_id, &agent_id, &export_opts)
+    })
+    .await?;
+
+    let chosen = crate::commands::workspace::pick_save_path_for_window(
+        &window,
+        &exported.suggested_filename,
+        opts.format.extension(),
+        initial_dir.as_deref(),
+        "Export Conversation",
+    )
+    .await?;
+
+    let Some(chosen) = chosen else {
+        return Ok(None);
+    };
+    let target_path = PathBuf::from(&chosen);
+    let content = exported.content;
+    crate::commands::run_blocking_try("write_exported_transcript", move || {
+        write_file_atomically(&target_path, content.as_bytes())
+    })
+    .await?;
+    Ok(Some(chosen))
 }
 
 core_passthrough! {

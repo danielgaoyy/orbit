@@ -50,7 +50,8 @@ import {
 } from "@/lib/orbit-ipc";
 import { formatFileSizeCompact } from "@/lib/session-insights";
 import { type SidePanelTab, orbitActions, useOrbitSelector } from "@/state/orbit-store";
-import { cn, formatRelativeTime, triggerTextDownload } from "@/lib/utils";
+import { saveTextFile } from "@/lib/download-media";
+import { cn, formatRelativeTime } from "@/lib/utils";
 
 type ArtifactViewMode = "preview" | "source" | "history";
 
@@ -602,11 +603,12 @@ export const ArtifactsTab = memo(function ArtifactsTab({ tab }: { tab: SidePanel
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-|-$/g, "") || currentDetail.summary.artifact_id;
     const ext = sanitizeDownloadExtension(currentDetail.summary);
-    triggerTextDownload(
-      `${safeBase}-v${currentDetail.summary.version}.${ext}`,
-      currentDetail.content,
-      "application/octet-stream",
-    );
+    void saveTextFile({
+      filename: `${safeBase}-v${currentDetail.summary.version}.${ext}`,
+      content: currentDetail.content,
+      mimeType: "application/octet-stream",
+      dialogTitle: "Save Artifact",
+    });
   };
 
   const handleDeleteConfirmed = async () => {

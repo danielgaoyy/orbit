@@ -520,6 +520,9 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
             insights: { touched_files: [], background_tasks: [], subagents: [], detected_local_urls: [] },
           };
         case "resolve_media_url":
+        case "save_media_file":
+        case "save_local_file":
+        case "save_exported_transcript":
           return null;
         case "harvest_conversation":
         case "reset_workspace_board":

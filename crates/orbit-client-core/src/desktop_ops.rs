@@ -2000,7 +2000,7 @@ fn available_save_path(path: PathBuf) -> PathBuf {
 
 /// Extract a safe basename for native OS save dialogs, blocking path traversal (`..`, `/`, `\`),
 /// control characters, and leading `-` characters that CLI dialogs (`kdialog`/`zenity`) could parse as flags.
-fn sanitize_save_dialog_filename(raw: &str) -> String {
+fn sanitize_save_dialog_filename_with_fallback(raw: &str, fallback: &str) -> String {
     let base = raw.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
     let cleaned: String = base
         .chars()
@@ -2010,10 +2010,15 @@ fn sanitize_save_dialog_filename(raw: &str) -> String {
     let cleaned = windows_filename(cleaned.trim_start_matches(['-', '.']).trim());
     let trimmed = cleaned.trim_start_matches(['-', '.']).trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        "orbit-conversation.md".to_string()
+        fallback.to_string()
     } else {
         trimmed.to_string()
     }
+}
+
+#[cfg(test)]
+fn sanitize_save_dialog_filename(raw: &str) -> String {
+    sanitize_save_dialog_filename_with_fallback(raw, "orbit-conversation.md")
 }
 
 /// Resolve the user-configured Downloads folder, falling back to the user profile.
@@ -2031,7 +2036,85 @@ pub fn resolve_user_downloads_dir() -> Option<PathBuf> {
     }
 }
 
-/// Open the native save dialog. Cancellation returns Ok(None).
+/// Resolve the starting directory for a native "Save As" dialog.
+///
+/// Unlike `resolve_folder_picker_start_dir` (which intentionally opens a project's parent folder),
+/// save dialogs open directly inside `initial_dir` when it exists locally and otherwise fall back
+/// to the user's Downloads directory (`resolve_user_downloads_dir`).
+pub fn resolve_save_file_start_dir(initial_dir: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = initial_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = expand_local_tilde(raw);
+        if expanded.is_dir() {
+            return Some(expanded);
+        }
+    }
+    resolve_user_downloads_dir()
+}
+
+/// Sanitized inputs shared by every native OS "Save As" dialog across Tauri and core helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveDialogInputs {
+    pub default_filename: String,
+    pub extension: String,
+    pub start_dir: Option<PathBuf>,
+    pub dialog_title: String,
+}
+
+/// Sanitize filename, extension, start directory, and title for any native "Save As" dialog.
+#[must_use]
+pub fn prepare_save_dialog_inputs(
+    default_filename: &str,
+    extension: &str,
+    initial_dir: Option<&str>,
+    dialog_title: &str,
+) -> SaveDialogInputs {
+    let start_dir = resolve_save_file_start_dir(initial_dir);
+    let clean_title: String = dialog_title
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\'' && *c != '\\')
+        .take(64)
+        .collect();
+    let dialog_title = if clean_title.trim().is_empty() {
+        "Save File".to_string()
+    } else {
+        clean_title
+    };
+    let fallback_name = if dialog_title == "Export Conversation" {
+        "orbit-conversation.md"
+    } else {
+        "download"
+    };
+    let default_filename =
+        sanitize_save_dialog_filename_with_fallback(default_filename, fallback_name);
+    let explicit_ext: String = extension
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let extension = if !explicit_ext.is_empty() {
+        explicit_ext
+    } else {
+        Path::new(&default_filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect()
+    };
+    SaveDialogInputs {
+        default_filename,
+        extension,
+        start_dir,
+        dialog_title,
+    }
+}
+
+/// Open the native save dialog. Cancellation returns `Ok(None)`.
+///
+/// # Errors
+/// Returns an error if the platform save dialog cannot be launched or fails unexpectedly.
 pub fn pick_local_save_file(
     default_filename: &str,
     extension: &str,
@@ -2045,30 +2128,23 @@ pub fn pick_local_save_file(
     )
 }
 
+/// Open the native save dialog with a custom title. Cancellation returns `Ok(None)`.
+///
+/// # Errors
+/// Returns an error if the platform save dialog cannot be launched or fails unexpectedly.
 pub fn pick_local_save_file_with_title(
     default_filename: &str,
     extension: &str,
     initial_dir: Option<&str>,
     dialog_title: &str,
 ) -> Result<Option<String>, String> {
-    let start_dir = resolve_folder_picker_start_dir(initial_dir);
-    let effective_name = sanitize_save_dialog_filename(default_filename);
-    let clean_title: String = dialog_title
-        .chars()
-        .filter(|c| !c.is_control() && *c != '"' && *c != '\'' && *c != '\\')
-        .take(64)
-        .collect();
-    let clean_title = if clean_title.trim().is_empty() {
-        "Save File".to_string()
-    } else {
-        clean_title
-    };
-    let clean_ext: String = extension
-        .trim()
-        .trim_start_matches('.')
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
+    let inputs = prepare_save_dialog_inputs(default_filename, extension, initial_dir, dialog_title);
+    let SaveDialogInputs {
+        default_filename: effective_name,
+        extension: clean_ext,
+        start_dir,
+        dialog_title: clean_title,
+    } = inputs;
 
     #[cfg(target_os = "macos")]
     {
@@ -2081,6 +2157,8 @@ pub fn pick_local_save_file_with_title(
                 "set defName to item 1 of argv",
                 "-e",
                 "set dlgPrompt to item 3 of argv",
+                "-e",
+                "activate",
                 "-e",
                 "try",
                 "-e",
@@ -2110,6 +2188,8 @@ pub fn pick_local_save_file_with_title(
                 "set defName to item 1 of argv",
                 "-e",
                 "set dlgPrompt to item 2 of argv",
+                "-e",
+                "activate",
                 "-e",
                 "return POSIX path of (choose file name with prompt dlgPrompt default name defName)",
                 "-e",
@@ -4781,6 +4861,68 @@ mod tests {
             sanitize_save_dialog_filename("...---"),
             "orbit-conversation.md"
         );
+    }
+
+    #[test]
+    fn resolve_save_file_start_dir_preserves_existing_dir_and_falls_back_to_downloads() {
+        let root = std::env::temp_dir().join(format!("orbit_save_dir_{}", uuid::Uuid::new_v4()));
+        let downloads = root.join("Downloads");
+        fs::create_dir_all(&downloads).expect("mkdir downloads");
+
+        // Must stay inside the requested directory itself rather than walking up to `.parent()`.
+        let resolved = resolve_save_file_start_dir(Some(downloads.to_string_lossy().as_ref()));
+        assert_eq!(resolved.as_deref(), Some(downloads.as_path()));
+
+        // Missing/remote paths and blank inputs fall back to the user's local Downloads directory.
+        let missing = root.join("remote-only-cwd");
+        assert_eq!(
+            resolve_save_file_start_dir(Some(missing.to_string_lossy().as_ref())),
+            resolve_user_downloads_dir()
+        );
+        assert_eq!(
+            resolve_save_file_start_dir(None),
+            resolve_user_downloads_dir()
+        );
+        assert_eq!(
+            resolve_save_file_start_dir(Some("   ")),
+            resolve_user_downloads_dir()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_save_dialog_inputs_sanitizes_name_extension_title_and_start_dir() {
+        let root = std::env::temp_dir().join(format!("orbit_save_prep_{}", uuid::Uuid::new_v4()));
+        let sub = root.join("exports");
+        fs::create_dir_all(&sub).expect("mkdir exports");
+
+        let inputs = prepare_save_dialog_inputs(
+            "../../diagram.svg",
+            "",
+            Some(sub.to_string_lossy().as_ref()),
+            "Save \"Diagram\"\\\n",
+        );
+        assert_eq!(inputs.default_filename, "diagram.svg");
+        assert_eq!(inputs.extension, "svg");
+        assert_eq!(inputs.start_dir.as_deref(), Some(sub.as_path()));
+        assert_eq!(inputs.dialog_title, "Save Diagram");
+
+        let generic_fallback = prepare_save_dialog_inputs("...---", "", None, "");
+        assert_eq!(generic_fallback.default_filename, "download");
+        assert_eq!(generic_fallback.extension, "");
+        assert_eq!(generic_fallback.dialog_title, "Save File");
+
+        let transcript_fallback =
+            prepare_save_dialog_inputs("...---", ".md", None, "Export Conversation");
+        assert_eq!(
+            transcript_fallback.default_filename,
+            "orbit-conversation.md"
+        );
+        assert_eq!(transcript_fallback.extension, "md");
+        assert_eq!(transcript_fallback.dialog_title, "Export Conversation");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

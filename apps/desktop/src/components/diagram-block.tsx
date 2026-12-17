@@ -1,4 +1,5 @@
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { saveTextFile } from "@/lib/download-media";
 import {
   memo,
   useCallback,
@@ -165,13 +166,12 @@ const DiagramLightbox = memo(function DiagramLightbox({
   }, [open, zoomIn, zoomOut, resetTransform]);
 
   const handleDownloadSvg = useCallback(() => {
-    const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `orbit-${kind}-diagram.svg`;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    void saveTextFile({
+      filename: `orbit-${kind}-diagram.svg`,
+      content: svg,
+      mimeType: "image/svg+xml;charset=utf-8",
+      dialogTitle: "Save Diagram",
+    });
   }, [svg, kind]);
 
   const handleCopy = useCallback(

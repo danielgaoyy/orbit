@@ -9,11 +9,14 @@ import {
 } from "@/components/ui/dialog-tabs";
 import { Button } from "@/components/ui/button";
 import { ToggleSwitch } from "@/components/settings/settings-primitives";
+import { saveTextFile } from "@/lib/download-media";
 import {
   type ExportFormat,
   type ExportedTranscript,
+  isTauriRuntime,
   orbitIpc,
 } from "@/lib/orbit-ipc";
+import { isLocalHostCard } from "@/lib/projects";
 import { orbitActions, threadScopeKey, useOrbitSelector } from "@/state/orbit-store";
 import { basenameOfPath, cn, errorMessage } from "@/lib/utils";
 
@@ -50,6 +53,8 @@ export function ExportTranscriptModal() {
 
   const initialDir = useOrbitSelector((s) => {
     if (!target) return null;
+    const host = s.hostDetails[target.hostId]?.host;
+    if (!host || !isLocalHostCard(host)) return null;
     const ag = s.hostDetails[target.hostId]?.agents.find((a) => a.agent_id === target.agentId);
     return ag?.cwd ?? null;
   });
@@ -145,17 +150,32 @@ export function ExportTranscriptModal() {
     const myIdentity = targetIdentity;
     setSaving(true);
     try {
-      const savedPath = await orbitIpc.saveExportedTranscript(
-        hostId,
-        agentId,
-        {
-          format,
-          include_thinking: includeThinking,
-          include_tool_calls: includeToolCalls,
-          include_timestamps: true,
-        },
-        initialDir,
-      );
+      const exportOpts = {
+        format,
+        include_thinking: includeThinking,
+        include_tool_calls: includeToolCalls,
+        include_timestamps: true,
+      };
+      let savedPath: string | null;
+      if (isTauriRuntime()) {
+        savedPath = await orbitIpc.saveExportedTranscript(
+          hostId,
+          agentId,
+          exportOpts,
+          initialDir,
+        );
+      } else {
+        const exported =
+          preview ?? (await orbitIpc.exportAgentTranscript(hostId, agentId, exportOpts));
+        savedPath = await saveTextFile({
+          filename: exported.suggested_filename,
+          content: exported.content,
+          mimeType: exported.mime_type,
+          dialogTitle: "Export Conversation",
+          showToast: false,
+          throwOnError: true,
+        });
+      }
       if (savedPath) {
         orbitActions.showToast(`Saved ${basenameOfPath(savedPath, savedPath)}`);
         if (saveSeqRef.current === mySaveSeq && activeIdentityRef.current === myIdentity) {

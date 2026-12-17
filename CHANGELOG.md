@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.42] - 2026-12-17
+
+### Fixed
+- **Preserve Codex Native Mid-Turn Steer Placement Across Cold Reattach**: persisted Codex's provider-assigned `provider_turn_id` in `turn_lifecycle` (`DriverEvent::NativeTurnBound`) and hydrated `native_turn_id` on cold reattach so steering a running Codex session after an `orbit daemon` hot-restart immediately dispatches native `turn/steer` instead of silently deferring behind the active turn (which previously caused new replies and tool updates to render above the user's steer bubble while leaving the spinner stuck below it); added rolling-upgrade recovery from live `params.turnId` notifications/requests and on-demand `thread/turns/list` (`itemsView: "notLoaded"`) probing to promote reattached steers/interrupts immediately and clear `driver_deferred_prompts`, and buffered single-message mid-turn `PromptDeliveryUpdated` events behind unfinalized steer prompts so `UserPrompt.seq < AgentMessageDeliveryUpdated.seq` across tail pagination ([#321](https://github.com/danielgaoyy/orbit/pull/321)).
+
+---
+
 ## [0.15.41] - 2026-12-17
 
 ### Fixed

@@ -153,12 +153,9 @@ impl MediaServerState {
             return Ok(written);
         }
 
-        // Local host: direct authorized disk copy (media fast-path or generic workspace file fallback).
+        // Local host: direct disk copy (media fast-path or generic workspace file fallback).
         if core.is_host_local(host_id) {
-            if let Ok(local) = core
-                .resolve_local_media_file_async(host_id, cwd, trimmed)
-                .await
-            {
+            if let Ok(local) = core.resolve_local_media_file_async(cwd, trimmed).await {
                 let copied = tokio::fs::copy(&local.canonical_path, tmp_path)
                     .await
                     .map_err(|e| format!("failed to copy local file: {e}"))?;

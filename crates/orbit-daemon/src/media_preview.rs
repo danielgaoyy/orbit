@@ -1,6 +1,6 @@
 //! Daemon-side media acceleration engine:
-//! - Short-TTL `AuthorizedHostRootsCache` + per-file `AuthorizedMediaMetaCache` eliminating
-//!   repeated directory scans and SQLite queries on every streamed Range chunk.
+//! - Short-TTL per-file `MediaAuthLru` eliminating repeated path canonicalization and 4 KiB
+//!   magic-byte sniffing on every streamed Range chunk.
 //! - Pure-Rust on-demand image thumbnailing (`image` crate: EXIF orientation, fast downscaling,
 //!   JPEG for opaque images / fast PNG for transparent images, zero-copy pass-through for small
 //!   images, SVGs, and animated GIF/WebP).
@@ -21,18 +21,14 @@ use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
 use orbit_protocol::{
     DEFAULT_MEDIA_RANGE_CHUNK_BYTES, MAX_MEDIA_RANGE_CHUNK_BYTES, MediaPreviewKind,
 };
-use orbit_store::OrbitStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
 use uuid::Uuid;
 
-use crate::git::{self, AuthorizedMediaDescriptor, MediaRangePayload, WorkspaceFileReadScope};
+use crate::git::{self, AuthorizedMediaDescriptor, MediaRangePayload};
 
-const HOST_ROOTS_CACHE_TTL: Duration = Duration::from_secs(5);
-const TEMP_REF_CACHE_TTL: Duration = Duration::from_secs(10);
-const TEMP_REF_CACHE_MAX_ENTRIES: usize = 256;
 const MEDIA_AUTH_CACHE_TTL: Duration = Duration::from_secs(15);
 const MEDIA_AUTH_CACHE_MAX_ENTRIES: usize = 512;
 
@@ -66,7 +62,6 @@ pub(crate) struct MediaPreviewChunk {
 struct CachedMediaAuth {
     canonical_path: PathBuf,
     mime_type: String,
-    require_current_user_owner: bool,
     verified_at: Instant,
 }
 
@@ -174,173 +169,9 @@ enum ResolvedPreviewSource {
 
 type InflightPreviewRx = watch::Receiver<Option<Result<ResolvedPreviewSource, String>>>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExtraScopeRequestKind {
-    WorkspaceFile,
-    MediaStream,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CachedRefKind {
-    Structured,
-    MediaLink,
-}
-
-pub(crate) struct ResolvedExtraReadScope {
-    pub roots: Arc<Vec<PathBuf>>,
-    pub referenced_files: Vec<PathBuf>,
-    pub media_files: Vec<PathBuf>,
-}
-
-#[derive(Default)]
-struct ReferencedFileCache {
-    entries: HashMap<PathBuf, (Instant, CachedRefKind)>,
-    order: VecDeque<PathBuf>,
-}
-
-impl ReferencedFileCache {
-    fn get_fresh(&self, path: &Path) -> Option<CachedRefKind> {
-        let (ts, kind) = self.entries.get(path)?;
-        (ts.elapsed() <= TEMP_REF_CACHE_TTL).then_some(*kind)
-    }
-
-    fn insert(&mut self, path: PathBuf, kind: CachedRefKind) {
-        if self.entries.contains_key(&path) {
-            self.order.retain(|p| p != &path);
-        }
-        self.entries.insert(path.clone(), (Instant::now(), kind));
-        self.order.push_back(path);
-        while self.entries.len() > TEMP_REF_CACHE_MAX_ENTRIES {
-            if let Some(evict) = self.order.pop_front() {
-                self.entries.remove(&evict);
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-/// Short-TTL cache for authorized host workspace roots & agent-referenced files so streaming media
-/// chunks never repeat directory scans and full-table SQLite lookups per chunk.
-#[derive(Default)]
-pub(crate) struct AuthorizedHostRootsCache {
-    roots: Mutex<Option<(Instant, Arc<Vec<PathBuf>>)>>,
-    referenced_files: Mutex<ReferencedFileCache>,
-}
-
-impl AuthorizedHostRootsCache {
-    #[allow(dead_code)]
-    pub(crate) fn invalidate_roots(&self) {
-        if let Ok(mut guard) = self.roots.lock() {
-            *guard = None;
-        }
-    }
-
-    pub(crate) async fn resolve_extra_scope(
-        self: &Arc<Self>,
-        store: &Arc<OrbitStore>,
-        raw_path: &str,
-        kind: ExtraScopeRequestKind,
-    ) -> ResolvedExtraReadScope {
-        let normalized = orbit_protocol::media::normalize_media_path_input(raw_path);
-        let trimmed = normalized.trim();
-        let needs_host_roots = Path::new(trimmed).is_absolute()
-            || trimmed.starts_with("~/")
-            || trimmed.starts_with(r"~\");
-        if !needs_host_roots {
-            return ResolvedExtraReadScope {
-                roots: Arc::new(Vec::new()),
-                referenced_files: Vec::new(),
-                media_files: Vec::new(),
-            };
-        }
-
-        let cached_roots = self.roots.lock().ok().and_then(|g| {
-            let (ts, roots) = g.as_ref()?;
-            (ts.elapsed() <= HOST_ROOTS_CACHE_TTL).then(|| Arc::clone(roots))
-        });
-
-        let roots = if let Some(hit) = cached_roots {
-            hit
-        } else {
-            let store_clone = Arc::clone(store);
-            let computed = tokio::task::spawn_blocking(move || {
-                Arc::new(crate::server::upgrade::collect_authorized_host_roots_sync(
-                    &store_clone,
-                ))
-            })
-            .await
-            .unwrap_or_else(|_| Arc::new(Vec::new()));
-            if let Ok(mut guard) = self.roots.lock() {
-                *guard = Some((Instant::now(), Arc::clone(&computed)));
-            }
-            computed
-        };
-
-        let trimmed_owned = trimmed.to_string();
-        let allow_media_link = kind == ExtraScopeRequestKind::MediaStream
-            || orbit_protocol::media::infer_media_from_path_hint(&trimmed_owned).is_some();
-        let cache_clone = Arc::clone(self);
-        let store_clone = Arc::clone(store);
-        let resolved_ref = tokio::task::spawn_blocking(move || {
-            let canon = orbit_store::temp_refs::validate_referenced_file_candidate(&trimmed_owned)?;
-            if let Some(hit) = cache_clone
-                .referenced_files
-                .lock()
-                .ok()
-                .and_then(|g| g.get_fresh(&canon))
-                && (hit == CachedRefKind::Structured || allow_media_link)
-            {
-                return Some((canon, hit));
-            }
-            if store_clone
-                .host_references_file(
-                    &canon,
-                    orbit_store::temp_refs::FileReferenceMatchMode::StructuredOnly,
-                )
-                .unwrap_or(false)
-            {
-                if let Ok(mut guard) = cache_clone.referenced_files.lock() {
-                    guard.insert(canon.clone(), CachedRefKind::Structured);
-                }
-                return Some((canon, CachedRefKind::Structured));
-            }
-            if allow_media_link
-                && store_clone
-                    .host_references_file(
-                        &canon,
-                        orbit_store::temp_refs::FileReferenceMatchMode::StructuredAndMediaLinks,
-                    )
-                    .unwrap_or(false)
-            {
-                if let Ok(mut guard) = cache_clone.referenced_files.lock() {
-                    guard.insert(canon.clone(), CachedRefKind::MediaLink);
-                }
-                return Some((canon, CachedRefKind::MediaLink));
-            }
-            None
-        })
-        .await
-        .unwrap_or(None);
-
-        let (referenced_files, media_files) = match resolved_ref {
-            Some((canon, CachedRefKind::Structured)) => (vec![canon], Vec::new()),
-            Some((canon, CachedRefKind::MediaLink)) => (Vec::new(), vec![canon]),
-            None => (Vec::new(), Vec::new()),
-        };
-
-        ResolvedExtraReadScope {
-            roots,
-            referenced_files,
-            media_files,
-        }
-    }
-}
-
-/// Daemon-wide media acceleration service (auth cache, image thumbnailer, video poster/proxy cache).
+/// Daemon-wide media acceleration service (metadata cache, image thumbnailer, video poster/proxy cache).
 pub(crate) struct MediaPreviewService {
     cache_dir: PathBuf,
-    pub(crate) host_roots_cache: Arc<AuthorizedHostRootsCache>,
     auth_cache: Mutex<MediaAuthLru>,
     ram_cache: Mutex<PreviewRamLru>,
     inflight: AsyncMutex<HashMap<String, InflightPreviewRx>>,
@@ -352,7 +183,6 @@ impl MediaPreviewService {
     pub(crate) fn new(home_dir: &Path) -> Self {
         Self {
             cache_dir: home_dir.join("media_preview_cache"),
-            host_roots_cache: Arc::new(AuthorizedHostRootsCache::default()),
             auth_cache: Mutex::new(MediaAuthLru::default()),
             ram_cache: Mutex::new(PreviewRamLru::default()),
             inflight: AsyncMutex::new(HashMap::new()),
@@ -361,14 +191,12 @@ impl MediaPreviewService {
         }
     }
 
-    /// Fast authorized binary range read for `WireMessage::ReadMediaRange`.
-    /// Chunk 0 performs full path containment + magic-byte sniffing (using short-TTL cached host
-    /// roots); chunks 1..N with matching `expected_etag` take an O(1) stat + seek fast path.
+    /// Fast binary range read for `WireMessage::ReadMediaRange`.
+    /// Chunk 0 performs path resolution + 4 KiB magic-byte sniffing; chunks 1..N with matching
+    /// `expected_etag` take an O(1) stat + seek fast path.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn read_media_range_fast(
         self: &Arc<Self>,
-        store: &Arc<OrbitStore>,
-        attachments_dir: &Path,
         cwd_expanded: &Path,
         cwd_key: &str,
         raw_path: &str,
@@ -379,7 +207,7 @@ impl MediaPreviewService {
         let normalized_path = orbit_protocol::media::normalize_media_path_input(raw_path);
         let trimmed = normalized_path.trim();
 
-        // Fast path for continuation chunks of an already-authorized file with matching ETag.
+        // Fast path for continuation chunks of an already-resolved file with matching ETag.
         if let Some(exp) = expected_etag.map(str::trim).filter(|s| !s.is_empty())
             && let Some(cached) = self
                 .auth_cache
@@ -392,7 +220,6 @@ impl MediaPreviewService {
                     canonical: &cached.canonical_path,
                     display_label: trimmed,
                     mime_type: &cached.mime_type,
-                    require_current_user_owner: cached.require_current_user_owner,
                     override_etag: None,
                 },
                 offset_bytes,
@@ -403,7 +230,7 @@ impl MediaPreviewService {
             {
                 Ok(payload) if !payload.etag_mismatch => return Ok(payload),
                 _ => {
-                    // File changed or vanished: evict and fall through to full re-authorization.
+                    // File changed or vanished: evict and fall through to fresh resolution.
                     if let Ok(mut g) = self.auth_cache.lock() {
                         g.remove(cwd_key, trimmed);
                     }
@@ -412,7 +239,7 @@ impl MediaPreviewService {
         }
 
         let desc = self
-            .authorize_and_cache(store, attachments_dir, cwd_expanded, cwd_key, trimmed)
+            .authorize_and_cache(cwd_expanded, cwd_key, trimmed)
             .await?;
 
         git::read_authorized_media_range_direct(
@@ -420,7 +247,6 @@ impl MediaPreviewService {
                 canonical: &desc.canonical_path,
                 display_label: trimmed,
                 mime_type: &desc.mime_type,
-                require_current_user_owner: desc.require_current_user_owner,
                 override_etag: None,
             },
             offset_bytes,
@@ -434,8 +260,6 @@ impl MediaPreviewService {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn read_media_preview(
         self: &Arc<Self>,
-        store: &Arc<OrbitStore>,
-        attachments_dir: &Path,
         cwd_expanded: &Path,
         cwd_key: &str,
         raw_path: &str,
@@ -448,7 +272,7 @@ impl MediaPreviewService {
         let trimmed = normalized_path.trim();
 
         let desc = self
-            .authorize_and_cache(store, attachments_dir, cwd_expanded, cwd_key, trimmed)
+            .authorize_and_cache(cwd_expanded, cwd_key, trimmed)
             .await?;
 
         match kind {
@@ -465,7 +289,6 @@ impl MediaPreviewService {
                             canonical: &desc.canonical_path,
                             display_label: trimmed,
                             mime_type: &desc.mime_type,
-                            require_current_user_owner: desc.require_current_user_owner,
                             override_etag: None,
                         },
                         offset_bytes,
@@ -569,7 +392,6 @@ impl MediaPreviewService {
                             canonical: &path,
                             display_label: trimmed,
                             mime_type: &meta.mime_type,
-                            require_current_user_owner: false,
                             override_etag: Some(&meta.etag),
                         },
                         offset_bytes,
@@ -601,7 +423,6 @@ impl MediaPreviewService {
                             canonical: &desc.canonical_path,
                             display_label: trimmed,
                             mime_type: &desc.mime_type,
-                            require_current_user_owner: desc.require_current_user_owner,
                             override_etag: None,
                         },
                         offset_bytes,
@@ -647,7 +468,6 @@ impl MediaPreviewService {
                             canonical: &desc.canonical_path,
                             display_label: trimmed,
                             mime_type: &desc.mime_type,
-                            require_current_user_owner: desc.require_current_user_owner,
                             override_etag: None,
                         },
                         offset_bytes,
@@ -695,29 +515,11 @@ impl MediaPreviewService {
 
     async fn authorize_and_cache(
         self: &Arc<Self>,
-        store: &Arc<OrbitStore>,
-        attachments_dir: &Path,
         cwd_expanded: &Path,
         cwd_key: &str,
         trimmed_path: &str,
     ) -> Result<AuthorizedMediaDescriptor, String> {
-        let extra = self
-            .host_roots_cache
-            .resolve_extra_scope(store, trimmed_path, ExtraScopeRequestKind::MediaStream)
-            .await;
-
-        let desc = git::authorize_media_file_with_scope(
-            cwd_expanded,
-            trimmed_path,
-            WorkspaceFileReadScope {
-                extra_attachments_dir: Some(attachments_dir),
-                extra_allowed_roots: &extra.roots,
-                extra_allowed_temp_files: &[],
-                extra_allowed_referenced_files: &extra.referenced_files,
-                extra_allowed_media_files: &extra.media_files,
-            },
-        )
-        .await?;
+        let desc = git::authorize_media_file(cwd_expanded, trimmed_path).await?;
 
         if let Ok(mut cache) = self.auth_cache.lock() {
             cache.insert(
@@ -726,7 +528,6 @@ impl MediaPreviewService {
                 CachedMediaAuth {
                     canonical_path: desc.canonical_path.clone(),
                     mime_type: desc.mime_type.clone(),
-                    require_current_user_owner: desc.require_current_user_owner,
                     verified_at: Instant::now(),
                 },
             );
@@ -768,7 +569,6 @@ impl MediaPreviewService {
                         canonical: &path,
                         display_label,
                         mime_type: &mime_type,
-                        require_current_user_owner: false,
                         override_etag: Some(&etag),
                     },
                     offset_bytes,
@@ -787,7 +587,6 @@ impl MediaPreviewService {
                         canonical: &orig.canonical_path,
                         display_label,
                         mime_type: &orig.mime_type,
-                        require_current_user_owner: orig.require_current_user_owner,
                         override_etag: None,
                     },
                     offset_bytes,

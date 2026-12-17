@@ -20,7 +20,6 @@ pub mod search;
 mod secrets;
 mod shim_recovery;
 pub mod side_question;
-pub mod temp_refs;
 mod timeline;
 pub mod timers;
 pub mod triggers;

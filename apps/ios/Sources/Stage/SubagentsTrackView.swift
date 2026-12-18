@@ -368,9 +368,12 @@ private struct SubagentSteerComposerBar: View {
 struct SubagentInspectorSheet: View {
     @ObservedObject var store: OrbitIosStore
     let target: OrbitSubagentInspectorTarget
+    var isInlinePane: Bool = false
+    var onClose: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
+    @State private var paneDockMetrics = OrbitStageDockMetrics()
 
     @State private var scopedStage: FfiAgentStage? = nil
     @State private var parentFallbackStage: FfiAgentStage? = nil
@@ -729,110 +732,163 @@ struct SubagentInspectorSheet: View {
     var body: some View {
         let decisionSource = decisionSourceScope
         let decisionQueue = buildScopedDecisionQueue(source: decisionSource)
-        NavigationStack {
-            VStack(spacing: 0) {
-                contextHeaderBar
-                OrbitHairline()
-
-                conversationBody
-
-                if !decisionQueue.isEmpty, let decisionSource {
-                    OrbitHairline()
-                    scopedDecisionDock(
-                        hostId: decisionSource.hostId,
-                        agentId: decisionSource.agentId,
-                        queue: decisionQueue
-                    )
-                }
-
-                if let childId = target.childAgentId, !isManagedArchived {
-                    OrbitHairline()
-                    SubagentSteerComposerBar(
-                        store: store,
-                        targetId: target.id,
-                        hostId: target.hostId,
-                        childId: childId,
-                        isForegroundRunning: isForegroundRunning,
-                        pendingQuoteText: $pendingQuoteToInsert,
-                        onSubmitted: {
-                            scheduleCoalescedReload(subscribe: false, immediate: true)
-                        }
-                    )
-                }
-            }
-            .background(palette.canvas.ignoresSafeArea())
-            .navigationTitle(target.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+        let coreContent = VStack(spacing: 0) {
+            if isInlinePane {
+                HStack(spacing: OrbitSpacing.xs) {
+                    Text(target.title)
+                        .font(OrbitTypography.subhead(.semibold))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
                     Button {
                         store.hapticLight()
                         scheduleCoalescedReload(subscribe: true, immediate: true)
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(palette.fgSecondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel(OrbitL10n.tr("Refresh"))
+                    if let onClose {
+                        Button {
+                            store.hapticLight()
+                            onClose()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(OrbitL10n.tr("Close Subagent"))
+                    }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(OrbitL10n.tr("Done")) { dismiss() }
-                        .font(OrbitTypography.subhead(.semibold))
-                        .foregroundStyle(palette.primary)
-                }
+                .padding(.horizontal, OrbitSpacing.md)
+                .padding(.vertical, 6)
+                .background(palette.elevated)
+                OrbitHairline()
             }
-            .task(id: target.id) {
-                cancelBackgroundTasks()
-                activeInspectorTargetId = target.id
-                scopedStage = nil
-                parentFallbackStage = nil
-                providerTurns = []
-                providerEmptyPrompt = ""
-                isLoading = true
-                submittingRequestIds = []
-                focusedDecisionIndex = 0
-                transitionGuardUntil = 0
-                pendingQuoteToInsert = nil
-                didRetryEmptyProviderSubscribe = false
-                isReloadInFlight = false
-                hasPendingCoalescedReload = false
-                pendingReloadSubscribe = false
-                armHydrationTimeout()
+
+            contextHeaderBar
+            OrbitHairline()
+
+            conversationBody
+
+            if !decisionQueue.isEmpty, let decisionSource {
+                OrbitHairline()
+                scopedDecisionDock(
+                    hostId: decisionSource.hostId,
+                    agentId: decisionSource.agentId,
+                    queue: decisionQueue
+                )
+            }
+
+            if let childId = target.childAgentId, !isManagedArchived {
+                OrbitHairline()
+                SubagentSteerComposerBar(
+                    store: store,
+                    targetId: target.id,
+                    hostId: target.hostId,
+                    childId: childId,
+                    isForegroundRunning: isForegroundRunning,
+                    pendingQuoteText: $pendingQuoteToInsert,
+                    onSubmitted: {
+                        scheduleCoalescedReload(subscribe: false, immediate: true)
+                    }
+                )
+            }
+        }
+        .background(palette.canvas.ignoresSafeArea())
+        .environment(\.orbitStageDockMetrics, paneDockMetrics)
+        .task(id: target.id) {
+            cancelBackgroundTasks()
+            activeInspectorTargetId = target.id
+            scopedStage = nil
+            parentFallbackStage = nil
+            providerTurns = []
+            providerEmptyPrompt = ""
+            isLoading = true
+            submittingRequestIds = []
+            focusedDecisionIndex = 0
+            transitionGuardUntil = 0
+            pendingQuoteToInsert = nil
+            didRetryEmptyProviderSubscribe = false
+            isReloadInFlight = false
+            hasPendingCoalescedReload = false
+            pendingReloadSubscribe = false
+            armHydrationTimeout()
+            scheduleCoalescedReload(subscribe: true, immediate: true)
+        }
+        .onDisappear {
+            cancelBackgroundTasks()
+        }
+        .onChange(of: isHostOnline) { online in
+            if online {
                 scheduleCoalescedReload(subscribe: true, immediate: true)
             }
-            .onDisappear {
-                cancelBackgroundTasks()
+        }
+        .onChange(of: decisionQueue.count) { newCount in
+            if focusedDecisionIndex >= newCount {
+                focusedDecisionIndex = max(0, newCount - 1)
             }
-            .onChange(of: isHostOnline) { online in
-                if online {
-                    scheduleCoalescedReload(subscribe: true, immediate: true)
-                }
+            let liveIds = Set(decisionQueue.compactMap(\.requestId))
+            submittingRequestIds = submittingRequestIds.intersection(liveIds)
+            for reqId in Array(permissionReleaseTasks.keys) where !liveIds.contains(reqId) {
+                permissionReleaseTasks.removeValue(forKey: reqId)?.cancel()
             }
-            .onChange(of: decisionQueue.count) { newCount in
-                if focusedDecisionIndex >= newCount {
-                    focusedDecisionIndex = max(0, newCount - 1)
-                }
-                let liveIds = Set(decisionQueue.compactMap(\.requestId))
-                submittingRequestIds = submittingRequestIds.intersection(liveIds)
-                for reqId in Array(permissionReleaseTasks.keys) where !liveIds.contains(reqId) {
-                    permissionReleaseTasks.removeValue(forKey: reqId)?.cancel()
-                }
-            }
-            .onReceive(store.timelineChangedSubject) { event in
-                if let childId = target.childAgentId {
-                    if event.hostId == target.hostId && event.agentId == childId {
-                        scheduleCoalescedReload(subscribe: false, immediate: false)
-                    }
-                } else if target.providerSubagentId != nil {
-                    if event.hostId == target.resolvedParentHostId && event.agentId == target.parentAgentId {
-                        scheduleCoalescedReload(subscribe: false, immediate: false)
-                    }
-                }
-            }
-            .onReceive(store.hostChangedSubject) { changedHostId in
-                if target.providerSubagentId != nil && changedHostId == target.resolvedParentHostId {
+        }
+        .onReceive(store.timelineChangedSubject) { event in
+            if let childId = target.childAgentId {
+                if event.hostId == target.hostId && event.agentId == childId {
                     scheduleCoalescedReload(subscribe: false, immediate: false)
                 }
+            } else if target.providerSubagentId != nil {
+                if event.hostId == target.resolvedParentHostId && event.agentId == target.parentAgentId {
+                    scheduleCoalescedReload(subscribe: false, immediate: false)
+                }
+            }
+        }
+        .onReceive(store.hostChangedSubject) { changedHostId in
+            if target.providerSubagentId != nil && changedHostId == target.resolvedParentHostId {
+                scheduleCoalescedReload(subscribe: false, immediate: false)
+            }
+        }
+
+        if isInlinePane {
+            coreContent
+        } else {
+            NavigationStack {
+                coreContent
+                    .navigationTitle(target.title)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button {
+                                store.hapticLight()
+                                scheduleCoalescedReload(subscribe: true, immediate: true)
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(palette.fgSecondary)
+                            }
+                            .accessibilityLabel(OrbitL10n.tr("Refresh"))
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button(OrbitL10n.tr("Done")) {
+                                if let onClose {
+                                    onClose()
+                                } else {
+                                    dismiss()
+                                }
+                            }
+                            .font(OrbitTypography.subhead(.semibold))
+                            .foregroundStyle(palette.primary)
+                        }
+                    }
             }
         }
     }

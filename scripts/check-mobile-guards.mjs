@@ -170,6 +170,17 @@ for (const file of swiftFiles) {
       );
     }
   }
+  const codeOnly = lines.map((line) => line.replace(/\/\/.*$/, "")).join("\n");
+  if (/\bOrbitStageDockMetrics\.shared\b/.test(codeOnly)) {
+    errors.push(
+      `Apple architecture red line: OrbitStageDockMetrics.shared global singleton found in ${rel} (use per-pane @Environment(\\.orbitStageDockMetrics))`,
+    );
+  }
+  if (rel.startsWith("apps/ios/Sources/") && /\buserInterfaceIdiom\b/.test(codeOnly)) {
+    errors.push(
+      `iPhone Duo layout red line: hardcoded userInterfaceIdiom check in ${rel} (use OrbitViewportLayoutClassifier 2D layout classes)`,
+    );
+  }
 }
 
 if (errors.length > 0) {

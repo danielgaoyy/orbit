@@ -4241,6 +4241,90 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             )
         )
     }
+
+    func testIPhoneDuoAdaptiveViewportAndFoldContinuityMatrix() throws {
+        // 1. Standard iPhone & Duo outer remain compact (never split).
+        let outerPortrait = OrbitViewportLayoutClassifier.classify(
+            OrbitViewportGeometry(width: 466, height: 678, horizontalSizeClass: .compact, verticalSizeClass: .regular)
+        )
+        try checkEqual(outerPortrait.layoutClass, .compactPortrait)
+        try checkFalse(outerPortrait.supportsInlineInspector)
+        try checkFalse(outerPortrait.supportsPersistentSidebar)
+
+        let phoneLandscape = OrbitViewportLayoutClassifier.classify(
+            OrbitViewportGeometry(width: 844, height: 390, horizontalSizeClass: .regular, verticalSizeClass: .compact)
+        )
+        try checkEqual(phoneLandscape.layoutClass, .compactLandscape)
+        try checkFalse(phoneLandscape.supportsInlineInspector)
+
+        // 2. Unfolded Duo Book (portrait 626x890 & landscape 890x626 even with compact vertical trait).
+        let duoPortrait = OrbitViewportLayoutClassifier.classify(
+            OrbitViewportGeometry(
+                width: 626,
+                height: 890,
+                horizontalSizeClass: .regular,
+                verticalSizeClass: .regular,
+                reservedRegions: [OrbitReservedRegion(kind: .division, x: 309, y: 0, width: 8, height: 890)]
+            )
+        )
+        try checkEqual(duoPortrait.layoutClass, .duoBook)
+        try checkTrue(duoPortrait.supportsInlineInspector)
+        try checkFalse(duoPortrait.supportsPersistentSidebar)
+        try checkEqual(duoPortrait.inspectorPresentation, .inlineBookPane)
+        try checkEqual(OrbitViewportLayoutClassifier.recommendedGridColumnCount(for: duoPortrait, preferredColumns: 3), 4)
+
+        let duoLandscape = OrbitViewportLayoutClassifier.classify(
+            OrbitViewportGeometry(width: 890, height: 626, horizontalSizeClass: .regular, verticalSizeClass: .compact)
+        )
+        try checkEqual(duoLandscape.layoutClass, .duoBook)
+        try checkTrue(duoLandscape.supportsInlineInspector)
+
+        // 3. Outer <-> Inner fold inspector promotion & demotion transitions.
+        let unfoldPromotion = OrbitViewportLayoutClassifier.resolveInspectorTransition(
+            from: outerPortrait,
+            to: duoPortrait,
+            hasOpenInspector: true
+        )
+        try checkEqual(unfoldPromotion, OrbitInspectorTransition(presentation: .inlineBookPane, didChangePresentation: true))
+
+        let foldDemotion = OrbitViewportLayoutClassifier.resolveInspectorTransition(
+            from: duoPortrait,
+            to: outerPortrait,
+            hasOpenInspector: true
+        )
+        try checkEqual(foldDemotion, OrbitInspectorTransition(presentation: .sheet, didChangePresentation: true))
+
+        // 4. Tabletop posture with software keyboard lifts composer above horizontal crease.
+        let crease = OrbitReservedRegion(kind: .division, x: 0, y: 309, width: 890, height: 8)
+        let tabletopIdle = OrbitViewportLayoutClassifier.classify(
+            OrbitViewportGeometry(width: 890, height: 626, reservedRegions: [crease], isSoftwareKeyboardVisible: false)
+        )
+        try checkEqual(tabletopIdle.layoutClass, .duoTabletop)
+        try checkEqual(tabletopIdle.tabletopComposerPlacement, .lowerHalfDocked)
+
+        let tabletopTyping = OrbitViewportLayoutClassifier.classify(
+            OrbitViewportGeometry(
+                width: 890,
+                height: 626,
+                reservedRegions: [crease],
+                isSoftwareKeyboardVisible: true,
+                keyboardHeight: 340
+            )
+        )
+        try checkEqual(tabletopTyping.layoutClass, .duoTabletop)
+        try checkEqual(tabletopTyping.tabletopComposerPlacement, .liftedAboveCrease)
+        try checkEqual(tabletopTyping.tabletopEffectiveUpperPaneHeight ?? 0, 286)
+
+        // 5. Expanded iPad / macOS viewport + drawer pan gate (`!isSidebarVisible`).
+        let expanded = OrbitViewportLayoutClassifier.classify(
+            OrbitViewportGeometry(width: 1194, height: 834, horizontalSizeClass: .regular, verticalSizeClass: .regular)
+        )
+        try checkEqual(expanded.layoutClass, .expanded)
+        try checkTrue(expanded.supportsPersistentSidebar)
+        try checkTrue(expanded.supportsInlineInspector)
+        try checkTrue(OrbitViewportLayoutClassifier.shouldAllowDrawerOpenPan(isSidebarVisible: false))
+        try checkFalse(OrbitViewportLayoutClassifier.shouldAllowDrawerOpenPan(isSidebarVisible: true))
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -4352,6 +4436,7 @@ enum OrbitLogicCliMain {
             ("testArchivedSessionsLogicTimeBucketsAndScopedFiltering", suite.testArchivedSessionsLogicTimeBucketsAndScopedFiltering),
             ("testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter", suite.testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter),
             ("testStageScrollOwnershipAndDeferredBottomSeekTransitions", suite.testStageScrollOwnershipAndDeferredBottomSeekTransitions),
+            ("testIPhoneDuoAdaptiveViewportAndFoldContinuityMatrix", suite.testIPhoneDuoAdaptiveViewportAndFoldContinuityMatrix),
         ]
 
         var passed = 0

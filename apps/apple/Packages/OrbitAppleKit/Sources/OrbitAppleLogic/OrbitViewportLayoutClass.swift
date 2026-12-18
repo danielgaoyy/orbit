@@ -352,6 +352,24 @@ public enum OrbitViewportLayoutClassifier {
         )
     }
 
+    /// Returns a crease-safe grid column count for avatar rosters, quota cards, and media galleries.
+    /// When a vertical hinge is present (or on unfolded `.duoBook`), forces an even column count
+    /// (`2` or `4`) so cards never straddle the physical fold line.
+    public static func recommendedGridColumnCount(
+        for layout: OrbitResolvedViewportLayout,
+        preferredColumns: Int = 3
+    ) -> Int {
+        let clamped = max(1, preferredColumns)
+        let needsEvenColumns = layout.verticalHingeClearance > 0 || layout.layoutClass == .duoBook
+        guard needsEvenColumns else {
+            return clamped
+        }
+        if clamped <= 2 {
+            return 2
+        }
+        return clamped.isMultiple(of: 2) ? clamped : (clamped + 1)
+    }
+
     private static func computeHeaderOcclusionInsets(_ geometry: OrbitViewportGeometry) -> (Double, Double) {
         guard geometry.width > 0 else { return (0, 0) }
         var leading: Double = 0

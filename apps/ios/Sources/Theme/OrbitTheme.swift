@@ -8,13 +8,6 @@ struct StageComposerHeightKey: PreferenceKey {
     }
 }
 
-@MainActor
-public final class OrbitStageDockMetrics: ObservableObject {
-    public static let shared = OrbitStageDockMetrics()
-    @Published public var bottomDockHeight: CGFloat = 0
-    @Published public var topChromeHeight: CGFloat = 0
-}
-
 // MARK: - iOS UIKit Extensions for Shared OrbitAppleDesign Tokens
 
 public extension OrbitAppearanceMode {

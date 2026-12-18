@@ -427,8 +427,10 @@ jobs:
         with:
           shared-key: "orbit-rust-ios-sim"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run OrbitAppleKit SwiftPM Unit Tests (Fresh-Clone Safe, Zero Rust Needed)
-        run: swift test --package-path apps/apple/Packages/OrbitAppleKit
+      - name: Run OrbitAppleKit SwiftPM Unit Tests & Typecheck OrbitAppleCore (Fresh-Clone Safe, Zero Rust Needed)
+        run: |
+          swift test --package-path apps/apple/Packages/OrbitAppleKit
+          swift build --package-path apps/apple/Packages/OrbitAppleKit --target OrbitAppleCore
       - name: Build Simulator-Only OrbitCoreFFI.xcframework (ci-sim profile) & Generate Xcode Project
         run: |
           set -euo pipefail

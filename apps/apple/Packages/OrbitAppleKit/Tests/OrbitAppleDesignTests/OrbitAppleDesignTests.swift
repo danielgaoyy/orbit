@@ -90,4 +90,27 @@ final class OrbitAppleDesignTests: XCTestCase {
         XCTAssertTrue(OrbitPalette.raycastObsidian.isDark)
         XCTAssertFalse(OrbitPalette.light.isDark)
     }
+
+    @MainActor
+    func testPerPaneStageDockMetricsStayIsolatedAcrossConcurrentPanes() {
+        let primaryPane = OrbitStageDockMetrics()
+        let subagentPane = OrbitStageDockMetrics()
+
+        primaryPane.updateBottomDockHeight(112)
+        primaryPane.updateTopChromeHeight(44)
+        subagentPane.updateBottomDockHeight(64)
+        subagentPane.updateTopChromeHeight(28)
+
+        XCTAssertEqual(primaryPane.bottomDockHeight, 112, accuracy: 0.01)
+        XCTAssertEqual(primaryPane.topChromeHeight, 44, accuracy: 0.01)
+        XCTAssertEqual(subagentPane.bottomDockHeight, 64, accuracy: 0.01)
+        XCTAssertEqual(subagentPane.topChromeHeight, 28, accuracy: 0.01)
+
+        // Resetting subagent pane on disappear must never clobber the primary Stage pane.
+        subagentPane.reset()
+        XCTAssertEqual(subagentPane.bottomDockHeight, 0, accuracy: 0.01)
+        XCTAssertEqual(subagentPane.topChromeHeight, 0, accuracy: 0.01)
+        XCTAssertEqual(primaryPane.bottomDockHeight, 112, accuracy: 0.01)
+        XCTAssertEqual(primaryPane.topChromeHeight, 44, accuracy: 0.01)
+    }
 }

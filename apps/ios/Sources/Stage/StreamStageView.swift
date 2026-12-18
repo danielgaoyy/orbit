@@ -1396,6 +1396,7 @@ struct StreamStageView: View {
     @StateObject private var turnActions: StageTurnActions
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.orbitStageDockMetrics) private var dockMetrics
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isBottomAnchorMounted: Bool = true
     @State private var wasPinnedToBottom: Bool = true
@@ -1615,20 +1616,57 @@ struct StreamStageView: View {
             GeometryReader { stageGeo in
                 let bottomClearance = trailingDockClearance
                 let isDockVisible = showFloatingComposerDock && isComposerDockMounted
+                let viewportLayout = store.resolvedViewportLayout
+                let isTabletop = viewportLayout.layoutClass == .duoTabletop
+                let isLowerHalfDocked = isTabletop && viewportLayout.tabletopComposerPlacement == .lowerHalfDocked
+                let isLiftedAboveCrease = isTabletop && viewportLayout.tabletopComposerPlacement == .liftedAboveCrease
+
+                let tabletopUpperHeight: CGFloat = isLowerHalfDocked
+                    ? min(
+                        stageGeo.size.height,
+                        CGFloat(viewportLayout.tabletopUpperPaneHeight ?? Double(stageGeo.size.height * 0.5))
+                    )
+                    : stageGeo.size.height
+                let tabletopHingeHeight: CGFloat = isLowerHalfDocked ? CGFloat(viewportLayout.horizontalHingeHeight) : 0
+                let tabletopLowerDeckHeight: CGFloat = isLowerHalfDocked
+                    ? max(0, stageGeo.size.height - tabletopUpperHeight)
+                    : 0
+                let tabletopLiftClearance: CGFloat = {
+                    guard isLiftedAboveCrease,
+                          let effectiveUpper = viewportLayout.tabletopEffectiveUpperPaneHeight else {
+                        return 0
+                    }
+                    return max(0, stageGeo.size.height - CGFloat(effectiveUpper))
+                }()
+                let stageBottomExternalPadding: CGFloat = isLowerHalfDocked ? tabletopLowerDeckHeight : 0
+                let stageScrollBottomInset: CGFloat = isLowerHalfDocked
+                    ? 12
+                    : (bottomClearance + tabletopLiftClearance)
 
                 ZStack(alignment: .bottom) {
                     stageContent(
                         topInset: effectiveTopInset,
-                        bottomInset: bottomClearance
+                        bottomInset: stageScrollBottomInset,
+                        isTabletopLowerHalfDocked: isLowerHalfDocked
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.bottom, stageBottomExternalPadding)
 
                     if isDockVisible {
                         VStack(spacing: 0) {
-                            // For active turn streams, `StageTurnStreamView` paints the 36pt feather veil
-                            // directly beneath its Jump-to-Bottom FAB so scrolled rows dissolve smoothly
-                            // while the glass FAB remains crisp above the veil.
-                            if !isShowingTurnStream {
+                            if isLowerHalfDocked {
+                                // Clear the physical horizontal crease on half-folded iPhone Duo.
+                                ZStack {
+                                    featherVeilBaseColor
+                                    OrbitHairline()
+                                }
+                                .frame(height: max(1, tabletopHingeHeight))
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                            } else if !isShowingTurnStream {
+                                // For active turn streams, `StageTurnStreamView` paints the 36pt feather veil
+                                // directly beneath its Jump-to-Bottom FAB so scrolled rows dissolve smoothly
+                                // while the glass FAB remains crisp above the veil.
                                 LinearGradient(
                                     colors: [featherVeilBaseColor.opacity(0.0), featherVeilBaseColor],
                                     startPoint: .top,
@@ -1639,11 +1677,13 @@ struct StreamStageView: View {
                                 .accessibilityHidden(true)
                             }
 
-                            let availableStageHeight = max(0, stageGeo.size.height - effectiveTopInset)
+                            let availableStageHeight = isLowerHalfDocked
+                                ? max(120, tabletopLowerDeckHeight - tabletopHingeHeight)
+                                : max(0, stageGeo.size.height - effectiveTopInset - tabletopLiftClearance)
                             let budgets = OrbitDockLayoutLogic.allocateDockBudgets(
                                 viewportHeight: availableStageHeight,
                                 composerHeight: composerHeight,
-                                veilHeight: 36,
+                                veilHeight: isLowerHalfDocked ? 0 : 36,
                                 hasDecisions: StickyDecisionDock.hasContent(store: store),
                                 hasPlanShelf: SessionPlanShelfView.hasContent(store: store),
                                 isAutocompleteActive: isAutocompleteActive
@@ -1660,6 +1700,9 @@ struct StreamStageView: View {
                                     viewportCap: budgets.planShelfBudget
                                 )
                                 .id(sessionKey)
+                                if isLowerHalfDocked {
+                                    Spacer(minLength: 0)
+                                }
                                 OmniComposerView(
                                     store: store,
                                     autocompleteHeightLimit: budgets.autocompleteBudget >= OrbitSpacing.hitTarget ? budgets.autocompleteBudget : 0
@@ -1673,6 +1716,10 @@ struct StreamStageView: View {
                                     }
                                 }
                             }
+                            .frame(
+                                maxHeight: isLowerHalfDocked ? max(0, tabletopLowerDeckHeight - tabletopHingeHeight) : nil,
+                                alignment: .bottom
+                            )
                             .background(
                                 GeometryReader { dockGeo in
                                     Color.clear
@@ -1696,6 +1743,7 @@ struct StreamStageView: View {
                             )
                             .background(featherVeilBaseColor.ignoresSafeArea(edges: .bottom))
                         }
+                        .padding(.bottom, tabletopLiftClearance)
                     }
                 }
             }
@@ -1879,8 +1927,7 @@ struct StreamStageView: View {
             topChromeHeight = 0
             bottomDockHeight = 0
             composerHeight = 0
-            OrbitStageDockMetrics.shared.topChromeHeight = 0
-            OrbitStageDockMetrics.shared.bottomDockHeight = 0
+            dockMetrics?.reset()
         }
         .onChange(of: bottomDockHeight) { _ in publishDockHeight() }
         .onChange(of: showFloatingComposerDock) { visible in
@@ -2129,16 +2176,12 @@ struct StreamStageView: View {
 
     private func publishDockHeight() {
         let height = showFloatingComposerDock ? bottomDockHeight : 0
-        if OrbitStageDockMetrics.shared.bottomDockHeight != height {
-            OrbitStageDockMetrics.shared.bottomDockHeight = height
-        }
+        dockMetrics?.updateBottomDockHeight(height)
     }
 
     private func publishTopChromeHeight() {
         let height = hasTopPinnedChromeContainer ? topChromeHeight : 0
-        if OrbitStageDockMetrics.shared.topChromeHeight != height {
-            OrbitStageDockMetrics.shared.topChromeHeight = height
-        }
+        dockMetrics?.updateTopChromeHeight(height)
     }
 
     // MARK: - Row-Flattened Turn Stream
@@ -2290,7 +2333,11 @@ struct StreamStageView: View {
     }
 
     @ViewBuilder
-    private func stageContent(topInset: CGFloat, bottomInset: CGFloat) -> some View {
+    private func stageContent(
+        topInset: CGFloat,
+        bottomInset: CGFloat,
+        isTabletopLowerHalfDocked: Bool = false
+    ) -> some View {
         if store.isShowingPersonalAgentSetup && !store.hosts.isEmpty {
             PersonalAgentSetupCardView(store: store, topHeaderInset: topInset)
         } else if store.isShowingGlobalOverview && !store.hosts.isEmpty {
@@ -2346,9 +2393,9 @@ struct StreamStageView: View {
                 activityWaveSummary: waveSummary,
                 isActivityWaveInteractive: isWaveInteractive,
                 topInset: topInset,
-                bottomDockHeight: bottomDockHeight,
+                bottomDockHeight: isTabletopLowerHalfDocked ? 0 : bottomDockHeight,
                 trailingDockClearance: bottomInset,
-                showBottomVeil: showFloatingComposerDock && isComposerDockMounted,
+                showBottomVeil: !isTabletopLowerHalfDocked && showFloatingComposerDock && isComposerDockMounted,
                 isForegroundModalActive: isForegroundModalActive,
                 pendingScrollTargetTurnKey: $pendingScrollTargetTurnKey,
                 isBottomAnchorMounted: $isBottomAnchorMounted,

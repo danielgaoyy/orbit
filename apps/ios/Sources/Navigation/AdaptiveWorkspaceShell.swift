@@ -97,7 +97,14 @@ struct AdaptiveWorkspaceShell: View {
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.orbitInjectedReservedRegions) private var injectedReservedRegions
 
+    @State private var primaryStageDockMetrics = OrbitStageDockMetrics()
+    @State private var keyboardObserver = OrbitKeyboardMetricsObserver()
+    @State private var unshrunkViewportSize: CGSize = .zero
+    @State private var unshrunkReservedRegions: [OrbitReservedRegion] = []
     @State private var nextPresentationId: UInt64 = 1
     @State private var presentedModal: ShellPresentedModal?
     @State private var appearedPresentationId: UInt64?
@@ -134,17 +141,38 @@ struct AdaptiveWorkspaceShell: View {
         let fullScreenId = presentedModal?.isFullScreenCover == true ? presentedModal?.presentationId : nil
 
         GeometryReader { geo in
-            let width = geo.size.width
-            let isSplitLayout = UIDevice.current.userInterfaceIdiom == .pad && width >= 700
-            let isWideBriefingLayout = isSplitLayout && width >= 1024
-            let sidebarOccupied: CGFloat = store.isPadSidebarCollapsed ? 0 : OrbitSpacing.sidebarWidth
-            let canShowInlineInspector = isSplitLayout && ((width - sidebarOccupied) >= 780 || width >= 1024)
+            let fullWidth = unshrunkViewportSize.width > 0 ? unshrunkViewportSize.width : geo.size.width
+            let fullHeight = unshrunkViewportSize.height > 0 ? unshrunkViewportSize.height : geo.size.height
+            let fullRegions = unshrunkViewportSize.width > 0
+                ? unshrunkReservedRegions
+                : OrbitFoldGeometryAdapter.extractReservedRegions(from: geo, injected: injectedReservedRegions)
+            let width = fullWidth
+            let viewportGeometry = OrbitFoldGeometryAdapter.makeViewportGeometry(
+                size: CGSize(width: fullWidth, height: fullHeight),
+                reservedRegions: fullRegions,
+                horizontalSizeClass: horizontalSizeClass,
+                verticalSizeClass: verticalSizeClass,
+                keyboardHeight: keyboardObserver.keyboardHeight,
+                isSoftwareKeyboardVisible: keyboardObserver.isSoftwareKeyboardVisible
+            )
+            let viewportLayout = OrbitViewportLayoutClassifier.classify(viewportGeometry)
+            let isSplitLayout = viewportLayout.supportsPersistentSidebar
+            let isPersistentSidebarVisible = isSplitLayout && !store.isPadSidebarCollapsed
+            let isWideBriefingLayout = viewportLayout.layoutClass == .expanded && width >= 1024
+            let sidebarOccupied: CGFloat = isPersistentSidebarVisible
+                ? CGFloat(viewportLayout.preferredSidebarWidth)
+                : 0
+            let canShowInlineInspector = viewportLayout.supportsInlineInspector
+                && (viewportLayout.layoutClass == .duoBook || width >= 1024 || (width - sidebarOccupied) >= 620)
             let headerHeight = max(Self.defaultHeaderHeight, measuredHeaderHeight)
+            let headerLeadOcclusion = CGFloat(viewportLayout.headerLeadingOcclusionInset)
+            let headerTrailOcclusion = CGFloat(viewportLayout.headerTrailingOcclusionInset)
 
             ZStack(alignment: .top) {
                 unifiedWorkspaceShell(
                     availableWidth: width,
                     topSafeAreaInset: geo.safeAreaInsets.top,
+                    viewportLayout: viewportLayout,
                     isSplitLayout: isSplitLayout,
                     canShowInlineInspector: canShowInlineInspector,
                     isWideBriefingLayout: isWideBriefingLayout
@@ -152,8 +180,10 @@ struct AdaptiveWorkspaceShell: View {
 
                 ShellToastAndErrorOverlay(
                     store: store,
-                    isVisible: isSplitLayout || !store.isDrawerOpen,
-                    headerHeight: headerHeight
+                    isVisible: !store.isDrawerOpen,
+                    headerHeight: headerHeight,
+                    leadingOcclusionInset: headerLeadOcclusion,
+                    trailingOcclusionInset: headerTrailOcclusion
                 )
             }
             .overlay {
@@ -173,29 +203,65 @@ struct AdaptiveWorkspaceShell: View {
                     value: store.pendingArchiveUndo != nil
                 )
             }
+            .environment(\.orbitStageDockMetrics, primaryStageDockMetrics)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
-                store.updateContainerWidth(width)
-                if isSplitLayout && store.isDrawerOpen {
+                keyboardObserver.start()
+                store.updateViewportGeometry(viewportGeometry)
+                if isPersistentSidebarVisible && store.isDrawerOpen {
                     store.isDrawerOpen = false
                 }
                 syncIncomingStoreSheet()
                 syncIncomingSubagentInspector(store.subagentInspectorTarget)
                 syncShellModalPresentationFlag()
             }
-            .onChange(of: geo.size.width) { newWidth in
-                store.updateContainerWidth(newWidth)
+            .onChange(of: viewportGeometry) { _, nextGeometry in
+                store.updateViewportGeometry(nextGeometry)
             }
-            .onChange(of: isSplitLayout) { split in
-                if split && store.isDrawerOpen {
+            .onChange(of: isPersistentSidebarVisible) { _, persistent in
+                if persistent && store.isDrawerOpen {
                     store.isDrawerOpen = false
                 }
             }
             .onDisappear {
+                keyboardObserver.stop()
                 if store.isShellModalPresented {
                     store.isShellModalPresented = false
                 }
             }
+        }
+        .background {
+            // Measure full unshrunk viewport size & foldable reserved regions independent of software
+            // keyboard avoidance so raising the keyboard on iPad landscape (1194x834) or Duo landscape
+            // (890x626) NEVER drops height < 540pt, collapses the sidebar, or causes Sheet<->Inline ping-pong.
+            GeometryReader { fullGeo in
+                let measuredRegions = OrbitFoldGeometryAdapter.extractReservedRegions(
+                    from: fullGeo,
+                    injected: injectedReservedRegions
+                )
+                Color.clear
+                    .onAppear {
+                        unshrunkViewportSize = fullGeo.size
+                        unshrunkReservedRegions = measuredRegions
+                    }
+                    .onChange(of: fullGeo.size) { _, nextSize in
+                        if abs(unshrunkViewportSize.width - nextSize.width) > 0.5
+                            || abs(unshrunkViewportSize.height - nextSize.height) > 0.5 {
+                            unshrunkViewportSize = nextSize
+                        }
+                        unshrunkReservedRegions = OrbitFoldGeometryAdapter.extractReservedRegions(
+                            from: fullGeo,
+                            injected: injectedReservedRegions
+                        )
+                    }
+                    .onChange(of: measuredRegions) { _, nextRegions in
+                        if unshrunkReservedRegions != nextRegions {
+                            unshrunkReservedRegions = nextRegions
+                        }
+                    }
+            }
+            .ignoresSafeArea(.keyboard)
+            .allowsHitTesting(false)
         }
         .background(palette.canvas.ignoresSafeArea())
         .onChange(of: storeSheetRequest) { _ in
@@ -357,6 +423,17 @@ struct AdaptiveWorkspaceShell: View {
 
     private func syncIncomingSubagentInspector(_ target: OrbitSubagentInspectorTarget?) {
         guard target != lastSubagentInspectorTarget else { return }
+        if let target, store.canShowInlineDiffInspector {
+            // On unfolded iPhone Duo Book & expanded iPad, promote subagent inspection directly
+            // into the inline side-by-side inspector pane instead of covering Stage with a sheet.
+            lastSubagentInspectorTarget = nil
+            store.subagentInspectorTarget = nil
+            if presentedModal?.subagentInspectorTarget != nil { beginDismissal() }
+            queuedModals.removeAll { $0.subagentInspectorTarget != nil }
+            syncShellModalPresentationFlag()
+            store.promoteSubagentToInlineInspector(target)
+            return
+        }
         lastSubagentInspectorTarget = target
         if let target {
             routeModal(.subagentInspector(target, presentationId: allocatePresentationId()))
@@ -566,15 +643,30 @@ struct AdaptiveWorkspaceShell: View {
     private func unifiedWorkspaceShell(
         availableWidth: CGFloat,
         topSafeAreaInset: CGFloat,
+        viewportLayout: OrbitResolvedViewportLayout,
         isSplitLayout: Bool,
         canShowInlineInspector: Bool,
         isWideBriefingLayout: Bool
     ) -> some View {
         // Reserve at least 56pt exposed scrim even on 320pt iPad Slide Over (>= 44pt HIG target).
-        let baseDrawerWidth = max(280, floor(availableWidth * 0.82))
+        let preferredDrawerWidth = CGFloat(viewportLayout.preferredSidebarWidth)
         let maxSlideOverSafeWidth = max(248, availableWidth - 56)
-        let drawerWidth = min(336, min(maxSlideOverSafeWidth, baseDrawerWidth))
-        let isInspectorOpen = isSplitLayout && canShowInlineInspector && store.isPadDiffInspectorVisible
+        let drawerWidth = min(340, min(maxSlideOverSafeWidth, max(272, preferredDrawerWidth)))
+        let isPersistentSidebarVisible = isSplitLayout && !store.isPadSidebarCollapsed
+        let sidebarWidth = CGFloat(viewportLayout.preferredSidebarWidth)
+        let sidebarOccupied: CGFloat = isPersistentSidebarVisible ? sidebarWidth : 0
+        let allowOverlayDrawer = OrbitViewportLayoutClassifier.shouldAllowDrawerOpenPan(
+            isSidebarVisible: isPersistentSidebarVisible
+        )
+        let isInspectorOpen = canShowInlineInspector
+            && (store.isPadDiffInspectorVisible || store.inlineSubagentInspectorTarget != nil)
+        let requireSafeEdgeForDrawer = isInspectorOpen || viewportLayout.isSplitCapable
+        let verticalHingeClearance = CGFloat(viewportLayout.verticalHingeClearance)
+        let maxInspectorWidth = max(260, availableWidth - sidebarOccupied - verticalHingeClearance - 280)
+        let inspectorWidth = min(
+            max(260, CGFloat(viewportLayout.preferredInlineInspectorWidth)),
+            maxInspectorWidth
+        )
         let showPersistentBriefingRail = isSplitLayout
             && isWideBriefingLayout
             && store.isActiveAgentPersonalAgent
@@ -588,7 +680,8 @@ struct AdaptiveWorkspaceShell: View {
         let isForking = scopeKey != nil && forkingScopeKey == scopeKey
 
         return CompactDrawerTransition(
-            isEnabled: !isSplitLayout,
+            isEnabled: allowOverlayDrawer,
+            requireSafeEdgeForOpen: requireSafeEdgeForDrawer,
             isModalPresented: store.isShellModalPresented,
             canWarmMountDrawer: store.hasCompletedInitialFleetLoad,
             isOpen: $store.isDrawerOpen,
@@ -597,10 +690,10 @@ struct AdaptiveWorkspaceShell: View {
             onDismissKeyboard: dismissAllFirstResponders
         ) {
             HStack(spacing: 0) {
-                if isSplitLayout && !store.isPadSidebarCollapsed {
+                if isPersistentSidebarVisible {
                     FleetDrawerView(store: store, isCompactOverlay: false)
                         .equatable()
-                        .frame(width: OrbitSpacing.sidebarWidth)
+                        .frame(width: sidebarWidth)
                         .transition(.move(edge: .leading).combined(with: .opacity))
                     OrbitHairline(axis: .vertical)
                 }
@@ -608,19 +701,27 @@ struct AdaptiveWorkspaceShell: View {
                 WorkspaceStagePane(
                     store: store,
                     showSidebarButton: true,
-                    isSidebarVisible: isSplitLayout ? !store.isPadSidebarCollapsed : store.isDrawerOpen,
+                    isSidebarVisible: isPersistentSidebarVisible || store.isDrawerOpen,
                     isSplitLayout: isSplitLayout,
                     canShowInlineInspector: canShowInlineInspector,
                     isWideBriefingLayout: isWideBriefingLayout,
                     isBriefingRailVisible: showPersistentBriefingRail,
                     topSafeAreaInset: topSafeAreaInset,
+                    headerLeadingOcclusionInset: isPersistentSidebarVisible ? 0 : CGFloat(viewportLayout.headerLeadingOcclusionInset),
+                    headerTrailingOcclusionInset: (isInspectorOpen || showPersistentBriefingRail) ? 0 : CGFloat(viewportLayout.headerTrailingOcclusionInset),
                     isCompactingContext: isCompacting,
                     isForkingConversation: isForking,
                     onToggleSidebar: {
                         OrbitHaptics.trigger(.selection)
                         if isSplitLayout {
-                            OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
-                                store.togglePadSidebarCollapsed()
+                            if store.isDrawerOpen {
+                                OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                                    store.isDrawerOpen = false
+                                }
+                            } else {
+                                OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
+                                    store.togglePadSidebarCollapsed()
+                                }
                             }
                         } else {
                             dismissAllFirstResponders()
@@ -633,8 +734,8 @@ struct AdaptiveWorkspaceShell: View {
                         guard isSplitLayout else { return }
                         OrbitHaptics.trigger(.selection)
                         OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
-                            if store.isPadDiffInspectorVisible {
-                                store.isPadDiffInspectorVisible = false
+                            if store.isPadDiffInspectorVisible || store.inlineSubagentInspectorTarget != nil {
+                                store.closeInlineInspector()
                                 isBriefingRailVisible = true
                             } else {
                                 isBriefingRailVisible.toggle()
@@ -659,10 +760,23 @@ struct AdaptiveWorkspaceShell: View {
                 .background(palette.canvas.ignoresSafeArea())
 
                 if isInspectorOpen {
-                    OrbitHairline(axis: .vertical)
-                    PadMultiTabInspectorView(store: store)
-                        .frame(width: OrbitSpacing.inspectorWidth)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                    if verticalHingeClearance > 0 {
+                        ZStack {
+                            palette.canvas.ignoresSafeArea()
+                            OrbitHairline(axis: .vertical)
+                        }
+                        .frame(width: verticalHingeClearance)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    } else {
+                        OrbitHairline(axis: .vertical)
+                    }
+                    PadMultiTabInspectorView(
+                        store: store,
+                        trailingOcclusionInset: CGFloat(viewportLayout.headerTrailingOcclusionInset)
+                    )
+                    .frame(width: inspectorWidth)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
                 } else if showPersistentBriefingRail {
                     OrbitHairline(axis: .vertical)
                     PersonalAgentBriefingRailView(
@@ -828,15 +942,17 @@ struct AdaptiveWorkspaceShell: View {
 
 private struct ShellToastAndErrorOverlay: View {
     @ObservedObject var store: OrbitIosStore
-    @ObservedObject private var dockMetrics = OrbitStageDockMetrics.shared
     let isVisible: Bool
     let headerHeight: CGFloat
+    var leadingOcclusionInset: CGFloat = 0
+    var trailingOcclusionInset: CGFloat = 0
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.orbitStageDockMetrics) private var dockMetrics
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let topInset: CGFloat = headerHeight + dockMetrics.topChromeHeight + OrbitSpacing.sm
+        let topInset: CGFloat = headerHeight + (dockMetrics?.topChromeHeight ?? 0) + OrbitSpacing.sm
         let showContent = isVisible && (store.toastMessage != nil || store.lastError != nil)
 
         VStack(spacing: OrbitSpacing.sm) {
@@ -859,7 +975,8 @@ private struct ShellToastAndErrorOverlay: View {
                     fallbackBorder: palette.hairline,
                     fallbackShadowOpacity: 0.12
                 )
-                .padding(.horizontal, OrbitSpacing.lg)
+                .padding(.leading, OrbitSpacing.lg + leadingOcclusionInset)
+                .padding(.trailing, OrbitSpacing.lg + trailingOcclusionInset)
                 .allowsHitTesting(false)
                 .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
@@ -902,7 +1019,8 @@ private struct ShellToastAndErrorOverlay: View {
                     fallbackBorder: palette.danger.opacity(0.35),
                     fallbackShadowOpacity: 0.10
                 )
-                .padding(.horizontal, OrbitSpacing.lg)
+                .padding(.leading, OrbitSpacing.lg + leadingOcclusionInset)
+                .padding(.trailing, OrbitSpacing.lg + trailingOcclusionInset)
                 .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
         }
@@ -1386,6 +1504,7 @@ private func workspaceHeaderEnvironmentMenuItems(
             if canShowInlineInspector {
                 store.refreshGitReview()
                 store.padInspectorTab = .diff
+                store.syncSidePanelScopeOpenTab(.diff)
                 OrbitMotion.withResolvedAnimation(OrbitMotion.panel) {
                     store.isPadDiffInspectorVisible = true
                 }
@@ -1940,7 +2059,7 @@ private func workspaceHeaderMoreMenuItems(
 
 @MainActor
 private struct ArchiveUndoPlacement<Banner: View>: View {
-    @ObservedObject private var dockMetrics = OrbitStageDockMetrics.shared
+    @Environment(\.orbitStageDockMetrics) private var dockMetrics
     let viewportHeight: CGFloat
     let headerHeight: CGFloat
     let banner: Banner
@@ -1956,8 +2075,8 @@ private struct ArchiveUndoPlacement<Banner: View>: View {
     }
 
     var body: some View {
-        let clearance = max(76, dockMetrics.bottomDockHeight + 12)
-        let topClearance = headerHeight + dockMetrics.topChromeHeight + OrbitSpacing.sm
+        let clearance = max(76, (dockMetrics?.bottomDockHeight ?? 0) + 12)
+        let topClearance = headerHeight + (dockMetrics?.topChromeHeight ?? 0) + OrbitSpacing.sm
         let placeAtTop = viewportHeight < clearance + 120
         banner
             .padding(.horizontal, OrbitSpacing.lg)
@@ -1996,6 +2115,7 @@ private extension View {
 
 private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
     let isEnabled: Bool
+    let requireSafeEdgeForOpen: Bool
     let isModalPresented: Bool
     let canWarmMountDrawer: Bool
     @Binding var isOpen: Bool
@@ -2016,6 +2136,7 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
 
     init(
         isEnabled: Bool = true,
+        requireSafeEdgeForOpen: Bool = false,
         isModalPresented: Bool = false,
         canWarmMountDrawer: Bool = true,
         isOpen: Binding<Bool>,
@@ -2026,6 +2147,7 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
         @ViewBuilder drawer: () -> Drawer
     ) {
         self.isEnabled = isEnabled
+        self.requireSafeEdgeForOpen = requireSafeEdgeForOpen
         self.isModalPresented = isModalPresented
         self.canWarmMountDrawer = canWarmMountDrawer
         _isOpen = isOpen
@@ -2119,6 +2241,7 @@ private struct CompactDrawerTransition<Stage: View, Drawer: View>: View {
         .background {
             DrawerEdgePanBridge(
                 isEnabled: isEnabled && !isModalPresented,
+                requireSafeEdgeForOpen: requireSafeEdgeForOpen,
                 isDrawerOpen: isOpen,
                 drawerWidth: drawerWidth,
                 onBegan: {
@@ -2366,6 +2489,7 @@ private final class DrawerArbitratedPanGestureRecognizer: UIPanGestureRecognizer
 // No transparent view covers Stage; Parity-2 horizontal UIScrollView arbitration protects tables/code/diffs/strips.
 private struct DrawerEdgePanBridge: UIViewRepresentable {
     let isEnabled: Bool
+    let requireSafeEdgeForOpen: Bool
     let isDrawerOpen: Bool
     let drawerWidth: CGFloat
     let onBegan: () -> Void
@@ -2389,6 +2513,7 @@ private struct DrawerEdgePanBridge: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.isUpdatingUIView = true
         defer { coordinator.isUpdatingUIView = false }
+        coordinator.requireSafeEdgeForOpen = requireSafeEdgeForOpen
         coordinator.isDrawerOpen = isDrawerOpen
         coordinator.drawerWidth = drawerWidth
         coordinator.onBegan = onBegan
@@ -2426,6 +2551,7 @@ private struct DrawerEdgePanBridge: UIViewRepresentable {
         weak var probe: WindowProbe?
         weak var activeHostRootView: UIView?
         var isUpdatingUIView = false
+        var requireSafeEdgeForOpen = false
         var isDrawerOpen = false
         var drawerWidth: CGFloat = OrbitSpacing.drawerWidth
         var onBegan: (() -> Void)?
@@ -2507,8 +2633,14 @@ private struct DrawerEdgePanBridge: UIViewRepresentable {
             let closing = isDrawerOpen
 
             if !closing {
-                guard inSafeEdge || probe.bounds.contains(probePoint) else {
-                    return false
+                if requireSafeEdgeForOpen {
+                    guard inSafeEdge else {
+                        return false
+                    }
+                } else {
+                    guard inSafeEdge || probe.bounds.contains(probePoint) else {
+                        return false
+                    }
                 }
             } else {
                 guard probe.bounds.contains(probePoint) else {
@@ -2847,6 +2979,8 @@ private struct WorkspaceStagePane: View {
     var isWideBriefingLayout: Bool = false
     var isBriefingRailVisible: Bool = false
     var topSafeAreaInset: CGFloat = 0
+    var headerLeadingOcclusionInset: CGFloat = 0
+    var headerTrailingOcclusionInset: CGFloat = 0
     var isCompactingContext: Bool = false
     var isForkingConversation: Bool = false
     let onToggleSidebar: () -> Void
@@ -2914,6 +3048,8 @@ private struct WorkspaceStagePane: View {
                 canShowInlineInspector: canShowInlineInspector,
                 isWideBriefingLayout: isWideBriefingLayout,
                 isBriefingRailVisible: isBriefingRailVisible,
+                headerLeadingOcclusionInset: headerLeadingOcclusionInset,
+                headerTrailingOcclusionInset: headerTrailingOcclusionInset,
                 isCompactingContext: isCompactingContext,
                 isForkingConversation: isForkingConversation,
                 onToggleSidebar: onToggleSidebar,
@@ -2959,11 +3095,11 @@ private struct WorkspaceStagePane: View {
 private struct WorkspaceHeaderBackdropVeil: View {
     let topSafeAreaInset: CGFloat
     let headerHeight: CGFloat
-    @ObservedObject private var dockMetrics = OrbitStageDockMetrics.shared
+    @Environment(\.orbitStageDockMetrics) private var dockMetrics
     @Environment(\.orbitPalette) private var palette
 
     var body: some View {
-        let hasPinnedChrome = dockMetrics.topChromeHeight > 0.5
+        let hasPinnedChrome = (dockMetrics?.topChromeHeight ?? 0) > 0.5
         VStack(spacing: 0) {
             if topSafeAreaInset > 0 {
                 palette.canvas
@@ -2992,6 +3128,8 @@ struct WorkspaceTopBar: View {
     let canShowInlineInspector: Bool
     var isWideBriefingLayout: Bool = false
     var isBriefingRailVisible: Bool = false
+    var headerLeadingOcclusionInset: CGFloat = 0
+    var headerTrailingOcclusionInset: CGFloat = 0
     var isCompactingContext: Bool = false
     var isForkingConversation: Bool = false
     let onToggleSidebar: () -> Void
@@ -3014,6 +3152,8 @@ struct WorkspaceTopBar: View {
         canShowInlineInspector: Bool,
         isWideBriefingLayout: Bool = false,
         isBriefingRailVisible: Bool = false,
+        headerLeadingOcclusionInset: CGFloat = 0,
+        headerTrailingOcclusionInset: CGFloat = 0,
         isCompactingContext: Bool = false,
         isForkingConversation: Bool = false,
         onToggleSidebar: @escaping () -> Void,
@@ -3032,6 +3172,8 @@ struct WorkspaceTopBar: View {
         self.canShowInlineInspector = canShowInlineInspector
         self.isWideBriefingLayout = isWideBriefingLayout
         self.isBriefingRailVisible = isBriefingRailVisible
+        self.headerLeadingOcclusionInset = headerLeadingOcclusionInset
+        self.headerTrailingOcclusionInset = headerTrailingOcclusionInset
         self.isCompactingContext = isCompactingContext
         self.isForkingConversation = isForkingConversation
         self.onToggleSidebar = onToggleSidebar
@@ -3053,6 +3195,8 @@ struct WorkspaceTopBar: View {
         canShowInlineInspector: Bool,
         isWideBriefingLayout: Bool = false,
         isBriefingRailVisible: Bool = false,
+        headerLeadingOcclusionInset: CGFloat = 0,
+        headerTrailingOcclusionInset: CGFloat = 0,
         isCompactingContext: Bool = false,
         isForkingConversation: Bool = false,
         onToggleSidebar: @escaping () -> Void,
@@ -3072,6 +3216,8 @@ struct WorkspaceTopBar: View {
         self.canShowInlineInspector = canShowInlineInspector
         self.isWideBriefingLayout = isWideBriefingLayout
         self.isBriefingRailVisible = isBriefingRailVisible
+        self.headerLeadingOcclusionInset = headerLeadingOcclusionInset
+        self.headerTrailingOcclusionInset = headerTrailingOcclusionInset
         self.isCompactingContext = isCompactingContext
         self.isForkingConversation = isForkingConversation
         self.onToggleSidebar = onToggleSidebar
@@ -3219,7 +3365,8 @@ struct WorkspaceTopBar: View {
                 }
             }
         }
-        .padding(.horizontal, chromeEdgePadding)
+        .padding(.leading, chromeEdgePadding + headerLeadingOcclusionInset)
+        .padding(.trailing, chromeEdgePadding + headerTrailingOcclusionInset)
         .padding(.vertical, OrbitSpacing.topBarVerticalPadding)
         .frame(minHeight: OrbitSpacing.topBarHeight + OrbitSpacing.topBarVerticalPadding * 2)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
@@ -3230,7 +3377,9 @@ struct WorkspaceTopBar: View {
 
 private struct PadMultiTabInspectorView: View {
     @ObservedObject var store: OrbitIosStore
+    var trailingOcclusionInset: CGFloat = 0
     @Environment(\.orbitPalette) private var palette
+    @State private var inspectorDockMetrics = OrbitStageDockMetrics()
 
     private var availableTabs: [OrbitPadInspectorTab] {
         var tabs: [OrbitPadInspectorTab] = [.overview, .diff]
@@ -3239,6 +3388,9 @@ private struct PadMultiTabInspectorView: View {
         }
         tabs.append(.files)
         tabs.append(.sideQuestion)
+        if store.inlineSubagentInspectorTarget != nil {
+            tabs.append(.subagent)
+        }
         return tabs
     }
 
@@ -3253,6 +3405,11 @@ private struct PadMultiTabInspectorView: View {
                                 Button {
                                     store.hapticLight()
                                     store.padInspectorTab = tab
+                                    store.syncSidePanelScopeOpenTab(
+                                        tab,
+                                        title: tab == .subagent ? store.inlineSubagentInspectorTarget?.title : nil,
+                                        targetId: tab == .subagent ? store.inlineSubagentInspectorTarget?.id : nil
+                                    )
                                     if tab == .diff {
                                         store.refreshGitReview()
                                     } else if tab == .files && store.workspaceFilesList.isEmpty {
@@ -3264,7 +3421,11 @@ private struct PadMultiTabInspectorView: View {
                                     HStack(spacing: 4) {
                                         Image(systemName: tab.systemImage)
                                             .font(.system(size: 11, weight: .medium))
-                                        Text(OrbitL10n.tr(tab.label))
+                                        Text(
+                                            tab == .subagent
+                                                ? (store.inlineSubagentInspectorTarget?.title ?? OrbitL10n.tr(tab.label))
+                                                : OrbitL10n.tr(tab.label)
+                                        )
                                             .font(OrbitTypography.meta(selected ? .semibold : .medium))
                                             .lineLimit(1)
                                             .fixedSize(horizontal: true, vertical: false)
@@ -3291,7 +3452,7 @@ private struct PadMultiTabInspectorView: View {
                             proxy.scrollTo(store.padInspectorTab, anchor: .center)
                         }
                     }
-                    .onChange(of: store.padInspectorTab) { nextTab in
+                    .onChange(of: store.padInspectorTab) { _, nextTab in
                         withAnimation(.easeInOut(duration: 0.2)) {
                             proxy.scrollTo(nextTab, anchor: .center)
                         }
@@ -3301,7 +3462,7 @@ private struct PadMultiTabInspectorView: View {
                 Button {
                     store.hapticLight()
                     withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-                        store.isPadDiffInspectorVisible = false
+                        store.closeInlineInspector()
                     }
                 } label: {
                     Image(systemName: "xmark")
@@ -3313,7 +3474,8 @@ private struct PadMultiTabInspectorView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(OrbitL10n.tr("Close Inspector"))
             }
-            .padding(.horizontal, OrbitSpacing.sm)
+            .padding(.leading, OrbitSpacing.sm)
+            .padding(.trailing, OrbitSpacing.sm + trailingOcclusionInset)
             .padding(.vertical, OrbitSpacing.topBarVerticalPadding)
             .frame(minHeight: OrbitSpacing.topBarHeight + OrbitSpacing.topBarVerticalPadding * 2)
             .background(palette.drawer)
@@ -3335,11 +3497,29 @@ private struct PadMultiTabInspectorView: View {
                 WorkspaceFilesPanel(store: store, initialPath: store.activeWorkspaceFilePath)
             case .sideQuestion:
                 SideQuestionPanel(store: store)
+            case .subagent:
+                if let target = store.inlineSubagentInspectorTarget {
+                    SubagentInspectorSheet(
+                        store: store,
+                        target: target,
+                        isInlinePane: true,
+                        onClose: {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                                store.sidePanelScopeStore.closeTab(id: "subagent:\(target.id)")
+                                store.inlineSubagentInspectorTarget = nil
+                                store.padInspectorTab = .overview
+                            }
+                        }
+                    )
+                } else {
+                    SessionOverviewPanel(store: store)
+                }
             }
         }
+        .environment(\.orbitStageDockMetrics, inspectorDockMetrics)
         .background(palette.drawer)
-        .onChange(of: availableTabs.count) { _ in
-            if !availableTabs.contains(store.padInspectorTab) {
+        .onChange(of: availableTabs) { _, tabs in
+            if !tabs.contains(store.padInspectorTab) {
                 store.padInspectorTab = .overview
             }
         }

@@ -92,6 +92,7 @@ public enum OrbitPadInspectorTab: String, CaseIterable, Identifiable, Equatable 
     case board
     case files
     case sideQuestion
+    case subagent
 
     public var id: String { rawValue }
 
@@ -102,6 +103,7 @@ public enum OrbitPadInspectorTab: String, CaseIterable, Identifiable, Equatable 
         case .board: return "Board"
         case .files: return "Files"
         case .sideQuestion: return "Side Q&A"
+        case .subagent: return "Subagent"
         }
     }
 
@@ -112,6 +114,18 @@ public enum OrbitPadInspectorTab: String, CaseIterable, Identifiable, Equatable 
         case .board: return "doc.richtext"
         case .files: return "folder"
         case .sideQuestion: return "bubble.left.and.bubble.right"
+        case .subagent: return "sparkles.rectangle.stack"
+        }
+    }
+
+    public var sidePanelKind: OrbitSidePanelTabKind {
+        switch self {
+        case .overview: return .overview
+        case .diff: return .review
+        case .board: return .board
+        case .files: return .files
+        case .sideQuestion: return .sideQuestion
+        case .subagent: return .subagent
         }
     }
 }
@@ -924,6 +938,15 @@ public final class OrbitIosStore: ObservableObject {
         set { stageState.setActiveStageLoadError(newValue) }
     }
     @Published public var subagentInspectorTarget: OrbitSubagentInspectorTarget? = nil
+    @Published public var inlineSubagentInspectorTarget: OrbitSubagentInspectorTarget? = nil
+
+    // Shared `@Observable` domain stores (`OrbitAppleKit` Strangler Fig Step 2).
+    // Owned alongside legacy `@Published` properties so iOS migrates incrementally with zero regressions
+    // while sharing identical persistence/scoping state machines with `apps/macos`.
+    public let sidePanelScopeStore = OrbitSidePanelScopeStore()
+    public let fleetStore = OrbitFleetStore()
+    public let stageStorePool = OrbitStageStorePool()
+    public let composerDomainStore = OrbitComposerDomainStore()
     public let timelineChangedSubject = PassthroughSubject<(hostId: String, agentId: String), Never>()
     public let hostChangedSubject = PassthroughSubject<String, Never>()
     @Published private(set) var pendingSheetDestinations: [OrbitSheetDestination] = []
@@ -1007,6 +1030,9 @@ public final class OrbitIosStore: ObservableObject {
 
     // Shell, Drawer Search & Sheet Navigation
     @Published public private(set) var containerWidth: CGFloat = 0
+    @Published public private(set) var resolvedViewportLayout: OrbitResolvedViewportLayout = OrbitViewportLayoutClassifier.classify(
+        OrbitViewportGeometry(width: 393, height: 852, horizontalSizeClass: .compact, verticalSizeClass: .regular)
+    )
     @Published public var isDrawerOpen: Bool = false
     @Published public var isPadSidebarCollapsed: Bool = false
     public var expandedMoreProjectIds: Set<String> {
@@ -1934,14 +1960,17 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public var canShowInlineDiffInspector: Bool {
-        guard UIDevice.current.userInterfaceIdiom == .pad, containerWidth >= 700 else {
+        guard resolvedViewportLayout.supportsInlineInspector else {
             return false
+        }
+        if resolvedViewportLayout.layoutClass == .duoBook {
+            return true
         }
         if containerWidth >= 1024 {
             return true
         }
-        let sidebarOccupied: CGFloat = isPadSidebarCollapsed ? 0 : OrbitSpacing.sidebarWidth
-        return (containerWidth - sidebarOccupied) >= 780
+        let sidebarOccupied: CGFloat = isPadSidebarCollapsed ? 0 : CGFloat(resolvedViewportLayout.preferredSidebarWidth)
+        return (containerWidth - sidebarOccupied) >= 620
     }
 
     public var hasDemoStageOverlay: Bool {
@@ -4136,6 +4165,8 @@ public final class OrbitIosStore: ObservableObject {
             activeWorkspaceFilePath = nil
             workspaceFilesList = []
             isPadDiffInspectorVisible = false
+            inlineSubagentInspectorTarget = nil
+            sidePanelScopeStore.setActiveScope(hostId: nil, agentId: nil)
             resetActiveSessionOccupancyState(clearInsights: true)
             activeCwd = "~"
             activeExtraDirs = []
@@ -4497,7 +4528,14 @@ public final class OrbitIosStore: ObservableObject {
             if let prevScope = agentStageScopeKey, !prevScope.isEmpty {
                 stageState.cacheCurrentSession(scopeKey: prevScope, stageTurnLimit: stageTurnLimit)
             }
+            if inlineSubagentInspectorTarget != nil {
+                inlineSubagentInspectorTarget = nil
+                if padInspectorTab == .subagent {
+                    padInspectorTab = .overview
+                }
+            }
         }
+        sidePanelScopeStore.setActiveScope(hostId: hostId, agentId: agentId)
         if hostChanged {
             selectedHostId = hostId
             UserDefaults.standard.set(hostId, forKey: Self.lastSelectedHostIdDefaultsKey)
@@ -5087,6 +5125,8 @@ public final class OrbitIosStore: ObservableObject {
         activeWorkspaceFilePath = nil
         workspaceFilesList = []
         isPadDiffInspectorVisible = false
+        inlineSubagentInspectorTarget = nil
+        sidePanelScopeStore.setActiveScope(hostId: nil, agentId: nil)
         resetActiveSessionOccupancyState(clearInsights: true)
         activeExtraDirs = []
         draftUseWorktree = UserDefaults.standard.bool(forKey: Self.draftUseWorktreeDefaultsKey)
@@ -5179,6 +5219,10 @@ public final class OrbitIosStore: ObservableObject {
         if isPadDiffInspectorVisible {
             isPadDiffInspectorVisible = false
         }
+        if inlineSubagentInspectorTarget != nil {
+            inlineSubagentInspectorTarget = nil
+        }
+        sidePanelScopeStore.setActiveScope(hostId: nil, agentId: nil)
         activeExtraDirs = extraDirs
         draftWorkspaceId = workspaceId
         draftWorktreeRepoPath = nil
@@ -5368,6 +5412,8 @@ public final class OrbitIosStore: ObservableObject {
             isStageHydrating = false
             activeWorkspaceFilePath = nil
             isPadDiffInspectorVisible = false
+            inlineSubagentInspectorTarget = nil
+            sidePanelScopeStore.setActiveScope(hostId: nil, agentId: nil)
             resetActiveSessionOccupancyState(clearInsights: true)
             restoreComposerDraftForCurrentScope()
         }
@@ -7656,23 +7702,209 @@ public final class OrbitIosStore: ObservableObject {
 
     public func togglePadSidebarCollapsed() {
         isPadSidebarCollapsed.toggle()
-        if canShowInlineDiffInspector && activeSheet?.isGitDiff == true && !explicitDiffSheetRequested {
-            activeSheet = nil
-            isPadDiffInspectorVisible = true
+        if canShowInlineDiffInspector && isInspectorSheetDestination(activeSheet) {
+            promoteActiveSheetToInlineInspector()
         }
     }
 
     public func updateContainerWidth(_ width: CGFloat) {
         guard width > 0 else { return }
+        let estimatedHeight: Double = resolvedViewportLayout.layoutClass == .compactLandscape
+            ? 420
+            : max(Double(width), 852)
+        updateViewportGeometry(
+            OrbitViewportGeometry(
+                width: Double(width),
+                height: estimatedHeight,
+                horizontalSizeClass: width >= 580 ? .regular : .compact,
+                verticalSizeClass: estimatedHeight >= 540 ? .regular : .compact
+            )
+        )
+    }
+
+    public func updateViewportGeometry(_ geometry: OrbitViewportGeometry) {
+        guard geometry.width > 0 else { return }
+        let width = CGFloat(geometry.width)
         if abs(containerWidth - width) > 0.5 {
             containerWidth = width
         }
+
+        let previousLayout = resolvedViewportLayout
+        let nextLayout = OrbitViewportLayoutClassifier.classify(geometry)
+        let layoutChanged = nextLayout != previousLayout
+        if layoutChanged {
+            resolvedViewportLayout = nextLayout
+        }
+
+        if let hid = selectedHostId, let aid = selectedAgentId, !isDraftNewSession {
+            sidePanelScopeStore.setActiveScope(hostId: hid, agentId: aid)
+        }
+
         maybeOpenPendingLaunchPadDiff()
-        if canShowInlineDiffInspector && activeSheet?.isGitDiff == true && !explicitDiffSheetRequested {
-            activeSheet = nil
+
+        let hasOpenSheetInspector = isInspectorSheetDestination(activeSheet)
+            || pendingSheetDestinations.contains(where: { isInspectorSheetDestination($0) })
+            || subagentInspectorTarget != nil
+        let hasOpenInlineInspector = isPadDiffInspectorVisible || inlineSubagentInspectorTarget != nil
+        if let transition = OrbitViewportLayoutClassifier.resolveInspectorTransition(
+            from: previousLayout,
+            to: nextLayout,
+            hasOpenInspector: hasOpenSheetInspector || hasOpenInlineInspector
+        ), transition.didChangePresentation {
+            handleInspectorPresentationTransition(to: transition.presentation)
+        } else if canShowInlineDiffInspector && activeSheet?.isGitDiff == true && !explicitDiffSheetRequested {
+            promoteActiveSheetToInlineInspector()
+        }
+    }
+
+    public func openSubagentInspector(_ target: OrbitSubagentInspectorTarget) {
+        if canShowInlineDiffInspector {
+            promoteSubagentToInlineInspector(target)
+        } else {
+            inlineSubagentInspectorTarget = nil
+            subagentInspectorTarget = target
+        }
+    }
+
+    public func promoteSubagentToInlineInspector(_ target: OrbitSubagentInspectorTarget) {
+        inlineSubagentInspectorTarget = target
+        padInspectorTab = .subagent
+        syncSidePanelScopeOpenTab(.subagent, title: target.title, targetId: target.id)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            isPadDiffInspectorVisible = true
+        }
+    }
+
+    public func closeInlineInspector() {
+        isPadDiffInspectorVisible = false
+        inlineSubagentInspectorTarget = nil
+        if let scope = activeSessionScopeKey {
+            sidePanelScopeStore.setOpen(false, in: scope)
+        }
+    }
+
+    public func syncSidePanelScopeOpenTab(_ tab: OrbitPadInspectorTab, title: String? = nil, targetId: String? = nil) {
+        guard let scope = activeSessionScopeKey else { return }
+        sidePanelScopeStore.setActiveScope(hostId: scope.hostId, agentId: scope.agentId)
+        let tabId = targetId.map { "\(tab.rawValue):\($0)" } ?? tab.rawValue
+        sidePanelScopeStore.openTab(
+            OrbitSidePanelTab(
+                id: tabId,
+                kind: tab.sidePanelKind,
+                title: title ?? tab.label,
+                targetId: targetId
+            ),
+            in: scope
+        )
+    }
+
+    private var activeSessionScopeKey: OrbitSessionScopeKey? {
+        guard !isDraftNewSession, let hid = selectedHostId, let aid = selectedAgentId else { return nil }
+        let key = OrbitSessionScopeKey(hostId: hid, agentId: aid)
+        return key.isValid ? key : nil
+    }
+
+    private func isInspectorSheetDestination(_ destination: OrbitSheetDestination?) -> Bool {
+        guard let destination else { return false }
+        switch destination {
+        case .gitDiff:
+            return !explicitDiffSheetRequested
+        case .sessionOverview, .workspaceFiles, .sideQuestion:
+            return true
+        case let .workspaceBoard(workspaceId, hostId):
+            let resolvedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveHost = (resolvedHost?.isEmpty == false) ? resolvedHost : selectedHostId
+            return effectiveHost == selectedHostId && activeWorkspace?.workspaceId == workspaceId
+        default:
+            return false
+        }
+    }
+
+    private func handleInspectorPresentationTransition(to mode: OrbitInspectorPresentationMode) {
+        switch mode {
+        case .inlineBookPane, .inlineSplitInspector:
+            guard canShowInlineDiffInspector else { return }
+            if let subagent = subagentInspectorTarget {
+                subagentInspectorTarget = nil
+                promoteSubagentToInlineInspector(subagent)
+            } else if isInspectorSheetDestination(activeSheet) {
+                promoteActiveSheetToInlineInspector()
+            } else if let idx = pendingSheetDestinations.firstIndex(where: { isInspectorSheetDestination($0) }) {
+                let queued = pendingSheetDestinations.remove(at: idx)
+                promoteDestinationToInlineInspector(queued)
+            }
+        case .sheet:
+            guard isPadDiffInspectorVisible || inlineSubagentInspectorTarget != nil else { return }
+            let activeTab = padInspectorTab
+            let inlineSubagent = inlineSubagentInspectorTarget
+            isPadDiffInspectorVisible = false
+            inlineSubagentInspectorTarget = nil
+            switch activeTab {
+            case .subagent:
+                if let inlineSubagent {
+                    subagentInspectorTarget = inlineSubagent
+                }
+            case .diff:
+                presentSheetSafely(.gitDiff(hostId: selectedHostId, rootCwd: activeCwd))
+            case .overview:
+                presentSheetSafely(.sessionOverview)
+            case .files:
+                presentSheetSafely(.workspaceFiles(initialPath: activeWorkspaceFilePath, hostId: selectedHostId, rootCwd: activeCwd))
+            case .board:
+                if let wsId = activeWorkspace?.workspaceId {
+                    presentSheetSafely(.workspaceBoard(workspaceId: wsId, hostId: selectedHostId))
+                } else {
+                    presentSheetSafely(.sessionOverview)
+                }
+            case .sideQuestion:
+                presentSheetSafely(.sideQuestion)
+            }
+        }
+    }
+
+    private func promoteActiveSheetToInlineInspector() {
+        guard let sheet = activeSheet, isInspectorSheetDestination(sheet) else { return }
+        activeSheet = nil
+        promoteDestinationToInlineInspector(sheet)
+    }
+
+    private func promoteDestinationToInlineInspector(_ sheet: OrbitSheetDestination) {
+        switch sheet {
+        case .gitDiff:
+            padInspectorTab = .diff
+            syncSidePanelScopeOpenTab(.diff)
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                 isPadDiffInspectorVisible = true
             }
+        case .sessionOverview:
+            padInspectorTab = .overview
+            syncSidePanelScopeOpenTab(.overview)
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                isPadDiffInspectorVisible = true
+            }
+        case .workspaceFiles:
+            padInspectorTab = .files
+            syncSidePanelScopeOpenTab(.files, targetId: activeWorkspaceFilePath)
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                isPadDiffInspectorVisible = true
+            }
+        case let .workspaceBoard(workspaceId, hostId):
+            let resolvedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveHost = (resolvedHost?.isEmpty == false) ? resolvedHost : selectedHostId
+            guard effectiveHost == selectedHostId && activeWorkspace?.workspaceId == workspaceId else { return }
+            padInspectorTab = .board
+            syncSidePanelScopeOpenTab(.board, targetId: workspaceId)
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                isPadDiffInspectorVisible = true
+            }
+        case .sideQuestion:
+            padInspectorTab = .sideQuestion
+            syncSidePanelScopeOpenTab(.sideQuestion)
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                isPadDiffInspectorVisible = true
+            }
+        default:
+            break
         }
     }
 
@@ -7702,6 +7934,7 @@ public final class OrbitIosStore: ObservableObject {
                 activeSheet = nil
             }
             padInspectorTab = .diff
+            syncSidePanelScopeOpenTab(.diff, targetId: focusFilePath)
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                 isPadDiffInspectorVisible = true
             }
@@ -9881,6 +10114,7 @@ public final class OrbitIosStore: ObservableObject {
         hapticLight()
         if canShowInlineDiffInspector && resolvedHost == selectedHostId && activeWorkspace?.workspaceId == workspaceId {
             padInspectorTab = .board
+            syncSidePanelScopeOpenTab(.board, targetId: workspaceId)
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                 isPadDiffInspectorVisible = true
             }
@@ -9899,6 +10133,7 @@ public final class OrbitIosStore: ObservableObject {
         }
         if canShowInlineDiffInspector {
             padInspectorTab = .overview
+            syncSidePanelScopeOpenTab(.overview)
             withAnimation(.easeOut(duration: 0.2)) {
                 isPadDiffInspectorVisible = true
             }
@@ -9991,6 +10226,7 @@ public final class OrbitIosStore: ObservableObject {
         hapticLight()
         if canShowInlineDiffInspector {
             padInspectorTab = .files
+            syncSidePanelScopeOpenTab(.files, targetId: activeWorkspaceFilePath)
             withAnimation(.easeOut(duration: 0.2)) {
                 isPadDiffInspectorVisible = true
             }
@@ -10038,6 +10274,7 @@ public final class OrbitIosStore: ObservableObject {
         hapticLight()
         if canShowInlineDiffInspector {
             padInspectorTab = .sideQuestion
+            syncSidePanelScopeOpenTab(.sideQuestion)
             withAnimation(.easeOut(duration: 0.2)) {
                 isPadDiffInspectorVisible = true
             }

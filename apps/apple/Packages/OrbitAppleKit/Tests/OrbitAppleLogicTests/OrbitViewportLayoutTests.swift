@@ -202,5 +202,11 @@ final class OrbitViewportLayoutTests: XCTestCase {
                 hasOpenInspector: false
             )
         )
+
+        // Even column count guard: odd column counts upgrade to even (2 or 4) on Duo Book / vertical hinge.
+        XCTAssertEqual(OrbitViewportLayoutClassifier.recommendedGridColumnCount(for: compact, preferredColumns: 3), 3)
+        XCTAssertEqual(OrbitViewportLayoutClassifier.recommendedGridColumnCount(for: book, preferredColumns: 3), 4)
+        XCTAssertEqual(OrbitViewportLayoutClassifier.recommendedGridColumnCount(for: book, preferredColumns: 2), 2)
+        XCTAssertEqual(OrbitViewportLayoutClassifier.recommendedGridColumnCount(for: book, preferredColumns: 1), 2)
     }
 }

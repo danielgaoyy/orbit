@@ -59,4 +59,54 @@ final class OrbitSidePanelScopeTests: XCTestCase {
         XCTAssertNil(model.scopes[OrbitSessionScopeKey(hostId: "host", agentId: "ag-1")])
         XCTAssertNotNil(model.scopes[OrbitSessionScopeKey(hostId: "host", agentId: "ag-105")])
     }
+
+    @MainActor
+    func testObservableSidePanelScopeStorePersistenceAndScopeSwitch() {
+        let suiteName = "dev.orbit.tests.sidePanelScope.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)
+        defer { defaults?.removePersistentDomain(forName: suiteName) }
+
+        var now: Int64 = 1_000
+        let store = OrbitSidePanelScopeStore(
+            defaults: defaults,
+            persistenceKey: "test.scopes",
+            clockMs: {
+                now += 10
+                return now
+            }
+        )
+
+        store.setActiveScope(hostId: "host-a", agentId: "agent-1")
+        // Repeated setActiveScope with the same scope must remain idempotent without changing timestamp.
+        store.openTab(OrbitSidePanelTab(id: "review", kind: .review, title: "Review"))
+        let stampAfterOpen = store.activeState.lastAccessedMs
+        store.setActiveScope(hostId: "host-a", agentId: "agent-1")
+        XCTAssertEqual(store.activeState.lastAccessedMs, stampAfterOpen)
+
+        store.openTab(OrbitSidePanelTab(id: "subagent:sub-1", kind: .subagent, title: "Worker", targetId: "sub-1"))
+        store.setWidth(512, viewportWidth: 1200, persistImmediately: true)
+        XCTAssertTrue(store.isOpen)
+        XCTAssertEqual(store.activeTab?.id, "subagent:sub-1")
+        XCTAssertEqual(store.panelWidth, 512, accuracy: 0.01)
+
+        // Switching to another session produces a clean closed scope with zero state bleed.
+        store.setActiveScope(hostId: "host-b", agentId: "agent-1")
+        XCTAssertFalse(store.isOpen)
+        XCTAssertTrue(store.tabs.isEmpty)
+
+        // Reloading from UserDefaults restores host-a's exact tabs, active selection, and width.
+        let reloaded = OrbitSidePanelScopeStore(defaults: defaults, persistenceKey: "test.scopes")
+        reloaded.setActiveScope(hostId: "host-a", agentId: "agent-1")
+        XCTAssertTrue(reloaded.isOpen)
+        XCTAssertEqual(reloaded.tabs.count, 2)
+        XCTAssertEqual(reloaded.activeTab?.id, "subagent:sub-1")
+        XCTAssertEqual(reloaded.panelWidth, 512, accuracy: 0.01)
+
+        // Closing active tab restores neighbor and reopenLastClosedTab brings it back.
+        reloaded.closeTab(id: "subagent:sub-1")
+        XCTAssertEqual(reloaded.activeTab?.id, "review")
+        let restored = reloaded.reopenLastClosedTab()
+        XCTAssertEqual(restored?.id, "subagent:sub-1")
+        XCTAssertEqual(reloaded.activeTab?.id, "subagent:sub-1")
+    }
 }

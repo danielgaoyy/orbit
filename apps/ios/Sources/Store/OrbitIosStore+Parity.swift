@@ -425,6 +425,7 @@ extension OrbitIosStore {
         isShowingGlobalOverview = false
         isShowingPersonalAgentSetup = true
         isDrawerOpen = false
+        closeInlineInspector()
         refreshPersonalAgentBriefingState(openIfDiscovered: true)
         refreshRouterAndMesh()
         hapticLight()
@@ -434,6 +435,7 @@ extension OrbitIosStore {
         isShowingPersonalAgentSetup = false
         isShowingGlobalOverview = true
         isDrawerOpen = false
+        closeInlineInspector()
         refreshRouterAndMesh()
         hapticLight()
     }
@@ -515,6 +517,12 @@ extension OrbitIosStore {
         isDrawerOpen = false
         activeSheet = nil
         subagentInspectorTarget = nil
+        if inlineSubagentInspectorTarget != nil {
+            inlineSubagentInspectorTarget = nil
+            if padInspectorTab == .subagent {
+                padInspectorTab = .overview
+            }
+        }
         if let agentId, !agentId.isEmpty {
             selectAgent(hostId: hostId, agentId: agentId)
         } else {

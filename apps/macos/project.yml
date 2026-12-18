@@ -43,11 +43,10 @@ targets:
         product: OrbitAppleDesign
       - package: OrbitAppleKit
         product: OrbitAppleCore
-    entitlements:
-      path: Resources/OrbitMac.entitlements
     settings:
       base:
         INFOPLIST_FILE: Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/OrbitMac.entitlements
         PRODUCT_NAME: Orbit
         PRODUCT_MODULE_NAME: OrbitMac
         # Executable MUST be `OrbitApp` so bundled `Contents/MacOS/orbit` CLI never collides on APFS.

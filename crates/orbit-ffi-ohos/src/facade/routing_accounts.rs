@@ -1,7 +1,8 @@
 use super::{OhosCoreFacade, from_json_ctx, normalize_required_id, opt_trimmed};
 use crate::dto::{OhosCreateAccountSlotPayload, OhosResolveTaskRoutePayload};
 use orbit_protocol::{
-    AccountFailoverPolicy, FailoverReconcileAction, ProviderKind, TaskRole, TaskRoutingPolicy,
+    AccountFailoverPolicy, AccountSwitchMigrationScope, FailoverReconcileAction, ProviderKind,
+    TaskRole, TaskRoutingPolicy,
 };
 
 fn parse_provider_strict(raw: &str) -> Result<ProviderKind, String> {
@@ -93,6 +94,48 @@ impl OhosCoreFacade {
         self.rpc_json(
             self.inner
                 .set_default_account_slot_on_host(&host_id, provider, &slot_id),
+        )
+    }
+
+    pub fn set_default_account_slot_with_scope_json(
+        &self,
+        host_id: &str,
+        provider: &str,
+        slot_id: &str,
+        migration_scope: Option<String>,
+    ) -> Result<String, String> {
+        let host_id = normalize_required_id(host_id, "host_id")?;
+        let provider = parse_provider_strict(provider)?;
+        let slot_id = normalize_required_id(slot_id, "slot_id")?;
+        let scope = match opt_trimmed(migration_scope) {
+            Some(raw) => Some(
+                serde_json::from_value::<AccountSwitchMigrationScope>(serde_json::Value::String(
+                    raw.clone(),
+                ))
+                .map_err(|e| format!("invalid migration_scope `{raw}`: {e}"))?,
+            ),
+            None => None,
+        };
+        self.rpc_json(
+            self.inner
+                .set_default_account_slot_with_scope_on_host(&host_id, provider, &slot_id, scope),
+        )
+    }
+
+    pub fn rename_account_slot_json(
+        &self,
+        host_id: &str,
+        provider: &str,
+        slot_id: &str,
+        label: &str,
+    ) -> Result<String, String> {
+        let host_id = normalize_required_id(host_id, "host_id")?;
+        let provider = parse_provider_strict(provider)?;
+        let slot_id = normalize_required_id(slot_id, "slot_id")?;
+        let label = normalize_required_id(label, "label")?;
+        self.rpc_json(
+            self.inner
+                .rename_account_slot_on_host(&host_id, provider, &slot_id, &label),
         )
     }
 

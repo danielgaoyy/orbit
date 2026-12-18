@@ -88,11 +88,16 @@ function resolveActiveProviderSlotId(
   accountSlots: ProviderAccountSlotDto[],
   activeFailovers: ConversationFailoverStateDto[]
 ): string | null {
+  const pinnedClean = pinnedSlotIdRaw.trim();
+  if (pinnedClean.length > 0) {
+    return normalizeMobileAccountSlotId(pinnedClean);
+  }
   if (activeAgentId.length > 0) {
     for (let i = 0; i < activeFailovers.length; i += 1) {
       const fo = activeFailovers[i];
       if (
         fo.agent_id === activeAgentId &&
+        fo.status !== 'idle' &&
         canonicalTelemetryProvider(fo.provider) === targetProv &&
         fo.current_slot_id !== undefined &&
         fo.current_slot_id !== null &&
@@ -101,10 +106,6 @@ function resolveActiveProviderSlotId(
         return normalizeMobileAccountSlotId(fo.current_slot_id);
       }
     }
-  }
-  const pinnedClean = pinnedSlotIdRaw.trim();
-  if (pinnedClean.length > 0) {
-    return normalizeMobileAccountSlotId(pinnedClean);
   }
   let sysDefaultSlot: string | null = null;
   let firstSlot: string | null = null;
@@ -148,6 +149,7 @@ function extractResetDurationText(countdownText: string): string {
 function pickPrimaryQuotaWindows(
   quotas: ProviderQuotaDto[],
   activeProvider: string,
+  activeModel: string,
   activeAgentId: string,
   pinnedSlotIdRaw: string,
   accountSlots: ProviderAccountSlotDto[],
@@ -209,15 +211,29 @@ function pickPrimaryQuotaWindows(
     }
   }
 
-  // For Antigravity, strictly show Gemini model quotas only (exclude Claude & GPT pools).
+  // For Antigravity, match the active model's quota pool (`Claude & GPT` vs `Gemini`, default Gemini).
   const isAntigravity = targetProv === 'antigravity';
+  const modelLower = activeModel.trim().toLowerCase();
+  const isClaudeOrGptModel =
+    isAntigravity &&
+    (modelLower.indexOf('claude') >= 0 ||
+      modelLower.indexOf('opus') >= 0 ||
+      modelLower.indexOf('sonnet') >= 0 ||
+      modelLower.indexOf('haiku') >= 0 ||
+      modelLower.indexOf('gpt') >= 0);
   const candidates: MobileQuotaWindowVm[] = [];
   for (let g = 0; g < chosen.windowGroups.length; g += 1) {
     const grp = chosen.windowGroups[g];
     if (isAntigravity) {
       const headingLower = grp.groupHeading.trim().toLowerCase();
-      if (headingLower.length > 0 && headingLower.indexOf('gemini') < 0) {
-        continue;
+      if (headingLower.length > 0) {
+        if (isClaudeOrGptModel) {
+          if (headingLower.indexOf('gemini') >= 0) {
+            continue;
+          }
+        } else if (headingLower.indexOf('gemini') < 0) {
+          continue;
+        }
       }
     }
     for (let w = 0; w < grp.windows.length; w += 1) {
@@ -356,6 +372,10 @@ export struct OrbitSessionTelemetryPopover {
       detail !== null && detail.active_failovers !== undefined ? detail.active_failovers : [];
     const curAgent = this.store.currentAgent;
     const activeProv = curAgent !== null ? curAgent.provider : this.store.composerProvider;
+    const activeModel =
+      curAgent !== null && curAgent.model !== null && curAgent.model !== undefined
+        ? curAgent.model
+        : this.store.composerModel;
     const activeAgentId = curAgent !== null ? curAgent.agent_id : '';
     const pinnedSlotId =
       curAgent !== null && curAgent.labels !== undefined
@@ -364,6 +384,7 @@ export struct OrbitSessionTelemetryPopover {
     return pickPrimaryQuotaWindows(
       quotas,
       activeProv,
+      activeModel,
       activeAgentId,
       pinnedSlotId,
       accountSlots,

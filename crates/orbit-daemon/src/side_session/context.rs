@@ -119,32 +119,55 @@ impl SideSessionManager {
             thread_key,
         );
 
-        // Resolve active account slot ID + isolated env overrides from parent agent or provider
-        // default so `/btw` side sessions inherit the exact account slot cleanly.
-        let (account_slot_id, account_env) =
-            if let Some(mgr) = self.orchestrator.account_slots().await {
-                let inherited = if same_provider_as_parent {
+        // Resolve active account slot ID + isolated env overrides from the parent's live booted
+        // shim first, then persisted `orbit.account_slot_id`, and finally the provider default so
+        // `/btw` always matches the exact account currently serving the parent conversation.
+        let (account_slot_id, account_env, account_slot_dir) = if effective_provider
+            != ProviderKind::Acp
+            && let Some(mgr) = self.orchestrator.account_slots().await
+        {
+            let inherited = if same_provider_as_parent {
+                let live_slot = match parent.as_ref() {
+                    Some(p) => self.orchestrator.live_account_slot_id(&p.agent_id).await,
+                    None => None,
+                };
+                live_slot.or_else(|| {
                     parent
                         .as_ref()
                         .and_then(|p| p.account_slot_id())
                         .map(ToOwned::to_owned)
-                } else {
-                    None
-                };
-                let raw_slot = match inherited {
-                    Some(s) => Some(s),
-                    None => mgr.default_slot_for(effective_provider).await,
-                };
-                let norm_slot = normalize_account_slot_id(raw_slot.as_deref());
-                let slot_env = if let Some(ref sid) = norm_slot {
-                    mgr.slot_env_for(effective_provider, sid).await
-                } else {
-                    HashMap::new()
-                };
-                (norm_slot, slot_env)
+                })
             } else {
-                (None, HashMap::new())
+                None
             };
+            let raw_slot = match inherited {
+                Some(s) => Some(s),
+                None => mgr.default_slot_for(effective_provider).await,
+            };
+            let mut norm_slot = normalize_account_slot_id(raw_slot.as_deref());
+            if let Some(ref sid) = norm_slot
+                && mgr.get_slot(effective_provider, sid).await.is_none()
+            {
+                tracing::warn!(
+                    provider = %effective_provider.slug(),
+                    missing_slot_id = %sid,
+                    "side session account slot no longer exists; falling back to provider default"
+                );
+                norm_slot = normalize_account_slot_id(
+                    mgr.default_slot_for(effective_provider).await.as_deref(),
+                );
+            }
+            let (slot_env, slot_dir) = if let Some(ref sid) = norm_slot {
+                let env = mgr.slot_env_for(effective_provider, sid).await;
+                let dir = mgr.sandbox_slot_dir_for(effective_provider, sid, &env);
+                (env, dir)
+            } else {
+                (HashMap::new(), None)
+            };
+            (norm_slot, slot_env, slot_dir)
+        } else {
+            (None, HashMap::new(), None)
+        };
 
         ResolvedSideTarget {
             scope_key,
@@ -156,6 +179,7 @@ impl SideSessionManager {
             acp_agent_id: effective_acp,
             account_slot_id,
             account_env,
+            account_slot_dir,
             model: effective_model,
             effort: effective_effort,
             fast_mode: effective_fast_mode,
@@ -241,8 +265,21 @@ fn timeline_start(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
     use super::timeline_start;
-    use orbit_protocol::SideQuestionContextStrategy::*;
+    use crate::account_slots::AccountSlotsManager;
+    use crate::keep_awake::KeepAwakeManager;
+    use crate::manager::AgentOrchestrator;
+    use crate::side_session::SideSessionManager;
+    use crate::workspace_runtime::WorkspaceScriptRegistry;
+    use orbit_protocol::{
+        AccountIsolationKind, AgentStatus, AgentSummary, AttentionState, DEFAULT_ACCOUNT_SLOT_ID,
+        LABEL_ACCOUNT_SLOT_ID, OrchestrationConfig, ProviderKind, SessionMode,
+        SideQuestionContextStrategy::*, WorkspaceSetupStatus, WorkspaceSummary,
+    };
+    use tokio::sync::RwLock;
 
     #[test]
     fn only_snapshots_read_the_workspace_header() {
@@ -258,5 +295,293 @@ mod tests {
         assert_eq!(timeline_start(NativeFork, true, 5, 6, true), Some(5));
         assert_eq!(timeline_start(NativeFork, false, 6, 6, true), None);
         assert_eq!(timeline_start(NativeFork, false, 0, 6, false), None);
+    }
+
+    fn seed_agent(
+        store: &orbit_store::OrbitStore,
+        agent_id: &str,
+        cwd: &str,
+        provider: ProviderKind,
+        labels: HashMap<String, String>,
+    ) {
+        let now = chrono::Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_side_slot".into(),
+                title: "Side Slot WS".into(),
+                cwd: cwd.into(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::default(),
+                mission_goal: None,
+                project_root: Some(cwd.into()),
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: agent_id.into(),
+                    workspace_id: "ws_side_slot".into(),
+                    cwd: cwd.into(),
+                    title: "Parent".into(),
+                    provider,
+                    model: Some("gemini-4-neon".into()),
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::FullAccess,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels,
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
+                    foreground_phase: None,
+                },
+                Some("parent-upstream-sid"),
+            )
+            .expect("upsert agent");
+    }
+
+    #[tokio::test]
+    async fn side_target_inherits_live_parent_account_slot_and_resolves_sandbox_dir() {
+        let dir = tempfile::tempdir().expect("temp orbit home");
+        let home = dir.path().to_path_buf();
+        let ws_dir = home.join("repo");
+        std::fs::create_dir_all(&ws_dir).expect("create repo");
+        let cwd = ws_dir.to_string_lossy().to_string();
+
+        let store = Arc::new(orbit_store::OrbitStore::open_in_memory().expect("store"));
+        let port = Arc::new(RwLock::new(0));
+        let config = Arc::new(RwLock::new(OrchestrationConfig::default()));
+        let orchestrator = AgentOrchestrator::new(
+            home.clone(),
+            "host-test".into(),
+            "test".into(),
+            port.clone(),
+            config.clone(),
+            store.clone(),
+            WorkspaceScriptRegistry::new(),
+            Arc::new(KeepAwakeManager::new(false)),
+            Arc::new(RwLock::new(None)),
+            crate::hooks::HooksEngine::new(home.clone()),
+        )
+        .await;
+
+        let slots = AccountSlotsManager::open(&home).expect("open account slots");
+        let (slot_1, _, _) = slots
+            .create_slot(
+                ProviderKind::Antigravity,
+                "Work 1".into(),
+                Some(AccountIsolationKind::EnvDir),
+            )
+            .await
+            .expect("create slot_1");
+        let (slot_2, _, _) = slots
+            .create_slot(
+                ProviderKind::Antigravity,
+                "Work 2".into(),
+                Some(AccountIsolationKind::EnvDir),
+            )
+            .await
+            .expect("create slot_2");
+        let (slot_3_apikey, _, _) = slots
+            .create_slot(
+                ProviderKind::Antigravity,
+                "API Key".into(),
+                Some(AccountIsolationKind::ApiKey),
+            )
+            .await
+            .expect("create slot_3 api key");
+        std::fs::write(
+            slots
+                .slot_dir(ProviderKind::Antigravity, &slot_3_apikey.slot_id)
+                .join("gemini_api_key"),
+            "AIza-test-key",
+        )
+        .expect("write api key");
+        // Host default is switched to slot_1 while parent is still live on slot_2.
+        slots
+            .set_default_slot(ProviderKind::Antigravity, &slot_1.slot_id)
+            .await
+            .expect("set default slot_1");
+        orchestrator.set_account_slots(slots.clone()).await;
+
+        let side_mgr = SideSessionManager::new(
+            home.clone(),
+            store.clone(),
+            orchestrator.clone(),
+            port,
+            Default::default(),
+            config,
+        );
+
+        // 1. Live parent booted on slot_2 (without explicit orbit.account_slot_id label) while
+        //    host default is slot_1 -> /btw MUST inherit slot_2 and expose slot_2 dir.
+        seed_agent(
+            &store,
+            "ag_live_slot2",
+            &cwd,
+            ProviderKind::Antigravity,
+            HashMap::new(),
+        );
+        let _rx1 = orchestrator
+            .attach_mock_live_agent_for_test("ag_live_slot2")
+            .await;
+        orchestrator.set_live_account_slot_for_test("ag_live_slot2", Some(slot_2.slot_id.clone()));
+
+        let resolved = side_mgr
+            .resolve_target_context(
+                Some("ag_live_slot2"),
+                &cwd,
+                None,
+                ProviderKind::Antigravity,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            resolved.account_slot_id.as_deref(),
+            Some(slot_2.slot_id.as_str())
+        );
+        assert_eq!(
+            resolved.account_slot_dir,
+            Some(slots.slot_dir(ProviderKind::Antigravity, &slot_2.slot_id))
+        );
+        assert!(resolved.account_env.contains_key("ORBIT_AGY_GEMINI_DIR"));
+
+        // Verify `ListAgents` summary enrichment projects the live shim's exact account slot
+        // into `labels["orbit.account_slot_id"]` so Desktop/mobile quota pills stay aligned.
+        let raw_live = store
+            .get_agent("ag_live_slot2")
+            .expect("get live")
+            .expect("some");
+        assert_eq!(raw_live.account_slot_id(), None);
+        let enriched = orchestrator
+            .enrich_agent_summaries_async_work(vec![raw_live])
+            .await;
+        assert_eq!(enriched[0].account_slot_id(), Some(slot_2.slot_id.as_str()));
+
+        // 2. Live parent booted on "default" while host default switched to slot_1 -> /btw MUST
+        //    stay on host default (None) rather than drifting onto slot_1.
+        seed_agent(
+            &store,
+            "ag_live_default",
+            &cwd,
+            ProviderKind::Antigravity,
+            HashMap::new(),
+        );
+        let _rx2 = orchestrator
+            .attach_mock_live_agent_for_test("ag_live_default")
+            .await;
+        orchestrator.set_live_account_slot_for_test(
+            "ag_live_default",
+            Some(DEFAULT_ACCOUNT_SLOT_ID.to_string()),
+        );
+        let resolved_def = side_mgr
+            .resolve_target_context(
+                Some("ag_live_default"),
+                &cwd,
+                None,
+                ProviderKind::Antigravity,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(resolved_def.account_slot_id, None);
+        assert!(resolved_def.account_env.is_empty());
+        assert_eq!(resolved_def.account_slot_dir, None);
+
+        // 3. Cross-provider /btw does not inherit Antigravity's slot.
+        let resolved_cross = side_mgr
+            .resolve_target_context(
+                Some("ag_live_slot2"),
+                &cwd,
+                None,
+                ProviderKind::ClaudeCode,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(resolved_cross.account_slot_id, None);
+        assert_eq!(resolved_cross.account_slot_dir, None);
+
+        // 4. Cold parent pinned to ApiKey slot inherits GEMINI_API_KEY without exposing slot dir.
+        let mut api_labels = HashMap::new();
+        api_labels.insert(
+            LABEL_ACCOUNT_SLOT_ID.to_string(),
+            slot_3_apikey.slot_id.clone(),
+        );
+        seed_agent(
+            &store,
+            "ag_cold_apikey",
+            &cwd,
+            ProviderKind::Antigravity,
+            api_labels,
+        );
+        let resolved_api = side_mgr
+            .resolve_target_context(
+                Some("ag_cold_apikey"),
+                &cwd,
+                None,
+                ProviderKind::Antigravity,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            resolved_api.account_slot_id.as_deref(),
+            Some(slot_3_apikey.slot_id.as_str())
+        );
+        assert_eq!(
+            resolved_api
+                .account_env
+                .get("GEMINI_API_KEY")
+                .map(String::as_str),
+            Some("AIza-test-key")
+        );
+        assert_eq!(
+            resolved_api.account_slot_dir, None,
+            "ApiKey isolation passes GEMINI_API_KEY via env and must not expose slot dir on disk"
+        );
     }
 }

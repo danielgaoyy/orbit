@@ -81,6 +81,7 @@ export interface CreateSessionRequestDto {
   workspace_id: string | null;
   handle: string | null;
   auto_cluster: boolean | null;
+  account_slot_id?: string | null;
 }
 
 export interface ForkTargetDto {

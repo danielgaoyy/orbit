@@ -652,11 +652,35 @@ impl AgentOrchestrator {
             .is_some_and(|s| s != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID);
         let mut started_account_principal_hash: Option<String> = None;
         let mut started_account_slot_id: Option<String> = None;
-        if let Some(mgr) = self.account_slots().await {
-            let effective_slot = summary
-                .account_slot_id()
-                .map(ToOwned::to_owned)
-                .or(mgr.default_slot_for(summary.provider).await);
+        let mut fell_back_from_missing_slot = false;
+        if summary.provider != ProviderKind::Acp
+            && let Some(mgr) = self.account_slots().await
+        {
+            let explicit_slot = match summary.account_slot_id() {
+                Some(explicit) if explicit != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID => {
+                    if mgr.get_slot(summary.provider, explicit).await.is_some() {
+                        Some(explicit.to_owned())
+                    } else {
+                        tracing::warn!(
+                            agent_id = %summary.agent_id,
+                            provider = %summary.provider.slug(),
+                            missing_slot_id = %explicit,
+                            "configured account slot no longer exists; falling back to provider default"
+                        );
+                        fell_back_from_missing_slot = true;
+                        None
+                    }
+                }
+                Some(explicit) => Some(explicit.to_owned()),
+                None => None,
+            };
+            let effective_slot = match explicit_slot {
+                Some(explicit) => Some(explicit),
+                None => {
+                    mgr.select_slot_for_new_session(summary.provider, summary.model.as_deref())
+                        .await
+                }
+            };
             started_account_slot_id = effective_slot.clone();
             let is_default_slot = effective_slot
                 .as_deref()
@@ -908,6 +932,18 @@ impl AgentOrchestrator {
             Arc::clone(&done_notify),
         );
 
+        let fresh_boot_slot_to_persist = if !handle.reattached_existing_shim
+            && (summary.account_slot_id().is_none() || fell_back_from_missing_slot)
+        {
+            started_account_slot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+
         {
             let mut live_guard = self.live_agents.write().await;
             if self.current_generation(&summary.agent_id).await != expected_gen {
@@ -940,6 +976,39 @@ impl AgentOrchestrator {
                     ingest_progress,
                 },
             );
+        }
+
+        // Persist the resolved account slot on fresh shim boot when the conversation had no
+        // explicit `orbit.account_slot_id` yet (preserving `account_generation`, `persistence_ref`,
+        // and `updated_at`) so both daemon restarts and all clients stay aligned with the exact
+        // account serving this conversation.
+        if let Some(booted_slot) = fresh_boot_slot_to_persist {
+            let aid_slot = summary.agent_id.clone();
+            let gen_slot = summary.account_generation();
+            let clear_pin = fell_back_from_missing_slot;
+            if let Ok(Some(updated)) = self
+                .try_store(move |s| -> anyhow::Result<_> {
+                    let mut updated = s.update_agent_account_slot_with_options(
+                        &aid_slot,
+                        &booted_slot,
+                        gen_slot,
+                        clear_pin,
+                        true,
+                        false,
+                    )?;
+                    if clear_pin
+                        && let Some(unpinned) = s.set_agent_account_slot_pinned(&aid_slot, false)?
+                    {
+                        updated = Some(unpinned);
+                    }
+                    Ok(updated)
+                })
+                .await
+            {
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(updated));
+            }
         }
 
         Ok(cmd_tx)

@@ -67,7 +67,7 @@ ffi_from_struct!(ResolvedModelSelectionView => FfiResolvedModelSelection {
 ffi_from_struct!(FfiCreateSessionRequest => CreateSessionRequest {
     host_id, cwd, extra_dirs, provider, acp_agent_id, model, opt effort, fast_mode, mode,
     initial_prompt, initial_display_prompt, vec initial_badges, worktree_branch,
-    workspace_id, handle, auto_cluster
+    workspace_id, handle, auto_cluster, account_slot_id
 });
 ffi_from_struct!(FfiSendPromptRequest => SendPromptRequest {
     host_id, agent_id, prompt, display_prompt, vec badges

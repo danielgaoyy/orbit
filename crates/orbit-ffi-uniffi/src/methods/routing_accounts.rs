@@ -105,6 +105,48 @@ impl OrbitMobileCore {
         )?)
     }
 
+    pub fn set_default_account_slot_with_scope_json(
+        &self,
+        host_id: String,
+        provider: String,
+        slot_id: String,
+        migration_scope: Option<String>,
+    ) -> Result<String, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        let prov = parse_provider(&provider)?;
+        let slot_id = harmony_parity::normalize_required_id(&slot_id, "slot_id")?;
+        let scope = match opt_trimmed(migration_scope) {
+            Some(raw) => Some(
+                serde_json::from_value::<orbit_protocol::AccountSwitchMigrationScope>(
+                    serde_json::Value::String(raw.clone()),
+                )
+                .map_err(|e| ffi_err(format!("invalid migration_scope `{raw}`: {e}")))?,
+            ),
+            None => None,
+        };
+        ffi_to_json!(self.rpc_raw(
+            self.inner
+                .set_default_account_slot_with_scope_on_host(&host_id, prov, &slot_id, scope)
+        )?)
+    }
+
+    pub fn rename_account_slot_json(
+        &self,
+        host_id: String,
+        provider: String,
+        slot_id: String,
+        label: String,
+    ) -> Result<String, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        let prov = parse_provider(&provider)?;
+        let slot_id = harmony_parity::normalize_required_id(&slot_id, "slot_id")?;
+        let label = harmony_parity::normalize_required_id(&label, "label")?;
+        ffi_to_json!(self.rpc_raw(
+            self.inner
+                .rename_account_slot_on_host(&host_id, prov, &slot_id, &label)
+        )?)
+    }
+
     pub fn set_account_failover_policy_json(
         &self,
         host_id: String,

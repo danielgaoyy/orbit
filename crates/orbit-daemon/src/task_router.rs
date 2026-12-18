@@ -938,19 +938,10 @@ fn quota_exhausted_and_remaining(
     if q.windows.is_empty() {
         return (None, false, None);
     }
-    let mut known_min_remaining: Option<f32> = None;
-    for w in &q.windows {
-        if w.unknown {
-            continue;
-        }
-        let rem = (100.0 - w.used_percent).clamp(0.0, 100.0);
-        known_min_remaining = Some(match known_min_remaining {
-            Some(prev) => prev.min(rem),
-            None => rem,
-        });
-    }
-    let exhausted = known_min_remaining.is_some_and(|r| r <= 0.01);
-    (known_min_remaining, exhausted, None)
+    let known_best_remaining =
+        orbit_protocol::quota_snapshot_pool_remaining_for_model(q, None, false);
+    let exhausted = known_best_remaining.is_some_and(|r| r <= 0.01);
+    (known_best_remaining, exhausted, None)
 }
 
 fn collect_ready_candidates(

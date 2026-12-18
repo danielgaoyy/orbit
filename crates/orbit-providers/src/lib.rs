@@ -1798,6 +1798,16 @@ pub async fn fallback_all_provider_models() -> Vec<ProviderModelCatalog> {
 pub async fn probe_all_provider_models_with_options(
     probe_acp_providers: bool,
 ) -> Vec<ProviderModelCatalog> {
+    probe_all_provider_models_with_overrides(probe_acp_providers, None).await
+}
+
+/// Same as [`probe_all_provider_models_with_options`], allowing the daemon to supply an active
+/// isolated Antigravity account slot directory (`--gemini-dir <slot>/.gemini`) so live model
+/// probing works even when the host's default `~/.gemini` is signed out.
+pub async fn probe_all_provider_models_with_overrides(
+    probe_acp_providers: bool,
+    antigravity_slot_dir: Option<&Path>,
+) -> Vec<ProviderModelCatalog> {
     let installed = tokio::task::spawn_blocking(discover_installed_providers)
         .await
         .unwrap_or_default();
@@ -1854,7 +1864,7 @@ pub async fn probe_all_provider_models_with_options(
     let (claude_cat, codex_cat, agy_cat, pi_cat, extra_cats) = tokio::join!(
         claude::probe_claude_models(claude_path.as_deref()),
         codex::probe_codex_models(codex_path.as_deref()),
-        antigravity::probe_antigravity_models(agy_path.as_deref()),
+        antigravity::probe_antigravity_models_in_dir(agy_path.as_deref(), antigravity_slot_dir),
         pi_fut,
         acp_fut,
     );

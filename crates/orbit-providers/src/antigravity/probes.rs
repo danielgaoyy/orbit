@@ -1371,8 +1371,9 @@ pub fn fallback_antigravity_models() -> ProviderModelCatalog {
     }
 }
 
-pub(super) async fn probe_antigravity_models_with_config(
+pub(super) async fn probe_antigravity_models_in_dir_with_config(
     executable: Option<&Path>,
+    isolated_slot_dir: Option<&Path>,
     mutex: &tokio::sync::Mutex<()>,
     lock_path: Option<&Path>,
     lock_wait_timeout: Duration,
@@ -1392,14 +1393,29 @@ pub(super) async fn probe_antigravity_models_with_config(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let mut args = vec!["acp".to_string(), "--stdio".to_string()];
+    if let Some(slot_dir) = isolated_slot_dir {
+        refresh_antigravity_slot_isolation_markers(slot_dir);
+        args.push("--gemini-dir".to_string());
+        args.push(slot_dir.join(".gemini").to_string_lossy().to_string());
+        args.push("--app-data-dir".to_string());
+        args.push("antigravity-cli".to_string());
+    }
     let launch = crate::resolve_executable_for_launch(exe);
-    let mut cmd = launch.to_tokio_command(&["acp".to_string(), "--stdio".to_string()]);
+    let mut cmd = launch.to_tokio_command(&args);
     cmd.env("NO_COLOR", "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    if isolated_slot_dir.is_some() {
+        cmd.env(AGY_FORCE_FILE_TOKEN_STORAGE_ENV, "1")
+            .env_remove("AGY_ADC_AUTH")
+            .env_remove("GEMINI_API_KEY");
+        #[cfg(target_os = "linux")]
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
+    }
     let Ok(mut child) = cmd.spawn() else {
         return fallback_antigravity_models();
     };
@@ -1630,12 +1646,37 @@ pub(super) async fn probe_antigravity_models_with_config(
     }
 }
 
-pub async fn probe_antigravity_models(executable: Option<&Path>) -> ProviderModelCatalog {
-    probe_antigravity_models_with_config(
+#[cfg(all(test, unix))]
+pub(super) async fn probe_antigravity_models_with_config(
+    executable: Option<&Path>,
+    mutex: &tokio::sync::Mutex<()>,
+    lock_path: Option<&Path>,
+    lock_wait_timeout: Duration,
+) -> ProviderModelCatalog {
+    probe_antigravity_models_in_dir_with_config(
         executable,
+        None,
+        mutex,
+        lock_path,
+        lock_wait_timeout,
+    )
+    .await
+}
+
+pub async fn probe_antigravity_models_in_dir(
+    executable: Option<&Path>,
+    isolated_slot_dir: Option<&Path>,
+) -> ProviderModelCatalog {
+    probe_antigravity_models_in_dir_with_config(
+        executable,
+        isolated_slot_dir,
         agy_probe_mutex(),
         default_agy_probe_lock_path().as_deref(),
         AGY_PROBE_LOCK_WAIT_TIMEOUT,
     )
     .await
+}
+
+pub async fn probe_antigravity_models(executable: Option<&Path>) -> ProviderModelCatalog {
+    probe_antigravity_models_in_dir(executable, None).await
 }

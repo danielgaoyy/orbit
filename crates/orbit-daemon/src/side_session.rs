@@ -558,6 +558,7 @@ struct ResolvedSideTarget {
     acp_agent_id: Option<String>,
     account_slot_id: Option<String>,
     account_env: HashMap<String, String>,
+    account_slot_dir: Option<PathBuf>,
     model: Option<String>,
     effort: Option<ReasoningEffort>,
     fast_mode: bool,

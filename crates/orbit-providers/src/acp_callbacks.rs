@@ -400,7 +400,7 @@ impl AcpCallbackHost {
         let target_program = original.as_std().get_program().to_os_string();
         let (mut cmd, side_plan_for_env, std_plan_for_env) =
             if let Some(ref base_side) = self.side_sandbox {
-                let mut term_spec = base_side.clone();
+                let mut term_spec = base_side.without_account_slot();
                 if resolved_cwd != self.workspace_root
                     && !term_spec.extra_dirs.contains(&self.workspace_root)
                 {
@@ -2351,6 +2351,7 @@ mod tests {
             cwd: dir.clone(),
             extra_dirs: Vec::new(),
             orbit_home: dir.clone(),
+            active_account_slot_dir: None,
             ro_expose_files: Vec::new(),
             allow_network: true,
             extra_denied_read_paths: Vec::new(),

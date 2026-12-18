@@ -297,6 +297,7 @@ mod tests {
             cwd: dir.clone(),
             extra_dirs: Vec::new(),
             orbit_home: dir.clone(),
+            active_account_slot_dir: None,
             ro_expose_files: Vec::new(),
             allow_network: true,
             extra_denied_read_paths: Vec::new(),

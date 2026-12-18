@@ -1825,6 +1825,59 @@ impl AgentOrchestrator {
         self.live_agents.read().await.keys().cloned().collect()
     }
 
+    /// Return the account slot ID (`"default"`, `"slot_1"`, ...) that a currently live agent's
+    /// shim actually booted with, if any.
+    pub async fn live_account_slot_id(&self, agent_id: &str) -> Option<String> {
+        let is_live = self.live_agents.read().await.contains_key(agent_id);
+        if !is_live {
+            return None;
+        }
+        self.slots
+            .with_existing_state(agent_id, |st| st.started_account_slot_id.clone())
+            .flatten()
+    }
+
+    /// Snapshot `(agent_id -> started_account_slot_id)` across all currently live shims so
+    /// batch `ListAgents` snapshots project each live conversation's exact running account slot.
+    pub async fn live_account_slot_map(&self) -> HashMap<String, String> {
+        let live_ids: Vec<String> = self.live_agents.read().await.keys().cloned().collect();
+        let mut out = HashMap::new();
+        for aid in live_ids {
+            if let Some(slot_id) = self
+                .slots
+                .with_existing_state(&aid, |st| st.started_account_slot_id.clone())
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+            {
+                out.insert(aid, slot_id);
+            }
+        }
+        out
+    }
+
+    /// Snapshot `(provider, account_slot_id)` keys across all currently live shims so active
+    /// non-default account slots refresh quota on the normal polling interval rather than waiting
+    /// for `spare_probe_interval_secs`.
+    pub async fn live_provider_account_slots(
+        &self,
+    ) -> std::collections::HashSet<(ProviderKind, String)> {
+        let live_map = self.live_account_slot_map().await;
+        if live_map.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        self.try_store(move |s| {
+            let mut out = std::collections::HashSet::new();
+            for (aid, slot_id) in live_map {
+                if let Ok(Some(ag)) = s.get_agent(&aid) {
+                    out.insert((ag.provider, slot_id));
+                }
+            }
+            Ok::<_, anyhow::Error>(out)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Release an idle resumable provider runtime without archiving or altering `last_activity_at`/`attention`.
     /// Preserves settled terminal task outcomes (`Idle` -> Finished, `Error` -> Failed) so hibernating an
     /// idle process to save memory NEVER degrades a finished subagent into `Closed` (`Stopped`).
@@ -2014,6 +2067,13 @@ impl AgentOrchestrator {
             },
         );
         cmd_rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_live_account_slot_for_test(&self, agent_id: &str, slot_id: Option<String>) {
+        self.slots.with_state_mut(agent_id, |st| {
+            st.started_account_slot_id = slot_id;
+        });
     }
 
     pub(super) async fn agent_start_lock(&self, agent_id: &str) -> Arc<tokio::sync::Mutex<()>> {

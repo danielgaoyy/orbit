@@ -627,6 +627,7 @@ export interface AccountFailoverPolicyDto {
   opt_in_confirmed: boolean;
   max_burst_retries: number;
   spare_probe_interval_secs: number;
+  new_session_strategy?: string;
 }
 
 export interface FailoverCandidateSummaryDto {

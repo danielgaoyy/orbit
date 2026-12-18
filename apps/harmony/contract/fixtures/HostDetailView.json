@@ -3,6 +3,7 @@
   "account_failover_policy": {
     "max_burst_retries": 3,
     "mode": "manual",
+    "new_session_strategy": "default_slot",
     "opt_in_confirmed": false,
     "spare_probe_interval_secs": 900
   },

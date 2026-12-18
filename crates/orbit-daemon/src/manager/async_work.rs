@@ -998,6 +998,7 @@ impl AgentOrchestrator {
         if agents.is_empty() {
             return agents;
         }
+        let live_account_slots = self.live_account_slot_map().await;
         let deferred_grace_ids = self.active_deferred_grace_ids();
         let store = Arc::clone(&self.store);
         let async_cache = Arc::clone(&self.async_work_cache);
@@ -1006,6 +1007,12 @@ impl AgentOrchestrator {
             let mut updates: Vec<(String, bool, Option<orbit_protocol::AgentWaitingSummary>)> =
                 Vec::with_capacity(agents.len());
             for ag in &mut agents {
+                if let Some(live_slot) = live_account_slots.get(&ag.agent_id) {
+                    ag.labels.insert(
+                        orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+                        live_slot.clone(),
+                    );
+                }
                 let (pending, waiting_on) = if ag.archived_at.is_some()
                     || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
                 {

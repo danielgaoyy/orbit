@@ -641,6 +641,183 @@ impl OrbitStore {
         self.get_agent(agent_id)
     }
 
+    /// Reassign every agent belonging to `provider` whose persisted `orbit.account_slot_id`
+    /// points to `deleted_slot_id` onto `fallback_slot_id` (or removes the label when `None`).
+    ///
+    /// Preserves `updated_at` so sidebar ordering does not jump, clears `persistence_ref` when
+    /// `clear_persistence_ref` is `true` (so non-portable Tier-2 providers do not attempt to
+    /// resume a deleted slot's session ID), and returns all affected agent summaries.
+    pub fn reassign_deleted_account_slot(
+        &self,
+        provider: orbit_protocol::ProviderKind,
+        deleted_slot_id: &str,
+        fallback_slot_id: Option<&str>,
+        clear_persistence_ref: bool,
+    ) -> Result<Vec<AgentSummary>, StoreError> {
+        let deleted_trimmed = deleted_slot_id.trim();
+        if deleted_trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let provider_json = serde_json::to_string(&provider)?;
+        let affected_ids: Vec<String> = {
+            let mut conn = self.write_conn()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut stmt =
+                tx.prepare("SELECT agent_id, labels_json FROM agents WHERE provider_json = ?1")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map(params![provider_json], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let mut updated_ids = Vec::new();
+            for (agent_id, raw_labels) in rows {
+                let mut labels: HashMap<String, String> =
+                    serde_json::from_str(&raw_labels).unwrap_or_default();
+                let current_slot = labels
+                    .get(orbit_protocol::LABEL_ACCOUNT_SLOT_ID)
+                    .map(|s| s.trim());
+                if current_slot != Some(deleted_trimmed) {
+                    continue;
+                }
+                apply_deleted_slot_labels(&mut labels, fallback_slot_id);
+                let next_labels_json = serde_json::to_string(&labels)?;
+                if clear_persistence_ref {
+                    tx.execute(
+                        "UPDATE agents SET labels_json = ?1, persistence_ref = NULL WHERE agent_id = ?2",
+                        params![next_labels_json, agent_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE agents SET labels_json = ?1 WHERE agent_id = ?2",
+                        params![next_labels_json, agent_id],
+                    )?;
+                }
+                updated_ids.push(agent_id);
+            }
+            tx.commit()?;
+            updated_ids
+        };
+
+        let mut updated = Vec::with_capacity(affected_ids.len());
+        for agent_id in affected_ids {
+            if let Some(summary) = self.get_agent(&agent_id)? {
+                updated.push(summary);
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Atomically settle an agent stopped because its account slot was deleted and reassign its
+    /// slot label/persistence_ref inside a single write transaction.
+    pub fn reassign_single_agent_for_deleted_slot(
+        &self,
+        agent_id: &str,
+        deleted_slot_id: &str,
+        fallback_slot_id: Option<&str>,
+        force_reassign_even_without_label: bool,
+        settle_active_to_idle: bool,
+    ) -> Result<Option<AgentSummary>, StoreError> {
+        let deleted_trimmed = deleted_slot_id.trim();
+        if deleted_trimmed.is_empty() {
+            return Ok(None);
+        }
+        let changed = {
+            let mut conn = self.write_conn()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT labels_json, status_json FROM agents WHERE agent_id = ?1",
+                    params![agent_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((raw_labels, raw_status)) = row else {
+                return Ok(None);
+            };
+            let mut labels: HashMap<String, String> =
+                serde_json::from_str(&raw_labels).unwrap_or_default();
+            let current_slot = labels
+                .get(orbit_protocol::LABEL_ACCOUNT_SLOT_ID)
+                .map(|s| s.trim());
+            let slot_matches = current_slot == Some(deleted_trimmed);
+            if !slot_matches && !force_reassign_even_without_label {
+                return Ok(None);
+            }
+            apply_deleted_slot_labels(&mut labels, fallback_slot_id);
+            let next_labels_json = serde_json::to_string(&labels)?;
+            let next_status_json = if settle_active_to_idle {
+                let status: AgentStatus =
+                    serde_json::from_str(&raw_status).unwrap_or(AgentStatus::Idle);
+                if status.is_foreground_busy()
+                    || status.is_waiting()
+                    || matches!(status, AgentStatus::AwaitingPermission { .. })
+                {
+                    Some(serde_json::to_string(&AgentStatus::Idle)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(status_json) = next_status_json {
+                tx.execute(
+                    "UPDATE agents SET labels_json = ?1, status_json = ?2, persistence_ref = NULL WHERE agent_id = ?3",
+                    params![next_labels_json, status_json, agent_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE agents SET labels_json = ?1, persistence_ref = NULL WHERE agent_id = ?2",
+                    params![next_labels_json, agent_id],
+                )?;
+            }
+            tx.commit()?;
+            true
+        };
+        if !changed {
+            return Ok(None);
+        }
+        self.get_agent(agent_id)
+    }
+
+    /// Set or clear `orbit.account_slot_pinned` on an agent without disturbing `updated_at`.
+    pub fn set_agent_account_slot_pinned(
+        &self,
+        agent_id: &str,
+        pinned: bool,
+    ) -> Result<Option<AgentSummary>, StoreError> {
+        {
+            let mut conn = self.write_conn()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let raw_labels: Option<String> = tx
+                .query_row(
+                    "SELECT labels_json FROM agents WHERE agent_id = ?1",
+                    params![agent_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw_labels) = raw_labels else {
+                return Ok(None);
+            };
+            let mut labels: HashMap<String, String> =
+                serde_json::from_str(&raw_labels).unwrap_or_default();
+            if pinned {
+                labels.insert(
+                    orbit_protocol::LABEL_ACCOUNT_SLOT_PINNED.to_string(),
+                    "1".to_string(),
+                );
+            } else {
+                labels.remove(orbit_protocol::LABEL_ACCOUNT_SLOT_PINNED);
+            }
+            let next_labels_json = serde_json::to_string(&labels)?;
+            tx.execute(
+                "UPDATE agents SET labels_json = ?1 WHERE agent_id = ?2",
+                params![next_labels_json, agent_id],
+            )?;
+            tx.commit()?;
+        }
+        self.get_agent(agent_id)
+    }
+
     pub fn get_persistence_ref(&self, agent_id: &str) -> Result<Option<String>, StoreError> {
         let conn = self.read_conn()?;
         let res: Option<Option<String>> = conn
@@ -718,4 +895,25 @@ impl OrbitStore {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn apply_deleted_slot_labels(labels: &mut HashMap<String, String>, fallback_slot_id: Option<&str>) {
+    if let Some(next_slot) = fallback_slot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        labels.insert(
+            orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+            next_slot.to_string(),
+        );
+    } else {
+        labels.remove(orbit_protocol::LABEL_ACCOUNT_SLOT_ID);
+    }
+    labels.remove(orbit_protocol::LABEL_ACCOUNT_SLOT_PINNED);
+    let next_gen = labels
+        .get(orbit_protocol::LABEL_ACCOUNT_GENERATION)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_add(1);
+    labels.insert(
+        orbit_protocol::LABEL_ACCOUNT_GENERATION.to_string(),
+        next_gen.to_string(),
+    );
 }

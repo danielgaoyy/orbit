@@ -322,7 +322,11 @@ impl OrbitAppCore {
         pub async fn delete_account_slot_on_host(self: &Arc<Self>, host_id: &str, provider: ProviderKind, slot_id: &str) -> AccountSlotsSnapshotView
             [host_id, 15, "delete account slot"] own(slot_id) => |request_id| WireMessage::DeleteAccountSlot { request_id, provider, slot_id };
         pub async fn set_default_account_slot_on_host(self: &Arc<Self>, host_id: &str, provider: ProviderKind, slot_id: &str) -> AccountSlotsSnapshotView
-            [host_id, 15, "set default account slot"] own(slot_id) => |request_id| WireMessage::SetDefaultAccountSlot { request_id, provider, slot_id };
+            [host_id, 15, "set default account slot"] own(slot_id) => |request_id| WireMessage::SetDefaultAccountSlot { request_id, provider, slot_id, migration_scope: None };
+        pub async fn set_default_account_slot_with_scope_on_host(self: &Arc<Self>, host_id: &str, provider: ProviderKind, slot_id: &str, migration_scope: Option<AccountSwitchMigrationScope>) -> AccountSlotsSnapshotView
+            [host_id, 15, "set default account slot"] own(slot_id) => |request_id| WireMessage::SetDefaultAccountSlot { request_id, provider, slot_id, migration_scope };
+        pub async fn rename_account_slot_on_host(self: &Arc<Self>, host_id: &str, provider: ProviderKind, slot_id: &str, label: &str) -> AccountSlotsSnapshotView
+            [host_id, 15, "rename account slot"] own(slot_id, label) => |request_id| WireMessage::RenameAccountSlot { request_id, provider, slot_id, label };
         pub async fn set_account_failover_policy_on_host(self: &Arc<Self>, host_id: &str, policy: AccountFailoverPolicy) -> AccountSlotsSnapshotView
             [host_id, 15, "update failover policy"] => |request_id| WireMessage::SetAccountFailoverPolicy { request_id, policy };
         pub async fn switch_conversation_account_on_host(self: &Arc<Self>, host_id: &str, agent_id: &str, target_slot_id: Option<String>, resume_partial_turn: bool) -> ConversationAccountSwitchedView

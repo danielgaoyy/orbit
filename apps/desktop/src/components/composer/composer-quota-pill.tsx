@@ -1,16 +1,30 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, LogIn, Plus } from "lucide-react";
+import { AccountLoginDialog } from "@/components/accounts/account-login-dialog";
+import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/overlays";
 import { Progress } from "@/components/ui/progress";
 import { ProviderIcon } from "@/components/ui/provider-icons";
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
+  authStateI18nKey,
+  countExtraManagedSlots,
+  countSignedInAccounts,
   findQuotaSnapshotForSlot,
+  formatAccountDisplayName,
+  formatAccountShortLabel,
   formatResetRemaining,
+  getSlotRemainingPercent,
   getSlotResetAt,
+  hasCustomAccountAlias,
+  isMultiAccountProvider,
+  isSlotExhausted,
   resolveActiveSlotForAgent,
 } from "@/lib/accounts";
 import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
 import {
+  filterRelevantQuotaWindows,
+  isWeeklyQuotaWindow,
   resolveQuotaPillPresentation,
   resolveQuotaSummary,
 } from "@/lib/composer-footer-prefs";
@@ -19,19 +33,22 @@ import { scheduleIdleTask } from "@/lib/idle-schedule";
 import {
   type ProviderAccountSlot,
   type ProviderKind,
+  type ProviderMultiAccountCapability,
   type ProviderQuotaSnapshot,
   formatProviderLabel,
   orbitIpc,
 } from "@/lib/orbit-ipc";
 import { formatQuotaWindowLabel, groupQuotaWindows, resolveQuotaStatus } from "@/lib/usage-quotas";
 import { cn } from "@/lib/utils";
-import { useOrbitSelector } from "@/state/orbit-store";
+import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const EMPTY_SLOTS: readonly ProviderAccountSlot[] = [];
+const EMPTY_CAPABILITIES: readonly ProviderMultiAccountCapability[] = [];
 const EMPTY_QUOTAS: readonly ProviderQuotaSnapshot[] = [];
 
 const IDLE_PROBE_TTL_MS = 60_000;
 const QUOTA_REVALIDATE_TTL_MS = 6_000;
+const ONE_CLICK_LOGIN_PROVIDERS = new Set<ProviderKind>(["antigravity", "codex", "claude_code"]);
 
 const lastIdleProbeByHost = new Map<string, number>();
 const lastQuotaProbeByHost = new Map<string, number>();
@@ -47,10 +64,56 @@ export interface ComposerQuotaPillProps {
 }
 
 /**
- * Calm, read-only current provider quota indicator for `ComposerFooterBar`.
- * Shows a draining remaining-balance bar + localized remaining percentage (or credits) plus
- * a clean click-only popover breakdown by cadence window, automatically kept fresh via
- * `useAutoRevalidate`.
+ * Predict the slot the daemon will pick when `new_session_strategy === "least_used_weekly"` and
+ * no explicit per-draft slot override is set, so users see the exact account before sending.
+ */
+function pickPredictedLeastUsedWeeklySlot(
+  slots: readonly ProviderAccountSlot[],
+  quotas: readonly ProviderQuotaSnapshot[],
+  model: string | null,
+): ProviderAccountSlot | null {
+  const nowMs = Date.now();
+  let best: { slot: ProviderAccountSlot; known: boolean; rem: number; isDef: boolean } | null = null;
+  for (const slot of slots) {
+    if (
+      slot.auth_state === "unauthenticated" ||
+      slot.auth_state === "auth_required" ||
+      slot.auth_state === "exhausted"
+    ) {
+      continue;
+    }
+    if (slot.cooldown_until) {
+      const ts = Date.parse(slot.cooldown_until);
+      if (!Number.isNaN(ts) && ts > nowMs) continue;
+    }
+    if (isSlotExhausted(slot, quotas, nowMs, { model })) continue;
+    const weeklyRem = getSlotRemainingPercent(slot, quotas, { model, preferWeekly: true });
+    const cand = {
+      slot,
+      known: weeklyRem !== null,
+      rem: weeklyRem ?? -1,
+      isDef: Boolean(slot.is_default),
+    };
+    if (
+      !best ||
+      (cand.known && !best.known) ||
+      (cand.known === best.known &&
+        (cand.rem > best.rem || (cand.rem === best.rem && cand.isDef && !best.isDef)))
+    ) {
+      best = cand;
+    }
+  }
+  return best?.slot ?? null;
+}
+
+/**
+ * Unified Account + Weekly Quota capsule for `ComposerFooterBar`.
+ *
+ * - Single account: stays visually identical (`— 剩余 99%`) with click-only cadence breakdown.
+ * - Multi-account: calmly shows `<short account> · 剩余 99%` and opens an inline switcher popover
+ *   for switching the active conversation account, overriding the account for a new conversation
+ *   draft (without mutating global defaults), setting a new default (`new_only`), or adding a new
+ *   account via one-click browser sign-in.
  */
 export const ComposerQuotaPill = memo(function ComposerQuotaPill({
   hostId,
@@ -63,11 +126,21 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
 }: ComposerQuotaPillProps) {
   const { t } = useI18n();
   const allSlots = useOrbitSelector((s) => s.hostDetails[hostId]?.account_slots ?? EMPTY_SLOTS);
+  const capabilities = useOrbitSelector(
+    (s) => s.hostDetails[hostId]?.account_capabilities ?? EMPTY_CAPABILITIES,
+  );
+  const failoverPolicy = useOrbitSelector(
+    (s) => s.hostDetails[hostId]?.account_failover_policy ?? null,
+  );
   const quotas = useOrbitSelector((s) => s.hostDetails[hostId]?.quotas ?? EMPTY_QUOTAS);
-  const pinnedSlotId = useOrbitSelector((s) => {
+  const agentPinnedSlotId = useOrbitSelector((s) => {
     if (!agentId) return null;
     const ag = s.hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId);
     return ag?.labels?.["orbit.account_slot_id"] ?? null;
+  });
+  const draftOverrideSlotId = useOrbitSelector((s) => {
+    if (agentId || !hostId || !provider) return null;
+    return s.draftAccountSlots[`${hostId}::${provider}`] ?? null;
   });
   const activeFailover = useOrbitSelector((s) =>
     agentId
@@ -75,7 +148,56 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
       : null,
   );
 
+  const effectiveDraftOverrideSlotId = useMemo(() => {
+    if (!draftOverrideSlotId || !provider) return null;
+    const pSlots = allSlots.filter((sl) => sl.provider === provider);
+    if (pSlots.length === 0) return draftOverrideSlotId;
+    const matched = pSlots.find((sl) => sl.slot_id === draftOverrideSlotId);
+    if (
+      !matched ||
+      matched.auth_state === "unauthenticated" ||
+      matched.auth_state === "auth_required"
+    ) {
+      return null;
+    }
+    return draftOverrideSlotId;
+  }, [draftOverrideSlotId, provider, allSlots]);
+
+  useEffect(() => {
+    if (
+      !agentId &&
+      hostId &&
+      provider &&
+      draftOverrideSlotId &&
+      !effectiveDraftOverrideSlotId &&
+      allSlots.length > 0
+    ) {
+      orbitActions.setDraftAccountSlot(hostId, provider, null);
+    }
+  }, [agentId, hostId, provider, draftOverrideSlotId, effectiveDraftOverrideSlotId, allSlots.length]);
+
+  const pinnedSlotId = agentId ? agentPinnedSlotId : effectiveDraftOverrideSlotId;
+
   const [internalOpen, setInternalOpen] = useState(false);
+  const [busySlotId, setBusySlotId] = useState<string | null>(null);
+  const [loginTarget, setLoginTarget] = useState<{
+    hostId: string;
+    provider: ProviderKind;
+    slotId: string | null;
+    autoSwitchAgentId: string | null;
+    resumePartialTurn: boolean;
+  } | null>(null);
+
+  const scopeKey = `${hostId}::${agentId ?? "draft"}::${provider ?? ""}`;
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+  const switchSeqRef = useRef(0);
+
+  useEffect(() => {
+    switchSeqRef.current += 1;
+    setBusySlotId(null);
+  }, [scopeKey]);
+
   const open = controlledOpen !== undefined ? controlledOpen : internalOpen;
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
@@ -87,22 +209,32 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     }
   }, []);
 
-  // Passive initial quota fetch when host has zero cached snapshots yet.
+  // Passive initial quota & account-slot fetch when host has zero cached data yet.
   useEffect(() => {
-    if (!hostId || !provider || quotas.length > 0) return;
+    if (!hostId || !provider || (quotas.length > 0 && allSlots.length > 0)) return;
     return scheduleIdleTask(() => {
-      if (shouldRunWithTtl(lastIdleProbeByHost, hostId, IDLE_PROBE_TTL_MS)) {
+      if (allSlots.length === 0) {
+        void orbitIpc.listAccountSlots(hostId).catch(() => null);
+      }
+      if (quotas.length === 0 && shouldRunWithTtl(lastIdleProbeByHost, hostId, IDLE_PROBE_TTL_MS)) {
         void orbitIpc.refreshQuotas(hostId).catch(() => null);
       }
     }, 1500);
-  }, [hostId, provider, quotas.length]);
+  }, [hostId, provider, quotas.length, allSlots.length]);
 
   const revalidateQuotas = useCallback(async () => {
     if (!hostId) return;
-    if (shouldRunWithTtl(lastQuotaProbeByHost, hostId, QUOTA_REVALIDATE_TTL_MS)) {
-      await orbitIpc.refreshQuotas(hostId).catch(() => null);
+    const tasks: Promise<unknown>[] = [];
+    if (allSlots.length === 0) {
+      tasks.push(orbitIpc.listAccountSlots(hostId).catch(() => null));
     }
-  }, [hostId]);
+    if (shouldRunWithTtl(lastQuotaProbeByHost, hostId, QUOTA_REVALIDATE_TTL_MS)) {
+      tasks.push(orbitIpc.refreshQuotas(hostId).catch(() => null));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }, [hostId, allSlots.length]);
 
   const { markFresh } = useAutoRevalidate({
     scopeKey: hostId,
@@ -125,78 +257,243 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     [t],
   );
 
-  const { activeSlot, snapshot, presentation, resetAtIso } = useMemo(() => {
-    if (!provider) {
+  const isLeastUsedDraftAuto =
+    !agentId &&
+    !effectiveDraftOverrideSlotId &&
+    failoverPolicy?.new_session_strategy === "least_used_weekly";
+
+  const { providerSlots, signedInCount, activeSlot, snapshot, presentation, resetAtIso } =
+    useMemo(() => {
+      if (!provider) {
+        return {
+          providerSlots: EMPTY_SLOTS,
+          signedInCount: 0,
+          activeSlot: null,
+          snapshot: null,
+          presentation: resolveQuotaPillPresentation({
+            summary: null,
+            isSlotExhausted: false,
+            hasFailoverForSlot: false,
+          }),
+          resetAtIso: null,
+        };
+      }
+      const pSlots = allSlots.filter((sl) => sl.provider === provider);
+      const signedIn = countSignedInAccounts(pSlots, provider);
+      const slotHint = pinnedSlotId
+        ? { provider, labels: { "orbit.account_slot_id": pinnedSlotId } }
+        : { provider, labels: undefined };
+      const predictedAutoSlot =
+        isLeastUsedDraftAuto && pSlots.length > 1
+          ? pickPredictedLeastUsedWeeklySlot(pSlots, quotas, model)
+          : null;
+      const slot =
+        predictedAutoSlot ?? resolveActiveSlotForAgent(slotHint, pSlots, activeFailover);
+      const snap = slot
+        ? findQuotaSnapshotForSlot(slot, quotas)
+        : ((pinnedSlotId
+            ? findQuotaSnapshotForSlot(
+                {
+                  provider,
+                  slot_id: pinnedSlotId,
+                  is_system_default: pinnedSlotId === DEFAULT_ACCOUNT_SLOT_ID,
+                },
+                quotas,
+              )
+            : null) ??
+          quotas.find(
+            (q) =>
+              q.provider === provider &&
+              (!q.account_slot_id || q.account_slot_id === DEFAULT_ACCOUNT_SLOT_ID),
+          ) ??
+          quotas.find((q) => q.provider === provider) ??
+          null);
+      const status = snap ? resolveQuotaStatus(snap) : null;
+      const resolvedSummary =
+        snap && status === "ready" ? resolveQuotaSummary(snap, { provider, model }) : null;
+      const slotPoolExhausted = slot ? isSlotExhausted(slot, quotas, Date.now(), { model }) : false;
+      const hasFailoverForSlot = Boolean(
+        activeFailover &&
+          activeFailover.status !== "idle" &&
+          (!activeFailover.current_slot_id ||
+            !slot ||
+            activeFailover.current_slot_id === slot.slot_id),
+      );
+      const resolvedPresentation = resolveQuotaPillPresentation({
+        summary: resolvedSummary,
+        isSlotExhausted: slotPoolExhausted,
+        hasFailoverForSlot,
+      });
+      const resetIso = slot ? getSlotResetAt(slot, quotas) : null;
       return {
-        activeSlot: null,
-        snapshot: null,
-        presentation: resolveQuotaPillPresentation({
-          summary: null,
-          isSlotExhausted: false,
-          hasFailoverForSlot: false,
-        }),
-        resetAtIso: null,
+        providerSlots: pSlots,
+        signedInCount: signedIn,
+        activeSlot: slot,
+        snapshot: snap,
+        presentation: resolvedPresentation,
+        resetAtIso: resetIso,
       };
-    }
-    const providerSlots = allSlots.filter((sl) => sl.provider === provider);
-    const slotHint = pinnedSlotId
-      ? { provider, labels: { "orbit.account_slot_id": pinnedSlotId } }
-      : { provider, labels: undefined };
-    const slot = resolveActiveSlotForAgent(slotHint, providerSlots, activeFailover);
-    const snap = slot
-      ? findQuotaSnapshotForSlot(slot, quotas)
-      : (quotas.find(
-          (q) =>
-            q.provider === provider &&
-            (!q.account_slot_id || q.account_slot_id === DEFAULT_ACCOUNT_SLOT_ID),
-        ) ??
-        quotas.find((q) => q.provider === provider) ??
-        null);
-    const status = snap ? resolveQuotaStatus(snap) : null;
-    const resolvedSummary =
-      snap && status === "ready" ? resolveQuotaSummary(snap, { provider, model }) : null;
-    const slotCooldownActive = Boolean(
-      slot?.cooldown_until &&
-        !Number.isNaN(Date.parse(slot.cooldown_until)) &&
-        Date.parse(slot.cooldown_until) > Date.now(),
-    );
-    const slotExplicitlyExhausted = slot?.auth_state === "exhausted" || slotCooldownActive;
-    const hasFailoverForSlot = Boolean(
-      activeFailover &&
-        activeFailover.status !== "idle" &&
-        (!activeFailover.current_slot_id ||
-          !slot ||
-          activeFailover.current_slot_id === slot.slot_id),
-    );
-    const resolvedPresentation = resolveQuotaPillPresentation({
-      summary: resolvedSummary,
-      isSlotExhausted: slotExplicitlyExhausted,
-      hasFailoverForSlot,
-    });
-    const resetIso = slot ? getSlotResetAt(slot, quotas) : null;
-    return {
-      activeSlot: slot,
-      snapshot: snap,
-      presentation: resolvedPresentation,
-      resetAtIso: resetIso,
-    };
-  }, [provider, model, allSlots, pinnedSlotId, quotas, activeFailover]);
+    }, [provider, model, allSlots, pinnedSlotId, quotas, activeFailover, isLeastUsedDraftAuto]);
 
   const windowGroups = useMemo(
     () => (open && snapshot ? groupQuotaWindows(snapshot.provider, snapshot.windows) : []),
     [open, snapshot],
   );
+  const activeWeeklyWindowLabels = useMemo(() => {
+    if (!open || !snapshot || !provider) return new Set<string>();
+    const relevant = filterRelevantQuotaWindows(snapshot.windows, { provider, model });
+    const known = relevant.filter((w) => !w.unknown && Number.isFinite(w.used_percent));
+    const weekly = known.filter(isWeeklyQuotaWindow);
+    const chosen = weekly.length > 0 ? weekly : known;
+    return new Set(chosen.map((w) => w.label ?? ""));
+  }, [open, snapshot, provider, model]);
+
   const resetDuration = useMemo(
     () => (open && resetAtIso ? formatResetRemaining(resetAtIso, resetFormatters) : null),
     [open, resetAtIso, resetFormatters],
   );
 
-  if (!hostId || !provider || !presentation.visible) {
+  const capability = useMemo(
+    () => (provider ? (capabilities.find((c) => c.provider === provider) ?? null) : null),
+    [capabilities, provider],
+  );
+  const supportsMultiAccount = Boolean(
+    provider &&
+      isMultiAccountProvider(provider) &&
+      (capability ? capability.supported : ONE_CLICK_LOGIN_PROVIDERS.has(provider)),
+  );
+  const canOneClickLogin = Boolean(
+    provider && supportsMultiAccount && ONE_CLICK_LOGIN_PROVIDERS.has(provider),
+  );
+  const extraCount = provider ? countExtraManagedSlots(providerSlots, provider) : 0;
+  const maxExtraSlots = capability?.max_slots ?? 3;
+  const atAccountCap = extraCount >= maxExtraSlots;
+
+  const showAccountLabelOnTrigger = Boolean(
+    activeSlot && supportsMultiAccount && (signedInCount >= 2 || Boolean(effectiveDraftOverrideSlotId)),
+  );
+  const showSwitcherSection = Boolean(
+    supportsMultiAccount && (providerSlots.length >= 2 || canOneClickLogin),
+  );
+
+  const handleSelectSlot = useCallback(
+    async (slot: ProviderAccountSlot) => {
+      if (!hostId || !provider || busySlotId) return;
+      const needsAuth =
+        slot.auth_state === "unauthenticated" || slot.auth_state === "auth_required";
+      if (needsAuth) {
+        setOpen(false);
+        setLoginTarget({
+          hostId,
+          provider,
+          slotId: slot.slot_id,
+          autoSwitchAgentId: presentation.isZeroExhausted ? agentId : null,
+          resumePartialTurn: activeFailover?.status === "paused_partial_turn",
+        });
+        return;
+      }
+      const displayName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
+      if (!agentId) {
+        orbitActions.setDraftAccountSlot(hostId, provider, slot.slot_id);
+        orbitActions.showToast(t("accounts.draftSelectedToast", { label: displayName }));
+        setOpen(false);
+        return;
+      }
+      if (activeSlot?.slot_id === slot.slot_id) {
+        setOpen(false);
+        return;
+      }
+      const reqSeq = ++switchSeqRef.current;
+      const reqScope = scopeKey;
+      const reqHost = hostId;
+      setBusySlotId(slot.slot_id);
+      try {
+        await orbitIpc.switchConversationAccount(
+          reqHost,
+          agentId,
+          slot.slot_id,
+          activeFailover?.status === "paused_partial_turn",
+        );
+        orbitActions.showToast(t("accounts.switchedToast", { label: displayName }));
+        if (scopeKeyRef.current === reqScope && switchSeqRef.current === reqSeq) {
+          setOpen(false);
+        }
+        lastQuotaProbeByHost.delete(reqHost);
+        if (scopeKeyRef.current === reqScope) {
+          void revalidateQuotas();
+        }
+      } catch (err) {
+        orbitActions.showToast(String(err));
+      } finally {
+        if (scopeKeyRef.current === reqScope && switchSeqRef.current === reqSeq) {
+          setBusySlotId(null);
+        }
+      }
+    },
+    [
+      hostId,
+      provider,
+      busySlotId,
+      agentId,
+      scopeKey,
+      presentation.isZeroExhausted,
+      activeSlot?.slot_id,
+      activeFailover?.status,
+      t,
+      setOpen,
+      revalidateQuotas,
+    ],
+  );
+
+  const handleSetDefaultSlot = useCallback(
+    async (slot: ProviderAccountSlot) => {
+      if (!hostId || !provider || busySlotId) return;
+      const reqSeq = ++switchSeqRef.current;
+      const reqScope = scopeKey;
+      setBusySlotId(slot.slot_id);
+      try {
+        await orbitIpc.setDefaultAccountSlot(hostId, provider, slot.slot_id, "new_only");
+        if (
+          !agentId &&
+          effectiveDraftOverrideSlotId === slot.slot_id &&
+          failoverPolicy?.new_session_strategy !== "least_used_weekly"
+        ) {
+          orbitActions.setDraftAccountSlot(hostId, provider, null);
+        }
+        const displayName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
+        orbitActions.showToast(
+          t("accounts.setAsDefaultToast", {
+            provider: formatProviderLabel(provider),
+            label: displayName,
+          }),
+        );
+      } catch (err) {
+        orbitActions.showToast(String(err));
+      } finally {
+        if (scopeKeyRef.current === reqScope && switchSeqRef.current === reqSeq) {
+          setBusySlotId(null);
+        }
+      }
+    },
+    [
+      hostId,
+      provider,
+      busySlotId,
+      scopeKey,
+      agentId,
+      effectiveDraftOverrideSlotId,
+      failoverPolicy?.new_session_strategy,
+      t,
+    ],
+  );
+
+  const pillVisible = Boolean(hostId && provider && (presentation.visible || showAccountLabelOnTrigger));
+  if (!pillVisible && !loginTarget) {
     return null;
   }
 
   const { effectiveRemaining, creditsRemaining, isZeroExhausted, severity } = presentation;
-  const providerLabel = formatProviderLabel(provider);
+  const providerLabel = provider ? formatProviderLabel(provider) : "";
   const isDanger = severity === "danger";
   const isWarning = severity === "warning";
   const creditsLabel =
@@ -208,196 +505,452 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
         })
       : null;
 
+  const activeShortLabel = activeSlot
+    ? formatAccountShortLabel(activeSlot, t("accounts.defaultLabel"))
+    : null;
+  const activeDisplayName = activeSlot
+    ? formatAccountDisplayName(activeSlot, t("accounts.defaultLabel"))
+    : null;
+  const activeHasCustomAlias = Boolean(activeSlot && hasCustomAccountAlias(activeSlot));
+
   const ariaLabel =
     effectiveRemaining !== null
       ? t("composer.quotaPillAria", { provider: providerLabel, percent: effectiveRemaining })
-      : t("composer.quotaCreditsAria", { provider: providerLabel, credits: creditsLabel ?? "" });
+      : creditsLabel
+        ? t("composer.quotaCreditsAria", { provider: providerLabel, credits: creditsLabel })
+        : t("accounts.switchTooltip", { provider: providerLabel });
 
   return (
-    <Popover
-      open={open}
-      onOpenChange={(nextOpen) => {
-        setOpen(nextOpen);
-        if (nextOpen) {
-          markFresh();
-          void revalidateQuotas();
-        }
-      }}
-    >
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          data-slot="composer-quota-pill"
-          aria-expanded={open}
-          aria-label={ariaLabel}
-          className={cn(
-            "inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-1.5 font-mono text-[11px] leading-none tabular-nums transition-colors",
-            isZeroExhausted
-              ? "bg-signal-warning-bg text-signal-warning hover:opacity-90"
-              : isDanger
-                ? cn(
-                    "text-signal-danger",
-                    open ? "bg-surface-recessed" : "hover:bg-surface-recessed/80",
-                  )
-                : isWarning
+    <>
+      {pillVisible && provider && (
+      <Popover
+        open={open}
+        onOpenChange={(nextOpen) => {
+          setOpen(nextOpen);
+          if (nextOpen) {
+            markFresh();
+            void revalidateQuotas();
+          }
+        }}
+      >
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            data-slot="composer-quota-pill"
+            aria-expanded={open}
+            aria-label={ariaLabel}
+            className={cn(
+              "inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-1.5 font-mono text-[11px] leading-none tabular-nums transition-colors",
+              isZeroExhausted
+                ? "bg-signal-warning-bg text-signal-warning hover:opacity-90"
+                : isDanger
                   ? cn(
-                      "text-signal-warning",
+                      "text-signal-danger",
                       open ? "bg-surface-recessed" : "hover:bg-surface-recessed/80",
                     )
-                  : open
-                    ? "bg-surface-recessed text-ink-primary"
-                    : "text-ink-muted hover:text-ink-primary hover:bg-surface-recessed/80",
-          )}
-        >
-          {effectiveRemaining !== null ? (
-            <>
-              {!compact && (
+                  : isWarning
+                    ? cn(
+                        "text-signal-warning",
+                        open ? "bg-surface-recessed" : "hover:bg-surface-recessed/80",
+                      )
+                    : open
+                      ? "bg-surface-recessed text-ink-primary"
+                      : "text-ink-muted hover:text-ink-primary hover:bg-surface-recessed/80",
+            )}
+          >
+            {effectiveRemaining !== null && !compact && (
+              <span
+                aria-hidden="true"
+                className="bg-surface-recessed relative h-[3.5px] w-[18px] shrink-0 overflow-hidden rounded-full"
+              >
                 <span
-                  aria-hidden="true"
-                  className="bg-surface-recessed relative h-[3.5px] w-[18px] shrink-0 overflow-hidden rounded-full"
-                >
-                  <span
-                    style={{ width: `${Math.min(100, Math.max(0, effectiveRemaining))}%` }}
-                    className={cn(
-                      "block h-full rounded-full transition-[width] duration-300 ease-[var(--ease-out-expo)]",
-                      isDanger
-                        ? "bg-signal-danger"
-                        : isWarning
-                          ? "bg-signal-warning"
-                          : "bg-foreground/50",
-                    )}
-                  />
+                  style={{ width: `${Math.min(100, Math.max(0, effectiveRemaining))}%` }}
+                  className={cn(
+                    "block h-full rounded-full transition-[width] duration-300 ease-[var(--ease-out-expo)]",
+                    isDanger
+                      ? "bg-signal-danger"
+                      : isWarning
+                        ? "bg-signal-warning"
+                        : "bg-foreground/50",
+                  )}
+                />
+              </span>
+            )}
+            {showAccountLabelOnTrigger && activeShortLabel && !compact && (
+              <>
+                <span className="max-w-[92px] truncate font-sans text-[11px] font-medium">
+                  {activeShortLabel}
                 </span>
-              )}
+                {(effectiveRemaining !== null || creditsLabel) && (
+                  <span aria-hidden="true" className="text-ink-faint">
+                    ·
+                  </span>
+                )}
+              </>
+            )}
+            {effectiveRemaining !== null ? (
               <span className="whitespace-nowrap">
                 {compact
                   ? `${effectiveRemaining}%`
                   : t("accounts.remainingPct", { pct: effectiveRemaining })}
               </span>
-            </>
-          ) : (
-            <span className="whitespace-nowrap">{creditsLabel}</span>
-          )}
-        </button>
-      </PopoverTrigger>
-
-      <PopoverContent
-        side="top"
-        align="end"
-        sideOffset={8}
-        collisionPadding={12}
-        initialFocus={false}
-        finalFocus={false}
-        aria-label={t("composer.quotaPopoverTitle", { provider: providerLabel })}
-        className="w-[276px] rounded-[12px] p-3"
-      >
-        <div className="flex flex-col gap-2.5">
-          {/* Header */}
-          <div className="flex min-w-0 items-center gap-1.5">
-            <ProviderIcon provider={provider} className="size-[13.5px] shrink-0" />
-            <span className="text-ink-primary truncate text-[13px] font-medium tracking-[-0.01em]">
-              {t("composer.quotaPopoverTitle", { provider: providerLabel })}
-            </span>
-          </div>
-
-          {/* Window breakdown */}
-          {windowGroups.length > 0 ? (
-            <div className="border-border-subtle flex flex-col gap-2.5 border-t pt-2">
-              {windowGroups.map((groupItem, groupIdx) => (
-                <div
-                  key={groupItem.group ?? `__default_${groupIdx}`}
-                  className="flex flex-col gap-2"
-                >
-                  {groupItem.group && (
-                    <span className="text-ink-faint text-[10.5px] font-medium tracking-[0.02em] uppercase">
-                      {groupItem.group}
-                    </span>
-                  )}
-                  {groupItem.windows.map((parsed, wIdx) => {
-                    const w = parsed.window;
-                    const displayLabel = formatQuotaWindowLabel(parsed, t);
-                    const isUnknown = Boolean(w.unknown) || !Number.isFinite(w.used_percent);
-                    const remainingPct = isUnknown
-                      ? null
-                      : Math.round(Math.max(0, Math.min(100, 100 - w.used_percent)));
-                    const rowDanger = remainingPct !== null && remainingPct <= 10;
-                    const rowWarn = remainingPct !== null && !rowDanger && remainingPct <= 25;
-                    const rowReset = w.resets_at
-                      ? formatResetRemaining(w.resets_at, resetFormatters)
-                      : null;
-                    return (
-                      <div key={`${parsed.rawLabel}::${wIdx}`} className="flex flex-col gap-1">
-                        <div className="flex items-baseline justify-between gap-2 text-[11px] leading-[16px]">
-                          <span className="text-ink-secondary min-w-0 truncate">{displayLabel}</span>
-                          <span
-                            className={cn(
-                              "shrink-0 font-mono font-medium tabular-nums",
-                              isUnknown
-                                ? "text-ink-muted"
-                                : rowDanger
-                                  ? "text-signal-danger"
-                                  : rowWarn
-                                    ? "text-signal-warning"
-                                    : "text-ink-primary",
-                            )}
-                          >
-                            {remainingPct !== null
-                              ? t("accounts.remainingPct", { pct: remainingPct })
-                              : "—"}
-                          </span>
-                        </div>
-                        <Progress
-                          value={remainingPct ?? 0}
-                          max={100}
-                          aria-label={`${providerLabel} ${displayLabel}`}
-                          className="h-[4px]"
-                          indicatorClassName={
-                            rowDanger
-                              ? "bg-signal-danger"
-                              : rowWarn
-                                ? "bg-signal-warning"
-                                : "bg-ink-secondary"
-                          }
-                        />
-                        {rowReset && (
-                          <span className="text-ink-faint text-[10.5px] leading-tight">
-                            {t("usage.resetsIn", { duration: rowReset })}
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
-          ) : isZeroExhausted ? (
-            <div className="border-border-subtle flex items-center justify-between gap-2 border-t pt-2 text-[11px]">
-              <span className="text-signal-warning font-medium">
-                {t("accounts.statusExhausted")}
+            ) : creditsLabel ? (
+              <span className="whitespace-nowrap">{creditsLabel}</span>
+            ) : activeShortLabel ? (
+              <span className="max-w-[92px] truncate font-sans text-[11px]">
+                {activeShortLabel}
               </span>
-              {resetDuration && (
-                <span className="text-ink-faint font-mono text-[10.5px] tabular-nums">
-                  {t("usage.resetsIn", { duration: resetDuration })}
+            ) : null}
+          </button>
+        </PopoverTrigger>
+
+        <PopoverContent
+          side="top"
+          align="end"
+          sideOffset={8}
+          collisionPadding={12}
+          initialFocus={false}
+          finalFocus={false}
+          aria-label={t("composer.quotaPopoverTitle", { provider: providerLabel })}
+          className="w-[316px] rounded-[12px] p-3"
+        >
+          <div className="flex flex-col gap-2.5">
+            {/* Header */}
+            <div className="flex min-w-0 items-start justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <ProviderIcon provider={provider} className="size-[13.5px] shrink-0" />
+                <div className="min-w-0">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="text-ink-primary truncate text-[13px] font-medium tracking-[-0.01em]">
+                      {activeDisplayName && supportsMultiAccount
+                        ? activeDisplayName
+                        : t("composer.quotaPopoverTitle", { provider: providerLabel })}
+                    </span>
+                    {effectiveDraftOverrideSlotId && !agentId ? (
+                      <span className="bg-surface-recessed text-ink-secondary shrink-0 rounded-[4px] px-1 py-0.5 text-[10px] leading-none font-medium">
+                        {t("accounts.draftOverrideBadge")}
+                      </span>
+                    ) : activeSlot?.is_default && signedInCount >= 2 ? (
+                      <span className="bg-surface-recessed text-ink-muted shrink-0 rounded-[4px] px-1 py-0.5 text-[10px] leading-none font-medium">
+                        {t("usage.defaultSlotBadge")}
+                      </span>
+                    ) : null}
+                  </div>
+                  {activeHasCustomAlias && activeSlot?.account_email && (
+                    <div className="text-ink-faint truncate text-[10.5px] leading-tight">
+                      {activeSlot.account_email}
+                    </div>
+                  )}
+                </div>
+              </div>
+              {effectiveRemaining !== null && presentation.isWeekly && (
+                <span className="text-ink-faint shrink-0 font-mono text-[10px] leading-[18px] uppercase">
+                  {t("accounts.weeklyBadge")}
                 </span>
               )}
             </div>
-          ) : activeSlot && activeSlot.auth_state !== "ready" ? (
-            <div className="border-border-subtle text-signal-warning border-t pt-2 text-[11px]">
-              {t("accounts.statusExhausted")}
-            </div>
-          ) : null}
 
-          {/* Credits summary if available */}
-          {creditsLabel && (
-            <div className="border-border-subtle flex items-baseline justify-between gap-2 border-t pt-2 text-[11px] leading-[16px]">
-              <span className="text-ink-muted">{providerLabel}</span>
-              <span className="text-ink-primary font-mono font-medium tabular-nums">
-                {creditsLabel}
-              </span>
-            </div>
-          )}
-        </div>
-      </PopoverContent>
-    </Popover>
+            {/* Window breakdown */}
+            {windowGroups.length > 0 ? (
+              <div className="border-border-subtle flex flex-col gap-2.5 border-t pt-2">
+                {windowGroups.map((groupItem, groupIdx) => (
+                  <div
+                    key={groupItem.group ?? `__default_${groupIdx}`}
+                    className="flex flex-col gap-2"
+                  >
+                    {groupItem.group && (
+                      <span className="text-ink-faint text-[10.5px] font-medium tracking-[0.02em] uppercase">
+                        {groupItem.group}
+                      </span>
+                    )}
+                    {groupItem.windows.map((parsed, wIdx) => {
+                      const w = parsed.window;
+                      const displayLabel = formatQuotaWindowLabel(parsed, t);
+                      const isUnknown = Boolean(w.unknown) || !Number.isFinite(w.used_percent);
+                      const remainingPct = isUnknown
+                        ? null
+                        : Math.round(Math.max(0, Math.min(100, 100 - w.used_percent)));
+                      const rowDanger = remainingPct !== null && remainingPct <= 10;
+                      const rowWarn = remainingPct !== null && !rowDanger && remainingPct <= 25;
+                      const isPrimaryFooterWindow = activeWeeklyWindowLabels.has(w.label ?? "");
+                      const rowReset = w.resets_at
+                        ? formatResetRemaining(w.resets_at, resetFormatters)
+                        : null;
+                      return (
+                        <div key={`${parsed.rawLabel}::${wIdx}`} className="flex flex-col gap-1">
+                          <div className="flex items-baseline justify-between gap-2 text-[11px] leading-[16px]">
+                            <span
+                              className={cn(
+                                "min-w-0 truncate",
+                                isPrimaryFooterWindow
+                                  ? "text-ink-primary font-medium"
+                                  : "text-ink-secondary",
+                              )}
+                            >
+                              {displayLabel}
+                            </span>
+                            <span
+                              className={cn(
+                                "shrink-0 font-mono font-medium tabular-nums",
+                                isUnknown
+                                  ? "text-ink-muted"
+                                  : rowDanger
+                                    ? "text-signal-danger"
+                                    : rowWarn
+                                      ? "text-signal-warning"
+                                      : "text-ink-primary",
+                              )}
+                            >
+                              {remainingPct !== null
+                                ? t("accounts.remainingPct", { pct: remainingPct })
+                                : "—"}
+                            </span>
+                          </div>
+                          <Progress
+                            value={remainingPct ?? 0}
+                            max={100}
+                            aria-label={`${providerLabel} ${displayLabel}`}
+                            className="h-[4px]"
+                            indicatorClassName={
+                              rowDanger
+                                ? "bg-signal-danger"
+                                : rowWarn
+                                  ? "bg-signal-warning"
+                                  : isPrimaryFooterWindow
+                                    ? "bg-ink-primary"
+                                    : "bg-ink-secondary"
+                            }
+                          />
+                          {rowReset && (
+                            <span className="text-ink-faint text-[10.5px] leading-tight">
+                              {t("usage.resetsIn", { duration: rowReset })}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            ) : isZeroExhausted ? (
+              <div className="border-border-subtle flex items-center justify-between gap-2 border-t pt-2 text-[11px]">
+                <span className="text-signal-warning font-medium">
+                  {t("accounts.statusExhausted")}
+                </span>
+                {resetDuration && (
+                  <span className="text-ink-faint font-mono text-[10.5px] tabular-nums">
+                    {t("usage.resetsIn", { duration: resetDuration })}
+                  </span>
+                )}
+              </div>
+            ) : activeSlot && activeSlot.auth_state !== "ready" ? (
+              <div className="border-border-subtle text-signal-warning border-t pt-2 text-[11px]">
+                {t(authStateI18nKey(activeSlot.auth_state))}
+              </div>
+            ) : null}
+
+            {/* Credits summary if available */}
+            {creditsLabel && (
+              <div className="border-border-subtle flex items-baseline justify-between gap-2 border-t pt-2 text-[11px] leading-[16px]">
+                <span className="text-ink-muted">{providerLabel}</span>
+                <span className="text-ink-primary font-mono font-medium tabular-nums">
+                  {creditsLabel}
+                </span>
+              </div>
+            )}
+
+            {/* Inline Account Switcher */}
+            {showSwitcherSection && (
+              <div className="border-border-subtle flex flex-col gap-1.5 border-t pt-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-ink-faint text-[10.5px] font-medium tracking-[0.02em]">
+                    {t(agentId ? "accounts.sessionSectionTitle" : "accounts.newChatSectionTitle")}
+                  </span>
+                  <span className="text-ink-faint font-mono text-[10px] tabular-nums">
+                    {t("accounts.signedInCount", { count: signedInCount })}
+                  </span>
+                </div>
+
+                {isLeastUsedDraftAuto && signedInCount >= 2 && (
+                  <div className="text-ink-faint text-[10.5px] leading-snug">
+                    {t("accounts.autoPickWeeklyHint")}
+                  </div>
+                )}
+
+                {providerSlots.length > 0 && (
+                  <div className="flex flex-col gap-0.5">
+                    {providerSlots.map((slot) => {
+                      const isActive = activeSlot?.slot_id === slot.slot_id;
+                      const needsAuth =
+                        slot.auth_state === "unauthenticated" ||
+                        slot.auth_state === "auth_required";
+                      const weeklyRem = getSlotRemainingPercent(slot, quotas, {
+                        model,
+                        preferWeekly: true,
+                      });
+                      const poolExhausted = isSlotExhausted(slot, quotas, Date.now(), { model });
+                      const rowDanger = weeklyRem !== null && weeklyRem <= 10;
+                      const rowWarn = weeklyRem !== null && !rowDanger && weeklyRem <= 25;
+                      const slotName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
+                      const hasAlias = hasCustomAccountAlias(slot);
+                      const isRowBusy = busySlotId === slot.slot_id;
+                      return (
+                        <div
+                          key={slot.slot_id}
+                          className={cn(
+                            "group flex items-center gap-1 rounded-[8px] transition-colors",
+                            isActive ? "bg-surface-recessed" : "hover:bg-surface-recessed/70",
+                          )}
+                        >
+                          <button
+                            type="button"
+                            disabled={Boolean(busySlotId)}
+                            onClick={() => void handleSelectSlot(slot)}
+                            className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 px-2 py-1.5 text-left disabled:cursor-default disabled:opacity-60"
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="flex size-[13px] shrink-0 items-center justify-center">
+                                {isRowBusy ? (
+                                  <OrbitSpinner className="size-3" />
+                                ) : isActive ? (
+                                  <Check className="text-ink-primary size-[12.5px]" />
+                                ) : null}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <span
+                                    className={cn(
+                                      "truncate text-[12px] leading-[16px]",
+                                      isActive
+                                        ? "text-ink-primary font-medium"
+                                        : "text-ink-secondary",
+                                    )}
+                                  >
+                                    {slotName}
+                                  </span>
+                                  {slot.is_default && (
+                                    <span className="border-border-subtle text-ink-faint shrink-0 rounded-[4px] border px-1 py-0.5 text-[9.5px] leading-none">
+                                      {t("usage.defaultSlotBadge")}
+                                    </span>
+                                  )}
+                                </div>
+                                {hasAlias && slot.account_email && (
+                                  <div className="text-ink-faint truncate text-[10px] leading-tight">
+                                    {slot.account_email}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {needsAuth ? (
+                                <span className="text-signal-warning inline-flex items-center gap-1 text-[10.5px] font-medium">
+                                  <LogIn className="size-3" />
+                                  {t("accounts.signInAction")}
+                                </span>
+                              ) : weeklyRem !== null ? (
+                                <span className="inline-flex items-center gap-1.5">
+                                  {poolExhausted && weeklyRem > 0 && (
+                                    <span className="text-signal-warning text-[10px] font-medium">
+                                      {t("accounts.statusExhausted")}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={cn(
+                                      "font-mono text-[11px] font-medium tabular-nums",
+                                      rowDanger || (poolExhausted && weeklyRem <= 0)
+                                        ? "text-signal-danger"
+                                        : poolExhausted || rowWarn
+                                          ? "text-signal-warning"
+                                          : "text-ink-secondary",
+                                    )}
+                                  >
+                                    {t("accounts.remainingPct", { pct: weeklyRem })}
+                                  </span>
+                                </span>
+                              ) : poolExhausted ? (
+                                <span className="text-signal-warning text-[10.5px] font-medium">
+                                  {t("accounts.statusExhausted")}
+                                </span>
+                              ) : (
+                                <span className="text-ink-faint text-[10.5px]">
+                                  {t(authStateI18nKey(slot.auth_state))}
+                                </span>
+                              )}
+                            </div>
+                          </button>
+
+                          {!slot.is_default && !needsAuth && (
+                            <button
+                              type="button"
+                              disabled={Boolean(busySlotId)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleSetDefaultSlot(slot);
+                              }}
+                              title={t("accounts.setAsDefaultNewOnly")}
+                              className="text-ink-faint hover:text-ink-primary hover:bg-surface-elevated mr-1 shrink-0 cursor-pointer rounded-[5px] px-1.5 py-0.5 text-[10px] leading-none opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none"
+                            >
+                              {t("accounts.setAsDefaultNewOnly")}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Footer action */}
+                {canOneClickLogin && (
+                  <div className="border-border-subtle mt-0.5 flex items-center justify-start border-t pt-2">
+                    <button
+                      type="button"
+                      disabled={atAccountCap || Boolean(busySlotId)}
+                      onClick={() => {
+                        setOpen(false);
+                        setLoginTarget({
+                          hostId,
+                          provider,
+                          slotId: null,
+                          autoSwitchAgentId: isZeroExhausted ? agentId : null,
+                          resumePartialTurn: activeFailover?.status === "paused_partial_turn",
+                        });
+                      }}
+                      className="text-ink-secondary hover:text-ink-primary hover:bg-surface-recessed inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-1 text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Plus className="size-3" />
+                      <span>
+                        {t(atAccountCap ? "usage.accountCapReached" : "accounts.addNewOneClick")}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </PopoverContent>
+      </Popover>
+      )}
+
+      {loginTarget && (
+        <AccountLoginDialog
+          open
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setLoginTarget(null);
+          }}
+          hostId={loginTarget.hostId}
+          provider={loginTarget.provider}
+          slotId={loginTarget.slotId}
+          autoSwitchAgentId={loginTarget.autoSwitchAgentId}
+          resumePartialTurn={loginTarget.resumePartialTurn}
+          onCompleted={() => {
+            const completedHost = loginTarget.hostId;
+            lastQuotaProbeByHost.delete(completedHost);
+            void orbitIpc.listAccountSlots(completedHost).catch(() => null);
+            void orbitIpc.refreshQuotas(completedHost).catch(() => null);
+          }}
+        />
+      )}
+    </>
   );
 });

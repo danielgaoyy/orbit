@@ -22,20 +22,20 @@ use orbit_client_core::contract::{
 };
 use orbit_client_core::personal_agent::PersonalAgentBriefingView;
 use orbit_protocol::{
-    AccountFailoverPolicy, AccountIsolationKind, AccountLoginSession, AcpAgentAvailability,
-    AcpAgentSpec, AcpProbeResult, ArtifactDetail, ArtifactSummary, BestOfNCandidateSpec,
-    BrowserActionRequest, BrowserPolicyConfig, BrowserSessionSummary, CliHarnessStatus,
-    CliHarnessUpdateReport, ConditionalTimerRecord, ConversationFailoverState, DagStepSpec,
-    EventTriggerDelivery, ExternalMcpServerRecord, FailoverReconcileAction, GoalControlAction,
-    GoalRunRecord, GuardianPolicyConfig, HermesBridgeBundle, HookExecutionRecord, HookScope,
-    InstalledPluginView, LifecycleHookRule, ManagedSkillRecord, McpProbeResult, McpResourceContent,
-    McpToolCallOutcome, MonitorKind, MonitorWatchRecord, OrbitPluginUiSlot, OrbitPluginUiSpec,
-    OrchestrationConfig, PermissionRuleRecord, PersonalAgentActivityEntry, PersonalRouterConfig,
-    PrimaryRouterSelection, ProviderKind, ProviderModelCatalog, RouterHostCapabilities,
-    RouterStatusSnapshot, ScheduleRunRecord, ScheduleTarget, SessionMode, SkillWriteScope,
-    TaskRoutingPolicy, TimerCondition, UpsertPermissionRuleInput, UsageInsightsSnapshot,
-    VoiceApprovalSafety, VoiceConfig, VoiceConfigState, VoiceSpeechResult,
-    VoiceTranscriptionResult, WorkflowRunRecord,
+    AccountFailoverPolicy, AccountIsolationKind, AccountLoginSession, AccountSwitchMigrationScope,
+    AcpAgentAvailability, AcpAgentSpec, AcpProbeResult, ArtifactDetail, ArtifactSummary,
+    BestOfNCandidateSpec, BrowserActionRequest, BrowserPolicyConfig, BrowserSessionSummary,
+    CliHarnessStatus, CliHarnessUpdateReport, ConditionalTimerRecord, ConversationFailoverState,
+    DagStepSpec, EventTriggerDelivery, ExternalMcpServerRecord, FailoverReconcileAction,
+    GoalControlAction, GoalRunRecord, GuardianPolicyConfig, HermesBridgeBundle,
+    HookExecutionRecord, HookScope, InstalledPluginView, LifecycleHookRule, ManagedSkillRecord,
+    McpProbeResult, McpResourceContent, McpToolCallOutcome, MonitorKind, MonitorWatchRecord,
+    OrbitPluginUiSlot, OrbitPluginUiSpec, OrchestrationConfig, PermissionRuleRecord,
+    PersonalAgentActivityEntry, PersonalRouterConfig, PrimaryRouterSelection, ProviderKind,
+    ProviderModelCatalog, RouterHostCapabilities, RouterStatusSnapshot, ScheduleRunRecord,
+    ScheduleTarget, SessionMode, SkillWriteScope, TaskRoutingPolicy, TimerCondition,
+    UpsertPermissionRuleInput, UsageInsightsSnapshot, VoiceApprovalSafety, VoiceConfig,
+    VoiceConfigState, VoiceSpeechResult, VoiceTranscriptionResult, WorkflowRunRecord,
 };
 use tauri::{AppHandle, State};
 
@@ -265,8 +265,20 @@ core_async! {
     ) -> AccountSlotCreatedView => |c| c.create_account_slot_on_host(&host_id, provider, &label, isolation_kind);
     delete_account_slot(host_id: String, provider: ProviderKind, slot_id: String) -> AccountSlotsSnapshotView
         => |c| c.delete_account_slot_on_host(&host_id, provider, &slot_id);
-    set_default_account_slot(host_id: String, provider: ProviderKind, slot_id: String) -> AccountSlotsSnapshotView
-        => |c| c.set_default_account_slot_on_host(&host_id, provider, &slot_id);
+    set_default_account_slot(
+        host_id: String,
+        provider: ProviderKind,
+        slot_id: String,
+        migration_scope: Option<AccountSwitchMigrationScope>
+    ) -> AccountSlotsSnapshotView
+        => |c| c.set_default_account_slot_with_scope_on_host(&host_id, provider, &slot_id, migration_scope);
+    rename_account_slot(
+        host_id: String,
+        provider: ProviderKind,
+        slot_id: String,
+        label: String
+    ) -> AccountSlotsSnapshotView
+        => |c| c.rename_account_slot_on_host(&host_id, provider, &slot_id, &label);
     set_account_failover_policy(host_id: String, policy: AccountFailoverPolicy) -> AccountSlotsSnapshotView
         => |c| c.set_account_failover_policy_on_host(&host_id, policy);
     switch_conversation_account(

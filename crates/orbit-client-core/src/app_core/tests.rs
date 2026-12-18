@@ -1213,6 +1213,7 @@ fn host_detail_effective_catalogs_agent_stage_and_lifecycle_hooks() {
         workspace_id: None,
         handle: None,
         auto_cluster: None,
+        account_slot_id: None,
     });
 
     let stage = core.agent_stage("host_mobile", &opt_id);
@@ -6722,6 +6723,7 @@ fn update_agent_full_guards_optimistic_id_and_uses_narrow_invalidation() {
         workspace_id: None,
         handle: None,
         auto_cluster: None,
+        account_slot_id: None,
     });
     assert!(opt_id.starts_with("opt_"));
 
@@ -9796,6 +9798,7 @@ fn interrupt_optimistic_agent_settles_locally_and_cancels_on_agent_created() {
         handle: None,
         auto_cluster: None,
         acp_agent_id: None,
+        account_slot_id: None,
     });
     assert!(opt_id.starts_with("opt_"));
     assert!(
@@ -9953,6 +9956,7 @@ fn interrupt_optimistic_agent_settles_locally_and_cancels_on_agent_created() {
         handle: None,
         auto_cluster: None,
         acp_agent_id: None,
+        account_slot_id: None,
     });
     let create_req_id2 = loop {
         match core

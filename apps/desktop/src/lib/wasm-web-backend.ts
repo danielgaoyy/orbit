@@ -1138,6 +1138,17 @@ export class WasmWebBackend implements OrbitTransportBackend {
           if (typeof a.worktreeBranch === "string" && a.worktreeBranch.trim().length > 0) {
             fields.branch = a.worktreeBranch;
           }
+          if (typeof a.accountSlotId === "string" && a.accountSlotId.trim().length > 0) {
+            const existingLabels =
+              fields.labels && typeof fields.labels === "object"
+                ? (fields.labels as Record<string, string>)
+                : {};
+            fields.labels = {
+              ...existingLabels,
+              "orbit.account_slot_id": a.accountSlotId.trim(),
+            };
+          }
+          delete fields.account_slot_id;
         }
         if (cmd === "enqueue_prompt") fields.queue_id ??= crypto.randomUUID();
         if (cmd === "interrupt_agent_and_continue") fields.preserve_queue = true;
@@ -1430,9 +1441,20 @@ export class WasmWebBackend implements OrbitTransportBackend {
         };
       }
       case "delete_account_slot":
-      case "set_default_account_slot":
         return this.pickAccountSlots(await this.rpc(h, cmd, {
           provider: String(a.provider ?? "codex"), slot_id: String(a.slotId ?? ""),
+        }, 15000));
+      case "set_default_account_slot":
+        return this.pickAccountSlots(await this.rpc(h, cmd, {
+          provider: String(a.provider ?? "codex"),
+          slot_id: String(a.slotId ?? ""),
+          ...(a.migrationScope ? { migration_scope: String(a.migrationScope) } : {}),
+        }, 15000));
+      case "rename_account_slot":
+        return this.pickAccountSlots(await this.rpc(h, cmd, {
+          provider: String(a.provider ?? "codex"),
+          slot_id: String(a.slotId ?? ""),
+          label: String(a.label ?? ""),
         }, 15000));
       case "set_account_failover_policy":
         return this.pickAccountSlots(await this.rpc(h, cmd, { policy: a.policy }, 15000));

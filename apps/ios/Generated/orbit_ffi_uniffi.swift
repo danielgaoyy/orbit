@@ -1157,6 +1157,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func removeQueuedPrompt(hostId: String, agentId: String, queueId: String) 
     
+    func renameAccountSlotJson(hostId: String, provider: String, slotId: String, label: String) throws  -> String
+    
     func renameWorkspace(hostId: String, workspaceId: String, title: String) 
     
     func renameWorkspaceEntry(req: FfiRenameWorkspaceEntryRequest) throws  -> FfiWorkspaceEntryMutationResult
@@ -1230,6 +1232,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func setAgentPinned(hostId: String, agentId: String, pinned: Bool) 
     
     func setDefaultAccountSlotJson(hostId: String, provider: String, slotId: String) throws  -> String
+    
+    func setDefaultAccountSlotWithScopeJson(hostId: String, provider: String, slotId: String, migrationScope: String?) throws  -> String
     
     func setHostMeshParticipate(hostId: String, participate: Bool) throws  -> FfiHostCard
     
@@ -3019,6 +3023,19 @@ open func removeQueuedPrompt(hostId: String, agentId: String, queueId: String)  
 }
 }
     
+open func renameAccountSlotJson(hostId: String, provider: String, slotId: String, label: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rename_account_slot_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(provider),
+        FfiConverterString.lower(slotId),
+        FfiConverterString.lower(label),uniffiCallStatus
+    )
+})
+}
+    
 open func renameWorkspace(hostId: String, workspaceId: String, title: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rename_workspace(
@@ -3424,6 +3441,19 @@ open func setDefaultAccountSlotJson(hostId: String, provider: String, slotId: St
         FfiConverterString.lower(hostId),
         FfiConverterString.lower(provider),
         FfiConverterString.lower(slotId),uniffiCallStatus
+    )
+})
+}
+    
+open func setDefaultAccountSlotWithScopeJson(hostId: String, provider: String, slotId: String, migrationScope: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_default_account_slot_with_scope_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(provider),
+        FfiConverterString.lower(slotId),
+        FfiConverterOptionString.lower(migrationScope),uniffiCallStatus
     )
 })
 }
@@ -9630,10 +9660,11 @@ public struct FfiCreateSessionRequest: Equatable, Hashable {
     public var workspaceId: String?
     public var handle: String?
     public var autoCluster: Bool?
+    public var accountSlotId: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hostId: String, cwd: String, extraDirs: [String], provider: FfiProviderKind, acpAgentId: String?, model: String?, effort: FfiReasoningEffort?, fastMode: Bool?, mode: FfiSessionMode, initialPrompt: String, initialDisplayPrompt: String?, initialBadges: [FfiPromptBadge], worktreeBranch: String?, workspaceId: String? = nil, handle: String? = nil, autoCluster: Bool? = nil) {
+    public init(hostId: String, cwd: String, extraDirs: [String], provider: FfiProviderKind, acpAgentId: String?, model: String?, effort: FfiReasoningEffort?, fastMode: Bool?, mode: FfiSessionMode, initialPrompt: String, initialDisplayPrompt: String?, initialBadges: [FfiPromptBadge], worktreeBranch: String?, workspaceId: String? = nil, handle: String? = nil, autoCluster: Bool? = nil, accountSlotId: String? = nil) {
         self.hostId = hostId
         self.cwd = cwd
         self.extraDirs = extraDirs
@@ -9650,6 +9681,7 @@ public struct FfiCreateSessionRequest: Equatable, Hashable {
         self.workspaceId = workspaceId
         self.handle = handle
         self.autoCluster = autoCluster
+        self.accountSlotId = accountSlotId
     }
 
     
@@ -9683,7 +9715,8 @@ public struct FfiConverterTypeFfiCreateSessionRequest: FfiConverterRustBuffer {
                 worktreeBranch: FfiConverterOptionString.read(from: &buf), 
                 workspaceId: FfiConverterOptionString.read(from: &buf), 
                 handle: FfiConverterOptionString.read(from: &buf), 
-                autoCluster: FfiConverterOptionBool.read(from: &buf)
+                autoCluster: FfiConverterOptionBool.read(from: &buf), 
+                accountSlotId: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -9704,6 +9737,7 @@ public struct FfiConverterTypeFfiCreateSessionRequest: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.workspaceId, into: &buf)
         FfiConverterOptionString.write(value.handle, into: &buf)
         FfiConverterOptionBool.write(value.autoCluster, into: &buf)
+        FfiConverterOptionString.write(value.accountSlotId, into: &buf)
     }
 }
 
@@ -38251,6 +38285,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_remove_queued_prompt() != 22264) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rename_account_slot_json() != 9405) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rename_workspace() != 22896) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -38360,6 +38397,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_default_account_slot_json() != 25386) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_default_account_slot_with_scope_json() != 33679) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_host_mesh_participate() != 4424) {

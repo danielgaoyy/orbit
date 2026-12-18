@@ -287,6 +287,8 @@ export class OrbitHarmonyCore {
   createAccountSlotJson(reqJson: string): Promise<string>;
   deleteAccountSlotJson(hostId: string, provider: string, slotId: string): Promise<string>;
   setDefaultAccountSlotJson(hostId: string, provider: string, slotId: string): Promise<string>;
+  setDefaultAccountSlotWithScopeJson(hostId: string, provider: string, slotId: string, migrationScope?: string | null): Promise<string>;
+  renameAccountSlotJson(hostId: string, provider: string, slotId: string, label: string): Promise<string>;
   setAccountFailoverPolicyJson(hostId: string, policyJson: string): Promise<string>;
   switchConversationAccountJson(hostId: string, agentId: string, targetSlotId: string | null | undefined, resumePartialTurn: boolean): Promise<string>;
   reconcileConversationFailoverJson(hostId: string, agentId: string, action: string): Promise<string>;

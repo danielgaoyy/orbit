@@ -11107,3 +11107,79 @@ fn turn_lifecycle_provider_turn_id_persists_across_active_states_and_clears_on_e
         None
     );
 }
+
+#[test]
+fn reassign_deleted_account_slot_updates_matching_agents_and_preserves_updated_at() {
+    let store = OrbitStore::open_in_memory().expect("open store");
+    seed_ssot_workspace(&store, "ws_slot_del");
+
+    let mut ag_match = make_ssot_test_agent("ag_slot_2", "ws_slot_del", AgentStatus::Idle);
+    ag_match.provider = ProviderKind::Antigravity;
+    ag_match.labels.insert(
+        orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+        "slot_2".to_string(),
+    );
+    ag_match.labels.insert(
+        orbit_protocol::LABEL_ACCOUNT_GENERATION.to_string(),
+        "3".to_string(),
+    );
+    let original_updated_at = ag_match.updated_at;
+    store
+        .upsert_agent(&ag_match, Some("agy_session_abc"))
+        .expect("upsert matching agent");
+
+    let mut ag_other_slot = make_ssot_test_agent("ag_slot_1", "ws_slot_del", AgentStatus::Idle);
+    ag_other_slot.provider = ProviderKind::Antigravity;
+    ag_other_slot.labels.insert(
+        orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+        "slot_1".to_string(),
+    );
+    store
+        .upsert_agent(&ag_other_slot, Some("agy_session_keep"))
+        .expect("upsert other slot agent");
+
+    let mut ag_other_provider =
+        make_ssot_test_agent("ag_codex_slot_2", "ws_slot_del", AgentStatus::Idle);
+    ag_other_provider.provider = ProviderKind::Codex;
+    ag_other_provider.labels.insert(
+        orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+        "slot_2".to_string(),
+    );
+    store
+        .upsert_agent(&ag_other_provider, Some("codex_thread_keep"))
+        .expect("upsert other provider agent");
+
+    let updated = store
+        .reassign_deleted_account_slot(ProviderKind::Antigravity, "slot_2", Some("default"), true)
+        .expect("reassign deleted slot");
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].agent_id, "ag_slot_2");
+    assert_eq!(updated[0].account_slot_id(), Some("default"));
+    assert_eq!(updated[0].account_generation(), 4);
+    assert_eq!(updated[0].updated_at, original_updated_at);
+    assert_eq!(
+        store
+            .get_persistence_ref("ag_slot_2")
+            .expect("get cleared pref"),
+        None
+    );
+
+    // Other slots and other providers must stay untouched.
+    let kept_slot = store
+        .get_agent("ag_slot_1")
+        .expect("get slot_1")
+        .expect("slot_1 exists");
+    assert_eq!(kept_slot.account_slot_id(), Some("slot_1"));
+    assert_eq!(
+        store
+            .get_persistence_ref("ag_slot_1")
+            .expect("get kept pref")
+            .as_deref(),
+        Some("agy_session_keep")
+    );
+    let kept_codex = store
+        .get_agent("ag_codex_slot_2")
+        .expect("get codex")
+        .expect("codex exists");
+    assert_eq!(kept_codex.account_slot_id(), Some("slot_2"));
+}

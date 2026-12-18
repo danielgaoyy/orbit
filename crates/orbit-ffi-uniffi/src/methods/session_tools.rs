@@ -52,6 +52,7 @@ impl OrbitMobileCore {
             workspace_id: None,
             handle: None,
             auto_cluster: None,
+            account_slot_id: None,
         })
     }
 

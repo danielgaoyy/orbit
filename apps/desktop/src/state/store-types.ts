@@ -579,6 +579,8 @@ export interface OrbitUiState {
   draftProvider: ProviderKind;
   draftAcpAgentId: string | null;
   draftModels: Partial<Record<ProviderKind, string | null>>;
+  /** Per-draft account slot override keyed by `${hostId}::${provider}`. */
+  draftAccountSlots: Record<string, string | null>;
   draftEffort: ReasoningEffort;
   draftFastMode: boolean;
   draftMode: SessionMode;

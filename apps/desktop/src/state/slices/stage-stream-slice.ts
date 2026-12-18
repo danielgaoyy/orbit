@@ -881,6 +881,28 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       }
     },
 
+    setDraftAccountSlot(hostId: string, provider: ProviderKind, slotId: string | null): void {
+      const normalizedHost = hostId.trim();
+      if (!normalizedHost) return;
+      const scopeKey = `${normalizedHost}::${provider}`;
+      const normalizedSlot = slotId?.trim() || null;
+      setState(
+        (s) => {
+          if ((s.draftAccountSlots[scopeKey] ?? null) === normalizedSlot) {
+            return s;
+          }
+          const next = { ...s.draftAccountSlots };
+          if (normalizedSlot) {
+            next[scopeKey] = normalizedSlot;
+          } else {
+            delete next[scopeKey];
+          }
+          return { ...s, draftAccountSlots: next };
+        },
+        true,
+      );
+    },
+
 
     toggleActiveFastMode(action: "toggle" | "enable" | "disable" | boolean = "toggle"): void {
       const hostId = getState().selectedHostId;
@@ -1925,6 +1947,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         draftProvider: getState().draftProvider,
         draftAcpAgentId: getState().draftAcpAgentId,
         draftModels: { ...getState().draftModels },
+        draftAccountSlots: { ...getState().draftAccountSlots },
         draftEffort: getState().draftEffort,
         draftFastMode: getState().draftFastMode,
         draftMode: getState().draftMode,
@@ -2822,6 +2845,34 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             };
             ctx.setPendingDraftCreate(localPendingRef);
           }
+          const draftAccountKey = `${submitTarget.hostId}::${effectiveProvider}`;
+          const rawDraftAccountSlot =
+            effectiveProvider === "acp"
+              ? null
+              : (submitTarget.draftAccountSlots[draftAccountKey] ?? null);
+          const knownHostSlots = hostDetailForCreate?.account_slots ?? [];
+          const explicitDraftAccountSlot =
+            rawDraftAccountSlot &&
+            (knownHostSlots.length === 0 ||
+              knownHostSlots.some(
+                (s) =>
+                  s.provider === effectiveProvider &&
+                  s.slot_id === rawDraftAccountSlot &&
+                  s.auth_state !== "unauthenticated" &&
+                  s.auth_state !== "auth_required",
+              ))
+              ? rawDraftAccountSlot
+              : null;
+          if (rawDraftAccountSlot && !explicitDraftAccountSlot) {
+            setState((s) => {
+              if ((s.draftAccountSlots[draftAccountKey] ?? null) !== rawDraftAccountSlot) {
+                return s;
+              }
+              const next = { ...s.draftAccountSlots };
+              delete next[draftAccountKey];
+              return { ...s, draftAccountSlots: next };
+            });
+          }
           let optimisticId: string | undefined;
           try {
             optimisticId = await orbitIpc.createAgent({
@@ -2840,6 +2891,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               worktreeBranch,
               profileId: submitTarget.draftProfileId,
               workspaceId: submitTarget.draftWorkspaceId,
+              accountSlotId: explicitDraftAccountSlot,
             });
           } catch (err) {
             if (localPendingRef && ctx.getPendingDraftCreate() === localPendingRef) {
@@ -2848,6 +2900,16 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             throw err;
           }
           commitSubmissionSuccess();
+          if (explicitDraftAccountSlot) {
+            setState((s) => {
+              if ((s.draftAccountSlots[draftAccountKey] ?? null) !== explicitDraftAccountSlot) {
+                return s;
+              }
+              const next = { ...s.draftAccountSlots };
+              delete next[draftAccountKey];
+              return { ...s, draftAccountSlots: next };
+            });
+          }
           if (submitTarget.draftUseWorktreeOverride !== null) {
             setState((s) =>
               s.draftUseWorktreeOverride === submitTarget.draftUseWorktreeOverride

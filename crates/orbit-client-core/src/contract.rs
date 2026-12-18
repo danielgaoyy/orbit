@@ -126,6 +126,8 @@ pub struct CreateSessionRequest {
     pub handle: Option<String>,
     #[serde(default)]
     pub auto_cluster: Option<bool>,
+    #[serde(default)]
+    pub account_slot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

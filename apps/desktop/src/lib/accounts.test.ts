@@ -264,3 +264,111 @@ test("failover candidate synthesis and refresh-login target handle newly switche
     "default",
   );
 });
+
+test("custom aliases take precedence over email while auto-generated labels still fall back to email", () => {
+  const renamed = makeSlot({
+    slot_id: "slot_1",
+    account_email: "daniel.gaoyy@gmail.com",
+    label: "Work Ultra",
+  });
+  assert.equal(formatAccountDisplayName(renamed, "Default account"), "Work Ultra");
+  assert.equal(formatAccountShortLabel(renamed, "Default account"), "Work Ultra");
+
+  const defaultAuto = makeSlot({
+    slot_id: "default",
+    account_email: "daniel.gaoyy@gmail.com",
+    label: "Antigravity (Default)",
+  });
+  assert.equal(formatAccountDisplayName(defaultAuto, "Default account"), "daniel.gaoyy@gmail.com");
+
+  // User-chosen aliases ending in `#2` or `(default)` must NOT be mistaken for auto-generated names.
+  const numberedCustom = makeSlot({
+    slot_id: "slot_2",
+    account_email: "work@company.com",
+    label: "Work #2",
+  });
+  assert.equal(formatAccountDisplayName(numberedCustom, "Default account"), "Work #2");
+  const suffixCustom = makeSlot({
+    slot_id: "slot_3",
+    account_email: "client@company.com",
+    label: "Client (default)",
+  });
+  assert.equal(formatAccountDisplayName(suffixCustom, "Default account"), "Client (default)");
+});
+
+test("isSlotExhausted honors active cooldown and exhausted auth_state even when cached quota snapshot is stale", () => {
+  const nowMs = Date.parse("2026-12-18T12:00:00Z");
+  const codexExhausted = makeSlot({
+    provider: "codex",
+    slot_id: "slot_1",
+    is_system_default: false,
+    is_default: false,
+    auth_state: "exhausted",
+    cooldown_until: "2026-12-18T14:00:00Z",
+    account_email: "codex@company.com",
+  });
+  const staleCodexQuotas: ProviderQuotaSnapshot[] = [
+    {
+      provider: "codex",
+      account_slot_id: "slot_1",
+      account_label: "codex@company.com",
+      windows: [{ label: "Codex · Weekly Window", used_percent: 40, resets_at: null }],
+      credits_remaining: null,
+      error: null,
+      updated_at: "2026-12-18T11:30:00Z",
+    },
+  ];
+
+  // Stale 60% snapshot must NOT hide active cooldown / exhausted auth_state on Codex.
+  assert.equal(isSlotExhausted(codexExhausted, staleCodexQuotas, nowMs), true);
+  assert.equal(
+    isSlotExhausted(codexExhausted, staleCodexQuotas, nowMs, { model: "gpt-5.4" }),
+    true,
+  );
+  // Even without cooldown_until, single-pool `auth_state === "exhausted"` stays exhausted.
+  assert.equal(
+    isSlotExhausted({ ...codexExhausted, cooldown_until: null }, staleCodexQuotas, nowMs, {
+      model: "gpt-5.4",
+    }),
+    true,
+  );
+});
+
+test("Antigravity dual-pool quota does not mark Gemini-healthy slot exhausted when Claude & GPT hits 0%", () => {
+  const slot = makeSlot({
+    slot_id: "slot_2",
+    is_system_default: false,
+    is_default: false,
+    account_email: "two@gmail.com",
+  });
+  const quotas: ProviderQuotaSnapshot[] = [
+    {
+      provider: "antigravity",
+      account_slot_id: "slot_2",
+      account_label: "two@gmail.com",
+      windows: [
+        { label: "Gemini Models · Weekly Quota", used_percent: 1, resets_at: null },
+        { label: "Gemini Models · 5-Hour Quota", used_percent: 15, resets_at: null },
+        { label: "Claude & GPT Models · Weekly Quota", used_percent: 100, resets_at: null },
+        { label: "Claude & GPT Models · 5-Hour Quota", used_percent: 100, resets_at: null },
+      ],
+      credits_remaining: null,
+      error: null,
+      updated_at: "2026-12-18T00:00:00Z",
+    },
+  ];
+
+  // Overall slot and Gemini pool remain healthy.
+  assert.equal(isSlotExhausted(slot, quotas), false);
+  assert.equal(isSlotExhausted(slot, quotas, Date.now(), { model: "gemini-4-neon" }), false);
+  assert.equal(
+    getSlotRemainingPercent(slot, quotas, { model: "gemini-4-neon", preferWeekly: true }),
+    99,
+  );
+  // Claude & GPT pool is accurately reported as exhausted.
+  assert.equal(isSlotExhausted(slot, quotas, Date.now(), { model: "claude-sonnet-4-6" }), true);
+  assert.equal(
+    getSlotRemainingPercent(slot, quotas, { model: "claude-sonnet-4-6", preferWeekly: true }),
+    0,
+  );
+});

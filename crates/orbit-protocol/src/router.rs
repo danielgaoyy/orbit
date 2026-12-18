@@ -430,6 +430,14 @@ impl AgentSummary {
             .filter(|s| !s.trim().is_empty())
     }
 
+    /// Returns `true` when this conversation's account slot was explicitly chosen by the user
+    /// (at creation or via manual per-conversation account switch) rather than auto-assigned.
+    pub fn is_account_slot_pinned(&self) -> bool {
+        self.labels
+            .get(crate::LABEL_ACCOUNT_SLOT_PINNED)
+            .is_some_and(|v| v == "1")
+    }
+
     pub fn account_generation(&self) -> u64 {
         self.labels
             .get(crate::LABEL_ACCOUNT_GENERATION)

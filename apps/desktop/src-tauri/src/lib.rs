@@ -572,6 +572,7 @@ pub fn run() {
             automations::create_account_slot,
             automations::delete_account_slot,
             automations::set_default_account_slot,
+            automations::rename_account_slot,
             automations::set_account_failover_policy,
             automations::switch_conversation_account,
             automations::reconcile_conversation_failover,

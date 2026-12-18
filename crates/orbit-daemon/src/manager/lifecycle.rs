@@ -1597,6 +1597,7 @@ impl AgentOrchestrator {
             .await
             .unwrap_or_default();
         agent_labels.remove(LABEL_MODE_EXACT);
+        agent_labels.remove(orbit_protocol::LABEL_ACCOUNT_SLOT_PINNED);
         if spec.handle.as_deref().is_some_and(|h| !h.trim().is_empty()) {
             agent_labels.insert("orbit.handle_locked".into(), "1".into());
         }
@@ -1622,6 +1623,47 @@ impl AgentOrchestrator {
             crate::tools::LABEL_MCP_PACKS.into(),
             crate::tools::format_mcp_packs_label(&startup_packs),
         );
+        let explicit_account_slot = agent_labels
+            .remove(orbit_protocol::LABEL_ACCOUNT_SLOT_ID)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(explicit_slot_id) = explicit_account_slot {
+            if provider == ProviderKind::Acp {
+                anyhow::bail!("explicit account slot selection is not supported for ACP agents");
+            }
+            if let Some(mgr) = self.account_slots().await {
+                let slot = mgr
+                    .get_slot(provider, &explicit_slot_id)
+                    .await
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "account slot `{explicit_slot_id}` not found for {}",
+                            provider.slug()
+                        )
+                    })?;
+                if matches!(
+                    slot.auth_state,
+                    orbit_protocol::AccountSlotAuthState::AuthRequired
+                        | orbit_protocol::AccountSlotAuthState::Unauthenticated
+                ) {
+                    anyhow::bail!("account slot `{explicit_slot_id}` requires authentication");
+                }
+            }
+            agent_labels.insert(
+                orbit_protocol::LABEL_ACCOUNT_SLOT_ID.into(),
+                explicit_slot_id,
+            );
+            agent_labels.insert(orbit_protocol::LABEL_ACCOUNT_SLOT_PINNED.into(), "1".into());
+        } else if provider != ProviderKind::Acp
+            && let Some(mgr) = self.account_slots().await
+            && mgr.get_policy().await.new_session_strategy
+                == orbit_protocol::AccountSelectionStrategy::LeastUsedWeekly
+            && let Some(selected_slot) = mgr
+                .select_slot_for_new_session(provider, model.as_deref())
+                .await
+        {
+            agent_labels.insert(orbit_protocol::LABEL_ACCOUNT_SLOT_ID.into(), selected_slot);
+        }
         let allocated_handle = allocate_unique_handle(
             spec.handle.as_deref(),
             provider,
@@ -2582,6 +2624,16 @@ impl AgentOrchestrator {
         }
         if let Some(packs) = source.labels.get(crate::tools::LABEL_MCP_PACKS) {
             labels.insert(crate::tools::LABEL_MCP_PACKS.into(), packs.clone());
+        }
+        if let Some(inherited_slot) = self
+            .live_account_slot_id(&source.agent_id)
+            .await
+            .or_else(|| source.account_slot_id().map(ToOwned::to_owned))
+        {
+            labels.insert(orbit_protocol::LABEL_ACCOUNT_SLOT_ID.into(), inherited_slot);
+            if source.is_account_slot_pinned() {
+                labels.insert(orbit_protocol::LABEL_ACCOUNT_SLOT_PINNED.into(), "1".into());
+            }
         }
         if let Some(ref ws) = created_workspace
             && ws.is_worktree
@@ -4081,6 +4133,7 @@ impl AgentOrchestrator {
             target_slot_id,
             resume_partial_turn,
             false,
+            Some(true),
         )
         .await
     }
@@ -4092,6 +4145,7 @@ impl AgentOrchestrator {
         target_slot_id: Option<String>,
         resume_partial_turn: bool,
         allow_partial_slot_only_switch: bool,
+        pin_override: Option<bool>,
     ) -> anyhow::Result<(
         Option<String>,
         String,
@@ -4135,6 +4189,7 @@ impl AgentOrchestrator {
                 target_slot_id,
                 resume_partial_turn,
                 allow_partial_slot_only_switch,
+                pin_override,
             )
             .await;
         mgr.finish_single_flight(&lock_key).await;
@@ -4206,6 +4261,7 @@ impl AgentOrchestrator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn switch_conversation_account_inner(
         self: &Arc<Self>,
         mgr: &Arc<crate::account_slots::AccountSlotsManager>,
@@ -4214,6 +4270,7 @@ impl AgentOrchestrator {
         target_slot_id: Option<String>,
         resume_partial_turn: bool,
         allow_partial_slot_only_switch: bool,
+        pin_override: Option<bool>,
     ) -> anyhow::Result<(
         Option<String>,
         String,
@@ -4316,7 +4373,7 @@ impl AgentOrchestrator {
         };
         let (updated_agent, divider_ev) = self
             .try_store(move |s| -> anyhow::Result<_> {
-                let updated = s.update_agent_account_slot_with_options(
+                let mut updated = s.update_agent_account_slot_with_options(
                     &aid_upd,
                     &to_slot_db,
                     next_generation,
@@ -4324,6 +4381,12 @@ impl AgentOrchestrator {
                     false,
                     true,
                 )?;
+                if let Some(pinned) = pin_override
+                    && let Some(pinned_updated) =
+                        s.set_agent_account_slot_pinned(&aid_upd, pinned)?
+                {
+                    updated = Some(pinned_updated);
+                }
                 let ev = s
                     .append_timeline_event(
                         &aid_upd,
@@ -4461,6 +4524,7 @@ impl AgentOrchestrator {
                 Some(target_slot_id.clone()),
                 false,
                 true,
+                Some(false),
             )
             .await;
         self.slots.with_existing_state_mut(agent_id, |st| {
@@ -4495,7 +4559,11 @@ impl AgentOrchestrator {
         provider: ProviderKind,
         prev_default_slot: Option<String>,
         target_slot_id: &str,
+        scope: orbit_protocol::AccountSwitchMigrationScope,
     ) {
+        if scope == orbit_protocol::AccountSwitchMigrationScope::NewOnly {
+            return;
+        }
         let Some(mgr) = self.account_slots().await else {
             return;
         };
@@ -4585,6 +4653,17 @@ impl AgentOrchestrator {
                 continue;
             }
 
+            if scope == orbit_protocol::AccountSwitchMigrationScope::BlockedAndIdle {
+                if is_actively_running_healthy {
+                    continue;
+                }
+                let is_needs_recovery = is_quota_blocked || is_errored || has_auto_paused_goal;
+                let has_explicit_slot_pin = ag.is_account_slot_pinned();
+                if !is_needs_recovery && has_explicit_slot_pin {
+                    continue;
+                }
+            }
+
             if is_actively_running_healthy {
                 self.slots.with_state_mut(&aid, |st| {
                     st.pending_account_slot_switch = Some(target_slot_id.to_string());
@@ -4623,15 +4702,19 @@ impl AgentOrchestrator {
             let aid_upd = aid.clone();
             let to_slot_owned = target_slot_id.to_string();
             if let Ok(Some(updated)) = self
-                .try_store(move |s| {
-                    s.update_agent_account_slot_with_options(
+                .try_store(move |s| -> anyhow::Result<_> {
+                    let mut updated = s.update_agent_account_slot_with_options(
                         &aid_upd,
                         &to_slot_owned,
                         next_gen,
                         clear_persistence_ref,
                         true,
                         false,
-                    )
+                    )?;
+                    if let Some(unpinned) = s.set_agent_account_slot_pinned(&aid_upd, false)? {
+                        updated = Some(unpinned);
+                    }
+                    Ok(updated)
                 })
                 .await
             {
@@ -4662,6 +4745,7 @@ impl AgentOrchestrator {
                             Some(target_owned.clone()),
                             false,
                             true,
+                            Some(false),
                         )
                         .await;
                     orch.slots.with_existing_state_mut(&aid, |st| {
@@ -4677,6 +4761,117 @@ impl AgentOrchestrator {
                     }
                 }
             });
+        }
+    }
+
+    /// Stop live runtimes bound to a deleted isolated account slot and reassign all affected
+    /// agents in SQLite onto `fallback_slot_id` (or clear the label when `None`).
+    pub async fn cleanup_agents_for_deleted_slot(
+        self: &Arc<Self>,
+        provider: ProviderKind,
+        deleted_slot_id: &str,
+        fallback_slot_id: Option<String>,
+    ) {
+        let deleted = deleted_slot_id.trim();
+        if deleted.is_empty() || deleted == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID {
+            return;
+        }
+        let all_agents = self
+            .try_store(|s| s.list_agents_filtered(None, true, true, None))
+            .await
+            .unwrap_or_default();
+        let live_ids: std::collections::HashSet<String> =
+            self.live_agents.read().await.keys().cloned().collect();
+
+        for ag in &all_agents {
+            if ag.provider != provider {
+                continue;
+            }
+            let started_slot = self
+                .slots
+                .with_existing_state(&ag.agent_id, |st| st.started_account_slot_id.clone())
+                .flatten();
+            self.slots.with_existing_state_mut(&ag.agent_id, |st| {
+                if st.pending_account_slot_switch.as_deref() == Some(deleted) {
+                    st.pending_account_slot_switch = None;
+                }
+            });
+            let is_candidate = live_ids.contains(&ag.agent_id)
+                || started_slot.as_deref() == Some(deleted)
+                || ag.account_slot_id() == Some(deleted);
+            if !is_candidate {
+                continue;
+            }
+            let lock = {
+                let slot = self.slots.get_or_create(&ag.agent_id);
+                Arc::clone(&slot.account_switch_lock)
+            };
+            let _guard = lock.lock().await;
+            let is_live_now = self.live_agents.read().await.contains_key(&ag.agent_id);
+            let started_now = self
+                .slots
+                .with_existing_state(&ag.agent_id, |st| st.started_account_slot_id.clone())
+                .flatten();
+            let aid_check = ag.agent_id.clone();
+            let fresh_slot = self
+                .try_store(move |s| s.get_agent(&aid_check))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|a| a.account_slot_id().map(ToOwned::to_owned));
+            let runs_on_deleted = is_live_now
+                && (started_now.as_deref() == Some(deleted)
+                    || (started_now.is_none() && fresh_slot.as_deref() == Some(deleted)));
+            if runs_on_deleted {
+                let _ = self.stop_and_wait_driver(&ag.agent_id).await;
+                self.slots.with_existing_state_mut(&ag.agent_id, |st| {
+                    st.started_account_slot_id = None;
+                    if st.pending_account_slot_switch.as_deref() == Some(deleted) {
+                        st.pending_account_slot_switch = None;
+                    }
+                });
+            }
+            if runs_on_deleted || fresh_slot.as_deref() == Some(deleted) {
+                let aid_upd = ag.agent_id.clone();
+                let deleted_one = deleted.to_string();
+                let fallback_one = fallback_slot_id.clone();
+                if let Ok(Some(updated)) = self
+                    .try_store(move |s| {
+                        s.reassign_single_agent_for_deleted_slot(
+                            &aid_upd,
+                            &deleted_one,
+                            fallback_one.as_deref(),
+                            runs_on_deleted,
+                            runs_on_deleted,
+                        )
+                    })
+                    .await
+                {
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::AgentUpdated(updated));
+                }
+            }
+        }
+
+        let deleted_owned = deleted.to_string();
+        let fallback_owned = fallback_slot_id;
+        if let Ok(updated_agents) = self
+            .try_store(move |s| {
+                s.reassign_deleted_account_slot(
+                    provider,
+                    &deleted_owned,
+                    fallback_owned.as_deref(),
+                    true,
+                )
+            })
+            .await
+        {
+            for updated in updated_agents {
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(updated));
+            }
         }
     }
 

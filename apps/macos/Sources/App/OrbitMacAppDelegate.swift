@@ -150,6 +150,18 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
         activeWorkspaceController?.toggleInspector()
     }
 
+    @objc func openTerminalTabAction(_ sender: Any?) {
+        appStore.openInspectorTab(.terminal, title: OrbitL10n.tr("Terminal"))
+    }
+
+    @objc func reopenClosedSidePanelTabAction(_ sender: Any?) {
+        if appStore.sidePanel.reopenLastClosedTab() != nil {
+            if !appStore.sidePanel.isOpen, let scope = appStore.activeScope {
+                appStore.sidePanel.setOpen(true, in: scope)
+            }
+        }
+    }
+
     @objc func focusStageFindAction(_ sender: Any?) {
         activeWorkspaceController?.performStageFind()
     }

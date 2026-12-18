@@ -286,3 +286,67 @@ fn desktop_json_dto_contract_roundtrip_and_invalid_json_guards() {
         "expected SandboxPolicy error detail, got: {detail}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn open_term_relay_enforces_handshake_unlinks_socket_and_closes_cleanly() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+
+    use orbit_client_core::term_relay::{
+        HANDSHAKE_ACK, TAG_DETACH, decode_secret_b64, encode_handshake,
+        validate_socket_before_connect,
+    };
+
+    let core = OrbitMobileCore::open_in_memory().expect("in-memory");
+    let bridge = core.desktop_bridge();
+    let session = bridge
+        .open_term_relay("host-a".into(), "term-relay-e2e".into(), Some(2))
+        .expect("open_term_relay");
+
+    // Redacted Debug must never expose the auth token.
+    let dbg = format!("{session:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains(&session.auth_token_b64));
+
+    let sock_path = Path::new(&session.socket_path);
+    assert!(sock_path.exists());
+    assert!(validate_socket_before_connect(sock_path).is_ok());
+
+    // Wrong token must be rejected without closing the listener for the legitimate peer.
+    let mut bad = UnixStream::connect(sock_path).expect("connect bad");
+    bad.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    let bad_frame = encode_handshake(&[0xAAu8; 32]);
+    bad.write_all(&bad_frame).expect("write bad");
+    bad.flush().ok();
+    let mut bad_ack = [0u8; 2];
+    assert!(bad.read_exact(&mut bad_ack).is_err());
+
+    // Legitimate peer completes handshake and gets `OK`, after which socket is unlinked.
+    let secret = decode_secret_b64(&session.auth_token_b64).expect("decode secret");
+    let mut good = UnixStream::connect(sock_path).expect("connect good");
+    good.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    good.write_all(&encode_handshake(&secret))
+        .expect("write good");
+    good.flush().expect("flush good");
+    let mut ack = [0u8; 2];
+    good.read_exact(&mut ack).expect("read ack");
+    assert_eq!(&ack, HANDSHAKE_ACK);
+
+    // Wait briefly for server task to unlink the single-use socket.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while sock_path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !sock_path.exists(),
+        "single-use term-relay socket should be unlinked immediately after authorized peer connects"
+    );
+
+    // Send graceful TAG_DETACH frame and close relay handle cleanly.
+    let detach_frame = [TAG_DETACH, 0, 0, 0, 0];
+    let _ = good.write_all(&detach_frame);
+    let _ = good.flush();
+    bridge.close_term_relay(session.relay_id);
+}

@@ -1253,9 +1253,24 @@ public protocol OrbitDesktopCoreProtocol: AnyObject, Sendable {
     func upsertProjectMemoryJson(reqJson: String) throws  -> String
     
     /**
+     * Tear down a previously opened `term-relay` bridge (cancels pump, unsubscribes stream, and
+     * unlinks its Unix socket without terminating the detached `orbit shim`).
+     */
+    func closeTermRelay(relayId: String) 
+    
+    /**
      * Ensure `(host_id, terminal_id)` is attached to a wire slot and return its slot number.
      */
     func ensureTerminalSlot(hostId: String, terminalId: String) throws  -> UInt8
+    
+    /**
+     * Open a local `0700`/`0600` Unix-socket PTY relay bridge for native `libghostty` surfaces
+     * (`apple-native-client-rfc.md` §5.3 Option A).
+     *
+     * Pass the returned `socket_path` and `auth_token_b64` to `orbit term-relay` strictly via
+     * `ORBIT_TERM_RELAY_SOCK` and `ORBIT_TERM_RELAY_TOKEN` environment variables (never `argv`).
+     */
+    func openTermRelay(hostId: String, terminalId: String, slotFallback: UInt8?) throws  -> FfiTermRelaySession
     
     /**
      * Open a pull-based raw binary PTY stream for `(host_id, terminal_id)` with optional fallback
@@ -2291,6 +2306,19 @@ open func upsertProjectMemoryJson(reqJson: String)throws  -> String  {
 }
     
     /**
+     * Tear down a previously opened `term-relay` bridge (cancels pump, unsubscribes stream, and
+     * unlinks its Unix socket without terminating the detached `orbit shim`).
+     */
+open func closeTermRelay(relayId: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_close_term_relay(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(relayId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Ensure `(host_id, terminal_id)` is attached to a wire slot and return its slot number.
      */
 open func ensureTerminalSlot(hostId: String, terminalId: String)throws  -> UInt8  {
@@ -2300,6 +2328,25 @@ open func ensureTerminalSlot(hostId: String, terminalId: String)throws  -> UInt8
             self.uniffiCloneHandle(),
         FfiConverterString.lower(hostId),
         FfiConverterString.lower(terminalId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Open a local `0700`/`0600` Unix-socket PTY relay bridge for native `libghostty` surfaces
+     * (`apple-native-client-rfc.md` §5.3 Option A).
+     *
+     * Pass the returned `socket_path` and `auth_token_b64` to `orbit term-relay` strictly via
+     * `ORBIT_TERM_RELAY_SOCK` and `ORBIT_TERM_RELAY_TOKEN` environment variables (never `argv`).
+     */
+open func openTermRelay(hostId: String, terminalId: String, slotFallback: UInt8?)throws  -> FfiTermRelaySession  {
+    return try  FfiConverterTypeFfiTermRelaySession_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_open_term_relay(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(terminalId),
+        FfiConverterOptionUInt8.lower(slotFallback),uniffiCallStatus
     )
 })
 }
@@ -20143,6 +20190,75 @@ public func FfiConverterTypeFfiTableRow_lift(_ buf: RustBuffer) throws -> FfiTab
 #endif
 public func FfiConverterTypeFfiTableRow_lower(_ value: FfiTableRow) -> RustBuffer {
     return FfiConverterTypeFfiTableRow.lower(value)
+}
+
+
+/**
+ * Connection descriptor returned by [`crate::desktop::OrbitDesktopCore::open_term_relay`].
+ *
+ * Security invariant (Invariant #4): `socket_path` and `auth_token_b64` MUST be passed to
+ * `orbit term-relay` strictly via environment variables (`ORBIT_TERM_RELAY_SOCK` /
+ * `ORBIT_TERM_RELAY_TOKEN`), NEVER interpolated into command strings or `argv`.
+ */
+public struct FfiTermRelaySession: Equatable, Hashable {
+    public var relayId: String
+    public var socketPath: String
+    public var authTokenB64: String
+    public var orbitCliPath: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(relayId: String, socketPath: String, authTokenB64: String, orbitCliPath: String) {
+        self.relayId = relayId
+        self.socketPath = socketPath
+        self.authTokenB64 = authTokenB64
+        self.orbitCliPath = orbitCliPath
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTermRelaySession: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTermRelaySession: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTermRelaySession {
+        return
+            try FfiTermRelaySession(
+                relayId: FfiConverterString.read(from: &buf), 
+                socketPath: FfiConverterString.read(from: &buf), 
+                authTokenB64: FfiConverterString.read(from: &buf), 
+                orbitCliPath: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTermRelaySession, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.relayId, into: &buf)
+        FfiConverterString.write(value.socketPath, into: &buf)
+        FfiConverterString.write(value.authTokenB64, into: &buf)
+        FfiConverterString.write(value.orbitCliPath, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTermRelaySession_lift(_ buf: RustBuffer) throws -> FfiTermRelaySession {
+    return try FfiConverterTypeFfiTermRelaySession.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTermRelaySession_lower(_ value: FfiTermRelaySession) -> RustBuffer {
+    return FfiConverterTypeFfiTermRelaySession.lower(value)
 }
 
 
@@ -41818,7 +41934,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_upsert_project_memory_json() != 62776) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_close_term_relay() != 11425) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_ensure_terminal_slot() != 11596) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_open_term_relay() != 43439) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_open_terminal_byte_stream() != 61358) {

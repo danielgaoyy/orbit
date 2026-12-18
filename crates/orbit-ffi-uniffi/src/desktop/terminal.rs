@@ -15,7 +15,9 @@ use orbit_client_core::app_core::{OrbitAppCore, TerminalBinaryReceiver};
 
 use crate::FfiOrbitError;
 use crate::conversions::ffi_err;
-use crate::desktop::{FfiTerminalByteChunk, OrbitDesktopCore};
+use crate::desktop::{
+    FfiTermRelaySession, FfiTerminalByteChunk, OrbitDesktopCore, require_desktop_platform,
+};
 
 /// Pull-based raw binary PTY stream bound to a single `(host_id, terminal_id / slot)` surface.
 ///
@@ -259,4 +261,106 @@ impl OrbitDesktopCore {
             .resize_terminal_slot(host, slot, cols.clamp(20, 500), rows.clamp(4, 200));
         Ok(())
     }
+
+    /// Open a local `0700`/`0600` Unix-socket PTY relay bridge for native `libghostty` surfaces
+    /// (`apple-native-client-rfc.md` §5.3 Option A).
+    ///
+    /// Pass the returned `socket_path` and `auth_token_b64` to `orbit term-relay` strictly via
+    /// `ORBIT_TERM_RELAY_SOCK` and `ORBIT_TERM_RELAY_TOKEN` environment variables (never `argv`).
+    pub fn open_term_relay(
+        &self,
+        host_id: String,
+        terminal_id: String,
+        slot_fallback: Option<u8>,
+    ) -> Result<FfiTermRelaySession, FfiOrbitError> {
+        require_desktop_platform("open_term_relay")?;
+        #[cfg(unix)]
+        {
+            const MAX_ACTIVE_TERM_RELAYS: usize = 64;
+            {
+                let mut guard = self
+                    .term_relays
+                    .lock()
+                    .map_err(|_| ffi_err("term_relays lock poisoned"))?;
+                guard.retain(|_, h| !h.is_finished());
+                if guard.len() >= MAX_ACTIVE_TERM_RELAYS {
+                    return Err(ffi_err(
+                        "MAX_TERM_RELAYS: too many active terminal relay bridges (limit 64)",
+                    ));
+                }
+            }
+            let run_dir = resolve_term_relay_run_dir();
+            let handle = orbit_client_core::term_relay::TermRelayHandle::spawn(
+                Arc::clone(&self.inner),
+                &run_dir,
+                host_id,
+                terminal_id,
+                slot_fallback,
+            )
+            .map_err(ffi_err)?;
+
+            let session = FfiTermRelaySession {
+                relay_id: handle.relay_id().to_string(),
+                socket_path: handle.socket_path().to_string_lossy().into_owned(),
+                auth_token_b64: handle.auth_token_b64().to_string(),
+                orbit_cli_path: resolve_term_relay_cli_path(),
+            };
+
+            let mut guard = self
+                .term_relays
+                .lock()
+                .map_err(|_| ffi_err("term_relays lock poisoned"))?;
+            guard.retain(|_, h| !h.is_finished());
+            if guard.len() >= MAX_ACTIVE_TERM_RELAYS {
+                return Err(ffi_err(
+                    "MAX_TERM_RELAYS: too many active terminal relay bridges (limit 64)",
+                ));
+            }
+            guard.insert(session.relay_id.clone(), handle);
+            Ok(session)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (host_id, terminal_id, slot_fallback);
+            Err(ffi_err(
+                "UNSUPPORTED_PLATFORM: `open_term_relay` requires Unix domain sockets",
+            ))
+        }
+    }
+
+    /// Tear down a previously opened `term-relay` bridge (cancels pump, unsubscribes stream, and
+    /// unlinks its Unix socket without terminating the detached `orbit shim`).
+    pub fn close_term_relay(&self, relay_id: String) {
+        #[cfg(unix)]
+        if let Ok(mut guard) = self.term_relays.lock() {
+            guard.remove(relay_id.trim());
+        }
+        #[cfg(not(unix))]
+        let _ = relay_id;
+    }
+}
+
+#[cfg(unix)]
+fn resolve_term_relay_run_dir() -> std::path::PathBuf {
+    if let Some(custom) = std::env::var_os("ORBIT_HOME").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(custom).join("run");
+    }
+    if let Some(home) = orbit_client_core::desktop_ops::resolve_user_home() {
+        return home.join(".orbit").join("run");
+    }
+    std::env::temp_dir().join("orbit-trun")
+}
+
+#[cfg(unix)]
+fn resolve_term_relay_cli_path() -> String {
+    if let Some(bundled) = orbit_client_core::local_daemon::bundled_orbit_sidecar_path() {
+        return bundled.to_string_lossy().into_owned();
+    }
+    if let Some(home) = orbit_client_core::desktop_ops::resolve_user_home() {
+        let local_bin = home.join(".local/bin/orbit");
+        if local_bin.is_file() {
+            return local_bin.to_string_lossy().into_owned();
+        }
+    }
+    "orbit".to_string()
 }

@@ -45,7 +45,17 @@ public final class OrbitMacAppStore {
     public private(set) var masterKeySource: OrbitKeychain.MasterKeySource?
     public private(set) var isUsingIsolatedDevDatabase: Bool = false
     public private(set) var isDraftNewSession: Bool = false
-    public private(set) var activeGitReview: FfiGitReview?
+    public internal(set) var activeGitReview: FfiGitReview?
+    public var activeGitStashes: [GitStashEntry] = []
+    public var activeGitConflicts: [GitConflictFile] = []
+    public var activeTerminalId: String?
+    public var activeWorkspaceBoard: FfiWorkspaceBoardSnapshot?
+    public var activeWorkspaceScripts: [FfiWorkspaceScriptInfo] = []
+    public var activeArtifacts: [FfiArtifactSummary] = []
+    public var activeArtifactDetail: FfiArtifactDetail?
+    public var sideQuestionMessages: [OrbitSideQuestionMessage] = []
+    public var isSideQuestionStreaming: Bool = false
+    public var activeSideQuestionRequestId: String?
     public private(set) var activeWorkspaceFiles: [String] = []
     public private(set) var slashCommands: [FfiSlashCommand] = []
     public private(set) var activeFilePreview: FfiWorkspaceFile?
@@ -63,7 +73,7 @@ public final class OrbitMacAppStore {
     public var draftCwd: String = "~"
 
     @ObservationIgnored
-    private var session: OrbitDesktopCoreSession?
+    var session: OrbitDesktopCoreSession?
     @ObservationIgnored
     private var eventBridge: OrbitCoreEventBridge?
     @ObservationIgnored
@@ -259,6 +269,7 @@ public final class OrbitMacAppStore {
         toastClearTask = nil
         eventBridge?.stop()
         eventBridge = nil
+        OrbitTerminalSurfaceRegistry.shared.closeAll()
         sidePanel.persist()
         session = nil
     }

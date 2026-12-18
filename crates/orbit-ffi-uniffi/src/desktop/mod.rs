@@ -35,6 +35,10 @@ pub use records::*;
 #[derive(uniffi::Object)]
 pub struct OrbitDesktopCore {
     pub(crate) inner: Arc<OrbitAppCore>,
+    #[cfg(unix)]
+    pub(crate) term_relays: std::sync::Mutex<
+        std::collections::HashMap<String, orbit_client_core::term_relay::TermRelayHandle>,
+    >,
 }
 
 impl OrbitDesktopCore {
@@ -136,6 +140,8 @@ impl OrbitMobileCore {
     pub fn desktop_bridge(&self) -> Arc<OrbitDesktopCore> {
         Arc::new(OrbitDesktopCore {
             inner: Arc::clone(&self.inner),
+            #[cfg(unix)]
+            term_relays: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 }

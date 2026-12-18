@@ -30,6 +30,8 @@ pub mod render;
 pub mod sidebar;
 pub mod stage;
 pub mod subagents;
+#[cfg(all(unix, feature = "native"))]
+pub mod term_relay;
 
 pub mod viewmodel;
 pub use viewmodel::{HostConnectionState, HostRouteMode, SavedHostProfile};

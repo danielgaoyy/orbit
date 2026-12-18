@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - On-Demand Per-Session Right Inspector (`OrbitSidePanelScopeStore` SSOT)
+// MARK: - Full Multi-Tab Right Side Panel Workbench (`docs/design/side-panel.md` 100% Parity)
 
 struct OrbitMacInspectorView: View {
     @Bindable var store: OrbitMacAppStore
@@ -10,51 +10,146 @@ struct OrbitMacInspectorView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var fileFilter: String = ""
 
-    private let quickTabs: [(kind: OrbitSidePanelTabKind, title: String, icon: String)] = [
+    private let catalogTabs: [(kind: OrbitSidePanelTabKind, title: String, icon: String)] = [
         (.overview, "Overview", "list.bullet.rectangle"),
         (.review, "Review", "arrow.left.arrow.right"),
         (.files, "Files", "folder"),
+        (.terminal, "Terminal", "terminal"),
+        (.sideQuestion, "/btw", "bubble.left.and.text.bubble.right"),
+        (.board, "Board", "rectangle.3.group"),
+        (.scripts, "Scripts", "play.square.stack"),
+        (.artifacts, "Artifacts", "sparkles.rectangle.stack"),
+        (.browser, "Browser", "globe"),
     ]
 
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
-        let activeKind = store.sidePanel.activeTab?.kind ?? .overview
+        let openTabs = store.sidePanel.tabs
+        let activeTab = store.sidePanel.activeTab
+        let secondaryTab = store.sidePanel.splitSecondaryTab
 
         VStack(spacing: 0) {
-            // Crisp Inspector Tab Strip
+            // Multi-Tab Strip (`OrbitSidePanelScopeStore` SSOT — zero flash across session switches!)
             HStack(spacing: 4) {
-                ForEach(quickTabs, id: \.kind) { tab in
-                    let isSelected = activeKind == tab.kind
-                    Button {
-                        store.openInspectorTab(tab.kind, title: OrbitL10n.tr(tab.title))
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: tab.icon)
-                                .font(.system(size: 11, weight: .medium))
-                            Text(OrbitL10n.tr(tab.title))
-                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        if openTabs.isEmpty {
+                            ForEach(catalogTabs.prefix(4), id: \.kind) { quick in
+                                Button {
+                                    store.openInspectorTab(quick.kind, title: OrbitL10n.tr(quick.title))
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: quick.icon)
+                                            .font(.system(size: 10.5, weight: .medium))
+                                        Text(OrbitL10n.tr(quick.title))
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    .foregroundStyle(palette.fgMuted)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 25)
+                                    .background(palette.subtleFill.opacity(0.6), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        } else {
+                            ForEach(openTabs) { tab in
+                                let isSelected = activeTab?.id == tab.id
+                                let isSplit = secondaryTab?.id == tab.id
+                                HStack(spacing: 4) {
+                                    Button {
+                                        store.sidePanel.selectTab(id: tab.id)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: iconName(for: tab.kind))
+                                                .font(.system(size: 10.5, weight: .medium))
+                                            Text(tab.title)
+                                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                                .lineLimit(1)
+                                            if isSplit {
+                                                Image(systemName: "rectangle.split.1x2")
+                                                    .font(.system(size: 9))
+                                                    .foregroundStyle(palette.accentSky)
+                                            }
+                                        }
+                                        .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        closeWorkbenchTab(tab)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 8.5, weight: .bold))
+                                            .foregroundStyle(palette.fgFaint)
+                                            .frame(width: 14, height: 14)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.leading, 8)
+                                .padding(.trailing, 5)
+                                .frame(height: 25)
+                                .background(
+                                    isSelected ? palette.activeRowFill : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .contextMenu {
+                                    if openTabs.count > 1 && !isSelected {
+                                        Button(isSplit ? OrbitL10n.tr("Unsplit Tab") : OrbitL10n.tr("Open in Split Below")) {
+                                            store.sidePanel.setSplitSecondaryTab(id: isSplit ? nil : tab.id)
+                                        }
+                                    }
+                                    Button(OrbitL10n.tr("Close Tab")) {
+                                        closeWorkbenchTab(tab)
+                                    }
+                                }
+                            }
                         }
-                        .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
-                        .padding(.horizontal, 9)
-                        .frame(height: 26)
-                        .background(
-                            isSelected ? palette.activeRowFill : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
                     }
-                    .buttonStyle(.plain)
                 }
 
                 Spacer(minLength: 4)
+
+                // Add Tab Menu (`⌘T` / full 9 workbench surfaces + Reopen Closed `⌘⇧T`)
+                Menu {
+                    ForEach(catalogTabs, id: \.kind) { entry in
+                        Button {
+                            store.openInspectorTab(entry.kind, title: OrbitL10n.tr(entry.title))
+                        } label: {
+                            Label(OrbitL10n.tr(entry.title), systemImage: entry.icon)
+                        }
+                    }
+                    Divider()
+                    Button {
+                        _ = store.sidePanel.reopenLastClosedTab()
+                    } label: {
+                        Label(OrbitL10n.tr("Reopen Closed Tab (⌘⇧T)"), systemImage: "arrow.uturn.backward")
+                    }
+                    if secondaryTab != nil {
+                        Button {
+                            store.sidePanel.setSplitSecondaryTab(id: nil)
+                        } label: {
+                            Label(OrbitL10n.tr("Close Split Pane"), systemImage: "rectangle")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 22, height: 22)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(OrbitL10n.tr("Open Workbench Tab"))
 
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(palette.fgMuted)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
-                .help(OrbitL10n.tr("Close Inspector (⌘\\)"))
+                .help(OrbitL10n.tr("Close Side Panel (⌘\\)"))
             }
             .padding(.horizontal, 10)
             .frame(height: 38)
@@ -62,21 +157,55 @@ struct OrbitMacInspectorView: View {
 
             OrbitMacHairline()
 
-            Group {
-                switch activeKind {
-                case .review:
-                    reviewPane(palette: palette)
-                case .files, .fileViewer:
-                    filesPane(palette: palette)
-                default:
-                    overviewPane(palette: palette)
+            if let secondaryTab, secondaryTab.id != activeTab?.id {
+                VStack(spacing: 0) {
+                    tabContent(for: activeTab, palette: palette)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    OrbitMacHairline()
+                    tabContent(for: secondaryTab, palette: palette)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                .background(palette.drawer)
+            } else {
+                tabContent(for: activeTab, palette: palette)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.drawer)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(palette.drawer)
         }
         .environment(\.orbitPalette, palette)
         .environment(\.orbitDensity, preferences.density)
+    }
+
+    @ViewBuilder
+    private func tabContent(for tab: OrbitSidePanelTab?, palette: OrbitPalette) -> some View {
+        switch tab?.kind ?? .overview {
+        case .overview:
+            overviewPane(palette: palette)
+        case .review:
+            OrbitMacReviewWorkbenchView(store: store, preferences: preferences, initialSelectedPath: tab?.targetId)
+        case .files:
+            filesExplorerPane(palette: palette)
+        case .fileViewer:
+            if let path = tab?.targetId, !path.isEmpty {
+                OrbitMacCodeEditorView(store: store, preferences: preferences, path: path)
+            } else {
+                filesExplorerPane(palette: palette)
+            }
+        case .terminal:
+            OrbitMacTerminalWorkbenchView(store: store, preferences: preferences, terminalId: tab?.targetId)
+        case .subagent, .peerSplit:
+            OrbitMacSubagentWorkbenchView(store: store, preferences: preferences, targetAgentId: tab?.targetId)
+        case .sideQuestion:
+            OrbitMacSideQuestionWorkbenchView(store: store, preferences: preferences)
+        case .board:
+            OrbitMacWorkspaceBoardWorkbenchView(store: store, preferences: preferences)
+        case .scripts:
+            OrbitMacScriptsWorkbenchView(store: store, preferences: preferences)
+        case .artifacts:
+            OrbitMacArtifactsWorkbenchView(store: store, preferences: preferences)
+        case .browser:
+            OrbitMacBrowserWorkbenchView(store: store, preferences: preferences)
+        }
     }
 
     @ViewBuilder
@@ -109,6 +238,16 @@ struct OrbitMacInspectorView: View {
                         .padding(16)
                 }
 
+                // Quick Workbench Launchpad Grid
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                    quickCard(title: "Terminal", icon: "terminal", kind: .terminal, palette: palette)
+                    quickCard(title: "Review", icon: "arrow.left.arrow.right", kind: .review, palette: palette)
+                    quickCard(title: "/btw", icon: "bubble.left.and.text.bubble.right", kind: .sideQuestion, palette: palette)
+                    quickCard(title: "Board", icon: "rectangle.3.group", kind: .board, palette: palette)
+                    quickCard(title: "Scripts", icon: "play.square.stack", kind: .scripts, palette: palette)
+                    quickCard(title: "Artifacts", icon: "sparkles.rectangle.stack", kind: .artifacts, palette: palette)
+                }
+
                 if let diffs = store.activeStageStore?.stage?.sessionTurnDiffs, !diffs.isEmpty {
                     Text(OrbitL10n.tr("Modified Files"))
                         .font(.system(size: 11, weight: .semibold))
@@ -116,7 +255,7 @@ struct OrbitMacInspectorView: View {
                     VStack(spacing: 4) {
                         ForEach(diffs, id: \.path) { file in
                             Button {
-                                store.openInspectorTab(.review, targetId: file.path)
+                                store.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: file.path)
                             } label: {
                                 HStack(spacing: 6) {
                                     Text(OrbitPathLogic.basename(file.path))
@@ -144,79 +283,31 @@ struct OrbitMacInspectorView: View {
         }
     }
 
-    @ViewBuilder
-    private func reviewPane(palette: OrbitPalette) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(store.activeGitReview?.branch ?? OrbitL10n.tr("Git Review"))
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.fgPrimary)
-                    Spacer()
-                    OrbitMacPillButton(title: OrbitL10n.tr("Refresh"), systemImage: "arrow.clockwise") {
-                        Task { @MainActor in await store.refreshActiveInspectorContent() }
-                    }
-                }
-
-                if let review = store.activeGitReview, !review.diffFiles.isEmpty {
-                    ForEach(review.diffFiles, id: \.path) { file in
-                        OrbitMacSurfaceCard(cornerRadius: 9, fill: palette.code) {
-                            VStack(alignment: .leading, spacing: 0) {
-                                HStack(spacing: 6) {
-                                    Text(file.path)
-                                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(palette.fgPrimary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text("+\(file.additions)")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(palette.added)
-                                    Text("-\(file.deletions)")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(palette.removed)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-
-                                OrbitMacHairline()
-
-                                VStack(alignment: .leading, spacing: 1) {
-                                    ForEach(Array(file.lines.prefix(60).enumerated()), id: \.offset) { _, line in
-                                        HStack(spacing: 6) {
-                                            Text(linePrefix(line.kind))
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(lineColor(line.kind, palette: palette))
-                                            Text(line.content)
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(lineColor(line.kind, palette: palette))
-                                                .lineLimit(1)
-                                            Spacer(minLength: 0)
-                                        }
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 1)
-                                        .background(lineBackground(line.kind, palette: palette))
-                                    }
-                                }
-                                .padding(.vertical, 4)
-                            }
-                        }
-                    }
-                } else {
-                    Text(OrbitL10n.tr("Working tree clean"))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.top, 16)
-                }
+    private func quickCard(title: String, icon: String, kind: OrbitSidePanelTabKind, palette: OrbitPalette) -> some View {
+        Button {
+            store.openInspectorTab(kind, title: OrbitL10n.tr(title))
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.accentSky)
+                Text(OrbitL10n.tr(title))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.fgPrimary)
+                Spacer()
             }
-            .padding(12)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
-    private func filesPane(palette: OrbitPalette) -> some View {
+    private func filesExplorerPane(palette: OrbitPalette) -> some View {
         let filtered = fileFilter.isEmpty
-            ? Array(store.activeWorkspaceFiles.prefix(200))
-            : store.activeWorkspaceFiles.filter { $0.localizedCaseInsensitiveContains(fileFilter) }.prefix(200).map { $0 }
+            ? Array(store.activeWorkspaceFiles.prefix(250))
+            : store.activeWorkspaceFiles.filter { $0.localizedCaseInsensitiveContains(fileFilter) }.prefix(250).map { $0 }
 
         VStack(spacing: 0) {
             HStack(spacing: 6) {
@@ -231,62 +322,58 @@ struct OrbitMacInspectorView: View {
             .frame(height: 32)
             OrbitMacHairline()
 
-            if let preview = store.activeFilePreview, let path = store.activeFilePreviewPath {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(filtered, id: \.self) { path in
                         Button {
-                            store.clearFilePreview()
+                            store.openInspectorTab(.fileViewer, title: OrbitPathLogic.basename(path), targetId: path)
                         } label: {
-                            Label(OrbitL10n.tr("Files"), systemImage: "chevron.left")
-                                .font(.system(size: 11.5, weight: .medium))
+                            HStack(spacing: 6) {
+                                Image(systemName: "doc.text")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.fgMuted)
+                                Text(path)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(palette.fgSecondary)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        Text(OrbitPathLogic.basename(path))
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
-                        Spacer()
                     }
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    OrbitMacHairline()
-
-                    ScrollView([.vertical, .horizontal]) {
-                        Text(preview.content)
-                            .font(preferences.density.scaledCodeFont)
-                            .foregroundStyle(palette.fgPrimary)
-                            .textSelection(.enabled)
-                            .padding(12)
-                    }
-                    .background(palette.code)
                 }
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(filtered, id: \.self) { path in
-                            Button {
-                                Task { @MainActor in await store.loadFilePreview(path: path) }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "doc.text")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(palette.fgMuted)
-                                    Text(path)
-                                        .font(.system(size: 12, design: .monospaced))
-                                        .foregroundStyle(palette.fgSecondary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 10)
-                                .frame(height: 26)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 6)
-                }
+                .padding(.vertical, 6)
             }
+        }
+    }
+
+    private func closeWorkbenchTab(_ tab: OrbitSidePanelTab) {
+        if tab.kind == .terminal,
+           let hostId = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId {
+            let resolvedTermId = (tab.targetId?.isEmpty == false ? tab.targetId : nil)
+                ?? store.activeTerminalId
+                ?? "slot-1"
+            OrbitTerminalSurfaceRegistry.shared.closeSurface(hostId: hostId, terminalId: resolvedTermId)
+        }
+        store.sidePanel.closeTab(id: tab.id)
+    }
+
+    private func iconName(for kind: OrbitSidePanelTabKind) -> String {
+        switch kind {
+        case .overview: return "list.bullet.rectangle"
+        case .review: return "arrow.left.arrow.right"
+        case .files: return "folder"
+        case .fileViewer: return "doc.text"
+        case .terminal: return "terminal"
+        case .subagent, .peerSplit: return "person.2.wave.2"
+        case .sideQuestion: return "bubble.left.and.text.bubble.right"
+        case .board: return "rectangle.3.group"
+        case .scripts: return "play.square.stack"
+        case .artifacts: return "sparkles.rectangle.stack"
+        case .browser: return "globe"
         }
     }
 
@@ -301,32 +388,6 @@ struct OrbitMacInspectorView: View {
                 .font(.system(size: 11.5, weight: .medium, design: monospaced ? .monospaced : .default))
                 .foregroundStyle(palette.fgPrimary)
                 .lineLimit(1)
-        }
-    }
-
-    private func linePrefix(_ kind: FfiDiffLineKind) -> String {
-        switch kind {
-        case .added: return "+"
-        case .removed: return "-"
-        case .hunkHeader: return "@@"
-        default: return " "
-        }
-    }
-
-    private func lineColor(_ kind: FfiDiffLineKind, palette: OrbitPalette) -> Color {
-        switch kind {
-        case .added: return palette.added
-        case .removed: return palette.removed
-        case .hunkHeader: return palette.accentSky
-        default: return palette.fgSecondary
-        }
-    }
-
-    private func lineBackground(_ kind: FfiDiffLineKind, palette: OrbitPalette) -> Color {
-        switch kind {
-        case .added: return palette.added.opacity(0.10)
-        case .removed: return palette.removed.opacity(0.10)
-        default: return Color.clear
         }
     }
 }

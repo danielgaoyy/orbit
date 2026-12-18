@@ -130,6 +130,22 @@ enum OrbitMacMainMenu {
         toggleInspector.target = delegate
         viewMenu.addItem(toggleInspector)
 
+        let openTerminalTab = NSMenuItem(
+            title: OrbitL10n.tr("New Terminal Tab"),
+            action: #selector(OrbitMacAppDelegate.openTerminalTabAction(_:)),
+            keyEquivalent: "t"
+        )
+        openTerminalTab.target = delegate
+        viewMenu.addItem(openTerminalTab)
+
+        let reopenTab = NSMenuItem(
+            title: OrbitL10n.tr("Reopen Closed Tab"),
+            action: #selector(OrbitMacAppDelegate.reopenClosedSidePanelTabAction(_:)),
+            keyEquivalent: "T"
+        )
+        reopenTab.target = delegate
+        viewMenu.addItem(reopenTab)
+
         viewMenu.addItem(.separator())
 
         let refreshItem = NSMenuItem(

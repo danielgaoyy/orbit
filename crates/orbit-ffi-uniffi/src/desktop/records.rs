@@ -157,3 +157,27 @@ pub struct FfiSshDaemonUpgradeResult {
     pub summary: String,
     pub upgraded_version: Option<String>,
 }
+
+/// Connection descriptor returned by [`crate::desktop::OrbitDesktopCore::open_term_relay`].
+///
+/// Security invariant (Invariant #4): `socket_path` and `auth_token_b64` MUST be passed to
+/// `orbit term-relay` strictly via environment variables (`ORBIT_TERM_RELAY_SOCK` /
+/// `ORBIT_TERM_RELAY_TOKEN`), NEVER interpolated into command strings or `argv`.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTermRelaySession {
+    pub relay_id: String,
+    pub socket_path: String,
+    pub auth_token_b64: String,
+    pub orbit_cli_path: String,
+}
+
+impl std::fmt::Debug for FfiTermRelaySession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiTermRelaySession")
+            .field("relay_id", &self.relay_id)
+            .field("socket_path", &self.socket_path)
+            .field("auth_token_b64", &"<redacted>")
+            .field("orbit_cli_path", &self.orbit_cli_path)
+            .finish()
+    }
+}

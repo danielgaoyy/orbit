@@ -915,6 +915,11 @@ impl OrbitAppCore {
         self.configured_worker_threads
     }
 
+    #[cfg(unix)]
+    pub(crate) fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime.clone()
+    }
+
     pub fn open_in_memory() -> Result<Arc<Self>, ClientCoreError> {
         Self::open_in_memory_with_discovery(false)
     }

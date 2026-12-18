@@ -302,4 +302,66 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertTrue(updater.feedURLString.contains("appcast.xml"))
         XCTAssertTrue(updater.canCheckForUpdates)
     }
+
+    func testSideBySideDiffBuilderPairsRemovedAndAddedBlocksCleanly() {
+        let lines: [FfiDiffLine] = [
+            FfiDiffLine(kind: .hunkHeader, oldLine: nil, newLine: nil, content: "@@ -1,3 +1,4 @@"),
+            FfiDiffLine(kind: .context, oldLine: 1, newLine: 1, content: "let a = 1"),
+            FfiDiffLine(kind: .removed, oldLine: 2, newLine: nil, content: "let b = 2"),
+            FfiDiffLine(kind: .added, oldLine: nil, newLine: 2, content: "let b = 20"),
+            FfiDiffLine(kind: .added, oldLine: nil, newLine: 3, content: "let c = 30"),
+            FfiDiffLine(kind: .context, oldLine: 3, newLine: 4, content: "return a + b"),
+        ]
+        let rows = OrbitSideBySideDiffBuilder.buildRows(from: lines)
+        XCTAssertEqual(rows.count, 5)
+        XCTAssertTrue(rows[0].isHunkHeader)
+        XCTAssertEqual(rows[1].leftLine?.content, "let a = 1")
+        XCTAssertEqual(rows[1].rightLine?.content, "let a = 1")
+        XCTAssertEqual(rows[2].leftLine?.content, "let b = 2")
+        XCTAssertEqual(rows[2].rightLine?.content, "let b = 20")
+        XCTAssertNil(rows[3].leftLine)
+        XCTAssertEqual(rows[3].rightLine?.content, "let c = 30")
+    }
+
+    func testSandboxedWebPolicyAllowsHttpsAndLoopbackAndBlocksFileAndJavascript() throws {
+        XCTAssertTrue(OrbitSandboxedWebPolicy.isAllowedNavigationURL(try XCTUnwrap(URL(string: "https://orbit.dev"))))
+        XCTAssertTrue(OrbitSandboxedWebPolicy.isAllowedNavigationURL(try XCTUnwrap(URL(string: "http://127.0.0.1:3000/app"))))
+        XCTAssertTrue(OrbitSandboxedWebPolicy.isAllowedNavigationURL(try XCTUnwrap(URL(string: "http://localhost:5173"))))
+        XCTAssertTrue(OrbitSandboxedWebPolicy.isAllowedNavigationURL(try XCTUnwrap(URL(string: "about:blank"))))
+        XCTAssertFalse(OrbitSandboxedWebPolicy.isAllowedNavigationURL(try XCTUnwrap(URL(string: "file:///etc/passwd"))))
+        XCTAssertFalse(OrbitSandboxedWebPolicy.isAllowedNavigationURL(try XCTUnwrap(URL(string: "http://evil.example.com"))))
+        XCTAssertFalse(OrbitSandboxedWebPolicy.isAllowedNavigationURL(try XCTUnwrap(URL(string: "javascript:alert(1)"))))
+        XCTAssertFalse(OrbitSandboxedWebPolicy.isAllowedNavigationURL(try XCTUnwrap(URL(string: "data:text/html,<h1>hi</h1>"))))
+        // Inline HTML artifact mode must allow ONLY `about:blank` (no external/loopback redirects!).
+        XCTAssertTrue(OrbitSandboxedWebPolicy.isAllowedNavigationURL(try XCTUnwrap(URL(string: "about:blank")), isInlineHtmlMode: true))
+        XCTAssertFalse(OrbitSandboxedWebPolicy.isAllowedNavigationURL(try XCTUnwrap(URL(string: "https://orbit.dev")), isInlineHtmlMode: true))
+        XCTAssertFalse(OrbitSandboxedWebPolicy.isAllowedNavigationURL(try XCTUnwrap(URL(string: "http://127.0.0.1:6868")), isInlineHtmlMode: true))
+    }
+
+    func testLspDiagnosticsAndFimResponseParsers() {
+        let diagJson = #"{"diagnostics":[{"line":4,"severity":"error","message":"cannot find value"}]}"#
+        let parsed = OrbitEditorDiagnostic.parse(fromLspJson: diagJson)
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed.first?.line, 5)
+        XCTAssertEqual(parsed.first?.severity, "error")
+        XCTAssertEqual(parsed.first?.message, "cannot find value")
+
+        let fimJson = #"{"completion":"return true"}"#
+        XCTAssertEqual(OrbitFimResponseParser.extractCompletionText(fromJson: fimJson), "return true")
+        XCTAssertNil(OrbitFimResponseParser.extractCompletionText(fromJson: "{}"))
+    }
+
+    @MainActor
+    func testTerminalAnsiStripperAndSurfaceRegistryReparentingLifecycle() {
+        let stripped = OrbitTerminalHostNSView.stripAnsiControlSequences("\u{1B}[32mOK\u{1B}[0m\r\nDone\u{1B}]0;title\u{07}")
+        XCTAssertEqual(stripped, "OK\nDone")
+        XCTAssertEqual(OrbitTerminalHostNSView.effectiveRemoteTerminalId("slot-1"), "")
+        XCTAssertEqual(OrbitTerminalHostNSView.effectiveRemoteTerminalId("term_uuid_123"), "term_uuid_123")
+
+        let registry = OrbitTerminalSurfaceRegistry.shared
+        let s1 = registry.surface(hostId: "h1", terminalId: "t1", slotFallback: 1, desktop: nil, isDark: true, fontSize: 12.5)
+        let s2 = registry.surface(hostId: "h1", terminalId: "t1", slotFallback: 1, desktop: nil, isDark: true, fontSize: 12.5)
+        XCTAssertTrue(s1 === s2, "Registry must return identical live NSView instance for zero-replay reparenting")
+        registry.closeSurface(hostId: "h1", terminalId: "t1")
+    }
 }

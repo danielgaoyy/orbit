@@ -82,6 +82,26 @@ private struct OrbitMacSettingsRootView: View {
                         LabeledContent(OrbitL10n.tr("Orbit Home"), value: OrbitMacAppStore.resolveOrbitHomeDirectory().path)
                         LabeledContent(OrbitL10n.tr("Client Database"), value: store.activeDbURL?.lastPathComponent ?? "—")
                     }
+                    Section(OrbitL10n.tr("Updates (Sparkle 2 Beta)")) {
+                        LabeledContent(OrbitL10n.tr("Channel"), value: store.updater.channel.rawValue.uppercased())
+                        LabeledContent(OrbitL10n.tr("Appcast Feed"), value: store.updater.feedURLString)
+                        HStack(spacing: 10) {
+                            Button(OrbitL10n.tr("Check for Updates…")) {
+                                store.updater.checkForUpdates()
+                                if case let .unavailable(detail) = store.updater.status {
+                                    store.showToast(detail)
+                                }
+                            }
+                            .disabled(!store.updater.canCheckForUpdates)
+
+                            Button(OrbitL10n.tr("Upgrade Remote Fleet First")) {
+                                Task { @MainActor in
+                                    await store.runRemoteFirstFleetUpgradePreflight()
+                                }
+                            }
+                            .disabled(!store.updater.canCheckForUpdates || store.fleet.hosts.isEmpty)
+                        }
+                    }
 
                 case .hosts:
                     Section(OrbitL10n.tr("Local Daemon Sidecar")) {

@@ -10,6 +10,13 @@ enum OrbitMacMainMenu {
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "Orbit")
         appMenu.addItem(withTitle: OrbitL10n.tr("About Orbit"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let updatesItem = NSMenuItem(
+            title: OrbitL10n.tr("Check for Updates…"),
+            action: #selector(OrbitMacAppDelegate.checkForUpdatesAction(_:)),
+            keyEquivalent: ""
+        )
+        updatesItem.target = delegate
+        appMenu.addItem(updatesItem)
         appMenu.addItem(.separator())
 
         let settingsItem = NSMenuItem(

@@ -8,6 +8,7 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
 
     private var mainWindowControllers: [MainWorkspaceWindowController] = []
     private var settingsWindowController: OrbitMacSettingsWindowController?
+    private var mediaPreviewWindowController: OrbitMacMediaPreviewWindowController?
     private var commandPalettePanel: OrbitMacCommandPalettePanel?
     private var appearanceObservation: NSKeyValueObservation?
 
@@ -27,6 +28,10 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
 
         if isRunningUnitTests {
             return
+        }
+
+        appStore.onPresentMediaPreview = { [weak self] item in
+            self?.presentMediaPreview(item: item)
         }
 
         // Open primary window immediately (0ms blank-screen wait) while Rust core hydrates off-main.
@@ -96,6 +101,24 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
         settingsWindowController = controller
         controller.showWindow(self)
         controller.window?.makeKeyAndOrderFront(self)
+    }
+
+    @objc func checkForUpdatesAction(_ sender: Any?) {
+        appStore.updater.checkForUpdates()
+        if case let .unavailable(detail) = appStore.updater.status {
+            appStore.showToast(detail)
+        }
+    }
+
+    private func presentMediaPreview(item: OrbitMacMediaPreviewItem) {
+        let controller = mediaPreviewWindowController ?? OrbitMacMediaPreviewWindowController(
+            preferences: preferences,
+            onSaveItem: { [weak self] mediaItem, destURL in
+                self?.appStore.saveMediaItem(mediaItem, to: destURL)
+            }
+        )
+        mediaPreviewWindowController = controller
+        controller.present(item: item)
     }
 
     @objc func toggleCommandPalette(_ sender: Any?) {

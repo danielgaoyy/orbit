@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Verify all 16 release version files stay strictly synchronized across Rust,
- * Tauri Desktop, Docs, Android, HarmonyOS, and iOS — including the integer
+ * Verify all 17 release version files stay strictly synchronized across Rust,
+ * Tauri Desktop, Docs, Android, HarmonyOS, iOS, and native macOS — including the integer
  * versionCode / CURRENT_PROJECT_VERSION formula (MAJOR*1_000_000 + MINOR*1000 + PATCH).
  *
  * Usage:
@@ -239,6 +239,21 @@ checkEqual(
   canonicalVersion,
 );
 
+// 9. Native macOS project.yml
+const macosProj = read("apps/macos/project.yml");
+const macosMarketingMatch = /^\s*MARKETING_VERSION:\s*"([^"]+)"/m.exec(macosProj);
+const macosBuildMatch = /^\s*CURRENT_PROJECT_VERSION:\s*"(\d+)"/m.exec(macosProj);
+checkEqual(
+  "apps/macos/project.yml MARKETING_VERSION",
+  macosMarketingMatch ? macosMarketingMatch[1] : null,
+  canonicalVersion,
+);
+checkEqual(
+  "apps/macos/project.yml CURRENT_PROJECT_VERSION",
+  macosBuildMatch ? Number(macosBuildMatch[1]) : null,
+  expectedCode,
+);
+
 if (errors.length > 0) {
   console.error(
     `[check-version-sync] FAILED (${errors.length} mismatch(es) against v${canonicalVersion} / code ${expectedCode}):`,
@@ -246,10 +261,10 @@ if (errors.length > 0) {
   for (const err of errors) {
     console.error(`  - ${err}`);
   }
-  console.error("Run `node scripts/bump-version.mjs <X.Y.Z>` to synchronize all 16 release files.");
+  console.error("Run `node scripts/bump-version.mjs <X.Y.Z>` to synchronize all 17 release files.");
   process.exit(1);
 }
 
 console.log(
-  `[check-version-sync] PASS: all 16 release files aligned at v${canonicalVersion} (code ${expectedCode})${expectedTag ? ` matching tag ${expectedTag}` : ""}.`,
+  `[check-version-sync] PASS: all 17 release files aligned at v${canonicalVersion} (code ${expectedCode})${expectedTag ? ` matching tag ${expectedTag}` : ""}.`,
 );

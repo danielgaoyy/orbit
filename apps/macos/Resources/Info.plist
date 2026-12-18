@@ -48,5 +48,11 @@
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
+	<key>OrbitUpdateChannel</key>
+	<string>beta</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://updates.orbit.dev/macos/beta/appcast.xml</string>
 </dict>
 </plist>

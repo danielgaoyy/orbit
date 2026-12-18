@@ -198,4 +198,108 @@ final class OrbitMacTests: XCTestCase {
             XCTFail("Expected non-empty glyph rects for NSTextFinder match")
         }
     }
+
+    func testComposerSlashAndAtAutocompleteParserRankingAndSpaceQuoting() {
+        // 1. Slash command triggers strictly at line start (not mid-line file paths like `a/b`).
+        let slashAtStart = OrbitComposerCompletionParser.activeToken(in: "/pl", cursorUtf16Offset: 3)
+        XCTAssertEqual(slashAtStart?.trigger, .slash)
+        XCTAssertEqual(slashAtStart?.query, "pl")
+        XCTAssertEqual(slashAtStart?.replaceRange, NSRange(location: 0, length: 3))
+
+        let slashAfterNewline = OrbitComposerCompletionParser.activeToken(in: "hello\n/rev", cursorUtf16Offset: 10)
+        XCTAssertEqual(slashAfterNewline?.trigger, .slash)
+        XCTAssertEqual(slashAfterNewline?.query, "rev")
+
+        XCTAssertNil(OrbitComposerCompletionParser.activeToken(in: "check src/app", cursorUtf16Offset: 13))
+
+        // 2. `@` triggers after start/whitespace and rejects emails (`user@domain`).
+        XCTAssertNil(OrbitComposerCompletionParser.activeToken(in: "mail user@orbit", cursorUtf16Offset: 15))
+        let atWithEmojiPrefix = OrbitComposerCompletionParser.activeToken(in: "🚀 @App", cursorUtf16Offset: 7)
+        XCTAssertEqual(atWithEmojiPrefix?.trigger, .at)
+        XCTAssertEqual(atWithEmojiPrefix?.query, "App")
+        XCTAssertEqual(atWithEmojiPrefix?.replaceRange, NSRange(location: 3, length: 4))
+
+        // 3. Ranking prioritizes prefix > word-boundary > substring, and quotes spaces on insertion.
+        let ranked = OrbitComposerCompletionRanker.rank(
+            trigger: .at,
+            query: "app",
+            slashCommands: [],
+            workspaceFiles: ["docs/mapping.md", "Sources/App/My App.swift", "Sources/app.swift"],
+            agentHandles: [("app-reviewer", "Review", "MacBook")],
+            limit: 8
+        )
+        XCTAssertEqual(ranked.first?.insertionText, "@Sources/app.swift")
+        if let spacedFile = ranked.first(where: { $0.insertionText == "@Sources/App/My App.swift" }),
+           let token = atWithEmojiPrefix {
+            let applied = OrbitComposerCompletionParser.apply(item: spacedFile, replacing: token, in: "🚀 @App")
+            XCTAssertEqual(applied.text, "🚀 @\"Sources/App/My App.swift\" ")
+            XCTAssertEqual(applied.cursorUtf16Offset, (applied.text as NSString).length)
+        } else {
+            XCTFail("Expected spaced workspace file in ranked autocomplete results")
+        }
+    }
+
+    @MainActor
+    func testOutlineRailBuilderAndDocumentViewJumpAndActiveTurnTracking() {
+        let entries = OrbitStageBenchmarkEngine.makeSyntheticEntries(turnCount: 12, startIndex: 0)
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 920, height: 480))
+        let docView = OrbitStageDocumentView(frame: NSRect(x: 0, y: 0, width: 920, height: 480))
+        scrollView.documentView = docView
+        docView.applyEntries(entries)
+
+        // Jump directly to turn 8's first block and confirm active viewport turn tracks it.
+        docView.scrollToBlockKey("bench-turn-8::prompt")
+        let visibleTurn = docView.topVisibleTurnKey(at: scrollView.contentView.bounds.origin.y)
+        XCTAssertEqual(visibleTurn, "bench-turn-8")
+
+        // Verify outline builder handles empty turns cleanly.
+        let emptyOutline = OrbitStageOutlineBuilder.build(turns: [], entries: entries)
+        XCTAssertTrue(emptyOutline.isEmpty)
+    }
+
+    @MainActor
+    func testMediaModalityClassificationAndMediaCardRenderEntry() {
+        XCTAssertEqual(OrbitMacMediaModality.classify(mediaKind: "", mimeType: "image/png", pathOrUrl: "x"), .image)
+        XCTAssertEqual(OrbitMacMediaModality.classify(mediaKind: "pdf", mimeType: "", pathOrUrl: "spec.bin"), .pdf)
+        XCTAssertEqual(OrbitMacMediaModality.classify(mediaKind: "", mimeType: "", pathOrUrl: "https://example.com/demo.mp4"), .video)
+        XCTAssertEqual(OrbitMacMediaModality.classify(mediaKind: "", mimeType: "audio/mpeg", pathOrUrl: "clip"), .audio)
+        XCTAssertEqual(OrbitMacMediaModality.classify(mediaKind: "", mimeType: "application/octet-stream", pathOrUrl: "archive.bin"), .unknown)
+
+        // Security invariant: raw `file://` URLs must NEVER bypass workspace confinement.
+        XCTAssertNil(OrbitMacAppStore.isAllowedDirectRemoteMediaURL("file:///etc/passwd"))
+        XCTAssertNil(OrbitMacAppStore.isAllowedDirectRemoteMediaURL("javascript:alert(1)"))
+        XCTAssertNotNil(OrbitMacAppStore.isAllowedDirectRemoteMediaURL("https://example.com/demo.png"))
+
+        let mediaEntry = OrbitStageRenderEntry(
+            blockKey: "m0",
+            turnKey: "t0",
+            kind: .mediaCard(pathOrUrl: "screenshots/home.png", alt: "Home Preview", mediaKind: "image"),
+            attributedText: NSAttributedString(string: "Home Preview\nscreenshots/home.png"),
+            plainText: "Home Preview\nscreenshots/home.png",
+            markdownText: "![Home Preview](screenshots/home.png)"
+        )
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        let docView = OrbitStageDocumentView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        scrollView.documentView = docView
+        docView.applyEntries([mediaEntry])
+
+        XCTAssertEqual(docView.slots.count, 1)
+        XCTAssertNotNil(docView.slots.first?.previewButtonRect)
+    }
+
+    @MainActor
+    func testRemoteFirstFleetUpgradePlannerAndUpdaterDefaults() {
+        let targets = OrbitMacFleetUpgradePlanner.orderedRemoteFirstTargets(from: [
+            OrbitMacFleetUpgradeTarget(hostId: "local", displayName: "MacBook Pro", isLocal: true, isOnline: true),
+            OrbitMacFleetUpgradeTarget(hostId: "h-z", displayName: "Zeta GPU", isLocal: false, isOnline: true),
+            OrbitMacFleetUpgradeTarget(hostId: "h-off", displayName: "Offline Node", isLocal: false, isOnline: false),
+            OrbitMacFleetUpgradeTarget(hostId: "h-a", displayName: "Alpha Build", isLocal: false, isOnline: true),
+        ])
+        XCTAssertEqual(targets.map(\.hostId), ["h-a", "h-z"])
+
+        let updater = OrbitMacUpdaterController()
+        XCTAssertEqual(updater.channel, .beta)
+        XCTAssertTrue(updater.feedURLString.contains("appcast.xml"))
+        XCTAssertTrue(updater.canCheckForUpdates)
+    }
 }

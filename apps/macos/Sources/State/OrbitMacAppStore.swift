@@ -37,6 +37,7 @@ public final class OrbitMacAppStore {
     public let stagePool = OrbitStageStorePool(maxActiveStores: 16)
     public let composer = OrbitComposerDomainStore()
     public let sidePanel = OrbitSidePanelScopeStore()
+    public let updater = OrbitMacUpdaterController()
 
     public private(set) var bootState: BootState = .idle
     public private(set) var localDaemonSyncResult: FfiLocalDaemonSyncResult?
@@ -46,12 +47,16 @@ public final class OrbitMacAppStore {
     public private(set) var isDraftNewSession: Bool = false
     public private(set) var activeGitReview: FfiGitReview?
     public private(set) var activeWorkspaceFiles: [String] = []
+    public private(set) var slashCommands: [FfiSlashCommand] = []
     public private(set) var activeFilePreview: FfiWorkspaceFile?
     public private(set) var activeFilePreviewPath: String?
     public private(set) var toastBanner: String?
     public private(set) var lastActionError: String?
     public private(set) var attachmentsByDraftKey: [String: [OrbitMacComposerAttachment]] = [:]
     public private(set) var inFlightSubmitKeys: Set<String> = []
+
+    @ObservationIgnored
+    public var onPresentMediaPreview: ((OrbitMacMediaPreviewItem) -> Void)?
 
     public var draftProvider: FfiProviderKind = .claudeCode
     public var draftMode: FfiSessionMode = .acceptEdits
@@ -186,6 +191,10 @@ public final class OrbitMacAppStore {
             await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                 core.connectAllHosts()
             }
+            let loadedSlashCommands: [FfiSlashCommand] = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                core.slashCommands(platform: .desktop, query: nil)
+            }
+            self.slashCommands = loadedSlashCommands
             await refreshFleetAndActiveStage()
 
             if let queuedLink = pendingDeepLinkURL {
@@ -320,6 +329,14 @@ public final class OrbitMacAppStore {
             }
             if self.sidePanel.isOpen && self.activeScope == nextScope {
                 await self.refreshActiveInspectorContent()
+            } else if self.activeScope == nextScope {
+                let cwd = self.activeCwd
+                let files: [String] = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                    core.workspaceFiles(hostId: hostId, cwd: cwd)
+                }
+                if !Task.isCancelled && self.activeScope == nextScope {
+                    self.activeWorkspaceFiles = files
+                }
             }
         }
     }
@@ -385,6 +402,25 @@ public final class OrbitMacAppStore {
         let key = composer.activeDraftKey
         guard !key.isEmpty else { return }
         attachmentsByDraftKey[key]?.removeAll { $0.id == id }
+    }
+
+    /// Reads a local image file off the main thread and stages it onto the target host.
+    public func attachLatestScreenshotAsync() {
+        Task { @MainActor [weak self] in
+            let found: (url: URL, data: Data)? = await Task.detached(priority: .userInitiated) {
+                guard let url = OrbitMacContextCaptureService.latestScreenshotURL(),
+                      let data = try? Data(contentsOf: url) else {
+                    return nil
+                }
+                return (url, data)
+            }.value
+            guard let self else { return }
+            guard let found else {
+                self.showToast(OrbitL10n.tr("No recent screenshot found"))
+                return
+            }
+            self.stageClipboardImageAttachment(pngData: found.data, filename: found.url.lastPathComponent)
+        }
     }
 
     /// Stages real PNG bytes onto the target host via Rust `stageHostAttachmentBytes` (never drops
@@ -595,6 +631,175 @@ public final class OrbitMacAppStore {
             return
         }
         activeFilePreview = loaded
+    }
+
+    public var autocompleteAgentHandles: [(handle: String, title: String, hostName: String)] {
+        guard let sidebar = fleet.sidebar else { return [] }
+        let hostNamesById = Dictionary(uniqueKeysWithValues: fleet.hosts.map { ($0.hostId, $0.displayName) })
+        var seen: Set<String> = []
+        var result: [(handle: String, title: String, hostName: String)] = []
+        func collect(_ items: [FfiSidebarConversation]) {
+            for item in items {
+                let candidate = (item.agent.handle?.isEmpty == false ? item.agent.handle : nil) ?? item.agent.agentId
+                guard seen.insert("\(item.hostId):\(candidate)").inserted else { continue }
+                let hostName = hostNamesById[item.hostId] ?? item.hostId
+                result.append((candidate, item.agent.title, hostName))
+            }
+        }
+        collect(sidebar.needsAttention)
+        collect(sidebar.pinnedConversations)
+        for project in sidebar.projects {
+            collect(project.conversations)
+            for workspace in project.workspaces {
+                collect(workspace.conversations)
+            }
+            collect(project.unclassifiedConversations)
+        }
+        return result
+    }
+
+    /// Strict external-scheme allowlist for direct media previewing: only `http`/`https` may skip
+    /// Rust's `core.resolveMediaUrl` workspace confinement (never allow untrusted `file://` URLs!).
+    public static func isAllowedDirectRemoteMediaURL(_ raw: String) -> URL? {
+        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else {
+            return nil
+        }
+        return url
+    }
+
+    public func openMediaPreview(pathOrUrl: String, alt: String, mediaKind: String) {
+        let trimmed = pathOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        // Reject raw `file://` URLs emitted in model markdown (must resolve via workspace-confined
+        // `core.resolveMediaUrl`, never bypassing host path sandboxing).
+        if trimmed.lowercased().hasPrefix("file://") {
+            showToast(OrbitL10n.tr("Blocked direct file:// media URL; use workspace-relative path"))
+            return
+        }
+
+        // Direct remote HTTP(S) URLs can preview directly; all workspace/host paths resolve
+        // through Orbit's workspace-confined loopback HTTP `206` Range media server off the main thread.
+        if let direct = Self.isAllowedDirectRemoteMediaURL(trimmed) {
+            let modality = OrbitMacMediaModality.classify(mediaKind: mediaKind, mimeType: "", pathOrUrl: trimmed)
+            let title = alt.isEmpty ? (direct.lastPathComponent.isEmpty ? trimmed : direct.lastPathComponent) : alt
+            onPresentMediaPreview?(
+                OrbitMacMediaPreviewItem(
+                    sourcePathOrUrl: trimmed,
+                    resolvedURL: direct,
+                    displayTitle: title,
+                    modality: modality,
+                    mimeType: "",
+                    hostId: fleet.selectedHostId,
+                    cwd: activeCwd
+                )
+            )
+            return
+        }
+
+        guard let core = session?.core,
+              let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else {
+            showToast(OrbitL10n.tr("Connect a host to preview remote media"))
+            return
+        }
+        let cwd = activeCwd
+        Task { @MainActor [weak self] in
+            do {
+                let resolved: FfiMediaUrl = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+                    try core.resolveMediaUrl(hostId: hostId, cwd: cwd, path: trimmed)
+                }
+                guard let self, let url = URL(string: resolved.url) else { return }
+                let modality = OrbitMacMediaModality.classify(
+                    mediaKind: resolved.modality.isEmpty ? mediaKind : resolved.modality,
+                    mimeType: resolved.mimeType,
+                    pathOrUrl: resolved.filename.isEmpty ? trimmed : resolved.filename
+                )
+                let title = !alt.isEmpty ? alt : (!resolved.filename.isEmpty ? resolved.filename : (trimmed as NSString).lastPathComponent)
+                self.onPresentMediaPreview?(
+                    OrbitMacMediaPreviewItem(
+                        sourcePathOrUrl: trimmed,
+                        resolvedURL: url,
+                        displayTitle: title,
+                        modality: modality,
+                        mimeType: resolved.mimeType,
+                        hostId: hostId,
+                        cwd: cwd
+                    )
+                )
+            } catch {
+                self?.lastActionError = error.localizedDescription
+                self?.showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    public func saveMediaItem(_ item: OrbitMacMediaPreviewItem, to destinationURL: URL) {
+        let desktop = session?.desktop
+        Task { @MainActor [weak self] in
+            do {
+                if let desktop, let hostId = item.hostId, let cwd = item.cwd,
+                   !item.sourcePathOrUrl.hasPrefix("http://"),
+                   !item.sourcePathOrUrl.hasPrefix("https://") {
+                    _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                        try desktop.saveMediaFile(
+                            hostId: hostId,
+                            cwd: cwd,
+                            path: item.sourcePathOrUrl,
+                            destinationPath: destinationURL.path
+                        )
+                    }
+                } else if item.resolvedURL.isFileURL {
+                    try await Task.detached(priority: .utility) {
+                        let data = try Data(contentsOf: item.resolvedURL)
+                        try data.write(to: destinationURL, options: .atomic)
+                    }.value
+                } else {
+                    let maxBytes = 100 * 1024 * 1024
+                    let (data, response) = try await URLSession.shared.data(from: item.resolvedURL)
+                    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        throw NSError(
+                            domain: "OrbitMediaSave",
+                            code: http.statusCode,
+                            userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
+                        )
+                    }
+                    guard data.count <= maxBytes else {
+                        throw NSError(
+                            domain: "OrbitMediaSave",
+                            code: 413,
+                            userInfo: [NSLocalizedDescriptionKey: "Media file exceeds 100 MB safety limit"]
+                        )
+                    }
+                    try await Task.detached(priority: .utility) {
+                        try data.write(to: destinationURL, options: .atomic)
+                    }.value
+                }
+                self?.showToast("\(OrbitL10n.tr("Saved")) \(destinationURL.lastPathComponent)")
+            } catch {
+                self?.lastActionError = error.localizedDescription
+                self?.showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    public func runRemoteFirstFleetUpgradePreflight(targetVersion: String? = nil) async {
+        guard let core = session?.core else {
+            showToast(OrbitL10n.tr("Orbit Core is not ready yet"))
+            return
+        }
+        let errors = await updater.runRemoteFirstFleetUpgradePreflight(
+            core: core,
+            hosts: fleet.hosts,
+            targetVersion: targetVersion
+        )
+        if errors.isEmpty {
+            showToast(OrbitL10n.tr("Remote fleet daemons are ready for desktop update"))
+        } else {
+            showToast(errors.joined(separator: " · "))
+        }
     }
 
     public func clearFilePreview() {

@@ -13,6 +13,7 @@ public struct OrbitStageRenderEntry: Equatable {
         case blockQuote
         case executionSummary(countLabel: String, hasFailure: Bool)
         case diffCard(files: [FfiTurnFileDiffSummary])
+        case mediaCard(pathOrUrl: String, alt: String, mediaKind: String)
         case notice(level: String)
         case horizontalRule
     }
@@ -394,18 +395,21 @@ public enum OrbitStageRichTextBuilder {
             )
 
         case let .media(url, alt, mediaKind, _):
-            let label = alt.isEmpty ? "[\(mediaKind)] \(url)" : "\(alt) (\(url))"
+            let displayName = alt.isEmpty
+                ? ((url as NSString).lastPathComponent.isEmpty ? url : (url as NSString).lastPathComponent)
+                : alt
+            let subtitle = displayName == url ? url : "\(displayName)\n\(url)"
             return OrbitStageRenderEntry(
                 blockKey: blockKey,
                 turnKey: turnKey,
-                kind: .notice(level: "info"),
+                kind: .mediaCard(pathOrUrl: url, alt: displayName, mediaKind: mediaKind),
                 attributedText: attributedParagraph(
-                    text: label,
+                    text: subtitle,
                     font: style.readingFont,
                     color: style.linkColor,
-                    lineSpacing: 3
+                    lineSpacing: 3.5
                 ),
-                plainText: label,
+                plainText: subtitle,
                 markdownText: "![\(alt)](\(url))"
             )
         }

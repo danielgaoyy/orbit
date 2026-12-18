@@ -7,6 +7,7 @@ import SwiftUI
 final class OrbitMacComposerTextView: NSTextView {
     var sendOnEnter: Bool = true
     var onSubmitRequested: (() -> Void)?
+    var onNavigationKey: ((UInt16) -> Bool)?
     var onFilesDropped: (([URL]) -> Void)?
     var onImagePasted: ((Data, String) -> Void)?
     var onMarkedTextStateChanged: ((Bool) -> Void)?
@@ -54,15 +55,22 @@ final class OrbitMacComposerTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
-        // Never intercept Return/Enter while a CJK/dead-key IME composition is active!
-        let isReturnKey = event.keyCode == 36 || event.keyCode == 76
-        if isReturnKey && !hasMarkedText() {
+        // Never intercept navigation or Return/Enter while a CJK/dead-key IME composition is active!
+        if !hasMarkedText() {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let wantsNewline = flags.contains(.shift) || flags.contains(.option) || flags.contains(.control)
-            let wantsSubmit = sendOnEnter ? !wantsNewline : flags.contains(.command)
-            if wantsSubmit {
-                onSubmitRequested?()
+            let hasNoModifiers = flags.intersection([.shift, .command, .option, .control]).isEmpty
+            let interceptedCodes: Set<UInt16> = [36, 76, 48, 53, 125, 126]
+            if hasNoModifiers, interceptedCodes.contains(event.keyCode), onNavigationKey?(event.keyCode) == true {
                 return
+            }
+            let isReturnKey = event.keyCode == 36 || event.keyCode == 76
+            if isReturnKey {
+                let wantsNewline = flags.contains(.shift) || flags.contains(.option) || flags.contains(.control)
+                let wantsSubmit = sendOnEnter ? !wantsNewline : flags.contains(.command)
+                if wantsSubmit {
+                    onSubmitRequested?()
+                    return
+                }
             }
         }
         super.keyDown(with: event)
@@ -114,12 +122,15 @@ final class OrbitMacComposerTextView: NSTextView {
 private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
     @Binding var text: String
     @Binding var hasMarkedText: Bool
+    @Binding var cursorUtf16Offset: Int
+    @Binding var pendingCursorOffset: Int?
     let isDark: Bool
     let fontSize: CGFloat
     let sendOnEnter: Bool
     let focusNonce: Int
     let onTextEdited: () -> Void
     let onSubmit: () -> Void
+    let onNavigationKey: (UInt16) -> Bool
     let onDropFiles: ([URL]) -> Void
     let onPasteImage: (Data, String) -> Void
 
@@ -161,10 +172,32 @@ private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
                 let len = min(max(0, raw.length), max(0, newLength - loc))
                 return NSValue(range: NSRange(location: loc, length: len))
             }
+            context.coordinator.isApplyingUpdate = true
             textView.string = text
-            textView.selectedRanges = clampedRanges.isEmpty
-                ? [NSValue(range: NSRange(location: newLength, length: 0))]
-                : clampedRanges
+            if let requested = pendingCursorOffset {
+                let safePos = min(max(0, requested), newLength)
+                textView.setSelectedRange(NSRange(location: safePos, length: 0))
+                context.coordinator.isApplyingUpdate = false
+                DispatchQueue.main.async {
+                    self.pendingCursorOffset = nil
+                    self.cursorUtf16Offset = safePos
+                }
+            } else {
+                textView.selectedRanges = clampedRanges.isEmpty
+                    ? [NSValue(range: NSRange(location: newLength, length: 0))]
+                    : clampedRanges
+                context.coordinator.isApplyingUpdate = false
+            }
+        } else if let requested = pendingCursorOffset, !textView.hasMarkedText() {
+            let newLength = (textView.string as NSString).length
+            let safePos = min(max(0, requested), newLength)
+            context.coordinator.isApplyingUpdate = true
+            textView.setSelectedRange(NSRange(location: safePos, length: 0))
+            context.coordinator.isApplyingUpdate = false
+            DispatchQueue.main.async {
+                self.pendingCursorOffset = nil
+                self.cursorUtf16Offset = safePos
+            }
         }
         if context.coordinator.lastFocusNonce != focusNonce {
             context.coordinator.lastFocusNonce = focusNonce
@@ -177,6 +210,7 @@ private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
     private func applyStyling(to textView: OrbitMacComposerTextView) {
         textView.sendOnEnter = sendOnEnter
         textView.onSubmitRequested = onSubmit
+        textView.onNavigationKey = onNavigationKey
         textView.onFilesDropped = onDropFiles
         textView.onImagePasted = onPasteImage
         textView.onMarkedTextStateChanged = { [self] marked in
@@ -194,13 +228,14 @@ private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
         var parent: OrbitMacComposerTextViewBridge
         weak var textView: OrbitMacComposerTextView?
         var lastFocusNonce: Int = 0
+        var isApplyingUpdate: Bool = false
 
         init(parent: OrbitMacComposerTextViewBridge) {
             self.parent = parent
         }
 
         func textDidChange(_ notification: Notification) {
-            guard let tv = textView else { return }
+            guard !isApplyingUpdate, let tv = textView else { return }
             let marked = tv.hasMarkedText()
             if parent.hasMarkedText != marked {
                 parent.hasMarkedText = marked
@@ -209,6 +244,18 @@ private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
             if parent.text != tv.string {
                 parent.text = tv.string
                 parent.onTextEdited()
+            }
+            let loc = tv.selectedRange().location
+            if parent.cursorUtf16Offset != loc {
+                parent.cursorUtf16Offset = loc
+            }
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard !isApplyingUpdate, let tv = textView, !tv.hasMarkedText() else { return }
+            let loc = tv.selectedRange().location
+            if parent.cursorUtf16Offset != loc {
+                parent.cursorUtf16Offset = loc
             }
         }
     }
@@ -223,6 +270,10 @@ struct OrbitMacComposerBarView: View {
 
     @Environment(\.orbitPalette) private var palette
     @State private var hasActiveMarkedText: Bool = false
+    @State private var cursorUtf16Offset: Int = 0
+    @State private var pendingCursorOffset: Int?
+    @State private var autocompleteSelectedIndex: Int = 0
+    @State private var dismissedTokenRange: NSRange?
 
     var body: some View {
         let isBusy = store.isActiveAgentBusy
@@ -233,7 +284,35 @@ struct OrbitMacComposerBarView: View {
         let lineCount = max(1, min(6, store.composer.text.split(separator: "\n", omittingEmptySubsequences: false).count))
         let editorHeight = CGFloat(lineCount) * 20 + 18
 
-        OrbitMacSurfaceCard(cornerRadius: 14, fill: palette.elevated) {
+        let activeToken: OrbitComposerActiveToken? = hasActiveMarkedText
+            ? nil
+            : OrbitComposerCompletionParser.activeToken(in: store.composer.text, cursorUtf16Offset: cursorUtf16Offset)
+        let completionItems: [OrbitComposerCompletionItem] = {
+            guard let token = activeToken, token.replaceRange != dismissedTokenRange else { return [] }
+            return OrbitComposerCompletionRanker.rank(
+                trigger: token.trigger,
+                query: token.query,
+                slashCommands: store.slashCommands,
+                workspaceFiles: store.activeWorkspaceFiles,
+                agentHandles: store.autocompleteAgentHandles,
+                limit: 8
+            )
+        }()
+        let clampedSelection = completionItems.isEmpty ? 0 : min(max(0, autocompleteSelectedIndex), completionItems.count - 1)
+
+        VStack(alignment: .leading, spacing: 6) {
+            if !completionItems.isEmpty, let token = activeToken {
+                OrbitMacComposerAutocompleteStrip(
+                    items: completionItems,
+                    selectedIndex: clampedSelection,
+                    preferences: preferences,
+                    onSelect: { item in
+                        acceptCompletion(item, replacing: token)
+                    }
+                )
+            }
+
+            OrbitMacSurfaceCard(cornerRadius: 14, fill: palette.elevated) {
             VStack(alignment: .leading, spacing: 6) {
                 if !attachments.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -284,12 +363,37 @@ struct OrbitMacComposerBarView: View {
                             set: { store.composer.text = $0 }
                         ),
                         hasMarkedText: $hasActiveMarkedText,
+                        cursorUtf16Offset: $cursorUtf16Offset,
+                        pendingCursorOffset: $pendingCursorOffset,
                         isDark: palette.isDark,
                         fontSize: preferences.density.readingFontSize,
                         sendOnEnter: preferences.sendOnEnter,
                         focusNonce: focusNonce,
-                        onTextEdited: { store.scheduleComposerDraftPersist() },
+                        onTextEdited: {
+                            dismissedTokenRange = nil
+                            autocompleteSelectedIndex = 0
+                            store.scheduleComposerDraftPersist()
+                        },
                         onSubmit: submitNow,
+                        onNavigationKey: { keyCode in
+                            guard let token = activeToken, !completionItems.isEmpty else { return false }
+                            switch keyCode {
+                            case 126: // Up Arrow
+                                autocompleteSelectedIndex = (clampedSelection - 1 + completionItems.count) % completionItems.count
+                                return true
+                            case 125: // Down Arrow
+                                autocompleteSelectedIndex = (clampedSelection + 1) % completionItems.count
+                                return true
+                            case 48, 36, 76: // Tab or Return
+                                acceptCompletion(completionItems[clampedSelection], replacing: token)
+                                return true
+                            case 53: // Escape
+                                dismissedTokenRange = token.replaceRange
+                                return true
+                            default:
+                                return false
+                            }
+                        },
                         onDropFiles: { store.addDroppedFileAttachments($0) },
                         onPasteImage: { data, filename in
                             store.stageClipboardImageAttachment(pngData: data, filename: filename)
@@ -304,6 +408,40 @@ struct OrbitMacComposerBarView: View {
                     .padding(.horizontal, 10)
 
                 HStack(spacing: 8) {
+                    Menu {
+                        Button {
+                            pickFilesFromDisk()
+                        } label: {
+                            Label(OrbitL10n.tr("Attach File…"), systemImage: "paperclip")
+                        }
+                        Button {
+                            attachClipboardImageFromMenu()
+                        } label: {
+                            Label(OrbitL10n.tr("Paste Clipboard Image"), systemImage: "photo.on.rectangle")
+                        }
+                        Divider()
+                        Button {
+                            attachLatestScreenshot()
+                        } label: {
+                            Label(OrbitL10n.tr("Attach Latest Screenshot"), systemImage: "camera.viewfinder")
+                        }
+                        Button {
+                            attachActiveWindowsContext()
+                        } label: {
+                            Label(OrbitL10n.tr("Attach Active Windows Context"), systemImage: "macwindow.on.rectangle")
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.fgSecondary)
+                            .frame(width: 24, height: 24)
+                            .background(palette.subtleFill, in: Circle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help(OrbitL10n.tr("Attach Context (Files, Screenshot, Active Windows)"))
+
                     if let agent = store.activeAgent {
                         HStack(spacing: 5) {
                             OrbitProviderIcon(provider: agent.provider, size: 13)
@@ -379,6 +517,65 @@ struct OrbitMacComposerBarView: View {
             }
         }
         .shadow(color: Color.black.opacity(palette.isDark ? 0.42 : 0.08), radius: 18, x: 0, y: 8)
+        }
+    }
+
+    private func acceptCompletion(_ item: OrbitComposerCompletionItem, replacing token: OrbitComposerActiveToken) {
+        let applied = OrbitComposerCompletionParser.apply(
+            item: item,
+            replacing: token,
+            in: store.composer.text
+        )
+        store.composer.text = applied.text
+        pendingCursorOffset = applied.cursorUtf16Offset
+        dismissedTokenRange = nil
+        autocompleteSelectedIndex = 0
+        store.scheduleComposerDraftPersist()
+    }
+
+    private func pickFilesFromDisk() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            store.addDroppedFileAttachments(panel.urls)
+        }
+    }
+
+    private func attachClipboardImageFromMenu() {
+        let pb = NSPasteboard.general
+        if let png = pb.data(forType: .png) {
+            store.stageClipboardImageAttachment(pngData: png, filename: "clipboard-\(Int(Date().timeIntervalSince1970)).png")
+            return
+        }
+        if let tiff = pb.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            store.stageClipboardImageAttachment(pngData: png, filename: "clipboard-\(Int(Date().timeIntervalSince1970)).png")
+            return
+        }
+        store.showToast(OrbitL10n.tr("No image found on clipboard"))
+    }
+
+    private func attachLatestScreenshot() {
+        store.attachLatestScreenshotAsync()
+    }
+
+    private func attachActiveWindowsContext() {
+        let windows = OrbitMacContextCaptureService.activeVisibleWindowSummaries()
+        guard !windows.isEmpty else {
+            store.showToast(OrbitL10n.tr("No visible desktop windows found"))
+            return
+        }
+        let snippet = "[Active macOS Windows: \(windows.joined(separator: "; "))]\n"
+        if store.composer.text.isEmpty {
+            store.composer.text = snippet
+        } else {
+            store.composer.text += "\n" + snippet
+        }
+        pendingCursorOffset = (store.composer.text as NSString).length
+        store.scheduleComposerDraftPersist()
     }
 
     private func submitNow() {

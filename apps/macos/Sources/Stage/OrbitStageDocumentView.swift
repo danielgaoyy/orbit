@@ -21,6 +21,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         public let framesetter: CTFramesetter?
         public let copyButtonRect: CGRect?
         public let reviewButtonRect: CGRect?
+        public let previewButtonRect: CGRect?
     }
 
     private final class CachedMeasurement {
@@ -37,6 +38,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
 
     public var onOpenDiffInspector: ((String?) -> Void)?
     public var onCopyCodeSnippet: ((String) -> Void)?
+    public var onOpenMediaPreview: ((String, String, String) -> Void)?
 
     public private(set) var entries: [OrbitStageRenderEntry] = []
     public private(set) var slots: [LayoutSlot] = []
@@ -137,6 +139,23 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         return (slot.blockKey, visibleMinY - slot.frame.minY)
     }
 
+    public func topVisibleTurnKey(at visibleMinY: CGFloat) -> String? {
+        guard !slots.isEmpty else { return nil }
+        let idx = firstSlotIndex(intersectingMinY: visibleMinY + 32)
+        guard idx < slots.count else { return entries.last?.turnKey }
+        let entryIdx = slots[idx].entryIndex
+        guard entryIdx < entries.count else { return nil }
+        return entries[entryIdx].turnKey
+    }
+
+    public func scrollToBlockKey(_ blockKey: String) {
+        guard let slot = slot(forBlockKey: blockKey), let scrollView = enclosingScrollView else { return }
+        let maxOriginY = max(0, frame.height - scrollView.contentView.bounds.height)
+        let targetY = min(maxOriginY, max(0, slot.frame.minY - 20))
+        scrollView.contentView.setBoundsOrigin(NSPoint(x: 0, y: targetY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         if abs(newSize.width - lastLaidOutWidth) > 1.0 && !entries.isEmpty {
@@ -189,7 +208,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
 
             let headerBarHeight: CGFloat = {
                 switch entry.kind {
-                case .codeBlock, .diffCard: return 28
+                case .codeBlock, .diffCard, .mediaCard: return 28
                 default: return 0
                 }
             }()
@@ -205,11 +224,14 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
 
             var copyRect: CGRect? = nil
             var reviewRect: CGRect? = nil
+            var previewRect: CGRect? = nil
             switch entry.kind {
             case .codeBlock:
                 copyRect = CGRect(x: frameRect.maxX - 66, y: frameRect.minY + 4, width: 58, height: 20)
             case .diffCard:
                 reviewRect = CGRect(x: frameRect.maxX - 96, y: frameRect.minY + 4, width: 88, height: 20)
+            case .mediaCard:
+                previewRect = CGRect(x: frameRect.maxX - 98, y: frameRect.minY + 4, width: 90, height: 20)
             default:
                 break
             }
@@ -222,7 +244,8 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
                     textRect: textRect,
                     framesetter: framesetter,
                     copyButtonRect: copyRect,
-                    reviewButtonRect: reviewRect
+                    reviewButtonRect: reviewRect,
+                    previewButtonRect: previewRect
                 )
             )
             y = frameRect.maxY + verticalGap(after: entry.kind)
@@ -338,6 +361,32 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
             )
             if let reviewRect = slot.reviewButtonRect {
                 drawInlinePillButton(title: OrbitL10n.tr("Review ↗"), rect: reviewRect, in: ctx)
+            }
+
+        case let .mediaCard(pathOrUrl, _, mediaKind):
+            let fill = (isDark ? NSColor.orbitHex("#121318") : NSColor.orbitHex("#F8F9FB")).cgColor
+            let path = CGPath(roundedRect: slot.frame, cornerWidth: 10, cornerHeight: 10, transform: nil)
+            ctx.setFillColor(fill)
+            ctx.addPath(path)
+            ctx.fillPath()
+            ctx.setStrokeColor(hairline)
+            ctx.setLineWidth(0.5)
+            ctx.addPath(path)
+            ctx.strokePath()
+
+            ctx.setFillColor(hairline)
+            ctx.fill(CGRect(x: slot.frame.minX, y: slot.frame.minY + 28, width: slot.frame.width, height: 0.5))
+            let modality = OrbitMacMediaModality.classify(mediaKind: mediaKind, mimeType: "", pathOrUrl: pathOrUrl)
+            let headerTitle = "[\(modality.badgeLabel)] \(OrbitL10n.tr("Attachment"))" as NSString
+            headerTitle.draw(
+                at: NSPoint(x: slot.frame.minX + 12, y: slot.frame.minY + 7),
+                withAttributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold),
+                    .foregroundColor: isDark ? NSColor.orbitHex("#6FA8FF") : NSColor.orbitHex("#2563EB"),
+                ]
+            )
+            if let previewRect = slot.previewButtonRect {
+                drawInlinePillButton(title: OrbitL10n.tr("Preview ↗"), rect: previewRect, in: ctx)
             }
 
         case .blockQuote:
@@ -473,6 +522,16 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
             if let reviewRect = slot.reviewButtonRect, reviewRect.contains(point),
                case let .diffCard(files) = entries[slot.entryIndex].kind {
                 onOpenDiffInspector?(files.first?.path)
+                return
+            }
+            if let previewRect = slot.previewButtonRect, previewRect.contains(point),
+               case let .mediaCard(pathOrUrl, alt, mediaKind) = entries[slot.entryIndex].kind {
+                onOpenMediaPreview?(pathOrUrl, alt, mediaKind)
+                return
+            }
+            if event.clickCount == 2,
+               case let .mediaCard(pathOrUrl, alt, mediaKind) = entries[slot.entryIndex].kind {
+                onOpenMediaPreview?(pathOrUrl, alt, mediaKind)
                 return
             }
         }
@@ -711,7 +770,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         switch kind {
         case .userPrompt:
             return NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
-        case .codeBlock, .diffCard:
+        case .codeBlock, .diffCard, .mediaCard:
             return NSEdgeInsets(top: 10, left: 14, bottom: 12, right: 14)
         case .blockQuote:
             return NSEdgeInsets(top: 4, left: 14, bottom: 4, right: 8)
@@ -726,7 +785,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         switch kind {
         case .userPrompt: return 14
         case .heading: return 8
-        case .codeBlock, .diffCard: return 14
+        case .codeBlock, .diffCard, .mediaCard: return 14
         case .executionSummary: return 10
         case .horizontalRule: return 14
         default: return 10

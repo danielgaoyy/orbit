@@ -21,8 +21,11 @@ final class OrbitStageContainerViewController: NSViewController {
     private let scrollView = NSScrollView()
     private let documentView = OrbitStageDocumentView()
     private var emptyStateHostingView: NSHostingView<OrbitStageEmptyStateView>?
+    private var outlineRailHostingView: NSHostingView<OrbitStageOutlineRailView>?
     private var bottomDockHostingView: NSHostingView<OrbitStageBottomDockView>?
     private var toastHostingView: OrbitPassThroughHostingView<OrbitStageToastView>?
+    private var outlineEntries: [OrbitStageOutlineEntry] = []
+    private var activeOutlineTurnKey: String?
     private var focusComposerNonce: Int = 0
     private var lastRenderedKey: String = ""
     private var lastRenderedRevision: UInt64 = 0
@@ -71,6 +74,9 @@ final class OrbitStageContainerViewController: NSViewController {
             pb.setString(code, forType: .string)
             self?.store.showToast(OrbitL10n.tr("Copied code"))
         }
+        documentView.onOpenMediaPreview = { [weak self] pathOrUrl, alt, mediaKind in
+            self?.store.openMediaPreview(pathOrUrl: pathOrUrl, alt: alt, mediaKind: mediaKind)
+        }
 
         root.addSubview(scrollView)
         NSLayoutConstraint.activate([
@@ -90,6 +96,17 @@ final class OrbitStageContainerViewController: NSViewController {
             emptyHost.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, constant: -48),
         ])
         emptyStateHostingView = emptyHost
+
+        // 2b. Serene Trailing-Edge Inline Outline Jump Rail (only visible when >= 2 turns)
+        let outlineHost = NSHostingView(rootView: makeOutlineRailView())
+        outlineHost.translatesAutoresizingMaskIntoConstraints = false
+        outlineHost.isHidden = true
+        root.addSubview(outlineHost)
+        NSLayoutConstraint.activate([
+            outlineHost.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            outlineHost.centerYAnchor.constraint(equalTo: root.centerYAnchor, constant: -36),
+        ])
+        outlineRailHostingView = outlineHost
 
         // 3. Bottom-Pinned Floating Composer + Sticky Approval Deck (only claims its intrinsic bottom frame!)
         let bottomHost = NSHostingView(rootView: makeBottomDockView())
@@ -124,6 +141,7 @@ final class OrbitStageContainerViewController: NSViewController {
                 Task { @MainActor [weak self] in
                     guard let self, !self.isAdjustingLayout else { return }
                     self.isUserPinnedToBottom = self.isScrollNearBottom()
+                    self.handleScrollPositionChanged()
                 }
             }
         }
@@ -256,12 +274,53 @@ final class OrbitStageContainerViewController: NSViewController {
         isAdjustingLayout = true
         defer { isAdjustingLayout = false }
         documentView.applyEntries(entries, preserveTopAnchor: isPrepend)
+        let nextOutline = OrbitStageOutlineBuilder.build(turns: turns, entries: entries)
+        let outlineChanged = nextOutline != outlineEntries
+        outlineEntries = nextOutline
 
         if !isPrepend && (wasNearBottom || force) && !entries.isEmpty {
             scrollToBottom()
             isUserPinnedToBottom = true
         } else {
             isUserPinnedToBottom = isScrollNearBottom()
+        }
+        refreshOutlineRail(forceRebuild: outlineChanged)
+    }
+
+    private func makeOutlineRailView() -> OrbitStageOutlineRailView {
+        OrbitStageOutlineRailView(
+            entries: outlineEntries,
+            activeTurnKey: activeOutlineTurnKey,
+            preferences: preferences,
+            onJumpToBlock: { [weak self] blockKey in
+                self?.documentView.scrollToBlockKey(blockKey)
+                self?.refreshOutlineRail(forceRebuild: false)
+            }
+        )
+    }
+
+    private func handleScrollPositionChanged() {
+        let visibleMinY = scrollView.contentView.bounds.origin.y
+        let canScrollVertically = documentView.frame.height > scrollView.contentView.bounds.height + 16
+        if canScrollVertically,
+           visibleMinY <= 96,
+           let stageStore = store.activeStageStore,
+           stageStore.effectiveHasOlderHistory,
+           !stageStore.isLoadingOlderTurns {
+            store.loadOlderTurnsForActiveStage()
+        }
+        refreshOutlineRail(forceRebuild: false)
+    }
+
+    private func refreshOutlineRail(forceRebuild: Bool) {
+        let nextTurnKey = documentView.topVisibleTurnKey(at: scrollView.contentView.bounds.origin.y)
+        let activeChanged = nextTurnKey != activeOutlineTurnKey
+        if activeChanged {
+            activeOutlineTurnKey = nextTurnKey
+        }
+        outlineRailHostingView?.isHidden = outlineEntries.count < 2
+        if forceRebuild || activeChanged {
+            outlineRailHostingView?.rootView = makeOutlineRailView()
         }
     }
 

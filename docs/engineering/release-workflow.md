@@ -42,10 +42,10 @@ This document defines the mandatory code-integration and release process for Orb
 
 ## 3. Release Checklist (Two-Stage Gate)
 
-### Stage A — Bump All 16 Version Files via Pull Request
+### Stage A — Bump All 17 Version Files via Pull Request
 
 1. Branch off latest `origin/main`: `git checkout -b chore/release-vX.Y.Z origin/main`.
-2. Run the atomic version-bump script (updates all 16 files, refreshes lockfiles, computes Android/HarmonyOS/iOS integer build codes as `MAJOR * 1_000_000 + MINOR * 1000 + PATCH`, and runs `node scripts/check-version-sync.mjs`):
+2. Run the atomic version-bump script (updates all 17 files, refreshes lockfiles, computes Android/HarmonyOS/iOS/macOS integer build codes as `MAJOR * 1_000_000 + MINOR * 1000 + PATCH`, and runs `node scripts/check-version-sync.mjs`):
    ```bash
    node scripts/bump-version.mjs X.Y.Z
    ```
@@ -60,6 +60,7 @@ This document defines the mandatory code-integration and release process for Orb
    - `apps/android/app/build.gradle.kts` (`versionCode` & `versionName`)
    - `apps/harmony/AppScope/app.json5` (`versionCode` & `versionName`)
    - `apps/ios/project.yml` (`MARKETING_VERSION` & `CURRENT_PROJECT_VERSION`) & `apps/ios/Sources/Store/OrbitIosStore.swift` (`appShortVersion` fallback)
+   - `apps/macos/project.yml` (`MARKETING_VERSION` & `CURRENT_PROJECT_VERSION`)
 3. Update [`CHANGELOG.md`](../../CHANGELOG.md) if shipping notable release highlights.
 4. Commit `chore(release): prepare vX.Y.Z`, push, open a PR to `main`, wait for CI to pass, and merge.
 

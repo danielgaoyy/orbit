@@ -32,6 +32,7 @@ VERSION_BUMP_FILES = {
     "apps/harmony/AppScope/app.json5",
     "apps/ios/project.yml",
     "apps/ios/Sources/Store/OrbitIosStore.swift",
+    "apps/macos/project.yml",
 }
 
 SENSITIVE_VERSION_FILES = {
@@ -46,6 +47,7 @@ SENSITIVE_VERSION_FILES = {
     # Also wires OrbitAppleKit packages, XCFramework links, and deployment targets: only pure version bumps may skip Apple CI.
     "apps/ios/project.yml",
     "apps/ios/Sources/Store/OrbitIosStore.swift",
+    "apps/macos/project.yml",
 }
 
 VERSION_LINE_RE = re.compile(
@@ -189,6 +191,7 @@ def main() -> int:
             "windows_rust": "false" if release_bump_push else "true",
             "windows_frontend": "false" if release_bump_push else "true",
             "ios": "false" if release_bump_push else "true",
+            "macos_native": "false" if release_bump_push else "true",
             "android": "false" if release_bump_push else "true",
             "bindings_sync": "false" if release_bump_push else "true",
         }
@@ -211,6 +214,7 @@ def main() -> int:
                 "windows_rust": "true",
                 "windows_frontend": "true",
                 "ios": "true",
+                "macos_native": "true",
                 "android": "true",
                 "bindings_sync": "true",
             }
@@ -226,6 +230,7 @@ def main() -> int:
                 "windows_rust": "false",
                 "windows_frontend": "false",
                 "ios": "false",
+                "macos_native": "false",
                 "android": "false",
                 "bindings_sync": "false",
             }
@@ -240,6 +245,7 @@ def main() -> int:
                 "windows_rust": "false",
                 "windows_frontend": "false",
                 "ios": "false",
+                "macos_native": "false",
                 "android": "false",
                 "bindings_sync": "false",
             }
@@ -254,6 +260,7 @@ def main() -> int:
                 "windows_rust": "false",
                 "windows_frontend": "false",
                 "ios": "false",
+                "macos_native": "false",
                 "android": "false",
                 "bindings_sync": "false",
             }
@@ -323,7 +330,6 @@ def main() -> int:
                 (
                     "apps/ios/",
                     "apps/apple/",
-                    "apps/macos/",
                     "crates/orbit-ffi-uniffi/",
                     "crates/orbit-uniffi-bindgen/",
                     "crates/orbit-client-core/",
@@ -338,6 +344,27 @@ def main() -> int:
                     "scripts/sync-bindings.sh",
                     "scripts/build-apple-xcframework.sh",
                     "scripts/gen-mobile-avatars.mjs",
+                    "scripts/check-mobile-guards.mjs",
+                },
+            )
+            macos_native = ci_touched or matches_any(
+                files,
+                (
+                    "apps/macos/",
+                    "apps/apple/",
+                    "crates/orbit-ffi-uniffi/",
+                    "crates/orbit-uniffi-bindgen/",
+                    "crates/orbit-client-core/",
+                    "crates/orbit-protocol/",
+                    "crates/orbit-crypto/",
+                    "crates/orbit-store/",
+                    "crates/orbit-relay-transport/",
+                ),
+                {
+                    "Cargo.toml",
+                    "Cargo.lock",
+                    "scripts/sync-bindings.sh",
+                    "scripts/build-apple-xcframework.sh",
                     "scripts/check-mobile-guards.mjs",
                 },
             )
@@ -386,6 +413,7 @@ def main() -> int:
                 "windows_rust": "true" if windows_rust else "false",
                 "windows_frontend": "true" if windows_frontend else "false",
                 "ios": "true" if ios else "false",
+                "macos_native": "true" if macos_native else "false",
                 "android": "true" if android else "false",
                 "bindings_sync": "true" if bindings_sync else "false",
             }

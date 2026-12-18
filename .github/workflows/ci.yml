@@ -35,6 +35,7 @@ jobs:
       windows_rust: ${{ steps.classify.outputs.windows_rust }}
       windows_frontend: ${{ steps.classify.outputs.windows_frontend }}
       ios: ${{ steps.classify.outputs.ios }}
+      macos_native: ${{ steps.classify.outputs.macos_native }}
       android: ${{ steps.classify.outputs.android }}
       bindings_sync: ${{ steps.classify.outputs.bindings_sync }}
     steps:
@@ -546,6 +547,43 @@ jobs:
         with:
           name: ios-simulator-screenshots
           path: /tmp/ios-sim-screenshots
+
+  macos-native-tests:
+    name: Native macOS App Build & Unit Tests
+    needs: detect-changes
+    if: needs.detect-changes.outputs.macos_native == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rust-macos-native"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build macOS OrbitCoreFFI.xcframework (ci-sim profile) & Generate Xcode Project
+        run: |
+          set -euo pipefail
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          bash scripts/build-apple-xcframework.sh --platform macos --profile ci-sim
+          (cd apps/macos && xcodegen generate)
+      - name: Run OrbitMacTests (Unit + 1,000-Turn Stage Benchmark)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project apps/macos/OrbitMac.xcodeproj \
+            -scheme OrbitMac \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath apps/macos/build/DerivedData \
+            CODE_SIGN_IDENTITY='-' \
+            DEVELOPMENT_TEAM='' \
+            test
 
   android-build-check:
     name: Native Android UniFFI & Debug APK Build

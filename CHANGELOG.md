@@ -10,6 +10,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.0] - 2026-12-19
+
+### Added
+- **Full Native macOS 26 (Tahoe) Feature Parity (`apps/macos`)**: completed end-to-end feature alignment of Orbit's native AppKit/SwiftUI macOS desktop client against every module of the Tauri desktop app, engineered natively with Liquid Glass chrome, 120Hz rendering discipline, and zero webview wrappers ([#337](https://github.com/danielgaoyy/orbit/pull/337)):
+  - **App Shell, Modals & Multi-Host Fleet Sidebar**: native in-window modal Settings sheet (`beginSheet`), P0 fail-closed approval notifications (`ORBIT_REVIEW_ONLY_CATEGORY`), live MenuBar HUD, Sparkle 2 updater, Command Palette / Quick Open (`⌘K`/`⌘P`), onboarding & workspace modals, native AppKit source-list row heights, cold-launch auto-select with strict no-op re-click, `@host:`/`@provider:` filtering, and drag-and-drop workspace payloads.
+  - **Conversation Stage, Rich Media, Outline & Overview**: exact `NSScrollView` bottom pinning (eliminating bottom upward bounce), deterministic Rust-paginated `VStack`, fail-closed `XMLParser` SVG & MathML sanitizers (blocking XSS/XXE/DTD), Mermaid/Graphviz/KaTeX/AVKit/PDFKit renderers, leading-edge pure-scroll Outline Jump Rail (without altering turn backgrounds/layout), Plan/Approval/Failover decision docks, and depth-8 Overview plus 304pt docked Personal Agent briefing rail.
+  - **OmniComposer & Voice Dictation**: docked Plan/ToDo & Goal shelves above the composer, Queue strip, 6-group `/` slash menu with semantic SF Symbols on every command, rich 10-kind `@` mentions & symbols, unified cascading model/ACP/Hermes picker, bidirectional cross-device live draft & config sync, native Voice dictation (`AVAudioEngine` + `SFSpeechRecognizer` with audio-input entitlements), and MiniComposer.
+  - **Complete 12-Tab Workbench / Side Panel**: Git Review (hunk staging, stash, 3-way conflict resolution, PR & patrol), Files Explorer, TextKit 2 Code Editor (7-endpoint LSP, inline AI edit, UTF-16 FIM), multi-slot styled ANSI + OSC 133 Terminal, scope-isolated multi-thread `/btw`, Subagent lineage, Peer Split, Mission Board, Scripts, sandboxed Artifacts & SEP-1865 MCP Apps bridge, live CDP Browser, and Workspace Plugins AST UI.
+  - **Settings (16 Destinations), 4-Tab Automations & Trilingual Localization**: all 4 Settings groups with independent scoped host switcher and trilingual row-level search, Swift Charts usage analytics & guided multi-account/Hermes OAuth/API login, 4-tab Automations (Schedules/Triggers/Live Runs/3-Mode Workflows + Apply Winner), and **100% trilingual (`en`/`zh-Hans`/`ja`) `Localizable.xcstrings`** covering 4,695 catalog entries and all 3,051 static `OrbitL10n` calls.
+- **Shared `OrbitAppleKit` Parity Layer & Expanded Desktop UniFFI (`crates/orbit-ffi-uniffi`)**: added `desktop-ffi` exports for Git stash/conflicts/PR/LSP/FIM/CDP/account slots/plugins/session ops with synchronized Swift & Kotlin bindings, extracted 7 shared logic modules (`OrbitFuzzyMatcher`, `OrbitShortcutRegistryLogic`, `OrbitNotificationPolicyLogic`, `OrbitSettingsDomainModels`, `OrbitStageParityLogic`, `OrbitComposerShelvesLogic`, `OrbitWorkbenchParityLogic`) plus `OrbitQRCodeView` and `OrbitSyntaxHighlightRenderer` into `OrbitAppleKit` for macOS & iOS reuse ([#337](https://github.com/danielgaoyy/orbit/pull/337)).
+
+### Fixed
+- **Antigravity Credential Expiry Detection & Security Hardening**: improved Antigravity unauthenticated/revoked credential detection in `orbit-daemon` and `orbit-providers`, and resolved 97 adversarial review findings across SVG/MathML fail-closed sanitization, sandboxed `WKWebView` & MCP bridge isolation, `0o600` atomic private exports, Relay `?ft=` token redaction, `file:` URL guards, voice safety checks, and 120Hz hot-path caching ([#337](https://github.com/danielgaoyy/orbit/pull/337)).
+
+---
+
 ## [0.15.47] - 2026-12-18
 
 ### Added

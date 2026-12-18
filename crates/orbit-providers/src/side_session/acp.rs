@@ -47,7 +47,20 @@ pub fn build_acp_side_unsupported_request_reply(req_id: &Value, method: &str) ->
 
 fn acp_side_spawn_args(cfg: &WarmSideLaunchConfig) -> Vec<String> {
     if cfg.provider == ProviderKind::Antigravity {
-        vec!["acp".to_string(), "--stdio".to_string()]
+        let mut args = vec!["acp".to_string(), "--stdio".to_string()];
+        if let Some(gemini_dir) = cfg
+            .env
+            .get("ORBIT_AGY_GEMINI_DIR")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--gemini-dir".to_string());
+            args.push(gemini_dir.to_string());
+            args.push("--app-data-dir".to_string());
+            args.push("antigravity-cli".to_string());
+        }
+        args
     } else if cfg.provider == ProviderKind::Acp {
         cfg.acp_spec
             .as_ref()
@@ -56,6 +69,14 @@ fn acp_side_spawn_args(cfg: &WarmSideLaunchConfig) -> Vec<String> {
     } else {
         acp_spawn_args(cfg.provider, &cfg.executable)
     }
+}
+
+fn acp_side_child_env(cfg: &WarmSideLaunchConfig) -> std::collections::HashMap<String, String> {
+    let mut env = cfg.env.clone();
+    if cfg.provider == ProviderKind::Antigravity {
+        env.remove("ORBIT_AGY_GEMINI_DIR");
+    }
+    env
 }
 
 fn acp_init_supports_fork(init_val: &Value) -> bool {
@@ -84,12 +105,13 @@ pub(super) async fn spawn_acp_warm_side_session(
     };
 
     let spawn_args = acp_side_spawn_args(&cfg);
+    let child_env = acp_side_child_env(&cfg);
     let target_tier = cfg.side_sandbox.as_ref().map(|_| cfg.side_sandbox_tier);
     let (cmd, acp_sandbox_guard) = build_wrapped_side_command(
         &cfg.executable,
         &spawn_args,
         &cfg.cwd,
-        &cfg.env,
+        &child_env,
         cfg.side_sandbox.as_ref(),
         target_tier,
     )?;
@@ -97,7 +119,7 @@ pub(super) async fn spawn_acp_warm_side_session(
 
     let (mut cb_host, mut cb_rx) = AcpCallbackHost::new(cfg.cwd.clone());
     if let Some(ref spec) = cfg.side_sandbox {
-        cb_host.set_side_sandbox(spec.clone());
+        cb_host.set_side_sandbox(spec.without_account_slot());
     }
     let mut next_rpc_id = 1i64;
 
@@ -849,6 +871,50 @@ mod tests {
         }));
         assert_eq!(name4, "Edit");
     }
+
+    #[test]
+    fn antigravity_side_spawn_args_wire_isolated_gemini_dir_and_strip_internal_env() {
+        let mut cfg = crate::side_session::tests::sample_cfg(None);
+        cfg.provider = ProviderKind::Antigravity;
+        assert_eq!(acp_side_spawn_args(&cfg), vec!["acp", "--stdio"]);
+
+        cfg.env.insert(
+            "ORBIT_AGY_GEMINI_DIR".into(),
+            "/orbit/account_slots/antigravity/slot_2/.gemini".into(),
+        );
+        cfg.env.insert(
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR".into(),
+            "/orbit/account_slots/antigravity/slot_2/.gemini/antigravity-cli".into(),
+        );
+        cfg.env
+            .insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into());
+        assert_eq!(
+            acp_side_spawn_args(&cfg),
+            vec![
+                "acp",
+                "--stdio",
+                "--gemini-dir",
+                "/orbit/account_slots/antigravity/slot_2/.gemini",
+                "--app-data-dir",
+                "antigravity-cli",
+            ]
+        );
+
+        let child_env = acp_side_child_env(&cfg);
+        assert!(!child_env.contains_key("ORBIT_AGY_GEMINI_DIR"));
+        assert_eq!(
+            child_env
+                .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            child_env
+                .get("ANTIGRAVITY_EXECUTABLE_DATA_DIR")
+                .map(String::as_str),
+            Some("/orbit/account_slots/antigravity/slot_2/.gemini/antigravity-cli")
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -928,6 +994,150 @@ done
         assert!(
             matches!(events.try_recv(), Ok(SideTurnEvent::TextDelta(text)) if text == "fresh response")
         );
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn antigravity_side_worker_passes_gemini_dir_and_reads_isolated_slot_inside_sandbox() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit_side_agy_slot_{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("ws");
+        let fake_orbit = dir.join(".orbit");
+        let slot_2 = fake_orbit.join("account_slots/antigravity/slot_2");
+        let slot_3 = fake_orbit.join("account_slots/antigravity/slot_3");
+        let slot_2_gemini = slot_2.join(".gemini");
+        let slot_2_app = slot_2_gemini.join("antigravity-cli");
+        std::fs::create_dir_all(&ws).expect("create ws");
+        std::fs::create_dir_all(slot_2_app.join("log")).expect("create slot_2");
+        std::fs::create_dir_all(slot_3.join(".gemini/antigravity-cli")).expect("create slot_3");
+        std::fs::write(fake_orbit.join("mcp-token"), b"secret").expect("write secret");
+        std::fs::write(slot_2_app.join("antigravity-oauth-token-unified"), b"tok2")
+            .expect("write slot_2 token");
+        std::fs::write(
+            slot_2_app.join("antigravity-oauth-token-unified-session"),
+            b"",
+        )
+        .expect("write slot_2 session flag");
+        std::fs::write(
+            slot_3.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+            b"tok3",
+        )
+        .expect("write slot_3 token");
+
+        // Keep the mock executable inside `ws` so Linux `bwrap --tmpfs /tmp` does not mask it.
+        let executable = ws.join("mock-agy");
+        std::fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+gemini_dir=""
+app_data_dir=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --gemini-dir) gemini_dir="$2"; shift 2 ;;
+    --app-data-dir) app_data_dir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"agentCapabilities":{{"sessionCapabilities":{{"fork":true}}}}}}}}'
+      ;;
+    *'"method":"session/fork"'*)
+      if [ -n "${{ORBIT_AGY_GEMINI_DIR:-}}" ]; then
+        printf '%s\n' '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"ORBIT_AGY_GEMINI_DIR leaked"}}}}'
+      elif [ "$gemini_dir" != "{slot2_gemini}" ] || [ "$app_data_dir" != "antigravity-cli" ]; then
+        printf '%s\n' '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"Authentication required"}}}}'
+      elif [ "${{AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}}" != "1" ]; then
+        printf '%s\n' '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"missing force file storage env"}}}}'
+      elif [ ! -f "$gemini_dir/$app_data_dir/antigravity-oauth-token-unified" ] || [ ! -f "$gemini_dir/$app_data_dir/antigravity-oauth-token-unified-session" ]; then
+        printf '%s\n' '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"Authentication required"}}}}'
+      elif [ -e "{slot3_tok}" ] || [ -e "{mcp_tok}" ]; then
+        printf '%s\n' '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"sandbox leaked sibling secret"}}}}'
+      else
+        printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"forked-slot2"}}}}'
+      fi
+      ;;
+    *'"method":"session/prompt"'*'"sessionId":"forked-slot2"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"forked-slot2","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ok from slot_2"}}}}}}}}' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+      ;;
+  esac
+done
+"#,
+                slot2_gemini = slot_2_gemini.display(),
+                slot3_tok = slot_3
+                    .join(".gemini/antigravity-cli/antigravity-oauth-token-unified")
+                    .display(),
+                mcp_tok = fake_orbit.join("mcp-token").display(),
+            ),
+        )
+        .expect("write mock agy");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock agy");
+
+        let probe = orbit_shim::sandbox::probe_side_sandbox_support_uncached(false, None);
+        let mut cfg = sample_cfg(Some("parent-slot2"));
+        cfg.provider = ProviderKind::Antigravity;
+        cfg.executable = executable;
+        cfg.cwd = ws.clone();
+        cfg.model = None;
+        cfg.env.insert(
+            "ORBIT_AGY_GEMINI_DIR".into(),
+            slot_2_gemini.to_string_lossy().to_string(),
+        );
+        cfg.env.insert(
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR".into(),
+            slot_2_app.to_string_lossy().to_string(),
+        );
+        cfg.env
+            .insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into());
+        if probe.kernel_enforced {
+            cfg.side_sandbox = Some(orbit_shim::sandbox::SideSandboxSpec {
+                provider: ProviderKind::Antigravity,
+                cwd: ws.clone(),
+                extra_dirs: Vec::new(),
+                orbit_home: fake_orbit.clone(),
+                active_account_slot_dir: Some(slot_2.clone()),
+                ro_expose_files: Vec::new(),
+                allow_network: true,
+                extra_denied_read_paths: Vec::new(),
+                proxy_url: None,
+                bridge_socket: None,
+                bridge_exe: None,
+            });
+            cfg.side_sandbox_tier = probe.tier;
+        }
+
+        let handle =
+            tokio::time::timeout(Duration::from_secs(5), spawn_warm_side_session(cfg, None))
+                .await
+                .expect("complete Antigravity side handshake")
+                .expect("spawn Antigravity side worker on isolated slot");
+        assert_eq!(
+            handle.meta.strategy,
+            SideQuestionContextStrategy::NativeFork
+        );
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let outcome = handle
+            .run_turn(
+                WarmSideTurnRequest {
+                    prompt: "hi".into(),
+                    attachment_paths: Vec::new(),
+                    model: None,
+                    effort: None,
+                    timeouts: SideTurnTimeouts::new(
+                        Duration::from_secs(5),
+                        Duration::from_secs(10),
+                    ),
+                },
+                event_tx,
+            )
+            .await
+            .expect("finish Antigravity isolated-slot side turn");
+        assert_eq!(outcome.full_text, "ok from slot_2");
 
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

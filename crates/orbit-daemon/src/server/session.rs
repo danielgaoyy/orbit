@@ -1291,7 +1291,15 @@ async fn run_client_session_loop(
                 let is_mesh = auth.is_mesh_token();
                 let maybe_msg = match bcast {
                     DaemonBroadcast::AgentUpdated(mut agent) => {
-                        is_agent_visible_to_session(&auth, session_scope.as_ref(), &agent).then(|| {
+                        if is_agent_visible_to_session(&auth, session_scope.as_ref(), &agent) {
+                            if let Some(live_slot) =
+                                runtime.orchestrator.live_account_slot_id(&agent.agent_id).await
+                            {
+                                agent.labels.insert(
+                                    orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+                                    live_slot,
+                                );
+                            }
                             if agent.waiting_on.is_none() {
                                 let (pending, waiting_on) = runtime.orchestrator.cached_async_work_snapshot(&agent);
                                 if !agent.has_pending_async_work {
@@ -1307,8 +1315,10 @@ async fn run_client_session_loop(
                             } else if !agent.status.is_foreground_busy() {
                                 agent.foreground_phase = None;
                             }
-                            WireMessage::AgentUpdated { agent: Box::new(agent) }
-                        })
+                            Some(WireMessage::AgentUpdated { agent: Box::new(agent) })
+                        } else {
+                            None
+                        }
                     }
                     DaemonBroadcast::SessionSettled { .. } => None,
                     DaemonBroadcast::PendingPermissionsChanged(mut permissions) => {

@@ -1292,6 +1292,30 @@ impl AccountSlotsManager {
         env
     }
 
+    /// Return the single isolated slot directory that `/btw` OS sandboxes must expose when
+    /// `slot_env` directs the active provider CLI to files inside `$ORBIT_HOME/account_slots`.
+    ///
+    /// Returns `None` for `"default"`, deleted/missing slots, or env-only isolation kinds (such
+    /// as `ApiKey`, which passes `GEMINI_API_KEY` in-memory and needs no slot directory mount).
+    pub fn sandbox_slot_dir_for(
+        &self,
+        provider: ProviderKind,
+        slot_id: &str,
+        slot_env: &HashMap<String, String>,
+    ) -> Option<PathBuf> {
+        if slot_id == DEFAULT_ACCOUNT_SLOT_ID || slot_env.is_empty() {
+            return None;
+        }
+        let dir = self.slot_dir(provider, slot_id);
+        if !dir.is_dir() {
+            return None;
+        }
+        let env_references_dir = slot_env
+            .values()
+            .any(|v| !v.is_empty() && Path::new(v).starts_with(&dir));
+        env_references_dir.then_some(dir)
+    }
+
     /// Project current effective slots (detected default + isolated slots) + latest quota
     /// snapshots into `TaskRouter` availability rows.
     pub async fn routing_slot_availability(

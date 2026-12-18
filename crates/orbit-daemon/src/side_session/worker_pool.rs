@@ -541,6 +541,7 @@ impl SideSessionManager {
                 cwd: target.cwd_path.clone(),
                 extra_dirs: target.extra_dirs.clone(),
                 orbit_home: self.home_dir.clone(),
+                active_account_slot_dir: target.account_slot_dir.clone(),
                 ro_expose_files,
                 allow_network: host_allow_network,
                 extra_denied_read_paths: host_extra_denied,

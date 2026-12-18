@@ -908,6 +908,17 @@ impl AgentOrchestrator {
             Arc::clone(&done_notify),
         );
 
+        let fresh_boot_slot_to_persist =
+            if !handle.reattached_existing_shim && summary.account_slot_id().is_none() {
+                started_account_slot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            };
+
         {
             let mut live_guard = self.live_agents.write().await;
             if self.current_generation(&summary.agent_id).await != expected_gen {
@@ -940,6 +951,32 @@ impl AgentOrchestrator {
                     ingest_progress,
                 },
             );
+        }
+
+        // Persist the resolved account slot on fresh shim boot when the conversation had no
+        // explicit `orbit.account_slot_id` yet (preserving `account_generation`, `persistence_ref`,
+        // and `updated_at`) so both daemon restarts and all clients stay aligned with the exact
+        // account serving this conversation.
+        if let Some(booted_slot) = fresh_boot_slot_to_persist {
+            let aid_slot = summary.agent_id.clone();
+            let gen_slot = summary.account_generation();
+            if let Ok(Some(updated)) = self
+                .try_store(move |s| {
+                    s.update_agent_account_slot_with_options(
+                        &aid_slot,
+                        &booted_slot,
+                        gen_slot,
+                        false,
+                        true,
+                        false,
+                    )
+                })
+                .await
+            {
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(updated));
+            }
         }
 
         Ok(cmd_tx)

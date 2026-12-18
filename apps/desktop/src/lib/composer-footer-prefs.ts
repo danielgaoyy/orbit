@@ -468,10 +468,50 @@ export function filterRelevantQuotaWindows<T extends QuotaWindowLike>(
   return windows;
 }
 
+const WEEKLY_QUOTA_WINDOW_LABELS = new Set([
+  "weekly",
+  "7-day",
+  "7 day",
+  "7d",
+  "seven day",
+  "weekly limit",
+  "weekly opus",
+  "7-day opus",
+  "seven day opus",
+  "opus weekly",
+  "opus weekly limit",
+]);
+
 /**
- * Summarize a provider quota snapshot by taking the lowest known window remaining percentage
- * across windows relevant to the active `(provider, model)` (`<= 10%` danger, `<= 25%` warning)
- * plus optional remaining credits.
+ * Return `true` when `window` represents a weekly / 7-day cadence bucket (e.g.
+ * `"Gemini Models · Weekly Limit Remaining"`, `"Codex · Weekly Window"`, `"Claude · Weekly Opus"`).
+ */
+export function isWeeklyQuotaWindow(window: QuotaWindowLike): boolean {
+  const raw = (window.label ?? "").trim();
+  if (!raw) return false;
+  const sepMatch = /\s*·\s*/.exec(raw);
+  let rest =
+    sepMatch && sepMatch.index !== undefined
+      ? raw.slice(sepMatch.index + sepMatch[0].length).trim()
+      : raw;
+  rest = rest.replace(/\s+limit\s+remaining$/i, "").trim();
+  rest = rest.replace(/\s+remaining$/i, "").trim();
+  const withoutWindow = rest.replace(/\s+window$/i, "").trim();
+  if (withoutWindow.length > 0) {
+    rest = withoutWindow;
+  }
+  const normalized = rest.toLowerCase();
+  return (
+    WEEKLY_QUOTA_WINDOW_LABELS.has(normalized) ||
+    /\b(?:weekly|7[\s-]?day|seven[\s-]?day|7d)\b/.test(normalized)
+  );
+}
+
+/**
+ * Summarize a provider quota snapshot for `ComposerQuotaPill`, scoping to windows relevant to
+ * the active `(provider, model)` and always displaying the **weekly** quota window when available
+ * (never letting a tighter 5-hour window override the weekly readout). Falls back to known
+ * non-weekly windows only when the provider/tier reports no known weekly window.
  */
 export function resolveQuotaSummary(
   snapshot:
@@ -493,9 +533,14 @@ export function resolveQuotaSummary(
         }
       : undefined;
   const relevantWindows = filterRelevantQuotaWindows(snapshot.windows, effectiveContext);
+  const knownWindows = relevantWindows.filter(
+    (w) => !w.unknown && Number.isFinite(w.used_percent),
+  );
+  const weeklyWindows = knownWindows.filter(isWeeklyQuotaWindow);
+  const targetWindows = weeklyWindows.length > 0 ? weeklyWindows : knownWindows;
+
   let minRemaining: number | null = null;
-  for (const w of relevantWindows) {
-    if (w.unknown || !Number.isFinite(w.used_percent)) continue;
+  for (const w of targetWindows) {
     const rem = Math.max(0, Math.min(100, 100 - w.used_percent));
     minRemaining = minRemaining === null ? rem : Math.min(minRemaining, rem);
   }

@@ -87,22 +87,32 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     }
   }, []);
 
-  // Passive initial quota fetch when host has zero cached snapshots yet.
+  // Passive initial quota & account-slot fetch when host has zero cached data yet.
   useEffect(() => {
-    if (!hostId || !provider || quotas.length > 0) return;
+    if (!hostId || !provider || (quotas.length > 0 && allSlots.length > 0)) return;
     return scheduleIdleTask(() => {
-      if (shouldRunWithTtl(lastIdleProbeByHost, hostId, IDLE_PROBE_TTL_MS)) {
+      if (allSlots.length === 0) {
+        void orbitIpc.listAccountSlots(hostId).catch(() => null);
+      }
+      if (quotas.length === 0 && shouldRunWithTtl(lastIdleProbeByHost, hostId, IDLE_PROBE_TTL_MS)) {
         void orbitIpc.refreshQuotas(hostId).catch(() => null);
       }
     }, 1500);
-  }, [hostId, provider, quotas.length]);
+  }, [hostId, provider, quotas.length, allSlots.length]);
 
   const revalidateQuotas = useCallback(async () => {
     if (!hostId) return;
-    if (shouldRunWithTtl(lastQuotaProbeByHost, hostId, QUOTA_REVALIDATE_TTL_MS)) {
-      await orbitIpc.refreshQuotas(hostId).catch(() => null);
+    const tasks: Promise<unknown>[] = [];
+    if (allSlots.length === 0) {
+      tasks.push(orbitIpc.listAccountSlots(hostId).catch(() => null));
     }
-  }, [hostId]);
+    if (shouldRunWithTtl(lastQuotaProbeByHost, hostId, QUOTA_REVALIDATE_TTL_MS)) {
+      tasks.push(orbitIpc.refreshQuotas(hostId).catch(() => null));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }, [hostId, allSlots.length]);
 
   const { markFresh } = useAutoRevalidate({
     scopeKey: hostId,
@@ -145,7 +155,17 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     const slot = resolveActiveSlotForAgent(slotHint, providerSlots, activeFailover);
     const snap = slot
       ? findQuotaSnapshotForSlot(slot, quotas)
-      : (quotas.find(
+      : ((pinnedSlotId
+          ? findQuotaSnapshotForSlot(
+              {
+                provider,
+                slot_id: pinnedSlotId,
+                is_system_default: pinnedSlotId === DEFAULT_ACCOUNT_SLOT_ID,
+              },
+              quotas,
+            )
+          : null) ??
+        quotas.find(
           (q) =>
             q.provider === provider &&
             (!q.account_slot_id || q.account_slot_id === DEFAULT_ACCOUNT_SLOT_ID),

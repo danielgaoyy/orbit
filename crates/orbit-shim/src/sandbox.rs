@@ -779,6 +779,14 @@ pub struct SideSandboxSpec {
     pub extra_dirs: Vec<PathBuf>,
     /// Orbit home directory (`~/.orbit` or `$ORBIT_HOME`), unconditionally hidden inside sandbox.
     pub orbit_home: PathBuf,
+    /// Optional single active isolated account-slot directory under
+    /// `$ORBIT_HOME/account_slots/<provider>/<slot_id>` required by the active `/btw` provider
+    /// CLI to authenticate and read/fork its isolated session state.
+    ///
+    /// Strictly validated to a single `<orbit_home>/account_slots/<provider>/<slot_id>`
+    /// directory — sibling slots, other providers' slots, `accounts.json`, and all other
+    /// `$ORBIT_HOME` secrets remain completely hidden.
+    pub active_account_slot_dir: Option<PathBuf>,
     /// Single host files exposed read-only as `(host_path, linux_guest_path)` (e.g. per-worker
     /// scoped read-only MCP config mounted at `/tmp/.orbit-side-mcp.json` on Linux, or literal
     /// read-allowed on macOS).
@@ -804,6 +812,14 @@ impl SideSandboxSpec {
     /// Disk-backed scratch root under `$ORBIT_HOME/btw-scratch` for Linux CoW overlays.
     pub fn scratch_base_dir(&self) -> PathBuf {
         self.orbit_home.join("btw-scratch")
+    }
+
+    /// Return a copy of this spec without any isolated account-slot exposure (for ACP
+    /// `terminal/create` child shells, which never need provider auth directories).
+    pub fn without_account_slot(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.active_account_slot_dir = None;
+        cloned
     }
 }
 
@@ -1191,6 +1207,17 @@ const PROVIDER_CONFIG_POISON_ENTRIES: &[&str] = &[
     "agent/keybindings.json",
     "agent/AGENTS.md",
     "agent/mcp.json",
+    "antigravity-cli/settings.json",
+    "antigravity-cli/settings.local.json",
+    "antigravity-cli/hooks",
+    "antigravity-cli/plugins",
+    "antigravity-cli/commands",
+    "antigravity-cli/agents",
+    "antigravity-cli/skills",
+    "antigravity-cli/extensions",
+    "antigravity-cli/builtin",
+    "antigravity-cli/mcp",
+    "antigravity-cli/bin",
 ];
 
 /// Safe runtime-data subdirectories inside an active provider directory that may be bound writable
@@ -1210,11 +1237,74 @@ fn active_provider_ro_writable_subdirs(provider: ProviderKind) -> &'static [&'st
             "paste-cache",
             "plans",
         ],
-        ProviderKind::Antigravity | ProviderKind::GeminiCli => {
-            &["tmp", "antigravity/brain", "antigravity/conversations"]
-        }
-        ProviderKind::Pi => &["agent/sessions"],
+        ProviderKind::Antigravity | ProviderKind::GeminiCli => &[
+            "tmp",
+            "antigravity/brain",
+            "antigravity/conversations",
+            "antigravity-cli/brain",
+            "antigravity-cli/conversations",
+            "antigravity-cli/log",
+            "antigravity-cli/cache",
+            "antigravity-cli/crashes",
+            "antigravity-cli/presence",
+            "antigravity-cli/annotations",
+            "antigravity-cli/implicit",
+            "antigravity-cli/daemon",
+            "antigravity-cli/updater",
+        ],
+        ProviderKind::Pi => &["agent/sessions", "sessions"],
         _ => &[],
+    }
+}
+
+/// Strictly validate `spec.active_account_slot_dir` to ensure it resolves to an exact, existing
+/// `<orbit_home>/account_slots/<provider>/<slot_id>` directory (never `account_slots` wholesale,
+/// never a symlink escaping the provider root, never another provider's slot, and never `"default"`).
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+fn validated_active_account_slot_dir(
+    spec: &SideSandboxSpec,
+    orbit_home_canon: &Path,
+) -> Option<PathBuf> {
+    let candidate = spec.active_account_slot_dir.as_deref()?;
+    let expected_provider_root = orbit_home_canon
+        .join("account_slots")
+        .join(spec.provider.slug());
+    let expected_provider_root_canon = fs::canonicalize(&expected_provider_root).ok()?;
+    let slot_canon = fs::canonicalize(candidate).ok()?;
+    if !slot_canon.is_dir() {
+        return None;
+    }
+    let rel = slot_canon
+        .strip_prefix(&expected_provider_root_canon)
+        .ok()?;
+    let mut comps = rel.components();
+    let Some(std::path::Component::Normal(slot_name)) = comps.next() else {
+        return None;
+    };
+    if comps.next().is_some() {
+        return None;
+    }
+    let slot_name_str = slot_name.to_str()?;
+    if slot_name_str.is_empty()
+        || slot_name_str == "."
+        || slot_name_str == ".."
+        || slot_name_str.eq_ignore_ascii_case(orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID)
+    {
+        return None;
+    }
+    Some(slot_canon)
+}
+
+/// Return the provider runtime directory inside an isolated account slot directory (when present).
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+fn active_provider_slot_runtime_dir(provider: ProviderKind, slot_canon: &Path) -> Option<PathBuf> {
+    match provider {
+        ProviderKind::ClaudeCode | ProviderKind::Pi => Some(slot_canon.to_path_buf()),
+        ProviderKind::Antigravity | ProviderKind::GeminiCli => {
+            let gemini_dir = slot_canon.join(".gemini");
+            gemini_dir.is_dir().then_some(gemini_dir)
+        }
+        _ => None,
     }
 }
 
@@ -1271,6 +1361,7 @@ fn side_denied_credential_paths(
         raw_paths.push(home.join(".gemini/oauth_creds.json"));
         raw_paths.push(home.join(".gemini/google_accounts.json"));
         raw_paths.push(home.join(".gemini/antigravity"));
+        raw_paths.push(home.join(".gemini/antigravity-cli"));
     }
     if spec.provider != ProviderKind::Pi {
         raw_paths.push(home.join(".pi/agent/auth.json"));
@@ -1303,6 +1394,66 @@ fn active_provider_runtime_dir(provider: ProviderKind, home: &Path) -> Option<Pa
 fn current_unix_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn bind_provider_ro_writable_subdirs(
+    args: &mut Vec<OsString>,
+    provider: ProviderKind,
+    prov_dir: &Path,
+    cwd_canon: &Path,
+) {
+    if !prov_dir.is_dir() {
+        return;
+    }
+    let prov_canon = canonicalize_with_ancestor(prov_dir).unwrap_or_else(|| prov_dir.to_path_buf());
+    for rel_sub in active_provider_ro_writable_subdirs(provider) {
+        let sub = prov_canon.join(rel_sub);
+        if sub.is_dir() {
+            let sub_canon = canonicalize_with_ancestor(&sub).unwrap_or(sub);
+            if sub_canon.starts_with(&prov_canon) && !cwd_canon.starts_with(&sub_canon) {
+                args.extend([
+                    "--bind".into(),
+                    sub_canon.as_os_str().into(),
+                    sub_canon.as_os_str().into(),
+                ]);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn mount_active_account_slot_bwrap(
+    args: &mut Vec<OsString>,
+    spec: &SideSandboxSpec,
+    slot_canon: &Path,
+    cwd_canon: &Path,
+    scratch_root: Option<&Path>,
+) -> io::Result<()> {
+    if let Some(scratch) = scratch_root {
+        let s_up = scratch.join("slot_up");
+        let s_wk = scratch.join("slot_wk");
+        fs::create_dir_all(&s_up)?;
+        fs::create_dir_all(&s_wk)?;
+        args.extend([
+            "--overlay-src".into(),
+            slot_canon.as_os_str().into(),
+            "--overlay".into(),
+            s_up.into(),
+            s_wk.into(),
+            slot_canon.as_os_str().into(),
+        ]);
+    } else {
+        args.extend([
+            "--ro-bind".into(),
+            slot_canon.as_os_str().into(),
+            slot_canon.as_os_str().into(),
+        ]);
+        if let Some(slot_prov_dir) = active_provider_slot_runtime_dir(spec.provider, slot_canon) {
+            bind_provider_ro_writable_subdirs(args, spec.provider, &slot_prov_dir, cwd_canon);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -1384,7 +1535,9 @@ fn side_bubblewrap_args(
     }
 
     // 2. Unconditionally hide entire `$ORBIT_HOME`, while selectively re-exposing safe
-    //    workspace worktrees (`cwd`) and non-secret `extra_dirs` (e.g. `attachments`).
+    //    workspace worktrees (`cwd`), non-secret `extra_dirs` (e.g. `attachments`), and at most
+    //    the single validated active account-slot directory for this worker's provider.
+    let validated_slot_canon = validated_active_account_slot_dir(spec, &orbit_home_canon);
     let cwd_is_orbit_home = cwd_canon == orbit_home_canon;
     if !cwd_is_orbit_home && orbit_home_canon.is_dir() {
         args.extend(["--tmpfs".into(), orbit_home_canon.as_os_str().into()]);
@@ -1430,18 +1583,29 @@ fn side_bubblewrap_args(
             }
         }
 
+        if let Some(ref slot_canon) = validated_slot_canon {
+            mount_active_account_slot_bwrap(&mut args, spec, slot_canon, &cwd_canon, scratch_root)?;
+        }
+
         args.extend(["--remount-ro".into(), orbit_home_canon.as_os_str().into()]);
     } else if cwd_is_orbit_home {
         // Bizarre edge case where `cwd == $ORBIT_HOME`: hide every individual secret entry.
         for entry in ORBIT_HOME_SECRET_ENTRIES {
             let p = orbit_home_canon.join(entry);
             if p.is_dir() {
-                args.extend([
-                    "--tmpfs".into(),
-                    p.as_os_str().into(),
-                    "--remount-ro".into(),
-                    p.into(),
-                ]);
+                args.extend(["--tmpfs".into(), p.as_os_str().into()]);
+                if *entry == "account_slots"
+                    && let Some(ref slot_canon) = validated_slot_canon
+                {
+                    mount_active_account_slot_bwrap(
+                        &mut args,
+                        spec,
+                        slot_canon,
+                        &cwd_canon,
+                        scratch_root,
+                    )?;
+                }
+                args.extend(["--remount-ro".into(), p.into()]);
             } else if p.exists() {
                 args.extend(["--ro-bind".into(), "/dev/null".into(), p.into()]);
             }
@@ -1464,24 +1628,9 @@ fn side_bubblewrap_args(
     //    writable (otherwise missing `settings.json`, `hooks/`, or `CLAUDE.md` could be planted
     //    on the host!). Bind ONLY known safe runtime-data subdirectories that already exist and
     //    do not contain `cwd`, keeping the provider root strictly read-only.
-    if !use_overlay
-        && let Some(prov_dir) = active_provider_runtime_dir(spec.provider, &home_canon)
-        && prov_dir.is_dir()
+    if !use_overlay && let Some(prov_dir) = active_provider_runtime_dir(spec.provider, &home_canon)
     {
-        let prov_canon = canonicalize_with_ancestor(&prov_dir).unwrap_or(prov_dir);
-        for rel_sub in active_provider_ro_writable_subdirs(spec.provider) {
-            let sub = prov_canon.join(rel_sub);
-            if sub.is_dir() {
-                let sub_canon = canonicalize_with_ancestor(&sub).unwrap_or(sub);
-                if sub_canon.starts_with(&prov_canon) && !cwd_canon.starts_with(&sub_canon) {
-                    args.extend([
-                        "--bind".into(),
-                        sub_canon.as_os_str().into(),
-                        sub_canon.as_os_str().into(),
-                    ]);
-                }
-            }
-        }
+        bind_provider_ro_writable_subdirs(&mut args, spec.provider, &prov_dir, &cwd_canon);
     }
 
     // 4. Hide expanded credential paths (canonicalized & deduplicated so `bwrap` never tries to
@@ -1494,7 +1643,14 @@ fn side_bubblewrap_args(
         }
     }
     for path in canonical_denied {
-        if !cwd_is_orbit_home && orbit_home_canon.is_dir() && path.starts_with(&orbit_home_canon) {
+        let inside_exposed_slot = validated_slot_canon
+            .as_ref()
+            .is_some_and(|slot| path.starts_with(slot));
+        if !cwd_is_orbit_home
+            && orbit_home_canon.is_dir()
+            && path.starts_with(&orbit_home_canon)
+            && !inside_exposed_slot
+        {
             continue;
         }
         if cwd_canon == path || cwd_canon.starts_with(&path) {
@@ -1647,6 +1803,50 @@ fn sbpl_escape_regex(raw: &str) -> io::Result<String> {
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
+fn emit_sbpl_provider_dir_write_rules(
+    p: &mut String,
+    prov_canon: &Path,
+    provider: ProviderKind,
+    home_canon: Option<&Path>,
+    cwd_canon: &Path,
+) -> io::Result<()> {
+    use std::fmt::Write;
+    if cwd_canon.starts_with(prov_canon) {
+        return Ok(());
+    }
+    let _ = writeln!(
+        p,
+        "(allow file-write* (subpath {}))",
+        sbpl_escape_literal(prov_canon)?
+    );
+    if provider == ProviderKind::ClaudeCode
+        && let Some(home_str) = home_canon.and_then(Path::to_str)
+    {
+        let escaped_home = sbpl_escape_regex(home_str)?;
+        let _ = writeln!(
+            p,
+            "(allow file-write* (regex \"^{escaped_home}/\\\\.claude\\\\.json(\\\\..*)?$\"))"
+        );
+    }
+    for entry in PROVIDER_CONFIG_POISON_ENTRIES {
+        let locked = prov_canon.join(entry);
+        let _ = writeln!(
+            p,
+            "(deny file-write* (subpath {}))",
+            sbpl_escape_literal(&locked)?
+        );
+    }
+    if let Some(prov_str) = prov_canon.to_str() {
+        let escaped_prov = sbpl_escape_regex(prov_str)?;
+        let _ = writeln!(
+            p,
+            "(deny file-write* (regex \"^{escaped_prov}/(.*/)?settings[^/]*\\\\.json$\"))"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
     use std::fmt::Write;
     let home = PathBuf::from(env::var_os("HOME").ok_or_else(|| invalid("user home unavailable"))?);
@@ -1745,57 +1945,36 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
     //    immediately followed by config-poisoning write denies (last-match-wins).
     if let Some(prov_dir) = active_provider_runtime_dir(spec.provider, &home_canon) {
         let prov_canon = canonicalize_with_ancestor(&prov_dir).unwrap_or(prov_dir);
-        if !cwd_canon.starts_with(&prov_canon) {
-            let _ = writeln!(
-                p,
-                "(allow file-write* (subpath {}))",
-                sbpl_escape_literal(&prov_canon)?
-            );
-            if spec.provider == ProviderKind::ClaudeCode
-                && let Some(home_str) = home_canon.to_str()
-            {
-                let escaped_home = sbpl_escape_regex(home_str)?;
-                let _ = writeln!(
-                    p,
-                    "(allow file-write* (regex \"^{escaped_home}/\\\\.claude\\\\.json(\\\\..*)?$\"))"
-                );
-            }
-            for entry in PROVIDER_CONFIG_POISON_ENTRIES {
-                let locked = prov_canon.join(entry);
-                let _ = writeln!(
-                    p,
-                    "(deny file-write* (subpath {}))",
-                    sbpl_escape_literal(&locked)?
-                );
-            }
-            if let Some(prov_str) = prov_canon.to_str() {
-                let escaped_prov = sbpl_escape_regex(prov_str)?;
-                let _ = writeln!(
-                    p,
-                    "(deny file-write* (regex \"^{escaped_prov}/(.*/)?settings[^/]*\\\\.json$\"))"
-                );
-            }
-        }
+        emit_sbpl_provider_dir_write_rules(
+            &mut p,
+            &prov_canon,
+            spec.provider,
+            Some(&home_canon),
+            &cwd_canon,
+        )?;
     }
 
     // 4. Denied credential paths + entire `$ORBIT_HOME`.
     let mut denied = side_denied_credential_paths(spec, &home)?;
     denied.insert(spec.orbit_home.clone());
     denied.insert(orbit_home_canon.clone());
-    for path in denied {
-        if cwd_canon == path
-            || (cwd_canon.starts_with(&path) && path != orbit_home_canon && path != spec.orbit_home)
+    for path in &denied {
+        if cwd_canon == *path
+            || (cwd_canon.starts_with(path)
+                && *path != orbit_home_canon
+                && *path != spec.orbit_home)
         {
             continue;
         }
         let _ = writeln!(
             p,
             "(deny file-read* file-write* (subpath {}))",
-            sbpl_escape_literal(&path)?
+            sbpl_escape_literal(path)?
         );
     }
 
-    // 5. Safe read-only re-exposures AFTER `$ORBIT_HOME` deny (last-match-wins; write stays denied!).
+    // 5. Safe re-exposures AFTER `$ORBIT_HOME` deny (last-match-wins; worktrees/extras stay RO,
+    //    and at most the single validated active account-slot directory gets scoped access).
     if cwd_canon.starts_with(&orbit_home_canon)
         && is_safe_orbit_home_subpath(&cwd_canon, &orbit_home_canon)
     {
@@ -1817,6 +1996,48 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
                     p,
                     "(allow file-read* (subpath {}))",
                     sbpl_escape_literal(e)?
+                );
+            }
+        }
+    }
+    if let Some(slot_canon) = validated_active_account_slot_dir(spec, &orbit_home_canon) {
+        let mut slot_paths = BTreeSet::new();
+        if let Some(raw_slot) = spec.active_account_slot_dir.as_deref() {
+            slot_paths.insert(raw_slot.to_path_buf());
+        }
+        slot_paths.insert(slot_canon.clone());
+        for s in &slot_paths {
+            let _ = writeln!(
+                p,
+                "(allow file-read* (subpath {}))",
+                sbpl_escape_literal(s)?
+            );
+        }
+        if let Some(slot_prov_dir) = active_provider_slot_runtime_dir(spec.provider, &slot_canon) {
+            let slot_prov_canon =
+                canonicalize_with_ancestor(&slot_prov_dir).unwrap_or(slot_prov_dir);
+            emit_sbpl_provider_dir_write_rules(
+                &mut p,
+                &slot_prov_canon,
+                spec.provider,
+                None,
+                &cwd_canon,
+            )?;
+        }
+        // Re-apply any explicit admin `denied` path nested inside the active slot directory.
+        for path in &denied {
+            if *path != orbit_home_canon
+                && *path != spec.orbit_home
+                && (path.starts_with(&slot_canon)
+                    || spec
+                        .active_account_slot_dir
+                        .as_deref()
+                        .is_some_and(|raw| path.starts_with(raw)))
+            {
+                let _ = writeln!(
+                    p,
+                    "(deny file-read* file-write* (subpath {}))",
+                    sbpl_escape_literal(path)?
                 );
             }
         }
@@ -1977,6 +2198,7 @@ mod tests {
             cwd: home.clone(),
             extra_dirs: vec![attachments.clone()],
             orbit_home: orbit_home.clone(),
+            active_account_slot_dir: None,
             ro_expose_files: vec![(mcp_file.clone(), PathBuf::from("/tmp/.orbit-side-mcp.json"))],
             allow_network: true,
             extra_denied_read_paths: Vec::new(),
@@ -2064,6 +2286,7 @@ mod tests {
             cwd: sym_ws.clone(),
             extra_dirs: Vec::new(),
             orbit_home: fake_orbit,
+            active_account_slot_dir: None,
             ro_expose_files: vec![(mcp_file, PathBuf::from("/tmp/.orbit-side-mcp.json"))],
             allow_network: true,
             extra_denied_read_paths: Vec::new(),
@@ -2152,6 +2375,7 @@ mod tests {
             cwd: worktree.clone(),
             extra_dirs: vec![attachments.clone()],
             orbit_home: fake_orbit.clone(),
+            active_account_slot_dir: None,
             ro_expose_files: vec![(mcp_file, PathBuf::from("/tmp/.orbit-side-mcp.json"))],
             allow_network: true,
             extra_denied_read_paths: Vec::new(),
@@ -2229,6 +2453,246 @@ mod tests {
             // Host workspace MUST remain 100% byte-identical!
             assert_eq!(fs::read_to_string(worktree.join("hello.txt"))?, "original");
             assert!(!worktree.join("build.tmp").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn active_account_slot_validation_rejects_escapes_and_exposes_only_target_slot()
+    -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ws = tmp.path().join("ws");
+        let orbit_home = tmp.path().join(".orbit");
+        let agy_slot_2 = orbit_home.join("account_slots/antigravity/slot_2");
+        let agy_slot_3 = orbit_home.join("account_slots/antigravity/slot_3");
+        let claude_slot_1 = orbit_home.join("account_slots/claude_code/slot_1");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&ws)?;
+        fs::create_dir_all(agy_slot_2.join(".gemini/antigravity-cli/log"))?;
+        fs::create_dir_all(agy_slot_3.join(".gemini/antigravity-cli"))?;
+        fs::create_dir_all(&claude_slot_1)?;
+        fs::create_dir_all(&outside)?;
+        let symlink_escape = orbit_home.join("account_slots/antigravity/slot_escape");
+        std::os::unix::fs::symlink(&outside, &symlink_escape)?;
+
+        let orbit_canon = fs::canonicalize(&orbit_home)?;
+        let base_spec = |slot: Option<PathBuf>| SideSandboxSpec {
+            provider: ProviderKind::Antigravity,
+            cwd: ws.clone(),
+            extra_dirs: Vec::new(),
+            orbit_home: orbit_home.clone(),
+            active_account_slot_dir: slot,
+            ro_expose_files: Vec::new(),
+            allow_network: true,
+            extra_denied_read_paths: Vec::new(),
+            proxy_url: None,
+            bridge_socket: None,
+            bridge_exe: None,
+        };
+
+        // Valid single slot resolves to canonical path.
+        let valid = base_spec(Some(agy_slot_2.clone()));
+        assert_eq!(
+            validated_active_account_slot_dir(&valid, &orbit_canon),
+            Some(fs::canonicalize(&agy_slot_2)?)
+        );
+        assert!(
+            valid
+                .without_account_slot()
+                .active_account_slot_dir
+                .is_none()
+        );
+
+        // Invalid candidates are rejected unconditionally.
+        for rejected in [
+            orbit_home.join("account_slots"),
+            orbit_home.join("account_slots/antigravity"),
+            agy_slot_2.join(".gemini"),
+            claude_slot_1.clone(),
+            symlink_escape,
+            orbit_home.join("account_slots/antigravity/default"),
+            orbit_home.join("account_slots/antigravity/slot_missing"),
+        ] {
+            let s = base_spec(Some(rejected.clone()));
+            assert_eq!(
+                validated_active_account_slot_dir(&s, &orbit_canon),
+                None,
+                "must reject invalid active_account_slot_dir `{}`",
+                rejected.display()
+            );
+        }
+
+        // Verify Linux bwrap args expose ONLY slot_2 (never slot_3 or claude_slot_1).
+        let slot_2_canon = fs::canonicalize(&agy_slot_2)?;
+        let slot_3_canon = fs::canonicalize(&agy_slot_3)?;
+        let bwrap_ro = side_bubblewrap_args(&valid, None, None)?;
+        assert!(bwrap_ro.contains(&slot_2_canon.as_os_str().to_os_string()));
+        assert!(!bwrap_ro.contains(&slot_3_canon.as_os_str().to_os_string()));
+        assert!(
+            bwrap_ro.contains(
+                &fs::canonicalize(agy_slot_2.join(".gemini/antigravity-cli/log"))?
+                    .as_os_str()
+                    .to_os_string()
+            ),
+            "KernelReadOnly must bind safe antigravity-cli runtime subdirs inside active slot"
+        );
+
+        // Verify macOS Seatbelt profile re-allows ONLY slot_2 AFTER orbit_home deny and still
+        // blocks config poisoning inside slot_2/.gemini/antigravity-cli.
+        let sbpl_text = side_sbpl(&valid, None)?;
+        let orbit_deny_idx = sbpl_text
+            .find(&format!(
+                "(deny file-read* file-write* (subpath \"{}\"))",
+                orbit_canon.display()
+            ))
+            .expect("orbit_home deny present");
+        let slot_read_idx = sbpl_text
+            .find(&format!(
+                "(allow file-read* (subpath \"{}\"))",
+                slot_2_canon.display()
+            ))
+            .expect("active slot read allow present");
+        let slot_write_idx = sbpl_text
+            .find(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                slot_2_canon.join(".gemini").display()
+            ))
+            .expect("active slot .gemini write allow present");
+        let slot_settings_deny_idx = sbpl_text
+            .find(&format!(
+                "(deny file-write* (subpath \"{}\"))",
+                slot_2_canon
+                    .join(".gemini/antigravity-cli/settings.json")
+                    .display()
+            ))
+            .expect("active slot antigravity-cli/settings.json deny present");
+        assert!(orbit_deny_idx < slot_read_idx);
+        assert!(slot_read_idx < slot_write_idx);
+        assert!(slot_write_idx < slot_settings_deny_idx);
+        assert!(!sbpl_text.contains(&slot_3_canon.display().to_string()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn side_sandbox_live_exposes_only_active_account_slot_and_hides_siblings()
+    -> io::Result<()> {
+        let _guard = crate::tests::SHIM_TEST_LOCK.lock().await;
+        let probe = probe_side_sandbox_support_uncached(false, None);
+        if !probe.kernel_enforced {
+            return Ok(());
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let ws = tmp.path().join("ws");
+        let fake_orbit = tmp.path().join(".orbit");
+        let slot_2 = fake_orbit.join("account_slots/antigravity/slot_2");
+        let slot_3 = fake_orbit.join("account_slots/antigravity/slot_3");
+        let claude_slot_1 = fake_orbit.join("account_slots/claude_code/slot_1");
+        fs::create_dir_all(&ws)?;
+        fs::create_dir_all(slot_2.join(".gemini/antigravity-cli/log"))?;
+        fs::create_dir_all(slot_3.join(".gemini/antigravity-cli"))?;
+        fs::create_dir_all(&claude_slot_1)?;
+
+        fs::write(fake_orbit.join("mcp-token"), b"orbit-secret")?;
+        fs::write(fake_orbit.join("accounts.json"), b"{\"slots\":[]}")?;
+        fs::write(
+            slot_2.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+            b"slot2-token",
+        )?;
+        fs::write(
+            slot_3.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+            b"slot3-token",
+        )?;
+        fs::write(claude_slot_1.join(".credentials.json"), b"claude-secret")?;
+
+        let spec = SideSandboxSpec {
+            provider: ProviderKind::Antigravity,
+            cwd: ws.clone(),
+            extra_dirs: Vec::new(),
+            orbit_home: fake_orbit.clone(),
+            active_account_slot_dir: Some(slot_2.clone()),
+            ro_expose_files: Vec::new(),
+            allow_network: true,
+            extra_denied_read_paths: Vec::new(),
+            proxy_url: None,
+            bridge_socket: None,
+            bridge_exe: None,
+        };
+
+        // 1. KernelReadOnly: active slot readable, safe runtime subdir writable, config root RO,
+        //    and all sibling slots + $ORBIT_HOME secrets hidden.
+        let ro_cmd = SideSandboxCommand::prepare_with_tier(
+            "/bin/sh".as_ref(),
+            vec![
+                "-c".into(),
+                format!(
+                    "set -e; \
+                     test \"$(cat '{slot2}/.gemini/antigravity-cli/antigravity-oauth-token-unified')\" = 'slot2-token'; \
+                     test ! -e '{slot3}/.gemini/antigravity-cli/antigravity-oauth-token-unified'; \
+                     test ! -e '{claude}/.credentials.json'; \
+                     test ! -e '{orbit}/mcp-token'; \
+                     test ! -e '{orbit}/accounts.json'; \
+                     ! touch '{slot2}/.gemini/antigravity-cli/settings.json' 2>/dev/null; \
+                     echo ok > '{slot2}/.gemini/antigravity-cli/log/ro-test.log'",
+                    slot2 = slot_2.display(),
+                    slot3 = slot_3.display(),
+                    claude = claude_slot_1.display(),
+                    orbit = fake_orbit.display(),
+                )
+                .into(),
+            ],
+            &spec,
+            SideSandboxTier::KernelReadOnly,
+        )?;
+        let ro_out = ro_cmd.command().output().await?;
+        assert!(
+            ro_out.status.success(),
+            "KernelReadOnly active-slot live test failed: stderr={}",
+            String::from_utf8_lossy(&ro_out.stderr)
+        );
+        assert!(
+            !slot_2
+                .join(".gemini/antigravity-cli/settings.json")
+                .exists(),
+            "KernelReadOnly must never allow planting settings.json inside active slot"
+        );
+        let _ = fs::remove_file(slot_2.join(".gemini/antigravity-cli/log/ro-test.log"));
+
+        // 2. KernelOverlay: active slot CoW-writable without mutating host, siblings stay hidden.
+        if probe.tier == SideSandboxTier::KernelOverlay {
+            let ov_cmd = SideSandboxCommand::prepare_with_tier(
+                "/bin/sh".as_ref(),
+                vec![
+                    "-c".into(),
+                    format!(
+                        "set -e; \
+                         test \"$(cat '{slot2}/.gemini/antigravity-cli/antigravity-oauth-token-unified')\" = 'slot2-token'; \
+                         echo 'ephemeral-cow' > '{slot2}/.gemini/antigravity-cli/log/cow.log'; \
+                         test \"$(cat '{slot2}/.gemini/antigravity-cli/log/cow.log')\" = 'ephemeral-cow'; \
+                         test ! -e '{slot3}/.gemini/antigravity-cli/antigravity-oauth-token-unified'; \
+                         test ! -e '{claude}/.credentials.json'; \
+                         test ! -e '{orbit}/mcp-token'; \
+                         test ! -e '{orbit}/accounts.json'",
+                        slot2 = slot_2.display(),
+                        slot3 = slot_3.display(),
+                        claude = claude_slot_1.display(),
+                        orbit = fake_orbit.display(),
+                    )
+                    .into(),
+                ],
+                &spec,
+                SideSandboxTier::KernelOverlay,
+            )?;
+            let ov_out = ov_cmd.command().output().await?;
+            assert!(
+                ov_out.status.success(),
+                "KernelOverlay active-slot live test failed: stderr={}",
+                String::from_utf8_lossy(&ov_out.stderr)
+            );
+            assert!(
+                !slot_2.join(".gemini/antigravity-cli/log/cow.log").exists(),
+                "KernelOverlay writes inside active slot must never mutate host slot"
+            );
         }
         Ok(())
     }

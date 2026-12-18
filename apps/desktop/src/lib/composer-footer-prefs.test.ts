@@ -14,6 +14,7 @@ import {
   formatTpsLabel,
   formatTtftLabel,
   isComposerFooterMetricsCustomized,
+  isWeeklyQuotaWindow,
   normalizeComposerFooterMetrics,
   resolveEffectiveSessionStats,
   resolveFooterDensityTier,
@@ -307,6 +308,131 @@ describe("composer-footer-prefs", () => {
         model: "unknown-model",
       }).length,
       4,
+    );
+  });
+
+  it("displays fixed weekly quota in Composer rather than min(weekly, 5h) and falls back cleanly", () => {
+    assert.equal(
+      isWeeklyQuotaWindow({ label: "Gemini Models · Weekly Limit Remaining", used_percent: 10 }),
+      true,
+    );
+    assert.equal(
+      isWeeklyQuotaWindow({ label: "Gemini Models · Five Hour Limit Remaining", used_percent: 90 }),
+      false,
+    );
+    assert.equal(
+      isWeeklyQuotaWindow({ label: "Codex · Weekly Window", used_percent: 25 }),
+      true,
+    );
+    assert.equal(
+      isWeeklyQuotaWindow({ label: "Claude · 5-Hour Window", used_percent: 95 }),
+      false,
+    );
+
+    // Antigravity: tighter 5-hour window MUST NOT override weekly remaining percentage.
+    const agyTightFiveHour = {
+      provider: "antigravity",
+      windows: [
+        { label: "Gemini Models · Weekly Limit Remaining", used_percent: 15 },
+        { label: "Gemini Models · Five Hour Limit Remaining", used_percent: 95 },
+        { label: "Claude and GPT models · Weekly Limit Remaining", used_percent: 12 },
+        { label: "Claude and GPT models · Five Hour Limit Remaining", used_percent: 90 },
+      ],
+      credits_remaining: null,
+    };
+    assert.deepEqual(
+      resolveQuotaSummary(agyTightFiveHour, {
+        provider: "antigravity",
+        model: "gemini-4-neon-xhigh",
+      }),
+      {
+        remainingPercent: 85,
+        severity: "normal",
+        creditsRemaining: null,
+      },
+    );
+    assert.deepEqual(
+      resolveQuotaSummary(agyTightFiveHour, {
+        provider: "antigravity",
+        model: "claude-opus-4-6",
+      }),
+      {
+        remainingPercent: 88,
+        severity: "normal",
+        creditsRemaining: null,
+      },
+    );
+
+    // Codex: always prefers Weekly Window over tighter 5-Hour Window.
+    const codexTightFiveHour = {
+      provider: "codex",
+      windows: [
+        { label: "Codex · 5-Hour Window", used_percent: 92 },
+        { label: "Codex · Weekly Window", used_percent: 25 },
+      ],
+      credits_remaining: null,
+    };
+    assert.deepEqual(
+      resolveQuotaSummary(codexTightFiveHour, { provider: "codex", model: "gpt-5.4" }),
+      {
+        remainingPercent: 75,
+        severity: "normal",
+        creditsRemaining: null,
+      },
+    );
+
+    // Claude Code: Sonnet shows Weekly Window even when 5-Hour is nearly exhausted and Opus is 0%.
+    const claudeTightFiveHour = {
+      provider: "claude_code",
+      windows: [
+        { label: "Claude · 5-Hour Window", used_percent: 95 },
+        { label: "Claude · Weekly Window", used_percent: 20 },
+        { label: "Claude · Weekly Opus", used_percent: 60 },
+      ],
+      credits_remaining: null,
+    };
+    assert.deepEqual(
+      resolveQuotaSummary(claudeTightFiveHour, {
+        provider: "claude_code",
+        model: "claude-sonnet-4-6",
+      }),
+      {
+        remainingPercent: 80,
+        severity: "normal",
+        creditsRemaining: null,
+      },
+    );
+    // Opus still ignores 5-Hour (5%) and reflects its weekly cadence (40%).
+    assert.deepEqual(
+      resolveQuotaSummary(claudeTightFiveHour, {
+        provider: "claude_code",
+        model: "claude-opus-4-6",
+      }),
+      {
+        remainingPercent: 40,
+        severity: "normal",
+        creditsRemaining: null,
+      },
+    );
+
+    // Graceful fallback: when weekly window is absent or unknown, falls back to 5-Hour window.
+    assert.deepEqual(
+      resolveQuotaSummary(
+        {
+          provider: "antigravity",
+          windows: [
+            { label: "Gemini Models · Weekly Limit Remaining", used_percent: 0, unknown: true },
+            { label: "Gemini Models · Five Hour Limit Remaining", used_percent: 35 },
+          ],
+          credits_remaining: null,
+        },
+        { provider: "antigravity", model: "gemini-4-neon" },
+      ),
+      {
+        remainingPercent: 65,
+        severity: "normal",
+        creditsRemaining: null,
+      },
     );
   });
 

@@ -7,6 +7,7 @@ Authoritative engineering invariants for parallel multi-agent collaboration insi
 ## 1. Parallel-First Execution & Worktree Isolation
 
 - **Isolate parallel edits early**: When multiple peers work on distinct tasks in the same repository, branch into isolated `git worktree` checkouts from the same base ref rather than serializing or mutating uncommitted files in a shared checkout.
+- **Explicit worktree opt-in for local conversations**: Auto-Clustering (`workspace_cluster.rs::evaluate_auto_cluster` and `lifecycle.rs`) must never silently attach a local (`worktree = false`) conversation onto an isolated `is_worktree = true` workspace unless the caller already targets that exact worktree `cwd`. New sessions default to local checkouts across Desktop, Mobile, and Rust UI preferences (`default_use_worktree = false`) unless explicitly enabled.
 - **Worktree labels**: Forking a peer via `orbit_agent(action="fork", worktree=true)` keeps the child inside the same `workspace_id`, attaches `orbit.worktree_branch` and `orbit.worktree_source_cwd` (normalized to the primary checkout root via `resolve_git_main_checkout_root` to support nested forks), and emits `PeerJoined`.
 - **Bidirectional Worktree Handoff (`worktree_handoff.rs`)**: Transfers finished changes safely back into the target checkout with automatic backup refs and conflict-aware `dry_run` / `apply` / `move` modes. `PreviewWorktreeHandoff` and `ExecuteWorktreeHandoff` accept `source_agent_id` to bind the exact peer worktree.
 

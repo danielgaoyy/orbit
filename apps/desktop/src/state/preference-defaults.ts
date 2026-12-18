@@ -6,7 +6,7 @@ export const preferenceDefaults = {
   theme: "system",
   draftMode: "accept_edits",
   draftProvider: "codex",
-  draftUseWorktree: true,
+  draftUseWorktree: false,
   diffLayout: "unified",
   enterToSend: true,
   activeTurnSendBehavior: "queue",

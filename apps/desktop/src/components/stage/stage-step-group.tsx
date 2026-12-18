@@ -121,6 +121,7 @@ import { orbitActions } from "@/state/orbit-store";
 import {
   EMPTY_SUBAGENTS,
   type InlineArtifactRef,
+  type ParsedAccountSwitchNotice,
   type ThinkingDurationLookupFn,
   type ViewportAnchorHoldFn,
   formatJsonPreview,
@@ -1149,6 +1150,46 @@ function parseCompactionLabel(
   return { kind: "custom", meta, customText: base };
 }
 
+function TimelineSeparatorRow({
+  icon,
+  label,
+  meta,
+  title,
+}: {
+  icon: ReactNode;
+  label: string;
+  meta?: string | null;
+  title?: string;
+}) {
+  return (
+    <div
+      role="separator"
+      data-slot="marker"
+      data-variant="separator"
+      title={title}
+      className="flex w-full items-center gap-3 py-2 select-none"
+    >
+      <span
+        aria-hidden="true"
+        className="from-transparent via-border-subtle to-border-subtle h-px min-w-0 flex-1 bg-gradient-to-r"
+      />
+      <span className="text-ink-muted inline-flex min-w-0 max-w-full items-center gap-1.5 text-[11.5px] leading-[16px]">
+        {icon}
+        <span data-slot="marker-content" className="truncate">{label}</span>
+        {meta && (
+          <span className="text-ink-faint tabular-nums min-w-0 truncate font-mono text-[11px]">
+            · {meta}
+          </span>
+        )}
+      </span>
+      <span
+        aria-hidden="true"
+        className="from-transparent via-border-subtle to-border-subtle h-px min-w-0 flex-1 bg-gradient-to-l"
+      />
+    </div>
+  );
+}
+
 export const CompactionMilestoneRow = memo(function CompactionMilestoneRow({
   label,
   isManual = false,
@@ -1168,35 +1209,56 @@ export const CompactionMilestoneRow = memo(function CompactionMilestoneRow({
           : t("stage.compacted");
 
   return (
-    <div
-      role="separator"
-      data-slot="marker"
-      data-variant="separator"
+    <TimelineSeparatorRow
       title={t("stage.compactedTooltip")}
-      className="flex w-full items-center gap-3 py-2 select-none"
-    >
-      <span
-        aria-hidden="true"
-        className="from-transparent via-border-subtle to-border-subtle h-px min-w-0 flex-1 bg-gradient-to-r"
-      />
-      <span className="text-ink-muted inline-flex min-w-0 max-w-full items-center gap-1.5 text-[11.5px] leading-[16px]">
+      icon={
         <FoldVertical
           data-slot="marker-icon"
           className="text-ink-faint size-[12.5px] shrink-0"
           strokeWidth={1.75}
         />
-        <span data-slot="marker-content" className="truncate">{displayLabel}</span>
-        {parsed.meta && (
-          <span className="text-ink-faint tabular-nums shrink-0 font-mono text-[11px]">
-            · {parsed.meta}
-          </span>
-        )}
-      </span>
-      <span
-        aria-hidden="true"
-        className="from-transparent via-border-subtle to-border-subtle h-px min-w-0 flex-1 bg-gradient-to-l"
-      />
-    </div>
+      }
+      label={displayLabel}
+      meta={parsed.meta}
+    />
+  );
+});
+
+export const AccountSwitchMilestoneRow = memo(function AccountSwitchMilestoneRow({
+  parsed,
+}: {
+  parsed: ParsedAccountSwitchNotice;
+}) {
+  const { t } = useI18n();
+  const label =
+    parsed.kind === "reloaded" && parsed.provider
+      ? t("stage.accountReloaded", { provider: parsed.provider })
+      : parsed.provider
+        ? t("stage.accountSwitched", { provider: parsed.provider })
+        : t("stage.accountSwitchedGeneric");
+  const fullTitle = `${label} · ${parsed.account}`;
+
+  return (
+    <TimelineSeparatorRow
+      title={fullTitle}
+      icon={
+        parsed.kind === "reloaded" ? (
+          <RotateCw
+            data-slot="marker-icon"
+            className="text-ink-faint size-[12.5px] shrink-0"
+            strokeWidth={1.75}
+          />
+        ) : (
+          <ArrowLeftRight
+            data-slot="marker-icon"
+            className="text-ink-faint size-[12.5px] shrink-0"
+            strokeWidth={1.75}
+          />
+        )
+      }
+      label={label}
+      meta={parsed.account}
+    />
   );
 });
 

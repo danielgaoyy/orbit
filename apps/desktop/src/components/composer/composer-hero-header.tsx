@@ -73,7 +73,9 @@ export const ComposerHeroHeader = memo(function ComposerHeroHeader() {
   const sidebarView = useOrbitSelector((s) => s.sidebarView);
   const selectedHostId = useOrbitSelector((s) => s.selectedHostId);
   const selectedCwd = useOrbitSelector((s) => s.selectedWorkspaceCwd);
-  const draftUseWorktree = useOrbitSelector((s) => s.draftUseWorktree);
+  const draftUseWorktree = useOrbitSelector(
+    (s) => s.draftUseWorktreeOverride ?? s.draftUseWorktree,
+  );
   const draftWorktreeRepoPath = useOrbitSelector((s) => s.draftWorktreeRepoPath);
   const draftWorkspaceId = useOrbitSelector((s) => s.draftWorkspaceId);
   const hiddenProjectKeys = useOrbitSelector((s) => s.hiddenProjectKeys);

@@ -587,6 +587,8 @@ export interface OrbitUiState {
   draftModeUpdatedAtMs: number;
   draftProfileId: string | null;
   draftUseWorktree: boolean;
+  /** Per-draft execution environment override from Composer (`null` inherits Settings `draftUseWorktree`). */
+  draftUseWorktreeOverride: boolean | null;
   draftWorktreeBranch: string;
   draftWorktreeRepoPath: string | null;
   draftWorkspaceId: string | null;

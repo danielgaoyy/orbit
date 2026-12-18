@@ -1499,6 +1499,9 @@ impl AgentOrchestrator {
                         let applied_ws = if let Some(ref mut sug) = evaluated
                             && sug.auto_applied
                             && let Ok(Some(target_ws)) = s.get_workspace(&sug.target_workspace_id)
+                            && (!target_ws.is_worktree
+                                || crate::workspace_cluster::normalize_root_path(&target_ws.cwd)
+                                    == crate::workspace_cluster::normalize_root_path(&cwd_cl))
                         {
                             let _ = s.update_workspace_goal(
                                 &target_ws.workspace_id,
@@ -4364,9 +4367,9 @@ impl AgentOrchestrator {
         let prov_name = summary.provider.display_name().to_string();
         let slot_label = target_slot.label.clone();
         let divider_msg = if is_default_credential_reload {
-            format!("─── Reloaded {prov_name} credentials · {slot_label} ───")
+            format!("Reloaded {prov_name} credentials · {slot_label}")
         } else {
-            format!("─── Switched to {prov_name} · {slot_label} ───")
+            format!("Switched to {prov_name} · {slot_label}")
         };
         let (updated_agent, divider_ev) = self
             .try_store(move |s| -> anyhow::Result<_> {

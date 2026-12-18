@@ -299,16 +299,28 @@ public final class OrbitComposerDomainStore {
         core: OrbitMobileCore? = nil,
         executor: OrbitCoreExecutor = .shared
     ) {
-        let key = activeDraftKey
-        if !key.isEmpty {
-            bumpEditToken(forKey: key)
-            draftsByKey.removeValue(forKey: key)
+        clearDraft(forKey: activeDraftKey, core: core, executor: executor)
+    }
+
+    /// Clears a specific draft key (safe to call post-`await` even if the user switched sessions
+    /// while a remote submit was in flight: never clobbers a newly selected scope's text).
+    public func clearDraft(
+        forKey key: String,
+        core: OrbitMobileCore? = nil,
+        executor: OrbitCoreExecutor = .shared
+    ) {
+        let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !normalized.isEmpty {
+            bumpEditToken(forKey: normalized)
+            draftsByKey.removeValue(forKey: normalized)
         }
-        applyLoadedFields(text: "", deliveryMode: deliveryMode, slashDirectiveRaw: nil)
-        persistTask?.cancel()
-        persistTask = nil
-        if let core, !key.isEmpty {
-            enqueueDeletion(forKey: key, core: core, executor: executor)
+        if activeDraftKey == normalized {
+            applyLoadedFields(text: "", deliveryMode: deliveryMode, slashDirectiveRaw: nil)
+            persistTask?.cancel()
+            persistTask = nil
+        }
+        if let core, !normalized.isEmpty {
+            enqueueDeletion(forKey: normalized, core: core, executor: executor)
         }
     }
 

@@ -1,0 +1,87 @@
+name: OrbitMac
+options:
+  bundleIdPrefix: dev.orbit
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+packages:
+  OrbitAppleKit:
+    path: ../apple/Packages/OrbitAppleKit
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    ARCHS: "arm64"
+    ONLY_ACTIVE_ARCH: YES
+    MARKETING_VERSION: "0.15.46"
+    CURRENT_PROJECT_VERSION: "15046"
+
+targets:
+  OrbitMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Sources
+      - path: Resources/AppIcon.icns
+        buildPhase: resources
+      - path: Resources/TrayTemplate@2x.png
+        buildPhase: resources
+      - path: ../apple/Packages/OrbitAppleKit/Sources/OrbitAppleDesign/Resources/Localizable.xcstrings
+        buildPhase: resources
+    dependencies:
+      - framework: ../apple/Frameworks/OrbitCoreFFI.xcframework
+        embed: false
+      - package: OrbitAppleKit
+        product: OrbitAppleLogic
+      - package: OrbitAppleKit
+        product: OrbitCoreFFI
+      - package: OrbitAppleKit
+        product: OrbitAppleDesign
+      - package: OrbitAppleKit
+        product: OrbitAppleCore
+    entitlements:
+      path: Resources/OrbitMac.entitlements
+    settings:
+      base:
+        INFOPLIST_FILE: Resources/Info.plist
+        PRODUCT_NAME: Orbit
+        PRODUCT_MODULE_NAME: OrbitMac
+        # Executable MUST be `OrbitApp` so bundled `Contents/MacOS/orbit` CLI never collides on APFS.
+        EXECUTABLE_NAME: OrbitApp
+        PRODUCT_BUNDLE_IDENTIFIER: dev.orbit.desktop.beta
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_STYLE: Automatic
+        OTHER_LDFLAGS: "$(inherited) -lc++"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+
+  OrbitMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Tests
+    dependencies:
+      - target: OrbitMac
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.orbit.desktop.beta.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.10"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Orbit.app/Contents/MacOS/OrbitApp"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        OTHER_LDFLAGS: "$(inherited) -lc++"
+
+schemes:
+  OrbitMac:
+    build:
+      targets:
+        OrbitMac: all
+        OrbitMacTests: [test]
+    test:
+      config: Debug
+      targets:
+        - OrbitMacTests

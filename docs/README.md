@@ -75,6 +75,7 @@ CI enforces documentation hygiene via [`scripts/check-docs-index.sh`](../scripts
 | [`crates/AGENTS.md`](../crates/AGENTS.md) | `crates/**` | Rust workspace lints, compatibility rules, and local verification chain |
 | [`apps/AGENTS.md`](../apps/AGENTS.md) | `apps/**` | Cross-client Thin-UI boundaries, multi-host scoping, and shared design requirements |
 | [`apps/desktop/AGENTS.md`](../apps/desktop/AGENTS.md) | `apps/desktop/**` | React 19 selector stability, trilingual i18n, Tauri IPC parity, and Desktop smoke checks |
+| [`apps/macos/AGENTS.md`](../apps/macos/AGENTS.md) | `apps/macos/**` | Native macOS 14+ AppKit/SwiftUI flagship, `OrbitApp` sidecar isolation, 120Hz Stage, and XcodeGen checks |
 | [`apps/ios/AGENTS.md`](../apps/ios/AGENTS.md) | `apps/ios/**` | SwiftUI UniFFI sync, XcodeGen project management, storage protection, and Simulator tests |
 | [`apps/android/AGENTS.md`](../apps/android/AGENTS.md) | `apps/android/**` | Kotlin/Compose SDK baseline, UniFFI JNI build, generated icons/avatars, and Gradle checks |
 | [`apps/harmony/AGENTS.md`](../apps/harmony/AGENTS.md) | `apps/harmony/**` | HarmonyOS 7+ (API 26) ArkUI V2 guardrails, N-API/DTO/i18n verification, and Hvigor build |

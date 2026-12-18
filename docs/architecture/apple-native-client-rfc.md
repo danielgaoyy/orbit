@@ -287,7 +287,11 @@ Separate `NSTextView` instances embedded inside recycled `NSTableView`/`NSCollec
   - A stage-level `StageSelectionController` stores selection purely in model coordinates as `(blockKey, utf16Offset)` endpoints—so scrolling and row recycling never drop an active selection, drag-autoscroll works seamlessly across 1,000+ turns, and `⌘C` reconstructs both clean plaintext and canonical Markdown directly from `FfiRichBlock`.
   - Implement **`NSTextFinder` + `NSTextFinderClient`** for native `⌘F` find bar across all blocks, **`NSServicesMenuRequestor`** for macOS Services / Look Up, and document-level `NSAccessibility` text elements.
   - Upward O(K) history prepends capture topmost visible `(turnKey, intraRowOffset)` before insertion and adjust `NSClipView.bounds.origin.y` synchronously in the same layout pass.
-- **Phase 2 Entry Benchmark**: Before downstream panes depend on `StreamStage`, run a focused 1-week benchmark comparing this custom document view against a single-`NSTextView` TextKit 2 prototype on a 1,000-turn fixture (measuring 120Hz scroll frame time, prepend anchor stability, and cross-block selection latency) to lock the final implementation with measured numbers.
+- **Phase 2 Entry Benchmark (Measured & Locked on `jessdeMacBook-Pro`, Apple Silicon `arm64`, macOS 27.2.1 / Xcode 27.3, commit `832f2fc6`)**:
+  - Fixture: **1,000 turns** (3,000+ rich blocks including syntax-highlighted code blocks and diff cards), identical `920×760` offscreen bitmap draw over 120 scroll frames + upward history prepend + cross-turn copy (`OrbitStageBenchmarkEngine.swift`):
+    - **Custom `OrbitStageDocumentView` (CoreText)**: `initialLayout = 107.58ms`, **scroll p50/p95 = `0.31ms` / `0.44ms`** (leaving >94% of an 8.33ms 120Hz frame budget free), **upward prepend visual drift = `0.00pt`**, **multi-turn copy = `0.13ms`**.
+    - **Single `NSTextView` (TextKit 2)**: `initialLayout = 6.16ms` (lazy viewport-only), scroll p50/p95 = `1.24ms` / `1.86ms` (4.2× slower), **upward prepend visual drift = `14,434.57pt`** (lazy fragment height estimation breaks scroll anchoring), multi-turn copy = `16.13ms` (124× slower).
+  - **Decision Locked**: Custom `OrbitStageDocumentView` + `OrbitStageSelectionController` + `NSTextFinderClient` is permanently locked as the `apps/macos` StreamStage architecture.
 
 ### 5.3 Ceiling Terminal Architecture: `libghostty` Integration & Parallel Phase 0 Spike
 

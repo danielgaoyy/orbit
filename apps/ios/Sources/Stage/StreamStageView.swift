@@ -1611,198 +1611,238 @@ struct StreamStageView: View {
             || store.isStageFindBarVisible
     }
 
-    var body: some View {
+    private var stageCanvasStack: some View {
         ZStack(alignment: .top) {
             GeometryReader { stageGeo in
-                let bottomClearance = trailingDockClearance
-                let isDockVisible = showFloatingComposerDock && isComposerDockMounted
-                let viewportLayout = store.resolvedViewportLayout
-                let isTabletop = viewportLayout.layoutClass == .duoTabletop
-                let isLowerHalfDocked = isTabletop && viewportLayout.tabletopComposerPlacement == .lowerHalfDocked
-                let isLiftedAboveCrease = isTabletop && viewportLayout.tabletopComposerPlacement == .liftedAboveCrease
-
-                let tabletopUpperHeight: CGFloat = isLowerHalfDocked
-                    ? min(
-                        stageGeo.size.height,
-                        CGFloat(viewportLayout.tabletopUpperPaneHeight ?? Double(stageGeo.size.height * 0.5))
-                    )
-                    : stageGeo.size.height
-                let tabletopHingeHeight: CGFloat = isLowerHalfDocked ? CGFloat(viewportLayout.horizontalHingeHeight) : 0
-                let tabletopLowerDeckHeight: CGFloat = isLowerHalfDocked
-                    ? max(0, stageGeo.size.height - tabletopUpperHeight)
-                    : 0
-                let tabletopLiftClearance: CGFloat = {
-                    guard isLiftedAboveCrease,
-                          let effectiveUpper = viewportLayout.tabletopEffectiveUpperPaneHeight else {
-                        return 0
-                    }
-                    return max(0, stageGeo.size.height - CGFloat(effectiveUpper))
-                }()
-                let stageBottomExternalPadding: CGFloat = isLowerHalfDocked ? tabletopLowerDeckHeight : 0
-                let stageScrollBottomInset: CGFloat = isLowerHalfDocked
-                    ? 12
-                    : (bottomClearance + tabletopLiftClearance)
-
-                ZStack(alignment: .bottom) {
-                    stageContent(
-                        topInset: effectiveTopInset,
-                        bottomInset: stageScrollBottomInset,
-                        isTabletopLowerHalfDocked: isLowerHalfDocked
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.bottom, stageBottomExternalPadding)
-
-                    if isDockVisible {
-                        VStack(spacing: 0) {
-                            if isLowerHalfDocked {
-                                // Clear the physical horizontal crease on half-folded iPhone Duo.
-                                ZStack {
-                                    featherVeilBaseColor
-                                    OrbitHairline()
-                                }
-                                .frame(height: max(1, tabletopHingeHeight))
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                            } else if !isShowingTurnStream {
-                                // For active turn streams, `StageTurnStreamView` paints the 36pt feather veil
-                                // directly beneath its Jump-to-Bottom FAB so scrolled rows dissolve smoothly
-                                // while the glass FAB remains crisp above the veil.
-                                LinearGradient(
-                                    colors: [featherVeilBaseColor.opacity(0.0), featherVeilBaseColor],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .frame(height: 36)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                            }
-
-                            let availableStageHeight = isLowerHalfDocked
-                                ? max(120, tabletopLowerDeckHeight - tabletopHingeHeight)
-                                : max(0, stageGeo.size.height - effectiveTopInset - tabletopLiftClearance)
-                            let budgets = OrbitDockLayoutLogic.allocateDockBudgets(
-                                viewportHeight: availableStageHeight,
-                                composerHeight: composerHeight,
-                                veilHeight: isLowerHalfDocked ? 0 : 36,
-                                hasDecisions: StickyDecisionDock.hasContent(store: store),
-                                hasPlanShelf: SessionPlanShelfView.hasContent(store: store),
-                                isAutocompleteActive: isAutocompleteActive
-                            )
-                            VStack(spacing: 0) {
-                                StickyDecisionDock(
-                                    store: store,
-                                    availableHeight: budgets.decisionBudget,
-                                    isPlanEditorPresented: $isPlanEditorPresented
-                                )
-                                .id(sessionKey)
-                                SessionPlanShelfView(
-                                    store: store,
-                                    viewportCap: budgets.planShelfBudget
-                                )
-                                .id(sessionKey)
-                                if isLowerHalfDocked {
-                                    Spacer(minLength: 0)
-                                }
-                                OmniComposerView(
-                                    store: store,
-                                    autocompleteHeightLimit: budgets.autocompleteBudget >= OrbitSpacing.hitTarget ? budgets.autocompleteBudget : 0
-                                )
-                                .onPreferenceChange(StageComposerHeightKey.self) { height in
-                                    let nextHeight = showFloatingComposerDock ? height : 0
-                                    if abs(composerHeight - nextHeight) > 0.5 {
-                                        var tx = Transaction()
-                                        tx.disablesAnimations = true
-                                        withTransaction(tx) { composerHeight = nextHeight }
-                                    }
-                                }
-                            }
-                            .frame(
-                                maxHeight: isLowerHalfDocked ? max(0, tabletopLowerDeckHeight - tabletopHingeHeight) : nil,
-                                alignment: .bottom
-                            )
-                            .background(
-                                GeometryReader { dockGeo in
-                                    Color.clear
-                                        .onAppear {
-                                            let nextHeight = showFloatingComposerDock ? dockGeo.size.height : 0
-                                            if abs(bottomDockHeight - nextHeight) > 0.5 {
-                                                var tx = Transaction()
-                                                tx.disablesAnimations = true
-                                                withTransaction(tx) { bottomDockHeight = nextHeight }
-                                            }
-                                        }
-                                        .onChange(of: dockGeo.size.height) { newHeight in
-                                            let nextHeight = showFloatingComposerDock ? newHeight : 0
-                                            if abs(bottomDockHeight - nextHeight) > 0.5 {
-                                                var tx = Transaction()
-                                                tx.disablesAnimations = true
-                                                withTransaction(tx) { bottomDockHeight = nextHeight }
-                                            }
-                                        }
-                                }
-                            )
-                            .background(featherVeilBaseColor.ignoresSafeArea(edges: .bottom))
-                        }
-                        .padding(.bottom, tabletopLiftClearance)
-                    }
-                }
+                stageViewportBody(stageHeight: stageGeo.size.height)
             }
 
             if hasTopPinnedChromeContainer {
-                VStack(spacing: 0) {
-                    if !store.hosts.isEmpty && !store.isShowingGlobalOverview && !store.isShowingPersonalAgentSetup {
-                        if store.isActiveAgentPersonalAgent {
-                            personalAgentAwayBanner
-                        } else {
-                            WorkspacePeerStripView(store: store)
-                        }
-                    }
-
-                    if store.isStageFindBarVisible && isShowingTurnStream {
-                        findInChatBar
-                    }
-                }
-                .background(palette.canvas)
-                .background(
-                    GeometryReader { chromeGeo in
-                        Color.clear
-                            .onAppear {
-                                let clamped = hasTopPinnedChromeContainer ? max(0, chromeGeo.size.height) : 0
-                                if abs(topChromeHeight - clamped) > 0.5 {
-                                    var tx = Transaction()
-                                    tx.disablesAnimations = true
-                                    withTransaction(tx) { topChromeHeight = clamped }
-                                }
-                            }
-                            .onChange(of: chromeGeo.size.height) { newHeight in
-                                let clamped = hasTopPinnedChromeContainer ? max(0, newHeight) : 0
-                                if abs(topChromeHeight - clamped) > 0.5 {
-                                    var tx = Transaction()
-                                    tx.disablesAnimations = true
-                                    withTransaction(tx) { topChromeHeight = clamped }
-                                }
-                            }
-                    }
-                )
-                .overlay(alignment: .bottom) {
-                    if topChromeHeight > 0.5 {
-                        LinearGradient(
-                            colors: [palette.canvas.opacity(0.95), palette.canvas.opacity(0.0)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: 18)
-                        .offset(y: 18)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                    }
-                }
-                .padding(.top, topHeaderInset)
+                stageTopPinnedChromeOverlay
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.canvas.ignoresSafeArea())
         .ignoresSafeArea(isForegroundModalActive ? SafeAreaRegions.keyboard : SafeAreaRegions(), edges: .bottom)
+    }
+
+    @ViewBuilder
+    private func stageViewportBody(stageHeight: CGFloat) -> some View {
+        let bottomClearance = trailingDockClearance
+        let isDockVisible = showFloatingComposerDock && isComposerDockMounted
+        let viewportLayout = store.resolvedViewportLayout
+        let isTabletop = viewportLayout.layoutClass == .duoTabletop
+        let isLowerHalfDocked = isTabletop && viewportLayout.tabletopComposerPlacement == .lowerHalfDocked
+        let isLiftedAboveCrease = isTabletop && viewportLayout.tabletopComposerPlacement == .liftedAboveCrease
+
+        let tabletopUpperHeight: CGFloat = isLowerHalfDocked
+            ? min(
+                stageHeight,
+                CGFloat(viewportLayout.tabletopUpperPaneHeight ?? Double(stageHeight * 0.5))
+            )
+            : stageHeight
+        let tabletopHingeHeight: CGFloat = isLowerHalfDocked ? CGFloat(viewportLayout.horizontalHingeHeight) : 0
+        let tabletopLowerDeckHeight: CGFloat = isLowerHalfDocked
+            ? max(0, stageHeight - tabletopUpperHeight)
+            : 0
+        let tabletopLiftClearance: CGFloat = {
+            guard isLiftedAboveCrease,
+                  let effectiveUpper = viewportLayout.tabletopEffectiveUpperPaneHeight else {
+                return 0
+            }
+            return max(0, stageHeight - CGFloat(effectiveUpper))
+        }()
+        let stageBottomExternalPadding: CGFloat = isLowerHalfDocked ? tabletopLowerDeckHeight : 0
+        let stageScrollBottomInset: CGFloat = isLowerHalfDocked
+            ? 12
+            : (bottomClearance + tabletopLiftClearance)
+
+        ZStack(alignment: .bottom) {
+            stageContent(
+                topInset: effectiveTopInset,
+                bottomInset: stageScrollBottomInset,
+                isTabletopLowerHalfDocked: isLowerHalfDocked
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.bottom, stageBottomExternalPadding)
+
+            if isDockVisible {
+                stageFloatingDockView(
+                    stageHeight: stageHeight,
+                    isLowerHalfDocked: isLowerHalfDocked,
+                    tabletopHingeHeight: tabletopHingeHeight,
+                    tabletopLowerDeckHeight: tabletopLowerDeckHeight,
+                    tabletopLiftClearance: tabletopLiftClearance
+                )
+            }
+        }
+    }
+
+    private func stageFloatingDockView(
+        stageHeight: CGFloat,
+        isLowerHalfDocked: Bool,
+        tabletopHingeHeight: CGFloat,
+        tabletopLowerDeckHeight: CGFloat,
+        tabletopLiftClearance: CGFloat
+    ) -> some View {
+        let availableStageHeight = isLowerHalfDocked
+            ? max(120, tabletopLowerDeckHeight - tabletopHingeHeight)
+            : max(0, stageHeight - effectiveTopInset - tabletopLiftClearance)
+        let budgets = OrbitDockLayoutLogic.allocateDockBudgets(
+            viewportHeight: availableStageHeight,
+            composerHeight: composerHeight,
+            veilHeight: isLowerHalfDocked ? 0 : 36,
+            hasDecisions: StickyDecisionDock.hasContent(store: store),
+            hasPlanShelf: SessionPlanShelfView.hasContent(store: store),
+            isAutocompleteActive: isAutocompleteActive
+        )
+
+        return VStack(spacing: 0) {
+            if isLowerHalfDocked {
+                // Clear the physical horizontal crease on half-folded iPhone Duo.
+                ZStack {
+                    featherVeilBaseColor
+                    OrbitHairline()
+                }
+                .frame(height: max(1, tabletopHingeHeight))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            } else if !isShowingTurnStream {
+                // For active turn streams, `StageTurnStreamView` paints the 36pt feather veil
+                // directly beneath its Jump-to-Bottom FAB so scrolled rows dissolve smoothly
+                // while the glass FAB remains crisp above the veil.
+                LinearGradient(
+                    colors: [featherVeilBaseColor.opacity(0.0), featherVeilBaseColor],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 36)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+
+            VStack(spacing: 0) {
+                StickyDecisionDock(
+                    store: store,
+                    availableHeight: budgets.decisionBudget,
+                    isPlanEditorPresented: $isPlanEditorPresented
+                )
+                .id(sessionKey)
+                SessionPlanShelfView(
+                    store: store,
+                    viewportCap: budgets.planShelfBudget
+                )
+                .id(sessionKey)
+                if isLowerHalfDocked {
+                    Spacer(minLength: 0)
+                }
+                OmniComposerView(
+                    store: store,
+                    autocompleteHeightLimit: budgets.autocompleteBudget >= OrbitSpacing.hitTarget ? budgets.autocompleteBudget : 0
+                )
+                .onPreferenceChange(StageComposerHeightKey.self) { height in
+                    let nextHeight = showFloatingComposerDock ? height : 0
+                    if abs(composerHeight - nextHeight) > 0.5 {
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) { composerHeight = nextHeight }
+                    }
+                }
+            }
+            .frame(
+                maxHeight: isLowerHalfDocked ? max(0, tabletopLowerDeckHeight - tabletopHingeHeight) : nil,
+                alignment: .bottom
+            )
+            .background(
+                GeometryReader { dockGeo in
+                    Color.clear
+                        .onAppear {
+                            let nextHeight = showFloatingComposerDock ? dockGeo.size.height : 0
+                            if abs(bottomDockHeight - nextHeight) > 0.5 {
+                                var tx = Transaction()
+                                tx.disablesAnimations = true
+                                withTransaction(tx) { bottomDockHeight = nextHeight }
+                            }
+                        }
+                        .onChange(of: dockGeo.size.height) { newHeight in
+                            let nextHeight = showFloatingComposerDock ? newHeight : 0
+                            if abs(bottomDockHeight - nextHeight) > 0.5 {
+                                var tx = Transaction()
+                                tx.disablesAnimations = true
+                                withTransaction(tx) { bottomDockHeight = nextHeight }
+                            }
+                        }
+                }
+            )
+            .background(featherVeilBaseColor.ignoresSafeArea(edges: .bottom))
+        }
+        .padding(.bottom, tabletopLiftClearance)
+    }
+
+    private var stageTopPinnedChromeOverlay: some View {
+        VStack(spacing: 0) {
+            if !store.hosts.isEmpty && !store.isShowingGlobalOverview && !store.isShowingPersonalAgentSetup {
+                if store.isActiveAgentPersonalAgent {
+                    personalAgentAwayBanner
+                } else {
+                    WorkspacePeerStripView(store: store)
+                }
+            }
+
+            if store.isStageFindBarVisible && isShowingTurnStream {
+                findInChatBar
+            }
+        }
+        .background(palette.canvas)
+        .background(
+            GeometryReader { chromeGeo in
+                Color.clear
+                    .onAppear {
+                        let clamped = hasTopPinnedChromeContainer ? max(0, chromeGeo.size.height) : 0
+                        if abs(topChromeHeight - clamped) > 0.5 {
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) { topChromeHeight = clamped }
+                        }
+                    }
+                    .onChange(of: chromeGeo.size.height) { newHeight in
+                        let clamped = hasTopPinnedChromeContainer ? max(0, newHeight) : 0
+                        if abs(topChromeHeight - clamped) > 0.5 {
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) { topChromeHeight = clamped }
+                        }
+                    }
+            }
+        )
+        .overlay(alignment: .bottom) {
+            if topChromeHeight > 0.5 {
+                LinearGradient(
+                    colors: [palette.canvas.opacity(0.95), palette.canvas.opacity(0.0)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 18)
+                .offset(y: 18)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+        .padding(.top, topHeaderInset)
+    }
+
+    private func handleStageDisappear() {
+        turnActions.onOpenDirectImage = nil
+        cancelOlderPrefetch()
+        scrollController.detachAllAndClearCallbacks()
+        topChromeHeight = 0
+        bottomDockHeight = 0
+        composerHeight = 0
+        dockMetrics?.reset()
+    }
+
+    private var stageWithCoreObservers: some View {
+        stageCanvasStack
         .task(id: showFloatingComposerDock) {
             guard showFloatingComposerDock, !isComposerDockMounted else { return }
             await Task.yield()
@@ -1859,6 +1899,10 @@ struct StreamStageView: View {
                 pendingScrollTargetTurnKey = firstMatch
             }
         }
+    }
+
+    var body: some View {
+        stageWithCoreObservers
         .onChange(of: sessionKey) { _ in
             cancelOlderPrefetch()
             expansionStore.reset()
@@ -1920,15 +1964,7 @@ struct StreamStageView: View {
                 onScrolledFromTopChanged?(false)
             }
         }
-        .onDisappear {
-            turnActions.onOpenDirectImage = nil
-            cancelOlderPrefetch()
-            scrollController.detachAllAndClearCallbacks()
-            topChromeHeight = 0
-            bottomDockHeight = 0
-            composerHeight = 0
-            dockMetrics?.reset()
-        }
+        .onDisappear(perform: handleStageDisappear)
         .onChange(of: bottomDockHeight) { _ in publishDockHeight() }
         .onChange(of: showFloatingComposerDock) { visible in
             if !visible {

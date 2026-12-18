@@ -821,7 +821,8 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
                 : patch.provider !== undefined || patch.model !== undefined
                   ? null
                   : s.draftProfileId,
-            draftUseWorktree: patch.useWorktree ?? s.draftUseWorktree,
+            draftUseWorktreeOverride:
+              patch.useWorktree !== undefined ? patch.useWorktree : s.draftUseWorktreeOverride,
             draftWorktreeBranch: patch.worktreeBranch ?? s.draftWorktreeBranch,
             draftWorktreeRepoPath:
               patch.worktreeRepoPath !== undefined
@@ -874,9 +875,6 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       }
       if (typeof patch.mode === "string" && patch.mode !== "plan") {
         uiPatch.default_session_mode = patch.mode;
-      }
-      if (patch.useWorktree !== undefined) {
-        uiPatch.default_use_worktree = patch.useWorktree;
       }
       if (Object.keys(uiPatch).length > 0) {
         void orbitIpc.updateUiPreferences(uiPatch);
@@ -1932,7 +1930,8 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         draftMode: getState().draftMode,
         draftProfileId: getState().draftProfileId,
         draftWorkspaceId: getState().draftWorkspaceId,
-        draftUseWorktree: getState().draftUseWorktree,
+        draftUseWorktree: getState().draftUseWorktreeOverride ?? getState().draftUseWorktree,
+        draftUseWorktreeOverride: getState().draftUseWorktreeOverride,
         draftWorktreeBranch: getState().draftWorktreeBranch,
         draftWorktreeRepoPath: getState().draftWorktreeRepoPath,
         worktreeBranchPrefix: getState().worktreeBranchPrefix,
@@ -2849,6 +2848,13 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             throw err;
           }
           commitSubmissionSuccess();
+          if (submitTarget.draftUseWorktreeOverride !== null) {
+            setState((s) =>
+              s.draftUseWorktreeOverride === submitTarget.draftUseWorktreeOverride
+                ? { ...s, draftUseWorktreeOverride: null, draftWorktreeRepoPath: null }
+                : s,
+            );
+          }
           const stillOnOriginDraftAfterCreate =
             getState().selectedHostId === submitTarget.hostId &&
             getState().isDraftNewSession &&
@@ -2869,7 +2875,9 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             setState((s) => ({
               ...s,
               draftProvider: effectiveProvider,
+              draftUseWorktreeOverride: null,
               draftWorktreeBranch: "",
+              draftWorktreeRepoPath: null,
               draftWorkspaceId: null,
             }));
           }

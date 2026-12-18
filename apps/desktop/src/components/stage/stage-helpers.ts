@@ -1698,3 +1698,58 @@ export function selectSafeBatchPermissions<T extends SafeBatchDecisionCandidate>
   }
   return out;
 }
+
+export interface ParsedAccountSwitchNotice {
+  kind: "switched" | "reloaded";
+  provider: string | null;
+  account: string;
+}
+
+const ACCOUNT_SWITCH_RELOADED_RE = /^reloaded\s+(.+?)\s+credentials\s*[·•]\s*(.+)$/i;
+const ACCOUNT_SWITCH_PROVIDER_RE = /^switched to\s+(.+?)\s*[·•]\s*(.+)$/i;
+const ACCOUNT_SWITCH_CONTINUE_RE = /^switched to\s+(.+?)\s+to continue this conversation$/i;
+
+/**
+ * Detect daemon-emitted mid-conversation account switch / credential reload notices (both current
+ * clean strings and legacy `─── ... ───` wrapped strings) so Desktop can render them using the
+ * unified hairline separator style shared with context compaction.
+ */
+export function parseAccountSwitchNotice(
+  rawMessage: string | null | undefined,
+): ParsedAccountSwitchNotice | null {
+  if (!rawMessage) return null;
+  const unwrapped = rawMessage
+    .trim()
+    .replace(/^[─—\-\s]+/, "")
+    .replace(/[─—\-\s]+$/, "")
+    .trim();
+  if (!unwrapped) return null;
+
+  const reloadedMatch = ACCOUNT_SWITCH_RELOADED_RE.exec(unwrapped);
+  if (reloadedMatch) {
+    const provider = reloadedMatch[1].trim();
+    const account = reloadedMatch[2].trim();
+    if (provider && account) {
+      return { kind: "reloaded", provider, account };
+    }
+  }
+
+  const switchedMatch = ACCOUNT_SWITCH_PROVIDER_RE.exec(unwrapped);
+  if (switchedMatch) {
+    const provider = switchedMatch[1].trim();
+    const account = switchedMatch[2].trim();
+    if (provider && account) {
+      return { kind: "switched", provider, account };
+    }
+  }
+
+  const continueMatch = ACCOUNT_SWITCH_CONTINUE_RE.exec(unwrapped);
+  if (continueMatch) {
+    const account = continueMatch[1].trim();
+    if (account) {
+      return { kind: "switched", provider: null, account };
+    }
+  }
+
+  return null;
+}

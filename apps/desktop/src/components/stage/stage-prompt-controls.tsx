@@ -57,6 +57,7 @@ const LazyImageLightbox = lazy(() =>
   import("@/components/viewers/image-lightbox").then((m) => ({ default: m.ImageLightbox })),
 );
 import { DiffStat } from "@/components/ui/diff-stat";
+import { MiddleTruncatedPath } from "@/components/ui/middle-truncated-path";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -1497,20 +1498,36 @@ export const TurnChangesBar = memo(function TurnChangesBar({
   const totalDel = diffs.reduce((acc, d) => acc + d.deletions, 0);
   const primaryPath = diffs[0]?.path ?? null;
 
-  const label =
-    diffs.length === 1 && primaryPath
-      ? t("stage.editedPath", { path: stripWorkspacePrefix(primaryPath, cwd) })
-      : t(diffs.length === 1 ? "stage.fileChanged" : "stage.filesChanged", { count: diffs.length });
+  const singleRelPath = diffs.length === 1 && primaryPath ? stripWorkspacePrefix(primaryPath, cwd) : null;
+  const singleEditedParts = singleRelPath
+    ? t("stage.editedPath", { path: "\0" }).split("\0")
+    : null;
+  const multiLabel = t(diffs.length === 1 ? "stage.fileChanged" : "stage.filesChanged", {
+    count: diffs.length,
+  });
 
   return (
     <div>
       <button
         type="button"
+        title={singleRelPath ?? undefined}
         onClick={() => orbitActions.openInspectorForFile(primaryPath, "session_turns")}
         className="border-border-subtle bg-surface-raised/85 hover:bg-accent/70 hover:border-border-default inline-flex h-[32px] max-w-full cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-[13px] leading-[18px] transition-colors"
       >
         <FileCode2 className="text-ink-tertiary size-3.5 shrink-0 stroke-[1.75]" />
-        <span className="text-ink-primary truncate font-medium">{label}</span>
+        {singleRelPath && singleEditedParts ? (
+          <span className="text-ink-primary inline-flex min-w-0 items-baseline font-medium">
+            {singleEditedParts[0] && (
+              <span className="shrink-0 whitespace-pre">{singleEditedParts[0]}</span>
+            )}
+            <MiddleTruncatedPath path={singleRelPath} className="min-w-0" />
+            {singleEditedParts[1] && (
+              <span className="shrink-0 whitespace-pre">{singleEditedParts[1]}</span>
+            )}
+          </span>
+        ) : (
+          <span className="text-ink-primary truncate font-medium">{multiLabel}</span>
+        )}
         <DiffStat additions={totalAdd} deletions={totalDel} />
         <span className="text-ink-tertiary inline-flex shrink-0 items-center gap-0.5 text-[11px]">
           {t("overview.review")}

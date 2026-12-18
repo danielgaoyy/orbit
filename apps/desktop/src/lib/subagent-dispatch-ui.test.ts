@@ -819,7 +819,9 @@ it("exposes tool details only when present and keeps navigation and Copy outside
   });
   assert.match(longRead.html, /data-slot="trace-line"[^>]*class="[^"]*\bshrink-0\b/);
   assert.match(longRead.html, /data-slot="trace-title"[^>]*class="[^"]*\bshrink-0\b/);
-  assert.match(longRead.html, /<button[^>]*class="[^"]*\bmin-w-0\b[^"]*\btruncate\b[^"]*"[^>]*>\/Users\/jess\/\.gemini\//);
+  assert.match(longRead.html, /<button[^>]*class="[^"]*\bmin-w-0\b[^"]*"[^>]*>/);
+  assert.match(longRead.html, /data-slot="middle-truncated-head"[^>]*class="[^"]*\bmin-w-0\b[^"]*\btruncate\b[^"]*"[^>]*>\/Users\/jess\/\.gemini\//);
+  assert.match(longRead.html, /data-slot="middle-truncated-tail"[^>]*class="[^"]*\bshrink-0\b[^"]*"[^>]*>[^<]*\.jpg</);
 
   for (const detail of [
     { ...generic, arguments_json: '{"project":"orbit"}' },

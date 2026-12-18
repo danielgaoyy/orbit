@@ -570,6 +570,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
     },
 
     setWorktreePrefs(patch: {
+      defaultUseWorktree?: boolean;
       worktreeBranchPrefix?: string;
       coalesceExploration?: boolean;
       stepDisplayMode?: "always_collapsed" | "expand_active" | "always_expanded";
@@ -590,6 +591,9 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       setState(
         (s) => ({
           ...s,
+          draftUseWorktree: patch.defaultUseWorktree ?? s.draftUseWorktree,
+          draftUseWorktreeOverride:
+            patch.defaultUseWorktree !== undefined ? null : s.draftUseWorktreeOverride,
           worktreeBranchPrefix: patch.worktreeBranchPrefix ?? s.worktreeBranchPrefix,
           stepDisplayMode: resolvedMode ?? s.stepDisplayMode,
           coalesceExploration: resolvedCoalesce ?? s.coalesceExploration,
@@ -597,6 +601,9 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         true,
       );
       void pushUiPrefPatch({
+        ...(patch.defaultUseWorktree !== undefined
+          ? { default_use_worktree: patch.defaultUseWorktree }
+          : {}),
         ...(patch.worktreeBranchPrefix !== undefined
           ? { worktree_branch_prefix: patch.worktreeBranchPrefix }
           : {}),

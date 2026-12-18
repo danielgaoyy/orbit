@@ -111,7 +111,7 @@ export const GitWorktreesSection = memo(function GitWorktreesSection({
             <ToggleSwitch
               ariaLabel={t("settings.isolateWorktrees")}
               checked={draftUseWorktree}
-              onChange={(v) => orbitActions.setDraftConfig({ useWorktree: v })}
+              onChange={(v) => orbitActions.setWorktreePrefs({ defaultUseWorktree: v })}
             />
           </SettingRow>
 
@@ -119,13 +119,11 @@ export const GitWorktreesSection = memo(function GitWorktreesSection({
             settingId="settings.branchPrefix"
             title={t("settings.branchPrefix")}
             description={t("settings.branchPrefixDesc")}
-            disabled={!draftUseWorktree}
           >
             <SettingSelect
               ariaLabel={t("settings.branchPrefix")}
               value={worktreeBranchPrefix}
               options={branchOptions}
-              disabled={!draftUseWorktree}
               onChange={(pfx) => orbitActions.setWorktreePrefs({ worktreeBranchPrefix: pfx })}
               menuClassName="w-[200px]"
             />

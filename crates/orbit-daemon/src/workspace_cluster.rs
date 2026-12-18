@@ -409,6 +409,12 @@ pub fn evaluate_auto_cluster(
                 .unwrap_or(ws.cwd.as_str());
             let norm_ws_root = normalize_root_path(ws_root);
             let norm_ws_cwd = normalize_root_path(&ws.cwd);
+            // Never silently route a local checkout conversation (`cwd = /repo`) into an
+            // isolated git worktree workspace (`ws.cwd = ~/.orbit/worktrees/...`). Only match a
+            // worktree workspace when the caller is already operating inside that exact worktree.
+            if ws.is_worktree && norm_ws_cwd != norm_cwd {
+                return false;
+            }
             norm_ws_root == norm_root
                 || norm_ws_cwd == norm_cwd
                 || norm_ws_root == norm_cwd
@@ -752,5 +758,73 @@ mod tests {
             true,
         );
         assert!(unrelated.is_none());
+    }
+
+    #[test]
+    fn auto_cluster_never_routes_local_conversation_into_worktree_workspace() {
+        let store = OrbitStore::open_in_memory().expect("open");
+        let mut wt_ws = mk_ws(
+            "ws_wt_sync",
+            "Multi-device read sync",
+            "/home/u/.orbit/worktrees/orbit-read-sync",
+            Some("feat/read-sync"),
+        );
+        wt_ws.is_worktree = true;
+        wt_ws.source_cwd = Some("/repo".into());
+        wt_ws.project_root = Some("/repo".into());
+        store.upsert_workspace(&wt_ws).expect("wt ws");
+        store
+            .upsert_agent(
+                &mk_agent(
+                    "ag_wt",
+                    "ws_wt_sync",
+                    "/home/u/.orbit/worktrees/orbit-read-sync",
+                    "sync-peer",
+                ),
+                None,
+            )
+            .expect("wt ag");
+        store
+            .append_workspace_event(
+                "ws_wt_sync",
+                Some("ag_wt"),
+                Some("sync-peer"),
+                WorkspaceEventKind::FileEdited,
+                "Edited crates/orbit-client-core/src/app_core.rs",
+                Some("crates/orbit-client-core/src/app_core.rs"),
+            )
+            .expect("ev1");
+
+        // Local conversation in `/repo` MUST NEVER auto-cluster into an isolated worktree workspace,
+        // even when explicitly mentioning the peer @handle and edited file.
+        let from_local = evaluate_auto_cluster(
+            &store,
+            "/repo",
+            "/repo",
+            Some("main"),
+            "Coordinate with @sync-peer on crates/orbit-client-core/src/app_core.rs",
+            &[],
+            None,
+            true,
+        );
+        assert!(
+            from_local.is_none(),
+            "local conversation in /repo must not be routed into isolated worktree workspace"
+        );
+
+        // Explicit conversation already running INSIDE that exact worktree path still clusters.
+        let inside_wt = evaluate_auto_cluster(
+            &store,
+            "/repo",
+            "/home/u/.orbit/worktrees/orbit-read-sync",
+            Some("feat/read-sync"),
+            "Coordinate with @sync-peer on crates/orbit-client-core/src/app_core.rs",
+            &[],
+            None,
+            true,
+        )
+        .expect("same-worktree prompt should match");
+        assert_eq!(inside_wt.target_workspace_id, "ws_wt_sync");
+        assert!(inside_wt.auto_applied);
     }
 }

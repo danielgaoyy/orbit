@@ -838,6 +838,7 @@ export function createDefaultInitialState(
           : 0,
     draftProfileId: null,
     draftUseWorktree: initialPrefs.draftUseWorktree ?? preferenceDefaults.draftUseWorktree,
+    draftUseWorktreeOverride: null,
     draftWorktreeBranch: "",
     draftWorktreeRepoPath: null,
     draftWorkspaceId: null,

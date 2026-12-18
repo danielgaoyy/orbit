@@ -764,7 +764,7 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "spawn_workspace_peer",
-            "Spawn workspace peer (`@handle`, `worktree=true`; async notify default — end turn, never poll, or `wait=true`).",
+            "Spawn workspace peer (`@handle`, optional `worktree=true`; async notify default — end turn, never poll, or `wait=true`).",
             req: ["initial_prompt"], strict: false,
             s: ["handle", "acp_agent_id", "model", "profile_id", "cwd", "branch", "base_ref", "title", "task_type", "initial_prompt", "workspace_id"],
             b: ["fast_mode", "worktree", "wait"], i: ["timeout_seconds"],

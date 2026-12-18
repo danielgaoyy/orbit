@@ -54,12 +54,17 @@ function TraceIcon({ className, ...props }: React.ComponentProps<"span">) {
   );
 }
 
-function TraceTitle({ render, className, ...props }: useRender.ComponentProps<"span">) {
+function TraceTitle({
+  render,
+  className,
+  truncate = true,
+  ...props
+}: useRender.ComponentProps<"span"> & { truncate?: boolean }) {
   return useRender({
     defaultTagName: "span",
     render,
     state: { slot: "trace-title" },
-    props: { ...props, className: cn("min-w-0 truncate", className) },
+    props: { ...props, className: cn("min-w-0", truncate && "truncate", className) },
   });
 }
 

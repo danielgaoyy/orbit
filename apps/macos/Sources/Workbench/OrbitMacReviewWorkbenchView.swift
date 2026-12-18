@@ -126,11 +126,6 @@ struct OrbitMacReviewWorkbenchView: View {
                 .pickerStyle(.segmented)
                 .controlSize(.small)
                 .frame(width: 132)
-                .onChange(of: showStaged) { _, staged in
-                    Task { @MainActor in
-                        await store.refreshGitReview(staged: staged)
-                    }
-                }
 
                 Picker("", selection: $layoutMode) {
                     Image(systemName: "rectangle.grid.1x2").tag(DiffLayoutMode.unified)

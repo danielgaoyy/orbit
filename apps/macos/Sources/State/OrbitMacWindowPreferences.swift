@@ -16,6 +16,8 @@ public final class OrbitMacWindowPreferences {
         static let uiScale = "orbit.macos.uiScale"
         static let closeToTray = "orbit.macos.closeToTray"
         static let sendOnEnter = "orbit.macos.sendOnEnter"
+        static let globalHotkeyPreset = "orbit.macos.globalHotkeyPreset"
+        static let showMenuBarItem = "orbit.macos.showMenuBarItem"
     }
 
     @ObservationIgnored
@@ -69,6 +71,14 @@ public final class OrbitMacWindowPreferences {
         didSet { defaults.set(sendOnEnter, forKey: Keys.sendOnEnter) }
     }
 
+    public var globalHotkeyPreset: OrbitGlobalHotkeyPreset {
+        didSet { defaults.set(globalHotkeyPreset.rawValue, forKey: Keys.globalHotkeyPreset) }
+    }
+
+    public var showMenuBarItem: Bool {
+        didSet { defaults.set(showMenuBarItem, forKey: Keys.showMenuBarItem) }
+    }
+
     /// Bumped whenever `NSApp.effectiveAppearance` changes so `.system` Dark/Light toggles
     /// immediately trigger `@Observable` CoreText redraws in `OrbitStageDocumentView`.
     public private(set) var systemAppearanceEpoch: UInt64 = 0
@@ -99,6 +109,9 @@ public final class OrbitMacWindowPreferences {
 
         self.closeToTray = defaults.object(forKey: Keys.closeToTray) as? Bool ?? true
         self.sendOnEnter = defaults.object(forKey: Keys.sendOnEnter) as? Bool ?? true
+        let storedHotkey = defaults.string(forKey: Keys.globalHotkeyPreset) ?? OrbitGlobalHotkeyPreset.controlOptionSpace.rawValue
+        self.globalHotkeyPreset = OrbitGlobalHotkeyPreset(rawValue: storedHotkey) ?? .controlOptionSpace
+        self.showMenuBarItem = defaults.object(forKey: Keys.showMenuBarItem) as? Bool ?? true
     }
 
     public var density: OrbitPlatformDensity {

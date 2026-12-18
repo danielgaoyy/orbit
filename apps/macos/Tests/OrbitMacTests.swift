@@ -364,4 +364,59 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertTrue(s1 === s2, "Registry must return identical live NSView instance for zero-replay reparenting")
         registry.closeSurface(hostId: "h1", terminalId: "t1")
     }
+
+    func testAll16SettingsDestinationsAcrossFourGroupsAndSearchFilter() {
+        XCTAssertEqual(OrbitMacSettingsSection.allCases.count, 16)
+        XCTAssertEqual(OrbitMacSettingsGroup.allCases.count, 4)
+        for group in OrbitMacSettingsGroup.allCases {
+            let count = OrbitMacSettingsSection.allCases.filter { $0.group == group }.count
+            XCTAssertEqual(count, 4, "Each canonical Settings group should hold 4 destinations")
+        }
+        let quotaMatches = OrbitMacSettingsSection.matching(query: "credits")
+        XCTAssertEqual(quotaMatches, [.quotas])
+        let hotkeyMatches = OrbitMacSettingsSection.matching(query: "hotkey")
+        XCTAssertEqual(hotkeyMatches, [.shortcuts])
+    }
+
+    @MainActor
+    func testGlobalHotkeyPresetsAndPreferencesPersistence() throws {
+        let suiteName = "dev.orbit.tests.hotkey.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = OrbitMacWindowPreferences(defaults: defaults)
+        XCTAssertEqual(prefs.globalHotkeyPreset, .controlOptionSpace)
+        XCTAssertTrue(prefs.showMenuBarItem)
+
+        prefs.globalHotkeyPreset = .optionSpace
+        prefs.showMenuBarItem = false
+
+        let reloaded = OrbitMacWindowPreferences(defaults: defaults)
+        XCTAssertEqual(reloaded.globalHotkeyPreset, .optionSpace)
+        XCTAssertFalse(reloaded.showMenuBarItem)
+    }
+
+    func testLegacyTauriLaunchAgentMigrationPreservesDaemonPlist() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("orbit-launch-agents-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let legacyDesktopPlist = tempDir.appendingPathComponent("dev.orbit.desktop.plist")
+        let daemonPlist = tempDir.appendingPathComponent("dev.orbit.daemon.plist")
+        try Data("<plist/>".utf8).write(to: legacyDesktopPlist)
+        try Data("<plist/>".utf8).write(to: daemonPlist)
+
+        let detected = OrbitMacLaunchAtLoginService.detectLegacyTauriLaunchAgents(in: tempDir)
+        XCTAssertEqual(detected.map(\.lastPathComponent), ["dev.orbit.desktop.plist"])
+
+        let migrated = OrbitMacLaunchAtLoginService.migrateLegacyTauriAutostartIfNeeded(
+            launchAgentsDir: tempDir,
+            registerNativeService: false,
+            runLaunchctlBootout: false
+        )
+        XCTAssertEqual(migrated.count, 1)
+        XCTAssertFalse(fm.fileExists(atPath: legacyDesktopPlist.path))
+        XCTAssertTrue(fm.fileExists(atPath: daemonPlist.path), "Daemon LaunchAgent must NEVER be removed!")
+    }
 }

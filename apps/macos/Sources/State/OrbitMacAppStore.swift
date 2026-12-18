@@ -56,17 +56,28 @@ public final class OrbitMacAppStore {
     public var sideQuestionMessages: [OrbitSideQuestionMessage] = []
     public var isSideQuestionStreaming: Bool = false
     public var activeSideQuestionRequestId: String?
+    public var sshHosts: [FfiSshHostItem] = []
+    public var cloudSyncStatus: FfiCloudSyncStatus?
+    public var installedPlugins: [FfiInstalledPlugin] = []
+    public var activeSandboxPolicy: FfiSandboxPolicy?
+    public var taskRoutingPolicyJson: String = ""
+    public var voiceConfigJson: String = ""
+    public var cliHarnessesJson: String = ""
     public private(set) var activeWorkspaceFiles: [String] = []
     public private(set) var slashCommands: [FfiSlashCommand] = []
     public private(set) var activeFilePreview: FfiWorkspaceFile?
     public private(set) var activeFilePreviewPath: String?
     public private(set) var toastBanner: String?
-    public private(set) var lastActionError: String?
+    public internal(set) var lastActionError: String?
     public private(set) var attachmentsByDraftKey: [String: [OrbitMacComposerAttachment]] = [:]
     public private(set) var inFlightSubmitKeys: Set<String> = []
 
     @ObservationIgnored
     public var onPresentMediaPreview: ((OrbitMacMediaPreviewItem) -> Void)?
+    @ObservationIgnored
+    public var onNewPendingApproval: ((String, String, String, String, String) -> Void)?
+    @ObservationIgnored
+    var notifiedApprovalRequestIds: Set<String> = []
 
     public var draftProvider: FfiProviderKind = .claudeCode
     public var draftMode: FfiSessionMode = .acceptEdits
@@ -895,6 +906,7 @@ public final class OrbitMacAppStore {
             guard !Task.isCancelled, session != nil else { return }
 
             composer.isAwaitingDecision = isActiveAgentAwaitingDecision
+            dispatchNewApprovalNotificationsIfNeeded()
 
             if sidePanel.isOpen,
                let activeHostId = fleet.selectedHostId,

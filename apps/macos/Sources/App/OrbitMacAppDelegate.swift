@@ -5,11 +5,15 @@ import SwiftUI
 final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
     let preferences = OrbitMacWindowPreferences()
     let appStore = OrbitMacAppStore()
+    let hotkeyController = OrbitMacGlobalHotkeyController()
+    let notificationController = OrbitMacNotificationController()
 
     private var mainWindowControllers: [MainWorkspaceWindowController] = []
     private var settingsWindowController: OrbitMacSettingsWindowController?
     private var mediaPreviewWindowController: OrbitMacMediaPreviewWindowController?
     private var commandPalettePanel: OrbitMacCommandPalettePanel?
+    private var quickPromptPanel: OrbitMacQuickPromptPanel?
+    private var menuBarController: OrbitMacMenuBarController?
     private var appearanceObservation: NSKeyValueObservation?
 
     private var isRunningUnitTests: Bool {
@@ -32,6 +36,33 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
 
         appStore.onPresentMediaPreview = { [weak self] item in
             self?.presentMediaPreview(item: item)
+        }
+        appStore.onNewPendingApproval = { [weak self] hostId, agentId, requestId, agentTitle, commandTitle in
+            self?.notificationController.postApprovalNotification(
+                hostId: hostId,
+                agentId: agentId,
+                requestId: requestId,
+                agentTitle: agentTitle,
+                commandTitle: commandTitle
+            )
+        }
+
+        // Phase 4: Migrate any legacy Tauri LaunchAgent plist cleanly to SMAppService.mainApp (RFC §5.4).
+        _ = OrbitMacLaunchAtLoginService.migrateLegacyTauriAutostartIfNeeded()
+
+        // Configure native macOS interactive approval notifications, global hotkey & MenuBar HUD.
+        notificationController.configure(
+            onApprovalDecision: { [weak self] hostId, agentId, requestId, decision in
+                self?.appStore.resolveApproval(hostId: hostId, agentId: agentId, requestId: requestId, decision: decision)
+            },
+            onOpenSession: { [weak self] hostId, agentId in
+                self?.appStore.selectSession(hostId: hostId, agentId: agentId)
+                self?.bringWorkspaceToFront()
+            }
+        )
+        applyGlobalHotkeyPreset(preferences.globalHotkeyPreset)
+        if preferences.showMenuBarItem {
+            installMenuBarHUD()
         }
 
         // Open primary window immediately (0ms blank-screen wait) while Rust core hydrates off-main.
@@ -59,6 +90,8 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        hotkeyController.unregister()
+        menuBarController?.teardown()
         appearanceObservation?.invalidate()
         appearanceObservation = nil
         appStore.shutdown()
@@ -97,10 +130,67 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
             existing.window?.makeKeyAndOrderFront(self)
             return
         }
-        let controller = OrbitMacSettingsWindowController(store: appStore, preferences: preferences)
+        let controller = OrbitMacSettingsWindowController(
+            store: appStore,
+            preferences: preferences,
+            hotkeyController: hotkeyController,
+            onHotkeyPresetChanged: { [weak self] preset in
+                self?.applyGlobalHotkeyPreset(preset)
+            },
+            onMenuBarVisibilityChanged: { [weak self] visible in
+                if visible {
+                    self?.installMenuBarHUD()
+                } else {
+                    self?.menuBarController?.teardown()
+                }
+            }
+        )
         settingsWindowController = controller
         controller.showWindow(self)
         controller.window?.makeKeyAndOrderFront(self)
+    }
+
+    @objc func toggleQuickPromptPanel(_ sender: Any?) {
+        let panel = quickPromptPanel ?? OrbitMacQuickPromptPanel(
+            store: appStore,
+            preferences: preferences,
+            onOpenMainWindow: { [weak self] in
+                self?.bringWorkspaceToFront()
+            }
+        )
+        quickPromptPanel = panel
+        panel.toggleCentered()
+    }
+
+    private func applyGlobalHotkeyPreset(_ preset: OrbitGlobalHotkeyPreset) {
+        OrbitMacMainMenu.syncQuickDispatchShortcut(in: NSApp.mainMenu, preset: preset)
+        hotkeyController.register(preset: preset) { [weak self] in
+            self?.toggleQuickPromptPanel(nil)
+        }
+    }
+
+    private func installMenuBarHUD() {
+        let controller = menuBarController ?? OrbitMacMenuBarController(
+            store: appStore,
+            preferences: preferences,
+            onOpenWorkspace: { [weak self] in self?.bringWorkspaceToFront() },
+            onOpenQuickPrompt: { [weak self] in self?.toggleQuickPromptPanel(nil) },
+            onOpenCommandPalette: { [weak self] in self?.toggleCommandPalette(nil) },
+            onOpenSettings: { [weak self] in self?.openSettingsWindow(nil) },
+            onCheckForUpdates: { [weak self] in self?.checkForUpdatesAction(nil) }
+        )
+        menuBarController = controller
+        controller.install()
+    }
+
+    private func bringWorkspaceToFront() {
+        if let existing = activeWorkspaceController {
+            existing.showWindow(self)
+            existing.window?.makeKeyAndOrderFront(self)
+        } else {
+            openNewWorkspaceWindow(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc func checkForUpdatesAction(_ sender: Any?) {

@@ -3,6 +3,19 @@ import AppKit
 /// Authentic native macOS menu bar with standard HIG shortcuts and zero WebView overrides.
 @MainActor
 enum OrbitMacMainMenu {
+    private static let quickDispatchMenuItemTag = 4041
+
+    static func syncQuickDispatchShortcut(in mainMenu: NSMenu?, preset: OrbitGlobalHotkeyPreset) {
+        guard let mainMenu else { return }
+        for item in mainMenu.items {
+            if let found = item.submenu?.item(withTag: quickDispatchMenuItemTag) {
+                found.keyEquivalent = preset.menuKeyEquivalent
+                found.keyEquivalentModifierMask = preset.menuModifierMask
+                return
+            }
+        }
+    }
+
     static func build(delegate: OrbitMacAppDelegate) -> NSMenu {
         let mainMenu = NSMenu()
 
@@ -72,6 +85,16 @@ enum OrbitMacMainMenu {
         )
         paletteItem.target = delegate
         fileMenu.addItem(paletteItem)
+
+        let quickDispatchItem = NSMenuItem(
+            title: OrbitL10n.tr("Quick Dispatch…"),
+            action: #selector(OrbitMacAppDelegate.toggleQuickPromptPanel(_:)),
+            keyEquivalent: delegate.preferences.globalHotkeyPreset.menuKeyEquivalent
+        )
+        quickDispatchItem.keyEquivalentModifierMask = delegate.preferences.globalHotkeyPreset.menuModifierMask
+        quickDispatchItem.tag = quickDispatchMenuItemTag
+        quickDispatchItem.target = delegate
+        fileMenu.addItem(quickDispatchItem)
 
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: OrbitL10n.tr("Close Window"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")

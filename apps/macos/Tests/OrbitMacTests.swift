@@ -515,12 +515,18 @@ final class OrbitMacTests: XCTestCase {
         )
         defer { controller.close() }
 
+        XCTAssertEqual(MainWorkspaceWindowController.defaultSidebarWidth, 280)
         XCTAssertEqual(controller.sidebarThicknessLimits.min, 240)
         XCTAssertEqual(controller.sidebarThicknessLimits.max, 420)
         XCTAssertGreaterThanOrEqual(
             controller.currentSidebarWidth,
-            275,
-            "Default sidebar width should open around 280pt (got \(controller.currentSidebarWidth)pt)"
+            270,
+            "Default sidebar width should open around 280pt (allowing Tahoe floating glass inset; got \(controller.currentSidebarWidth)pt)"
+        )
+        XCTAssertLessThanOrEqual(
+            controller.currentSidebarWidth,
+            290,
+            "Default sidebar width should not exceed ~280pt (got \(controller.currentSidebarWidth)pt)"
         )
 
         // 3. Automations & Personal Agent workspace panel routing invariants.
@@ -2122,7 +2128,11 @@ final class OrbitMacTests: XCTestCase {
         let sheetWindow = try XCTUnwrap(settingsController.window as? OrbitMacSettingsSheetWindow)
         XCTAssertTrue(settingsController.isPresentedAsSheet)
         XCTAssertTrue(parentWindow.attachedSheet === sheetWindow, "Settings must attach as an in-window modal sheet")
-        XCTAssertEqual(sheetWindow.frame.width, 920, accuracy: 2.0)
+        let expectedSheetSize = OrbitMacSettingsWindowController.resolveSheetSize(
+            forParentSize: parentWindow.frame.size
+        )
+        XCTAssertEqual(sheetWindow.frame.width, expectedSheetSize.width, accuracy: 2.0)
+        XCTAssertEqual(sheetWindow.frame.height, expectedSheetSize.height, accuracy: 2.0)
 
         // Sheet toolbar (when created by SwiftUI NavigationSplitView) must be visible,
         // keep only the clean Close action (no redundant sidebar toggle), & suppress customization.

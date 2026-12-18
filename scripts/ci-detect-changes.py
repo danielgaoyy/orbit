@@ -365,7 +365,10 @@ def main() -> int:
                     "Cargo.lock",
                     "scripts/sync-bindings.sh",
                     "scripts/build-apple-xcframework.sh",
+                    "scripts/build-ghostty-xcframework.sh",
+                    "scripts/package-macos-native.sh",
                     "scripts/check-mobile-guards.mjs",
+                    ".github/workflows/release.yml",
                 },
             )
             android = ci_touched or matches_any(

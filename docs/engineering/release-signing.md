@@ -53,13 +53,15 @@ gh secret set APPLE_SIGNING_IDENTITY --repo <OWNER>/orbit
 xattr -dr com.apple.quarantine /Applications/Orbit.app
 ```
 
-### Native macOS (`apps/macos`) Packaging & Sparkle 2 EdDSA
+### Native macOS (`apps/macos`) Dual-Track Packaging & Sparkle 2 EdDSA
 
-[`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) packages the native macOS 14+ (`arm64`) client (`OrbitApp` GUI executable + bundled `Contents/MacOS/orbit` CLI sidecar) for `--channel beta` (`dev.orbit.desktop.beta`) or `--channel ga` (`dev.orbit.desktop`):
+[`.github/workflows/release.yml`](../../.github/workflows/release.yml) runs `build-macos-native-desktop` in parallel with `build-macos-desktop` (Tauri v2), publishing **both** `Orbit-macOS-AppleSilicon.dmg` (`dev.orbit.desktop`, macOS 11+ Tauri) and `Orbit-macOS-Native-AppleSilicon.dmg` (`dev.orbit.desktop.beta`, macOS 14+ Native AppKit/SwiftUI) in every `v*` release with shared optional Developer ID / notarization secrets and ad-hoc fallback.
 
-- **Nested-First Signing**: Signs `Contents/MacOS/orbit` (`dev.orbit.cli`), embedded frameworks/dylibs, and `Orbit.app` with Hardened Runtime (`apps/macos/Resources/OrbitMac.entitlements`) before creating `Orbit-macOS-AppleSilicon.dmg` (or `Orbit-macOS-Beta-AppleSilicon.dmg`), verifying `codesign --verify --deep --strict` and optional `xcrun notarytool` + `xcrun stapler`.
+[`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) packages the native macOS 14+ (`arm64`) client (`OrbitApp` GUI executable + bundled `Contents/MacOS/orbit` CLI sidecar) for `--channel beta` (`dev.orbit.desktop.beta`, default `Orbit-macOS-Native-AppleSilicon.dmg`) or `--channel ga` (`dev.orbit.desktop`, `Orbit-macOS-AppleSilicon.dmg`):
+
+- **Nested-First Signing**: Signs `Contents/MacOS/orbit` (`dev.orbit.cli`), embedded frameworks/XPC helpers deepest-first, and `Orbit.app` with Hardened Runtime (`apps/macos/Resources/OrbitMac.entitlements`) before creating the DMG, verifying `codesign --verify --deep --strict` and optional `xcrun notarytool` + `xcrun stapler`.
 - **Sparkle 2 EdDSA Updates**: Pass `--appcast-dir <dir>` with `SPARKLE_EDDSA_KEY_FILE=/path/to/eddsa.key` (read strictly from file, never process `argv`) and configure `SUPublicEDKey` in `apps/macos/Resources/Info.plist` once the EdDSA keypair is provisioned in CI secrets.
-- **Zero-Regression Cutover**: Ship one Bridge Tauri macOS release containing the `LSMinimumSystemVersion` (`>= 14.0`) + Apple Team-ID pin updater gate (`apps/desktop/src-tauri/src/updater.rs`) before flipping `.github/workflows/release.yml` `build-macos-desktop` to `--channel ga`.
+- **Zero-Regression Dual-Track & Cutover**: Both `Orbit-macOS-AppleSilicon.dmg` (carrying the Bridge `LSMinimumSystemVersion >= 14.0` + Apple Team-ID pin gate in `apps/desktop/src-tauri/src/updater.rs`) and `Orbit-macOS-Native-AppleSilicon.dmg` (`dev.orbit.desktop.beta`, isolated `~/.orbit/macos-client.sqlite`) ship side-by-side until GA cutover.
 
 ---
 

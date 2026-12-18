@@ -7,14 +7,16 @@
 # key files — never passed via process argv!
 #
 # Usage:
-#   bash scripts/package-macos-native.sh [--channel beta|ga] [--output-dir <dir>]
-#                                        [--skip-rust] [--cli-bin <path>]
-#                                        [--notarize] [--appcast-dir <dir>]
+#   bash scripts/package-macos-native.sh [--channel beta|ga] [--dmg-name <file.dmg>]
+#                                        [--output-dir <dir>] [--skip-rust]
+#                                        [--cli-bin <path>] [--notarize]
+#                                        [--appcast-dir <dir>]
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CHANNEL="beta"
+DMG_NAME_OVERRIDE=""
 OUTPUT_DIR="$ROOT_DIR/apps/macos/dist"
 SKIP_RUST=0
 CLI_BIN=""
@@ -25,6 +27,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --channel)
       CHANNEL="${2:-}"
+      shift 2
+      ;;
+    --dmg-name)
+      DMG_NAME_OVERRIDE="${2:-}"
       shift 2
       ;;
     --output-dir)
@@ -66,7 +72,7 @@ fi
 case "$CHANNEL" in
   beta)
     BUNDLE_ID="dev.orbit.desktop.beta"
-    DMG_NAME="Orbit-macOS-Beta-AppleSilicon.dmg"
+    DMG_NAME="Orbit-macOS-Native-AppleSilicon.dmg"
     ;;
   ga)
     BUNDLE_ID="dev.orbit.desktop"
@@ -77,6 +83,22 @@ case "$CHANNEL" in
     exit 2
     ;;
 esac
+
+if [ -n "$DMG_NAME_OVERRIDE" ]; then
+  case "$DMG_NAME_OVERRIDE" in
+    */*|""|.|..)
+      echo "error: --dmg-name must be a plain filename ending in .dmg (got '$DMG_NAME_OVERRIDE')." >&2
+      exit 2
+      ;;
+    *.dmg)
+      DMG_NAME="$DMG_NAME_OVERRIDE"
+      ;;
+    *)
+      echo "error: --dmg-name must end in .dmg (got '$DMG_NAME_OVERRIDE')." >&2
+      exit 2
+      ;;
+  esac
+fi
 
 for tool in xcodegen xcodebuild codesign hdiutil lipo shasum; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -181,6 +203,9 @@ ENTITLEMENTS="$ROOT_DIR/apps/macos/Resources/OrbitMac.entitlements"
 SIGN_COMMON=(--force --sign "$SIGNING_IDENTITY")
 if [ "$IS_DEVELOPER_ID" -eq 1 ]; then
   SIGN_COMMON+=(--options runtime --timestamp)
+  if [ -n "${APPLE_KEYCHAIN_PATH:-}" ]; then
+    SIGN_COMMON+=(--keychain "$APPLE_KEYCHAIN_PATH")
+  fi
 fi
 
 echo "==> Signing nested sidecar & embedded frameworks/XPC helpers deepest-first (developer_id=$IS_DEVELOPER_ID)..."
@@ -223,7 +248,11 @@ echo "==> Creating compressed DMG ($DMG_NAME)..."
 hdiutil create -volname "Orbit" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
 
 if [ "$IS_DEVELOPER_ID" -eq 1 ]; then
-  codesign --force --sign "$SIGNING_IDENTITY" --timestamp "$DMG_PATH"
+  DMG_SIGN_ARGS=(--force --sign "$SIGNING_IDENTITY" --timestamp)
+  if [ -n "${APPLE_KEYCHAIN_PATH:-}" ]; then
+    DMG_SIGN_ARGS+=(--keychain "$APPLE_KEYCHAIN_PATH")
+  fi
+  codesign "${DMG_SIGN_ARGS[@]}" "$DMG_PATH"
 fi
 
 # 7. Optional Apple Notarization + Stapling (strictly key-file or Keychain profile — NEVER argv passwords!).

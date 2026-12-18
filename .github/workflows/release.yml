@@ -1,4 +1,4 @@
-name: Build & Release Orbit (CLI + Tauri Desktop + Native iOS/Android/HarmonyOS)
+name: Build & Release Orbit (CLI + Tauri & Native macOS Desktop + Mobile)
 
 on:
   push:
@@ -39,7 +39,7 @@ jobs:
           node-version: "24"
       - name: Release version, governance, shell & cross-platform contract guards
         run: |
-          bash -n deploy/install.sh deploy/install-desktop-linux.sh scripts/verify-release-artifacts.sh
+          bash -n deploy/install.sh deploy/install-desktop-linux.sh scripts/verify-release-artifacts.sh scripts/package-macos-native.sh scripts/build-apple-xcframework.sh scripts/build-ghostty-xcframework.sh
           sh -n deploy/install.sh deploy/install-desktop-linux.sh
           bash scripts/verify-release-artifacts.sh install-ps1 deploy/install.ps1 scripts/windows-sign.ps1 scripts/windows-release-smoke.ps1
           bash scripts/check-docs-index.sh
@@ -461,6 +461,143 @@ jobs:
         with:
           name: Orbit-macOS-AppleSilicon.dmg
           path: apps/desktop/Orbit-macOS-AppleSilicon.dmg
+
+  build-macos-native-desktop:
+    name: Bundle & Sign macOS Native Desktop App (Orbit-macOS-Native.dmg)
+    if: ${{ inputs.warm_caches_only != true }}
+    needs:
+      - build-macos-cli
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs:
+      notarized: ${{ steps.macos-native-signing.outputs.notarized }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rel-macos-native"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - uses: actions/download-artifact@v4
+        with:
+          name: _internal-orbit-cli-macos-arm64
+          path: apps/macos/dist
+      - name: Prepare macOS Native Signing & Notarization
+        id: macos-native-signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SIGNING_IDENTITY_OVERRIDE: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY || secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
+          API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER || secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY || secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "$APPLE_CERTIFICATE" ]; then
+            if [ -z "$APPLE_CERTIFICATE_PASSWORD" ]; then
+              echo "::error::APPLE_CERTIFICATE is set, but APPLE_CERTIFICATE_PASSWORD is missing."
+              exit 1
+            fi
+            SIGN_DIR="$RUNNER_TEMP/orbit-native-sign"
+            mkdir -p "$SIGN_DIR"
+            chmod 700 "$SIGN_DIR"
+            umask 077
+
+            RAW_P12="$SIGN_DIR/cert-raw.p12"
+            PEM_TMP="$SIGN_DIR/cert.pem"
+            OPEN_P12="$SIGN_DIR/cert-open.p12"
+            KEYCHAIN_PATH="$SIGN_DIR/orbit-native.keychain-db"
+            KEYCHAIN_PASS="$(/usr/bin/openssl rand -hex 24)"
+
+            printf '%s' "$APPLE_CERTIFICATE" | base64 -d > "$RAW_P12"
+            # Decrypt using Apple LibreSSL + env:APPLE_CERTIFICATE_PASSWORD so user secrets never appear in argv.
+            /usr/bin/openssl pkcs12 -in "$RAW_P12" -passin env:APPLE_CERTIFICATE_PASSWORD -nodes -out "$PEM_TMP"
+            /usr/bin/openssl pkcs12 -export -in "$PEM_TMP" -out "$OPEN_P12" -passout pass:
+            rm -f "$RAW_P12" "$PEM_TMP"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$OPEN_P12" -k "$KEYCHAIN_PATH" -P "" -A -t cert -f pkcs12 -T /usr/bin/codesign
+            rm -f "$OPEN_P12"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+            IDENTITY="$SIGNING_IDENTITY_OVERRIDE"
+            if [ -z "$IDENTITY" ]; then
+              IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1 || true)"
+            fi
+            if [ -z "$IDENTITY" ]; then
+              echo "::error::No Developer ID Application signing identity found in imported APPLE_CERTIFICATE."
+              exit 1
+            fi
+
+            echo "mode=developer-id" >> "$GITHUB_OUTPUT"
+            echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+            echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+
+            if [ -n "$API_KEY_ID" ] && [ -n "$API_ISSUER_ID" ] && [ -n "$API_PRIVATE_KEY" ]; then
+              KEY_PATH="$SIGN_DIR/AuthKey_${API_KEY_ID}.p8"
+              printf '%s\n' "$API_PRIVATE_KEY" > "$KEY_PATH"
+              chmod 600 "$KEY_PATH"
+              echo "notarize=api-key" >> "$GITHUB_OUTPUT"
+              echo "notarized=true" >> "$GITHUB_OUTPUT"
+              echo "api_key_path=$KEY_PATH" >> "$GITHUB_OUTPUT"
+            else
+              echo "notarize=none" >> "$GITHUB_OUTPUT"
+              echo "notarized=false" >> "$GITHUB_OUTPUT"
+              echo "api_key_path=" >> "$GITHUB_OUTPUT"
+              echo "::warning::APPLE_CERTIFICATE is configured without App Store Connect API notarization secrets; macOS Native DMG will be Developer ID signed without notarization."
+            fi
+          else
+            echo "mode=ad-hoc" >> "$GITHUB_OUTPUT"
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            echo "keychain_path=" >> "$GITHUB_OUTPUT"
+            echo "notarize=none" >> "$GITHUB_OUTPUT"
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+            echo "api_key_path=" >> "$GITHUB_OUTPUT"
+            echo "::notice::APPLE_CERTIFICATE secret is not configured; building an ad-hoc signed Native macOS bundle."
+          fi
+      - name: Package & Sign Native macOS App & DMG
+        env:
+          CARGO_INCREMENTAL: "0"
+          APPLE_SIGNING_IDENTITY: ${{ steps.macos-native-signing.outputs.identity }}
+          APPLE_KEYCHAIN_PATH: ${{ steps.macos-native-signing.outputs.keychain_path }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY || secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER || secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APPLE_API_KEY_PATH: ${{ steps.macos-native-signing.outputs.api_key_path }}
+          SIGNING_MODE: ${{ steps.macos-native-signing.outputs.mode }}
+          NOTARIZE_MODE: ${{ steps.macos-native-signing.outputs.notarize }}
+        run: |
+          set -euo pipefail
+          CLI_BIN="$PWD/apps/macos/dist/_internal-orbit-cli-macos-arm64"
+          chmod 755 "$CLI_BIN"
+          PKG_ARGS=(
+            --channel beta
+            --dmg-name Orbit-macOS-Native-AppleSilicon.dmg
+            --cli-bin "$CLI_BIN"
+            --output-dir "$PWD/apps/macos/dist"
+          )
+          if [ "$SIGNING_MODE" = "developer-id" ] && [ "$NOTARIZE_MODE" = "api-key" ]; then
+            PKG_ARGS+=(--notarize)
+          fi
+          bash scripts/package-macos-native.sh "${PKG_ARGS[@]}"
+      - name: Cleanup Temporary Native Signing Materials
+        if: always()
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/orbit-native-sign/orbit-native.keychain-db"
+          if [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          fi
+          rm -rf "$RUNNER_TEMP/orbit-native-sign"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Orbit-macOS-Native-AppleSilicon.dmg
+          path: apps/macos/dist/Orbit-macOS-Native-AppleSilicon.dmg
 
   build-linux-desktop-bin:
     name: Build Linux Tauri v2 Binary (${{ matrix.arch }})
@@ -1235,6 +1372,7 @@ jobs:
       - build-host-binaries
       - build-macos-cli
       - build-macos-desktop
+      - build-macos-native-desktop
       - build-linux-desktop
       - build-windows-cli
       - build-windows-desktop
@@ -1268,13 +1406,20 @@ jobs:
         id: release-notes
         env:
           NOTARIZED: ${{ needs.build-macos-desktop.outputs.notarized }}
+          NATIVE_NOTARIZED: ${{ needs.build-macos-native-desktop.outputs.notarized }}
           WINDOWS_SIGNED: ${{ needs.build-windows-desktop.outputs.signed }}
           ANDROID_SIGNED: ${{ needs.build-android-apk.outputs.signed }}
           HARMONY_SIGNED: ${{ needs.build-harmony-hap.outputs.signed }}
         run: |
           {
             echo "body<<ORBIT_RELEASE_BODY_EOF"
-            if [ "$NOTARIZED" != "true" ]; then
+            cat <<'MACDUAL'
+          > **Dual macOS Downloads (Apple Silicon)**:
+          > - **`Orbit-macOS-AppleSilicon.dmg`** — Tauri v2 Desktop (`dev.orbit.desktop`, macOS 11+, includes the Bridge macOS 14+ & Team-ID updater gate for existing auto-update users).
+          > - **`Orbit-macOS-Native-AppleSilicon.dmg`** — Native AppKit/SwiftUI Flagship Preview (`dev.orbit.desktop.beta`, macOS 14+ Sonoma+, side-by-side safe with isolated `~/.orbit/macos-client.sqlite` seeded read-only from `desktop-client.sqlite`).
+
+          MACDUAL
+            if [ "$NOTARIZED" != "true" ] || [ "$NATIVE_NOTARIZED" != "true" ]; then
               cat <<'NOTE'
           > **macOS First Launch Note**: This build is ad-hoc signed without Apple Notarization. On first launch, go to **System Settings → Privacy & Security** and click **Open Anyway**. On macOS Sequoia (15+) or newer, if the *Open Anyway* button does not appear, run:
           > ```bash
@@ -1312,6 +1457,7 @@ jobs:
           body: ${{ steps.release-notes.outputs.body }}
           files: |
             release-dist/Orbit-macOS-AppleSilicon.dmg
+            release-dist/Orbit-macOS-Native-AppleSilicon.dmg
             release-dist/Orbit-Linux-arm64.deb
             release-dist/Orbit-Linux-x64.deb
             release-dist/Orbit-Windows-x64.msi

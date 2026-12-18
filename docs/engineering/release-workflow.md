@@ -75,9 +75,9 @@ This document defines the mandatory code-integration and release process for Orb
    git push origin vX.Y.Z
    ```
 3. Monitor [`.github/workflows/release.yml`](../../.github/workflows/release.yml) (and [`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) if Apple secrets are configured) through asset verification and `SHA256SUMS.txt` publication. See [`release-signing.md`](release-signing.md) for optional signing credentials.
-4. **Native macOS Cutover Sequencing** (see [`apple-native-client-rfc.md`](../architecture/apple-native-client-rfc.md)):
-   - Ship at least one **Bridge Tauri macOS release** carrying the `LSMinimumSystemVersion >= 14.0` + Team-ID pin updater gate before flipping `build-macos-desktop` to native `apps/macos` GA via [`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) (`--channel ga`).
-   - During Beta dogfooding, package native macOS builds under `--channel beta` (`dev.orbit.desktop.beta`, isolated `~/.orbit/macos-client.sqlite`).
+4. **Dual-Track macOS Release & Cutover Sequencing** (see [`apple-native-client-rfc.md`](../architecture/apple-native-client-rfc.md)):
+   - Every `v*` release publishes **both** `Orbit-macOS-AppleSilicon.dmg` (Tauri v2, `dev.orbit.desktop`, macOS 11+, carrying the Bridge `LSMinimumSystemVersion >= 14.0` + Team-ID pin gate) and `Orbit-macOS-Native-AppleSilicon.dmg` (Native AppKit/SwiftUI, `dev.orbit.desktop.beta`, macOS 14+, isolated `~/.orbit/macos-client.sqlite`) in parallel via `build-macos-desktop` and `build-macos-native-desktop`.
+   - Once Developer ID Provisioning Profiles and Sparkle 2 EdDSA keys are ready and at least one Bridge Tauri release has shipped, `build-macos-desktop` can be switched to [`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) (`--channel ga`).
 
 ---
 

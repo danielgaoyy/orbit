@@ -246,11 +246,11 @@ public final class OrbitMacAppStore {
             )
             return (opened, false)
         } catch let OrbitDesktopBootstrapError.keychainFailure(detail) {
-            #if DEBUG
-            // Unsigned local debug builds lack a Developer ID provisioning profile (`-34018`).
-            // Isolate to a segregated debug DB & legacy-keychain service so production
-            // `macos-client.sqlite` and `desktop-client.sqlite` are NEVER mutated.
             if detail.contains("-34018") {
+                #if DEBUG
+                // Unsigned local debug builds lack a Developer ID provisioning profile (`-34018`).
+                // Isolate to a segregated debug DB & macOS Login Keychain service so production
+                // `macos-client.sqlite` and `desktop-client.sqlite` are NEVER mutated.
                 let devDbURL = orbitHome.appendingPathComponent("macos-client-dev.sqlite")
                 let devKeychain = OrbitKeychain(
                     service: "dev.orbit.desktop.beta.debug",
@@ -265,8 +265,27 @@ public final class OrbitMacAppStore {
                     keychain: devKeychain
                 )
                 return (opened, true)
+                #else
+                // Dual-track Beta/Native releases (`dev.orbit.desktop.beta`) shipped without a
+                // Developer ID provisioning profile fall back strictly to macOS Login Keychain
+                // (never plaintext files on disk). GA (`dev.orbit.desktop`) stays fail-closed.
+                if Bundle.main.bundleIdentifier == "dev.orbit.desktop.beta" {
+                    let betaLoginKeychain = OrbitKeychain(
+                        service: "dev.orbit.desktop.beta.security",
+                        policy: OrbitKeychainPolicy(
+                            useDataProtectionKeychain: false,
+                            allowProtectedFileFallback: false
+                        )
+                    )
+                    let opened = try await OrbitDesktopBootstrap.openDesktopCore(
+                        dbURL: productionDbURL,
+                        legacySeedURL: seedURL,
+                        keychain: betaLoginKeychain
+                    )
+                    return (opened, false)
+                }
+                #endif
             }
-            #endif
             throw OrbitDesktopBootstrapError.keychainFailure(detail)
         }
     }

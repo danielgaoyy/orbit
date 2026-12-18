@@ -35,9 +35,9 @@ jobs:
       windows_rust: ${{ steps.classify.outputs.windows_rust }}
       windows_frontend: ${{ steps.classify.outputs.windows_frontend }}
       ios: ${{ steps.classify.outputs.ios }}
+      macos_native: ${{ steps.classify.outputs.macos_native }}
       android: ${{ steps.classify.outputs.android }}
       bindings_sync: ${{ steps.classify.outputs.bindings_sync }}
-      web_wasm: ${{ steps.classify.outputs.web_wasm }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,16 +88,15 @@ jobs:
         if: needs.detect-changes.outputs.rust_core != 'true' && needs.detect-changes.outputs.version_bump_only != 'true'
         run: echo "No Rust crates affected (docs_only=${{ needs.detect-changes.outputs.docs_only }}); fast static & contract guards passed." >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@stable
-        if: needs.detect-changes.outputs.rust_core == 'true' || needs.detect-changes.outputs.version_bump_only == 'true'
+        if: needs.detect-changes.outputs.rust_core == 'true' || needs.detect-changes.outputs.version_bump_only == 'true' || needs.detect-changes.outputs.bindings_sync == 'true'
         with:
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
       - uses: taiki-e/install-action@v2
-        if: needs.detect-changes.outputs.rust_core == 'true'
+        if: needs.detect-changes.outputs.rust_core == 'true' || needs.detect-changes.outputs.bindings_sync == 'true'
         with:
           tool: mold
       - uses: Swatinem/rust-cache@v2
-        if: needs.detect-changes.outputs.rust_core == 'true' || needs.detect-changes.outputs.version_bump_only == 'true'
+        if: needs.detect-changes.outputs.rust_core == 'true' || needs.detect-changes.outputs.version_bump_only == 'true' || needs.detect-changes.outputs.bindings_sync == 'true'
         with:
           shared-key: "orbit-rust-unit"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -112,17 +111,17 @@ jobs:
           cargo metadata --format-version 1 --locked >/dev/null
           cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-version 1 --locked >/dev/null
           echo "Pure release version bump verified (--locked metadata + 15-file sync + all static guards); full unit & E2E suites run on release tag." >> "$GITHUB_STEP_SUMMARY"
-      - name: Clippy (--workspace --all-targets -D warnings)
+      - name: Clippy (--workspace --all-targets -D warnings & desktop-ffi)
         if: needs.detect-changes.outputs.rust_core == 'true'
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Check WASM ViewModel crate (wasm32-unknown-unknown)
-        if: needs.detect-changes.outputs.rust_core == 'true'
-        run: cargo check -p orbit-client-wasm --target wasm32-unknown-unknown
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p orbit-ffi-uniffi --features desktop-ffi --all-targets -- -D warnings
       - name: Unit tests & HarmonyOS daemon path tests (--test-threads=4)
         if: needs.detect-changes.outputs.rust_core == 'true'
         run: |
           start_ts=$(date +%s)
           TMPDIR=/tmp cargo test --workspace --lib --bins -- --test-threads=4
+          TMPDIR=/tmp cargo test -p orbit-ffi-uniffi --features desktop-ffi -- --test-threads=4
           TMPDIR=/tmp cargo test -p orbit-ffi-ohos --test pr6_real_daemon_paths -- --test-threads=4
           end_ts=$(date +%s)
           echo "Rust unit + pr6_real_daemon_paths finished in $((end_ts - start_ts))s" >> "$GITHUB_STEP_SUMMARY"
@@ -191,7 +190,7 @@ jobs:
     steps:
       - name: Skip Desktop build when only non-desktop files changed
         if: needs.detect-changes.outputs.desktop != 'true'
-        run: echo "Skipped Desktop build (no desktop/docs/web/client-core changes)." >> "$GITHUB_STEP_SUMMARY"
+        run: echo "Skipped Desktop build (no desktop/docs/client-core changes)." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
         if: needs.detect-changes.outputs.desktop == 'true'
       - uses: actions/setup-node@v4
@@ -429,6 +428,10 @@ jobs:
         with:
           shared-key: "orbit-rust-ios-sim"
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run OrbitAppleKit SwiftPM Unit Tests & Typecheck OrbitAppleCore (Fresh-Clone Safe, Zero Rust Needed)
+        run: |
+          swift test --package-path apps/apple/Packages/OrbitAppleKit
+          swift build --package-path apps/apple/Packages/OrbitAppleKit --target OrbitAppleCore
       - name: Build Simulator-Only OrbitCoreFFI.xcframework (ci-sim profile) & Generate Xcode Project
         run: |
           set -euo pipefail
@@ -544,6 +547,43 @@ jobs:
         with:
           name: ios-simulator-screenshots
           path: /tmp/ios-sim-screenshots
+
+  macos-native-tests:
+    name: Native macOS App Build & Unit Tests
+    needs: detect-changes
+    if: needs.detect-changes.outputs.macos_native == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rust-macos-native"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build macOS OrbitCoreFFI.xcframework (ci-sim profile) & Generate Xcode Project
+        run: |
+          set -euo pipefail
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          bash scripts/build-apple-xcframework.sh --platform macos --profile ci-sim
+          (cd apps/macos && xcodegen generate)
+      - name: Run OrbitMacTests (Unit + 1,000-Turn Stage Benchmark)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project apps/macos/OrbitMac.xcodeproj \
+            -scheme OrbitMac \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath apps/macos/build/DerivedData \
+            CODE_SIGN_IDENTITY='-' \
+            DEVELOPMENT_TEAM='' \
+            test
 
   android-build-check:
     name: Native Android UniFFI & Debug APK Build

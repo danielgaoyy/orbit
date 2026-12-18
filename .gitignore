@@ -33,6 +33,14 @@ apps/ios/OrbitMobile.xcodeproj/
 apps/ios/Payload/
 apps/ios/*.ipa
 
+# Apple Shared & macOS Native (SPM + XcodeGen + XCFramework artifacts)
+apps/apple/Frameworks/
+apps/apple/Packages/OrbitAppleKit/.build/
+apps/apple/Packages/OrbitAppleKit/.swiftpm/
+apps/macos/build/
+apps/macos/Orbit.xcodeproj/
+scripts/__pycache__/
+
 # Android Native (Gradle + JNI build outputs)
 apps/android/.gradle/
 apps/android/build/
@@ -52,11 +60,6 @@ apps/harmony/entry/build/
 apps/harmony/entry/oh_modules/
 apps/harmony/entry/libs/
 crates/orbit-ffi-ohos/dist/
-
-# Browser build products
-apps/web/dist/
-apps/web/node_modules/
-apps/web/src/generated/
 
 # Cloud Sync Worker (Cloudflare Workers + D1)
 services/cloud-sync-worker/node_modules/

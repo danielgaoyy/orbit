@@ -22,7 +22,7 @@ const ANDROID_KT_PATH = join(
 );
 const IOS_SWIFT_PATH = join(
   ROOT,
-  'apps/ios/Sources/Theme/OrbitSubagentAvatar.swift'
+  'apps/apple/Packages/OrbitAppleKit/Sources/OrbitAppleDesign/OrbitSubagentAvatar.swift'
 );
 
 const AVATAR_XML_RE = /^orbit_avatar_[a-z0-9_]+\.xml$/;

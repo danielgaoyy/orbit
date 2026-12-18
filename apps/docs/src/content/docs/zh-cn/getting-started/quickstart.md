@@ -49,10 +49,10 @@ orbit pair          # 输出 orbit://pair/... 配对 URI 与终端二维码
 - **彻底卸载**：如需同时停止后台守护进程并移除计划任务，先运行 `orbit daemon down`，再在 **设置 → 应用** 中卸载 **Orbit**；仅在确认不再需要历史记录与密钥时手动删除 `%USERPROFILE%\.orbit`。
 - **PowerShell 5.1 与 SmartScreen 排错**：Windows PowerShell 5.1 不支持 `&&`，串联命令请改用分号 `;`（例如 `orbit daemon up; orbit pair`）。若未签名版本触发 Microsoft Defender SmartScreen 提示，可先执行 `Get-FileHash .\Orbit-Windows-x64-setup.exe -Algorithm SHA256` 核对 `SHA256SUMS.txt`，再点击 **更多信息 → 仍要运行**；遇到 PATH、WebView2 或 AI CLI 探测问题可随时执行 `orbit doctor`。
 
-## 3. 连接桌面端、Web WASM 或原生移动端
+## 3. 连接桌面端或原生移动端
 
 1. 启动 **Orbit Desktop**（macOS / Linux / Windows），会自动发现并连上本机 `127.0.0.1:6868` 守护进程。
-2. 在 **iOS**、**Android**、**HarmonyOS 7+** 或 **Web WASM PWA** 中扫描 `orbit pair` 输出的二维码（或粘贴 `orbit://pair/...`）。
+2. 在 **iOS**、**Android** 或 **HarmonyOS 7+** 中扫描 `orbit pair` 输出的二维码（或粘贴 `orbit://pair/...`）。
 3. 在你的 Linux 构建机、Mac mini 或云端 GPU 上重复第 1–2 步，即可将全部主机纳入同一舰队。
 
 ## 4. 可选：开启离网（Off-LAN）远程访问

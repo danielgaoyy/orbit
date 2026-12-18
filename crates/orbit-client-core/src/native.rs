@@ -144,6 +144,22 @@ pub enum ClientCoreError {
 }
 
 impl ClientCoreError {
+    /// Returns `true` when opening the client database failed because another Orbit process holds
+    /// its exclusive advisory lock.
+    pub fn is_database_locked(&self) -> bool {
+        matches!(self, Self::Store(err) if err.is_database_locked())
+    }
+
+    /// Returns `true` when opening an encrypted database failed because no master key was supplied.
+    pub fn is_master_key_required(&self) -> bool {
+        matches!(self, Self::Store(err) if err.is_master_key_required())
+    }
+
+    /// Returns `true` when online backup seeding from a legacy source database failed.
+    pub fn is_seed_failed(&self) -> bool {
+        matches!(self, Self::Store(err) if err.is_seed_failed())
+    }
+
     /// Returns `true` when the connection failed due to missing, invalid, or rejected
     /// `pairing_secret` authentication (Direct WS 401/403 or Relay E2EE `Noise_NKpsk0`).
     pub fn is_auth_error(&self) -> bool {

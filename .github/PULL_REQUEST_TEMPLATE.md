@@ -5,8 +5,7 @@
 ## Areas Affected
 
 - [ ] Rust workspace (`crates/*`)
-- [ ] Desktop app (`apps/desktop`)
-- [ ] Web WASM PWA (`apps/web`)
+- [ ] Desktop app (`apps/desktop` or `apps/macos`)
 - [ ] Mobile client (`apps/ios`, `apps/android`, or `apps/harmony`)
 - [ ] Documentation / Website (`docs/`, `apps/docs/`)
 - [ ] Deploy scripts / CI (`.github/`, `deploy/`, `scripts/`)

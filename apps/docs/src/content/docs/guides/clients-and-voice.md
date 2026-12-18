@@ -1,16 +1,15 @@
 ---
-title: Five Native Clients & Offline Voice
-description: One pure-Rust client core powering Desktop, Web WASM PWA, iOS (+ Live Activity), Android, and HarmonyOS 7+, plus binary Range media streaming, detached raw PTYs, and local offline voice input.
+title: Four Native Clients & Offline Voice
+description: One pure-Rust client core powering Desktop, iOS (+ Live Activity), Android, and HarmonyOS 7+, plus binary Range media streaming, detached raw PTYs, and local offline voice input.
 ---
 
-Orbit refuses to duplicate state machines, protocol parsers, or diff engines across client codebases. **All domain logic lives once in pure Rust (`orbit-client-core` + `orbit-store`)**, while five thin native interfaces focus strictly on platform ergonomics and 120 Hz rendering.
+Orbit refuses to duplicate state machines, protocol parsers, or diff engines across client codebases. **All domain logic lives once in pure Rust (`orbit-client-core` + `orbit-store`)**, while thin native interfaces focus strictly on platform ergonomics and 120 Hz rendering.
 
-## One Rust core, five native interfaces
+## One Rust core, four native interfaces
 
 | Client | UI Stack | Bridge to Rust Core | Platform Highlights |
 | --- | --- | --- | --- |
 | **Desktop** (macOS / Linux / Windows) | Tauri v2 + React 19 + Tailwind v4 + Base UI + `@xterm/xterm` WebGL | In-process Tauri IPC + typed channels | 3-pane GPU layout, CodeMirror 6 + LSP + FIM, system tray, QR pairing, `en`/`zh-CN`/`ja` i18n |
-| **Web WASM PWA** | Browser / Installable PWA | `orbit-client-core` compiled to WebAssembly | Zero-install access from any browser or tablet with direct in-browser `Noise_NKpsk0` E2EE |
 | **iOS (`16.4+`)** | Native Swift + SwiftUI | Mozilla UniFFI (`OrbitCoreFFI.xcframework`) | Full multi-host sidebar, **Live Activity / Dynamic Island** progress, native haptics & media player |
 | **Android (`API 29–36`)** | Kotlin 2.1 + Jetpack Compose Material 3 | Mozilla UniFFI JNI/JNA bindings | Edge-to-edge Material 3, multi-host sidebar, Chrome Custom Tabs link routing, instant approvals |
 | **HarmonyOS (`7.0+ / API 26`)** | Stage Model + ArkTS + ArkUI V2 | `ohos-rs` (`napi-ohos`) `liborbit_ohos.so` | Virtualized 120 Hz lists, cached native SVG diagrams, native media streaming, full Contract v2 parity |

@@ -2,7 +2,7 @@
 
 In addition to [`../AGENTS.md`](../AGENTS.md) and [`docs/architecture/client-bridge.md`](../../docs/architecture/client-bridge.md), changes to the iOS client must satisfy:
 
-1. **UniFFI Binding Sync**: When changing exposed interfaces or DTOs in `crates/orbit-client-core` or `crates/orbit-ffi-uniffi`, run `bash scripts/sync-bindings.sh` to refresh `apps/ios/Generated/orbit_ffi_uniffi.swift`.
+1. **UniFFI Binding Sync**: When changing exposed interfaces or DTOs in `crates/orbit-client-core` or `crates/orbit-ffi-uniffi`, run `bash scripts/sync-bindings.sh` to refresh `apps/apple/Packages/OrbitAppleKit/Sources/{OrbitCoreFFI,orbit_ffi_uniffiFFI/include}` (shared across iOS 17+ and macOS 14+).
 2. **XcodeGen Project Management**: `project.yml` is the source of truth for the Xcode project. After adding/removing Swift files or changing `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION`, run `cd apps/ios && xcodegen generate`; never hand-edit generated `.pbxproj` files.
 3. **Storage Protection & Signing**:
    - Configure database and sidecar paths through `OrbitStorageProtection` (`prepareProtectedDatabaseURL`) to preserve backup exclusion and file protection classes.
@@ -16,6 +16,7 @@ In addition to [`../AGENTS.md`](../AGENTS.md) and [`docs/architecture/client-bri
    bash scripts/sync-bindings.sh --check
    node scripts/gen-mobile-avatars.mjs --check
    node scripts/check-mobile-guards.mjs
+   swift test --package-path apps/apple/Packages/OrbitAppleKit
    ./apps/ios/scripts/build-rust-xcframework.sh
    cd apps/ios && xcodegen generate
    xcodebuild -project OrbitMobile.xcodeproj -scheme OrbitMobile -configuration Debug \

@@ -43,7 +43,7 @@ description: orbit 单二进制完整子命令速查、14 个 Rust Crate 与 6 �
 | `orbit migrate [--from <ide>] [--apply]` | 预览或导入 Claude Code、Codex、Antigravity、Cursor 或 VS Code 的 MCP 与规则配置。 |
 | `orbit quotas` | 查看各引擎与多账号槽位的 5 小时 / 周度实时配额余量。 |
 
-## Rust 全栈拓扑（14 个 Crate + 6 个 App）
+## Rust 全栈拓扑（13 个 Crate + 5 个 App）
 
 ```text
 orbit/
@@ -57,14 +57,12 @@ orbit/
 │   ├── orbit-relay/           # < 6 MB 零知识端到端盲中继
 │   ├── orbit-relay-transport/ # 共享 Relay 与 ssh+relay 隧道客户端传输层
 │   ├── orbit-client-core/     # 共享 MVU 内核、连接池、Diff、VT100、Range 媒体服务
-│   ├── orbit-client-wasm/     # 浏览器 Web PWA WASM 客户端桥接
-│   ├── orbit-ffi-uniffi/      # UniFFI 绑定导出（iOS & Android）
+│   ├── orbit-ffi-uniffi/      # UniFFI 绑定导出（Apple Swift & Android Kotlin）
 │   ├── orbit-uniffi-bindgen/  # 独立轻量 UniFFI 绑定生成器
 │   ├── orbit-ffi-ohos/        # ohos-rs N-API 绑定导出（HarmonyOS 7+）
 │   └── orbit-cli/             # 单一静态多角色二进制
 └── apps/
     ├── desktop/               # Tauri v2、React 19、CodeMirror 6、xterm
-    ├── web/                   # 浏览器与可安装 WASM PWA
     ├── ios/                   # Swift + SwiftUI + Live Activity
     ├── android/               # Kotlin 2.1 + Jetpack Compose Material 3
     ├── harmony/               # Stage 模型 + ArkTS + ArkUI V2

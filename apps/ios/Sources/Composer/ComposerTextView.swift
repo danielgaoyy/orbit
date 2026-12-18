@@ -226,6 +226,9 @@ struct ComposerTextView: UIViewRepresentable {
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.accessibilityLabel = OrbitL10n.tr("Prompt input")
         view.accessibilityIdentifier = "orbit.composer.textView"
+        // Enable first-class Apple Pencil (USB-C) Scribble handwriting on iPhone Duo & iPad
+        // while dismissing overlapping autocomplete popovers when a Scribble stroke starts.
+        view.addInteraction(UIScribbleInteraction(delegate: context.coordinator))
 
         let resolvedCG = textColor.resolvedColor(with: view.traitCollection).cgColor
         let attrs = Self.makeTypingAttributes(
@@ -296,8 +299,8 @@ struct ComposerTextView: UIViewRepresentable {
 
         context.coordinator.scheduleResponderUpdate(for: uiView)
 
-        // Never overwrite attributedText while Chinese/Japanese IME composition is active
-        guard uiView.markedTextRange == nil else { return }
+        // Never overwrite attributedText while Chinese/Japanese IME composition or Apple Pencil Scribble is active
+        guard uiView.markedTextRange == nil, !context.coordinator.isScribbleWriting else { return }
 
         let activeFont = Self.scaledBodyFont(for: uiView.traitCollection)
         let maxHeight = resolvedMaxHeight(for: activeFont)
@@ -426,8 +429,9 @@ struct ComposerTextView: UIViewRepresentable {
         return string.utf16.distance(from: string.utf16.startIndex, to: idx)
     }
 
-    final class Coordinator: NSObject, UITextViewDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, UIScribbleInteractionDelegate {
         var parent: ComposerTextView
+        var isScribbleWriting: Bool = false
         var lastAppliedIndent: CGFloat = 0
         var lastAppliedCGColor: CGColor? = nil
         var lastAppliedFontPointSize: CGFloat = 0
@@ -568,6 +572,24 @@ struct ComposerTextView: UIViewRepresentable {
                 if self.parent.cursorOffset != nextOffset {
                     self.parent.cursorOffset = nextOffset
                 }
+            }
+        }
+
+        func scribbleInteraction(_ interaction: UIScribbleInteraction, shouldBeginAt location: CGPoint) -> Bool {
+            true
+        }
+
+        func scribbleInteractionWillBeginWriting(_ interaction: UIScribbleInteraction) {
+            isScribbleWriting = true
+            if parent.isAutocompleteActive {
+                parent.onAutocompleteDismiss?()
+            }
+        }
+
+        func scribbleInteractionDidFinishWriting(_ interaction: UIScribbleInteraction) {
+            isScribbleWriting = false
+            if let tv = interaction.view as? OrbitComposerUITextView {
+                scheduleLayoutUpdate(for: tv)
             }
         }
     }

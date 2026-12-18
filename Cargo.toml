@@ -10,7 +10,6 @@ members = [
     "crates/orbit-relay",
     "crates/orbit-relay-transport",
     "crates/orbit-client-core",
-    "crates/orbit-client-wasm",
     "crates/orbit-ffi-uniffi",
     "crates/orbit-uniffi-bindgen",
     "crates/orbit-ffi-ohos",
@@ -65,7 +64,7 @@ rand = "0.9"
 zeroize = "1"
 
 # Storage (SQLite WAL)
-rusqlite = { version = "0.34", features = ["bundled"] }
+rusqlite = { version = "0.34", features = ["bundled", "backup"] }
 
 # Client Rendering Pipeline (Pure Rust Markdown, Highlighting, Diff, Diagrams, VT100 Grid)
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -122,8 +121,10 @@ strip = "symbols"
 panic = "abort"
 
 # Fast optimized profile for CI iOS Simulator smoke/unit testing (skips thin-LTO & full debuginfo).
+# Keep `strip = "none"` so macOS 27+ / Xcode 27+ `dlopen` never rejects stripped host proc-macro dylibs.
 [profile.ci-sim]
 inherits = "dev"
 opt-level = 1
 debug = false
+strip = "none"
 incremental = false

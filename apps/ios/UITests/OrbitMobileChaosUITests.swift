@@ -86,22 +86,49 @@ final class OrbitMobileChaosUITests: XCTestCase {
         element.waitForExistence(timeout: timeout)
     }
 
+    private func isSidebarContentVisible(_ app: XCUIApplication) -> Bool {
+        let predicate = NSPredicate(format: "identifier BEGINSWITH 'orbit.drawer.agent.'")
+        let anyAgentRow = app.buttons.matching(predicate).firstMatch
+        return anyAgentRow.exists && anyAgentRow.isHittable
+    }
+
     private func openDrawer(_ app: XCUIApplication) -> Bool {
+        // On expanded iPad layouts, the persistent sidebar may already be mounted and visible.
+        if isSidebarContentVisible(app) {
+            return true
+        }
         let btn = app.buttons["Toggle Fleet Sidebar"].firstMatch
         if btn.waitForExistence(timeout: 5) && btn.isHittable {
             btn.tap()
             usleep(350_000)
             return true
         }
-        // Fallback edge swipe
-        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.45))
-        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.78, dy: 0.45))
+        // Fallback edge swipe anchored inside the leading 32pt safe edge (works across compact,
+        // iPhone Duo Book, and collapsed-sidebar expanded layouts without hitting the right pane).
+        let frame = app.frame
+        let edgeOffset = frame.width > 0 ? min(0.03, max(0.008, 12.0 / frame.width)) : 0.02
+        let dragEndOffset = frame.width >= 580 ? 0.42 : 0.72
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: edgeOffset, dy: 0.45))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: dragEndOffset, dy: 0.45))
         start.press(forDuration: 0.02, thenDragTo: end)
         usleep(350_000)
         return true
     }
 
     private func closeDrawerIfNeeded(_ app: XCUIApplication) {
+        // Prefer the accessible drawer scrim button exposed by `CompactDrawerTransition` so
+        // wide iPad / iPhone Duo layouts never accidentally tap an inline right inspector.
+        let closeScrim = app.buttons["Close Sidebar"].firstMatch
+        if closeScrim.exists && closeScrim.isHittable {
+            closeScrim.tap()
+            usleep(250_000)
+            return
+        }
+        // If persistent sidebar is docked on expanded viewports or overlay drawer is not visible
+        // (e.g. Duo Book with inline right inspector), do NOT fall back to tapping the trailing edge.
+        guard app.frame.width < 960, isSidebarContentVisible(app) else {
+            return
+        }
         let rightTap = app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
         rightTap.tap()
         usleep(250_000)

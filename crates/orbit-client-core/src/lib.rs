@@ -19,6 +19,8 @@ pub mod desktop_ops;
 pub mod diagram;
 pub mod export;
 #[cfg(feature = "native")]
+pub mod local_daemon;
+#[cfg(feature = "native")]
 pub mod logging;
 pub mod math;
 #[cfg(feature = "native")]
@@ -28,6 +30,8 @@ pub mod render;
 pub mod sidebar;
 pub mod stage;
 pub mod subagents;
+#[cfg(all(unix, feature = "native"))]
+pub mod term_relay;
 
 pub mod viewmodel;
 pub use viewmodel::{HostConnectionState, HostRouteMode, SavedHostProfile};

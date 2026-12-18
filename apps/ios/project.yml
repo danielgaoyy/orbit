@@ -2,14 +2,18 @@ name: OrbitMobile
 options:
   bundleIdPrefix: dev.orbit
   deploymentTarget:
-    iOS: "16.4"
+    iOS: "17.0"
   xcodeVersion: "16.0"
   createIntermediateGroups: true
+
+packages:
+  OrbitAppleKit:
+    path: ../apple/Packages/OrbitAppleKit
 
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    IPHONEOS_DEPLOYMENT_TARGET: "16.4"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     MARKETING_VERSION: "0.15.46"
     CURRENT_PROJECT_VERSION: "15046"
 
@@ -17,14 +21,25 @@ targets:
   OrbitMobile:
     type: application
     platform: iOS
-    deploymentTarget: "16.4"
+    deploymentTarget: "17.0"
     sources:
       - path: Sources
-      - path: Generated/orbit_ffi_uniffi.swift
       - path: LiveActivity/OrbitAgentActivityAttributes.swift
+      # Deliberately bundled in app root (in addition to OrbitAppleDesign's Bundle.module) so legacy
+      # implicit `Text("...")` lookups in `apps/ios/Sources` resolve against `Bundle.main`.
+      - path: ../apple/Packages/OrbitAppleKit/Sources/OrbitAppleDesign/Resources/Localizable.xcstrings
+        buildPhase: resources
     dependencies:
-      - framework: Frameworks/OrbitCoreFFI.xcframework
+      - framework: ../apple/Frameworks/OrbitCoreFFI.xcframework
         embed: false
+      - package: OrbitAppleKit
+        product: OrbitAppleLogic
+      - package: OrbitAppleKit
+        product: OrbitCoreFFI
+      - package: OrbitAppleKit
+        product: OrbitAppleDesign
+      - package: OrbitAppleKit
+        product: OrbitAppleCore
       - target: OrbitLiveActivityExtension
         embed: true
     info:
@@ -68,13 +83,20 @@ targets:
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         OTHER_LDFLAGS: "$(inherited) -lc++"
+        # Optional iOS 27.1+ ReservedRegion compile flag (`apple-native-client-rfc.md` §6.3):
+        # Pass `SWIFT_ACTIVE_COMPILATION_CONDITIONS="$(inherited) ORBIT_IOS27_FOLD_APIS"` on Xcode 27.1+
+        # builds to enable native `GeometryProxy.reservedRegions(kind:options:)` integration while keeping
+        # Xcode 16–27.0 CI runners green.
 
   OrbitLiveActivityExtension:
     type: app-extension
     platform: iOS
-    deploymentTarget: "16.4"
+    deploymentTarget: "17.0"
     sources:
       - path: LiveActivity
+      # Deliberately bundled in the widget extension so bare `NSLocalizedString` calls localize cleanly.
+      - path: ../apple/Packages/OrbitAppleKit/Sources/OrbitAppleDesign/Resources/Localizable.xcstrings
+        buildPhase: resources
     info:
       path: LiveActivity/Info.plist
       properties:
@@ -96,11 +118,12 @@ targets:
   OrbitMobileLogicTests:
     type: bundle.unit-test
     platform: iOS
-    deploymentTarget: "16.4"
+    deploymentTarget: "17.0"
     sources:
-      - path: Sources/Store/OrbitIosLogic.swift
-      - path: Sources/Store/OrbitKeychain.swift
       - path: Tests/OrbitIosLogicTests.swift
+    dependencies:
+      - package: OrbitAppleKit
+        product: OrbitAppleLogic
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.orbit.app.logic-tests
@@ -110,7 +133,7 @@ targets:
   OrbitMobileUITests:
     type: bundle.ui-testing
     platform: iOS
-    deploymentTarget: "16.4"
+    deploymentTarget: "17.0"
     sources:
       - path: UITests
     dependencies:

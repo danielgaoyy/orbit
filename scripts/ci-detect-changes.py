@@ -3,7 +3,7 @@
 
 Computes exact scope booleans (`docs_only`, `version_bump_only`, `release_bump_push`,
 `rust_core`, `desktop`, `tauri_rust`, `windows_rust`, `windows_frontend`, `ios`, `android`,
-`bindings_sync`, `web_wasm`) and writes them to `$GITHUB_OUTPUT` (or stdout when run locally).
+`bindings_sync`) and writes them to `$GITHUB_OUTPUT` (or stdout when run locally).
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ VERSION_BUMP_FILES = {
     "apps/harmony/AppScope/app.json5",
     "apps/ios/project.yml",
     "apps/ios/Sources/Store/OrbitIosStore.swift",
+    "apps/macos/project.yml",
 }
 
 SENSITIVE_VERSION_FILES = {
@@ -43,13 +44,17 @@ SENSITIVE_VERSION_FILES = {
     "apps/desktop/src/lib/ipc/client.ts",
     "apps/desktop/scripts/smoke-render.mjs",
     "apps/docs/src/data/landing-copy.ts",
+    # Also wires OrbitAppleKit packages, XCFramework links, and deployment targets: only pure version bumps may skip Apple CI.
+    "apps/ios/project.yml",
     "apps/ios/Sources/Store/OrbitIosStore.swift",
+    "apps/macos/project.yml",
 }
 
 VERSION_LINE_RE = re.compile(
     r'(version\s*=\s*"\d+\.\d+\.\d+"|"version":\s*"\d+\.\d+\.\d+",?\s*$|daemon_version:\s*"\d+\.\d+\.\d+"|core_version:\s*"\d+\.\d+\.\d+"|'
     r'return\s+"\d+\.\d+\.\d+"|get_app_version",\s*"\d+\.\d+\.\d+"|normalizeSemver\(storeAppVersion\)\s*\?\?\s*"\d+\.\d+\.\d+"|'
     r'CFBundleShortVersionString"\]\s+as\?\s+String\s+\?\?\s+"\d+\.\d+\.\d+"|'
+    r'MARKETING_VERSION:\s*"\d+\.\d+\.\d+"|CURRENT_PROJECT_VERSION:\s*"\d+"|'
     r'export const ORBIT_VERSION\s*=\s*"v\d+\.\d+\.\d+";|export const ORBIT_VERSION_SHORT\s*=\s*"v\d+\.\d+";)'
 )
 
@@ -186,9 +191,9 @@ def main() -> int:
             "windows_rust": "false" if release_bump_push else "true",
             "windows_frontend": "false" if release_bump_push else "true",
             "ios": "false" if release_bump_push else "true",
+            "macos_native": "false" if release_bump_push else "true",
             "android": "false" if release_bump_push else "true",
             "bindings_sync": "false" if release_bump_push else "true",
-            "web_wasm": "false" if release_bump_push else "true",
         }
     else:
         docs_only = event == "pull_request" and bool(files) and all(is_doc_file(f) for f in files)
@@ -209,9 +214,9 @@ def main() -> int:
                 "windows_rust": "true",
                 "windows_frontend": "true",
                 "ios": "true",
+                "macos_native": "true",
                 "android": "true",
                 "bindings_sync": "true",
-                "web_wasm": "true",
             }
         elif release_bump_push:
             # Release tag push follows seconds later and runs full CI + all platform builds.
@@ -225,9 +230,9 @@ def main() -> int:
                 "windows_rust": "false",
                 "windows_frontend": "false",
                 "ios": "false",
+                "macos_native": "false",
                 "android": "false",
                 "bindings_sync": "false",
-                "web_wasm": "false",
             }
         elif docs_only:
             outputs = {
@@ -240,9 +245,9 @@ def main() -> int:
                 "windows_rust": "false",
                 "windows_frontend": "false",
                 "ios": "false",
+                "macos_native": "false",
                 "android": "false",
                 "bindings_sync": "false",
-                "web_wasm": "false",
             }
         elif version_bump_only:
             outputs = {
@@ -255,9 +260,9 @@ def main() -> int:
                 "windows_rust": "false",
                 "windows_frontend": "false",
                 "ios": "false",
+                "macos_native": "false",
                 "android": "false",
                 "bindings_sync": "false",
-                "web_wasm": "false",
             }
         else:
             ci_touched = matches_any(
@@ -283,9 +288,7 @@ def main() -> int:
                 (
                     "apps/desktop/",
                     "apps/docs/",
-                    "apps/web/",
                     "crates/orbit-client-core/",
-                    "crates/orbit-client-wasm/",
                     "crates/orbit-protocol/",
                 ),
                 {
@@ -326,6 +329,7 @@ def main() -> int:
                 files,
                 (
                     "apps/ios/",
+                    "apps/apple/",
                     "crates/orbit-ffi-uniffi/",
                     "crates/orbit-uniffi-bindgen/",
                     "crates/orbit-client-core/",
@@ -338,8 +342,33 @@ def main() -> int:
                     "Cargo.toml",
                     "Cargo.lock",
                     "scripts/sync-bindings.sh",
+                    "scripts/build-apple-xcframework.sh",
                     "scripts/gen-mobile-avatars.mjs",
                     "scripts/check-mobile-guards.mjs",
+                },
+            )
+            macos_native = ci_touched or matches_any(
+                files,
+                (
+                    "apps/macos/",
+                    "apps/apple/",
+                    "crates/orbit-ffi-uniffi/",
+                    "crates/orbit-uniffi-bindgen/",
+                    "crates/orbit-client-core/",
+                    "crates/orbit-protocol/",
+                    "crates/orbit-crypto/",
+                    "crates/orbit-store/",
+                    "crates/orbit-relay-transport/",
+                ),
+                {
+                    "Cargo.toml",
+                    "Cargo.lock",
+                    "scripts/sync-bindings.sh",
+                    "scripts/build-apple-xcframework.sh",
+                    "scripts/build-ghostty-xcframework.sh",
+                    "scripts/package-macos-native.sh",
+                    "scripts/check-mobile-guards.mjs",
+                    ".github/workflows/release.yml",
                 },
             )
             android = ci_touched or matches_any(
@@ -371,19 +400,11 @@ def main() -> int:
                     "crates/orbit-uniffi-bindgen/",
                     "crates/orbit-client-core/",
                     "crates/orbit-protocol/",
-                    "apps/ios/Generated/",
+                    "apps/apple/Packages/OrbitAppleKit/Sources/OrbitCoreFFI/",
+                    "apps/apple/Packages/OrbitAppleKit/Sources/orbit_ffi_uniffiFFI/",
                     "apps/android/app/src/main/java/uniffi/",
                 ),
                 {"scripts/sync-bindings.sh"},
-            )
-            web_wasm = ci_touched or matches_any(
-                files,
-                (
-                    "apps/web/",
-                    "crates/orbit-client-wasm/",
-                    "crates/orbit-client-core/",
-                    "crates/orbit-protocol/",
-                ),
             )
             outputs = {
                 "docs_only": "false",
@@ -395,9 +416,9 @@ def main() -> int:
                 "windows_rust": "true" if windows_rust else "false",
                 "windows_frontend": "true" if windows_frontend else "false",
                 "ios": "true" if ios else "false",
+                "macos_native": "true" if macos_native else "false",
                 "android": "true" if android else "false",
                 "bindings_sync": "true" if bindings_sync else "false",
-                "web_wasm": "true" if web_wasm else "false",
             }
 
     gh_out = os.environ.get("GITHUB_OUTPUT")

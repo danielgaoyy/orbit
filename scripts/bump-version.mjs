@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Atomically bump all 16 Orbit release version files (and lockfiles) to X.Y.Z,
+ * Atomically bump all 17 Orbit release version files (and lockfiles) to X.Y.Z,
  * then verify via `scripts/check-version-sync.mjs`.
  *
  * Usage:
@@ -144,6 +144,18 @@ replaceOne(
   "apps/ios/Sources/Store/OrbitIosStore.swift",
   /(Bundle\.main\.infoDictionary\?\["CFBundleShortVersionString"\]\s+as\?\s+String\s+\?\?\s+")[^"]+(")/,
   `$1${nextVersion}$2`,
+);
+
+// 8. Native macOS
+replaceOne(
+  "apps/macos/project.yml",
+  /^(\s*MARKETING_VERSION:\s*")[^"]+(")/m,
+  `$1${nextVersion}$2`,
+);
+replaceOne(
+  "apps/macos/project.yml",
+  /^(\s*CURRENT_PROJECT_VERSION:\s*")\d+(")/m,
+  `$1${nextCode}$2`,
 );
 
 if (!skipLockfiles) {

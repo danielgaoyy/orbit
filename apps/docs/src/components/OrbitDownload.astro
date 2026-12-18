@@ -64,16 +64,6 @@ const cliTabs = [
       ? "默认仅绑定本机回环 127.0.0.1:6868，生成二维码供手机或桌面端秒连（PowerShell 5.1 请使用分号 ; 分隔命令）。"
       : "Binds loopback 127.0.0.1:6868 by default and prints a Noise E2EE pairing QR for mobile & desktop (uses ';' on Windows PowerShell 5.1).",
   },
-  {
-    id: "web",
-    prompt: "$",
-    promptWin: "PS>",
-    label: isZh ? "托管 Web WASM PWA" : "Serve Web WASM PWA",
-    cmd: "orbit daemon --serve-web apps/web/dist",
-    hint: isZh
-      ? "在前台模式托管构建好的 Web PWA，浏览器内直接完成 Noise_NKpsk0 端到端加密握手。"
-      : "Serves a built Web PWA bundle in foreground mode with mutual Noise_NKpsk0 E2EE running inside WebAssembly.",
-  },
 ];
 
 const copy = isZh
@@ -104,7 +94,7 @@ const copy = isZh
       copyFallback: "按 ⌘C 复制",
       copyFallbackWin: "按 Ctrl+C 复制",
       directBins: "直接下载静态二进制：",
-      mobileTitle: "移动端与零知识 Web 客户端",
+      mobileTitle: "原生移动端客户端",
       mobileSub: "一套纯 Rust ViewModel 驱动全端，支持灵动岛、折叠屏自适应、离线语音与 Noise E2EE 直连 / 盲中继。",
       iosDesc: "SwiftUI 原生 · 灵动岛 Live Activity · APNs 推送 · Keychain 硬件主密钥。",
       iosCta: "下载 iOS IPA",
@@ -112,8 +102,6 @@ const copy = isZh
       androidCta: "前往 Releases 获取 APK",
       harmonyDesc: "ArkTS V2 · 折叠屏悬停态 · HUKS 硬件主密钥 · 完整原生 N-API 绑定。",
       harmonyCta: "下载 HarmonyOS HAP",
-      webDesc: "orbit-client-wasm · 浏览器内零知识端到端加密 · 无需安装即开即用。",
-      webCta: "查看 Web PWA 指南",
       verifyTitle: "校验与快速上手",
       verifySha: "下载 SHA256SUMS.txt 校验文件",
       verifyQuickstart: "阅读 5 分钟上手文档",
@@ -146,7 +134,7 @@ const copy = isZh
       copyFallback: "Press ⌘C",
       copyFallbackWin: "Press Ctrl+C",
       directBins: "Direct static binaries:",
-      mobileTitle: "Mobile & Zero-Knowledge Web",
+      mobileTitle: "Native Mobile Clients",
       mobileSub: "One pure-Rust ViewModel powers every surface — Dynamic Island, foldables, offline Whisper voice, and Noise E2EE failover.",
       iosDesc: "Native SwiftUI · Dynamic Island Live Activity · APNs push · Keychain master key.",
       iosCta: "Download iOS IPA",
@@ -154,8 +142,6 @@ const copy = isZh
       androidCta: "Get APK on Releases",
       harmonyDesc: "Native ArkTS V2 · Foldable posture support · HUKS master key · native N-API core.",
       harmonyCta: "Download HarmonyOS HAP",
-      webDesc: "orbit-client-wasm · In-browser Noise_NKpsk0 E2EE · Zero install via --serve-web.",
-      webCta: "Read Web PWA Guide",
       verifyTitle: "Verify & Get Started",
       verifySha: "Download SHA256SUMS.txt",
       verifyQuickstart: "5-Minute Quickstart",
@@ -403,16 +389,6 @@ const copy = isZh
           <a class="orbit-dl-link" href={harmonyHap}>
             <span>{copy.harmonyCta}</span>
             <span aria-hidden="true">↓</span>
-          </a>
-        </article>
-
-        <article class="orbit-dl-mini-card">
-          <div class="orbit-dl-mini-tag">Rust WASM · PWA</div>
-          <h3>Web WASM PWA</h3>
-          <p>{copy.webDesc}</p>
-          <a class="orbit-dl-link" href={`${prefix}/guides/clients-and-voice/`}>
-            <span>{copy.webCta}</span>
-            <span aria-hidden="true">→</span>
           </a>
         </article>
       </div>

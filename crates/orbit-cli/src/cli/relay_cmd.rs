@@ -25,7 +25,7 @@ use crate::web_assets;
 
 #[derive(clap::Args)]
 pub struct RelayArgs {
-    /// Serve a built Orbit PWA from this directory on the foreground listener.
+    /// Serve static web assets from this directory on the foreground listener.
     #[arg(long, value_name = "DIR")]
     pub serve_web: Option<PathBuf>,
     /// Bind address (`IP:PORT`) for foreground or background Relay.

@@ -3254,23 +3254,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mermaid-rs-renderer"
-version = "0.3.1"
-source = "git+https://github.com/1jehuang/mermaid-rs-renderer?rev=91cc92bcf54ba42088653cc42ba5627bb306d451#91cc92bcf54ba42088653cc42ba5627bb306d451"
-dependencies = [
- "anyhow",
- "fontdb",
- "json5",
- "once_cell",
- "regex",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "ttf-parser",
- "web-time",
-]
-
-[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3894,8 +3877,7 @@ dependencies = [
  "dirs 7.0.0",
  "futures-util",
  "layout-rs",
- "mermaid-rs-renderer 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "mermaid-rs-renderer 0.3.1 (git+https://github.com/1jehuang/mermaid-rs-renderer?rev=91cc92bcf54ba42088653cc42ba5627bb306d451)",
+ "mermaid-rs-renderer",
  "open",
  "orbit-crypto",
  "orbit-protocol",
@@ -3915,6 +3897,7 @@ dependencies = [
  "tracing",
  "uuid",
  "vt100",
+ "zeroize",
 ]
 
 [[package]]
@@ -5738,7 +5721,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
 dependencies = [
  "bstr",
- "web-time",
 ]
 
 [[package]]

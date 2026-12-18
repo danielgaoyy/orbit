@@ -130,6 +130,25 @@ pub(crate) fn ffi_err(e: impl std::fmt::Display) -> crate::FfiOrbitError {
     }
 }
 
+/// Format a [`orbit_client_core::ClientCoreError`] using stable machine-readable prefixes
+/// (`DATABASE_LOCKED:`, `MASTER_KEY_REQUIRED:`, `SEED_FAILED:`) without breaking the existing
+/// single-variant `FfiOrbitError::Core` ABI across Swift and Kotlin.
+#[cfg(feature = "desktop-ffi")]
+pub(crate) fn ffi_core_err(e: orbit_client_core::ClientCoreError) -> crate::FfiOrbitError {
+    let prefix = if e.is_database_locked() {
+        "DATABASE_LOCKED: "
+    } else if e.is_master_key_required() {
+        "MASTER_KEY_REQUIRED: "
+    } else if e.is_seed_failed() {
+        "SEED_FAILED: "
+    } else {
+        ""
+    };
+    crate::FfiOrbitError::Core {
+        detail: format!("{prefix}{e}"),
+    }
+}
+
 pub(crate) fn ffi_res<T, U: From<T>, E: std::fmt::Display>(
     r: Result<T, E>,
 ) -> Result<U, crate::FfiOrbitError> {

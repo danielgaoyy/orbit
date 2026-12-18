@@ -24,7 +24,7 @@
 | 由路径或标识识别的生成源码 | 9 | 82,874 |
 | 其他文本，包括配置、生成资源、锁文件、资料和夹具 | 531 | 116,399 |
 
-- **客户端核心。** `handle_inbound_wire_for_gen` 横跨连接代际校验、状态修改、副本写入排队与通知派发。先用用例固定锁内外边界和副作用顺序，再逐事件族整理。Stage 的增量更新、历史头部拼接、重置和 WASM 投影有不同的执行路径，适合用同一事件录制对照输出。见 [入站处理](../../../crates/orbit-client-core/src/app_core/inbound.rs)、[Stage 缓存](../../../crates/orbit-client-core/src/app_core/stage_cache.rs)、[WASM Host](../../../crates/orbit-client-wasm/src/host.rs)。
+- **客户端核心。** `handle_inbound_wire_for_gen` 横跨连接代际校验、状态修改、副本写入排队与通知派发。先用用例固定锁内外边界和副作用顺序，再逐事件族整理。Stage 的增量更新、历史头部拼接、重置和 WASM 投影有不同的执行路径，适合用同一事件录制对照输出。见 [入站处理](../../../crates/orbit-client-core/src/app_core/inbound.rs)、[Stage 缓存](../../../crates/orbit-client-core/src/app_core/stage_cache.rs)、WASM Host（`crates/orbit-client-wasm/src/host.rs`，已退役）。
 - **移动端 Store。** HarmonyOS、iOS、Android 三个主 Store 分别约 16.9k、11.6k、8.0k 行。iOS 已有 Stage 流状态模块，HarmonyOS 已有 `OrbitStageStore` 等子 Store，Android 已有 reducer。先沿现有职责检查状态写入、订阅与生命周期，核对仍有多个所有者的状态。见 [HarmonyOS Store](../../../apps/harmony/entry/src/main/ets/model/OrbitHarmonyStore.ets)、[iOS Store](../../../apps/ios/Sources/Store/OrbitIosStore.swift)、[Android Store](../../../apps/android/app/src/main/java/dev/orbit/android/store/OrbitAndroidStore.kt)。
 - **媒体。** HTTP Range 播放与远程下载各维护一套分块调度，下载分支还会复制缓存命中的块。可先验证分块获取与字节所有权能否共用，保持两条路径各自的 HTTP 响应、取消、错误和原子落盘行为。见 [媒体服务](../../../crates/orbit-client-core/src/media_server.rs)。
 - **运行时。** Claude/Codex 大文件包含大量内联测试，Provider 已共用 `ActorRuntimeCore`。Daemon 的 prompt 投递、回执和 cold reattach 涉及跨进程持久化，重构前按状态和故障窗口建立对照用例。见 [Provider 公用运行时](../../../crates/orbit-providers/src/driver/actor_common.rs)、[Prompt 投递](../../../crates/orbit-daemon/src/manager/prompt_delivery.rs)。
@@ -140,7 +140,7 @@ flowchart LR
 本轮已通过文档索引、版本同步、Desktop guard 和 Mobile guard 四项静态检查。完整运行态基线、视觉比对、设备能耗和逐行审阅属于实施阶段的交付。后续优先按仓库各级 `AGENTS.md` 与 `docs/README.md` 的路由读取对应文档，实际流水线命令以同一 SHA 的配置为准。
 
 - **通用 Rust。** `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`TMPDIR=/tmp cargo test --workspace -- --test-threads=4`、临时 `ORBIT_HOME` 下运行 `cargo run -p orbit-cli -- doctor`。覆盖现有四组 E2E，按领域补真实 daemon 测试。跨环境压力测试用 `ORBIT_STRESS_BIN` 指定本次构建的 release 二进制，执行 `TMPDIR=/tmp cargo test -p orbit-cli --test e2e_stress_cross_env -- --ignored --nocapture`。保存实际二进制与测试通过、失败、跳过和执行数。
-- **Desktop 与 Web。** Desktop `npx tsc -p tsconfig.app.json --noEmit`、`npm test`、`npm run build`、`npm run test:smoke`，独立执行 Tauri manifest 的 `fmt` / `clippy` / `test`。验证独立 WASM 目标及 `apps/web` 生产构建，跑真实浏览器连接和长历史场景。共用桌面代码时顺手核对 docs demo 的构建路径。
+- **Desktop。** Desktop `npx tsc -p tsconfig.app.json --noEmit`、`npm test`、`npm run build`、`npm run test:smoke`，独立执行 Tauri manifest 的 `fmt` / `clippy` / `test`（`apps/web` 与 `orbit-client-wasm` 已在 Apple Native Phase 0 退役）。共用桌面代码时顺手核对 docs demo 的构建路径。
 - **桥接与资源。** `bash scripts/sync-bindings.sh --check`、`bash scripts/check-ohos-dts-sync.sh --print-count`、`cargo run -p orbit-ffi-ohos --bin export_dto_fixtures -- --check`、`node scripts/check-harmony-dto-contract.mjs`，以及现有图标、翻译与资源生成校验。校对注册名、参数/返回值、缺省值、顺序、回调、权限及错误映射。
 - **原生平台与发布。** iOS XCFramework、LogicTests、模拟器 Smoke 和严格 Chaos。Android 双 ABI JNI、`testDebugUnitTest`、`lintDebug`、`assembleDebug`。HarmonyOS host `stage_replay`、两种 HAP 构建、真机 Hypium/Smoke/性能脚本。Linux、macOS、Windows 的实际发布产物通过相应 artifact 检查。使用适合的平台 Runner 与设备，按证据区分编译、模拟器和真机结果。见 [各平台规则](../../README.md)、[测试与 CI](../../engineering/testing-and-ci.md)。
 

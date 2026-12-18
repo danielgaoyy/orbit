@@ -7,6 +7,8 @@ mod orchestration_cli;
 mod plugin_cli;
 mod service;
 mod ssh_config;
+#[cfg(unix)]
+mod term_relay_cmd;
 mod voice_cli;
 mod web_assets;
 
@@ -260,6 +262,10 @@ enum Commands {
         #[arg(long)]
         agent_id: String,
     },
+    /// Internal Unix-socket PTY relay invoked by native `libghostty` surfaces (configured strictly via env).
+    #[cfg(unix)]
+    #[command(hide = true)]
+    TermRelay,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -453,6 +459,8 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
         Commands::InternalPreToolUse { agent_id } => {
             run_internal_pre_tool_use(h, &agent_id).await?
         }
+        #[cfg(unix)]
+        Commands::TermRelay => term_relay_cmd::cmd_term_relay().await?,
     }
     Ok(())
 }
@@ -503,6 +511,12 @@ mod tests {
             ])
             .is_err()
         );
+        #[cfg(unix)]
+        {
+            assert!(Cli::try_parse_from(["orbit", "term-relay"]).is_ok());
+            // Secret tokens must never be accepted via argv (Invariant #4).
+            assert!(Cli::try_parse_from(["orbit", "term-relay", "--token", "secret"]).is_err());
+        }
     }
 }
 

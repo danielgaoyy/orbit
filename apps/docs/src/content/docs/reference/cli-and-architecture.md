@@ -43,7 +43,7 @@ All commands live inside the single static `orbit` binary (`crates/orbit-cli`).
 | `orbit migrate [--from <ide>] [--apply]` | Preview or apply project/user MCP & rules migration from Claude Code, Codex, Antigravity, Cursor, or VS Code. |
 | `orbit quotas` | Inspect live 5-hour / weekly usage quotas across providers and account slots. |
 
-## Rust Workspace Topology (14 Crates + 6 Apps)
+## Rust Workspace Topology (13 Crates + 5 Apps)
 
 ```text
 orbit/
@@ -57,14 +57,12 @@ orbit/
 │   ├── orbit-relay/           # < 6 MB zero-knowledge blind E2EE relay
 │   ├── orbit-relay-transport/ # Shared Relay & ssh+relay tunnel client
 │   ├── orbit-client-core/     # Shared MVU core, pools, Diff, VT100, media Range server
-│   ├── orbit-client-wasm/     # WebAssembly client bridge for Web PWA
-│   ├── orbit-ffi-uniffi/      # UniFFI bindings (iOS & Android)
+│   ├── orbit-ffi-uniffi/      # UniFFI bindings (Apple Swift & Android Kotlin)
 │   ├── orbit-uniffi-bindgen/  # Standalone UniFFI binding generator
 │   ├── orbit-ffi-ohos/        # ohos-rs N-API bindings (HarmonyOS 7+)
 │   └── orbit-cli/             # Single static multi-role binary
 └── apps/
     ├── desktop/               # Tauri v2, React 19, CodeMirror 6, xterm
-    ├── web/                   # Browser & installable WASM PWA
     ├── ios/                   # Swift + SwiftUI + Live Activity
     ├── android/               # Kotlin 2.1 + Jetpack Compose Material 3
     ├── harmony/               # Stage Model + ArkTS + ArkUI V2

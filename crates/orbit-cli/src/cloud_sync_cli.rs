@@ -662,20 +662,31 @@ pub async fn cmd_logout(
     delete_cli_sync_config(home_dir)?;
 
     let desktop_db = home_dir.join("desktop-client.sqlite");
-    if desktop_db.is_file()
-        && let Ok(store) = orbit_store::OrbitStore::open(&desktop_db)
-    {
-        let prev = orbit_client_core::cloud_sync::load_sync_config_from_store(&store);
-        let cleared = PersistedCloudSyncConfig {
-            server_url: prev.server_url,
-            auto_sync_enabled: prev.auto_sync_enabled,
-            ..PersistedCloudSyncConfig::default()
-        };
-        let _ = save_sync_config_to_store(&store, &cleared);
-        if clear_local_hosts {
-            for host in store.list_client_hosts().unwrap_or_default() {
-                let _ = store.delete_client_host(&host.host_id);
+    if desktop_db.is_file() {
+        match orbit_store::OrbitStore::open(&desktop_db) {
+            Ok(store) => {
+                let prev = orbit_client_core::cloud_sync::load_sync_config_from_store(&store);
+                let cleared = PersistedCloudSyncConfig {
+                    server_url: prev.server_url,
+                    auto_sync_enabled: prev.auto_sync_enabled,
+                    ..PersistedCloudSyncConfig::default()
+                };
+                let _ = save_sync_config_to_store(&store, &cleared);
+                if clear_local_hosts {
+                    for host in store.list_client_hosts().unwrap_or_default() {
+                        let _ = store.delete_client_host(&host.host_id);
+                    }
+                }
             }
+            Err(err) if err.is_master_key_required() => {
+                if !json_mode {
+                    eprintln!(
+                        "Note: {} is protected by a platform master key; also sign out from the Orbit desktop app to clear its cached token.",
+                        desktop_db.display()
+                    );
+                }
+            }
+            Err(_) => {}
         }
     }
 
@@ -760,9 +771,19 @@ async fn execute_cli_sync(
         .ok_or_else(|| anyhow::anyhow!("missing Orbit Cloud session token"))?;
     let now_ms = now_unix_ms();
 
-    // Load or create desktop client SQLite store if present (or initialize cleanly in `~/.orbit/desktop-client.sqlite`)
+    // Load or create desktop client SQLite store if present (or initialize cleanly in `~/.orbit/desktop-client.sqlite`).
+    // Keyed GUI databases reject unkeyed opens fail-closed before any schema mutation.
     let desktop_db_path = home_dir.join("desktop-client.sqlite");
-    let store = OrbitStore::open(&desktop_db_path)?;
+    let store = OrbitStore::open(&desktop_db_path).map_err(|err| {
+        if err.is_master_key_required() {
+            anyhow::anyhow!(
+                "cannot open keyed GUI database {} without its platform master key; run Cloud Sync from the Orbit app instead",
+                desktop_db_path.display()
+            )
+        } else {
+            anyhow::Error::from(err)
+        }
+    })?;
 
     let mut local_hosts_map: std::collections::HashMap<String, LocalHostSyncRecord> =
         std::collections::HashMap::new();

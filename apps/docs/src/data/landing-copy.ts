@@ -412,7 +412,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           },
         ],
         platformStrip: "统一原生体验覆盖 iOS (SwiftUI) · Android (Jetpack Compose) · HarmonyOS 7+ (ArkTS V2)",
-        alsoLink: "同时提供 macOS · Windows · Linux 原生桌面端与零安装 Web WASM PWA",
+        alsoLink: "同时提供 macOS · Windows · Linux 原生桌面端",
       },
       bento: {
         title: "Agent-first，硬核底层全栈原生",
@@ -573,7 +573,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           { capability: "常驻 Personal Agent 跨主机串联多个专长 Agent（编码 → 审码 → 验收）", orbit: "多步接力", others: "—" },
           { capability: "零公网 IP Slack / Discord / 飞书双向长连接审批", orbit: "✓", others: "—" },
           { capability: "独立 setsid shim，热升级 daemon 永不杀运行中的 Agent", orbit: "✓", others: "—" },
-          { capability: "桌面 + 移动 + Web 原生客户端（macOS / Win / Linux / iOS / Android / 鸿蒙 / WASM）", orbit: "5 大原生端", others: "仅桌面端" },
+          { capability: "桌面 + 移动全原生客户端（macOS / Win / Linux / iOS / Android / 鸿蒙）", orbit: "4 大原生端", others: "仅桌面端" },
           { capability: "单一静态 Rust 多主机编排二进制（零 Node.js / Python 运行时）", orbit: "✓", others: "—" },
           { capability: "Noise_NKpsk0 端到端加密与自托管零知识盲中继", orbit: "<6MB 中继", others: "明文云中转" },
           { capability: "OS 内核沙箱（Seatbelt / bubblewrap）+ Ed25519 防篡改审计链", orbit: "✓", others: "—" },
@@ -609,7 +609,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           },
           {
             q: "Orbit 免费且开源吗？支持哪些操作系统与移动端？",
-            a: "Orbit 采用 MIT OR Apache-2.0 双协议完全开源免费。宿主 CLI/Daemon 与桌面端支持 macOS（Apple Silicon）、Linux（x64/arm64）与 Windows；客户端同时覆盖 iOS、Android、HarmonyOS 7+（API 26）以及零知识 Web WASM PWA。",
+            a: "Orbit 采用 MIT OR Apache-2.0 双协议完全开源免费。宿主 CLI/Daemon 与桌面端支持 macOS（Apple Silicon）、Linux（x64/arm64）与 Windows；移动端原生覆盖 iOS、Android 与 HarmonyOS 7+（API 26）。",
           },
         ],
       },
@@ -865,7 +865,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         },
       ],
       platformStrip: "Shared native experience across iOS (SwiftUI) · Android (Jetpack Compose) · HarmonyOS 7+ (ArkTS V2)",
-      alsoLink: "Also native on macOS · Windows · Linux (Tauri v2) and zero-install Web WASM PWA",
+      alsoLink: "Also native on macOS · Windows · Linux desktop",
     },
     bento: {
       title: "Agent-first, end to end.",
@@ -1018,7 +1018,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
     compare: {
       title: "Built for multi-host fleets, not retrofitted",
       subtitle:
-        "Editors were built for one laptop. Wrappers stop at a terminal. Orbit is the full multi-host control plane: Personal Agent, shims, sandboxes, and five native apps.",
+        "Editors were built for one laptop. Wrappers stop at a terminal. Orbit is the full multi-host control plane: Personal Agent, shims, sandboxes, and native desktop & mobile apps.",
       colCap: "Capability",
       colOrbit: "Orbit",
       colOthers: "IDEs and wrappers",
@@ -1026,7 +1026,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         { capability: "One Personal Agent chaining multi-agent handoffs (build → review → verify)", orbit: "3-stage chain", others: "—" },
         { capability: "Zero-public-IP Slack, Discord & Lark/Feishu long connections", orbit: "✓", others: "—" },
         { capability: "Detached setsid orbit shim survives daemon hot upgrades", orbit: "✓", others: "—" },
-        { capability: "Five native apps (Desktop, iOS, Android, HarmonyOS, Web WASM)", orbit: "5 native apps", others: "Desktop only" },
+        { capability: "Native desktop & mobile apps (Desktop, iOS, Android, HarmonyOS)", orbit: "4 native apps", others: "Desktop only" },
         { capability: "Single static Rust multi-host control binary (zero Node / Python runtime)", orbit: "✓", others: "—" },
         { capability: "End-to-end Noise_NKpsk0 encryption with self-hosted blind relay", orbit: "<6MB relay", others: "Plaintext cloud" },
         { capability: "OS kernel sandbox (Seatbelt / bwrap) + Ed25519 audit chain", orbit: "✓", others: "—" },
@@ -1062,7 +1062,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         },
         {
           q: "Is Orbit free and open source? Which platforms are supported?",
-          a: "Yes — Orbit is dual-licensed under MIT OR Apache-2.0. The static host binary and Tauri desktop app support macOS (Apple Silicon), Linux (x64/arm64), and Windows; native mobile & web clients cover iOS, Android, HarmonyOS 7+ (API 26), and Web WASM PWA.",
+          a: "Yes — Orbit is dual-licensed under MIT OR Apache-2.0. The static host binary and desktop app support macOS (Apple Silicon), Linux (x64/arm64), and Windows; native mobile clients cover iOS, Android, and HarmonyOS 7+ (API 26).",
         },
       ],
     },

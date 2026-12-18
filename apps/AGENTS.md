@@ -1,6 +1,6 @@
 # `apps/` Engineering Guidelines (Shared Client Rules)
 
-Applies to `apps/desktop`, `apps/web`, `apps/ios`, `apps/android`, and `apps/harmony`. For `apps/docs/` (bilingual Astro Starlight site), follow [`apps/docs/README.md`](docs/README.md).
+Applies to `apps/desktop`, `apps/macos`, `apps/ios`, `apps/android`, and `apps/harmony`. For `apps/docs/` (bilingual Astro Starlight site), follow [`apps/docs/README.md`](docs/README.md).
 
 1. **Design & Motion Standards**:
    - Before adding or modifying any view, layout, token, modal, or interaction under `apps/`, read [`docs/design/README.md`](../docs/design/README.md) and [`docs/design/desktop-design-system.md`](../docs/design/desktop-design-system.md).
@@ -12,9 +12,8 @@ Applies to `apps/desktop`, `apps/web`, `apps/ios`, `apps/android`, and `apps/har
    - Guard scoped async writes and error reporting with request-scope/epoch checks so late replies from host A never overwrite host B or pollute global toasts/`lastError`.
    - Never `.trim()` non-blank POSIX `cwd` or file paths — validate emptiness with length checks after trimming only so trailing spaces are preserved end-to-end.
 4. **Cross-View & Cross-Client Parity (Features & Fixes)**:
-   - When adding a feature or fixing a defect, inspect sibling views (Main Stage, Subagent/Peer views, Side Panel, Settings) and note cross-platform contract impact across Desktop, Web, iOS, Android, and HarmonyOS.
+   - When adding a feature or fixing a defect, inspect sibling views (Main Stage, Subagent/Peer views, Side Panel, Settings) and note cross-platform contract impact across Desktop, iOS, Android, and HarmonyOS.
    - Preserve shared UX contracts across clients: multi-host sidebar with explicit host-scoped actions, single-row top session tabs, full-screen 4-group Settings with trilingual search, single-detent tool drawer, flattened virtualized Stage rows, read-only chunked File Preview (with viewport syntax highlighting), and two-step native-first external link routing (OAuth in system browser).
-   - `apps/web/` is a thin Vite + `orbit-client-wasm` shell sharing Desktop React components — keep browser-safe guards intact whenever modifying shared Desktop UI or transport calls.
 5. **Trilingual Localization & Generated Assets**:
    - Keep `en`, `zh-CN`, and `ja` localization keys and placeholders 100% synchronized.
    - Never hand-edit generated FFI bindings, icon drawables, string tables, or static subagent avatars — regenerate them via the repo scripts (`sync-bindings.sh`, `gen-*.mjs`) and run `node scripts/check-desktop-guards.mjs` or `node scripts/check-mobile-guards.mjs` before finishing.

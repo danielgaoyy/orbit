@@ -744,6 +744,7 @@ impl OrbitAppCore {
         slot: u8,
         resolved_terminal_id: Option<&str>,
         data: &[u8],
+        is_snapshot: bool,
         make_resync: impl Fn() -> Vec<u8>,
     ) {
         if data.is_empty() {
@@ -755,7 +756,7 @@ impl OrbitAppCore {
                     return false;
                 }
                 if matches_terminal_binary_subscriber(sub, host_id, slot, resolved_terminal_id) {
-                    sub.queue.push_with_resync(data, &make_resync)
+                    sub.queue.push_frame(data, is_snapshot, &make_resync)
                 } else {
                     true
                 }
@@ -837,6 +838,7 @@ impl OrbitAppCore {
             slot,
             resolved_tid.as_deref(),
             &data,
+            is_snapshot,
             resync_fn,
         );
         Some((slot, data))

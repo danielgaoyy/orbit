@@ -2,6 +2,10 @@
 
 In addition to [`../AGENTS.md`](../AGENTS.md), changes to the Desktop React frontend or Tauri Rust backend must satisfy:
 
+0. **Platform Scope & Maintenance Freeze Policy** (see [`docs/architecture/apple-native-client-rfc.md`](../../docs/architecture/apple-native-client-rfc.md)):
+   - `apps/desktop` (Tauri v2 + React) is in **low-frequency maintenance mode exclusively for Windows (`x64`/`arm64`) and Linux (`x64`/`arm64`)**, plus the mandatory Bridge macOS release that enforces the `LSMinimumSystemVersion` (`os_version >= 14.0`) and Apple Team-ID cutover gates in `src-tauri/src/updater.rs`.
+   - New flagship macOS desktop UX, AppKit/SwiftUI craft, and `libghostty` terminal work belongs in [`apps/macos/`](../macos/AGENTS.md). Limit `apps/desktop/` edits to bug fixes, security updates, backend protocol compatibility, and Windows/Linux maintenance—never regress Windows/Linux tests or CI gates.
+
 1. **React 19 `useSyncExternalStore` Selector Stability (Prevent Error `#185`)**:
    - Selectors passed to `useOrbitSelector` must return referentially stable values; never return fresh `.map()` / `.filter()` / `{ ... }` allocations directly inside a selector.
 2. **Trilingual Localization (`en` / `zh-CN` / `ja`)**:

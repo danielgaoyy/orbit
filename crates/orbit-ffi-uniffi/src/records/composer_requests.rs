@@ -250,6 +250,8 @@ pub struct FfiCreateSessionRequest {
     pub handle: Option<String>,
     #[uniffi(default = None)]
     pub auto_cluster: Option<bool>,
+    #[uniffi(default = None)]
+    pub account_slot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

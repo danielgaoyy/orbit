@@ -1009,6 +1009,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_remove_queued_prompt(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rename_account_slot_json(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rename_workspace(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rename_workspace_entry(
@@ -1082,6 +1084,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_pinned(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_default_account_slot_json(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_default_account_slot_with_scope_json(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_host_mesh_participate(
     ): Int
@@ -1653,6 +1657,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_remove_queued_prompt(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`queueId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rename_account_slot_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`provider`: RustBuffer.ByValue,`slotId`: RustBuffer.ByValue,`label`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rename_workspace(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rename_workspace_entry(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1726,6 +1732,8 @@ internal object UniffiLib {
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_pinned(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`pinned`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_default_account_slot_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`provider`: RustBuffer.ByValue,`slotId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_default_account_slot_with_scope_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`provider`: RustBuffer.ByValue,`slotId`: RustBuffer.ByValue,`migrationScope`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_host_mesh_participate(`ptr`: Long,`hostId`: RustBuffer.ByValue,`participate`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2550,6 +2558,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_remove_queued_prompt() and 0xFFFF) != 22264) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rename_account_slot_json() and 0xFFFF) != 9405) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rename_workspace() and 0xFFFF) != 22896) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2659,6 +2670,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_default_account_slot_json() and 0xFFFF) != 25386) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_default_account_slot_with_scope_json() and 0xFFFF) != 33679) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_host_mesh_participate() and 0xFFFF) != 4424) {
@@ -4206,6 +4220,8 @@ public interface OrbitMobileCoreInterface {
     
     fun `removeQueuedPrompt`(`hostId`: kotlin.String, `agentId`: kotlin.String, `queueId`: kotlin.String)
     
+    fun `renameAccountSlotJson`(`hostId`: kotlin.String, `provider`: kotlin.String, `slotId`: kotlin.String, `label`: kotlin.String): kotlin.String
+    
     fun `renameWorkspace`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `title`: kotlin.String)
     
     fun `renameWorkspaceEntry`(`req`: FfiRenameWorkspaceEntryRequest): FfiWorkspaceEntryMutationResult
@@ -4279,6 +4295,8 @@ public interface OrbitMobileCoreInterface {
     fun `setAgentPinned`(`hostId`: kotlin.String, `agentId`: kotlin.String, `pinned`: kotlin.Boolean)
     
     fun `setDefaultAccountSlotJson`(`hostId`: kotlin.String, `provider`: kotlin.String, `slotId`: kotlin.String): kotlin.String
+    
+    fun `setDefaultAccountSlotWithScopeJson`(`hostId`: kotlin.String, `provider`: kotlin.String, `slotId`: kotlin.String, `migrationScope`: kotlin.String?): kotlin.String
     
     fun `setHostMeshParticipate`(`hostId`: kotlin.String, `participate`: kotlin.Boolean): FfiHostCard
     
@@ -6678,6 +6696,24 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
     
 
+    
+    @Throws(FfiOrbitException::class)override fun `renameAccountSlotJson`(`hostId`: kotlin.String, `provider`: kotlin.String, `slotId`: kotlin.String, `label`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rename_account_slot_json(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`provider`),
+        FfiConverterString.lower(`slotId`),
+        FfiConverterString.lower(`label`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `renameWorkspace`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `title`: kotlin.String)
         = 
     callWithHandle {
@@ -7241,6 +7277,24 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
         FfiConverterString.lower(`hostId`),
         FfiConverterString.lower(`provider`),
         FfiConverterString.lower(`slotId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `setDefaultAccountSlotWithScopeJson`(`hostId`: kotlin.String, `provider`: kotlin.String, `slotId`: kotlin.String, `migrationScope`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_default_account_slot_with_scope_json(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`provider`),
+        FfiConverterString.lower(`slotId`),
+        FfiConverterOptionalString.lower(`migrationScope`),_status)
 }
     }
     )
@@ -13780,6 +13834,8 @@ data class FfiCreateSessionRequest (
     var `handle`: kotlin.String? = null 
     , 
     var `autoCluster`: kotlin.Boolean? = null 
+    , 
+    var `accountSlotId`: kotlin.String? = null 
     
 ){
     
@@ -13812,6 +13868,7 @@ public object FfiConverterTypeFfiCreateSessionRequest: FfiConverterRustBuffer<Ff
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -13831,7 +13888,8 @@ public object FfiConverterTypeFfiCreateSessionRequest: FfiConverterRustBuffer<Ff
             FfiConverterOptionalString.allocationSize(value.`worktreeBranch`) +
             FfiConverterOptionalString.allocationSize(value.`workspaceId`) +
             FfiConverterOptionalString.allocationSize(value.`handle`) +
-            FfiConverterOptionalBoolean.allocationSize(value.`autoCluster`)
+            FfiConverterOptionalBoolean.allocationSize(value.`autoCluster`) +
+            FfiConverterOptionalString.allocationSize(value.`accountSlotId`)
     )
 
     override fun write(value: FfiCreateSessionRequest, buf: ByteBuffer) {
@@ -13851,6 +13909,7 @@ public object FfiConverterTypeFfiCreateSessionRequest: FfiConverterRustBuffer<Ff
             FfiConverterOptionalString.write(value.`workspaceId`, buf)
             FfiConverterOptionalString.write(value.`handle`, buf)
             FfiConverterOptionalBoolean.write(value.`autoCluster`, buf)
+            FfiConverterOptionalString.write(value.`accountSlotId`, buf)
     }
 }
 

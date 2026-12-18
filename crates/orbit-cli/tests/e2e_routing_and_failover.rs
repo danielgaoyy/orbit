@@ -693,6 +693,7 @@ async fn e2e_global_set_default_account_slot_propagates_to_blocked_idle_running_
                 request_id: req_def1,
                 provider: ProviderKind::Codex,
                 slot_id: "slot_1".into(),
+                migration_scope: None,
             },
             Duration::from_secs(10),
             |w| matches!(w, WireMessage::AccountSlotsSnapshot { request_id: Some(rid), .. } if *rid == req_def1),
@@ -889,6 +890,7 @@ async fn e2e_global_set_default_account_slot_propagates_to_blocked_idle_running_
                 request_id: req_def2,
                 provider: ProviderKind::Codex,
                 slot_id: "slot_2".into(),
+                migration_scope: None,
             },
             Duration::from_secs(15),
             |w| matches!(w, WireMessage::AccountSlotsSnapshot { request_id: Some(rid), .. } if *rid == req_def2),
@@ -1100,6 +1102,277 @@ async fn e2e_global_set_default_account_slot_propagates_to_blocked_idle_running_
             })
             .await,
             "post-switch follow-up on {ag_id} must run on slot_2"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scoped_default_switch_rename_fork_and_delete_slot_cleanup() {
+    ensure_mock_codex_installed();
+    let home = new_temp_dir("oe_scoped_slot_home");
+    let repo = new_temp_dir("oe_scoped_slot_repo");
+    init_git_repo_with_files(&repo, "main", &[("main.rs", "fn main() {}\n")], "init");
+
+    let (addr, runtime) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon");
+    let client = connect_direct_daemon(addr, &runtime).await;
+
+    for (idx, label) in [(1, "Codex #1"), (2, "Codex #2")] {
+        let req_id = Uuid::new_v4();
+        let resp = client
+            .request(
+                WireMessage::CreateAccountSlot {
+                    request_id: req_id,
+                    provider: ProviderKind::Codex,
+                    label: label.into(),
+                    isolation_kind: None,
+                },
+                Duration::from_secs(10),
+                |w| matches!(w, WireMessage::AccountSlotCreated { request_id, .. } if *request_id == req_id),
+            )
+            .await
+            .expect("create slot");
+        assert!(matches!(resp, WireMessage::AccountSlotCreated { .. }));
+        runtime
+            .account_slots
+            .mark_slot_auth_state(
+                ProviderKind::Codex,
+                &format!("slot_{idx}"),
+                AccountSlotAuthState::Ready,
+                None,
+            )
+            .await;
+    }
+
+    // 1. Rename slot_1 and verify snapshot reflects the new custom alias.
+    let req_ren = Uuid::new_v4();
+    let ren_resp = client
+        .request(
+            WireMessage::RenameAccountSlot {
+                request_id: req_ren,
+                provider: ProviderKind::Codex,
+                slot_id: "slot_1".into(),
+                label: "Work Primary".into(),
+            },
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::AccountSlotsSnapshot { request_id: Some(rid), .. } if *rid == req_ren),
+        )
+        .await
+        .expect("rename slot_1");
+    let WireMessage::AccountSlotsSnapshot { slots, .. } = ren_resp else {
+        panic!("expected AccountSlotsSnapshot");
+    };
+    assert_eq!(
+        slots
+            .iter()
+            .find(|s| s.provider == ProviderKind::Codex && s.slot_id == "slot_1")
+            .map(|s| s.label.as_str()),
+        Some("Work Primary")
+    );
+
+    // 2. Start a conversation pinned to slot_1, then switch global default to slot_2 with `NewOnly`.
+    let cwd_str = repo.to_string_lossy().to_string();
+    let pinned_s1 = create_codex_agent(&client, &cwd_str, "run on slot_1", "slot_1").await;
+    assert!(
+        wait_until_sync(Duration::from_secs(20), || {
+            runtime
+                .store
+                .get_agent(&pinned_s1.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Idle) && a.latest_seq >= 2)
+        })
+        .await,
+        "pinned_s1 should finish initial turn"
+    );
+
+    let req_def_new_only = Uuid::new_v4();
+    let _ = client
+        .request(
+            WireMessage::SetDefaultAccountSlot {
+                request_id: req_def_new_only,
+                provider: ProviderKind::Codex,
+                slot_id: "slot_2".into(),
+                migration_scope: Some(orbit_protocol::AccountSwitchMigrationScope::NewOnly),
+            },
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::AccountSlotsSnapshot { request_id: Some(rid), .. } if *rid == req_def_new_only),
+        )
+        .await
+        .expect("set default new_only");
+
+    // Existing pinned_s1 MUST stay on slot_1 and keep its explicit pin!
+    let pinned_after_new_only = runtime
+        .store
+        .get_agent(&pinned_s1.agent_id)
+        .expect("get pinned_s1")
+        .expect("exists");
+    assert_eq!(pinned_after_new_only.account_slot_id(), Some("slot_1"));
+    assert!(pinned_after_new_only.is_account_slot_pinned());
+
+    // 2b. Creating a conversation with a non-existent account slot MUST be rejected.
+    let mut bad_req = default_create_agent_request(&cwd_str, ProviderKind::Codex, "bad slot");
+    bad_req.title = Some("Invalid Slot".into());
+    bad_req.labels.insert(
+        orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+        "slot_nonexistent".to_string(),
+    );
+    let bad_res = create_agent_rpc_result(&client, bad_req, Duration::from_secs(10)).await;
+    assert!(
+        bad_res.is_err(),
+        "explicit creation with a non-existent account slot must be rejected"
+    );
+
+    // 2c. Start an UNPINNED conversation (no explicit account_slot_id) while default is slot_2;
+    //     it boots on slot_2 and persists orbit.account_slot_id = "slot_2" WITHOUT pinning.
+    let mut unpinned_req =
+        default_create_agent_request(&cwd_str, ProviderKind::Codex, "run unpinned");
+    unpinned_req.title = Some("Unpinned Default".into());
+    let unpinned_s2 = create_agent_rpc_result(&client, unpinned_req, Duration::from_secs(20))
+        .await
+        .expect("create unpinned agent");
+    assert!(
+        wait_until_sync(Duration::from_secs(20), || {
+            runtime
+                .store
+                .get_agent(&unpinned_s2.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| {
+                    matches!(a.status, AgentStatus::Idle)
+                        && a.account_slot_id() == Some("slot_2")
+                        && !a.is_account_slot_pinned()
+                })
+        })
+        .await,
+        "unpinned_s2 should boot on default slot_2 and remain unpinned"
+    );
+
+    // Create slot_3 and switch default with BlockedAndIdle:
+    // - unpinned_s2 (idle, unpinned) MUST migrate to slot_3
+    // - pinned_s1 (idle, pinned) MUST stay on slot_1
+    let req_s3 = Uuid::new_v4();
+    let _ = client
+        .request(
+            WireMessage::CreateAccountSlot {
+                request_id: req_s3,
+                provider: ProviderKind::Codex,
+                label: "Codex #3".into(),
+                isolation_kind: None,
+            },
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::AccountSlotCreated { request_id, .. } if *request_id == req_s3),
+        )
+        .await
+        .expect("create slot_3");
+    runtime
+        .account_slots
+        .mark_slot_auth_state(
+            ProviderKind::Codex,
+            "slot_3",
+            AccountSlotAuthState::Ready,
+            None,
+        )
+        .await;
+    let req_def_blocked_idle = Uuid::new_v4();
+    let _ = client
+        .request(
+            WireMessage::SetDefaultAccountSlot {
+                request_id: req_def_blocked_idle,
+                provider: ProviderKind::Codex,
+                slot_id: "slot_3".into(),
+                migration_scope: Some(orbit_protocol::AccountSwitchMigrationScope::BlockedAndIdle),
+            },
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::AccountSlotsSnapshot { request_id: Some(rid), .. } if *rid == req_def_blocked_idle),
+        )
+        .await
+        .expect("set default blocked_and_idle");
+    assert!(
+        wait_until_sync(Duration::from_secs(15), || {
+            runtime
+                .store
+                .get_agent(&unpinned_s2.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.account_slot_id() == Some("slot_3"))
+        })
+        .await,
+        "BlockedAndIdle must migrate unpinned idle conversation onto slot_3"
+    );
+    let pinned_after_blocked_idle = runtime
+        .store
+        .get_agent(&pinned_s1.agent_id)
+        .expect("get pinned_s1")
+        .expect("exists");
+    assert_eq!(
+        pinned_after_blocked_idle.account_slot_id(),
+        Some("slot_1"),
+        "BlockedAndIdle must preserve explicitly pinned idle conversation on slot_1"
+    );
+
+    // 3. Forking pinned_s1 MUST inherit slot_1 AND explicit pin (NOT the new global default slot_3).
+    let forked = runtime
+        .orchestrator
+        .fork_agent(orbit_daemon::manager::ForkAgentSpec {
+            source_agent_id: pinned_s1.agent_id.clone(),
+            up_to_seq: None,
+            target: orbit_protocol::ForkTarget::SameDirectory,
+            title: Some("Forked on slot_1".into()),
+            initial_prompt: None,
+            initial_prompt_from_human: false,
+        })
+        .await
+        .expect("fork agent");
+    assert_eq!(
+        forked.agent.account_slot_id(),
+        Some("slot_1"),
+        "forked conversation must inherit parent account slot"
+    );
+    assert!(
+        forked.agent.is_account_slot_pinned(),
+        "forked conversation must preserve explicit pin from parent"
+    );
+
+    // 4. Deleting slot_1 MUST stop live runtime on slot_1 and reassign both conversations to slot_3
+    //    (the current default) and clear their pin flag.
+    let req_del = Uuid::new_v4();
+    let _ = client
+        .request(
+            WireMessage::DeleteAccountSlot {
+                request_id: req_del,
+                provider: ProviderKind::Codex,
+                slot_id: "slot_1".into(),
+            },
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::AccountSlotsSnapshot { request_id: Some(rid), .. } if *rid == req_del),
+        )
+        .await
+        .expect("delete slot_1");
+
+    for ag_id in [&pinned_s1.agent_id, &forked.agent.agent_id] {
+        let ag = runtime
+            .store
+            .get_agent(ag_id)
+            .expect("get reassigned")
+            .expect("exists");
+        assert_eq!(
+            ag.account_slot_id(),
+            Some("slot_3"),
+            "{ag_id} must be reassigned from deleted slot_1 to fallback slot_3"
+        );
+        assert!(
+            !ag.is_account_slot_pinned(),
+            "{ag_id} must clear explicit pin after its slot was deleted"
+        );
+        assert!(
+            runtime
+                .orchestrator
+                .live_account_slot_id(ag_id)
+                .await
+                .is_none(),
+            "{ag_id} must not keep a live shim running on deleted slot_1"
         );
     }
 }

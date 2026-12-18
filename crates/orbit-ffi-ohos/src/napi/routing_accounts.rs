@@ -88,6 +88,39 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn set_default_account_slot_with_scope_json(
+        &self,
+        env: Env,
+        host_id: String,
+        provider: String,
+        slot_id: String,
+        migration_scope: Option<String>,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
+            facade.set_default_account_slot_with_scope_json(
+                &host_id,
+                &provider,
+                &slot_id,
+                migration_scope,
+            )
+        })
+    }
+
+    #[napi]
+    pub fn rename_account_slot_json(
+        &self,
+        env: Env,
+        host_id: String,
+        provider: String,
+        slot_id: String,
+        label: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
+            facade.rename_account_slot_json(&host_id, &provider, &slot_id, &label)
+        })
+    }
+
+    #[napi]
     pub fn set_account_failover_policy_json(
         &self,
         env: Env,

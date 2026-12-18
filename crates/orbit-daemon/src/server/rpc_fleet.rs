@@ -184,7 +184,7 @@ async fn handle_wire_rpc_fleet_inner(
     let req = dispatch_slot_table!(ctx, req;
         DeleteAccountSlot { request_id: r, provider, slot_id } => "delete_account_slot_failed" => |rt| async move {
             let is_hermes = provider == orbit_protocol::ProviderKind::Acp && slot_id.starts_with("hermes:");
-            rt.account_slots.delete_slot(provider, &slot_id).await?;
+            let removed_dir = rt.account_slots.remove_slot_from_registry(provider, &slot_id).await?;
             if is_hermes {
                 crate::personal_router::refresh_acp_models(
                     rt.home_dir.clone(),
@@ -193,16 +193,38 @@ async fn handle_wire_rpc_fleet_inner(
                 )
                 .await;
             } else {
+                rt.side_sessions
+                    .invalidate_account_workers(Some(provider), Some(&slot_id))
+                    .await;
+                let fallback_slot = rt.account_slots.default_slot_for(provider).await;
+                rt.orchestrator
+                    .cleanup_agents_for_deleted_slot(provider, &slot_id, fallback_slot.clone())
+                    .await;
+                for updated in rt
+                    .account_slots
+                    .clear_failovers_for_deleted_slot(provider, &slot_id, fallback_slot.as_deref())
+                    .await
+                {
+                    let _ = rt.orchestrator.broadcast_tx.send(
+                        DaemonBroadcast::ConversationFailoverUpdated(updated),
+                    );
+                }
                 let quotas = rt.account_slots.cached_quotas().await;
                 for updated in rt.account_slots.reconcile_active_failovers(&quotas).await {
                     let _ = rt.orchestrator.broadcast_tx.send(
                         DaemonBroadcast::ConversationFailoverUpdated(updated),
                     );
                 }
+                if provider == orbit_protocol::ProviderKind::Antigravity {
+                    rt.invalidate_provider_catalog_cache().await;
+                }
+            }
+            if let Some(dir) = removed_dir {
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir)).await;
             }
             Ok::<_, anyhow::Error>(())
         };
-        SetDefaultAccountSlot { request_id: r, provider, slot_id } => "set_default_slot_failed" => |rt| async move {
+        SetDefaultAccountSlot { request_id: r, provider, slot_id, migration_scope } => "set_default_slot_failed" => |rt| async move {
             let is_hermes = provider == orbit_protocol::ProviderKind::Acp && slot_id.starts_with("hermes:");
             let prev_default = if is_hermes {
                 None
@@ -237,10 +259,22 @@ async fn handle_wire_rpc_fleet_inner(
                 )
                 .await;
             } else {
+                if provider == orbit_protocol::ProviderKind::Antigravity {
+                    rt.invalidate_provider_catalog_cache().await;
+                }
                 rt.orchestrator
-                    .propagate_global_account_switch(provider, prev_default, &slot_id)
+                    .propagate_global_account_switch(
+                        provider,
+                        prev_default,
+                        &slot_id,
+                        migration_scope.unwrap_or(orbit_protocol::AccountSwitchMigrationScope::All),
+                    )
                     .await;
             }
+            Ok::<_, anyhow::Error>(())
+        };
+        RenameAccountSlot { request_id: r, provider, slot_id, label } => "rename_account_slot_failed" => |rt| async move {
+            rt.account_slots.rename_slot(provider, &slot_id, &label).await?;
             Ok::<_, anyhow::Error>(())
         };
         SetAccountFailoverPolicy { request_id: r, policy } => "set_failover_policy_failed" => |rt| rt.account_slots.set_policy(policy);

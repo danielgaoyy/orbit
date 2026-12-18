@@ -377,11 +377,13 @@ export function resolveFooterDensityTier(widthPx: number): FooterDensityTier {
 export type QuotaSeverity = "normal" | "warning" | "danger";
 
 export interface QuotaSummaryView {
-  /** Lowest remaining percentage across all known quota windows (`0..100`), or `null` when unavailable. */
+  /** Remaining percentage for the displayed cadence window (`0..100`), or `null` when unavailable. */
   remainingPercent: number | null;
   severity: QuotaSeverity;
   /** Remaining credits when reported cleanly (`>= 0`), or `null`. */
   creditsRemaining: number | null;
+  /** `true` when `remainingPercent` was computed from weekly / 7-day cadence window(s). */
+  isWeekly: boolean;
 }
 
 export interface QuotaWindowLike {
@@ -507,6 +509,126 @@ export function isWeeklyQuotaWindow(window: QuotaWindowLike): boolean {
   );
 }
 
+export interface PoolAwareQuotaSelection {
+  remainingPercent: number | null;
+  isWeekly: boolean;
+}
+
+function minRemainingOverKnownWindows(
+  windows: readonly QuotaWindowLike[],
+  preferWeekly: boolean,
+): PoolAwareQuotaSelection {
+  const known = windows.filter((w) => !w.unknown && Number.isFinite(w.used_percent));
+  if (known.length === 0) return { remainingPercent: null, isWeekly: false };
+  const weekly = preferWeekly ? known.filter(isWeeklyQuotaWindow) : [];
+  const isWeekly = weekly.length > 0;
+  const target = isWeekly ? weekly : known;
+  let minRemaining: number | null = null;
+  for (const w of target) {
+    const rem = Math.max(0, Math.min(100, 100 - w.used_percent));
+    minRemaining = minRemaining === null ? rem : Math.min(minRemaining, rem);
+  }
+  return {
+    remainingPercent: minRemaining !== null ? Math.round(minRemaining) : null,
+    isWeekly,
+  };
+}
+
+function resolveModelPoolKey(provider: string, model: string): string | null {
+  if (!model) return null;
+  if (provider === "antigravity" || provider === "agy") {
+    if (model.includes("gemini")) return "gemini";
+    if (
+      model.includes("claude") ||
+      model.includes("opus") ||
+      model.includes("sonnet") ||
+      model.includes("haiku") ||
+      model.includes("gpt")
+    ) {
+      return "claude_gpt";
+    }
+    return null;
+  }
+  if (provider === "claude_code" || provider === "claude") {
+    if (model.includes("opus")) return "opus";
+    if (model.includes("sonnet") || model.includes("haiku")) return "general";
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Shared pool-aware quota readout used by both `ComposerQuotaPill` (`resolveQuotaSummary`) and
+ * account-slot helpers (`getSlotRemainingPercent` / `isSlotExhausted`).
+ *
+ * - When `(provider, model)` identifies a specific model pool, scopes strictly to that pool.
+ * - When `model` is omitted or unrecognized on a multi-pool provider, picks the healthiest pool
+ *   for Antigravity (`max(gemini, claude_gpt)`) and the non-Opus general pool for Claude Code, so
+ *   exhausting one pool never masks a healthy sibling pool.
+ */
+export function resolvePoolAwareQuotaSelection(
+  windows: readonly QuotaWindowLike[],
+  context: QuotaSummaryContext | undefined,
+  preferWeekly: boolean,
+): PoolAwareQuotaSelection {
+  if (windows.length === 0) {
+    return { remainingPercent: null, isWeekly: false };
+  }
+  const provider = (context?.provider ?? "").trim().toLowerCase();
+  const model = (context?.model ?? "").trim().toLowerCase();
+  const poolKey = resolveModelPoolKey(provider, model);
+
+  if (poolKey !== null) {
+    const relevant = filterRelevantQuotaWindows(windows, { provider, model });
+    return minRemainingOverKnownWindows(relevant, preferWeekly);
+  }
+
+  if (provider === "antigravity" || provider === "agy") {
+    const gemini: QuotaWindowLike[] = [];
+    const claudeGpt: QuotaWindowLike[] = [];
+    const shared: QuotaWindowLike[] = [];
+    for (const w of windows) {
+      const lower = (w.label ?? "").toLowerCase();
+      if (lower.includes("gemini")) {
+        gemini.push(w);
+      } else if (
+        lower.includes("claude") ||
+        lower.includes("gpt") ||
+        lower.includes("opus") ||
+        lower.includes("sonnet")
+      ) {
+        claudeGpt.push(w);
+      } else {
+        shared.push(w);
+      }
+    }
+    if (gemini.length > 0 || claudeGpt.length > 0) {
+      let best: PoolAwareQuotaSelection | null = null;
+      for (const pool of [gemini, claudeGpt]) {
+        if (pool.length === 0) continue;
+        const candidate = minRemainingOverKnownWindows([...pool, ...shared], preferWeekly);
+        if (
+          candidate.remainingPercent !== null &&
+          (best === null ||
+            best.remainingPercent === null ||
+            candidate.remainingPercent > best.remainingPercent)
+        ) {
+          best = candidate;
+        }
+      }
+      if (best !== null) return best;
+    }
+  }
+
+  if (provider === "claude_code" || provider === "claude") {
+    const general = windows.filter((w) => !(w.label ?? "").toLowerCase().includes("opus"));
+    const candidate = minRemainingOverKnownWindows(general, preferWeekly);
+    if (candidate.remainingPercent !== null) return candidate;
+  }
+
+  return minRemainingOverKnownWindows(windows, preferWeekly);
+}
+
 /**
  * Summarize a provider quota snapshot for `ComposerQuotaPill`, scoping to windows relevant to
  * the active `(provider, model)` and always displaying the **weekly** quota window when available
@@ -532,19 +654,11 @@ export function resolveQuotaSummary(
           model: context?.model ?? null,
         }
       : undefined;
-  const relevantWindows = filterRelevantQuotaWindows(snapshot.windows, effectiveContext);
-  const knownWindows = relevantWindows.filter(
-    (w) => !w.unknown && Number.isFinite(w.used_percent),
+  const { remainingPercent, isWeekly } = resolvePoolAwareQuotaSelection(
+    snapshot.windows,
+    effectiveContext,
+    true,
   );
-  const weeklyWindows = knownWindows.filter(isWeeklyQuotaWindow);
-  const targetWindows = weeklyWindows.length > 0 ? weeklyWindows : knownWindows;
-
-  let minRemaining: number | null = null;
-  for (const w of targetWindows) {
-    const rem = Math.max(0, Math.min(100, 100 - w.used_percent));
-    minRemaining = minRemaining === null ? rem : Math.min(minRemaining, rem);
-  }
-  const remainingPercent = minRemaining !== null ? Math.round(minRemaining) : null;
   const creditsRemaining =
     typeof snapshot.credits_remaining === "number" &&
     Number.isFinite(snapshot.credits_remaining) &&
@@ -569,6 +683,7 @@ export function resolveQuotaSummary(
     remainingPercent,
     severity,
     creditsRemaining,
+    isWeekly,
   };
 }
 
@@ -583,6 +698,7 @@ export interface QuotaPillPresentation {
   effectiveRemaining: number | null;
   creditsRemaining: number | null;
   isZeroExhausted: boolean;
+  isWeekly: boolean;
   severity: QuotaSeverity;
 }
 
@@ -601,6 +717,7 @@ export function resolveQuotaPillPresentation({
 }: QuotaPillPresentationInput): QuotaPillPresentation {
   const creditsRemaining = summary?.creditsRemaining ?? null;
   const knownRemaining = summary?.remainingPercent ?? null;
+  const isWeekly = Boolean(summary?.isWeekly);
   if (knownRemaining !== null) {
     const isZeroExhausted = knownRemaining <= 0;
     const severity: QuotaSeverity =
@@ -610,6 +727,7 @@ export function resolveQuotaPillPresentation({
       effectiveRemaining: knownRemaining,
       creditsRemaining,
       isZeroExhausted,
+      isWeekly,
       severity,
     };
   }
@@ -619,6 +737,7 @@ export function resolveQuotaPillPresentation({
       effectiveRemaining: 0,
       creditsRemaining,
       isZeroExhausted: true,
+      isWeekly: false,
       severity: "danger",
     };
   }
@@ -628,6 +747,7 @@ export function resolveQuotaPillPresentation({
       effectiveRemaining: null,
       creditsRemaining,
       isZeroExhausted: false,
+      isWeekly: false,
       severity: "normal",
     };
   }
@@ -636,6 +756,7 @@ export function resolveQuotaPillPresentation({
     effectiveRemaining: null,
     creditsRemaining: null,
     isZeroExhausted: false,
+    isWeekly: false,
     severity: "normal",
   };
 }

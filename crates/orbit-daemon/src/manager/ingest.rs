@@ -2342,12 +2342,12 @@ impl AgentOrchestrator {
                         .await
                         .is_some_and(|snap| {
                             snap.error.is_none()
-                                && !snap.windows.is_empty()
-                                && snap
-                                    .windows
-                                    .iter()
-                                    .filter(|w| !w.unknown)
-                                    .all(|w| (100.0 - w.used_percent) > 5.0)
+                                && orbit_protocol::quota_snapshot_pool_remaining_for_model(
+                                    &snap,
+                                    ag.model.as_deref(),
+                                    false,
+                                )
+                                .is_some_and(|rem| rem > 5.0)
                         })
                     } else {
                         false
@@ -2362,9 +2362,10 @@ impl AgentOrchestrator {
 
         let quotas = mgr.cached_quotas().await;
         let (directive, fstate) = mgr
-            .on_quota_signal_with_relogin(
+            .on_quota_signal_for_model(
                 agent_id,
                 ag.provider,
+                ag.model.as_deref(),
                 curr_slot.as_deref(),
                 signal,
                 has_partial,
@@ -2401,6 +2402,7 @@ impl AgentOrchestrator {
                         Some(target_slot_id),
                         false,
                         true,
+                        Some(false),
                     )
                     .await;
                 orch_sw.slots.with_existing_state_mut(&aid_sw, |st| {
@@ -2421,7 +2423,14 @@ impl AgentOrchestrator {
             let aid_sw = agent_id.to_string();
             tokio::spawn(async move {
                 if let Err(err) = orch_sw
-                    .switch_conversation_account(&aid_sw, Some(target_slot_id), false)
+                    .switch_conversation_account_with_options(
+                        &aid_sw,
+                        None,
+                        Some(target_slot_id),
+                        false,
+                        false,
+                        None,
+                    )
                     .await
                 {
                     tracing::warn!(

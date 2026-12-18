@@ -1774,11 +1774,16 @@ export interface ProviderMultiAccountCapability {
 
 export type AccountFailoverMode = "manual" | "auto_after_opt_in";
 
+export type AccountSwitchMigrationScope = "new_only" | "blocked_and_idle" | "all";
+
+export type AccountSelectionStrategy = "default_slot" | "least_used_weekly";
+
 export interface AccountFailoverPolicy {
   mode: AccountFailoverMode;
   opt_in_confirmed: boolean;
   max_burst_retries: number;
   spare_probe_interval_secs: number;
+  new_session_strategy?: AccountSelectionStrategy;
 }
 
 export type ConversationFailoverStatus =

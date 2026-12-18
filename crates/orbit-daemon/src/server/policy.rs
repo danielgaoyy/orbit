@@ -425,6 +425,7 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::CreateAccountSlot { request_id, .. }
         | WireMessage::DeleteAccountSlot { request_id, .. }
         | WireMessage::SetDefaultAccountSlot { request_id, .. }
+        | WireMessage::RenameAccountSlot { request_id, .. }
         | WireMessage::SetAccountFailoverPolicy { request_id, .. }
         | WireMessage::SwitchConversationAccount { request_id, .. }
         | WireMessage::ReconcileConversationFailover { request_id, .. }

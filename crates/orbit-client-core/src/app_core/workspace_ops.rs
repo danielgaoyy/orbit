@@ -529,6 +529,7 @@ impl OrbitAppCore {
                 workspace_id: Some(&req.workspace_id),
                 handle: req.handle,
                 auto_cluster: Some(false),
+                account_slot_id: None,
             },
             req.profile_id,
         )

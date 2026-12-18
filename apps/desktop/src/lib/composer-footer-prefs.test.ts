@@ -197,6 +197,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 39,
         severity: "normal",
         creditsRemaining: 42.5,
+        isWeekly: false,
       },
     );
 
@@ -209,6 +210,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 24,
         severity: "warning",
         creditsRemaining: null,
+        isWeekly: false,
       },
     );
 
@@ -221,6 +223,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 9,
         severity: "danger",
         creditsRemaining: null,
+        isWeekly: false,
       },
     );
 
@@ -233,6 +236,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: null,
         severity: "normal",
         creditsRemaining: 15,
+        isWeekly: false,
       },
     );
   });
@@ -256,6 +260,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 80,
         severity: "normal",
         creditsRemaining: null,
+        isWeekly: true,
       },
     );
 
@@ -266,6 +271,27 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 0,
         severity: "danger",
         creditsRemaining: null,
+        isWeekly: true,
+      },
+    );
+
+    // Omitted or unrecognized model on Antigravity picks the healthiest sibling pool (80%, not 0%).
+    assert.deepEqual(
+      resolveQuotaSummary(agySnapshot, { provider: "antigravity", model: null }),
+      {
+        remainingPercent: 80,
+        severity: "normal",
+        creditsRemaining: null,
+        isWeekly: true,
+      },
+    );
+    assert.deepEqual(
+      resolveQuotaSummary(agySnapshot, { provider: "antigravity", model: "custom-unknown-model" }),
+      {
+        remainingPercent: 80,
+        severity: "normal",
+        creditsRemaining: null,
+        isWeekly: true,
       },
     );
 
@@ -285,6 +311,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 70,
         severity: "normal",
         creditsRemaining: null,
+        isWeekly: true,
       },
     );
     assert.deepEqual(
@@ -293,6 +320,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 0,
         severity: "danger",
         creditsRemaining: null,
+        isWeekly: true,
       },
     );
 
@@ -349,6 +377,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 85,
         severity: "normal",
         creditsRemaining: null,
+        isWeekly: true,
       },
     );
     assert.deepEqual(
@@ -360,6 +389,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 88,
         severity: "normal",
         creditsRemaining: null,
+        isWeekly: true,
       },
     );
 
@@ -378,6 +408,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 75,
         severity: "normal",
         creditsRemaining: null,
+        isWeekly: true,
       },
     );
 
@@ -400,6 +431,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 80,
         severity: "normal",
         creditsRemaining: null,
+        isWeekly: true,
       },
     );
     // Opus still ignores 5-Hour (5%) and reflects its weekly cadence (40%).
@@ -412,10 +444,11 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 40,
         severity: "normal",
         creditsRemaining: null,
+        isWeekly: true,
       },
     );
 
-    // Graceful fallback: when weekly window is absent or unknown, falls back to 5-Hour window.
+    // Graceful fallback: when weekly window is absent or unknown, falls back to 5-Hour window and marks isWeekly=false.
     assert.deepEqual(
       resolveQuotaSummary(
         {
@@ -432,6 +465,7 @@ describe("composer-footer-prefs", () => {
         remainingPercent: 65,
         severity: "normal",
         creditsRemaining: null,
+        isWeekly: false,
       },
     );
   });
@@ -440,7 +474,7 @@ describe("composer-footer-prefs", () => {
     // Regression: 78% remaining alongside active failover / stale slot exhaustion must stay normal.
     assert.deepEqual(
       resolveQuotaPillPresentation({
-        summary: { remainingPercent: 78, severity: "normal", creditsRemaining: null },
+        summary: { remainingPercent: 78, severity: "normal", creditsRemaining: null, isWeekly: true },
         isSlotExhausted: true,
         hasFailoverForSlot: true,
       }),
@@ -449,6 +483,7 @@ describe("composer-footer-prefs", () => {
         effectiveRemaining: 78,
         creditsRemaining: null,
         isZeroExhausted: false,
+        isWeekly: true,
         severity: "normal",
       },
     );
@@ -456,7 +491,7 @@ describe("composer-footer-prefs", () => {
     // Warning and danger thresholds still derive accurately from displayed remaining balance.
     assert.equal(
       resolveQuotaPillPresentation({
-        summary: { remainingPercent: 18, severity: "warning", creditsRemaining: null },
+        summary: { remainingPercent: 18, severity: "warning", creditsRemaining: null, isWeekly: true },
         isSlotExhausted: true,
         hasFailoverForSlot: true,
       }).severity,
@@ -464,7 +499,7 @@ describe("composer-footer-prefs", () => {
     );
     assert.equal(
       resolveQuotaPillPresentation({
-        summary: { remainingPercent: 8, severity: "danger", creditsRemaining: null },
+        summary: { remainingPercent: 8, severity: "danger", creditsRemaining: null, isWeekly: false },
         isSlotExhausted: false,
         hasFailoverForSlot: false,
       }).severity,
@@ -474,7 +509,7 @@ describe("composer-footer-prefs", () => {
     // Explicit 0% window marks zero-exhausted warning pill cleanly.
     assert.deepEqual(
       resolveQuotaPillPresentation({
-        summary: { remainingPercent: 0, severity: "danger", creditsRemaining: null },
+        summary: { remainingPercent: 0, severity: "danger", creditsRemaining: null, isWeekly: true },
         isSlotExhausted: false,
         hasFailoverForSlot: false,
       }),
@@ -483,6 +518,7 @@ describe("composer-footer-prefs", () => {
         effectiveRemaining: 0,
         creditsRemaining: null,
         isZeroExhausted: true,
+        isWeekly: true,
         severity: "danger",
       },
     );
@@ -499,6 +535,7 @@ describe("composer-footer-prefs", () => {
         effectiveRemaining: 0,
         creditsRemaining: null,
         isZeroExhausted: true,
+        isWeekly: false,
         severity: "danger",
       },
     );
@@ -506,7 +543,7 @@ describe("composer-footer-prefs", () => {
     // Credits-only snapshot stays visible and normal when not exhausted.
     assert.deepEqual(
       resolveQuotaPillPresentation({
-        summary: { remainingPercent: null, severity: "normal", creditsRemaining: 12 },
+        summary: { remainingPercent: null, severity: "normal", creditsRemaining: 12, isWeekly: false },
         isSlotExhausted: false,
         hasFailoverForSlot: false,
       }),
@@ -515,6 +552,7 @@ describe("composer-footer-prefs", () => {
         effectiveRemaining: null,
         creditsRemaining: 12,
         isZeroExhausted: false,
+        isWeekly: false,
         severity: "normal",
       },
     );

@@ -179,7 +179,8 @@ core_passthrough! {
         profile_id: Option<String>,
         workspace_id: Option<String>,
         handle: Option<String>,
-        auto_cluster: Option<bool>
+        auto_cluster: Option<bool>,
+        account_slot_id: Option<String>
     ) -> String => |c| c.create_agent_with_profile(
         CreateAgentRequest {
             host_id: &host_id,
@@ -198,6 +199,7 @@ core_passthrough! {
             workspace_id: workspace_id.as_deref(),
             handle,
             auto_cluster,
+            account_slot_id,
         },
         profile_id,
     );

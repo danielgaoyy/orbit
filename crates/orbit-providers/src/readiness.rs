@@ -223,6 +223,10 @@ fn probe_claude_auth(
         return ProviderAuthStatus::Authenticated;
     }
 
+    if has_authenticated_isolated_slot(ProviderKind::ClaudeCode, home, env_lookup) {
+        return ProviderAuthStatus::Authenticated;
+    }
+
     // Do NOT invoke `security find-generic-password` here: background readiness probes must
     // never read macOS Keychain secrets, which triggers repeated Keychain ACL prompts after
     // app upgrades or ad-hoc re-signing.
@@ -270,6 +274,10 @@ fn probe_codex_auth(
         }
     }
 
+    if has_authenticated_isolated_slot(ProviderKind::Codex, home, env_lookup) {
+        return ProviderAuthStatus::Authenticated;
+    }
+
     ProviderAuthStatus::Unauthenticated
 }
 
@@ -295,10 +303,163 @@ fn probe_antigravity_auth(
         }
     }
 
+    if has_authenticated_isolated_slot(ProviderKind::Antigravity, home, env_lookup) {
+        return ProviderAuthStatus::Authenticated;
+    }
+
     ProviderAuthStatus::Unauthenticated
 }
 
+fn resolve_orbit_home_for_readiness(
+    home: Option<&Path>,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    env_lookup("ORBIT_HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".orbit")))
+}
+
+fn antigravity_isolated_oauth_artifact_exists(slot_dir: &Path) -> bool {
+    let gemini = slot_dir.join(".gemini");
+    if gemini_oauth_marker_exists(&gemini) {
+        return true;
+    }
+    let app_dir = gemini.join("antigravity-cli");
+    [
+        crate::auth_fingerprint::AGY_UNIFIED_OAUTH_TOKEN_FILENAME,
+        crate::auth_fingerprint::AGY_OAUTH_TOKEN_FILENAME,
+        "credentials.json",
+        "oauth_creds.json",
+        "token.json",
+        "google_accounts.json",
+    ]
+    .iter()
+    .any(|name| file_is_non_empty(&app_dir.join(name)))
+}
+
+fn isolated_slot_has_credentials(
+    provider: ProviderKind,
+    dir: &Path,
+    isolation_kind: Option<&str>,
+) -> bool {
+    match provider {
+        ProviderKind::Antigravity => match isolation_kind {
+            Some("api_key") => file_is_non_empty(&dir.join("gemini_api_key")),
+            Some("gcp_adc") => {
+                file_is_non_empty(&dir.join("adc.json"))
+                    || file_is_non_empty(
+                        &dir.join("gcloud")
+                            .join("application_default_credentials.json"),
+                    )
+            }
+            _ => {
+                antigravity_isolated_oauth_artifact_exists(dir)
+                    || file_is_non_empty(&dir.join("gemini_api_key"))
+                    || file_is_non_empty(&dir.join("adc.json"))
+            }
+        },
+        ProviderKind::Codex => {
+            if let Some(doc) = read_json_capped(&dir.join("auth.json")) {
+                let has_api_key = doc.get("OPENAI_API_KEY").is_some_and(json_string_non_empty)
+                    || doc.get("api_key").is_some_and(json_string_non_empty);
+                let has_tokens = doc
+                    .get("tokens")
+                    .and_then(Value::as_object)
+                    .is_some_and(|t| {
+                        t.get("access_token").is_some_and(json_string_non_empty)
+                            || t.get("refresh_token").is_some_and(json_string_non_empty)
+                            || t.get("id_token").is_some_and(json_string_non_empty)
+                    });
+                has_api_key || has_tokens
+            } else {
+                false
+            }
+        }
+        ProviderKind::ClaudeCode => {
+            let has_creds = read_json_capped(&dir.join(".credentials.json")).is_some_and(|c| {
+                c.get("claudeAiOauth").is_some_and(|v| {
+                    v.get("accessToken").is_some_and(json_string_non_empty)
+                        || json_object_non_empty(v)
+                }) || c.get("accessToken").is_some_and(json_string_non_empty)
+                    || c.get("refreshToken").is_some_and(json_string_non_empty)
+                    || c.get("apiKey").is_some_and(json_string_non_empty)
+            });
+            has_creds || claude_state_json_has_account(&dir.join(".claude.json"))
+        }
+        _ => false,
+    }
+}
+
+fn has_authenticated_isolated_slot(
+    provider: ProviderKind,
+    home: Option<&Path>,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let Some(orbit_home) = resolve_orbit_home_for_readiness(home, env_lookup) else {
+        return false;
+    };
+    let slots_root = orbit_home.join("account_slots").join(provider.slug());
+
+    // When `accounts.json` exists, treat it as authoritative so revoked (`auth_required`) or
+    // `unauthenticated` slots never cause false-positive readiness even if stale files linger.
+    let accounts_path = orbit_home.join("accounts.json");
+    if let Some(doc) = read_json_capped(&accounts_path)
+        && let Some(slots) = doc.get("slots").and_then(Value::as_array)
+    {
+        for slot in slots {
+            let slot_provider = slot.get("provider").and_then(Value::as_str);
+            if slot_provider != Some(provider.slug()) {
+                continue;
+            }
+            let auth_state = slot
+                .get("auth_state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if matches!(auth_state, "auth_required" | "unauthenticated") {
+                continue;
+            }
+            let Some(slot_id) = slot
+                .get("slot_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let isolation = slot.get("isolation_kind").and_then(Value::as_str);
+            let dir = slots_root.join(slot_id);
+            if dir.is_dir() && isolated_slot_has_credentials(provider, &dir, isolation) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let Ok(entries) = std::fs::read_dir(&slots_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        if isolated_slot_has_credentials(provider, &dir, None) {
+            return true;
+        }
+    }
+    false
+}
+
 fn dir_has_non_empty_auth_artifact(dir: &Path) -> bool {
+    let raw_token_files = [
+        crate::auth_fingerprint::AGY_UNIFIED_OAUTH_TOKEN_FILENAME,
+        crate::auth_fingerprint::AGY_OAUTH_TOKEN_FILENAME,
+    ];
+    for name in raw_token_files {
+        if file_is_non_empty(&dir.join(name)) {
+            return true;
+        }
+    }
     let known_files = [
         "credentials.json",
         "oauth_creds.json",
@@ -1548,4 +1709,97 @@ fn default_models_require_one_unambiguous_nonisolated_key() {
             }
         }
     }
+}
+
+#[test]
+fn isolated_account_slots_satisfy_local_provider_readiness() {
+    let home = std::env::temp_dir().join(format!("orbit_readiness_iso_{}", uuid::Uuid::new_v4()));
+    let orbit_home = home.join(".orbit");
+
+    // Antigravity isolated slot with unified file token storage only (host ~/.gemini absent).
+    let agy_slot = orbit_home.join("account_slots/antigravity/slot_2/.gemini/antigravity-cli");
+    std::fs::create_dir_all(&agy_slot).expect("mkdir agy slot");
+    std::fs::write(
+        agy_slot.join("antigravity-oauth-token-unified"),
+        "encrypted-token",
+    )
+    .expect("write agy token");
+
+    // Codex isolated slot with auth.json only (host ~/.codex absent).
+    let codex_slot = orbit_home.join("account_slots/codex/slot_1");
+    std::fs::create_dir_all(&codex_slot).expect("mkdir codex slot");
+    std::fs::write(
+        codex_slot.join("auth.json"),
+        r#"{"tokens":{"access_token":"tok_123"}}"#,
+    )
+    .expect("write codex auth");
+
+    // Claude Code isolated slot with .credentials.json only (host ~/.claude absent).
+    let claude_slot = orbit_home.join("account_slots/claude_code/slot_1");
+    std::fs::create_dir_all(&claude_slot).expect("mkdir claude slot");
+    std::fs::write(
+        claude_slot.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"cl_tok"}}"#,
+    )
+    .expect("write claude creds");
+
+    let env_lookup = |_k: &str| None;
+    let exec_lookup = |k: ProviderKind| {
+        matches!(
+            k,
+            ProviderKind::Antigravity | ProviderKind::Codex | ProviderKind::ClaudeCode
+        )
+        .then(|| PathBuf::from("/usr/bin/mock"))
+    };
+    let infos = probe_provider_readiness_with(Some(&home), &env_lookup, &exec_lookup);
+    for kind in [
+        ProviderKind::Antigravity,
+        ProviderKind::Codex,
+        ProviderKind::ClaudeCode,
+    ] {
+        let info = infos
+            .iter()
+            .find(|i| i.kind == kind)
+            .expect("provider present");
+        assert_eq!(
+            info.auth_status,
+            ProviderAuthStatus::Authenticated,
+            "{kind:?} should be Authenticated via isolated account slot"
+        );
+    }
+
+    // Revoked slot in accounts.json must NOT report Authenticated even when stale token file exists.
+    std::fs::write(
+        orbit_home.join("accounts.json"),
+        r#"{"slots":[{"slot_id":"slot_2","provider":"antigravity","label":"Revoked","isolation_kind":"env_dir","auth_state":"auth_required","created_at":"2026-12-18T00:00:00Z"}]}"#,
+    )
+    .expect("write accounts.json");
+    let after_revoke = probe_provider_readiness_with(Some(&home), &env_lookup, &exec_lookup);
+    let agy_revoked = after_revoke
+        .iter()
+        .find(|i| i.kind == ProviderKind::Antigravity)
+        .expect("agy present");
+    assert_eq!(
+        agy_revoked.auth_status,
+        ProviderAuthStatus::Unauthenticated,
+        "auth_required slot in accounts.json must not satisfy readiness"
+    );
+
+    // Ready ApiKey slot in accounts.json with gemini_api_key file DOES satisfy readiness.
+    let agy_api_slot = orbit_home.join("account_slots/antigravity/slot_3");
+    std::fs::create_dir_all(&agy_api_slot).expect("mkdir api slot");
+    std::fs::write(agy_api_slot.join("gemini_api_key"), "AIzaSyMockKey").expect("write api key");
+    std::fs::write(
+        orbit_home.join("accounts.json"),
+        r#"{"slots":[{"slot_id":"slot_3","provider":"antigravity","label":"API","isolation_kind":"api_key","auth_state":"ready","created_at":"2026-12-18T00:00:00Z"}]}"#,
+    )
+    .expect("write api accounts.json");
+    let after_api = probe_provider_readiness_with(Some(&home), &env_lookup, &exec_lookup);
+    let agy_api = after_api
+        .iter()
+        .find(|i| i.kind == ProviderKind::Antigravity)
+        .expect("agy api present");
+    assert_eq!(agy_api.auth_status, ProviderAuthStatus::Authenticated);
+
+    let _ = std::fs::remove_dir_all(&home);
 }

@@ -69,6 +69,7 @@ fn uniffi_mobile_core_stage_project_and_lifecycle_roundtrip() {
         workspace_id: None,
         handle: None,
         auto_cluster: None,
+        account_slot_id: None,
     });
     let delta0 = core.agent_stage_delta_request(FfiAgentStageDeltaRequest {
         host_id: "host_1".into(),

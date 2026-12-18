@@ -122,38 +122,52 @@ impl SideSessionManager {
         // Resolve active account slot ID + isolated env overrides from the parent's live booted
         // shim first, then persisted `orbit.account_slot_id`, and finally the provider default so
         // `/btw` always matches the exact account currently serving the parent conversation.
-        let (account_slot_id, account_env, account_slot_dir) =
-            if let Some(mgr) = self.orchestrator.account_slots().await {
-                let inherited = if same_provider_as_parent {
-                    let live_slot = match parent.as_ref() {
-                        Some(p) => self.orchestrator.live_account_slot_id(&p.agent_id).await,
-                        None => None,
-                    };
-                    live_slot.or_else(|| {
-                        parent
-                            .as_ref()
-                            .and_then(|p| p.account_slot_id())
-                            .map(ToOwned::to_owned)
-                    })
-                } else {
-                    None
+        let (account_slot_id, account_env, account_slot_dir) = if effective_provider
+            != ProviderKind::Acp
+            && let Some(mgr) = self.orchestrator.account_slots().await
+        {
+            let inherited = if same_provider_as_parent {
+                let live_slot = match parent.as_ref() {
+                    Some(p) => self.orchestrator.live_account_slot_id(&p.agent_id).await,
+                    None => None,
                 };
-                let raw_slot = match inherited {
-                    Some(s) => Some(s),
-                    None => mgr.default_slot_for(effective_provider).await,
-                };
-                let norm_slot = normalize_account_slot_id(raw_slot.as_deref());
-                let (slot_env, slot_dir) = if let Some(ref sid) = norm_slot {
-                    let env = mgr.slot_env_for(effective_provider, sid).await;
-                    let dir = mgr.sandbox_slot_dir_for(effective_provider, sid, &env);
-                    (env, dir)
-                } else {
-                    (HashMap::new(), None)
-                };
-                (norm_slot, slot_env, slot_dir)
+                live_slot.or_else(|| {
+                    parent
+                        .as_ref()
+                        .and_then(|p| p.account_slot_id())
+                        .map(ToOwned::to_owned)
+                })
             } else {
-                (None, HashMap::new(), None)
+                None
             };
+            let raw_slot = match inherited {
+                Some(s) => Some(s),
+                None => mgr.default_slot_for(effective_provider).await,
+            };
+            let mut norm_slot = normalize_account_slot_id(raw_slot.as_deref());
+            if let Some(ref sid) = norm_slot
+                && mgr.get_slot(effective_provider, sid).await.is_none()
+            {
+                tracing::warn!(
+                    provider = %effective_provider.slug(),
+                    missing_slot_id = %sid,
+                    "side session account slot no longer exists; falling back to provider default"
+                );
+                norm_slot = normalize_account_slot_id(
+                    mgr.default_slot_for(effective_provider).await.as_deref(),
+                );
+            }
+            let (slot_env, slot_dir) = if let Some(ref sid) = norm_slot {
+                let env = mgr.slot_env_for(effective_provider, sid).await;
+                let dir = mgr.sandbox_slot_dir_for(effective_provider, sid, &env);
+                (env, dir)
+            } else {
+                (HashMap::new(), None)
+            };
+            (norm_slot, slot_env, slot_dir)
+        } else {
+            (None, HashMap::new(), None)
+        };
 
         ResolvedSideTarget {
             scope_key,

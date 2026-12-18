@@ -3367,6 +3367,14 @@ pub enum WireMessage {
         request_id: Uuid,
         provider: ProviderKind,
         slot_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        migration_scope: Option<AccountSwitchMigrationScope>,
+    },
+    RenameAccountSlot {
+        request_id: Uuid,
+        provider: ProviderKind,
+        slot_id: String,
+        label: String,
     },
     SetAccountFailoverPolicy {
         request_id: Uuid,
@@ -3998,6 +4006,7 @@ impl WireMessage {
             | Self::CreateAccountSlot { .. }
             | Self::DeleteAccountSlot { .. }
             | Self::SetDefaultAccountSlot { .. }
+            | Self::RenameAccountSlot { .. }
             | Self::SetAccountFailoverPolicy { .. }
             | Self::SwitchConversationAccount { .. }
             | Self::ReconcileConversationFailover { .. }

@@ -21,6 +21,7 @@ impl OrbitAppCore {
             workspace_id: req.workspace_id.as_deref(),
             handle: req.handle,
             auto_cluster: req.auto_cluster,
+            account_slot_id: req.account_slot_id,
         })
     }
 
@@ -310,6 +311,7 @@ impl OrbitAppCore {
             workspace_id: None,
             handle: None,
             auto_cluster: None,
+            account_slot_id: None,
         });
     }
 
@@ -343,6 +345,7 @@ impl OrbitAppCore {
             workspace_id: None,
             handle: None,
             auto_cluster: None,
+            account_slot_id: None,
         })
     }
 
@@ -394,6 +397,18 @@ impl OrbitAppCore {
             }
         };
 
+        let clean_account_slot_id = req
+            .account_slot_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut initial_wire_labels = HashMap::new();
+        if let Some(ref slot_id) = clean_account_slot_id {
+            initial_wire_labels.insert(
+                orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+                slot_id.clone(),
+            );
+        }
+
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(req.host_id)
         {
@@ -431,7 +446,7 @@ impl OrbitAppCore {
                 last_activity_at: Some(now),
                 last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
-                labels: HashMap::new(),
+                labels: initial_wire_labels.clone(),
                 latest_seq: 0,
                 read_seq: 0,
                 is_pinned: false,
@@ -530,7 +545,7 @@ impl OrbitAppCore {
                 handle: clean_handle,
                 auto_cluster: req.auto_cluster,
                 acp_agent_id: clean_acp_agent_id,
-                labels: std::collections::HashMap::new(),
+                labels: initial_wire_labels,
                 mesh_scope,
                 max_duration_secs: None,
             })),

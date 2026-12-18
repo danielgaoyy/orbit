@@ -131,6 +131,10 @@ pub fn canonicalize_provider_quotas(snapshots: &mut Vec<ProviderQuotaSnapshot>) 
 
 /// Label key persisted inside `AgentSummary.labels` binding a running session to an account slot.
 pub const LABEL_ACCOUNT_SLOT_ID: &str = "orbit.account_slot_id";
+/// Label key persisted inside `AgentSummary.labels` when a conversation's account slot was
+/// explicitly chosen by the user (new-session override or manual per-conversation switch), so
+/// `AccountSwitchMigrationScope::BlockedAndIdle` never steals intentionally pinned sessions.
+pub const LABEL_ACCOUNT_SLOT_PINNED: &str = "orbit.account_slot_pinned";
 /// Label key persisted inside `AgentSummary.labels` counting seamless in-place switches.
 pub const LABEL_ACCOUNT_GENERATION: &str = "orbit.account_generation";
 /// Label key persisted inside `AgentSummary.labels` recording auto-routed task role slug.
@@ -234,6 +238,30 @@ pub enum AccountFailoverMode {
     AutoAfterOptIn,
 }
 
+/// Scope controlling which existing conversations migrate when a provider's default account slot changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountSwitchMigrationScope {
+    /// Only affect newly created conversations; leave all existing conversations on their current slot.
+    NewOnly,
+    /// Migrate quota-blocked / errored / auto-paused goals and unpinned idle/cold sessions; keep healthy pinned or running sessions on their current slot.
+    BlockedAndIdle,
+    /// Migrate all eligible conversations for this provider (legacy default when omitted on wire).
+    #[default]
+    All,
+}
+
+/// Strategy for choosing an account slot when starting a new conversation/subagent without an explicit slot pin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountSelectionStrategy {
+    /// Always start on the provider's configured default account slot.
+    #[default]
+    DefaultSlot,
+    /// Start on the ready account slot with the highest remaining weekly quota for the active model pool.
+    LeastUsedWeekly,
+}
+
 fn accounts_default_burst_retries() -> u8 {
     3
 }
@@ -253,6 +281,8 @@ pub struct AccountFailoverPolicy {
     pub max_burst_retries: u8,
     #[serde(default = "accounts_default_spare_probe_secs")]
     pub spare_probe_interval_secs: u64,
+    #[serde(default)]
+    pub new_session_strategy: AccountSelectionStrategy,
 }
 
 impl Default for AccountFailoverPolicy {
@@ -262,8 +292,348 @@ impl Default for AccountFailoverPolicy {
             opt_in_confirmed: false,
             max_burst_retries: accounts_default_burst_retries(),
             spare_probe_interval_secs: accounts_default_spare_probe_secs(),
+            new_session_strategy: AccountSelectionStrategy::DefaultSlot,
         }
     }
+}
+
+/// Returns `true` when a `QuotaWindow.label` represents a weekly / 7-day cadence bucket
+/// (e.g. `"Gemini Models · Weekly Quota"`, `"Codex · Weekly Window"`, `"Claude · Weekly Opus"`).
+pub fn is_weekly_quota_window_label(label: &str) -> bool {
+    let raw = label.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let rest = raw
+        .split_once('·')
+        .map(|(_, rhs)| rhs.trim())
+        .unwrap_or(raw);
+    let mut normalized = rest.to_ascii_lowercase();
+    for suffix in [" limit remaining", " remaining", " window", " quota"] {
+        if let Some(stripped) = normalized.strip_suffix(suffix) {
+            let trimmed = stripped.trim();
+            if !trimmed.is_empty() {
+                normalized = trimmed.to_string();
+            }
+        }
+    }
+    if matches!(
+        normalized.as_str(),
+        "weekly"
+            | "7-day"
+            | "7 day"
+            | "7d"
+            | "seven day"
+            | "seven-day"
+            | "weekly limit"
+            | "weekly opus"
+            | "7-day opus"
+            | "seven day opus"
+            | "opus weekly"
+            | "opus weekly limit"
+    ) {
+        return true;
+    }
+    let tokens: Vec<&str> = normalized
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.iter().any(|t| matches!(*t, "weekly" | "7d")) {
+        return true;
+    }
+    tokens
+        .windows(2)
+        .any(|pair| matches!(pair[0], "7" | "seven") && matches!(pair[1], "day" | "days"))
+}
+
+/// Canonical model-pool identifier for a quota window label within a provider.
+///
+/// Multi-pool providers (Antigravity `Gemini Models` vs `Claude & GPT Models`; Claude Code
+/// `general` vs `opus`) keep distinct pools so exhausting one pool does not falsely invalidate
+/// healthy quota in another pool.
+pub fn quota_window_pool_key(provider: ProviderKind, label: &str) -> &'static str {
+    let lower = label.trim().to_ascii_lowercase();
+    match provider {
+        ProviderKind::Antigravity => {
+            if lower.contains("gemini") {
+                "gemini"
+            } else if lower.contains("claude")
+                || lower.contains("gpt")
+                || lower.contains("opus")
+                || lower.contains("sonnet")
+            {
+                "claude_gpt"
+            } else {
+                "default"
+            }
+        }
+        ProviderKind::ClaudeCode => {
+            if lower.contains("opus") {
+                "opus"
+            } else {
+                "general"
+            }
+        }
+        _ => "default",
+    }
+}
+
+/// Filter a provider's quota windows down to those relevant to `model` (if provided).
+pub fn filter_relevant_quota_windows<'a>(
+    provider: ProviderKind,
+    windows: &'a [crate::QuotaWindow],
+    model: Option<&str>,
+) -> Vec<&'a crate::QuotaWindow> {
+    let Some(raw_model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return windows.iter().collect();
+    };
+    let lower = raw_model.to_ascii_lowercase();
+    match provider {
+        ProviderKind::Antigravity => {
+            let is_gemini = lower.contains("gemini");
+            let is_claude_or_gpt = lower.contains("claude")
+                || lower.contains("opus")
+                || lower.contains("sonnet")
+                || lower.contains("haiku")
+                || lower.contains("gpt");
+            if is_gemini {
+                let matched: Vec<&crate::QuotaWindow> = windows
+                    .iter()
+                    .filter(|w| quota_window_pool_key(provider, &w.label) != "claude_gpt")
+                    .collect();
+                if !matched.is_empty() {
+                    return matched;
+                }
+            } else if is_claude_or_gpt {
+                let matched: Vec<&crate::QuotaWindow> = windows
+                    .iter()
+                    .filter(|w| quota_window_pool_key(provider, &w.label) != "gemini")
+                    .collect();
+                if !matched.is_empty() {
+                    return matched;
+                }
+            }
+        }
+        ProviderKind::ClaudeCode
+            if !lower.contains("opus") && (lower.contains("sonnet") || lower.contains("haiku")) =>
+        {
+            let matched: Vec<&crate::QuotaWindow> = windows
+                .iter()
+                .filter(|w| quota_window_pool_key(provider, &w.label) != "opus")
+                .collect();
+            if !matched.is_empty() {
+                return matched;
+            }
+        }
+        _ => {}
+    }
+    windows.iter().collect()
+}
+
+fn min_remaining_over_windows(windows: &[&crate::QuotaWindow], prefer_weekly: bool) -> Option<f32> {
+    let known: Vec<&crate::QuotaWindow> = windows
+        .iter()
+        .copied()
+        .filter(|w| !w.unknown && w.used_percent.is_finite())
+        .collect();
+    if known.is_empty() {
+        return None;
+    }
+    let weekly: Vec<&crate::QuotaWindow> = if prefer_weekly {
+        known
+            .iter()
+            .copied()
+            .filter(|w| is_weekly_quota_window_label(&w.label))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let target = if weekly.is_empty() { &known } else { &weekly };
+    let mut min_rem: Option<f32> = None;
+    for w in target {
+        let rem = (100.0 - w.used_percent).clamp(0.0, 100.0);
+        min_rem = Some(match min_rem {
+            Some(prev) => prev.min(rem),
+            None => rem,
+        });
+    }
+    min_rem
+}
+
+/// Map an explicit model identifier to its canonical quota pool key on multi-pool providers.
+///
+/// Returns `None` for single-pool providers (e.g. Codex, Pi) or unrecognized/generic model IDs.
+pub fn model_quota_pool_key(provider: ProviderKind, model: &str) -> Option<&'static str> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    match provider {
+        ProviderKind::Antigravity => {
+            if lower.contains("gemini") {
+                Some("gemini")
+            } else if lower.contains("claude")
+                || lower.contains("opus")
+                || lower.contains("sonnet")
+                || lower.contains("haiku")
+                || lower.contains("gpt")
+            {
+                Some("claude_gpt")
+            } else {
+                None
+            }
+        }
+        ProviderKind::ClaudeCode => {
+            if lower.contains("opus") {
+                Some("opus")
+            } else if lower.contains("sonnet") || lower.contains("haiku") {
+                Some("general")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` ONLY when `snapshot` belongs to a multi-pool provider (`Antigravity` or
+/// `ClaudeCode`), `model` resolves to a known pool key, AND a **strictly distinct** usable
+/// pool in `snapshot` still has known remaining quota `> 0.01%`.
+///
+/// Always returns `false` for single-pool providers (Codex, Pi, etc.), unrecognized models, or
+/// Claude Code's `general` pool (whose exhaustion blocks all Claude models including Opus).
+pub fn quota_snapshot_other_pool_healthy(
+    snapshot: &ProviderQuotaSnapshot,
+    model: Option<&str>,
+) -> bool {
+    let Some(my_pool) = model.and_then(|m| model_quota_pool_key(snapshot.provider, m)) else {
+        return false;
+    };
+    match (snapshot.provider, my_pool) {
+        (ProviderKind::Antigravity, "gemini") => {
+            let other: Vec<&crate::QuotaWindow> = snapshot
+                .windows
+                .iter()
+                .filter(|w| quota_window_pool_key(snapshot.provider, &w.label) == "claude_gpt")
+                .collect();
+            min_remaining_over_windows(&other, false).is_some_and(|rem| rem > 0.01)
+        }
+        (ProviderKind::Antigravity, "claude_gpt") => {
+            let other: Vec<&crate::QuotaWindow> = snapshot
+                .windows
+                .iter()
+                .filter(|w| quota_window_pool_key(snapshot.provider, &w.label) == "gemini")
+                .collect();
+            min_remaining_over_windows(&other, false).is_some_and(|rem| rem > 0.01)
+        }
+        (ProviderKind::ClaudeCode, "opus") => {
+            let general: Vec<&crate::QuotaWindow> = snapshot
+                .windows
+                .iter()
+                .filter(|w| quota_window_pool_key(snapshot.provider, &w.label) != "opus")
+                .collect();
+            min_remaining_over_windows(&general, false).is_some_and(|rem| rem > 0.01)
+        }
+        _ => false,
+    }
+}
+
+/// Compute remaining quota percentage for `snapshot` scoped to `model` (if given), preferring
+/// weekly windows when `prefer_weekly` is `true` and falling back to non-weekly windows only
+/// when no known weekly window exists.
+///
+/// When `model` is `None` (or does not map to a specific pool) on multi-pool providers (e.g.
+/// Antigravity `Gemini` + `Claude & GPT`, Claude Code `general` + `opus`), returns the healthiest
+/// usable pool's remaining percentage so one exhausted pool never masks available quota in
+/// another pool.
+pub fn quota_snapshot_pool_remaining_for_model(
+    snapshot: &ProviderQuotaSnapshot,
+    model: Option<&str>,
+    prefer_weekly: bool,
+) -> Option<f32> {
+    let matched_pool = model.and_then(|m| model_quota_pool_key(snapshot.provider, m));
+    if matched_pool.is_some() {
+        let relevant = filter_relevant_quota_windows(snapshot.provider, &snapshot.windows, model);
+        return min_remaining_over_windows(&relevant, prefer_weekly);
+    }
+    match snapshot.provider {
+        ProviderKind::Antigravity => {
+            let mut gemini: Vec<&crate::QuotaWindow> = Vec::new();
+            let mut claude_gpt: Vec<&crate::QuotaWindow> = Vec::new();
+            let mut shared: Vec<&crate::QuotaWindow> = Vec::new();
+            for w in &snapshot.windows {
+                match quota_window_pool_key(snapshot.provider, &w.label) {
+                    "gemini" => gemini.push(w),
+                    "claude_gpt" => claude_gpt.push(w),
+                    _ => shared.push(w),
+                }
+            }
+            if !gemini.is_empty() || !claude_gpt.is_empty() {
+                let mut best: Option<f32> = None;
+                for mut pool in [gemini, claude_gpt] {
+                    if pool.is_empty() {
+                        continue;
+                    }
+                    pool.extend(shared.iter().copied());
+                    if let Some(rem) = min_remaining_over_windows(&pool, prefer_weekly) {
+                        best = Some(match best {
+                            Some(prev) => prev.max(rem),
+                            None => rem,
+                        });
+                    }
+                }
+                return best;
+            }
+            min_remaining_over_windows(&shared, prefer_weekly)
+        }
+        ProviderKind::ClaudeCode => {
+            // Claude Code `general` windows (`5-Hour`, `Weekly`) govern all models; `opus` only
+            // governs Opus. Thus the slot's broadest usable pool is `general` when present.
+            let general: Vec<&crate::QuotaWindow> = snapshot
+                .windows
+                .iter()
+                .filter(|w| quota_window_pool_key(snapshot.provider, &w.label) != "opus")
+                .collect();
+            if let Some(rem) = min_remaining_over_windows(&general, prefer_weekly) {
+                return Some(rem);
+            }
+            let all: Vec<&crate::QuotaWindow> = snapshot.windows.iter().collect();
+            min_remaining_over_windows(&all, prefer_weekly)
+        }
+        _ => {
+            let all: Vec<&crate::QuotaWindow> = snapshot.windows.iter().collect();
+            min_remaining_over_windows(&all, prefer_weekly)
+        }
+    }
+}
+
+/// Returns `true` only when every usable model pool in `snapshot` is exhausted (`remaining <= 0.01%`).
+pub fn quota_snapshot_all_pools_exhausted(snapshot: &ProviderQuotaSnapshot) -> bool {
+    quota_snapshot_pool_remaining_for_model(snapshot, None, false).is_some_and(|rem| rem <= 0.01)
+}
+
+/// Returns `true` when the quota pool governing `model` (or all pools when `model` is `None`)
+/// is exhausted (`remaining <= 0.01%`).
+pub fn quota_snapshot_pool_exhausted(
+    snapshot: &ProviderQuotaSnapshot,
+    model: Option<&str>,
+) -> bool {
+    quota_snapshot_pool_remaining_for_model(snapshot, model, false).is_some_and(|rem| rem <= 0.01)
+}
+
+/// Return the earliest reset timestamp among exhausted windows in the pool governing `model`
+/// (or across relevant windows if none hit the exhaustion threshold yet).
+pub fn quota_snapshot_pool_reset_at(
+    snapshot: &ProviderQuotaSnapshot,
+    model: Option<&str>,
+) -> Option<DateTime<Utc>> {
+    let relevant = filter_relevant_quota_windows(snapshot.provider, &snapshot.windows, model);
+    let exhausted_reset = relevant
+        .iter()
+        .filter(|w| !w.unknown && w.used_percent.is_finite() && (100.0 - w.used_percent) <= 0.01)
+        .filter_map(|w| w.resets_at)
+        .min();
+    exhausted_reset.or_else(|| relevant.iter().filter_map(|w| w.resets_at).min())
 }
 
 /// State-machine status governing per-conversation quota exhaustion recovery.
@@ -631,6 +1001,184 @@ mod tests {
                 (ProviderKind::Codex, "slot_2"),
                 (ProviderKind::Codex, "slot_10"),
             ]
+        );
+    }
+
+    #[test]
+    fn antigravity_dual_pool_exhaustion_and_weekly_remaining_stay_isolated() {
+        use crate::{QuotaProbeStatus, QuotaWindow};
+
+        let now = Utc::now();
+        let agy_partial = ProviderQuotaSnapshot {
+            provider: ProviderKind::Antigravity,
+            status: Some(QuotaProbeStatus::Ready),
+            account_slot_id: Some("slot_2".into()),
+            account_label: Some("two@example.com".into()),
+            windows: vec![
+                QuotaWindow {
+                    label: "Gemini Models · Weekly Quota".into(),
+                    used_percent: 1.0,
+                    resets_at: Some(now + chrono::Duration::days(6)),
+                    unknown: false,
+                },
+                QuotaWindow {
+                    label: "Gemini Models · 5-Hour Quota".into(),
+                    used_percent: 15.0,
+                    resets_at: Some(now + chrono::Duration::hours(4)),
+                    unknown: false,
+                },
+                QuotaWindow {
+                    label: "Claude & GPT Models · Weekly Quota".into(),
+                    used_percent: 100.0,
+                    resets_at: Some(now + chrono::Duration::days(3)),
+                    unknown: false,
+                },
+                QuotaWindow {
+                    label: "Claude & GPT Models · 5-Hour Quota".into(),
+                    used_percent: 100.0,
+                    resets_at: Some(now + chrono::Duration::hours(2)),
+                    unknown: false,
+                },
+            ],
+            credits_remaining: None,
+            error: None,
+            updated_at: now,
+        };
+
+        assert!(!quota_snapshot_all_pools_exhausted(&agy_partial));
+        assert!(!quota_snapshot_pool_exhausted(
+            &agy_partial,
+            Some("gemini-4-neon")
+        ));
+        assert!(quota_snapshot_pool_exhausted(
+            &agy_partial,
+            Some("claude-sonnet-4-6")
+        ));
+        // Weekly readout ignores tighter 5-hour window for Gemini.
+        assert_eq!(
+            quota_snapshot_pool_remaining_for_model(&agy_partial, Some("gemini-4-neon"), true),
+            Some(99.0)
+        );
+        assert_eq!(
+            quota_snapshot_pool_remaining_for_model(&agy_partial, Some("gemini-4-neon"), false),
+            Some(85.0)
+        );
+        assert_eq!(
+            quota_snapshot_pool_remaining_for_model(&agy_partial, Some("claude-sonnet-4-6"), true),
+            Some(0.0)
+        );
+        assert_eq!(
+            quota_snapshot_pool_remaining_for_model(&agy_partial, None, true),
+            Some(99.0)
+        );
+
+        let mut agy_both_exhausted = agy_partial.clone();
+        agy_both_exhausted.windows[1].used_percent = 100.0;
+        assert!(quota_snapshot_all_pools_exhausted(&agy_both_exhausted));
+        assert!(quota_snapshot_pool_exhausted(
+            &agy_both_exhausted,
+            Some("gemini-4-neon")
+        ));
+
+        // Strictly distinct pool check:
+        // - Claude 429 with Gemini healthy -> other pool healthy (true)
+        assert!(quota_snapshot_other_pool_healthy(
+            &agy_partial,
+            Some("claude-sonnet-4-6")
+        ));
+        // - Gemini 429 when Claude is already 0% -> other pool NOT healthy (false)
+        assert!(!quota_snapshot_other_pool_healthy(
+            &agy_partial,
+            Some("gemini-4-neon")
+        ));
+        // - Unrecognized model string falls back to healthiest pool (99.0), never min(99, 0)
+        assert_eq!(
+            quota_snapshot_pool_remaining_for_model(&agy_partial, Some("default"), true),
+            Some(99.0)
+        );
+        // - Single-pool provider (Codex) with stale 15% snapshot NEVER claims another pool is healthy
+        let codex_stale = ProviderQuotaSnapshot {
+            provider: ProviderKind::Codex,
+            status: Some(QuotaProbeStatus::Ready),
+            account_slot_id: None,
+            account_label: Some("codex@example.com".into()),
+            windows: vec![QuotaWindow {
+                label: "Codex · 5-Hour Window".into(),
+                used_percent: 85.0,
+                resets_at: None,
+                unknown: false,
+            }],
+            credits_remaining: None,
+            error: None,
+            updated_at: now,
+        };
+        assert!(!quota_snapshot_other_pool_healthy(
+            &codex_stale,
+            Some("gpt-5.4")
+        ));
+    }
+
+    #[test]
+    fn claude_opus_exhaustion_does_not_exhaust_sonnet_or_whole_slot() {
+        use crate::{QuotaProbeStatus, QuotaWindow};
+
+        let now = Utc::now();
+        let claude = ProviderQuotaSnapshot {
+            provider: ProviderKind::ClaudeCode,
+            status: Some(QuotaProbeStatus::Ready),
+            account_slot_id: None,
+            account_label: Some("user@example.com".into()),
+            windows: vec![
+                QuotaWindow {
+                    label: "Claude · 5-Hour Window".into(),
+                    used_percent: 20.0,
+                    resets_at: None,
+                    unknown: false,
+                },
+                QuotaWindow {
+                    label: "Claude · Weekly Window".into(),
+                    used_percent: 30.0,
+                    resets_at: None,
+                    unknown: false,
+                },
+                QuotaWindow {
+                    label: "Claude · Weekly Opus".into(),
+                    used_percent: 100.0,
+                    resets_at: None,
+                    unknown: false,
+                },
+            ],
+            credits_remaining: None,
+            error: None,
+            updated_at: now,
+        };
+
+        assert!(!quota_snapshot_all_pools_exhausted(&claude));
+        assert!(!quota_snapshot_pool_exhausted(
+            &claude,
+            Some("claude-sonnet-4-6")
+        ));
+        assert!(quota_snapshot_pool_exhausted(
+            &claude,
+            Some("claude-opus-4-6")
+        ));
+        assert_eq!(
+            quota_snapshot_pool_remaining_for_model(&claude, Some("claude-sonnet-4-6"), true),
+            Some(70.0)
+        );
+        assert_eq!(
+            quota_snapshot_pool_remaining_for_model(&claude, Some("claude-opus-4-6"), true),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn failover_policy_deserializes_legacy_json_without_new_session_strategy() {
+        let raw = r#"{"mode":"manual","opt_in_confirmed":false,"max_burst_retries":3,"spare_probe_interval_secs":900}"#;
+        let decoded: AccountFailoverPolicy = serde_json::from_str(raw).expect("legacy policy");
+        assert_eq!(
+            decoded.new_session_strategy,
+            AccountSelectionStrategy::DefaultSlot
         );
     }
 }

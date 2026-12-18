@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, Folder, LogIn, Plus, ShieldAlert, Trash2 } from "lucide-react";
+import { Check, ChevronDown, Folder, LogIn, Pencil, Plus, ShieldAlert, Trash2, X } from "lucide-react";
 import { AccountLoginDialog } from "@/components/accounts/account-login-dialog";
 import { HermesCredentialsSection } from "@/components/accounts/hermes-credentials-card";
 import {
@@ -13,12 +13,14 @@ import {
   SettingGroup,
   SettingPageHeader,
   SettingSelect,
+  SettingSelectRow,
   SettingToggleRow,
   useHostScopedResource,
 } from "@/components/settings/settings-primitives";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
 import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
 import {
@@ -38,6 +40,7 @@ import {
   countSignedInAccounts,
   formatAccountDisplayName,
   getSlotRemainingPercent,
+  hasCustomAccountAlias,
   isSlotExhausted,
 } from "@/lib/accounts";
 import { t, useI18n } from "@/lib/i18n";
@@ -45,7 +48,9 @@ import {
   PROVIDER_LIST,
   type AcpAgentAvailability,
   type AccountIsolationKind,
+  type AccountSelectionStrategy,
   type AccountSlotsSnapshotView,
+  type AgentCardView,
   type ProviderAccountSlot,
   type ProviderKind,
   type ProviderMultiAccountCapability,
@@ -58,13 +63,14 @@ import {
   orbitIpc,
 } from "@/lib/orbit-ipc";
 import { basenameOfPath, cn } from "@/lib/utils";
-import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
+import { getOrbitState, orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 type RangeDays = 7 | 30;
 type RangeDaysKey = "7" | "30";
 type BreakdownView = "provider" | "model" | "project";
 
 const EMPTY_QUOTAS: readonly ProviderQuotaSnapshot[] = [];
+const EMPTY_AGENTS: readonly AgentCardView[] = [];
 const EMPTY_ACP_AGENTS: readonly AcpAgentAvailability[] = [];
 const EMPTY_ACCOUNT_SLOTS: readonly ProviderAccountSlot[] = [];
 const EMPTY_ACCOUNT_CAPABILITIES: readonly ProviderMultiAccountCapability[] = [];
@@ -181,6 +187,7 @@ const usageRow = (model: UsageModelBreakdown, label: string): BreakdownRow => ({
 export function HostUsageSection({ hostId }: { hostId: string }) {
   const { t } = useI18n();
   const quotas = useOrbitSelector((s) => s.hostDetails[hostId]?.quotas ?? EMPTY_QUOTAS);
+  const hostAgents = useOrbitSelector((s) => s.hostDetails[hostId]?.agents ?? EMPTY_AGENTS);
   const acpAgents = useOrbitSelector((s) => s.hostDetails[hostId]?.acp_agents ?? EMPTY_ACP_AGENTS);
   const storeAccountSlots = useOrbitSelector(
     (s) => s.hostDetails[hostId]?.account_slots ?? EMPTY_ACCOUNT_SLOTS,
@@ -206,6 +213,9 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
   }>({ open: false, provider: "antigravity", slotId: null });
   const [hermesLogin, setHermesLogin] = useState<HermesLoginMethod | null>(null);
   const [slotBusy, setSlotBusy] = useState(false);
+  const [renamingSlotKey, setRenamingSlotKey] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [pendingDeleteSlot, setPendingDeleteSlot] = useState<ProviderAccountSlot | null>(null);
   const [loginPrompt, setLoginPrompt] = useState<{ command: string | null; hint: string } | null>(null);
   const [probingQuotas, setProbingQuotas] = useState(false);
   const activeHostRef = useRef(hostId);
@@ -230,7 +240,15 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
       fetcher: () => orbitIpc.listAccountSlots(hostId).catch(() => null),
     });
 
-  useEffect(() => { setProbingQuotas(false); setLoginPrompt(null); }, [hostId]);
+  useEffect(() => {
+    setProbingQuotas(false);
+    setLoginPrompt(null);
+    setRenamingSlotKey(null);
+    setRenameDraft("");
+    setPendingDeleteSlot(null);
+    setHermesLogin(null);
+    setLoginDialog((prev) => (prev.open ? { ...prev, open: false } : prev));
+  }, [hostId]);
 
   const revalidateUsageAndQuotas = useCallback(async (opts?: { showProbingWhenEmpty?: boolean }) => {
     const showEmptySpinner = Boolean(opts?.showProbingWhenEmpty && quotasLenRef.current === 0);
@@ -281,16 +299,17 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
 
   const runSlotMutation = useCallback(async (op: () => Promise<AccountSlotsSnapshotView | null | void>) => {
     if (slotBusy) return;
+    const reqHost = hostId;
     setSlotBusy(true);
     try {
       const next = await op();
-      if (next) setSlotsView(next);
+      if (next && activeHostRef.current === reqHost) setSlotsView(next);
     } catch (err) {
       orbitActions.showToast(String(err));
     } finally {
       setSlotBusy(false);
     }
-  }, [setSlotsView, slotBusy]);
+  }, [hostId, setSlotsView, slotBusy]);
 
   const forecastByKey = useMemo(() => {
     const map = new Map<string, QuotaDepletionForecast>();
@@ -692,6 +711,24 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                 ...slotsView.policy, mode: enabled ? "auto_after_opt_in" : "manual", opt_in_confirmed: enabled,
               }))}
             />
+            <SettingSelectRow<AccountSelectionStrategy>
+              title={t("usage.newSessionStrategyTitle")}
+              description={t("usage.newSessionStrategyDesc")}
+              value={slotsView.policy.new_session_strategy ?? "default_slot"}
+              disabled={slotBusy}
+              options={[
+                { value: "default_slot", label: t("usage.strategyDefaultSlot") },
+                { value: "least_used_weekly", label: t("usage.strategyLeastUsedWeekly") },
+              ]}
+              onChange={(strategy) =>
+                void runSlotMutation(() =>
+                  orbitIpc.setAccountFailoverPolicy(hostId, {
+                    ...slotsView.policy,
+                    new_session_strategy: strategy,
+                  }),
+                )
+              }
+            />
 
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
               <div className="flex flex-wrap items-center gap-2">
@@ -725,49 +762,137 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
               <div className="text-ink-muted px-4 py-4 text-[13px]">{t("usage.noAccountSlots")}</div>
             ) : (
               nativeSlots.map((slot) => {
+                const slotKey = `${slot.provider}::${slot.slot_id}`;
                 const isSystemDefault =
                   Boolean(slot.is_system_default) || slot.slot_id === DEFAULT_ACCOUNT_SLOT_ID;
                 const displayName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
-                const remaining = getSlotRemainingPercent(slot, quotas);
+                const hasAlias = hasCustomAccountAlias(slot);
+                const remaining = getSlotRemainingPercent(slot, quotas, { preferWeekly: true });
                 const exhausted = isSlotExhausted(slot, quotas);
                 const needsAuth =
                   slot.auth_state === "unauthenticated" || slot.auth_state === "auth_required";
                 const effectiveState = exhausted ? "exhausted" : slot.auth_state;
+                const isEditingName = renamingSlotKey === slotKey;
+                const submitRename = () => {
+                  const trimmed = renameDraft.trim();
+                  if (!trimmed) {
+                    setRenamingSlotKey(null);
+                    return;
+                  }
+                  void runSlotMutation(async () => {
+                    const updated = await orbitIpc.renameAccountSlot(
+                      hostId,
+                      slot.provider,
+                      slot.slot_id,
+                      trimmed,
+                    );
+                    setRenamingSlotKey(null);
+                    orbitActions.showToast(t("accounts.renameSlotToast", { label: trimmed }));
+                    return updated;
+                  });
+                };
                 return (
                   <div
-                    key={`${slot.provider}::${slot.slot_id}`}
+                    key={slotKey}
                     className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
                   >
-                    <div className="flex min-w-0 items-center gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
                       <ProviderIcon provider={slot.provider} className="size-4 shrink-0" />
-                      <span className="text-ink-primary truncate text-[13px] font-medium">
-                        {displayName}
-                      </span>
-                      {isSystemDefault && (
-                        <Badge variant="outline" className="shrink-0 text-[10px]">
-                          {t("accounts.systemDefaultBadge")}
-                        </Badge>
+                      {isEditingName ? (
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <Input
+                            value={renameDraft}
+                            maxLength={64}
+                            autoFocus
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                submitRename();
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                setRenamingSlotKey(null);
+                              }
+                            }}
+                            placeholder={t("accounts.renameSlotPlaceholder")}
+                            className="h-[26px] max-w-[220px] text-[12px]"
+                          />
+                          <Button
+                            type="button"
+                            size="icon-xs"
+                            variant="default"
+                            disabled={slotBusy || !renameDraft.trim()}
+                            aria-label={t("common.save")}
+                            onClick={submitRename}
+                          >
+                            <Check />
+                          </Button>
+                          <Button
+                            type="button"
+                            size="icon-xs"
+                            variant="ghost"
+                            aria-label={t("common.cancel")}
+                            onClick={() => setRenamingSlotKey(null)}
+                          >
+                            <X />
+                          </Button>
+                        </div>
+                      ) : (
+                        <div className="min-w-0">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="text-ink-primary truncate text-[13px] font-medium">
+                              {displayName}
+                            </span>
+                            {isSystemDefault && (
+                              <Badge variant="outline" className="shrink-0 text-[10px]">
+                                {t("accounts.systemDefaultBadge")}
+                              </Badge>
+                            )}
+                            {slot.is_default && !isSystemDefault && (
+                              <Badge variant="outline" className="shrink-0 text-[10px]">
+                                {t("usage.defaultSlotBadge")}
+                              </Badge>
+                            )}
+                            <Badge
+                              variant={
+                                effectiveState === "ready"
+                                  ? "success"
+                                  : effectiveState === "exhausted" ||
+                                      effectiveState === "auth_required"
+                                    ? "warning"
+                                    : "secondary"
+                              }
+                            >
+                              {remaining !== null && !needsAuth
+                                ? t("accounts.remainingPct", { pct: remaining })
+                                : t(authStateI18nKey(effectiveState))}
+                            </Badge>
+                          </div>
+                          {hasAlias && slot.account_email && (
+                            <div className="text-ink-faint truncate text-[11px] leading-tight">
+                              {slot.account_email}
+                            </div>
+                          )}
+                        </div>
                       )}
-                      {slot.is_default && !isSystemDefault && (
-                        <Badge variant="outline" className="shrink-0 text-[10px]">
-                          {t("usage.defaultSlotBadge")}
-                        </Badge>
-                      )}
-                      <Badge
-                        variant={
-                          effectiveState === "ready"
-                            ? "success"
-                            : effectiveState === "exhausted" || effectiveState === "auth_required"
-                              ? "warning"
-                              : "secondary"
-                        }
-                      >
-                        {remaining !== null && !needsAuth
-                          ? t("accounts.remainingPct", { pct: remaining })
-                          : t(authStateI18nKey(effectiveState))}
-                      </Badge>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
+                      {!isEditingName && (
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          disabled={slotBusy}
+                          title={t("accounts.renameSlotAction")}
+                          aria-label={t("accounts.renameSlotAction")}
+                          onClick={() => {
+                            setRenamingSlotKey(slotKey);
+                            setRenameDraft(hasAlias ? slot.label.trim() : displayName);
+                          }}
+                        >
+                          <Pencil />
+                        </Button>
+                      )}
                       {needsAuth && (
                         <Button
                           type="button"
@@ -792,9 +917,15 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                           size="xs"
                           variant="outline"
                           disabled={slotBusy}
+                          title={t("usage.setDefaultTooltip")}
                           onClick={() =>
                             void runSlotMutation(() =>
-                              orbitIpc.setDefaultAccountSlot(hostId, slot.provider, slot.slot_id),
+                              orbitIpc.setDefaultAccountSlot(
+                                hostId,
+                                slot.provider,
+                                slot.slot_id,
+                                "blocked_and_idle",
+                              ),
                             )
                           }
                         >
@@ -808,11 +939,7 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                           variant="ghost"
                           disabled={slotBusy}
                           aria-label={t("common.delete")}
-                          onClick={() =>
-                            void runSlotMutation(() =>
-                              orbitIpc.deleteAccountSlot(hostId, slot.provider, slot.slot_id),
-                            )
-                          }
+                          onClick={() => setPendingDeleteSlot(slot)}
                         >
                           <Trash2 />
                         </Button>
@@ -936,6 +1063,58 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
             onCompleted={() => {
               void reloadSlots();
               forceRevalidateQuotas();
+            }}
+          />
+
+          <ConfirmDialog
+            open={Boolean(pendingDeleteSlot)}
+            onOpenChange={(next) => {
+              if (!next) setPendingDeleteSlot(null);
+            }}
+            tone="danger"
+            title={
+              pendingDeleteSlot
+                ? t("accounts.deleteConfirmTitle", {
+                    label: formatAccountDisplayName(pendingDeleteSlot, t("accounts.defaultLabel")),
+                  })
+                : ""
+            }
+            description={t("accounts.deleteConfirmDesc")}
+            detail={(() => {
+              if (!pendingDeleteSlot) return undefined;
+              const affected = hostAgents.filter(
+                (a) =>
+                  !a.archived_at_rfc3339 &&
+                  a.provider === pendingDeleteSlot.provider &&
+                  (a.labels?.["orbit.account_slot_id"] === pendingDeleteSlot.slot_id ||
+                    (pendingDeleteSlot.is_default && !a.labels?.["orbit.account_slot_id"])),
+              ).length;
+              return affected > 0
+                ? t("accounts.deleteConfirmAffectedSessions", { count: affected })
+                : undefined;
+            })()}
+            confirmLabel={t("common.delete")}
+            onConfirm={async () => {
+              if (!pendingDeleteSlot) return;
+              const target = pendingDeleteSlot;
+              const reqHost = hostId;
+              setSlotBusy(true);
+              try {
+                const next = await orbitIpc.deleteAccountSlot(
+                  reqHost,
+                  target.provider,
+                  target.slot_id,
+                );
+                if (next && activeHostRef.current === reqHost) {
+                  setSlotsView(next);
+                }
+                const draftKey = `${reqHost}::${target.provider}`;
+                if (getOrbitState().draftAccountSlots[draftKey] === target.slot_id) {
+                  orbitActions.setDraftAccountSlot(reqHost, target.provider, null);
+                }
+              } finally {
+                setSlotBusy(false);
+              }
             }}
           />
         </SettingGroup>

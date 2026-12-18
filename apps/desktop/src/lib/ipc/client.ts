@@ -337,10 +337,11 @@ export const orbitIpc = {
     model?: string | null; effort?: T.ReasoningEffort | null; fastMode?: boolean | null; mode: T.SessionMode;
     initialPrompt: string; initialDisplayPrompt?: string | null; initialBadges?: T.PromptBadge[];
     worktreeBranch: string | null; profileId?: string | null; workspaceId?: string | null; handle?: string | null; autoCluster?: boolean | null;
+    accountSlotId?: string | null;
   }): Promise<string> =>
     invokeOrFallback("create_agent", "", withDefaults(params, {
       acpAgentId: null, model: null, effort: null, fastMode: null, initialDisplayPrompt: null,
-      initialBadges: [], profileId: null, workspaceId: null, handle: null, autoCluster: null,
+      initialBadges: [], profileId: null, workspaceId: null, handle: null, autoCluster: null, accountSlotId: null,
     })),
   openAgentTimeline: agentVoid("open_agent_timeline"),
   sendPrompt: (hostId: string, agentId: string, prompt: string, meta?: { displayPrompt?: string; badges?: T.PromptBadge[]; activeTurnBehavior?: T.ActiveTurnBehavior }): Promise<void> =>
@@ -938,15 +939,38 @@ export const orbitIpc = {
   listAccountSlots: (hostId: string): Promise<T.AccountSlotsSnapshotView> =>
     invokeOrFallback("list_account_slots", () => ({
       slots: [], capabilities: [],
-      policy: { mode: "manual", opt_in_confirmed: false, max_burst_retries: 3, spare_probe_interval_secs: 900 },
+      policy: {
+        mode: "manual",
+        opt_in_confirmed: false,
+        max_burst_retries: 3,
+        spare_probe_interval_secs: 900,
+        new_session_strategy: "default_slot",
+      },
       active_failovers: [],
     }), { hostId }),
   createAccountSlot: (hostId: string, provider: T.ProviderKind, label: string, isolationKind?: T.AccountIsolationKind | null): Promise<T.AccountSlotCreatedView | null> =>
     invokeNullable("create_account_slot", { hostId, provider, label, isolationKind: isolationKind ?? null }),
   deleteAccountSlot: (hostId: string, provider: T.ProviderKind, slotId: string): Promise<T.AccountSlotsSnapshotView | null> =>
     invokeNullable("delete_account_slot", { hostId, provider, slotId }),
-  setDefaultAccountSlot: (hostId: string, provider: T.ProviderKind, slotId: string): Promise<T.AccountSlotsSnapshotView | null> =>
-    invokeNullable("set_default_account_slot", { hostId, provider, slotId }),
+  setDefaultAccountSlot: (
+    hostId: string,
+    provider: T.ProviderKind,
+    slotId: string,
+    migrationScope?: T.AccountSwitchMigrationScope | null,
+  ): Promise<T.AccountSlotsSnapshotView | null> =>
+    invokeNullable("set_default_account_slot", {
+      hostId,
+      provider,
+      slotId,
+      ...(migrationScope ? { migrationScope } : {}),
+    }),
+  renameAccountSlot: (
+    hostId: string,
+    provider: T.ProviderKind,
+    slotId: string,
+    label: string,
+  ): Promise<T.AccountSlotsSnapshotView | null> =>
+    invokeNullable("rename_account_slot", { hostId, provider, slotId, label }),
   setAccountFailoverPolicy: (hostId: string, policy: T.AccountFailoverPolicy): Promise<T.AccountSlotsSnapshotView | null> =>
     invokeNullable("set_account_failover_policy", { hostId, policy }),
   switchConversationAccount: (hostId: string, agentId: string, targetSlotId?: string | null, resumePartialTurn = false): Promise<T.ConversationAccountSwitchedView | null> =>

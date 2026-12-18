@@ -1330,6 +1330,7 @@ fn is_safe_orbit_home_subpath(candidate: &Path, orbit_home: &Path) -> bool {
 fn side_denied_credential_paths(
     spec: &SideSandboxSpec,
     home: &Path,
+    isolated_slot_active: bool,
 ) -> io::Result<BTreeSet<PathBuf>> {
     let mut raw_paths: Vec<PathBuf> = Vec::new();
     let expand = |p: &str| -> PathBuf {
@@ -1346,11 +1347,13 @@ fn side_denied_credential_paths(
         raw_paths.push(expand(p));
     }
 
-    // Cross-provider credential isolation: hide every other provider's auth material.
-    if spec.provider != ProviderKind::Codex {
+    // Cross-provider credential isolation: hide every other provider's auth material, AND when an
+    // isolated account slot is active, also hide the active provider's host-default credential
+    // files (keeping non-credential shared Antigravity config/skills readable for symlinks).
+    if spec.provider != ProviderKind::Codex || isolated_slot_active {
         raw_paths.push(home.join(".codex/auth.json"));
     }
-    if spec.provider != ProviderKind::ClaudeCode {
+    if spec.provider != ProviderKind::ClaudeCode || isolated_slot_active {
         raw_paths.push(home.join(".claude/.credentials.json"));
         raw_paths.push(home.join(".claude.json"));
     }
@@ -1362,8 +1365,16 @@ fn side_denied_credential_paths(
         raw_paths.push(home.join(".gemini/google_accounts.json"));
         raw_paths.push(home.join(".gemini/antigravity"));
         raw_paths.push(home.join(".gemini/antigravity-cli"));
+    } else if isolated_slot_active {
+        raw_paths.push(home.join(".gemini/oauth_creds.json"));
+        raw_paths.push(home.join(".gemini/google_accounts.json"));
+        raw_paths.push(home.join(".gemini/antigravity-unified-session"));
+        raw_paths.push(home.join(".gemini/antigravity-cli/antigravity-oauth-token"));
+        raw_paths.push(home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"));
+        raw_paths
+            .push(home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified-session"));
     }
-    if spec.provider != ProviderKind::Pi {
+    if spec.provider != ProviderKind::Pi || isolated_slot_active {
         raw_paths.push(home.join(".pi/agent/auth.json"));
     }
 
@@ -1627,8 +1638,11 @@ fn side_bubblewrap_args(
     // 3. On non-overlay (`KernelReadOnly`), NEVER bind the provider root directory wholesale
     //    writable (otherwise missing `settings.json`, `hooks/`, or `CLAUDE.md` could be planted
     //    on the host!). Bind ONLY known safe runtime-data subdirectories that already exist and
-    //    do not contain `cwd`, keeping the provider root strictly read-only.
-    if !use_overlay && let Some(prov_dir) = active_provider_runtime_dir(spec.provider, &home_canon)
+    //    do not contain `cwd`, keeping the provider root strictly read-only. Skip host default
+    //    provider runtime dirs entirely when running inside an isolated account slot.
+    if !use_overlay
+        && validated_slot_canon.is_none()
+        && let Some(prov_dir) = active_provider_runtime_dir(spec.provider, &home_canon)
     {
         bind_provider_ro_writable_subdirs(&mut args, spec.provider, &prov_dir, &cwd_canon);
     }
@@ -1637,7 +1651,7 @@ fn side_bubblewrap_args(
     //    mount through absolute symlinks like `/var/run -> /run` on Ubuntu; mounting on the
     //    canonical path hides the underlying inode through every symlink pointing to it).
     let mut canonical_denied = BTreeSet::new();
-    for path in side_denied_credential_paths(spec, &home)? {
+    for path in side_denied_credential_paths(spec, &home, validated_slot_canon.is_some())? {
         if let Ok(real) = fs::canonicalize(&path) {
             canonical_denied.insert(real);
         }
@@ -1941,9 +1955,15 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
         );
     }
 
+    let validated_slot_canon = validated_active_account_slot_dir(spec, &orbit_home_canon);
+
     // 3. Active provider runtime dir writable (NEVER `~/.config` or `~/.local/share` wholesale!),
-    //    immediately followed by config-poisoning write denies (last-match-wins).
-    if let Some(prov_dir) = active_provider_runtime_dir(spec.provider, &home_canon) {
+    //    immediately followed by config-poisoning write denies (last-match-wins). Skip host
+    //    default provider write rules when running inside an isolated account slot so a `/btw`
+    //    worker pinned to `slot_2` can never mutate the host default account's credentials.
+    if validated_slot_canon.is_none()
+        && let Some(prov_dir) = active_provider_runtime_dir(spec.provider, &home_canon)
+    {
         let prov_canon = canonicalize_with_ancestor(&prov_dir).unwrap_or(prov_dir);
         emit_sbpl_provider_dir_write_rules(
             &mut p,
@@ -1955,7 +1975,7 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
     }
 
     // 4. Denied credential paths + entire `$ORBIT_HOME`.
-    let mut denied = side_denied_credential_paths(spec, &home)?;
+    let mut denied = side_denied_credential_paths(spec, &home, validated_slot_canon.is_some())?;
     denied.insert(spec.orbit_home.clone());
     denied.insert(orbit_home_canon.clone());
     for path in &denied {
@@ -2000,7 +2020,7 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
             }
         }
     }
-    if let Some(slot_canon) = validated_active_account_slot_dir(spec, &orbit_home_canon) {
+    if let Some(slot_canon) = validated_slot_canon {
         let mut slot_paths = BTreeSet::new();
         if let Some(raw_slot) = spec.active_account_slot_dir.as_deref() {
             slot_paths.insert(raw_slot.to_path_buf());
@@ -2694,6 +2714,63 @@ mod tests {
                 "KernelOverlay writes inside active slot must never mutate host slot"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn side_isolated_slot_hides_host_default_credentials_and_skips_host_provider_writes()
+    -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = dir.path().join("ws");
+        let fake_orbit = dir.path().join("orbit");
+        let slot_2 = fake_orbit.join("account_slots/antigravity/slot_2");
+        fs::create_dir_all(&ws)?;
+        fs::create_dir_all(slot_2.join(".gemini/antigravity-cli"))?;
+
+        let spec = SideSandboxSpec {
+            provider: ProviderKind::Antigravity,
+            cwd: ws.clone(),
+            extra_dirs: Vec::new(),
+            orbit_home: fake_orbit.clone(),
+            active_account_slot_dir: Some(slot_2.clone()),
+            ro_expose_files: Vec::new(),
+            allow_network: true,
+            extra_denied_read_paths: Vec::new(),
+            proxy_url: None,
+            bridge_socket: None,
+            bridge_exe: None,
+        };
+
+        let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
+        let denied = side_denied_credential_paths(&spec, &home, true)?;
+        assert!(
+            denied.contains(&home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified")),
+            "isolated slot must deny host default unified oauth token"
+        );
+        assert!(
+            denied.contains(&home.join(".gemini/oauth_creds.json")),
+            "isolated slot must deny host default gemini oauth_creds.json"
+        );
+        assert!(
+            !denied.contains(&home.join(".gemini/antigravity-cli")),
+            "non-credential shared antigravity-cli dirs must remain readable for symlinks"
+        );
+
+        let sbpl = side_sbpl(&spec, None)?;
+        let home_canon = fs::canonicalize(&home).unwrap_or(home.clone());
+        let host_gemini_write = format!(
+            "(allow file-write* (subpath \"{}\"))",
+            home_canon.join(".gemini").display()
+        );
+        assert!(
+            !sbpl.contains(&host_gemini_write),
+            "macOS SBPL must not allow writes to host default ~/.gemini when isolated slot is active"
+        );
+        assert!(
+            sbpl.contains("antigravity-oauth-token-unified"),
+            "macOS SBPL must deny host default antigravity-oauth-token-unified"
+        );
         Ok(())
     }
 }

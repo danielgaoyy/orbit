@@ -17297,3 +17297,70 @@ fn map_agy_tool_detail_unwraps_split_call_mcp_tool_updates() {
                 && arguments_json.contains("Verify tests")
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_antigravity_models_in_dir_passes_isolated_gemini_dir_and_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "orbit_agy_model_probe_iso_{}",
+        uuid::Uuid::new_v4()
+    ));
+    let slot_dir = tmp_dir.join("slot_2");
+    std::fs::create_dir_all(slot_dir.join(".gemini/antigravity-cli")).expect("mkdir slot");
+    let args_out = tmp_dir.join("args.txt");
+    let env_out = tmp_dir.join("env.txt");
+    let mock_agy = tmp_dir.join("mock-agy.sh");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+printf 'FORCE=%s\nADC=%s\nKEY=%s\n' "${{AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}}" "${{AGY_ADC_AUTH:-}}" "${{GEMINI_API_KEY:-}}" > "{}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"probe_iso_1","models":{{"availableModels":[{{"modelId":"gemini-4-neon-high"}}]}},"configOptions":[{{"id":"model","currentValue":"gemini-4-neon","options":[{{"value":"gemini-4-neon","name":"Gemini 4 Neon","description":"Slot model"}}]}},{{"id":"thought_level","currentValue":"high","options":[]}}]}}}}'
+      ;;
+    *'"method":"session/close"'*)
+      break
+      ;;
+  esac
+done
+"#,
+        args_out.display(),
+        env_out.display()
+    );
+    std::fs::write(&mock_agy, script).expect("write mock");
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod mock");
+
+    let mutex = tokio::sync::Mutex::new(());
+    let lock_path = tmp_dir.join("probe.lock");
+    let cat = probes::probe_antigravity_models_in_dir_with_config(
+        Some(&mock_agy),
+        Some(&slot_dir),
+        &mutex,
+        Some(&lock_path),
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(cat.models.len(), 1);
+    assert_eq!(cat.models[0].id, "gemini-4-neon");
+    assert_eq!(cat.models[0].description, "Slot model");
+
+    let captured_args = std::fs::read_to_string(&args_out).expect("read args");
+    assert!(captured_args.contains("--gemini-dir"));
+    assert!(captured_args.contains(&slot_dir.join(".gemini").to_string_lossy().to_string()));
+    assert!(captured_args.contains("--app-data-dir"));
+    assert!(captured_args.contains("antigravity-cli"));
+
+    let captured_env = std::fs::read_to_string(&env_out).expect("read env");
+    assert!(captured_env.contains("FORCE=1"));
+    assert!(captured_env.contains("ADC=\n"));
+    assert!(captured_env.contains("KEY=\n"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

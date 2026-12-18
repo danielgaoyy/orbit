@@ -15,7 +15,7 @@ use orbit_protocol::{
     ProviderModelCatalog, ProviderQuotaSnapshot, WireMessage,
 };
 use orbit_providers::{
-    discover_installed_providers, probe_all_provider_models_with_options,
+    discover_installed_providers, probe_all_provider_models_with_overrides,
     probe_provider_quotas_with_options,
 };
 use orbit_relay_transport::normalize_relay_url;
@@ -1105,15 +1105,42 @@ impl DaemonRuntime {
         }
     }
 
+    async fn resolve_catalog_auth_fingerprints(
+        &self,
+        agy_slot_dir: Option<PathBuf>,
+    ) -> orbit_providers::ProviderAuthFingerprints {
+        tokio::task::spawn_blocking(move || {
+            let mut fp = orbit_providers::resolve_default_provider_auth_fingerprints();
+            if let Some(slot_dir) = agy_slot_dir {
+                fp.antigravity =
+                    orbit_providers::auth_fingerprint::antigravity_auth_fingerprint_in_dir(
+                        &slot_dir.join(".gemini").join("antigravity-cli"),
+                    );
+            }
+            fp
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub(crate) async fn invalidate_provider_catalog_cache(&self) {
+        *self.provider_catalogs.write().await = None;
+        *self.provider_catalogs_auth_fingerprints.write().await = None;
+        let home = self.home_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            remove_model_catalog_cache(&home);
+        })
+        .await;
+    }
+
     pub async fn get_or_probe_provider_catalogs(
         &self,
         force_refresh: bool,
     ) -> Vec<ProviderModelCatalog> {
-        let current_fp = tokio::task::spawn_blocking(
-            orbit_providers::resolve_default_provider_auth_fingerprints,
-        )
-        .await
-        .unwrap_or_default();
+        let agy_slot_dir = self.account_slots.antigravity_model_probe_slot_dir().await;
+        let current_fp = self
+            .resolve_catalog_auth_fingerprints(agy_slot_dir.clone())
+            .await;
         if !force_refresh
             && self
                 .provider_catalogs_auth_fingerprints
@@ -1126,11 +1153,10 @@ impl DaemonRuntime {
             return cached;
         }
         let _guard = self.catalog_refresh_lock.lock().await;
-        let current_fp = tokio::task::spawn_blocking(
-            orbit_providers::resolve_default_provider_auth_fingerprints,
-        )
-        .await
-        .unwrap_or_default();
+        let agy_slot_dir = self.account_slots.antigravity_model_probe_slot_dir().await;
+        let current_fp = self
+            .resolve_catalog_auth_fingerprints(agy_slot_dir.clone())
+            .await;
         if !force_refresh
             && self
                 .provider_catalogs_auth_fingerprints
@@ -1142,7 +1168,12 @@ impl DaemonRuntime {
         {
             return cached;
         }
-        if !force_refresh {
+        let had_previous_fp = self
+            .provider_catalogs_auth_fingerprints
+            .read()
+            .await
+            .is_some();
+        if !force_refresh && !had_previous_fp {
             let home_for_cache = self.home_dir.clone();
             if let Ok(Some(disk_cached)) =
                 tokio::task::spawn_blocking(move || load_fresh_model_catalog_cache(&home_for_cache))
@@ -1159,7 +1190,8 @@ impl DaemonRuntime {
             })
             .await;
         }
-        let probed = probe_all_provider_models_with_options(force_refresh).await;
+        let probed =
+            probe_all_provider_models_with_overrides(force_refresh, agy_slot_dir.as_deref()).await;
         *self.provider_catalogs.write().await = Some(probed.clone());
         *self.provider_catalogs_auth_fingerprints.write().await = Some(current_fp);
         let home_for_save = self.home_dir.clone();
@@ -1210,6 +1242,7 @@ impl DaemonRuntime {
         &self,
         force_spares: bool,
     ) -> (Vec<ProviderQuotaSnapshot>, bool) {
+        let active_slot_keys = self.orchestrator.live_provider_account_slots().await;
         let (mut snapshots, freshly_probed) = get_or_probe_provider_quotas_with(
             &self.quota_cache,
             &self.quota_refresh_lock,
@@ -1228,40 +1261,22 @@ impl DaemonRuntime {
             probe_provider_quotas_with_options,
         )
         .await;
-        let slot_snaps = self
+        let (slot_snaps, any_slot_freshly_probed) = self
             .account_slots
-            .probe_configured_slot_quotas(force_spares)
+            .probe_configured_slot_quotas_with_active_status(force_spares, &active_slot_keys)
             .await;
         if !slot_snaps.is_empty() {
             snapshots.extend(slot_snaps);
-            orbit_protocol::canonicalize_provider_quotas(&mut snapshots);
-            let _ = self.account_slots.update_cached_quotas(&snapshots).await;
-            let _ = self
-                .account_slots
-                .refresh_detected_accounts(force_spares)
-                .await;
-            let _ = self
-                .orchestrator
-                .broadcast_tx
-                .send(crate::manager::DaemonBroadcast::AccountSlotsUpdated);
-            for updated in self
-                .account_slots
-                .reconcile_active_failovers(&snapshots)
-                .await
-            {
-                let _ = self
-                    .orchestrator
-                    .broadcast_tx
-                    .send(crate::manager::DaemonBroadcast::ConversationFailoverUpdated(updated));
-            }
-            return (snapshots, true);
         }
         orbit_protocol::canonicalize_provider_quotas(&mut snapshots);
         let mut slots_updated = self.account_slots.update_cached_quotas(&snapshots).await;
-        if force_spares {
-            slots_updated |= self.account_slots.refresh_detected_accounts(true).await;
+        if force_spares || any_slot_freshly_probed {
+            slots_updated |= self
+                .account_slots
+                .refresh_detected_accounts(force_spares)
+                .await;
         }
-        if force_spares || slots_updated {
+        if force_spares || any_slot_freshly_probed || slots_updated {
             let _ = self
                 .orchestrator
                 .broadcast_tx
@@ -1277,7 +1292,7 @@ impl DaemonRuntime {
                 .broadcast_tx
                 .send(crate::manager::DaemonBroadcast::ConversationFailoverUpdated(updated));
         }
-        (snapshots, freshly_probed)
+        (snapshots, freshly_probed || any_slot_freshly_probed)
     }
 
     /// Invalidate caches, refresh detected default CLI logins, and propagate a host-wide default
@@ -1307,6 +1322,7 @@ impl DaemonRuntime {
                         *prov,
                         Some(orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID.to_string()),
                         orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID,
+                        orbit_protocol::AccountSwitchMigrationScope::All,
                     )
                     .await;
             }
@@ -1369,12 +1385,30 @@ impl DaemonRuntime {
         (snapshots, freshly_probed)
     }
 
-    pub async fn build_task_routing_snapshot(&self, request_id: Uuid) -> WireMessage {
-        let policy = self.task_router.get_policy().await;
-        let readiness =
+    async fn probe_enriched_provider_readiness(
+        &self,
+    ) -> Vec<orbit_providers::ProviderReadinessInfo> {
+        let mut readiness =
             tokio::task::spawn_blocking(orbit_providers::probe_local_provider_readiness)
                 .await
                 .unwrap_or_default();
+        let ready_isolated = self.account_slots.ready_isolated_providers().await;
+        if !ready_isolated.is_empty() {
+            for info in &mut readiness {
+                if info.installed
+                    && info.auth_status != orbit_providers::ProviderAuthStatus::Authenticated
+                    && ready_isolated.contains(&info.kind)
+                {
+                    info.auth_status = orbit_providers::ProviderAuthStatus::Authenticated;
+                }
+            }
+        }
+        readiness
+    }
+
+    pub async fn build_task_routing_snapshot(&self, request_id: Uuid) -> WireMessage {
+        let policy = self.task_router.get_policy().await;
+        let readiness = self.probe_enriched_provider_readiness().await;
         let catalogs = self
             .provider_catalogs
             .read()
@@ -1501,10 +1535,7 @@ impl DaemonRuntime {
         parent_model: Option<&str>,
         parent_slot_id: Option<&str>,
     ) -> orbit_protocol::TaskRouteDecision {
-        let readiness =
-            tokio::task::spawn_blocking(orbit_providers::probe_local_provider_readiness)
-                .await
-                .unwrap_or_default();
+        let readiness = self.probe_enriched_provider_readiness().await;
         let catalogs = self
             .provider_catalogs
             .read()

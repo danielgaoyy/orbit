@@ -820,6 +820,7 @@ export function createDefaultInitialState(
       ),
       ...(initialPrefs.draftModels ?? {}),
     },
+    draftAccountSlots: {},
     draftEffort: initialPrefs.draftEffort ?? "medium",
     draftFastMode: initialPrefs.draftFastMode ?? false,
     draftMode:

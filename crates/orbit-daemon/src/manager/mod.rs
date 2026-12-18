@@ -1855,6 +1855,29 @@ impl AgentOrchestrator {
         out
     }
 
+    /// Snapshot `(provider, account_slot_id)` keys across all currently live shims so active
+    /// non-default account slots refresh quota on the normal polling interval rather than waiting
+    /// for `spare_probe_interval_secs`.
+    pub async fn live_provider_account_slots(
+        &self,
+    ) -> std::collections::HashSet<(ProviderKind, String)> {
+        let live_map = self.live_account_slot_map().await;
+        if live_map.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        self.try_store(move |s| {
+            let mut out = std::collections::HashSet::new();
+            for (aid, slot_id) in live_map {
+                if let Ok(Some(ag)) = s.get_agent(&aid) {
+                    out.insert((ag.provider, slot_id));
+                }
+            }
+            Ok::<_, anyhow::Error>(out)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Release an idle resumable provider runtime without archiving or altering `last_activity_at`/`attention`.
     /// Preserves settled terminal task outcomes (`Idle` -> Finished, `Error` -> Failed) so hibernating an
     /// idle process to save memory NEVER degrades a finished subagent into `Closed` (`Stopped`).

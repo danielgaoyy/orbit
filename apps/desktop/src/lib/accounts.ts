@@ -1,3 +1,4 @@
+import { resolvePoolAwareQuotaSelection } from "./composer-footer-prefs.ts";
 import type {
   AccountSlotAuthState,
   AgentCardView,
@@ -21,7 +22,29 @@ export function isMultiAccountProvider(provider: ProviderKind | null | undefined
   return Boolean(provider && MULTI_ACCOUNT_PROVIDERS.includes(provider));
 }
 
+const AUTO_GENERATED_SLOT_LABEL_RE =
+  /^(?:(?:antigravity|codex|claude\s+code|claude|pi|acp)\s+(?:\(default\)|#\d+)|account\s+\d+|slot_\d+)$/i;
+
+/**
+ * Return `true` when the user assigned a custom display alias to `slot` distinct from its email
+ * and Orbit's auto-generated default labels (e.g. `"Antigravity #1"` / `"Antigravity (Default)"`).
+ */
+export function hasCustomAccountAlias(
+  slot: Pick<ProviderAccountSlot, "slot_id" | "label" | "account_email">,
+): boolean {
+  const label = slot.label.trim();
+  if (!label) return false;
+  const email = slot.account_email?.trim();
+  if (email && label.toLowerCase() === email.toLowerCase()) return false;
+  if (label.toLowerCase() === slot.slot_id.toLowerCase()) return false;
+  if (AUTO_GENERATED_SLOT_LABEL_RE.test(label)) return false;
+  return true;
+}
+
 export function formatAccountDisplayName(slot: ProviderAccountSlot, defaultLabel: string): string {
+  if (hasCustomAccountAlias(slot)) {
+    return slot.label.trim();
+  }
   const email = slot.account_email?.trim();
   if (email) return email;
   const label = slot.label.trim();
@@ -59,34 +82,40 @@ export function findQuotaSnapshotForSlot(
   return null;
 }
 
+export interface SlotQuotaQueryOptions {
+  model?: string | null;
+  preferWeekly?: boolean;
+}
+
+function computePoolAwareRemainingPercent(
+  snap: ProviderQuotaSnapshot,
+  options?: SlotQuotaQueryOptions,
+): number | null {
+  if (snap.error || snap.windows.length === 0) return null;
+  return resolvePoolAwareQuotaSelection(
+    snap.windows,
+    { provider: snap.provider, model: options?.model ?? null },
+    Boolean(options?.preferWeekly),
+  ).remainingPercent;
+}
+
 export function getSlotRemainingPercent(
   slot: Pick<ProviderAccountSlot, "provider" | "slot_id" | "is_system_default">,
   quotas: readonly ProviderQuotaSnapshot[],
+  options?: SlotQuotaQueryOptions,
 ): number | null {
   const snap = findQuotaSnapshotForSlot(slot, quotas);
-  if (!snap || snap.error || snap.windows.length === 0) return null;
-  let minRem: number | null = null;
-  for (const w of snap.windows) {
-    if (w.unknown || !Number.isFinite(w.used_percent)) continue;
-    const rem = Math.max(0, Math.min(100, 100 - w.used_percent));
-    minRem = minRem === null ? rem : Math.min(minRem, rem);
-  }
-  return minRem !== null ? Math.round(minRem) : null;
+  if (!snap) return null;
+  return computePoolAwareRemainingPercent(snap, options);
 }
 
 export function getSlotUsedPercent(
   slot: Pick<ProviderAccountSlot, "provider" | "slot_id" | "is_system_default">,
   quotas: readonly ProviderQuotaSnapshot[],
+  options?: SlotQuotaQueryOptions,
 ): number | null {
-  const snap = findQuotaSnapshotForSlot(slot, quotas);
-  if (!snap || snap.error || snap.windows.length === 0) return null;
-  let maxUsed: number | null = null;
-  for (const w of snap.windows) {
-    if (w.unknown || !Number.isFinite(w.used_percent)) continue;
-    const used = Math.max(0, Math.min(100, w.used_percent));
-    maxUsed = maxUsed === null ? used : Math.max(maxUsed, used);
-  }
-  return maxUsed !== null ? Math.round(maxUsed) : null;
+  const rem = getSlotRemainingPercent(slot, quotas, options);
+  return rem !== null ? Math.round(100 - rem) : null;
 }
 
 export function getSlotResetAt(
@@ -272,14 +301,33 @@ export function isSlotExhausted(
   slot: ProviderAccountSlot,
   quotas: readonly ProviderQuotaSnapshot[],
   nowMs = Date.now(),
+  options?: { model?: string | null },
 ): boolean {
-  if (slot.auth_state === "exhausted") return true;
+  const remaining = getSlotRemainingPercent(slot, quotas, {
+    model: options?.model,
+    preferWeekly: false,
+  });
+  if (remaining !== null && remaining <= 0) {
+    return true;
+  }
   if (slot.cooldown_until) {
     const ts = Date.parse(slot.cooldown_until);
     if (!Number.isNaN(ts) && ts > nowMs) return true;
   }
-  const used = getSlotUsedPercent(slot, quotas);
-  return used !== null && used >= 100;
+  if (slot.auth_state === "exhausted") {
+    const isMultiPoolProvider =
+      slot.provider === "antigravity" || slot.provider === "claude_code";
+    if (
+      isMultiPoolProvider &&
+      Boolean(options?.model?.trim()) &&
+      remaining !== null &&
+      remaining > 0
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 export function authStateI18nKey(state: AccountSlotAuthState):

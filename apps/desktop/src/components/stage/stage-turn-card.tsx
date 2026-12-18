@@ -53,6 +53,7 @@ import {
   isHiddenWakeupLabel,
   isLiveCompactionSegment,
   isWaitingWakeupLabel,
+  parseAccountSwitchNotice,
   parseArtifactRefsFromMessage,
   parseArtifactRefsFromTurnTools,
 } from "./stage-helpers";
@@ -63,6 +64,7 @@ import {
   UserPromptBubble,
 } from "./stage-prompt-controls";
 import {
+  AccountSwitchMilestoneRow,
   CompactingStatusRow,
   CompactionMilestoneRow,
   DelegationMilestoneRow,
@@ -205,6 +207,11 @@ const StageNoticeSegment = memo(function StageNoticeSegment({
         </div>
       </ContextBanner>
     );
+  }
+
+  const accountSwitch = !retry ? parseAccountSwitchNotice(item.message) : null;
+  if (accountSwitch) {
+    return <AccountSwitchMilestoneRow parsed={accountSwitch} />;
   }
 
   return (

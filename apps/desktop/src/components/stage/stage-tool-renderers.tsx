@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
 import { DiffStat } from "@/components/ui/diff-stat";
+import { MiddleTruncatedPath } from "@/components/ui/middle-truncated-path";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   TraceCollapsible,
@@ -33,6 +34,7 @@ import {
 } from "@/components/ui/trace";
 import { useLiveSecondClock } from "@/lib/live-clock";
 import { makePrefetchTriggerProps } from "@/lib/file-prefetch";
+import { isFilePathStepKind } from "@/lib/middle-truncate-path";
 import {
   type DiffLineView,
   type TimelineItemView,
@@ -714,15 +716,38 @@ export const StepItemRow = memo(function StepItemRow({
     : t(canOpenFileInDiff ? "stage.openTargetDiff" : "stage.openTargetInPanel", { target: displayTarget });
   const hasExternalTarget = Boolean(displayTarget && openTarget);
   const hasInlineTarget = Boolean(displayTarget && !openTarget);
+  const isFilePathTarget = Boolean(
+    displayTarget && !resolvedSubagentMatch && isFilePathStepKind(desc.kind),
+  );
+  const hasInlineFileTarget = hasInlineTarget && isFilePathTarget;
   const line = (
     <TraceLine
       status={isError ? "error" : desc.isRunning ? "running" : undefined}
       className={hasExternalTarget ? "shrink-0" : undefined}
     >
       <TraceIcon>{isError ? <AlertTriangle /> : <IconComp />}</TraceIcon>
-      <TraceTitle className={!hasInlineTarget ? "shrink-0" : undefined}>
-        {desc.verb}
-        {hasInlineTarget && <> <span className="font-mono">{displayTarget}</span></>}
+      <TraceTitle
+        truncate={!hasInlineFileTarget}
+        title={hasInlineFileTarget ? displayTarget : undefined}
+        className={
+          hasInlineFileTarget
+            ? "inline-flex min-w-0 items-baseline gap-1.5"
+            : !hasInlineTarget
+              ? "shrink-0"
+              : undefined
+        }
+      >
+        {hasInlineFileTarget ? (
+          <>
+            <span className="shrink-0 whitespace-nowrap">{desc.verb}</span>
+            <MiddleTruncatedPath path={displayTarget} className="min-w-0 font-mono" />
+          </>
+        ) : (
+          <>
+            {desc.verb}
+            {hasInlineTarget && <> <span className="font-mono">{displayTarget}</span></>}
+          </>
+        )}
       </TraceTitle>
       {desc.secondaryMeta && !canOpenFileDirect && (
         <TraceDescription className="min-w-0 shrink truncate">{desc.secondaryMeta}</TraceDescription>
@@ -774,12 +799,15 @@ export const StepItemRow = memo(function StepItemRow({
           {...(!resolvedSubagentMatch ? prefetchProps : {})}
           onClick={openTarget}
           className={cn(
-            "min-w-0 cursor-pointer truncate rounded-sm text-left text-[13px] leading-[18px] hover:underline",
+            "min-w-0 cursor-pointer rounded-sm text-left text-[13px] leading-[18px]",
+            isFilePathTarget
+              ? "group/path-btn inline-flex max-w-full items-baseline"
+              : "truncate hover:underline",
             resolvedSubagentMatch ? "font-medium" : "font-mono",
             desc.isRunning ? "shimmer" : "text-ink-secondary hover:text-ink-primary",
           )}
         >
-          {displayTarget}
+          {isFilePathTarget ? <MiddleTruncatedPath path={displayTarget} /> : displayTarget}
         </button>
       )}
       {canOpenFileDirect && desc.secondaryMeta && (

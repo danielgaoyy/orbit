@@ -1674,3 +1674,127 @@ async fn test_07_conflict_radar_self_resolution_and_auto_clear_e2e() {
     drop_core(client_b).await;
     drop(rt);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_local_new_conversation_never_auto_clusters_into_curated_worktree() {
+    ensure_mock_claude_installed();
+    let home = new_temp_dir("ac_no_wt_home");
+    let repo = new_temp_dir("ac_no_wt_repo");
+    init_git_repo_on_branch(&repo, "main");
+    let repo_str = repo.to_string_lossy().to_string();
+
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "ac_no_wt_client.db").await;
+
+    // 1. Create an isolated Worktree conversation that edits a file and becomes a curated workspace.
+    let mut wt_req = app_create_agent_req(
+        &host_id,
+        &repo_str,
+        ProviderKind::ClaudeCode,
+        SessionMode::AcceptEdits,
+        "[MOCK:EDIT_FILE] FILE=crates/orbit-client-core/src/app_core.rs Refactor worktree sync in app_core.rs",
+    );
+    wt_req.handle = Some("wt-seed".into());
+    wt_req.worktree_branch = Some("feat/wt-isolated");
+    core.create_agent_with_profile(wt_req, None);
+
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            let Ok(agents) = rt.store.list_agents_filtered(None, false, false, None) else {
+                return false;
+            };
+            let Some(seed) = agents
+                .iter()
+                .find(|a| a.handle.as_deref() == Some("wt-seed"))
+            else {
+                return false;
+            };
+            rt.store
+                .list_workspace_events(&seed.workspace_id, 20)
+                .ok()
+                .is_some_and(|evs| evs.iter().any(|e| e.kind == WorkspaceEventKind::FileEdited))
+        },
+        "wt-seed must finish editing in worktree",
+    )
+    .await;
+
+    let wt_ws_id = rt
+        .store
+        .list_agents_filtered(None, false, false, None)
+        .expect("agents")
+        .into_iter()
+        .find(|a| a.handle.as_deref() == Some("wt-seed"))
+        .expect("wt-seed")
+        .workspace_id;
+    let wt_ws = rt
+        .store
+        .get_workspace(&wt_ws_id)
+        .expect("get wt ws")
+        .expect("wt ws exists");
+    assert!(wt_ws.is_worktree, "seed workspace must be a worktree");
+    rt.orchestrator
+        .update_workspace_goal(
+            &wt_ws_id,
+            Some("Worktree Sync Feature".into()),
+            Some("Refactor worktree sync in app_core.rs".into()),
+        )
+        .expect("curate wt ws");
+
+    // 2. Create a LOCAL conversation (`worktree_branch = None`, `auto_cluster = Some(true)`) that
+    //    strongly overlaps the curated Worktree workspace's handle, title, and edited file.
+    let mut local_req = app_create_agent_req(
+        &host_id,
+        &repo_str,
+        ProviderKind::ClaudeCode,
+        SessionMode::AcceptEdits,
+        "Coordinate with @wt-seed on Worktree Sync Feature in crates/orbit-client-core/src/app_core.rs",
+    );
+    local_req.handle = Some("local-explicit".into());
+    local_req.auto_cluster = Some(true);
+    core.create_agent_with_profile(local_req, None);
+
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            rt.store
+                .list_agents_filtered(None, false, false, None)
+                .ok()
+                .is_some_and(|list| {
+                    list.iter()
+                        .any(|a| a.handle.as_deref() == Some("local-explicit"))
+                })
+        },
+        "local-explicit agent must be created",
+    )
+    .await;
+
+    let local_agent = rt
+        .store
+        .list_agents_filtered(None, false, false, None)
+        .expect("agents")
+        .into_iter()
+        .find(|a| a.handle.as_deref() == Some("local-explicit"))
+        .expect("local-explicit exists");
+    let local_ws = rt
+        .store
+        .get_workspace(&local_agent.workspace_id)
+        .expect("get local ws")
+        .expect("local ws exists");
+
+    assert_ne!(
+        local_agent.workspace_id, wt_ws_id,
+        "local conversation must NOT be auto-clustered into curated worktree workspace"
+    );
+    assert!(
+        !local_ws.is_worktree,
+        "local conversation must stay in a local non-worktree workspace"
+    );
+    assert_eq!(
+        orbit_daemon::workspace_cluster::normalize_root_path(&local_agent.cwd),
+        orbit_daemon::workspace_cluster::normalize_root_path(&repo_str),
+        "local conversation cwd must remain in the main checkout, not a worktree path"
+    );
+
+    drop_core(core).await;
+    drop(rt);
+}

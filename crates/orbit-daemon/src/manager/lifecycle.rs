@@ -4822,7 +4822,12 @@ impl AgentOrchestrator {
             let runs_on_deleted = is_live_now
                 && (started_now.as_deref() == Some(deleted)
                     || (started_now.is_none() && fresh_slot.as_deref() == Some(deleted)));
-            if runs_on_deleted {
+            let assigned_to_deleted = fresh_slot.as_deref() == Some(deleted);
+            if runs_on_deleted || assigned_to_deleted {
+                // Always fence off in-flight background startups (e.g. `fork_agent` eager native
+                // fork or `create_agent` initial boot) and stop any live driver bound to the
+                // deleted slot, so no background task can finish inserting a live shim on the
+                // deleted slot after deletion returns.
                 let _ = self.stop_and_wait_driver(&ag.agent_id).await;
                 self.slots.with_existing_state_mut(&ag.agent_id, |st| {
                     st.started_account_slot_id = None;
@@ -4830,8 +4835,6 @@ impl AgentOrchestrator {
                         st.pending_account_slot_switch = None;
                     }
                 });
-            }
-            if runs_on_deleted || fresh_slot.as_deref() == Some(deleted) {
                 let aid_upd = ag.agent_id.clone();
                 let deleted_one = deleted.to_string();
                 let fallback_one = fallback_slot_id.clone();
@@ -4842,7 +4845,7 @@ impl AgentOrchestrator {
                             &deleted_one,
                             fallback_one.as_deref(),
                             runs_on_deleted,
-                            runs_on_deleted,
+                            true,
                         )
                     })
                     .await
@@ -4868,6 +4871,13 @@ impl AgentOrchestrator {
             .await
         {
             for updated in updated_agents {
+                let _ = self.stop_and_wait_driver(&updated.agent_id).await;
+                self.slots.with_existing_state_mut(&updated.agent_id, |st| {
+                    st.started_account_slot_id = None;
+                    if st.pending_account_slot_switch.as_deref() == Some(deleted) {
+                        st.pending_account_slot_switch = None;
+                    }
+                });
                 let _ = self
                     .broadcast_tx
                     .send(DaemonBroadcast::AgentUpdated(updated));

@@ -42,6 +42,25 @@ async fn create_codex_agent(
         .expect("create_agent")
 }
 
+/// Returns `true` only once the agent's initial prompt turn has produced an `AssistantMessage`
+/// and settled back to `AgentStatus::Idle` (preventing false positives during the initial
+/// pre-dispatch `Idle` window right after `CreateAgent`).
+fn is_initial_turn_settled_idle(store: &orbit_store::OrbitStore, agent_id: &str) -> bool {
+    let Some(ag) = store.get_agent(agent_id).ok().flatten() else {
+        return false;
+    };
+    if !matches!(ag.status, AgentStatus::Idle) {
+        return false;
+    }
+    store
+        .fetch_timeline_since(agent_id, 0, 50)
+        .ok()
+        .is_some_and(|(evs, _)| {
+            evs.iter()
+                .any(|e| matches!(e.payload, TimelinePayload::AssistantMessage { .. }))
+        })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_task_routing_over_websocket() {
     ensure_mock_codex_installed();
@@ -236,10 +255,8 @@ async fn e2e_three_account_slots_monotonic_switch_preserves_siblings_and_reconci
     let sibling = create_codex_agent(&client, &cwd_str, "hello sibling on slot_1", "slot_1").await;
 
     let both_idle = wait_until_sync(Duration::from_secs(20), || {
-        let p = runtime.store.get_agent(&primary.agent_id).ok().flatten();
-        let s = runtime.store.get_agent(&sibling.agent_id).ok().flatten();
-        matches!(p.map(|a| a.status), Some(AgentStatus::Idle))
-            && matches!(s.map(|a| a.status), Some(AgentStatus::Idle))
+        is_initial_turn_settled_idle(&runtime.store, &primary.agent_id)
+            && is_initial_turn_settled_idle(&runtime.store, &sibling.agent_id)
     })
     .await;
     assert!(
@@ -377,12 +394,7 @@ async fn e2e_assistant_quota_banner_zero_spares_triggers_failover_and_default_re
         .expect("create default-slot agent");
 
     let settled_idle = wait_until_sync(Duration::from_secs(20), || {
-        runtime
-            .store
-            .get_agent(&agent.agent_id)
-            .ok()
-            .flatten()
-            .is_some_and(|a| matches!(a.status, AgentStatus::Idle))
+        is_initial_turn_settled_idle(&runtime.store, &agent.agent_id)
     })
     .await;
     assert!(settled_idle, "default-slot agent must settle Idle");
@@ -725,14 +737,7 @@ async fn e2e_global_set_default_account_slot_propagates_to_blocked_idle_running_
                 &running_agent,
             ]
             .iter()
-            .all(|ag| {
-                runtime
-                    .store
-                    .get_agent(&ag.agent_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|a| matches!(a.status, AgentStatus::Idle))
-            })
+            .all(|ag| is_initial_turn_settled_idle(&runtime.store, &ag.agent_id))
         })
         .await,
         "all 5 agents must settle Idle before test scenario"
@@ -1176,12 +1181,7 @@ async fn e2e_scoped_default_switch_rename_fork_and_delete_slot_cleanup() {
     let pinned_s1 = create_codex_agent(&client, &cwd_str, "run on slot_1", "slot_1").await;
     assert!(
         wait_until_sync(Duration::from_secs(20), || {
-            runtime
-                .store
-                .get_agent(&pinned_s1.agent_id)
-                .ok()
-                .flatten()
-                .is_some_and(|a| matches!(a.status, AgentStatus::Idle) && a.latest_seq >= 2)
+            is_initial_turn_settled_idle(&runtime.store, &pinned_s1.agent_id)
         })
         .await,
         "pinned_s1 should finish initial turn"
@@ -1234,16 +1234,15 @@ async fn e2e_scoped_default_switch_rename_fork_and_delete_slot_cleanup() {
         .expect("create unpinned agent");
     assert!(
         wait_until_sync(Duration::from_secs(20), || {
-            runtime
-                .store
-                .get_agent(&unpinned_s2.agent_id)
-                .ok()
-                .flatten()
-                .is_some_and(|a| {
-                    matches!(a.status, AgentStatus::Idle)
-                        && a.account_slot_id() == Some("slot_2")
-                        && !a.is_account_slot_pinned()
-                })
+            is_initial_turn_settled_idle(&runtime.store, &unpinned_s2.agent_id)
+                && runtime
+                    .store
+                    .get_agent(&unpinned_s2.agent_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| {
+                        a.account_slot_id() == Some("slot_2") && !a.is_account_slot_pinned()
+                    })
         })
         .await,
         "unpinned_s2 should boot on default slot_2 and remain unpinned"

@@ -2205,6 +2205,7 @@ impl OrbitAppCore {
                                     slot,
                                     Some(tid.as_str()),
                                     &pending_raw,
+                                    false,
                                     || resync_bytes.clone(),
                                 );
                             }

@@ -32,7 +32,7 @@
 
 ## Orbit 是什么？
 
-Orbit **不**把你绑定在单一模型厂商，也不只是给本地终端套一层壳。它以单个静态 Rust 二进制运行在你自己的每一台机器上（Mac、Linux 构建机、云端 GPU），把你已有的 AI 编程 CLI 统一收敛到**唯一常驻的 Personal Agent** 与**五端原生客户端**之下。
+Orbit **不**把你绑定在单一模型厂商，也不只是给本地终端套一层壳。它以单个静态 Rust 二进制运行在你自己的每一台机器上（Mac、Linux 构建机、云端 GPU），把你已有的 AI 编程 CLI 统一收敛到**唯一常驻的 Personal Agent** 与**四端原生客户端**之下。
 
 | | 单机 CLI / `tmux` | 云端 SaaS Agent | **Orbit** |
 | --- | --- | --- | --- |
@@ -40,7 +40,7 @@ Orbit **不**把你绑定在单一模型厂商，也不只是给本地终端套�
 | **引擎锁定** | 单一厂商 CLI | 单一封闭平台 | **Claude Code、Codex、Antigravity、Pi 与 34+ ACP** |
 | **会话韧性** | 重启或 SSH 断线即丢失 | 托管在云端 | **独立 `orbit shim` 托管，Daemon 热升级不中断** |
 | **隐私与网络** | 手工 SSH / 端口转发 | 代码上传第三方 | **默认回环 + `Noise_NKpsk0` E2EE + 自托管盲中继** |
-| **移动与 IM 协同** | 无 | 私有网页端 | **原生桌面、Web PWA、iOS、Android、HarmonyOS 与 IM 卡片** |
+| **移动与 IM 协同** | 无 | 私有网页端 | **原生桌面、iOS、Android、HarmonyOS 与 IM 卡片** |
 
 ---
 
@@ -85,7 +85,7 @@ orbit daemon up     # 启动持久化本地回环守护进程（127.0.0.1:6868�
 orbit pair          # 输出 orbit://pair/... 配对码与终端二维码
 ```
 
-打开 **Orbit Desktop**（自动发现 `127.0.0.1:6868`），或用 **iOS**、**Android**、**HarmonyOS**、**Web WASM PWA** 扫码即可配对。
+打开 **Orbit Desktop**（自动发现 `127.0.0.1:6868`），或用 **iOS**、**Android**、**HarmonyOS** 扫码即可配对。
 
 ### 3. 日常高频用法与可选离网中继
 
@@ -113,7 +113,7 @@ orbit login --mesh
 
 ```mermaid
 flowchart TB
-  Human["你 · 桌面端 · Web PWA · iOS / Android / HarmonyOS · 飞书 / Slack / Discord"]
+  Human["你 · 桌面端 · iOS / Android / HarmonyOS · 飞书 / Slack / Discord"]
   PA["Personal Agent（全局总控）\n跨机舰队上下文 · 条件定时器 · 三级 Guardian 审批"]
   E2EE["Noise_NKpsk0_25519_ChaChaPoly_SHA256\nHappy-Eyeballs 局域网/Tailscale/SSH 直连 或 <6 MB 盲中继"]
 
@@ -139,7 +139,6 @@ flowchart TB
 | 平台 | 支持基线 | 技术栈与桥接方式 | 目录 |
 | --- | --- | --- | --- |
 | **Desktop** | macOS（Apple Silicon）、Linux（`x64`/`arm64`）、Windows（`x64`/`arm64`） | Tauri v2 + React 19 + Base UI + CodeMirror 6 + xterm.js WebGL | [`apps/desktop`](apps/desktop) |
-| **Web PWA** | 主流桌面与移动浏览器 | React 19 + `orbit-client-wasm`（浏览器内 `Noise_NKpsk0` E2EE） | [`apps/web`](apps/web) |
 | **iOS** | iOS `16.4+` | Swift + SwiftUI + Live Activity · Mozilla UniFFI | [`apps/ios`](apps/ios) |
 | **Android** | Android 10+（`API 29–36`） | Kotlin 2.1 + Jetpack Compose Material 3 · Mozilla UniFFI | [`apps/android`](apps/android) |
 | **HarmonyOS** | HarmonyOS `7.0+`（`API 26`） | Stage 模型 + ArkTS + ArkUI V2 · `ohos-rs` N-API | [`apps/harmony`](apps/harmony) |
@@ -149,10 +148,10 @@ flowchart TB
 
 ## 从源码构建
 
-需要 Rust 稳定版（Edition 2024）与 Node.js 22+（Desktop / Web / Docs）。移动端 SDK 依赖见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+需要 Rust 稳定版（Edition 2024）与 Node.js 22+（Desktop / Docs）。移动端 SDK 依赖见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 <details>
-<summary>展开查看 Rust Workspace、Desktop、Web PWA、文档站与移动端构建命令</summary>
+<summary>展开查看 Rust Workspace、Desktop、文档站与移动端构建命令</summary>
 
 ```bash
 # Rust Workspace（格式化、严格 Clippy 与全量单测）
@@ -164,10 +163,6 @@ TMPDIR=/tmp cargo test --workspace -- --test-threads=4
 cd apps/desktop && npm ci && npm test
 npm run tauri dev      # 本地开发（自动发现 127.0.0.1:6868）
 npm run tauri build    # 打包原生安装器（.dmg / .deb / .msi / .exe）
-
-# Web WASM PWA
-rustup target add wasm32-unknown-unknown
-(cd apps/web && npm ci && npm run build)
 
 # 双语官网与文档中心（Astro Starlight + Pagefind）
 (cd apps/docs && npm ci && npm run dev)

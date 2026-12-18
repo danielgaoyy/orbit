@@ -66,12 +66,23 @@ pub(super) const MAX_TERMINAL_BINARY_QUEUE_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const MAX_PENDING_SLOT_FRAMES: usize = 64;
 pub(super) const TERMINAL_RESYNC_RESET_SEQ: &[u8] = b"\x1b[0m\x1b[2J\x1b[H";
 
+/// A drained chunk from [`TerminalBinaryReceiver`] carrying raw PTY bytes alongside an explicit
+/// resync flag. When `is_resync` is `true` (queue overflow or daemon reconnect snapshot), native
+/// terminal surfaces (e.g., `libghostty`) should emit a full terminal reset (`ESC c`) before
+/// feeding `bytes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalBinaryChunk {
+    pub bytes: Vec<u8>,
+    pub is_resync: bool,
+}
+
 #[derive(Default)]
 pub(super) struct TerminalBinaryQueueState {
     /// Whole atomic chunks queued for delivery (never sliced mid-UTF-8 / mid-ANSI on overflow).
     pub(super) chunks: VecDeque<Vec<u8>>,
     pub(super) pending_bytes: usize,
     pub(super) overflowed: bool,
+    pub(super) resync_pending: bool,
     pub(super) closed: bool,
 }
 
@@ -108,6 +119,7 @@ impl TerminalBinaryQueue {
                 chunks,
                 pending_bytes,
                 overflowed,
+                resync_pending: overflowed,
                 closed: false,
             }),
             notify: tokio::sync::Notify::new(),
@@ -115,9 +127,19 @@ impl TerminalBinaryQueue {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn push_with_resync(
         &self,
         data: &[u8],
+        make_resync: impl FnOnce() -> Vec<u8>,
+    ) -> bool {
+        self.push_frame(data, false, make_resync)
+    }
+
+    pub(super) fn push_frame(
+        &self,
+        data: &[u8],
+        is_snapshot: bool,
         make_resync: impl FnOnce() -> Vec<u8>,
     ) -> bool {
         if data.is_empty() {
@@ -129,8 +151,27 @@ impl TerminalBinaryQueue {
         if guard.closed {
             return false;
         }
-        if guard.pending_bytes.saturating_add(data.len()) > self.max_bytes {
+        if is_snapshot {
+            // A full reconnect snapshot supersedes any earlier buffered output; discard stale
+            // chunks and flag `resync_pending` so surfaces reset cleanly before applying it.
+            guard.chunks.clear();
+            guard.pending_bytes = 0;
+            guard.resync_pending = true;
+            if data.len() <= self.max_bytes {
+                guard.pending_bytes = data.len();
+                guard.chunks.push_back(data.to_vec());
+            } else {
+                guard.overflowed = true;
+                let mut resync = make_resync();
+                if resync.is_empty() || resync.len() > self.max_bytes {
+                    resync = TERMINAL_RESYNC_RESET_SEQ.to_vec();
+                }
+                guard.pending_bytes = resync.len();
+                guard.chunks.push_back(resync);
+            }
+        } else if guard.pending_bytes.saturating_add(data.len()) > self.max_bytes {
             guard.overflowed = true;
+            guard.resync_pending = true;
             guard.chunks.clear();
             guard.pending_bytes = 0;
 
@@ -171,11 +212,13 @@ impl TerminalBinaryQueue {
         self.notify.notify_waiters();
     }
 
-    pub(super) fn drain_locked(guard: &mut TerminalBinaryQueueState) -> Option<Vec<u8>> {
+    pub(super) fn drain_chunk_locked(
+        guard: &mut TerminalBinaryQueueState,
+    ) -> Option<TerminalBinaryChunk> {
         if guard.chunks.is_empty() {
             return None;
         }
-        let out = if guard.chunks.len() == 1 {
+        let bytes = if guard.chunks.len() == 1 {
             guard.chunks.pop_front().unwrap_or_default()
         } else {
             let mut merged = Vec::with_capacity(guard.pending_bytes);
@@ -184,16 +227,22 @@ impl TerminalBinaryQueue {
             }
             merged
         };
+        let is_resync = guard.resync_pending || guard.overflowed;
         guard.pending_bytes = 0;
         guard.overflowed = false;
-        Some(out)
+        guard.resync_pending = false;
+        Some(TerminalBinaryChunk { bytes, is_resync })
     }
 
     pub(super) fn take_pending(&self) -> Option<Vec<u8>> {
+        self.take_pending_chunk().map(|c| c.bytes)
+    }
+
+    pub(super) fn take_pending_chunk(&self) -> Option<TerminalBinaryChunk> {
         let Ok(mut guard) = self.state.lock() else {
             return None;
         };
-        Self::drain_locked(&mut guard)
+        Self::drain_chunk_locked(&mut guard)
     }
 }
 
@@ -272,16 +321,37 @@ impl TerminalBinaryReceiver {
         self.queue.take_pending()
     }
 
+    /// Non-blocking drain of currently buffered raw bytes along with resync metadata.
+    pub fn try_recv_chunk(&self) -> Option<TerminalBinaryChunk> {
+        self.queue.take_pending_chunk()
+    }
+
+    /// Close this receiver immediately and wake any blocked `recv` / `recv_chunk` waiter.
+    pub fn close(&self) {
+        self.queue.close();
+    }
+
+    /// Returns `true` once closed or unsubscribed.
+    pub fn is_closed(&self) -> bool {
+        self.queue.is_closed()
+    }
+
     /// Await the next raw PTY byte chunk. Returns `None` once unsubscribed or terminal is closed.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.recv_chunk().await.map(|c| c.bytes)
+    }
+
+    /// Await the next raw PTY byte chunk with explicit resync metadata (`is_resync = true` on
+    /// queue overflow or daemon reconnect snapshot). Returns `None` once closed.
+    pub async fn recv_chunk(&mut self) -> Option<TerminalBinaryChunk> {
         loop {
             let notified = self.queue.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
             if let Ok(mut guard) = self.queue.state.lock() {
-                if let Some(bytes) = TerminalBinaryQueue::drain_locked(&mut guard) {
-                    return Some(bytes);
+                if let Some(chunk) = TerminalBinaryQueue::drain_chunk_locked(&mut guard) {
+                    return Some(chunk);
                 }
                 if guard.closed {
                     return None;

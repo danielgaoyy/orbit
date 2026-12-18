@@ -103,10 +103,6 @@ describe("P0-3: ConfirmDialog destructive default focus & migrations", () => {
       resolve(DESKTOP_SRC, "components/sidebar/fleet-sidebar.tsx"),
       "utf8",
     );
-    const wasmBackendSrc = readFileSync(
-      resolve(DESKTOP_SRC, "lib/wasm-web-backend.ts"),
-      "utf8",
-    );
     const archivedSectionSrc = readFileSync(
       resolve(DESKTOP_SRC, "components/settings/archived-section.tsx"),
       "utf8",
@@ -137,10 +133,6 @@ describe("P0-3: ConfirmDialog destructive default focus & migrations", () => {
     assert.match(fleetSidebarSrc, /LazyWorkspaceConfirmDialog/);
     assert.match(fleetSidebarSrc, /workspaceConfirmTarget\s*&&\s*\(\s*<LazyWorkspaceConfirmDialog\b/);
     assert.match(fleetSidebarSrc, /onRequestConfirm=\{setWorkspaceConfirmTarget\}/);
-
-    // Web PWA parity: archive_workspace_v2 maps to wire op archive_workspace.
-    assert.match(wasmBackendSrc, /case "archive_workspace_v2":/);
-    assert.match(wasmBackendSrc, /cmd === "archive_workspace_v2"\s*\?\s*"archive_workspace"/);
 
     // ArchivedSection Empty Archive uses ConfirmDialog tone="danger" without autoFocus on destructive button
     assert.match(archivedSectionSrc, /<ConfirmDialog\b[\s\S]*?tone="danger"/);

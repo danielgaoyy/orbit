@@ -11,13 +11,13 @@ This document describes Orbit's local verification suite, end-to-end regression 
 ### Pull Request & Push CI (`ci.yml`)
 
 1. **`detect-changes` (`scripts/ci-detect-changes.py`) & Concurrency**:
-   - Classifies changed paths into `docs_only`, `version_bump_only`, `release_bump_push`, `rust_core`, `desktop`, `tauri_rust`, `windows_rust`, `windows_frontend`, `ios`, `android`, `bindings_sync`, and `web_wasm`.
+   - Classifies changed paths into `docs_only`, `version_bump_only`, `release_bump_push`, `rust_core`, `desktop`, `tauri_rust`, `windows_rust`, `windows_frontend`, `ios`, `android`, and `bindings_sync`.
    - Edits to Windows/release-coupled files (`.github/workflows/release.yml`, `apps/desktop/src-tauri/tauri.conf.json`, `apps/desktop/src-tauri/windows/**`, `scripts/verify-release-artifacts.sh`, `scripts/windows-*.ps1`, `scripts/check-windows-guards.mjs`, and `deploy/install.ps1`) always set `windows_rust = true` (and `tauri_rust = true` for shared Tauri config), edits to `apps/desktop/src/**` or `apps/desktop/scripts/**` set `windows_frontend = true` so native Windows Node tests run, and `tauri.conf.json` is line-diff-verified in `SENSITIVE_VERSION_FILES` so only pure `"version"` edits can short-circuit.
    - Concurrency cancels superseded runs only on `pull_request` events (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`). Pushes to `main` use per-SHA concurrency groups so an immediately following `chore(release):` bump never cancels an in-flight Windows or macOS CI run from the preceding feature commit.
    - All 6 required checks always report green while short-circuiting redundant compilation on `docs_only` or pure 16-file `version_bump_only` PRs (verifying line-level diffs on code files to prevent smuggled edits). Heavy cross-platform jobs run only when their paths are touched.
 2. **`rust-quality-and-unit` (`Rust Format, Clippy & Unit Tests`)**:
    - **Fast static & contract gates (< 15 s)**: installer/release shell syntax (`bash -n` / `sh -n`), PowerShell AST & 5.1 compatibility checks (`verify-release-artifacts.sh install-ps1`), docs index & link hygiene (`bash scripts/check-docs-index.sh`), 16-file version sync (`node scripts/check-version-sync.mjs`), Desktop IPC parity & React `#185` selector guards (`node scripts/check-desktop-guards.mjs`), Windows parity/packaging/gate guards (`node scripts/check-windows-guards.mjs`), mobile platform guards (`node scripts/check-mobile-guards.mjs`), HarmonyOS N-API/DTO/i18n/avatar checks, and Android Lucide icon/avatar checks.
-   - **Fast Rust toolchain**: Uses `line-tables-only` debug info on Dev/Test jobs, `clang` + `mold` on Linux, fixed `--test-threads=4`, runs `orbit-ffi-ohos --test pr6_real_daemon_paths`, verifies `orbit-client-wasm` on `wasm32-unknown-unknown`, and runs `bash scripts/sync-bindings.sh --check` whenever FFI/core files change.
+   - **Fast Rust toolchain**: Uses `line-tables-only` debug info on Dev/Test jobs, `clang` + `mold` on Linux, fixed `--test-threads=4`, runs `orbit-ffi-ohos --test pr6_real_daemon_paths`, verifies `orbit-ffi-uniffi --features desktop-ffi` clippy & unit tests, and runs `bash scripts/sync-bindings.sh --check` whenever FFI/core files change.
 3. **`e2e-regression-matrix`** (4 parallel shards sharing `Swatinem/rust-cache@v2` + `mold`, `TMPDIR=/tmp ... -- --test-threads=4`, identical across `ci.yml` and `release.yml`):
    - `Pitfall Regressions`: `-p orbit-cli --test e2e_pitfall_regressions`
    - `Relay E2EE & Isolation`: `-p orbit-cli --test e2e_relay_and_pty --test e2e_multi_user_isolation --test e2e_browser_noise`
@@ -40,7 +40,7 @@ This document describes Orbit's local verification suite, end-to-end regression 
   4. **Mandatory Phase 4 (MSI N-1 → N upgrade or install/repair → clean uninstall lifecycle)**: exercises a real N-1 → N upgrade when a distinct prior `Orbit-Windows-x64.msi` exists (otherwise clean N MSI install + repair/reinstall), asserting `WindowsInstaller=1` registry provenance, binary layout, version, shortcut cleanup, and `%USERPROFILE%\.orbit` preservation.
 - **Lean release profile & cache hygiene**: `[profile.release]` uses `opt-level = 2`, `lto = false`, `codegen-units = 16`, `strip = "symbols"`, `panic = "abort"`. `Swatinem/rust-cache@v2` writes strictly on `refs/heads/main` (never `refs/tags/v*`), keeping total repository cache under the 10 GiB eviction threshold. Maintainers can pre-warm release caches via `gh workflow run release.yml --ref main -f warm_caches_only=true`.
 - **Pre-upload artifact smoke (`scripts/verify-release-artifacts.sh`)**: Verifies zero dynamic `NEEDED` libraries on Linux musl CLI + `--version`/`doctor` execution across OSes, PE machine architecture (`pe-arch` for `x64`/`arm64`) and NSIS/MSI headers (`windows-installer`), PowerShell AST + 5.1 syntax (`install-ps1`), 16 KB ELF page alignment on Android/HarmonyOS `.so` libraries, `.deb`/`.apk`/`.hap` payload integrity, and Mach-O verification before TestFlight upload.
-- **Nightly (`nightly.yml`)**: Runs 4-process chaos stress tests (`e2e_stress_cross_env -- --ignored`), `windows-nightly-full` (full Windows workspace tests, `src-tauri` clippy/tests, and Windows frontend tests & guards), `cargo-deny` + `npm audit`, standalone `apps/web` WASM build and offline browser smoke, iOS `OrbitMobileChaosUITests` (`TEST_RUNNER_ORBIT_STRICT_GATES=1`), and stale cache cleanup.
+- **Nightly (`nightly.yml`)**: Runs 4-process chaos stress tests (`e2e_stress_cross_env -- --ignored`), `windows-nightly-full` (full Windows workspace tests, `src-tauri` clippy/tests, and Windows frontend tests & guards), `cargo-deny` + `npm audit`, iOS `OrbitMobileChaosUITests` (`TEST_RUNNER_ORBIT_STRICT_GATES=1`), and stale cache cleanup.
 
 ---
 
@@ -98,10 +98,6 @@ Serves production static bundles over localhost and drives headless Chrome via C
 8. `mocked-tauri-windows-shell` (Windows desktop shell in an emulated browser environment)
 9. `mocked-tauri-side-question-history` (restored tool steps show activity only while the answer is streaming)
 10. `mocked-tauri-hermes-and-updates` (local and fleet update targets, Hermes CLI updates, sign-in and model selection in settings and a conversation)
-
-### Web PWA Offline Launch Smoke (`apps/web/scripts/offline-smoke.mjs`)
-
-Run `npm run build` and then `npm run test:offline` from `apps/web`. The smoke test serves the production bundle, launches Chrome through the shared desktop CDP helpers, waits for the service worker to cache the release assets, shuts down the server, and reloads the pairing screen with browser networking disabled. It checks that the page remains controlled by the worker, the pairing and QR inputs render, and the cached WASM SHA-256 matches the online load. The nightly standalone Web WASM job runs this check after its build.
 
 ### iOS Chaos Perf & Ghosting UI Suite (`OrbitMobileChaosUITests`)
 

@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 const PREFIX: &str = "enc:v1:";
 pub(super) const CLOUD_CONFIG: &str = "cloud_sync_config_v1";
-const CHECK_KEY: &str = "client_master_key_check_v1";
+pub(crate) const CHECK_KEY: &str = "client_master_key_check_v1";
 
 #[derive(Default)]
 pub(super) struct SecretEnvelope(pub Option<Zeroizing<[u8; 32]>>);
@@ -102,7 +102,18 @@ impl SecretEnvelope {
         }
     }
 
+    pub(crate) fn verify_marker(&self, marker: &str) -> Result<(), StoreError> {
+        if !marker.starts_with(PREFIX) || self.open(CHECK_KEY, marker)? != CHECK_KEY {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     pub fn initialize(&self, conn: &mut Connection) -> Result<(), StoreError> {
+        if self.0.is_some() {
+            // Ensure overwritten secret pages are zeroed without B-tree interior overhead on timeline purges.
+            conn.execute_batch("PRAGMA secure_delete = FAST;")?;
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let marker: Option<String> = tx
             .query_row(
@@ -113,9 +124,7 @@ impl SecretEnvelope {
             .optional()?;
         let enrolling = marker.is_none() && self.0.is_some();
         if let Some(marker) = marker {
-            if !marker.starts_with(PREFIX) || self.open(CHECK_KEY, &marker)? != CHECK_KEY {
-                return Err(invalid());
-            }
+            self.verify_marker(&marker)?;
             if self.0.is_some() {
                 // Upgrade existing keyed DBs so `session_token` is also trigger-guarded at rest.
                 for event in ["INSERT", "UPDATE"] {
@@ -234,7 +243,12 @@ impl SecretEnvelope {
         }
         tx.commit()?;
         if enrolling {
-            // Retire pre-migration WAL frames as soon as other readers release them.
+            // Rewrite pages and retire pre-migration WAL frames so plaintext secrets cannot
+            // linger inside freed SQLite pages. If another process holds an active reader lock,
+            // fall back cleanly to truncating the WAL checkpoint without failing enrollment.
+            if let Err(err) = conn.execute_batch("VACUUM;") {
+                tracing::debug!(error = %err, "Skipping post-enrollment VACUUM due to active reader");
+            }
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         }
         Ok(())

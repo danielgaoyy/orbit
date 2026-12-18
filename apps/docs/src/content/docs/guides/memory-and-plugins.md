@@ -59,5 +59,5 @@ Traditional IDE extensions execute arbitrary native code with full access to you
 
 - **Zero native privilege**: Plugins execute deterministically inside fuel- and memory-bounded WASM instances (no WASI, no subprocesses), limited strictly to declared read-only workspace globs and explicit HTTPS GET domains.
 - **CLI & MCP management**: Install from a local directory or public GitHub repository with `orbit plugin install <source> --enable`, inspect with `orbit plugin list`, and invoke operations via `orbit plugin invoke` or the unified `orbit_plugin` MCP tool.
-- **Declarative Cross-Platform UI**: Instead of shipping separate React, SwiftUI, Compose, and ArkTS bundles, plugins emit declarative UI trees (metrics, tables, action buttons, forms) rendered natively across Desktop, Web WASM, iOS, Android, and HarmonyOS.
+- **Declarative Cross-Platform UI**: Instead of shipping separate React, SwiftUI, Compose, and ArkTS bundles, plugins emit declarative UI trees (metrics, tables, action buttons, forms) rendered natively across Desktop, iOS, Android, and HarmonyOS.
 - **SEP-1865 MCP Apps Bridge**: Orbit also supports MCP servers exposing interactive `ui://` resources and server-bound tool calls directly inside the desktop Artifacts tab.

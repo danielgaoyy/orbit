@@ -1,16 +1,15 @@
 ---
-title: 五端原生客户端与离线语音
-description: 一套纯 Rust 内核驱动 Desktop、Web WASM PWA、iOS（含灵动岛）、Android 与 HarmonyOS 7+，支持二进制 Range 流式媒体、不死 PTY 终端与本地离线语音输入。
+title: 四端原生客户端与离线语音
+description: 一套纯 Rust 内核驱动 Desktop、iOS（含灵动岛）、Android 与 HarmonyOS 7+，支持二进制 Range 流式媒体、不死 PTY 终端与本地离线语音输入。
 ---
 
-Orbit 拒绝在五套客户端里重复维护状态机、协议解析和 Diff 引擎。**所有领域逻辑唯一收敛于纯 Rust（`orbit-client-core` + `orbit-store`）**，五套薄原生界面专注于平台交互质感与 120 Hz 丝滑渲染。
+Orbit 拒绝在各端客户端里重复维护状态机、协议解析和 Diff 引擎。**所有领域逻辑唯一收敛于纯 Rust（`orbit-client-core` + `orbit-store`）**，薄原生界面专注于平台交互质感与 120 Hz 丝滑渲染。
 
-## 一套纯 Rust 内核，五端极致原生体验
+## 一套纯 Rust 内核，四端极致原生体验
 
 | 客户端 | 界面技术栈 | 与 Rust 内核桥接方式 | 平台亮点 |
 | --- | --- | --- | --- |
 | **Desktop**（macOS / Linux / Windows） | Tauri v2 + React 19 + Tailwind v4 + Base UI + `@xterm/xterm` WebGL | 进程内 Tauri IPC + 强类型 Channel 流 | GPU 三栏布局、CodeMirror 6 + LSP + FIM、系统托盘、二维码配对、`en`/`zh-CN`/`ja` 三语 |
-| **Web WASM PWA** | 浏览器 / 可安装 PWA | `orbit-client-core` 编译为 WebAssembly | 零安装即开即用，在浏览器内直接完成 `Noise_NKpsk0` 端到端加密握手 |
 | **iOS（`16.4+`）** | 原生 Swift + SwiftUI | Mozilla UniFFI（`OrbitCoreFFI.xcframework`） | 全机群多主机侧栏、**Live Activity 灵动岛**实时进度、原生触觉与音视频预览 |
 | **Android（`API 29–36`）** | Kotlin 2.1 + Jetpack Compose Material 3 | Mozilla UniFFI JNI/JNA 强类型绑定 | Material 3 沉浸式布局、全机群侧栏、Chrome Custom Tabs 外部链接路由与即时审批通知 |
 | **HarmonyOS（`7.0+ / API 26`）** | Stage 模型 + ArkTS + ArkUI V2 | `ohos-rs`（`napi-ohos`）`liborbit_ohos.so` | 120 Hz 虚拟化列表、原生缓存 SVG 图表、原生流式媒体与完整 Contract v2 对齐 |

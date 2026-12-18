@@ -62,7 +62,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
       - uses: taiki-e/install-action@v2
         with:
           tool: mold
@@ -74,12 +73,14 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Check WASM ViewModel crate (wasm32-unknown-unknown)
-        run: cargo check -p orbit-client-wasm --target wasm32-unknown-unknown
+      - name: Clippy (--workspace --all-targets -D warnings & desktop-ffi)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p orbit-ffi-uniffi --features desktop-ffi --all-targets -- -D warnings
       - name: Unit tests & HarmonyOS daemon path tests (--test-threads=4)
         run: |
           TMPDIR=/tmp cargo test --workspace --lib --bins -- --test-threads=4
+          TMPDIR=/tmp cargo test -p orbit-ffi-uniffi --features desktop-ffi -- --test-threads=4
           TMPDIR=/tmp cargo test -p orbit-ffi-ohos --test pr6_real_daemon_paths -- --test-threads=4
 
   e2e-regression-matrix:

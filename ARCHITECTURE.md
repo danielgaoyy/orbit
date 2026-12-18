@@ -12,7 +12,7 @@ Orbit separates **long-lived agent execution** from **daemon orchestration** and
 
 ```mermaid
 flowchart LR
-  UI["Thin Native UIs\nDesktop / Web / iOS / Android / HarmonyOS"]
+  UI["Thin Native UIs\nDesktop / iOS / Android / HarmonyOS"]
   Core["orbit-client-core\nMVU State · Connection Pool · SQLite Replica · Diff / Markdown / VT100"]
   Net["Direct WS / SSH / Noise_NKpsk0 Relay / Peer-Bridge"]
   Daemon["orbit-daemon\nHTTP/WS · Personal Agent · IM · Sandbox · LSP · Git · WASM Plugins"]
@@ -20,7 +20,7 @@ flowchart LR
   Shim["orbit-shim (detached setsid)\nUnix Socket · PTY · Egress Proxy · Write/Resp Ledgers"]
   CLI["AI CLI / Shell Child Process"]
 
-  UI <-->|"Tauri IPC / UniFFI / N-API / WASM"| Core
+  UI <-->|"Tauri IPC / UniFFI / N-API"| Core
   Core <--> Net
   Net <--> Daemon
   Daemon <--> Prov
@@ -30,7 +30,7 @@ flowchart LR
 
 ### End-to-End Prompt & Delta Lifecycle
 
-1. A client submits a prompt through its thin bridge (`Tauri`, `UniFFI`, `N-API`, or `WasmWebBackend`) into `OrbitAppCore`.
+1. A client submits a prompt through its thin bridge (`Tauri`, `UniFFI`, or `N-API`) into `OrbitAppCore`.
 2. `OrbitAppCore` routes the `WireMessage` over the lowest-latency healthy transport (direct loopback/LAN WS, SSH forward, blind `orbit relay`, or multi-hop Peer-Bridge) encrypted with `Noise_NKpsk0_25519_ChaChaPoly_SHA256`.
 3. `orbit-daemon` validates caller authority, persists the event into SQLite WAL (`orbit-store`), and dispatches to the active driver in `orbit-providers`.
 4. The provider writes to the detached `orbit shim` over `$ORBIT_HOME/shims/<id>.sock`, receiving confirmed stdin ACKs and sequenced output frames.
@@ -48,7 +48,7 @@ flowchart LR
 
 ---
 
-## 3. Code Map & Crate Layering (14 Crates + 6 Apps)
+## 3. Code Map & Crate Layering (13 Crates + 5 Apps)
 
 Crates are organized in strict dependency layers (higher layers may depend on lower layers, never the reverse):
 
@@ -69,15 +69,13 @@ Layer 2 (Host Runtime & Shared Client Brain)
 └── crates/orbit-client-core/     # Pure-Rust client MVU core, multi-host pool, stage/sidebar/render, media server
 
 Layer 3 (Client Bridges & Static CLI)
-├── crates/orbit-client-wasm/     # WebAssembly client bridge for browser PWA
-├── crates/orbit-ffi-uniffi/      # Mozilla UniFFI bindings for iOS (Swift) and Android (Kotlin)
+├── crates/orbit-ffi-uniffi/      # Mozilla UniFFI bindings for Apple (Swift, with desktop-ffi) and Android (Kotlin)
 ├── crates/orbit-uniffi-bindgen/  # Standalone UniFFI CLI binding generator
 ├── crates/orbit-ffi-ohos/        # ohos-rs (napi-ohos) bindings for HarmonyOS 7+ (ArkUI V2)
 └── crates/orbit-cli/             # Single static multi-role executable (`orbit`)
 
 Client Applications & Website
 ├── apps/desktop/                 # macOS / Linux / Windows (Tauri v2 + React 19 + Base UI + xterm.js)
-├── apps/web/                     # Browser & installable PWA (React 19 + orbit-client-wasm)
 ├── apps/ios/                     # iOS 16.4+ (Swift + SwiftUI + Live Activity)
 ├── apps/android/                 # Android 10+ / API 29-36 (Kotlin 2.1 + Jetpack Compose Material 3)
 ├── apps/harmony/                 # HarmonyOS 7+ / API 26 (Stage Model + ArkTS + ArkUI V2)
@@ -97,7 +95,7 @@ If you want to change a specific area, start here:
 | Change daemon session lifecycle, Git, LSP, or sandbox | `crates/orbit-daemon/src/manager/`, `git.rs`, `lsp.rs`, `guardian.rs` |
 | Integrate or fix a coding-agent provider / ACP agent | `crates/orbit-providers/src/` (`claude.rs`, `codex.rs`, `antigravity/`, `pi.rs`, `acp/`) |
 | Change shared sidebar, stage folding, diffs, or media streaming | `crates/orbit-client-core/src/` (`sidebar.rs`, `stage/`, `render/`, `media_server.rs`) |
-| Expose a new method across Desktop, Web, and Mobile | `crates/orbit-client-core/src/contract.rs` → `apps/desktop/src-tauri/src/commands/`, `crates/orbit-ffi-uniffi/`, `crates/orbit-ffi-ohos/src/{facade,napi}/`, `crates/orbit-client-wasm/` |
+| Expose a new method across Desktop and Mobile | `crates/orbit-client-core/src/contract.rs` → `apps/desktop/src-tauri/src/commands/`, `crates/orbit-ffi-uniffi/`, `crates/orbit-ffi-ohos/src/{facade,napi}/` |
 | Modify Desktop UI tokens, layout, or components | `apps/desktop/src/index.css`, `apps/desktop/src/components/`, [`docs/design/desktop-design-system.md`](docs/design/desktop-design-system.md) |
 | Write a sandboxed WASM plugin | [`docs/architecture/plugins.md`](docs/architecture/plugins.md) + `examples/plugins/` |
 

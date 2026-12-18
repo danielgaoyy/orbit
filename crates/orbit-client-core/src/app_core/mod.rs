@@ -53,6 +53,7 @@ use orbit_protocol::{
     VoiceTranscriptionResult,
 };
 pub use orbit_store::ClientThreadPref;
+pub use orbit_store::OrbitStoreOpenOptions;
 use orbit_store::{OrbitStore, StoredClientProject, StoredHostMeta, StoredHostProfile};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -156,7 +157,8 @@ mod transport;
 mod workspace_ops;
 
 pub use notifications::{
-    CoreEventSubscriber, CoreNotification, SubscribeOptions, TerminalBinaryReceiver,
+    CoreEventSubscriber, CoreNotification, SubscribeOptions, TerminalBinaryChunk,
+    TerminalBinaryReceiver,
 };
 #[cfg(test)]
 pub(crate) use transcript_export::merge_persisted_and_memory_timeline;
@@ -633,11 +635,23 @@ pub struct OrbitAppCore {
     last_route_was_relay: Arc<RwLock<HashMap<String, bool>>>,
     cloud_sync_poll_eligible: Arc<AtomicBool>,
     usage_insights_cache: UsageInsightsCache,
+    configured_worker_threads: usize,
     /// Handle to the owned Tokio runtime (cheaply cloneable, safe to use from any thread).
     runtime: tokio::runtime::Handle,
     /// MUST remain the LAST field so all channel senders (especially `replica_writer`) drop
     /// before the owned Tokio runtime shuts down its blocking workers.
     _runtime_guard: OwnedRuntime,
+}
+
+impl Drop for OrbitAppCore {
+    fn drop(&mut self) {
+        // Flush pending batched SQLite writes synchronously when dropping outside a Tokio worker
+        // so `Arc<OrbitStore>` (and any exclusive advisory lock) releases cleanly before immediate
+        // reopen or process exit.
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.replica_writer.flush_sync();
+        }
+    }
 }
 
 const CONNECT_QUOTA_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
@@ -726,12 +740,92 @@ impl OrbitAppCore {
             },
         }
     }
+}
 
+/// Default Tokio worker thread count for native desktop clients (clamped to `4..=8`).
+pub fn default_desktop_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 8))
+        .unwrap_or(4)
+}
+
+/// Configuration for [`OrbitAppCore::open_with_options`].
+#[derive(Default)]
+pub struct OrbitCoreOpenOptions {
+    /// Automatically discover and connect to the host-local Orbit Daemon (`~/.orbit`).
+    pub auto_discover_local_daemon: bool,
+    /// Optional 32-byte platform master key for column-level AES-GCM secret encryption.
+    pub master_key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    /// Acquire a non-blocking exclusive OS advisory file lock (`<db_path>.lock`) for the lifetime
+    /// of this [`OrbitAppCore`], failing closed with [`StoreError::DatabaseLocked`] if another
+    /// Orbit process already owns the database.
+    pub require_exclusive_lock: bool,
+    /// Optional bounded retry window when acquiring the exclusive advisory lock (e.g., during
+    /// rapid relaunch while a previous process finishes closing WAL). `None` fails immediately.
+    pub lock_retry_timeout: Option<Duration>,
+    /// Optional legacy source SQLite database used to seed the target path via SQLite's online
+    /// backup API on first launch without mutating the source file's tables or triggers.
+    pub backup_seed_from: Option<std::path::PathBuf>,
+    /// Optional Tokio runtime worker thread count (clamped to `1..=8`; defaults to `2`).
+    pub worker_threads: Option<usize>,
+    /// Optional callback invoked once on each Tokio worker thread startup (e.g., to configure
+    /// platform thread QoS in FFI bridges while keeping `orbit-client-core` free of `unsafe`).
+    pub on_worker_thread_start: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for OrbitCoreOpenOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrbitCoreOpenOptions")
+            .field(
+                "auto_discover_local_daemon",
+                &self.auto_discover_local_daemon,
+            )
+            .field("has_master_key", &self.master_key.is_some())
+            .field("require_exclusive_lock", &self.require_exclusive_lock)
+            .field("lock_retry_timeout", &self.lock_retry_timeout)
+            .field("backup_seed_from", &self.backup_seed_from)
+            .field("worker_threads", &self.worker_threads)
+            .field(
+                "has_on_worker_thread_start",
+                &self.on_worker_thread_start.is_some(),
+            )
+            .finish()
+    }
+}
+
+impl OrbitCoreOpenOptions {
+    /// Recommended open profile for native macOS/desktop clients: enables local daemon discovery,
+    /// exclusive cross-process locking (with bounded relaunch retry), desktop Tokio worker
+    /// concurrency (`4..=8`), optional Keychain master key, and optional one-time online backup
+    /// seeding from a legacy DB.
+    pub fn desktop_native(
+        master_key: Option<[u8; 32]>,
+        backup_seed_from: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            auto_discover_local_daemon: true,
+            master_key: master_key.map(zeroize::Zeroizing::new),
+            require_exclusive_lock: true,
+            lock_retry_timeout: Some(Duration::from_millis(1500)),
+            backup_seed_from,
+            worker_threads: Some(default_desktop_worker_threads()),
+            on_worker_thread_start: None,
+        }
+    }
+}
+
+impl OrbitAppCore {
     pub fn open(
         local_db_path: impl AsRef<Path>,
         auto_discover_local_daemon: bool,
     ) -> Result<Arc<Self>, ClientCoreError> {
-        Self::open_with_options_and_key(local_db_path, auto_discover_local_daemon, None)
+        Self::open_with_options(
+            local_db_path,
+            OrbitCoreOpenOptions {
+                auto_discover_local_daemon,
+                ..Default::default()
+            },
+        )
     }
 
     /// Open a mobile database with a 32-byte master key supplied by the platform.
@@ -747,9 +841,35 @@ impl OrbitAppCore {
         auto_discover_local_daemon: bool,
         master_key: Option<[u8; 32]>,
     ) -> Result<Arc<Self>, ClientCoreError> {
+        Self::open_with_options(
+            local_db_path,
+            OrbitCoreOpenOptions {
+                auto_discover_local_daemon,
+                master_key: master_key.map(zeroize::Zeroizing::new),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Open an [`OrbitAppCore`] with full storage, locking, online backup seeding, local daemon
+    /// discovery, and Tokio worker configuration.
+    pub fn open_with_options(
+        local_db_path: impl AsRef<Path>,
+        opts: OrbitCoreOpenOptions,
+    ) -> Result<Arc<Self>, ClientCoreError> {
         let path_buf = local_db_path.as_ref().to_path_buf();
+        let store_opts = OrbitStoreOpenOptions {
+            master_key: opts.master_key,
+            require_exclusive_lock: opts.require_exclusive_lock,
+            lock_retry_timeout: opts.lock_retry_timeout,
+            backup_seed_from: opts.backup_seed_from,
+        };
+        let auto_discover_local_daemon = opts.auto_discover_local_daemon;
+        let worker_threads = opts.worker_threads.unwrap_or(2).clamp(1, 8);
+        let on_worker_thread_start = opts.on_worker_thread_start;
+
         let open_inner = move || {
-            let store = Arc::new(OrbitStore::open_with_master_key(&path_buf, master_key)?);
+            let store = Arc::new(OrbitStore::open_with_options(&path_buf, store_opts)?);
             if let Ok(purged) = store.purge_legacy_client_timeline_events()
                 && purged > 0
             {
@@ -759,7 +879,14 @@ impl OrbitAppCore {
                 );
             }
             let cache_dir = path_buf.parent().map(|p| p.join("media_cache"));
-            Self::from_store(store, auto_discover_local_daemon, false, cache_dir)
+            Self::from_store(
+                store,
+                auto_discover_local_daemon,
+                false,
+                cache_dir,
+                worker_threads,
+                on_worker_thread_start,
+            )
         };
         #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
         {
@@ -783,6 +910,11 @@ impl OrbitAppCore {
         }
     }
 
+    /// Configured Tokio worker thread count for this core instance.
+    pub fn configured_worker_threads(&self) -> usize {
+        self.configured_worker_threads
+    }
+
     pub fn open_in_memory() -> Result<Arc<Self>, ClientCoreError> {
         Self::open_in_memory_with_discovery(false)
     }
@@ -791,7 +923,7 @@ impl OrbitAppCore {
         auto_discover_local_daemon: bool,
     ) -> Result<Arc<Self>, ClientCoreError> {
         let store = Arc::new(OrbitStore::open_in_memory()?);
-        Self::from_store(store, auto_discover_local_daemon, true, None)
+        Self::from_store(store, auto_discover_local_daemon, true, None, 2, None)
     }
 
     fn from_store(
@@ -799,11 +931,20 @@ impl OrbitAppCore {
         auto_discover_local_daemon: bool,
         is_ephemeral_memory: bool,
         media_cache_dir: Option<std::path::PathBuf>,
+        worker_threads: usize,
+        on_worker_thread_start: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Arc<Self>, ClientCoreError> {
-        let runtime_owned = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+        let worker_threads = worker_threads.clamp(1, 8);
+        let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+        rt_builder
+            .worker_threads(worker_threads)
+            .thread_name("orbit-core-worker")
             .thread_stack_size(MOBILE_MIN_STACK_BYTES)
-            .enable_all()
+            .enable_all();
+        if let Some(hook) = on_worker_thread_start {
+            rt_builder.on_thread_start(move || hook());
+        }
+        let runtime_owned = rt_builder
             .build()
             .map_err(|e| ClientCoreError::Handshake(format!("tokio init failed: {e}")))?;
         let runtime = runtime_owned.handle().clone();
@@ -1059,6 +1200,7 @@ impl OrbitAppCore {
             last_route_was_relay: Arc::new(RwLock::new(HashMap::new())),
             cloud_sync_poll_eligible: Arc::new(AtomicBool::new(initial_cloud_sync_poll_eligible)),
             usage_insights_cache: Arc::new(Mutex::new(HashMap::new())),
+            configured_worker_threads: worker_threads,
         });
         {
             let weak_core = Arc::downgrade(&core);
@@ -3123,7 +3265,11 @@ impl OrbitAppCore {
             return self.runtime.block_on(rpc);
         }
         let on_tokio = tokio::runtime::Handle::try_current().is_ok();
+        // Swift / GCD secondary threads on macOS and iOS default to 512 KiB stacks, just like
+        // Android/HarmonyOS threads, so poll heavy RPC futures on a 2 MiB thread unless already
+        // executing inside the reusable `IN_MOBILE_LARGE_STACK_POOL`.
         let needs_large_stack = cfg!(any(
+            target_os = "macos",
             target_os = "ios",
             target_os = "android",
             target_env = "ohos"
@@ -3157,6 +3303,19 @@ impl OrbitAppCore {
             return self.runtime.block_on(fut);
         }
         self.runtime.block_on(rpc)
+    }
+
+    /// Poll a lightweight, bounded-stack future (such as `TerminalBinaryReceiver::recv_chunk` +
+    /// timeout) directly on the calling non-Tokio thread without spawning an OS thread per chunk.
+    /// Rejects calls made from inside a Tokio runtime worker to prevent worker starvation.
+    pub fn block_on_shallow<F>(&self, fut: F) -> Result<F::Output, &'static str>
+    where
+        F: std::future::Future,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err("cannot block on shallow wait from inside a Tokio worker thread");
+        }
+        Ok(self.runtime.block_on(fut))
     }
 
     pub async fn get_session_usage(

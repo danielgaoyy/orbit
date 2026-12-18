@@ -19,6 +19,8 @@ pub mod desktop_ops;
 pub mod diagram;
 pub mod export;
 #[cfg(feature = "native")]
+pub mod local_daemon;
+#[cfg(feature = "native")]
 pub mod logging;
 pub mod math;
 #[cfg(feature = "native")]

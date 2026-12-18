@@ -51,7 +51,6 @@ Every contribution must preserve the invariants in [`AGENTS.md`](AGENTS.md) and 
 
 - **Rust**: Stable toolchain with `rustfmt` and `clippy` (Rust Edition 2024).
 - **Desktop (`apps/desktop`)**: Node.js 22+ and npm, plus platform Tauri v2 dependencies (Xcode CLT on macOS, WebKit2GTK 4.1 headers on Linux, MSVC/WebView2 on Windows).
-- **Web PWA (`apps/web`)**: `rustup target add wasm32-unknown-unknown` and Node.js 22+.
 - **Docs Site (`apps/docs`)**: Node.js 22+ and npm.
 - **iOS (`apps/ios`)**: macOS with Xcode and `xcodegen`.
 - **Android (`apps/android`)**: JDK 21, Gradle 8.13+, and Android NDK (`ANDROID_NDK_HOME`).
@@ -94,8 +93,7 @@ cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 
-# 5. Web PWA & Docs Site (when modifying web/docs)
-(cd apps/web && npm ci && npm run build)
+# 5. Docs Site (when modifying docs)
 (cd apps/docs && npm ci && npm run build)
 
 # 6. Installer scripts (when modifying deploy/ scripts)

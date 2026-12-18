@@ -687,6 +687,196 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 
+/**
+ * Pull-based raw binary PTY stream bound to a single `(host_id, terminal_id / slot)` surface.
+ *
+ * Note: holds an `Arc<OrbitAppCore>` reference; drop all stream/bridge handles before tearing
+ * down and immediately reopening the same exclusive-locked desktop database.
+ */
+public protocol FfiTerminalByteStreamProtocol: AnyObject, Sendable {
+    
+    /**
+     * Close this stream immediately (lock-free w.r.t. an in-flight `next_chunk` call), waking any
+     * blocked consumer thread with `closed = true`.
+     */
+    func close() 
+    
+    func isClosed()  -> Bool
+    
+    /**
+     * Pull the next coalesced raw PTY byte chunk, waiting at most `timeout_ms` (`1..=30000`).
+     *
+     * - Fast-paths already-buffered bytes via non-blocking `try_recv_chunk` with zero async cost.
+     * - Uses `block_on_shallow` (zero per-call OS thread spawn) and rejects calls from Tokio
+     * worker threads or concurrent readers on the same stream.
+     * - Returns `Ok(Some(chunk))` with `chunk.closed == false` when bytes are ready.
+     * - Returns `Ok(Some(chunk))` with `chunk.closed == true` once unsubscribed or closed.
+     * - Returns `Ok(None)` when `timeout_ms` elapses with no new bytes and the stream is still open.
+     */
+    func nextChunk(timeoutMs: UInt32) throws  -> FfiTerminalByteChunk?
+    
+    func subscriptionId()  -> String
+    
+}
+/**
+ * Pull-based raw binary PTY stream bound to a single `(host_id, terminal_id / slot)` surface.
+ *
+ * Note: holds an `Arc<OrbitAppCore>` reference; drop all stream/bridge handles before tearing
+ * down and immediately reopening the same exclusive-locked desktop database.
+ */
+open class FfiTerminalByteStream: FfiTerminalByteStreamProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_orbit_ffi_uniffi_fn_clone_ffiterminalbytestream(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_orbit_ffi_uniffi_fn_free_ffiterminalbytestream(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Close this stream immediately (lock-free w.r.t. an in-flight `next_chunk` call), waking any
+     * blocked consumer thread with `closed = true`.
+     */
+open func close()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_ffiterminalbytestream_close(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+open func isClosed() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_ffiterminalbytestream_is_closed(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Pull the next coalesced raw PTY byte chunk, waiting at most `timeout_ms` (`1..=30000`).
+     *
+     * - Fast-paths already-buffered bytes via non-blocking `try_recv_chunk` with zero async cost.
+     * - Uses `block_on_shallow` (zero per-call OS thread spawn) and rejects calls from Tokio
+     * worker threads or concurrent readers on the same stream.
+     * - Returns `Ok(Some(chunk))` with `chunk.closed == false` when bytes are ready.
+     * - Returns `Ok(Some(chunk))` with `chunk.closed == true` once unsubscribed or closed.
+     * - Returns `Ok(None)` when `timeout_ms` elapses with no new bytes and the stream is still open.
+     */
+open func nextChunk(timeoutMs: UInt32)throws  -> FfiTerminalByteChunk?  {
+    return try  FfiConverterOptionTypeFfiTerminalByteChunk.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_ffiterminalbytestream_next_chunk(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt32.lower(timeoutMs),uniffiCallStatus
+    )
+})
+}
+    
+open func subscriptionId() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_ffiterminalbytestream_subscription_id(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTerminalByteStream: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = FfiTerminalByteStream
+
+    public static func lift(_ handle: UInt64) throws -> FfiTerminalByteStream {
+        return FfiTerminalByteStream(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: FfiTerminalByteStream) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTerminalByteStream {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: FfiTerminalByteStream, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTerminalByteStream_lift(_ handle: UInt64) throws -> FfiTerminalByteStream {
+    return try FfiConverterTypeFfiTerminalByteStream.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTerminalByteStream_lower(_ value: FfiTerminalByteStream) -> UInt64 {
+    return FfiConverterTypeFfiTerminalByteStream.lower(value)
+}
+
+
+
+
+
+
 public protocol MobileCoreListener: AnyObject, Sendable {
     
     func onCoreEvent(event: FfiCoreEvent) 
@@ -878,6 +1068,1871 @@ public func FfiConverterTypeMobileCoreListener_lift(_ handle: UInt64) throws -> 
 #endif
 public func FfiConverterTypeMobileCoreListener_lower(_ value: MobileCoreListener) -> UInt64 {
     return FfiConverterTypeMobileCoreListener.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Desktop-capable UniFFI handle sharing the exact same `Arc<OrbitAppCore>` as [`OrbitMobileCore`].
+ */
+public protocol OrbitDesktopCoreProtocol: AnyObject, Sendable {
+    
+    func applyRelayToAllHosts(rawRelayUrl: String) throws  -> UInt32
+    
+    func getLocalMachineInfo() throws  -> FfiLocalMachineInfo
+    
+    /**
+     * Copy the bundled `orbit` CLI sidecar atomically to `~/.local/bin/orbit`.
+     */
+    func installBundledCliToPath() throws  -> String
+    
+    func listExternalEditors() throws  -> [FfiExternalEditorInfo]
+    
+    func listSshHosts() throws  -> [FfiSshHostItem]
+    
+    func openInEditor(editor: FfiExternalEditorKind, cwd: String, sshTarget: String?) throws 
+    
+    func openLocalFileExternally(hostId: String, cwd: String, rawPath: String) throws 
+    
+    func pairLocalHost() throws  -> FfiHostCard
+    
+    func pairSshHost(alias: String, remotePort: UInt16?) throws  -> FfiHostCard
+    
+    func probeLocalProviderReadinessJson() throws  -> String
+    
+    func provisionCloudflareTunnelRelay(alias: String, relayPort: UInt16, allowedPubkeys: [String], publicHostname: String?, tunnelToken: String?) throws  -> String
+    
+    func provisionSshRelay(alias: String, fallbackHostname: String, relayPort: UInt16, allowedPubkeys: [String]) throws  -> String
+    
+    func resolveHostHomeDir(hostId: String) throws  -> String
+    
+    /**
+     * Export a conversation transcript and write it atomically (`0600`, UUID staging, symlink-safe)
+     * to `destination_path`.
+     */
+    func saveExportedTranscriptToPath(hostId: String, agentId: String, options: FfiExportOptions, destinationPath: String) throws  -> UInt64
+    
+    /**
+     * Stream a local or remote media/workspace file directly to `destination_path` on disk.
+     * Returns the total bytes written.
+     */
+    func saveMediaFile(hostId: String, cwd: String, path: String, destinationPath: String) throws  -> UInt64
+    
+    /**
+     * Upload/stage raw binary attachment bytes onto a local or remote host.
+     */
+    func stageHostAttachmentBytes(hostId: String, filename: String, bytes: Data) throws  -> FfiStagedAttachmentInfo
+    
+    /**
+     * Synchronize `~/.local/bin/orbit` strictly from the bundled signed sidecar (never downgrading)
+     * and hot-restart the local daemon without killing running `orbit shim` processes.
+     */
+    func syncLocalDaemon(force: Bool) throws  -> FfiLocalDaemonSyncResult
+    
+    func upgradeRemoteDaemonOverSsh(alias: String, explicitPort: UInt16?) throws  -> FfiSshDaemonUpgradeResult
+    
+    func addConnectedHost(hostId: String, label: String?, pairingUri: String, sshAlias: String?, remoteDaemonPort: UInt16?) throws 
+    
+    func cancelAccountSlotLoginJson(hostId: String, sessionId: String) throws  -> String
+    
+    func configurePersonalRouterJson(hostId: String, configJson: String, externalWebhookSecret: String?, activate: Bool) throws  -> String
+    
+    func createConditionalTimerJson(hostId: String, agentId: String, durationSeconds: UInt64, prompt: String, conditionJson: String) throws  -> String
+    
+    func deleteEventTriggerJson(hostId: String, triggerId: String) throws  -> String
+    
+    func deleteExternalMcpServerJson(hostId: String, serverId: String, cwd: String?) throws  -> String
+    
+    func deleteImChannelJson(hostId: String, channelId: String) throws  -> String
+    
+    func deleteLifecycleHookJson(hostId: String, cwd: String?, hookId: String, scopeJson: String) throws  -> String
+    
+    func deleteManagedSkillJson(hostId: String, skillId: String, cwd: String?) throws  -> String
+    
+    func deletePathRuleJson(reqJson: String) throws  -> String
+    
+    func deleteProfile(hostId: String, profileId: String) throws 
+    
+    func executeExternalIdeMigrationJson(hostId: String, source: String?, cwd: String?, conflictJson: String?) throws  -> String
+    
+    func exportAuditChainJson(hostId: String, afterSeq: UInt64) throws  -> String
+    
+    func exportDiagnosticBundleJson(hostId: String) throws  -> String
+    
+    func exportHermesBridgeConfigJson(hostId: String) throws  -> String
+    
+    func getAuditChainStatusJson(hostId: String) throws  -> String
+    
+    func getCachedSessionTelemetryJson(hostId: String, agentId: String) throws  -> String?
+    
+    func getPersonalRouterStatusJson(hostId: String) throws  -> String
+    
+    func getSessionTelemetryJson(hostId: String, agentId: String) throws  -> String
+    
+    func harvestConversation(hostId: String, agentId: String, summaryNote: String?, appendToWorkspaceBoard: Bool) throws 
+    
+    func importManagedSkillJson(reqJson: String) throws  -> String
+    
+    func inspectExternalIdeMigrationJson(hostId: String, source: String?, cwd: String?, conflictJson: String?) throws  -> String
+    
+    func listEventTriggersJson(hostId: String) throws  -> String
+    
+    func listImChannelsJson(hostId: String) throws  -> String
+    
+    func listInstructionFilesJson(reqJson: String) throws  -> String
+    
+    func listLifecycleHooksJson(hostId: String, cwd: String?) throws  -> String
+    
+    func listPathRulesJson(hostId: String, cwd: String) throws  -> String
+    
+    func matchPathRulesJson(reqJson: String) throws  -> String
+    
+    func probeExternalMcpServerJson(hostId: String, serverId: String, cwd: String?) throws  -> String
+    
+    func readInstructionFileJson(reqJson: String) throws  -> String
+    
+    func readManagedSkillJson(hostId: String, skillId: String, cwd: String?) throws  -> String
+    
+    func recallProjectMemoryJson(hostId: String, cwd: String, query: String, limit: UInt32?, includeUnconfirmed: Bool?) throws  -> String
+    
+    func removeConnectedHost(hostId: String, registrationId: String) throws 
+    
+    func saveInstructionFileJson(reqJson: String) throws  -> String
+    
+    func selectBestOfNWinnerJson(reqJson: String) throws  -> String
+    
+    func setProjectHooksTrustJson(hostId: String, cwd: String, trusted: Bool) throws  -> String
+    
+    func startAccountSlotLoginJson(hostId: String, providerJson: String, slotId: String?, label: String?, isolationKindJson: String?, remoteMode: Bool) throws  -> String
+    
+    func startBatchFanoutJson(reqJson: String) throws  -> String
+    
+    func startBestOfNJson(reqJson: String) throws  -> String
+    
+    func startDagWorkflowJson(reqJson: String) throws  -> String
+    
+    func startMonitorWatchJson(reqJson: String) throws  -> String
+    
+    func submitAccountSlotLoginCodeJson(hostId: String, sessionId: String, code: String) throws  -> String
+    
+    func syncFleetConnectedHosts(targetHostId: String)  -> UInt32
+    
+    func syncOrchestrationSkills(hostId: String, skillIds: [String]) throws 
+    
+    func testEventTriggerJson(hostId: String, triggerId: String, sampleEventType: String, samplePayloadJson: String) throws  -> String
+    
+    func testImChannelJson(hostId: String, channelId: String, targetChatId: String, message: String) throws  -> String
+    
+    func testLifecycleHookJson(hostId: String, cwd: String?, hookId: String, samplePayloadJson: String) throws  -> String
+    
+    func toggleManagedSkillJson(hostId: String, skillId: String, enabled: Bool, cwd: String?) throws  -> String
+    
+    func updateConnectedHost(hostId: String, registrationId: String, label: String?, enabled: Bool?) throws 
+    
+    func updateOrchestrationConfigJson(hostId: String, configJson: String) throws 
+    
+    func updateSandboxConfigJson(hostId: String, sandboxPolicyJson: String?) throws  -> String
+    
+    func upsertEventTriggerJson(reqJson: String) throws  -> String
+    
+    func upsertExternalMcpServerJson(reqJson: String) throws  -> String
+    
+    func upsertImChannelJson(hostId: String, reqJson: String) throws  -> String
+    
+    func upsertLifecycleHookJson(hostId: String, cwd: String?, hookJson: String) throws  -> String
+    
+    func upsertManagedSkillJson(reqJson: String) throws  -> String
+    
+    func upsertPathRuleJson(reqJson: String) throws  -> String
+    
+    func upsertProfileJson(hostId: String, profileJson: String) throws 
+    
+    func upsertProjectMemoryJson(reqJson: String) throws  -> String
+    
+    /**
+     * Ensure `(host_id, terminal_id)` is attached to a wire slot and return its slot number.
+     */
+    func ensureTerminalSlot(hostId: String, terminalId: String) throws  -> UInt8
+    
+    /**
+     * Open a pull-based raw binary PTY stream for `(host_id, terminal_id)` with optional fallback
+     * wire slot. Bind the returned [`FfiTerminalByteStream`] to the terminal surface's lifetime so
+     * reparenting across windows never re-subscribes or duplicates history replay.
+     */
+    func openTerminalByteStream(hostId: String, terminalId: String, slotFallback: UInt8?) throws  -> FfiTerminalByteStream
+    
+    /**
+     * Propagate viewport dimensions (`cols x rows`) for a bound terminal slot (`1..=250`).
+     */
+    func resizeTerminalSlotChecked(hostId: String, slot: UInt8, cols: UInt16, rows: UInt16) throws 
+    
+    /**
+     * Write raw PTY input bytes addressed by `(host_id, terminal_id)`.
+     */
+    func writeTerminalInputByIdBytes(hostId: String, terminalId: String, bytes: Data) throws 
+    
+    /**
+     * Write raw PTY input bytes (mapped from Swift `Data`) to an attached wire slot (`1..=250`)
+     * with fail-closed generation/binding validation.
+     */
+    func writeTerminalInputBytes(hostId: String, slot: UInt8, bytes: Data) throws 
+    
+    func approveVoicePermissionJson(hostId: String, agentId: String, permissionRequestId: String, confirmed: Bool) throws  -> String
+    
+    func callArtifactMcpToolJson(hostId: String, artifactId: String, artifactVersion: UInt32?, toolName: String, argumentsJson: String) throws  -> String
+    
+    func closeBrowserSessionJson(hostId: String, sessionId: String) throws  -> String
+    
+    func closeRemotePreviewTunnel(hostId: String, targetPort: UInt16, proxyHost: String?) throws  -> Bool
+    
+    func createBrowserSessionJson(reqJson: String) throws  -> String
+    
+    func deleteVoiceModelJson(hostId: String, modelId: String) throws  -> String
+    
+    func downloadVoiceModelJson(hostId: String, modelId: String) throws  -> String
+    
+    func executeBrowserActionJson(reqJson: String) throws  -> String
+    
+    func getFimConfigJson(hostId: String) throws  -> String
+    
+    func getVoiceConfigJson(hostId: String) throws  -> String
+    
+    func gitApplyHunkJson(hostId: String, cwd: String, patch: String, reverse: Bool, cached: Bool) throws  -> String
+    
+    func gitCheckoutBranchJson(hostId: String, cwd: String, branch: String, create: Bool, startPoint: String?) throws  -> String
+    
+    func gitListBranchesJson(hostId: String, cwd: String) throws  -> String
+    
+    func gitListConflictsJson(hostId: String, cwd: String) throws  -> String
+    
+    func inspectGitReposJson(hostId: String, path: String, extraDirs: [String]) throws  -> String
+    
+    func installPluginJson(hostId: String, sourcePath: String, enable: Bool) throws  -> String
+    
+    func invokePluginOpJson(hostId: String, pluginId: String, op: String, argsJson: String, cwd: String?) throws  -> String
+    
+    func listBrowserSessionsJson(hostId: String) throws  -> String
+    
+    func listLspServersJson(hostId: String, cwd: String) throws  -> String
+    
+    func lspApplyWorkspaceEditJson(hostId: String, cwd: String, editJson: String) throws  -> String
+    
+    func lspCodeActionJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32, endLine: UInt32, endCol: UInt32, diagnosticsJson: String, content: String?) throws  -> String
+    
+    func lspCompletionJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32, triggerCharacter: String?, content: String?) throws  -> String
+    
+    func lspGetDiagnosticsJson(hostId: String, cwd: String, path: String?) throws  -> String
+    
+    func lspGotoDefinitionJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32) throws  -> String
+    
+    func lspHoverJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32, content: String?) throws  -> String
+    
+    func lspQuerySymbolsJson(hostId: String, cwd: String, query: String, path: String?, limit: UInt32) throws  -> String
+    
+    func lspReferencesJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32, includeDeclaration: Bool, content: String?) throws  -> String
+    
+    func lspRenameJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32, newName: String, content: String?) throws  -> String
+    
+    func openRemotePreviewTunnelJson(hostId: String, targetPort: UInt16, proxyHost: String?) throws  -> String
+    
+    func parseVoiceTranscriptJson(hostId: String, text: String, language: String?, agentId: String?) throws  -> String
+    
+    func predictInlineEditJson(hostId: String, inputJson: String) throws  -> String
+    
+    func readMcpResourceJson(hostId: String, artifactId: String, artifactVersion: UInt32?, uri: String) throws  -> String
+    
+    func renderPluginUiJson(hostId: String, pluginId: String, slotJson: String, cwd: String?, actionId: String?, payloadJson: String?) throws  -> String
+    
+    func restartLspServerJson(hostId: String, cwd: String, serverId: String) throws  -> String
+    
+    func runPrPatrolJson(hostId: String, cwd: String, baseRef: String?, headRef: String?, prNumber: UInt64?, postGithubComments: Bool) throws  -> String
+    
+    func searchWorkspaceSymbolsJson(reqJson: String) throws  -> String
+    
+    func synthesizeVoiceSpeechJson(hostId: String, text: String, language: String?, voiceId: String?) throws  -> String
+    
+    func transcribeVoiceAudioJson(hostId: String, pcm16LeBase64: String, sampleRateHz: UInt32, language: String?, agentId: String?) throws  -> String
+    
+    func uninstallPlugin(hostId: String, pluginId: String) throws 
+    
+    func updateBrowserPolicyJson(hostId: String, policyJson: String) throws  -> String
+    
+    func updateFimConfigJson(hostId: String, configJson: String) throws  -> String
+    
+    func updateVoiceConfigJson(hostId: String, configJson: String) throws  -> String
+    
+}
+/**
+ * Desktop-capable UniFFI handle sharing the exact same `Arc<OrbitAppCore>` as [`OrbitMobileCore`].
+ */
+open class OrbitDesktopCore: OrbitDesktopCoreProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_orbit_ffi_uniffi_fn_clone_orbitdesktopcore(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_orbit_ffi_uniffi_fn_free_orbitdesktopcore(handle, $0) }
+    }
+
+    
+
+    
+open func applyRelayToAllHosts(rawRelayUrl: String)throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_apply_relay_to_all_hosts(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(rawRelayUrl),uniffiCallStatus
+    )
+})
+}
+    
+open func getLocalMachineInfo()throws  -> FfiLocalMachineInfo  {
+    return try  FfiConverterTypeFfiLocalMachineInfo_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_local_machine_info(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Copy the bundled `orbit` CLI sidecar atomically to `~/.local/bin/orbit`.
+     */
+open func installBundledCliToPath()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_install_bundled_cli_to_path(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func listExternalEditors()throws  -> [FfiExternalEditorInfo]  {
+    return try  FfiConverterSequenceTypeFfiExternalEditorInfo.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_list_external_editors(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func listSshHosts()throws  -> [FfiSshHostItem]  {
+    return try  FfiConverterSequenceTypeFfiSshHostItem.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_list_ssh_hosts(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func openInEditor(editor: FfiExternalEditorKind, cwd: String, sshTarget: String?)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_open_in_editor(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFfiExternalEditorKind_lower(editor),
+        FfiConverterString.lower(cwd),
+        FfiConverterOptionString.lower(sshTarget),uniffiCallStatus
+    )
+}
+}
+    
+open func openLocalFileExternally(hostId: String, cwd: String, rawPath: String)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_open_local_file_externally(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(rawPath),uniffiCallStatus
+    )
+}
+}
+    
+open func pairLocalHost()throws  -> FfiHostCard  {
+    return try  FfiConverterTypeFfiHostCard_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_pair_local_host(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func pairSshHost(alias: String, remotePort: UInt16?)throws  -> FfiHostCard  {
+    return try  FfiConverterTypeFfiHostCard_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_pair_ssh_host(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(alias),
+        FfiConverterOptionUInt16.lower(remotePort),uniffiCallStatus
+    )
+})
+}
+    
+open func probeLocalProviderReadinessJson()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_probe_local_provider_readiness_json(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func provisionCloudflareTunnelRelay(alias: String, relayPort: UInt16, allowedPubkeys: [String], publicHostname: String?, tunnelToken: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_provision_cloudflare_tunnel_relay(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(alias),
+        FfiConverterUInt16.lower(relayPort),
+        FfiConverterSequenceString.lower(allowedPubkeys),
+        FfiConverterOptionString.lower(publicHostname),
+        FfiConverterOptionString.lower(tunnelToken),uniffiCallStatus
+    )
+})
+}
+    
+open func provisionSshRelay(alias: String, fallbackHostname: String, relayPort: UInt16, allowedPubkeys: [String])throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_provision_ssh_relay(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(alias),
+        FfiConverterString.lower(fallbackHostname),
+        FfiConverterUInt16.lower(relayPort),
+        FfiConverterSequenceString.lower(allowedPubkeys),uniffiCallStatus
+    )
+})
+}
+    
+open func resolveHostHomeDir(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_resolve_host_home_dir(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Export a conversation transcript and write it atomically (`0600`, UUID staging, symlink-safe)
+     * to `destination_path`.
+     */
+open func saveExportedTranscriptToPath(hostId: String, agentId: String, options: FfiExportOptions, destinationPath: String)throws  -> UInt64  {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_save_exported_transcript_to_path(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),
+        FfiConverterTypeFfiExportOptions_lower(options),
+        FfiConverterString.lower(destinationPath),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Stream a local or remote media/workspace file directly to `destination_path` on disk.
+     * Returns the total bytes written.
+     */
+open func saveMediaFile(hostId: String, cwd: String, path: String, destinationPath: String)throws  -> UInt64  {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_save_media_file(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(path),
+        FfiConverterString.lower(destinationPath),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Upload/stage raw binary attachment bytes onto a local or remote host.
+     */
+open func stageHostAttachmentBytes(hostId: String, filename: String, bytes: Data)throws  -> FfiStagedAttachmentInfo  {
+    return try  FfiConverterTypeFfiStagedAttachmentInfo_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_stage_host_attachment_bytes(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(filename),
+        FfiConverterData.lower(bytes),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Synchronize `~/.local/bin/orbit` strictly from the bundled signed sidecar (never downgrading)
+     * and hot-restart the local daemon without killing running `orbit shim` processes.
+     */
+open func syncLocalDaemon(force: Bool)throws  -> FfiLocalDaemonSyncResult  {
+    return try  FfiConverterTypeFfiLocalDaemonSyncResult_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_sync_local_daemon(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(force),uniffiCallStatus
+    )
+})
+}
+    
+open func upgradeRemoteDaemonOverSsh(alias: String, explicitPort: UInt16?)throws  -> FfiSshDaemonUpgradeResult  {
+    return try  FfiConverterTypeFfiSshDaemonUpgradeResult_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_upgrade_remote_daemon_over_ssh(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(alias),
+        FfiConverterOptionUInt16.lower(explicitPort),uniffiCallStatus
+    )
+})
+}
+    
+open func addConnectedHost(hostId: String, label: String?, pairingUri: String, sshAlias: String?, remoteDaemonPort: UInt16?)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_add_connected_host(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(label),
+        FfiConverterString.lower(pairingUri),
+        FfiConverterOptionString.lower(sshAlias),
+        FfiConverterOptionUInt16.lower(remoteDaemonPort),uniffiCallStatus
+    )
+}
+}
+    
+open func cancelAccountSlotLoginJson(hostId: String, sessionId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_cancel_account_slot_login_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(sessionId),uniffiCallStatus
+    )
+})
+}
+    
+open func configurePersonalRouterJson(hostId: String, configJson: String, externalWebhookSecret: String?, activate: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_configure_personal_router_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(configJson),
+        FfiConverterOptionString.lower(externalWebhookSecret),
+        FfiConverterBool.lower(activate),uniffiCallStatus
+    )
+})
+}
+    
+open func createConditionalTimerJson(hostId: String, agentId: String, durationSeconds: UInt64, prompt: String, conditionJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_create_conditional_timer_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),
+        FfiConverterUInt64.lower(durationSeconds),
+        FfiConverterString.lower(prompt),
+        FfiConverterString.lower(conditionJson),uniffiCallStatus
+    )
+})
+}
+    
+open func deleteEventTriggerJson(hostId: String, triggerId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_delete_event_trigger_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(triggerId),uniffiCallStatus
+    )
+})
+}
+    
+open func deleteExternalMcpServerJson(hostId: String, serverId: String, cwd: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_delete_external_mcp_server_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(serverId),
+        FfiConverterOptionString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func deleteImChannelJson(hostId: String, channelId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_delete_im_channel_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(channelId),uniffiCallStatus
+    )
+})
+}
+    
+open func deleteLifecycleHookJson(hostId: String, cwd: String?, hookId: String, scopeJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_delete_lifecycle_hook_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(cwd),
+        FfiConverterString.lower(hookId),
+        FfiConverterString.lower(scopeJson),uniffiCallStatus
+    )
+})
+}
+    
+open func deleteManagedSkillJson(hostId: String, skillId: String, cwd: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_delete_managed_skill_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(skillId),
+        FfiConverterOptionString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func deletePathRuleJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_delete_path_rule_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func deleteProfile(hostId: String, profileId: String)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_delete_profile(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(profileId),uniffiCallStatus
+    )
+}
+}
+    
+open func executeExternalIdeMigrationJson(hostId: String, source: String?, cwd: String?, conflictJson: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_execute_external_ide_migration_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(source),
+        FfiConverterOptionString.lower(cwd),
+        FfiConverterOptionString.lower(conflictJson),uniffiCallStatus
+    )
+})
+}
+    
+open func exportAuditChainJson(hostId: String, afterSeq: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_export_audit_chain_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterUInt64.lower(afterSeq),uniffiCallStatus
+    )
+})
+}
+    
+open func exportDiagnosticBundleJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_export_diagnostic_bundle_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+open func exportHermesBridgeConfigJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_export_hermes_bridge_config_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+open func getAuditChainStatusJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_audit_chain_status_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+open func getCachedSessionTelemetryJson(hostId: String, agentId: String)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_cached_session_telemetry_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),uniffiCallStatus
+    )
+})
+}
+    
+open func getPersonalRouterStatusJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_personal_router_status_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+open func getSessionTelemetryJson(hostId: String, agentId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_session_telemetry_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),uniffiCallStatus
+    )
+})
+}
+    
+open func harvestConversation(hostId: String, agentId: String, summaryNote: String?, appendToWorkspaceBoard: Bool)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_harvest_conversation(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),
+        FfiConverterOptionString.lower(summaryNote),
+        FfiConverterBool.lower(appendToWorkspaceBoard),uniffiCallStatus
+    )
+}
+}
+    
+open func importManagedSkillJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_import_managed_skill_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func inspectExternalIdeMigrationJson(hostId: String, source: String?, cwd: String?, conflictJson: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_inspect_external_ide_migration_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(source),
+        FfiConverterOptionString.lower(cwd),
+        FfiConverterOptionString.lower(conflictJson),uniffiCallStatus
+    )
+})
+}
+    
+open func listEventTriggersJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_list_event_triggers_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+open func listImChannelsJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_list_im_channels_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+open func listInstructionFilesJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_list_instruction_files_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func listLifecycleHooksJson(hostId: String, cwd: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_list_lifecycle_hooks_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func listPathRulesJson(hostId: String, cwd: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_list_path_rules_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func matchPathRulesJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_match_path_rules_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func probeExternalMcpServerJson(hostId: String, serverId: String, cwd: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_probe_external_mcp_server_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(serverId),
+        FfiConverterOptionString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func readInstructionFileJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_read_instruction_file_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func readManagedSkillJson(hostId: String, skillId: String, cwd: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_read_managed_skill_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(skillId),
+        FfiConverterOptionString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func recallProjectMemoryJson(hostId: String, cwd: String, query: String, limit: UInt32?, includeUnconfirmed: Bool?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_recall_project_memory_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(query),
+        FfiConverterOptionUInt32.lower(limit),
+        FfiConverterOptionBool.lower(includeUnconfirmed),uniffiCallStatus
+    )
+})
+}
+    
+open func removeConnectedHost(hostId: String, registrationId: String)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_remove_connected_host(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(registrationId),uniffiCallStatus
+    )
+}
+}
+    
+open func saveInstructionFileJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_save_instruction_file_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func selectBestOfNWinnerJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_select_best_of_n_winner_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func setProjectHooksTrustJson(hostId: String, cwd: String, trusted: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_set_project_hooks_trust_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterBool.lower(trusted),uniffiCallStatus
+    )
+})
+}
+    
+open func startAccountSlotLoginJson(hostId: String, providerJson: String, slotId: String?, label: String?, isolationKindJson: String?, remoteMode: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_start_account_slot_login_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(providerJson),
+        FfiConverterOptionString.lower(slotId),
+        FfiConverterOptionString.lower(label),
+        FfiConverterOptionString.lower(isolationKindJson),
+        FfiConverterBool.lower(remoteMode),uniffiCallStatus
+    )
+})
+}
+    
+open func startBatchFanoutJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_start_batch_fanout_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func startBestOfNJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_start_best_of_n_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func startDagWorkflowJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_start_dag_workflow_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func startMonitorWatchJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_start_monitor_watch_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func submitAccountSlotLoginCodeJson(hostId: String, sessionId: String, code: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_submit_account_slot_login_code_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(sessionId),
+        FfiConverterString.lower(code),uniffiCallStatus
+    )
+})
+}
+    
+open func syncFleetConnectedHosts(targetHostId: String) -> UInt32  {
+    return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_sync_fleet_connected_hosts(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(targetHostId),uniffiCallStatus
+    )
+})
+}
+    
+open func syncOrchestrationSkills(hostId: String, skillIds: [String])throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_sync_orchestration_skills(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterSequenceString.lower(skillIds),uniffiCallStatus
+    )
+}
+}
+    
+open func testEventTriggerJson(hostId: String, triggerId: String, sampleEventType: String, samplePayloadJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_test_event_trigger_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(triggerId),
+        FfiConverterString.lower(sampleEventType),
+        FfiConverterString.lower(samplePayloadJson),uniffiCallStatus
+    )
+})
+}
+    
+open func testImChannelJson(hostId: String, channelId: String, targetChatId: String, message: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_test_im_channel_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(channelId),
+        FfiConverterString.lower(targetChatId),
+        FfiConverterString.lower(message),uniffiCallStatus
+    )
+})
+}
+    
+open func testLifecycleHookJson(hostId: String, cwd: String?, hookId: String, samplePayloadJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_test_lifecycle_hook_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(cwd),
+        FfiConverterString.lower(hookId),
+        FfiConverterString.lower(samplePayloadJson),uniffiCallStatus
+    )
+})
+}
+    
+open func toggleManagedSkillJson(hostId: String, skillId: String, enabled: Bool, cwd: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_toggle_managed_skill_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(skillId),
+        FfiConverterBool.lower(enabled),
+        FfiConverterOptionString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func updateConnectedHost(hostId: String, registrationId: String, label: String?, enabled: Bool?)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_update_connected_host(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(registrationId),
+        FfiConverterOptionString.lower(label),
+        FfiConverterOptionBool.lower(enabled),uniffiCallStatus
+    )
+}
+}
+    
+open func updateOrchestrationConfigJson(hostId: String, configJson: String)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_update_orchestration_config_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(configJson),uniffiCallStatus
+    )
+}
+}
+    
+open func updateSandboxConfigJson(hostId: String, sandboxPolicyJson: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_update_sandbox_config_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(sandboxPolicyJson),uniffiCallStatus
+    )
+})
+}
+    
+open func upsertEventTriggerJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_upsert_event_trigger_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func upsertExternalMcpServerJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_upsert_external_mcp_server_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func upsertImChannelJson(hostId: String, reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_upsert_im_channel_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func upsertLifecycleHookJson(hostId: String, cwd: String?, hookJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_upsert_lifecycle_hook_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(cwd),
+        FfiConverterString.lower(hookJson),uniffiCallStatus
+    )
+})
+}
+    
+open func upsertManagedSkillJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_upsert_managed_skill_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func upsertPathRuleJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_upsert_path_rule_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func upsertProfileJson(hostId: String, profileJson: String)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_upsert_profile_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(profileJson),uniffiCallStatus
+    )
+}
+}
+    
+open func upsertProjectMemoryJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_upsert_project_memory_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Ensure `(host_id, terminal_id)` is attached to a wire slot and return its slot number.
+     */
+open func ensureTerminalSlot(hostId: String, terminalId: String)throws  -> UInt8  {
+    return try  FfiConverterUInt8.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_ensure_terminal_slot(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(terminalId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Open a pull-based raw binary PTY stream for `(host_id, terminal_id)` with optional fallback
+     * wire slot. Bind the returned [`FfiTerminalByteStream`] to the terminal surface's lifetime so
+     * reparenting across windows never re-subscribes or duplicates history replay.
+     */
+open func openTerminalByteStream(hostId: String, terminalId: String, slotFallback: UInt8?)throws  -> FfiTerminalByteStream  {
+    return try  FfiConverterTypeFfiTerminalByteStream_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_open_terminal_byte_stream(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(terminalId),
+        FfiConverterOptionUInt8.lower(slotFallback),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Propagate viewport dimensions (`cols x rows`) for a bound terminal slot (`1..=250`).
+     */
+open func resizeTerminalSlotChecked(hostId: String, slot: UInt8, cols: UInt16, rows: UInt16)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_resize_terminal_slot_checked(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterUInt8.lower(slot),
+        FfiConverterUInt16.lower(cols),
+        FfiConverterUInt16.lower(rows),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Write raw PTY input bytes addressed by `(host_id, terminal_id)`.
+     */
+open func writeTerminalInputByIdBytes(hostId: String, terminalId: String, bytes: Data)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_write_terminal_input_by_id_bytes(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(terminalId),
+        FfiConverterData.lower(bytes),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Write raw PTY input bytes (mapped from Swift `Data`) to an attached wire slot (`1..=250`)
+     * with fail-closed generation/binding validation.
+     */
+open func writeTerminalInputBytes(hostId: String, slot: UInt8, bytes: Data)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_write_terminal_input_bytes(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterUInt8.lower(slot),
+        FfiConverterData.lower(bytes),uniffiCallStatus
+    )
+}
+}
+    
+open func approveVoicePermissionJson(hostId: String, agentId: String, permissionRequestId: String, confirmed: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_approve_voice_permission_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),
+        FfiConverterString.lower(permissionRequestId),
+        FfiConverterBool.lower(confirmed),uniffiCallStatus
+    )
+})
+}
+    
+open func callArtifactMcpToolJson(hostId: String, artifactId: String, artifactVersion: UInt32?, toolName: String, argumentsJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_call_artifact_mcp_tool_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(artifactId),
+        FfiConverterOptionUInt32.lower(artifactVersion),
+        FfiConverterString.lower(toolName),
+        FfiConverterString.lower(argumentsJson),uniffiCallStatus
+    )
+})
+}
+    
+open func closeBrowserSessionJson(hostId: String, sessionId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_close_browser_session_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(sessionId),uniffiCallStatus
+    )
+})
+}
+    
+open func closeRemotePreviewTunnel(hostId: String, targetPort: UInt16, proxyHost: String?)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_close_remote_preview_tunnel(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterUInt16.lower(targetPort),
+        FfiConverterOptionString.lower(proxyHost),uniffiCallStatus
+    )
+})
+}
+    
+open func createBrowserSessionJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_create_browser_session_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func deleteVoiceModelJson(hostId: String, modelId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_delete_voice_model_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(modelId),uniffiCallStatus
+    )
+})
+}
+    
+open func downloadVoiceModelJson(hostId: String, modelId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_download_voice_model_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(modelId),uniffiCallStatus
+    )
+})
+}
+    
+open func executeBrowserActionJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_execute_browser_action_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func getFimConfigJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_fim_config_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+open func getVoiceConfigJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_voice_config_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+open func gitApplyHunkJson(hostId: String, cwd: String, patch: String, reverse: Bool, cached: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_git_apply_hunk_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(patch),
+        FfiConverterBool.lower(reverse),
+        FfiConverterBool.lower(cached),uniffiCallStatus
+    )
+})
+}
+    
+open func gitCheckoutBranchJson(hostId: String, cwd: String, branch: String, create: Bool, startPoint: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_git_checkout_branch_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(branch),
+        FfiConverterBool.lower(create),
+        FfiConverterOptionString.lower(startPoint),uniffiCallStatus
+    )
+})
+}
+    
+open func gitListBranchesJson(hostId: String, cwd: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_git_list_branches_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func gitListConflictsJson(hostId: String, cwd: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_git_list_conflicts_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func inspectGitReposJson(hostId: String, path: String, extraDirs: [String])throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_inspect_git_repos_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(path),
+        FfiConverterSequenceString.lower(extraDirs),uniffiCallStatus
+    )
+})
+}
+    
+open func installPluginJson(hostId: String, sourcePath: String, enable: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_install_plugin_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(sourcePath),
+        FfiConverterBool.lower(enable),uniffiCallStatus
+    )
+})
+}
+    
+open func invokePluginOpJson(hostId: String, pluginId: String, op: String, argsJson: String, cwd: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_invoke_plugin_op_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(pluginId),
+        FfiConverterString.lower(op),
+        FfiConverterString.lower(argsJson),
+        FfiConverterOptionString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func listBrowserSessionsJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_list_browser_sessions_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+open func listLspServersJson(hostId: String, cwd: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_list_lsp_servers_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func lspApplyWorkspaceEditJson(hostId: String, cwd: String, editJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_lsp_apply_workspace_edit_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(editJson),uniffiCallStatus
+    )
+})
+}
+    
+open func lspCodeActionJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32, endLine: UInt32, endCol: UInt32, diagnosticsJson: String, content: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_lsp_code_action_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(path),
+        FfiConverterUInt32.lower(line),
+        FfiConverterUInt32.lower(col),
+        FfiConverterUInt32.lower(endLine),
+        FfiConverterUInt32.lower(endCol),
+        FfiConverterString.lower(diagnosticsJson),
+        FfiConverterOptionString.lower(content),uniffiCallStatus
+    )
+})
+}
+    
+open func lspCompletionJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32, triggerCharacter: String?, content: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_lsp_completion_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(path),
+        FfiConverterUInt32.lower(line),
+        FfiConverterUInt32.lower(col),
+        FfiConverterOptionString.lower(triggerCharacter),
+        FfiConverterOptionString.lower(content),uniffiCallStatus
+    )
+})
+}
+    
+open func lspGetDiagnosticsJson(hostId: String, cwd: String, path: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_lsp_get_diagnostics_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterOptionString.lower(path),uniffiCallStatus
+    )
+})
+}
+    
+open func lspGotoDefinitionJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_lsp_goto_definition_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(path),
+        FfiConverterUInt32.lower(line),
+        FfiConverterUInt32.lower(col),uniffiCallStatus
+    )
+})
+}
+    
+open func lspHoverJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32, content: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_lsp_hover_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(path),
+        FfiConverterUInt32.lower(line),
+        FfiConverterUInt32.lower(col),
+        FfiConverterOptionString.lower(content),uniffiCallStatus
+    )
+})
+}
+    
+open func lspQuerySymbolsJson(hostId: String, cwd: String, query: String, path: String?, limit: UInt32)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_lsp_query_symbols_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(query),
+        FfiConverterOptionString.lower(path),
+        FfiConverterUInt32.lower(limit),uniffiCallStatus
+    )
+})
+}
+    
+open func lspReferencesJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32, includeDeclaration: Bool, content: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_lsp_references_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(path),
+        FfiConverterUInt32.lower(line),
+        FfiConverterUInt32.lower(col),
+        FfiConverterBool.lower(includeDeclaration),
+        FfiConverterOptionString.lower(content),uniffiCallStatus
+    )
+})
+}
+    
+open func lspRenameJson(hostId: String, cwd: String, path: String, line: UInt32, col: UInt32, newName: String, content: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_lsp_rename_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(path),
+        FfiConverterUInt32.lower(line),
+        FfiConverterUInt32.lower(col),
+        FfiConverterString.lower(newName),
+        FfiConverterOptionString.lower(content),uniffiCallStatus
+    )
+})
+}
+    
+open func openRemotePreviewTunnelJson(hostId: String, targetPort: UInt16, proxyHost: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_open_remote_preview_tunnel_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterUInt16.lower(targetPort),
+        FfiConverterOptionString.lower(proxyHost),uniffiCallStatus
+    )
+})
+}
+    
+open func parseVoiceTranscriptJson(hostId: String, text: String, language: String?, agentId: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_parse_voice_transcript_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(text),
+        FfiConverterOptionString.lower(language),
+        FfiConverterOptionString.lower(agentId),uniffiCallStatus
+    )
+})
+}
+    
+open func predictInlineEditJson(hostId: String, inputJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_predict_inline_edit_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(inputJson),uniffiCallStatus
+    )
+})
+}
+    
+open func readMcpResourceJson(hostId: String, artifactId: String, artifactVersion: UInt32?, uri: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_read_mcp_resource_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(artifactId),
+        FfiConverterOptionUInt32.lower(artifactVersion),
+        FfiConverterString.lower(uri),uniffiCallStatus
+    )
+})
+}
+    
+open func renderPluginUiJson(hostId: String, pluginId: String, slotJson: String, cwd: String?, actionId: String?, payloadJson: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_render_plugin_ui_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(pluginId),
+        FfiConverterString.lower(slotJson),
+        FfiConverterOptionString.lower(cwd),
+        FfiConverterOptionString.lower(actionId),
+        FfiConverterOptionString.lower(payloadJson),uniffiCallStatus
+    )
+})
+}
+    
+open func restartLspServerJson(hostId: String, cwd: String, serverId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_restart_lsp_server_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(serverId),uniffiCallStatus
+    )
+})
+}
+    
+open func runPrPatrolJson(hostId: String, cwd: String, baseRef: String?, headRef: String?, prNumber: UInt64?, postGithubComments: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_run_pr_patrol_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterOptionString.lower(baseRef),
+        FfiConverterOptionString.lower(headRef),
+        FfiConverterOptionUInt64.lower(prNumber),
+        FfiConverterBool.lower(postGithubComments),uniffiCallStatus
+    )
+})
+}
+    
+open func searchWorkspaceSymbolsJson(reqJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_search_workspace_symbols_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+})
+}
+    
+open func synthesizeVoiceSpeechJson(hostId: String, text: String, language: String?, voiceId: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_synthesize_voice_speech_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(text),
+        FfiConverterOptionString.lower(language),
+        FfiConverterOptionString.lower(voiceId),uniffiCallStatus
+    )
+})
+}
+    
+open func transcribeVoiceAudioJson(hostId: String, pcm16LeBase64: String, sampleRateHz: UInt32, language: String?, agentId: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_transcribe_voice_audio_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(pcm16LeBase64),
+        FfiConverterUInt32.lower(sampleRateHz),
+        FfiConverterOptionString.lower(language),
+        FfiConverterOptionString.lower(agentId),uniffiCallStatus
+    )
+})
+}
+    
+open func uninstallPlugin(hostId: String, pluginId: String)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_uninstall_plugin(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(pluginId),uniffiCallStatus
+    )
+}
+}
+    
+open func updateBrowserPolicyJson(hostId: String, policyJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_update_browser_policy_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(policyJson),uniffiCallStatus
+    )
+})
+}
+    
+open func updateFimConfigJson(hostId: String, configJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_update_fim_config_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(configJson),uniffiCallStatus
+    )
+})
+}
+    
+open func updateVoiceConfigJson(hostId: String, configJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_update_voice_config_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(configJson),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOrbitDesktopCore: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = OrbitDesktopCore
+
+    public static func lift(_ handle: UInt64) throws -> OrbitDesktopCore {
+        return OrbitDesktopCore(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: OrbitDesktopCore) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OrbitDesktopCore {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: OrbitDesktopCore, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOrbitDesktopCore_lift(_ handle: UInt64) throws -> OrbitDesktopCore {
+    return try FfiConverterTypeOrbitDesktopCore.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOrbitDesktopCore_lower(_ value: OrbitDesktopCore) -> UInt64 {
+    return FfiConverterTypeOrbitDesktopCore.lower(value)
 }
 
 
@@ -1325,6 +3380,11 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func writeWorkspaceFile(req: FfiWriteWorkspaceFileRequest) throws  -> FfiWorkspaceFileWriteResult
     
+    /**
+     * Obtain the [`OrbitDesktopCore`] facade sharing this core's underlying `Arc<OrbitAppCore>`.
+     */
+    func desktopBridge()  -> OrbitDesktopCore
+    
     func agentStagePrependDelta(req: FfiAgentStagePrependRequest)  -> FfiAgentStagePrependDelta
     
     func agentStageTurnsSlice(hostId: String, agentId: String, startTurnIndex: UInt32, count: UInt32)  -> [FfiStageTurn]
@@ -1568,6 +3628,20 @@ public static func openWithOptions(dbPath: String, autoDiscoverLocal: Bool)throw
     uniffi_orbit_ffi_uniffi_fn_constructor_orbitmobilecore_open_with_options(
         FfiConverterString.lower(dbPath),
         FfiConverterBool.lower(autoDiscoverLocal),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Open an [`OrbitMobileCore`] with full native desktop options: exclusive cross-process lock,
+     * optional 32-byte Keychain master key, optional one-time online backup seeding from a legacy
+     * unkeyed SQLite database, local daemon discovery, and desktop Tokio worker concurrency.
+     */
+public static func openDesktop(req: FfiDesktopOpenRequest)throws  -> OrbitMobileCore  {
+    return try  FfiConverterTypeOrbitMobileCore_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_constructor_orbitmobilecore_open_desktop(
+        FfiConverterTypeFfiDesktopOpenRequest_lower(req),uniffiCallStatus
     )
 })
 }
@@ -3960,6 +6034,18 @@ open func writeWorkspaceFile(req: FfiWriteWorkspaceFileRequest)throws  -> FfiWor
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_write_workspace_file(
             self.uniffiCloneHandle(),
         FfiConverterTypeFfiWriteWorkspaceFileRequest_lower(req),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Obtain the [`OrbitDesktopCore`] facade sharing this core's underlying `Arc<OrbitAppCore>`.
+     */
+open func desktopBridge() -> OrbitDesktopCore  {
+    return try!  FfiConverterTypeOrbitDesktopCore_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_desktop_bridge(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -9959,6 +12045,83 @@ public func FfiConverterTypeFfiDeleteWorkspaceEntryRequest_lower(_ value: FfiDel
 }
 
 
+/**
+ * Request payload for `OrbitMobileCore::open_desktop`.
+ */
+public struct FfiDesktopOpenRequest: Equatable, Hashable {
+    public var dbPath: String
+    public var autoDiscoverLocalDaemon: Bool
+    public var masterKeyBytes: Data?
+    public var requireExclusiveLock: Bool
+    public var lockRetryTimeoutMs: UInt32?
+    public var backupSeedFrom: String?
+    public var workerThreads: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(dbPath: String, autoDiscoverLocalDaemon: Bool, masterKeyBytes: Data?, requireExclusiveLock: Bool, lockRetryTimeoutMs: UInt32?, backupSeedFrom: String?, workerThreads: UInt32?) {
+        self.dbPath = dbPath
+        self.autoDiscoverLocalDaemon = autoDiscoverLocalDaemon
+        self.masterKeyBytes = masterKeyBytes
+        self.requireExclusiveLock = requireExclusiveLock
+        self.lockRetryTimeoutMs = lockRetryTimeoutMs
+        self.backupSeedFrom = backupSeedFrom
+        self.workerThreads = workerThreads
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiDesktopOpenRequest: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDesktopOpenRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDesktopOpenRequest {
+        return
+            try FfiDesktopOpenRequest(
+                dbPath: FfiConverterString.read(from: &buf), 
+                autoDiscoverLocalDaemon: FfiConverterBool.read(from: &buf), 
+                masterKeyBytes: FfiConverterOptionData.read(from: &buf), 
+                requireExclusiveLock: FfiConverterBool.read(from: &buf), 
+                lockRetryTimeoutMs: FfiConverterOptionUInt32.read(from: &buf), 
+                backupSeedFrom: FfiConverterOptionString.read(from: &buf), 
+                workerThreads: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDesktopOpenRequest, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.dbPath, into: &buf)
+        FfiConverterBool.write(value.autoDiscoverLocalDaemon, into: &buf)
+        FfiConverterOptionData.write(value.masterKeyBytes, into: &buf)
+        FfiConverterBool.write(value.requireExclusiveLock, into: &buf)
+        FfiConverterOptionUInt32.write(value.lockRetryTimeoutMs, into: &buf)
+        FfiConverterOptionString.write(value.backupSeedFrom, into: &buf)
+        FfiConverterOptionUInt32.write(value.workerThreads, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDesktopOpenRequest_lift(_ buf: RustBuffer) throws -> FfiDesktopOpenRequest {
+    return try FfiConverterTypeFfiDesktopOpenRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDesktopOpenRequest_lower(_ value: FfiDesktopOpenRequest) -> RustBuffer {
+    return FfiConverterTypeFfiDesktopOpenRequest.lower(value)
+}
+
+
 public struct FfiDiffFile: Equatable, Hashable {
     public var path: String
     public var additions: UInt32
@@ -10480,6 +12643,64 @@ public func FfiConverterTypeFfiExportedTranscript_lift(_ buf: RustBuffer) throws
 #endif
 public func FfiConverterTypeFfiExportedTranscript_lower(_ value: FfiExportedTranscript) -> RustBuffer {
     return FfiConverterTypeFfiExportedTranscript.lower(value)
+}
+
+
+public struct FfiExternalEditorInfo: Equatable, Hashable {
+    public var kind: FfiExternalEditorKind
+    public var label: String
+    public var installed: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kind: FfiExternalEditorKind, label: String, installed: Bool) {
+        self.kind = kind
+        self.label = label
+        self.installed = installed
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiExternalEditorInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiExternalEditorInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiExternalEditorInfo {
+        return
+            try FfiExternalEditorInfo(
+                kind: FfiConverterTypeFfiExternalEditorKind.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                installed: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiExternalEditorInfo, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiExternalEditorKind.write(value.kind, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterBool.write(value.installed, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiExternalEditorInfo_lift(_ buf: RustBuffer) throws -> FfiExternalEditorInfo {
+    return try FfiConverterTypeFfiExternalEditorInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiExternalEditorInfo_lower(_ value: FfiExternalEditorInfo) -> RustBuffer {
+    return FfiConverterTypeFfiExternalEditorInfo.lower(value)
 }
 
 
@@ -12400,6 +14621,122 @@ public func FfiConverterTypeFfiLaunchpadProject_lift(_ buf: RustBuffer) throws -
 #endif
 public func FfiConverterTypeFfiLaunchpadProject_lower(_ value: FfiLaunchpadProject) -> RustBuffer {
     return FfiConverterTypeFfiLaunchpadProject.lower(value)
+}
+
+
+public struct FfiLocalDaemonSyncResult: Equatable, Hashable {
+    public var status: String
+    public var daemonVersion: String?
+    public var source: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(status: String, daemonVersion: String?, source: String) {
+        self.status = status
+        self.daemonVersion = daemonVersion
+        self.source = source
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiLocalDaemonSyncResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLocalDaemonSyncResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLocalDaemonSyncResult {
+        return
+            try FfiLocalDaemonSyncResult(
+                status: FfiConverterString.read(from: &buf), 
+                daemonVersion: FfiConverterOptionString.read(from: &buf), 
+                source: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLocalDaemonSyncResult, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.status, into: &buf)
+        FfiConverterOptionString.write(value.daemonVersion, into: &buf)
+        FfiConverterString.write(value.source, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLocalDaemonSyncResult_lift(_ buf: RustBuffer) throws -> FfiLocalDaemonSyncResult {
+    return try FfiConverterTypeFfiLocalDaemonSyncResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLocalDaemonSyncResult_lower(_ value: FfiLocalDaemonSyncResult) -> RustBuffer {
+    return FfiConverterTypeFfiLocalDaemonSyncResult.lower(value)
+}
+
+
+public struct FfiLocalMachineInfo: Equatable, Hashable {
+    public var hostname: String
+    public var hostId: String?
+    public var osArch: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(hostname: String, hostId: String?, osArch: String) {
+        self.hostname = hostname
+        self.hostId = hostId
+        self.osArch = osArch
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiLocalMachineInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLocalMachineInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLocalMachineInfo {
+        return
+            try FfiLocalMachineInfo(
+                hostname: FfiConverterString.read(from: &buf), 
+                hostId: FfiConverterOptionString.read(from: &buf), 
+                osArch: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLocalMachineInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.hostname, into: &buf)
+        FfiConverterOptionString.write(value.hostId, into: &buf)
+        FfiConverterString.write(value.osArch, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLocalMachineInfo_lift(_ buf: RustBuffer) throws -> FfiLocalMachineInfo {
+    return try FfiConverterTypeFfiLocalMachineInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLocalMachineInfo_lower(_ value: FfiLocalMachineInfo) -> RustBuffer {
+    return FfiConverterTypeFfiLocalMachineInfo.lower(value)
 }
 
 
@@ -17229,6 +19566,126 @@ public func FfiConverterTypeFfiSpawnWorkspacePeerRequest_lower(_ value: FfiSpawn
 }
 
 
+public struct FfiSshDaemonUpgradeResult: Equatable, Hashable {
+    public var summary: String
+    public var upgradedVersion: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(summary: String, upgradedVersion: String?) {
+        self.summary = summary
+        self.upgradedVersion = upgradedVersion
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiSshDaemonUpgradeResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSshDaemonUpgradeResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSshDaemonUpgradeResult {
+        return
+            try FfiSshDaemonUpgradeResult(
+                summary: FfiConverterString.read(from: &buf), 
+                upgradedVersion: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiSshDaemonUpgradeResult, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.summary, into: &buf)
+        FfiConverterOptionString.write(value.upgradedVersion, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSshDaemonUpgradeResult_lift(_ buf: RustBuffer) throws -> FfiSshDaemonUpgradeResult {
+    return try FfiConverterTypeFfiSshDaemonUpgradeResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSshDaemonUpgradeResult_lower(_ value: FfiSshDaemonUpgradeResult) -> RustBuffer {
+    return FfiConverterTypeFfiSshDaemonUpgradeResult.lower(value)
+}
+
+
+public struct FfiSshHostItem: Equatable, Hashable {
+    public var alias: String
+    public var hostName: String
+    public var user: String?
+    public var port: UInt16?
+    public var displayTarget: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(alias: String, hostName: String, user: String?, port: UInt16?, displayTarget: String) {
+        self.alias = alias
+        self.hostName = hostName
+        self.user = user
+        self.port = port
+        self.displayTarget = displayTarget
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiSshHostItem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSshHostItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSshHostItem {
+        return
+            try FfiSshHostItem(
+                alias: FfiConverterString.read(from: &buf), 
+                hostName: FfiConverterString.read(from: &buf), 
+                user: FfiConverterOptionString.read(from: &buf), 
+                port: FfiConverterOptionUInt16.read(from: &buf), 
+                displayTarget: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiSshHostItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.alias, into: &buf)
+        FfiConverterString.write(value.hostName, into: &buf)
+        FfiConverterOptionString.write(value.user, into: &buf)
+        FfiConverterOptionUInt16.write(value.port, into: &buf)
+        FfiConverterString.write(value.displayTarget, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSshHostItem_lift(_ buf: RustBuffer) throws -> FfiSshHostItem {
+    return try FfiConverterTypeFfiSshHostItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSshHostItem_lower(_ value: FfiSshHostItem) -> RustBuffer {
+    return FfiConverterTypeFfiSshHostItem.lower(value)
+}
+
+
 public struct FfiStageTurn: Equatable, Hashable {
     public var key: String
     public var turnIndex: UInt32
@@ -17473,6 +19930,64 @@ public func FfiConverterTypeFfiStagedAttachment_lower(_ value: FfiStagedAttachme
 }
 
 
+public struct FfiStagedAttachmentInfo: Equatable, Hashable {
+    public var path: String
+    public var filename: String
+    public var sizeBytes: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(path: String, filename: String, sizeBytes: UInt64) {
+        self.path = path
+        self.filename = filename
+        self.sizeBytes = sizeBytes
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiStagedAttachmentInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiStagedAttachmentInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiStagedAttachmentInfo {
+        return
+            try FfiStagedAttachmentInfo(
+                path: FfiConverterString.read(from: &buf), 
+                filename: FfiConverterString.read(from: &buf), 
+                sizeBytes: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiStagedAttachmentInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterString.write(value.filename, into: &buf)
+        FfiConverterUInt64.write(value.sizeBytes, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiStagedAttachmentInfo_lift(_ buf: RustBuffer) throws -> FfiStagedAttachmentInfo {
+    return try FfiConverterTypeFfiStagedAttachmentInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiStagedAttachmentInfo_lower(_ value: FfiStagedAttachmentInfo) -> RustBuffer {
+    return FfiConverterTypeFfiStagedAttachmentInfo.lower(value)
+}
+
+
 public struct FfiSubagentLineageStep: Equatable, Hashable {
     public var hostId: String
     public var agentId: String
@@ -17628,6 +20143,89 @@ public func FfiConverterTypeFfiTableRow_lift(_ buf: RustBuffer) throws -> FfiTab
 #endif
 public func FfiConverterTypeFfiTableRow_lower(_ value: FfiTableRow) -> RustBuffer {
     return FfiConverterTypeFfiTableRow.lower(value)
+}
+
+
+/**
+ * Chunk returned by pull-based [`crate::desktop::FfiTerminalByteStream::next_chunk`].
+ */
+public struct FfiTerminalByteChunk: Equatable, Hashable {
+    /**
+     * Raw PTY bytes (mapped to Swift `Data`). Empty when `closed == true`.
+     */
+    public var bytes: Data
+    /**
+     * `true` when the chunk represents a queue-overflow resync or daemon reconnect snapshot.
+     * Native terminal surfaces (`libghostty`) should emit full reset (`ESC c`) before feeding
+     * `bytes`.
+     */
+    public var isResync: Bool
+    /**
+     * `true` when the stream has been closed/unsubscribed; callers should stop pulling.
+     */
+    public var closed: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Raw PTY bytes (mapped to Swift `Data`). Empty when `closed == true`.
+         */bytes: Data, 
+        /**
+         * `true` when the chunk represents a queue-overflow resync or daemon reconnect snapshot.
+         * Native terminal surfaces (`libghostty`) should emit full reset (`ESC c`) before feeding
+         * `bytes`.
+         */isResync: Bool, 
+        /**
+         * `true` when the stream has been closed/unsubscribed; callers should stop pulling.
+         */closed: Bool) {
+        self.bytes = bytes
+        self.isResync = isResync
+        self.closed = closed
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTerminalByteChunk: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTerminalByteChunk: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTerminalByteChunk {
+        return
+            try FfiTerminalByteChunk(
+                bytes: FfiConverterData.read(from: &buf), 
+                isResync: FfiConverterBool.read(from: &buf), 
+                closed: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTerminalByteChunk, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.bytes, into: &buf)
+        FfiConverterBool.write(value.isResync, into: &buf)
+        FfiConverterBool.write(value.closed, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTerminalByteChunk_lift(_ buf: RustBuffer) throws -> FfiTerminalByteChunk {
+    return try FfiConverterTypeFfiTerminalByteChunk.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTerminalByteChunk_lower(_ value: FfiTerminalByteChunk) -> RustBuffer {
+    return FfiConverterTypeFfiTerminalByteChunk.lower(value)
 }
 
 
@@ -26105,6 +28703,93 @@ public func FfiConverterTypeFfiExportFormat_lower(_ value: FfiExportFormat) -> R
 
 
 
+public enum FfiExternalEditorKind: Equatable, Hashable {
+    
+    case cursor
+    case zed
+    case vsCode
+    case terminal
+    case fileManager
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiExternalEditorKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiExternalEditorKind: FfiConverterRustBuffer {
+    typealias SwiftType = FfiExternalEditorKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiExternalEditorKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .cursor
+        
+        case 2: return .zed
+        
+        case 3: return .vsCode
+        
+        case 4: return .terminal
+        
+        case 5: return .fileManager
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiExternalEditorKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .cursor:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .zed:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .vsCode:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .terminal:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .fileManager:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiExternalEditorKind_lift(_ buf: RustBuffer) throws -> FfiExternalEditorKind {
+    return try FfiConverterTypeFfiExternalEditorKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiExternalEditorKind_lower(_ value: FfiExternalEditorKind) -> RustBuffer {
+    return FfiConverterTypeFfiExternalEditorKind.lower(value)
+}
+
+
+
+
 public enum FfiFastModeSlashAction: Equatable, Hashable {
     
     case toggle
@@ -32852,6 +35537,30 @@ public func FfiConverterTypeTimerCondition_lower(_ value: TimerCondition) -> Rus
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt8: FfiConverterRustBuffer {
+    typealias SwiftType = UInt8?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt8.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt8.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionUInt16: FfiConverterRustBuffer {
     typealias SwiftType = UInt16?
 
@@ -33036,6 +35745,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
+    typealias SwiftType = Data?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterData.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterData.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -33588,6 +36321,30 @@ fileprivate struct FfiConverterOptionTypeFfiSandboxPolicy: FfiConverterRustBuffe
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiSandboxPolicy.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiTerminalByteChunk: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTerminalByteChunk?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiTerminalByteChunk.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiTerminalByteChunk.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -35256,6 +38013,31 @@ fileprivate struct FfiConverterSequenceTypeFfiDiscoveredProject: FfiConverterRus
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiExternalEditorInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiExternalEditorInfo]
+
+    public static func write(_ value: [FfiExternalEditorInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiExternalEditorInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiExternalEditorInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiExternalEditorInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiExternalEditorInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiExternalMcpServerRecord: FfiConverterRustBuffer {
     typealias SwiftType = [FfiExternalMcpServerRecord]
 
@@ -36398,6 +39180,31 @@ fileprivate struct FfiConverterSequenceTypeFfiSlashCommand: FfiConverterRustBuff
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiSlashCommand.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiSshHostItem: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiSshHostItem]
+
+    public static func write(_ value: [FfiSshHostItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiSshHostItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiSshHostItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiSshHostItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiSshHostItem.read(from: &buf))
         }
         return seq
     }
@@ -38537,6 +41344,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_write_workspace_file() != 3466) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_desktop_bridge() != 32646) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_agent_stage_prepend_delta() != 23602) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -38777,6 +41587,390 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_sidequestionlistener_on_side_question_event() != 46536) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_apply_relay_to_all_hosts() != 8915) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_local_machine_info() != 2583) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_install_bundled_cli_to_path() != 35388) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_list_external_editors() != 1111) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_list_ssh_hosts() != 21932) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_open_in_editor() != 11356) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_open_local_file_externally() != 32865) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_pair_local_host() != 53847) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_pair_ssh_host() != 38979) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_probe_local_provider_readiness_json() != 10553) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_provision_cloudflare_tunnel_relay() != 24408) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_provision_ssh_relay() != 15008) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_resolve_host_home_dir() != 23271) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_save_exported_transcript_to_path() != 18733) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_save_media_file() != 60080) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_stage_host_attachment_bytes() != 18586) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_sync_local_daemon() != 61802) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_upgrade_remote_daemon_over_ssh() != 35319) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_add_connected_host() != 58148) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_cancel_account_slot_login_json() != 20012) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_configure_personal_router_json() != 62562) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_create_conditional_timer_json() != 23167) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_delete_event_trigger_json() != 13486) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_delete_external_mcp_server_json() != 45460) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_delete_im_channel_json() != 59910) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_delete_lifecycle_hook_json() != 60990) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_delete_managed_skill_json() != 49766) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_delete_path_rule_json() != 29729) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_delete_profile() != 12306) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_execute_external_ide_migration_json() != 37247) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_export_audit_chain_json() != 19147) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_export_diagnostic_bundle_json() != 17171) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_export_hermes_bridge_config_json() != 65329) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_audit_chain_status_json() != 42022) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_cached_session_telemetry_json() != 9621) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_personal_router_status_json() != 33134) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_session_telemetry_json() != 25480) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_harvest_conversation() != 28055) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_import_managed_skill_json() != 30803) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_inspect_external_ide_migration_json() != 63110) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_list_event_triggers_json() != 7702) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_list_im_channels_json() != 39635) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_list_instruction_files_json() != 19873) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_list_lifecycle_hooks_json() != 50155) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_list_path_rules_json() != 8271) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_match_path_rules_json() != 22609) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_probe_external_mcp_server_json() != 7436) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_read_instruction_file_json() != 40458) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_read_managed_skill_json() != 10742) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_recall_project_memory_json() != 50160) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_remove_connected_host() != 57069) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_save_instruction_file_json() != 32075) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_select_best_of_n_winner_json() != 17157) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_set_project_hooks_trust_json() != 62839) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_start_account_slot_login_json() != 60390) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_start_batch_fanout_json() != 10867) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_start_best_of_n_json() != 47128) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_start_dag_workflow_json() != 22212) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_start_monitor_watch_json() != 41940) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_submit_account_slot_login_code_json() != 31113) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_sync_fleet_connected_hosts() != 33830) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_sync_orchestration_skills() != 53289) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_test_event_trigger_json() != 35475) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_test_im_channel_json() != 50301) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_test_lifecycle_hook_json() != 63232) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_toggle_managed_skill_json() != 18353) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_update_connected_host() != 22995) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_update_orchestration_config_json() != 16495) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_update_sandbox_config_json() != 51419) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_upsert_event_trigger_json() != 11217) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_upsert_external_mcp_server_json() != 19305) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_upsert_im_channel_json() != 20645) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_upsert_lifecycle_hook_json() != 38491) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_upsert_managed_skill_json() != 63982) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_upsert_path_rule_json() != 42989) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_upsert_profile_json() != 27896) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_upsert_project_memory_json() != 62776) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_ensure_terminal_slot() != 11596) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_open_terminal_byte_stream() != 61358) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_resize_terminal_slot_checked() != 37619) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_write_terminal_input_by_id_bytes() != 23888) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_write_terminal_input_bytes() != 10654) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_approve_voice_permission_json() != 24515) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_call_artifact_mcp_tool_json() != 17930) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_close_browser_session_json() != 14681) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_close_remote_preview_tunnel() != 8873) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_create_browser_session_json() != 60452) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_delete_voice_model_json() != 63074) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_download_voice_model_json() != 50746) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_execute_browser_action_json() != 41959) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_fim_config_json() != 4734) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_voice_config_json() != 47386) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_git_apply_hunk_json() != 32865) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_git_checkout_branch_json() != 12268) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_git_list_branches_json() != 21234) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_git_list_conflicts_json() != 45432) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_inspect_git_repos_json() != 47126) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_install_plugin_json() != 12217) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_invoke_plugin_op_json() != 35989) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_list_browser_sessions_json() != 33977) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_list_lsp_servers_json() != 49780) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_lsp_apply_workspace_edit_json() != 16281) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_lsp_code_action_json() != 27700) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_lsp_completion_json() != 17425) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_lsp_get_diagnostics_json() != 63052) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_lsp_goto_definition_json() != 26339) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_lsp_hover_json() != 62544) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_lsp_query_symbols_json() != 55785) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_lsp_references_json() != 42034) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_lsp_rename_json() != 35545) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_open_remote_preview_tunnel_json() != 9686) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_parse_voice_transcript_json() != 14924) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_predict_inline_edit_json() != 38718) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_read_mcp_resource_json() != 39797) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_render_plugin_ui_json() != 1440) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_restart_lsp_server_json() != 10844) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_run_pr_patrol_json() != 14141) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_search_workspace_symbols_json() != 21898) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_synthesize_voice_speech_json() != 27551) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_transcribe_voice_audio_json() != 59831) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_uninstall_plugin() != 21892) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_update_browser_policy_json() != 57707) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_update_fim_config_json() != 32391) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_update_voice_config_json() != 28861) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_ffiterminalbytestream_close() != 56658) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_ffiterminalbytestream_is_closed() != 52679) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_ffiterminalbytestream_next_chunk() != 41137) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_ffiterminalbytestream_subscription_id() != 58515) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_constructor_orbitmobilecore_new_with_master_key() != 1612) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -38787,6 +41981,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_constructor_orbitmobilecore_open_with_options() != 57895) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_constructor_orbitmobilecore_open_desktop() != 56329) {
         return InitializationResult.apiChecksumMismatch
     }
 

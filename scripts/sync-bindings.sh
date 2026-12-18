@@ -22,15 +22,20 @@ elif [[ $# != 0 ]]; then
   exit 2
 fi
 
-cargo build -p orbit-ffi-uniffi
+# Build Swift bindings with `--features desktop-ffi` (unified ABI for macOS + iOS slices)
+# and Android Kotlin bindings with default features (zero desktop stub bloat on Android).
 ext=so
 if [[ $(uname -s) == Darwin ]]; then
   ext=dylib
 fi
 library="${CARGO_TARGET_DIR:-target}/debug/liborbit_ffi_uniffi.$ext"
 mkdir -p "$out_swift" "$out_kotlin"
+
+cargo build -p orbit-ffi-uniffi --features desktop-ffi
 cargo run -p orbit-uniffi-bindgen --bin uniffi-bindgen -- generate \
   --library "$library" --language swift --out-dir "$out_swift"
+
+cargo build -p orbit-ffi-uniffi
 cargo run -p orbit-uniffi-bindgen --bin uniffi-bindgen -- generate \
   --library "$library" --config apps/android/uniffi.toml --language kotlin --no-format --out-dir "$out_kotlin"
 

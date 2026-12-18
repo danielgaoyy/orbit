@@ -4,6 +4,7 @@
 
 pub mod artifacts;
 pub mod audit_chain;
+mod bootstrap;
 mod client_replica;
 mod control_ops;
 pub mod goals;
@@ -35,6 +36,7 @@ pub use artifacts::{
     MAX_ARTIFACT_CONTENT_BYTES, MAX_ARTIFACT_ID_LEN, MAX_ARTIFACT_REVISIONS, UpsertArtifactInput,
     validate_artifact_id,
 };
+pub use bootstrap::{OrbitDbLock, OrbitStoreOpenOptions, has_master_key_marker};
 pub use client_replica::{
     ClientThreadPref, PendingOutboxEntry, StoredClientProject, StoredHostMeta, StoredHostProfile,
 };
@@ -235,11 +237,35 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("database is already locked by another Orbit process: {}", .0.display())]
+    DatabaseLocked(std::path::PathBuf),
+    #[error("database requires its platform master key to open: {}", .0.display())]
+    MasterKeyRequired(std::path::PathBuf),
+    #[error("failed to seed database from {}: {detail}", source_path.display())]
+    SeedFailed {
+        source_path: std::path::PathBuf,
+        detail: String,
+    },
     #[error("store mutex poisoned")]
     LockPoisoned,
 }
 
 impl StoreError {
+    /// Returns `true` when this error indicates another Orbit process holds the exclusive DB lock.
+    pub fn is_database_locked(&self) -> bool {
+        matches!(self, Self::DatabaseLocked(_))
+    }
+
+    /// Returns `true` when opening an encrypted database failed because no master key was supplied.
+    pub fn is_master_key_required(&self) -> bool {
+        matches!(self, Self::MasterKeyRequired(_))
+    }
+
+    /// Returns `true` when online backup seeding from a legacy source database failed.
+    pub fn is_seed_failed(&self) -> bool {
+        matches!(self, Self::SeedFailed { .. })
+    }
+
     /// Returns `true` when this error is a transient SQLite lock/busy contention error.
     pub fn is_busy(&self) -> bool {
         match self {
@@ -264,6 +290,9 @@ pub struct OrbitStore {
     pub(crate) db_path: Option<std::path::PathBuf>,
     pub(crate) control_handoff_io_lock: std::sync::Arc<Mutex<()>>,
     pub(crate) usage_write_rev: AtomicU64,
+    /// Advisory exclusive lock held until the store closes. MUST remain the LAST field so `conn`
+    /// and `read_pool` finish closing before the OS file lock is released.
+    pub(crate) _exclusive_lock: Option<OrbitDbLock>,
 }
 
 pub(crate) fn shared_control_handoff_io_lock(db_path: Option<&Path>) -> std::sync::Arc<Mutex<()>> {
@@ -298,7 +327,25 @@ impl OrbitStore {
         path: impl AsRef<Path>,
         key: Option<[u8; 32]>,
     ) -> Result<Self, StoreError> {
+        Self::open_with_options(
+            path,
+            OrbitStoreOpenOptions {
+                master_key: key.map(zeroize::Zeroizing::new),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        opts: OrbitStoreOpenOptions,
+    ) -> Result<Self, StoreError> {
         let path = path.as_ref();
+        if opts.require_exclusive_lock || opts.backup_seed_from.is_some() {
+            bootstrap::reject_special_sqlite_path(path)?;
+            bootstrap::reject_symlink(path)?;
+        }
+
         #[cfg(windows)]
         let mut created_parent = false;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -310,12 +357,39 @@ impl OrbitStore {
             }
             std::fs::create_dir_all(parent)?;
         }
+
+        let exclusive_lock = if opts.require_exclusive_lock {
+            Some(OrbitDbLock::try_acquire_with_timeout(
+                path,
+                opts.lock_retry_timeout,
+            )?)
+        } else {
+            None
+        };
+
+        if let Some(seed_src) = opts.backup_seed_from.as_deref() {
+            let _ = bootstrap::seed_database_via_online_backup(
+                seed_src,
+                path,
+                opts.master_key.as_ref(),
+                exclusive_lock.is_some(),
+                opts.lock_retry_timeout,
+            )?;
+        }
+
+        // Fail closed BEFORE `Connection::open` / `PRAGMA journal_mode = WAL` / DDL migrations so
+        // an unkeyed opener (e.g., CLI or legacy Tauri) never mutates a keyed database file.
+        if opts.master_key.is_none() && bootstrap::has_master_key_marker(path)? {
+            return Err(StoreError::MasterKeyRequired(path.to_path_buf()));
+        }
+
         #[cfg(unix)]
         harden_sqlite_parent_and_precreate(path)?;
         #[cfg(windows)]
         harden_sqlite_parent_and_precreate_batched(path, created_parent)?;
         let conn = Connection::open(path)?;
-        let store = Self::init_connection(conn, key, Some(path.to_path_buf()))?;
+        let raw_key = opts.master_key.as_ref().map(|k| **k);
+        let store = Self::init_connection(conn, raw_key, Some(path.to_path_buf()), exclusive_lock)?;
         #[cfg(unix)]
         harden_sqlite_db_and_sidecars(path)?;
         #[cfg(windows)]
@@ -323,9 +397,14 @@ impl OrbitStore {
         Ok(store)
     }
 
+    /// Read-only check returning `true` when `path` already has a one-way master key marker.
+    pub fn has_master_key_marker(path: impl AsRef<Path>) -> Result<bool, StoreError> {
+        bootstrap::has_master_key_marker(path.as_ref())
+    }
+
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        Self::init_connection(conn, None, None)
+        Self::init_connection(conn, None, None, None)
     }
 
     /// Returns the filesystem path of the backing SQLite database, or `None` for in-memory stores.

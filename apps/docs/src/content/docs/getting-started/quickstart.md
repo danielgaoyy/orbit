@@ -49,10 +49,10 @@ What happens automatically when `orbit daemon up` runs:
 - **Clean uninstall**: Run `orbit daemon down` if you also want to stop the background daemon and remove the scheduled task, then uninstall **Orbit** from **Settings → Apps**. Delete `%USERPROFILE%\.orbit` only if you want to erase local keys and history permanently.
 - **PowerShell 5.1 & SmartScreen**: Windows PowerShell 5.1 does not support `&&` — separate commands with `;` (for example, `orbit daemon up; orbit pair`). If Microsoft Defender SmartScreen warns on an unsigned release, verify the hash with `Get-FileHash .\Orbit-Windows-x64-setup.exe -Algorithm SHA256` against `SHA256SUMS.txt` before clicking **More info → Run anyway**, and run `orbit doctor` to check PATH, WebView2, and installed AI CLIs.
 
-## 3. Connect Orbit Desktop, Web WASM, or Mobile
+## 3. Connect Orbit Desktop or Mobile
 
 1. Launch **Orbit Desktop** (macOS / Linux / Windows) — it auto-discovers the local `127.0.0.1:6868` daemon immediately.
-2. On **iOS**, **Android**, **HarmonyOS 7+**, or **Web WASM PWA**, scan the QR code printed by `orbit pair` (or paste the `orbit://pair/...` URI).
+2. On **iOS**, **Android**, or **HarmonyOS 7+**, scan the QR code printed by `orbit pair` (or paste the `orbit://pair/...` URI).
 3. Repeat steps 1–2 on your Linux build server, Mac mini, or cloud GPU VM to add them into your multi-host fleet.
 
 ## 4. Enable remote Off-LAN access (optional)

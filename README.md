@@ -32,7 +32,7 @@ Pure-Rust multi-host control plane for Claude Code, Codex, Antigravity, and 34+ 
 
 ## What Is Orbit?
 
-Orbit does **not** lock you into one LLM vendor or wrap a single local terminal tab. It runs as a single static Rust binary on every machine you own — your Mac, Linux build servers, and cloud GPUs — and unifies your existing coding-agent CLIs under **one persistent Personal Agent** and **five native clients**.
+Orbit does **not** lock you into one LLM vendor or wrap a single local terminal tab. It runs as a single static Rust binary on every machine you own — your Mac, Linux build servers, and cloud GPUs — and unifies your existing coding-agent CLIs under **one persistent Personal Agent** and **four native clients**.
 
 | | Single-Host CLI / `tmux` | Cloud SaaS Agent | **Orbit** |
 | --- | --- | --- | --- |
@@ -40,7 +40,7 @@ Orbit does **not** lock you into one LLM vendor or wrap a single local terminal 
 | **Provider lock-in** | Single vendor CLI | Single platform | **Claude Code, Codex, Antigravity, Pi & 34+ ACP** |
 | **Session resilience** | Dies on restart or SSH drop | Cloud-hosted | **Detached `orbit shim` survives daemon upgrades** |
 | **Privacy & network** | Manual SSH / port forwarding | Code uploaded to third party | **Loopback-default + `Noise_NKpsk0` E2EE + BYO Relay** |
-| **Mobile & IM control** | None | Proprietary web app | **Native Desktop, Web PWA, iOS, Android, HarmonyOS & IM cards** |
+| **Mobile & IM control** | None | Proprietary web app | **Native Desktop, iOS, Android, HarmonyOS & IM cards** |
 
 ---
 
@@ -85,7 +85,7 @@ orbit daemon up     # Start the persistent loopback daemon on 127.0.0.1:6868
 orbit pair          # Print an orbit://pair/... URI and scannable terminal QR code
 ```
 
-Launch **Orbit Desktop** (auto-discovers `127.0.0.1:6868`) or scan the QR code from **iOS**, **Android**, **HarmonyOS**, or the **Web WASM PWA**.
+Launch **Orbit Desktop** (auto-discovers `127.0.0.1:6868`) or scan the QR code from **iOS**, **Android**, or **HarmonyOS**.
 
 ### 3. Everyday Workflows & Optional Off-LAN Relay
 
@@ -113,7 +113,7 @@ See [deploy/README.md](deploy/README.md) for full self-hosted relay and firewall
 
 ```mermaid
 flowchart TB
-  Human["You · Desktop · Web PWA · iOS / Android / HarmonyOS · Slack / Discord / Feishu"]
+  Human["You · Desktop · iOS / Android / HarmonyOS · Slack / Discord / Feishu"]
   PA["Personal Agent (Global Coordinator)\nLive Fleet Context · Conditional Timers · 3-Tier Guardian"]
   E2EE["Noise_NKpsk0_25519_ChaChaPoly_SHA256\nHappy-Eyeballs Direct LAN / Tailscale / SSH or <6 MB Blind Relay"]
 
@@ -139,7 +139,6 @@ All connection pooling, encryption, SQLite WAL caching, Markdown/GFM parsing, sy
 | Platform | Target Baseline | Stack & Bridge | Directory |
 | --- | --- | --- | --- |
 | **Desktop** | macOS (Apple Silicon), Linux (`x64`/`arm64`), Windows (`x64`/`arm64`) | Tauri v2 + React 19 + Base UI + CodeMirror 6 + xterm.js WebGL | [`apps/desktop`](apps/desktop) |
-| **Web PWA** | Modern desktop & mobile browsers | React 19 + `orbit-client-wasm` (`Noise_NKpsk0` in WASM) | [`apps/web`](apps/web) |
 | **iOS** | iOS `16.4+` | Swift + SwiftUI + Live Activity · Mozilla UniFFI | [`apps/ios`](apps/ios) |
 | **Android** | Android 10+ (`API 29–36`) | Kotlin 2.1 + Jetpack Compose Material 3 · Mozilla UniFFI | [`apps/android`](apps/android) |
 | **HarmonyOS** | HarmonyOS `7.0+` (`API 26`) | Stage Model + ArkTS + ArkUI V2 · `ohos-rs` N-API | [`apps/harmony`](apps/harmony) |
@@ -149,10 +148,10 @@ All connection pooling, encryption, SQLite WAL caching, Markdown/GFM parsing, sy
 
 ## Building from Source
 
-Requires Rust stable (Edition 2024) and Node.js 22+ (for Desktop / Web / Docs). See [CONTRIBUTING.md](CONTRIBUTING.md) for platform SDK prerequisites.
+Requires Rust stable (Edition 2024) and Node.js 22+ (for Desktop / Docs). See [CONTRIBUTING.md](CONTRIBUTING.md) for platform SDK prerequisites.
 
 <details>
-<summary>Show build commands for Rust Workspace, Desktop, Web PWA, Docs, and Mobile</summary>
+<summary>Show build commands for Rust Workspace, Desktop, Docs, and Mobile</summary>
 
 ```bash
 # Rust workspace (format, strict clippy, full tests)
@@ -164,10 +163,6 @@ TMPDIR=/tmp cargo test --workspace -- --test-threads=4
 cd apps/desktop && npm ci && npm test
 npm run tauri dev      # Local dev (auto-discovers 127.0.0.1:6868)
 npm run tauri build    # Native installer (.dmg / .deb / .msi / .exe)
-
-# Web WASM PWA
-rustup target add wasm32-unknown-unknown
-(cd apps/web && npm ci && npm run build)
 
 # Bilingual documentation site (Astro Starlight + Pagefind)
 (cd apps/docs && npm ci && npm run dev)

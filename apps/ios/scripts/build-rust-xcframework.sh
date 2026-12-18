@@ -64,16 +64,17 @@ else
   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 fi
 
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 cd "$REPO_ROOT"
 BINDGEN_LIB=""
 if [ "$SIM_ONLY" = "0" ]; then
-  cargo build "${PROFILE_FLAGS[@]}" -p orbit-ffi-uniffi --target aarch64-apple-ios
-  BINDGEN_LIB="$REPO_ROOT/target/aarch64-apple-ios/$PROFILE_DIR/liborbit_ffi_uniffi.a"
+  cargo build "${PROFILE_FLAGS[@]}" -p orbit-ffi-uniffi --features desktop-ffi --target aarch64-apple-ios
+  BINDGEN_LIB="$TARGET_DIR/aarch64-apple-ios/$PROFILE_DIR/liborbit_ffi_uniffi.a"
 fi
 if [ "$DEVICE_ONLY" = "0" ]; then
-  cargo build "${PROFILE_FLAGS[@]}" -p orbit-ffi-uniffi --target aarch64-apple-ios-sim
+  cargo build "${PROFILE_FLAGS[@]}" -p orbit-ffi-uniffi --features desktop-ffi --target aarch64-apple-ios-sim
   if [ -z "$BINDGEN_LIB" ]; then
-    BINDGEN_LIB="$REPO_ROOT/target/aarch64-apple-ios-sim/$PROFILE_DIR/liborbit_ffi_uniffi.a"
+    BINDGEN_LIB="$TARGET_DIR/aarch64-apple-ios-sim/$PROFILE_DIR/liborbit_ffi_uniffi.a"
   fi
 fi
 
@@ -96,13 +97,13 @@ cp "$IOS_DIR/Generated/orbit_ffi_uniffiFFI.modulemap" "$HEADERS_STAGE/module.mod
 XCFRAMEWORK_ARGS=()
 if [ "$SIM_ONLY" = "0" ]; then
   XCFRAMEWORK_ARGS+=(
-    -library "$REPO_ROOT/target/aarch64-apple-ios/$PROFILE_DIR/liborbit_ffi_uniffi.a"
+    -library "$TARGET_DIR/aarch64-apple-ios/$PROFILE_DIR/liborbit_ffi_uniffi.a"
     -headers "$HEADERS_STAGE"
   )
 fi
 if [ "$DEVICE_ONLY" = "0" ]; then
   XCFRAMEWORK_ARGS+=(
-    -library "$REPO_ROOT/target/aarch64-apple-ios-sim/$PROFILE_DIR/liborbit_ffi_uniffi.a"
+    -library "$TARGET_DIR/aarch64-apple-ios-sim/$PROFILE_DIR/liborbit_ffi_uniffi.a"
     -headers "$HEADERS_STAGE"
   )
 fi

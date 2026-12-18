@@ -24172,3 +24172,181 @@ fn local_set_config_failed_notices_deduplicate_and_clear_on_subsequent_ack() {
         );
     }
 }
+
+#[test]
+fn open_with_options_enforces_exclusive_lock_online_seed_and_desktop_workers() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp_root = std::env::temp_dir().join(format!("orbit-core-opts-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_root).expect("temp dir");
+    let legacy_db = tmp_root.join("desktop-client.sqlite");
+    let macos_db = tmp_root.join("macos-client.sqlite");
+
+    // Seed a legacy unkeyed Tauri-style database with one host profile.
+    {
+        let legacy_store = OrbitStore::open(&legacy_db).expect("open legacy");
+        legacy_store
+            .upsert_client_host(&StoredHostProfile {
+                host_id: "host-tauri".into(),
+                display_name: "Legacy Tauri Host".into(),
+                daemon_pubkey_b64: "pk-tauri".into(),
+                direct_endpoints: vec!["ws://10.0.0.5:6868/ws".into()],
+                relay_url: None,
+                pairing_secret: "tauri-secret-123".into(),
+                mesh_participate: true,
+                meta: Default::default(),
+            })
+            .expect("insert legacy host");
+    }
+
+    let thread_starts = Arc::new(AtomicUsize::new(0));
+    let thread_starts_hook = Arc::clone(&thread_starts);
+    let macos_key = [0x5Au8; 32];
+
+    let mut opts = OrbitCoreOpenOptions::desktop_native(Some(macos_key), Some(legacy_db.clone()));
+    opts.auto_discover_local_daemon = false; // keep unit test offline & deterministic
+    opts.worker_threads = Some(4);
+    opts.on_worker_thread_start = Some(Arc::new(move || {
+        thread_starts_hook.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let core = OrbitAppCore::open_with_options(&macos_db, opts).expect("open native macos core");
+    assert_eq!(core.configured_worker_threads(), 4);
+    assert!(
+        thread_starts.load(Ordering::SeqCst) >= 1,
+        "on_worker_thread_start hook must run for Tokio workers"
+    );
+
+    // Seeded host is visible in the keyed macOS core while legacy DB stays untouched & unkeyed.
+    let overview = core.fleet_overview();
+    assert!(
+        overview.hosts.iter().any(|h| h.host_id == "host-tauri"),
+        "expected seeded host from legacy DB"
+    );
+    assert!(
+        !OrbitStore::has_master_key_marker(&legacy_db).expect("probe legacy"),
+        "legacy Tauri DB must remain unkeyed for lossless rollback"
+    );
+    assert!(
+        OrbitStore::has_master_key_marker(&macos_db).expect("probe macos"),
+        "macos copy must be enrolled with its master key"
+    );
+
+    // Concurrent second opener on the same DB fails closed immediately when retry timeout is None.
+    let mut second_opts = OrbitCoreOpenOptions::desktop_native(Some(macos_key), None);
+    second_opts.auto_discover_local_daemon = false;
+    second_opts.lock_retry_timeout = None;
+    let err = OrbitAppCore::open_with_options(&macos_db, second_opts)
+        .err()
+        .expect("second concurrent desktop core must fail closed");
+    assert!(
+        err.is_database_locked(),
+        "expected DatabaseLocked, got {err:?}"
+    );
+
+    // Dropping the first core releases the lock cleanly only after worker/store shutdown.
+    drop(core);
+
+    let mut reopen_opts = OrbitCoreOpenOptions::desktop_native(Some(macos_key), None);
+    reopen_opts.auto_discover_local_daemon = false;
+    let reopened = OrbitAppCore::open_with_options(&macos_db, reopen_opts)
+        .expect("reopen after drop must succeed");
+    assert!(
+        reopened
+            .fleet_overview()
+            .hosts
+            .iter()
+            .any(|h| h.host_id == "host-tauri")
+    );
+    drop(reopened);
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn terminal_binary_chunk_flags_resync_on_snapshot_and_overflow() {
+    let core = OrbitAppCore::open_in_memory().expect("in-memory core");
+    let host = "h-resync";
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let mut mem = HostMemoryState::new(SavedHostProfile {
+            host_id: host.into(),
+            hostname: "Host".into(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 6868,
+            custom_direct_endpoint: None,
+            daemon_pubkey_b64: "pk".into(),
+            direct_endpoints: vec![],
+            relay_url: None,
+            pairing_secret: "sec".into(),
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: false,
+            state: HostConnectionState::OnlineDirect,
+        });
+        mem.slot_terminal_ids.insert(1, "term-1".into());
+        hosts.insert(host.into(), mem);
+    }
+
+    let mut rx = core.subscribe_terminal_binary(host, "term-1");
+
+    // 1. Normal incremental output has is_resync = false.
+    core.handle_inbound_terminal(
+        host,
+        TerminalBinaryFrame::Output {
+            slot: 1,
+            data: b"hello ".to_vec(),
+        },
+    );
+    let normal = rx.try_recv_chunk().expect("normal chunk");
+    assert_eq!(normal.bytes, b"hello ");
+    assert!(!normal.is_resync);
+
+    // 2. Queued normal output superseded by reconnect Snapshot drops stale chunk and sets is_resync = true.
+    core.handle_inbound_terminal(
+        host,
+        TerminalBinaryFrame::Output {
+            slot: 1,
+            data: b"stale-pre-snapshot".to_vec(),
+        },
+    );
+    core.handle_inbound_terminal(
+        host,
+        TerminalBinaryFrame::Snapshot {
+            slot: 1,
+            data: b"fresh-screen-state".to_vec(),
+        },
+    );
+    let snap = rx.try_recv_chunk().expect("snapshot chunk");
+    assert_eq!(snap.bytes, b"fresh-screen-state");
+    assert!(snap.is_resync);
+
+    // 3. Subsequent normal output returns to is_resync = false.
+    core.handle_inbound_terminal(
+        host,
+        TerminalBinaryFrame::Output {
+            slot: 1,
+            data: b"after-snap".to_vec(),
+        },
+    );
+    let after = rx.try_recv_chunk().expect("post-snapshot chunk");
+    assert_eq!(after.bytes, b"after-snap");
+    assert!(!after.is_resync);
+
+    // 4. Overflow past 2 MiB cap emits clean ANSI resync with is_resync = true.
+    let big = vec![b'X'; 3 * 1024 * 1024];
+    core.handle_inbound_terminal(host, TerminalBinaryFrame::Output { slot: 1, data: big });
+    let overflowed = rx.try_recv_chunk().expect("overflow resync chunk");
+    assert!(overflowed.is_resync);
+    assert!(overflowed.bytes.starts_with(b"\x1b[0m\x1b[2J\x1b[H"));
+
+    // 5. close() marks closed and recv_chunk resolves to None cleanly.
+    rx.close();
+    assert!(rx.is_closed());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    assert_eq!(rt.block_on(rx.recv_chunk()), None);
+}

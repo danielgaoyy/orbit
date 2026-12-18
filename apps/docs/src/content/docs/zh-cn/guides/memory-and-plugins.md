@@ -59,5 +59,5 @@ Orbit 按每台主机的规范工作目录隔离项目记忆，所有记录均�
 
 - **零原生系统权限**：插件在严格限额燃料（fuel）与内存的 WASM 实例中确定性运行（无 WASI、无子进程），仅允许访问清单显式声明的工作区只读 glob 文件与 HTTPS GET 域名。
 - **CLI 与 MCP 统一接入**：通过 `orbit plugin install <source> --enable` 从本地目录或公开 GitHub 仓库安装，使用 `orbit plugin list` / `orbit plugin invoke` 或统一 `orbit_plugin` MCP 工具调用。
-- **跨五端声明式 UI**：无需为 React、SwiftUI、Compose 和 ArkTS 分别编写界面，插件直接输出声明式 UI 树（指标、表格、操作按钮、表单），自动以各平台原生组件渲染。
+- **跨端声明式 UI**：无需为 React、SwiftUI、Compose 和 ArkTS 分别编写界面，插件直接输出声明式 UI 树（指标、表格、操作按钮、表单），自动以各平台原生组件渲染。
 - **SEP-1865 MCP Apps 桥接**：同步支持 MCP Server 提供的交互式 `ui://` 资源与服务端绑定工具调用，直接在桌面端 Artifacts 标签页呈现。

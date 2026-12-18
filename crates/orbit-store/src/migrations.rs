@@ -113,7 +113,7 @@ fn install_cloud_dirty_triggers(conn: &Connection) -> Result<(), StoreError> {
 }
 
 #[cfg(any(unix, windows))]
-fn is_under_orbit_home(dir: &Path) -> bool {
+pub(crate) fn is_under_orbit_home(dir: &Path) -> bool {
     if let Ok(explicit) = std::env::var("ORBIT_HOME") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() && dir.starts_with(Path::new(trimmed)) {
@@ -252,6 +252,7 @@ impl OrbitStore {
         mut conn: Connection,
         key: Option<[u8; 32]>,
         db_path: Option<std::path::PathBuf>,
+        exclusive_lock: Option<crate::OrbitDbLock>,
     ) -> Result<Self, StoreError> {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch(&format!(
@@ -1213,6 +1214,7 @@ impl OrbitStore {
             db_path,
             control_handoff_io_lock,
             usage_write_rev: std::sync::atomic::AtomicU64::new(0),
+            _exclusive_lock: exclusive_lock,
         })
     }
 }

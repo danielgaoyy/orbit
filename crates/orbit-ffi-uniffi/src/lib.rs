@@ -4,6 +4,8 @@
 
 #[macro_use]
 mod conversions;
+#[cfg(feature = "desktop-ffi")]
+mod desktop;
 mod harmony_parity;
 mod mobile;
 #[cfg(test)]

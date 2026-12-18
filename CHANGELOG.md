@@ -10,6 +10,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.47] - 2026-12-18
+
+### Added
+- **Flagship Native macOS 14+ Desktop Client (`apps/macos`) & Dual-Track macOS Release**: introduced Orbit's Apple Silicon native AppKit/SwiftUI desktop client (`Orbit-macOS-Native-AppleSilicon.dmg`, `dev.orbit.desktop.beta`, isolated `~/.orbit/macos-client.sqlite` read-only seeded from `desktop-client.sqlite`) published in parallel alongside the existing Tauri v2 macOS release (`Orbit-macOS-AppleSilicon.dmg`, `dev.orbit.desktop`, macOS 11+); includes Raycast-inspired translucent `NSSplitViewItem` chrome, 120Hz CoreText `OrbitStageDocumentView` (`0.31ms`/`0.44ms` scroll p50/p95, `0.00pt` prepend drift, cross-block selection & `NSTextFinderClient`), native `OmniComposer` with `/` & `@` autocomplete, Outline Jump Rail, `AVKit`/`PDFKit`/Lightbox media previews, full 12-tab Workbench (`orbit term-relay` + `GhosttyKit` bridge + floating detached terminal reparenting, TextKit 2 ETag/LSP/FIM editor, Unified/Side-by-Side Git Review/Stash/Conflicts/PR Patrol, sandboxed `WKWebView`), `⌃⌥Space` global Quick Dispatch panel, MenuBar HUD, interactive notifications, Sparkle 2 Beta updates, and 16-section native `⌘,` Settings ([#334](https://github.com/danielgaoyy/orbit/pull/334)).
+- **Shared `OrbitAppleKit` SwiftPM Package & iPhone Duo Foldable Support**: extracted shared Apple logic, CoreGraphics avatar/provider icon rasterizers, `OrbitL10n`, `OrbitCoreExecutor`, and `@Observable` domain stores into `apps/apple/Packages/OrbitAppleKit`; raised `apps/ios` baseline to iOS 17.0 and added 2D viewport classification (`.compactPortrait`, `.compactLandscape`, `.duoBook`, `.duoTabletop`, `.expanded`), software-keyboard tabletop crease lift, Sheet↔Inline inspector continuity, Apple Pencil Scribble (`UIScribbleInteraction`), and shared `.orbitHoverHighlight` ([#334](https://github.com/danielgaoyy/orbit/pull/334)).
+- **Bridge Tauri macOS 14+ & Apple Team-ID Updater Gate**: added pre-swap and atomic-script `LSMinimumSystemVersion` (`os_version >= 14.0`) and Apple Developer `TeamIdentifier` verification to `apps/desktop/src-tauri/src/updater.rs` so macOS 11–13 machines cleanly refuse macOS 14+ native DMGs ([#334](https://github.com/danielgaoyy/orbit/pull/334)).
+
+### Changed
+- **Retired Legacy Web PWA & WASM Client (`apps/web`, `crates/orbit-client-wasm`)**: removed the browser PWA and WASM client crate while preserving `orbit daemon --serve-web` as a generic static asset host; froze `apps/desktop` (Tauri v2) to Windows/Linux maintenance plus dual-track macOS compatibility ([#334](https://github.com/danielgaoyy/orbit/pull/334)).
+
+---
+
 ## [0.15.46] - 2026-12-18
 
 ### Added

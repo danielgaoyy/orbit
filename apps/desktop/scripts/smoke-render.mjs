@@ -1162,7 +1162,7 @@ const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
       const base = await invoke("list_account_slots", args);
       return makeAccountSlotsSnap(base);
     }
-    if (cmd === "check_app_update") return { has_newer_version: true, latest_version: "0.16.0", tag_name: "v0.16.0" };
+    if (cmd === "check_app_update") return { has_newer_version: true, latest_version: "99.0.0", tag_name: "v99.0.0" };
     if (cmd === "perform_app_self_update") {
       window.smokeUpdates.push("desktop");
       throw new Error("mock download failure");
@@ -1188,9 +1188,9 @@ const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
     const result = await invoke(cmd, args);
     if (cmd === "list_account_slots") return makeAccountSlotsSnap(result);
     if (cmd === "get_fleet_overview") result.hosts[1].daemon_protocol_version = 4;
-    if (cmd === "get_fleet_overview" && window.smokeUpdates.length >= 2) result.hosts[1].daemon_version = "0.16.0";
+    if (cmd === "get_fleet_overview" && window.smokeUpdates.length >= 2) result.hosts[1].daemon_version = "99.0.0";
     if (cmd === "get_host_detail" && window.smokeUpdates.includes(args.hostId)) {
-      result.host.daemon_version = "0.16.0";
+      result.host.daemon_version = "99.0.0";
       result.revision++;
     }
     if (cmd === "get_host_detail" && result.agents[0]) {

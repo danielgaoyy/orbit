@@ -10,6 +10,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.46] - 2026-12-18
+
+### Added
+- **Multi-Account Visibility, Per-Session Account Selection & Scoped Default Switching**: unified the Composer quota pill and account switcher into a single interactive footer entry displaying the active account slot's weekly remaining quota and popover controls to switch accounts mid-conversation or pick an explicit account slot for new draft conversations (`account_slot_id` wired across `CreateAgent`, Tauri IPC, UniFFI, HarmonyOS N-API, and WASM); added `RenameAccountSlot`, scoped default-account migration (`AccountSwitchMigrationScope`), cross-slot credential deduplication, and atomic slot-deletion cleanup across daemon, store, Desktop, and HarmonyOS ([#330](https://github.com/danielgaoyy/orbit/pull/330)).
+
+### Changed
+- **Stage Account-Switch Hairline Divider & Middle-Truncated File Paths**: rendered mid-conversation account-switch and credential-reload notices using the unified `TimelineSeparatorRow` hairline divider shared with context compaction (supporting both current dashless notices and legacy `─── ... ───` records), and introduced responsive middle-ellipsis file path truncation (`MiddleTruncatedPath`, aligned with HarmonyOS `EllipsisMode.CENTER`) in Desktop step rows and single-file change pills so filenames and extensions remain visible ([#331](https://github.com/danielgaoyy/orbit/pull/331)).
+
+### Fixed
+- **Side Question (`/btw`) Isolated Account-Slot Auth & Weekly Quota Readout**: aligned `/btw` side sessions with the owning main conversation's active account slot and sandbox environment (preventing `Authentication required` failures when using isolated Antigravity/Codex/Claude slots), hardened `orbit-shim` account-slot sandbox isolation, and anchored the Composer footer quota readout strictly to the active model pool's weekly window instead of taking the minimum across 5-hour and weekly buckets ([#330](https://github.com/danielgaoyy/orbit/pull/330)).
+- **Default New Conversations to Local & Guard Auto-Clustering Against Worktrees**: blocked daemon Auto-Clustering from silently routing local (`worktree = false`) conversations into isolated `is_worktree = true` workspaces, aligned Desktop's default `draftUseWorktree` preference to `false` (matching daemon and mobile clients), and isolated Composer Hero Header Local/Worktree picks into a per-draft `draftUseWorktreeOverride` that resets after submission without mutating global Settings ([#331](https://github.com/danielgaoyy/orbit/pull/331)).
+
+---
+
 ## [0.15.45] - 2026-12-18
 
 ### Fixed

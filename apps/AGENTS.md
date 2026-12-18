@@ -1,6 +1,6 @@
 # `apps/` Engineering Guidelines (Shared Client Rules)
 
-Applies to `apps/desktop`, `apps/ios`, `apps/android`, and `apps/harmony`. For `apps/docs/` (bilingual Astro Starlight site), follow [`apps/docs/README.md`](docs/README.md).
+Applies to `apps/desktop`, `apps/macos`, `apps/ios`, `apps/android`, and `apps/harmony`. For `apps/docs/` (bilingual Astro Starlight site), follow [`apps/docs/README.md`](docs/README.md).
 
 1. **Design & Motion Standards**:
    - Before adding or modifying any view, layout, token, modal, or interaction under `apps/`, read [`docs/design/README.md`](../docs/design/README.md) and [`docs/design/desktop-design-system.md`](../docs/design/desktop-design-system.md).

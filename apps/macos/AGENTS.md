@@ -19,8 +19,12 @@ Scoped engineering contract for the native macOS 14+ (`arm64`) Orbit desktop fla
 4. **120Hz Virtualized Stage & Native Input**:
    - `StreamStage` uses `OrbitStageDocumentView` (custom AppKit flipped document view + model-space `(blockKey, utf16Offset)` cross-block selection + `NSTextFinderClient` + synchronous O(K) prepend anchoring).
    - `OmniComposer` uses an AppKit `NSTextView` honoring CJK IME `hasMarkedText()`, `Enter` submit / `Shift+Enter` newline, `NSPasteboard` multi-image paste, and `NSDraggingDestination`.
+5. **Workbench, Terminal & System Integration**:
+   - Terminal panes bridge local and remote `orbit shim` PTYs through `orbit term-relay` (`0700`/`0600` Unix socket, peer UID check, env-only 32B secret, raw mode, `ESC c` resync) with surface-scoped subscriptions in `OrbitTerminalSurfaceRegistry` for zero-replay floating `NSWindow` reparenting (`#if canImport(GhosttyKit)` Metal rendering + live PTY fallback).
+   - Embedded web panes (`Artifacts` / `Browser`) use strictly sandboxed `WKWebView` (`.nonPersistent()`, blocking `file://` and `javascript:`).
+   - System entrypoints use Carbon `RegisterEventHotKey` (`⌃⌥Space` default, `-9868` conflict guard), `NSStatusItem` MenuBar HUD, `UNUserNotificationCenter` interactive approvals, `SMAppService.mainApp` (migrating legacy Tauri desktop LaunchAgent plists while never touching `dev.orbit.daemon.plist`), and Sparkle 2 with remote-first fleet upgrade ordering.
 
-## 3. Verification Commands (Apple Silicon macOS)
+## 3. Verification & Packaging Commands (Apple Silicon macOS)
 
 ```bash
 swift test --package-path apps/apple/Packages/OrbitAppleKit
@@ -28,4 +32,6 @@ swift build --package-path apps/apple/Packages/OrbitAppleKit --target OrbitApple
 bash scripts/build-apple-xcframework.sh --platform macos --profile ci-sim
 (cd apps/macos && xcodegen generate)
 xcodebuild -project apps/macos/OrbitMac.xcodeproj -scheme OrbitMac -destination 'platform=macOS,arch=arm64' test
+# Optional signed DMG + sidecar + Sparkle 2 packaging (beta or ga):
+bash scripts/package-macos-native.sh --channel beta
 ```

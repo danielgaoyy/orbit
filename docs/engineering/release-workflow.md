@@ -75,6 +75,9 @@ This document defines the mandatory code-integration and release process for Orb
    git push origin vX.Y.Z
    ```
 3. Monitor [`.github/workflows/release.yml`](../../.github/workflows/release.yml) (and [`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) if Apple secrets are configured) through asset verification and `SHA256SUMS.txt` publication. See [`release-signing.md`](release-signing.md) for optional signing credentials.
+4. **Native macOS Cutover Sequencing** (see [`apple-native-client-rfc.md`](../architecture/apple-native-client-rfc.md)):
+   - Ship at least one **Bridge Tauri macOS release** carrying the `LSMinimumSystemVersion >= 14.0` + Team-ID pin updater gate before flipping `build-macos-desktop` to native `apps/macos` GA via [`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) (`--channel ga`).
+   - During Beta dogfooding, package native macOS builds under `--channel beta` (`dev.orbit.desktop.beta`, isolated `~/.orbit/macos-client.sqlite`).
 
 ---
 

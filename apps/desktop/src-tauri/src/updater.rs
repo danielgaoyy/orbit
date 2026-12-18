@@ -2699,8 +2699,128 @@ async fn update_windows_installer_and_relaunch(
     std::process::exit(0);
 }
 
+fn parse_numeric_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('.').map(|seg| {
+        let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            None
+        } else {
+            digits.parse::<u64>().ok()
+        }
+    });
+    let major = parts.next()??;
+    let minor = parts.next().flatten().unwrap_or(0);
+    let patch = parts.next().flatten().unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+fn check_macos_bundle_os_compatibility(
+    host_os: &str,
+    bundle_min_os: Option<&str>,
+) -> Result<(), String> {
+    let Some(min_raw) = bundle_min_os.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let host_trimmed = host_os.trim();
+    if host_trimmed.is_empty() {
+        return Ok(());
+    }
+    let (Some(host_tuple), Some(min_tuple)) = (
+        parse_numeric_version_tuple(host_trimmed),
+        parse_numeric_version_tuple(min_raw),
+    ) else {
+        return Ok(());
+    };
+    if host_tuple < min_tuple {
+        return Err(format!(
+            "This Orbit update requires macOS {min_raw} or later (this Mac is running macOS {host_trimmed}). Upgrade macOS before installing this release."
+        ));
+    }
+    Ok(())
+}
+
+fn extract_team_identifier_from_codesign_output(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("TeamIdentifier=") {
+            let candidate = rest.trim();
+            if candidate.is_empty() || candidate.eq_ignore_ascii_case("not set") {
+                return None;
+            }
+            if candidate.len() <= 16 && candidate.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Some(candidate.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn verify_macos_team_identifier(
+    expected_team_id: Option<&str>,
+    candidate_team_id: Option<&str>,
+) -> Result<(), String> {
+    let Some(expected) = expected_team_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    match candidate_team_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(actual) if actual == expected => Ok(()),
+        other => Err(format!(
+            "macOS update rejected: Apple Developer Team ID mismatch (expected {expected}, got {}).",
+            other.unwrap_or("none")
+        )),
+    }
+}
+
+fn read_macos_host_product_version() -> Option<String> {
+    let out = Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if v.is_empty() { None } else { Some(v) }
+}
+
+fn read_macos_bundle_min_system_version(bundle: &Path) -> Option<String> {
+    let plist = bundle.join("Contents").join("Info.plist");
+    let out = Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :LSMinimumSystemVersion"])
+        .arg(&plist)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if v.is_empty() { None } else { Some(v) }
+}
+
+fn read_macos_bundle_team_identifier(bundle: &Path) -> Option<String> {
+    let out = Command::new("codesign")
+        .args(["-dv"])
+        .arg(bundle)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    extract_team_identifier_from_codesign_output(&combined)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_macos_dmg_updater_script_with_codesign(
+fn build_macos_dmg_updater_script_with_policy(
     my_pid: u32,
     target_app: &Path,
     src_app: &Path,
@@ -2710,6 +2830,7 @@ fn build_macos_dmg_updater_script_with_codesign(
     target_version: &str,
     state_file: &Path,
     require_codesign: bool,
+    expected_team_id: Option<&str>,
 ) -> String {
     let sq_target = shell_single_quote(&target_app.to_string_lossy());
     let sq_src_app = shell_single_quote(&src_app.to_string_lossy());
@@ -2718,10 +2839,13 @@ fn build_macos_dmg_updater_script_with_codesign(
     let sq_from_ver = shell_single_quote(from_version);
     let sq_target_ver = shell_single_quote(target_version);
     let sq_state_file = shell_single_quote(&state_file.to_string_lossy());
+    let sq_expected_team_id = shell_single_quote(expected_team_id.unwrap_or("").trim());
     let require_codesign_flag = if require_codesign { "1" } else { "0" };
 
-    // Atomic bundle swap with strict pre/post validation, mandatory release codesign verification,
-    // explicit parent-exit enforcement, and deferred CLI sync (M-P1-01 / R1-R3 #13, #14).
+    // Atomic bundle swap with strict pre/post validation, macOS LSMinimumSystemVersion gate
+    // (Bridge Tauri release protection for native macOS 14+ GA cutover), optional Apple Team-ID
+    // pinning, mandatory release codesign verification, explicit parent-exit enforcement, and
+    // deferred CLI sync (M-P1-01 / R1-R3 #13, #14 / Apple Native RFC §5.6).
     // Runs directly in `/bin/sh -c` (already detached via `spawn_detached_shell` `process_group(0)`)
     // without a trailing `&` so `coordinator_pid` tracks the actual running updater process!
     format!(
@@ -2730,13 +2854,33 @@ FROM_VER={sq_from_ver}
 TARGET_VER={sq_target_ver}
 STATE_FILE={sq_state_file}
 REQUIRE_CODESIGN={require_codesign_flag}
+EXPECTED_TEAM_ID={sq_expected_team_id}
 ACTIVE_PREV=\"\"
+LAST_VALIDATE_ERROR=\"\"
 write_failed_state() {{
   MSG=\"$(printf '%s' \"$1\" | tr '\"\\\\\\n\\r' ' ')\"
   NOW_MS=\"$(($(date +%s) * 1000))\"
   mkdir -p \"$(dirname \"$STATE_FILE\")\" 2>/dev/null || true
   TMP_STATE=\"$STATE_FILE.tmp.$$\"
   printf '{{\"state\":\"failed\",\"from_version\":\"%s\",\"target_version\":\"%s\",\"package_kind\":\"dmg\",\"message\":\"%s\",\"updated_at_ms\":%s}}\\n' \"$FROM_VER\" \"$TARGET_VER\" \"$MSG\" \"$NOW_MS\" > \"$TMP_STATE\" && mv -f \"$TMP_STATE\" \"$STATE_FILE\" || rm -f \"$TMP_STATE\"
+}}
+version_ge() {{
+  A_NORM=\"$1.0.0\"
+  B_NORM=\"$2.0.0\"
+  A_MAJ=\"$(printf '%s' \"$A_NORM\" | cut -d. -f1 | sed 's/[^0-9].*//; s/^0*\\([0-9]\\)/\\1/')\"
+  A_MIN=\"$(printf '%s' \"$A_NORM\" | cut -d. -f2 | sed 's/[^0-9].*//; s/^0*\\([0-9]\\)/\\1/')\"
+  A_PAT=\"$(printf '%s' \"$A_NORM\" | cut -d. -f3 | sed 's/[^0-9].*//; s/^0*\\([0-9]\\)/\\1/')\"
+  B_MAJ=\"$(printf '%s' \"$B_NORM\" | cut -d. -f1 | sed 's/[^0-9].*//; s/^0*\\([0-9]\\)/\\1/')\"
+  B_MIN=\"$(printf '%s' \"$B_NORM\" | cut -d. -f2 | sed 's/[^0-9].*//; s/^0*\\([0-9]\\)/\\1/')\"
+  B_PAT=\"$(printf '%s' \"$B_NORM\" | cut -d. -f3 | sed 's/[^0-9].*//; s/^0*\\([0-9]\\)/\\1/')\"
+  A_MAJ=\"${{A_MAJ:-0}}\"; A_MIN=\"${{A_MIN:-0}}\"; A_PAT=\"${{A_PAT:-0}}\"
+  B_MAJ=\"${{B_MAJ:-0}}\"; B_MIN=\"${{B_MIN:-0}}\"; B_PAT=\"${{B_PAT:-0}}\"
+  if [ \"$A_MAJ\" -gt \"$B_MAJ\" ]; then return 0; fi
+  if [ \"$A_MAJ\" -lt \"$B_MAJ\" ]; then return 1; fi
+  if [ \"$A_MIN\" -gt \"$B_MIN\" ]; then return 0; fi
+  if [ \"$A_MIN\" -lt \"$B_MIN\" ]; then return 1; fi
+  if [ \"$A_PAT\" -ge \"$B_PAT\" ]; then return 0; fi
+  return 1
 }}
 i=0
 while [ \"$i\" -lt 120 ]; do
@@ -2768,6 +2912,14 @@ validate_bundle() {{
     if [ \"$BUNDLE_VER\" != \"$EXPECTED_VER\" ]; then
       return 1
     fi
+    BUNDLE_MIN_OS=\"$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' \"$PLIST\" 2>/dev/null || true)\"
+    HOST_OS=\"$(sw_vers -productVersion 2>/dev/null || true)\"
+    if [ -n \"$BUNDLE_MIN_OS\" ] && [ -n \"$HOST_OS\" ]; then
+      if ! version_ge \"$HOST_OS\" \"$BUNDLE_MIN_OS\"; then
+        LAST_VALIDATE_ERROR=\"Orbit v$EXPECTED_VER requires macOS $BUNDLE_MIN_OS or later (this Mac is running macOS $HOST_OS).\"
+        return 1
+      fi
+    fi
   fi
   EXEC_NAME=\"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$PLIST\" 2>/dev/null || true)\"
   case \"$EXEC_NAME\" in
@@ -2779,7 +2931,15 @@ validate_bundle() {{
   fi
   if [ \"$REQUIRE_CODESIGN\" = \"1\" ]; then
     if ! codesign --verify --deep --strict \"$BUNDLE\" >/dev/null 2>&1; then
+      LAST_VALIDATE_ERROR=\"Code signature verification failed for Orbit bundle.\"
       return 1
+    fi
+    if [ -n \"$EXPECTED_VER\" ] && [ -n \"$EXPECTED_TEAM_ID\" ]; then
+      BUNDLE_TEAM=\"$(codesign -dv \"$BUNDLE\" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1 | tr -d '\\r')\"
+      if [ \"$BUNDLE_TEAM\" != \"$EXPECTED_TEAM_ID\" ]; then
+        LAST_VALIDATE_ERROR=\"macOS bundle Apple Team ID mismatch (expected $EXPECTED_TEAM_ID, got ${{BUNDLE_TEAM:-none}}).\"
+        return 1
+      fi
     fi
   elif codesign -dv \"$BUNDLE\" >/dev/null 2>&1; then
     if ! codesign --verify --deep --strict \"$BUNDLE\" >/dev/null 2>&1; then
@@ -2868,7 +3028,11 @@ else
   fi
 fi
 if [ \"$INSTALL_OK\" != 1 ]; then
-  write_failed_state \"macOS update to v$TARGET_VER failed in both primary and fallback destinations.\"
+  if [ -n \"$LAST_VALIDATE_ERROR\" ]; then
+    write_failed_state \"$LAST_VALIDATE_ERROR\"
+  else
+    write_failed_state \"macOS update to v$TARGET_VER failed in both primary and fallback destinations.\"
+  fi
   hdiutil detach {sq_mount} -quiet 2>/dev/null || hdiutil detach {sq_mount} -force -quiet 2>/dev/null || true
   rm -rf {sq_staging}
   if validate_bundle \"$TARGET_APP\" \"\"; then
@@ -2929,6 +3093,33 @@ fi"
     )
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn build_macos_dmg_updater_script_with_codesign(
+    my_pid: u32,
+    target_app: &Path,
+    src_app: &Path,
+    mount_dir: &Path,
+    staging_dir: &Path,
+    from_version: &str,
+    target_version: &str,
+    state_file: &Path,
+    require_codesign: bool,
+) -> String {
+    build_macos_dmg_updater_script_with_policy(
+        my_pid,
+        target_app,
+        src_app,
+        mount_dir,
+        staging_dir,
+        from_version,
+        target_version,
+        state_file,
+        require_codesign,
+        None,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_macos_dmg_updater_script(
     my_pid: u32,
@@ -2939,8 +3130,9 @@ fn build_macos_dmg_updater_script(
     from_version: &str,
     target_version: &str,
     state_file: &Path,
+    expected_team_id: Option<&str>,
 ) -> String {
-    build_macos_dmg_updater_script_with_codesign(
+    build_macos_dmg_updater_script_with_policy(
         my_pid,
         target_app,
         src_app,
@@ -2950,6 +3142,7 @@ fn build_macos_dmg_updater_script(
         target_version,
         state_file,
         !cfg!(debug_assertions),
+        expected_team_id,
     )
 }
 
@@ -3040,6 +3233,38 @@ async fn update_macos_dmg_and_relaunch(
     };
 
     let target_app = resolve_target_macos_app_bundle();
+
+    // Bridge Tauri pre-swap gate (Apple Native RFC §5.6):
+    // Refuse macOS 14+ native DMGs cleanly on macOS 11–13 BEFORE quitting Tauri,
+    // and enforce Apple Developer Team-ID pinning when upgrading from a signed build.
+    let bundle_min_os = read_macos_bundle_min_system_version(&src_app);
+    if let Some(host_os) = read_macos_host_product_version()
+        && let Err(msg) = check_macos_bundle_os_compatibility(&host_os, bundle_min_os.as_deref())
+    {
+        let _ = Command::new("hdiutil")
+            .args(["detach", &mount_dir.to_string_lossy(), "-force", "-quiet"])
+            .status();
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(msg);
+    }
+    let expected_team_id = option_env!("ORBIT_APPLE_TEAM_ID")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| read_macos_bundle_team_identifier(&target_app));
+    if !cfg!(debug_assertions) && expected_team_id.is_some() {
+        let candidate_team_id = read_macos_bundle_team_identifier(&src_app);
+        if let Err(msg) =
+            verify_macos_team_identifier(expected_team_id.as_deref(), candidate_team_id.as_deref())
+        {
+            let _ = Command::new("hdiutil")
+                .args(["detach", &mount_dir.to_string_lossy(), "-force", "-quiet"])
+                .status();
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(msg);
+        }
+    }
+
     emit_progress(
         on_progress,
         0.98,
@@ -3063,6 +3288,7 @@ async fn update_macos_dmg_and_relaunch(
         CURRENT_APP_VERSION,
         target_version,
         &state_file,
+        expected_team_id.as_deref(),
     );
 
     match spawn_detached_shell(&updater_script) {
@@ -5535,6 +5761,108 @@ try {{
             assert!(
                 status.success(),
                 "macOS updater script must pass /bin/sh -n"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_bridge_os_version_gate_refuses_pre_sonoma_and_accepts_sonoma_plus() {
+        // macOS 13.x must cleanly refuse native macOS 14.0+ bundles
+        let err = check_macos_bundle_os_compatibility("13.6.9", Some("14.0"))
+            .expect_err("macOS 13.6.9 must refuse macOS 14.0 bundle");
+        assert!(err.contains("macOS 14.0"));
+        assert!(err.contains("13.6.9"));
+
+        assert!(check_macos_bundle_os_compatibility("13.99.99", Some("14.0")).is_err());
+        assert!(check_macos_bundle_os_compatibility("12.7", Some("14.0")).is_err());
+
+        // macOS 14.0+ accepts native bundles cleanly
+        assert!(check_macos_bundle_os_compatibility("14.0", Some("14.0")).is_ok());
+        assert!(check_macos_bundle_os_compatibility("14.6.1", Some("14.0")).is_ok());
+        assert!(check_macos_bundle_os_compatibility("15.2", Some("14.0")).is_ok());
+        assert!(check_macos_bundle_os_compatibility("27.2.1", Some("14.0")).is_ok());
+        assert!(check_macos_bundle_os_compatibility("13.6.9", None).is_ok());
+        assert!(check_macos_bundle_os_compatibility("13.6.9", Some("11.0")).is_ok());
+    }
+
+    #[test]
+    fn macos_bridge_team_identifier_extraction_and_pinning() {
+        let signed = "Executable=/Applications/Orbit.app/Contents/MacOS/OrbitApp\nIdentifier=dev.orbit.desktop\nTeamIdentifier=AB12CD34EF\n";
+        assert_eq!(
+            extract_team_identifier_from_codesign_output(signed).as_deref(),
+            Some("AB12CD34EF")
+        );
+        let adhoc =
+            "Executable=/Applications/Orbit.app/Contents/MacOS/OrbitApp\nTeamIdentifier=not set\n";
+        assert_eq!(extract_team_identifier_from_codesign_output(adhoc), None);
+
+        assert!(verify_macos_team_identifier(Some("AB12CD34EF"), Some("AB12CD34EF")).is_ok());
+        assert!(verify_macos_team_identifier(None, None).is_ok());
+        let mismatch = verify_macos_team_identifier(Some("AB12CD34EF"), Some("ZZZZZ99999"))
+            .expect_err("mismatched team ID must be rejected");
+        assert!(mismatch.contains("AB12CD34EF"));
+        assert!(mismatch.contains("ZZZZZ99999"));
+        assert!(verify_macos_team_identifier(Some("AB12CD34EF"), None).is_err());
+    }
+
+    #[test]
+    fn macos_bridge_updater_script_enforces_min_os_and_team_id_and_passes_sh_syntax() {
+        let script = build_macos_dmg_updater_script_with_policy(
+            999,
+            Path::new("/Applications/Orbit.app"),
+            Path::new("/tmp/mount/Orbit.app"),
+            Path::new("/tmp/mount"),
+            Path::new("/tmp/staging"),
+            "0.15.46",
+            "0.16.0",
+            Path::new("/Users/alice/.orbit/desktop-update-state.json"),
+            true,
+            Some("AB12CD34EF"),
+        );
+        assert!(script.contains("EXPECTED_TEAM_ID='AB12CD34EF'"));
+        assert!(script.contains("Print :LSMinimumSystemVersion"));
+        assert!(script.contains("sw_vers -productVersion"));
+        assert!(script.contains("TeamIdentifier="));
+        assert!(script.contains("version_ge()"));
+
+        #[cfg(unix)]
+        {
+            // Verify full script syntax AND execute the embedded `version_ge` helper directly in /bin/sh.
+            let tmp_script = std::env::temp_dir().join(format!(
+                "orbit-macos-bridge-syntax-{}.sh",
+                next_unique_temp_suffix()
+            ));
+            std::fs::write(&tmp_script, &script).expect("write temp shell script");
+            let status = Command::new("/bin/sh")
+                .args(["-n", &tmp_script.to_string_lossy()])
+                .status()
+                .expect("run /bin/sh -n");
+            let _ = std::fs::remove_file(&tmp_script);
+            assert!(
+                status.success(),
+                "bridge updater script must pass /bin/sh -n"
+            );
+
+            let fn_start = script.find("version_ge() {").expect("version_ge start");
+            let fn_end = script[fn_start..].find("\n}\n").expect("version_ge end") + fn_start + 3;
+            let version_ge_fn = &script[fn_start..fn_end];
+            let probe = format!(
+                "{version_ge_fn}\n\
+                 version_ge 14.0 14.0 && \
+                 version_ge 14.6.1 14.0 && \
+                 version_ge 27.2.1 14.0 && \
+                 version_ge 14.0.1 14 && \
+                 ! version_ge 13.6.9 14.0 && \
+                 ! version_ge 13.99.99 14.0 && \
+                 ! version_ge 13 14.0"
+            );
+            let probe_status = Command::new("/bin/sh")
+                .args(["-c", &probe])
+                .status()
+                .expect("execute version_ge probe");
+            assert!(
+                probe_status.success(),
+                "embedded POSIX version_ge must accurately gate macOS 13 vs 14+"
             );
         }
     }

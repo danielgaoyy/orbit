@@ -344,7 +344,7 @@ struct GlobalOverviewView: View {
             .padding(.horizontal, OrbitSpacing.md)
             .padding(.vertical, OrbitSpacing.md)
             .frame(minHeight: 52)
-            .orbitHoverHighlight(cornerRadius: OrbitRadius.md, isSelected: false, showsHairline: false)
+            .orbitHoverHighlight(cornerRadius: 10, isSelected: false, showsHairline: false)
             .contentShape(Rectangle())
             .accessibilityElement(children: .combine)
         }
@@ -537,7 +537,7 @@ struct GlobalOverviewView: View {
             .padding(.horizontal, OrbitSpacing.md)
             .padding(.vertical, 10)
             .frame(minHeight: 52)
-            .orbitHoverHighlight(cornerRadius: OrbitRadius.md, isSelected: false, showsHairline: false)
+            .orbitHoverHighlight(cornerRadius: 10, isSelected: false, showsHairline: false)
             .contentShape(Rectangle())
             .accessibilityElement(children: .combine)
         }

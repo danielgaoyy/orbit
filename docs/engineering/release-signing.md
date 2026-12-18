@@ -53,6 +53,14 @@ gh secret set APPLE_SIGNING_IDENTITY --repo <OWNER>/orbit
 xattr -dr com.apple.quarantine /Applications/Orbit.app
 ```
 
+### Native macOS (`apps/macos`) Packaging & Sparkle 2 EdDSA
+
+[`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) packages the native macOS 14+ (`arm64`) client (`OrbitApp` GUI executable + bundled `Contents/MacOS/orbit` CLI sidecar) for `--channel beta` (`dev.orbit.desktop.beta`) or `--channel ga` (`dev.orbit.desktop`):
+
+- **Nested-First Signing**: Signs `Contents/MacOS/orbit` (`dev.orbit.cli`), embedded frameworks/dylibs, and `Orbit.app` with Hardened Runtime (`apps/macos/Resources/OrbitMac.entitlements`) before creating `Orbit-macOS-AppleSilicon.dmg` (or `Orbit-macOS-Beta-AppleSilicon.dmg`), verifying `codesign --verify --deep --strict` and optional `xcrun notarytool` + `xcrun stapler`.
+- **Sparkle 2 EdDSA Updates**: Pass `--appcast-dir <dir>` with `SPARKLE_EDDSA_KEY_FILE=/path/to/eddsa.key` (read strictly from file, never process `argv`) and configure `SUPublicEDKey` in `apps/macos/Resources/Info.plist` once the EdDSA keypair is provisioned in CI secrets.
+- **Zero-Regression Cutover**: Ship one Bridge Tauri macOS release containing the `LSMinimumSystemVersion` (`>= 14.0`) + Apple Team-ID pin updater gate (`apps/desktop/src-tauri/src/updater.rs`) before flipping `.github/workflows/release.yml` `build-macos-desktop` to `--channel ga`.
+
 ---
 
 ## 2. iOS TestFlight Distribution

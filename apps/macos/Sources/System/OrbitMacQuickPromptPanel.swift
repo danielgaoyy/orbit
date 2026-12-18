@@ -8,6 +8,7 @@ import SwiftUI
 @Observable
 private final class OrbitQuickPromptFocusBox {
     var focusNonce: Int = 0
+    var isVisible: Bool = false
 }
 
 @MainActor
@@ -23,7 +24,7 @@ final class OrbitMacQuickPromptPanel: NSPanel {
         onOpenMainWindow: @escaping () -> Void
     ) {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 184),
+            contentRect: NSRect(x: 0, y: 0, width: 624, height: 168),
             styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -42,7 +43,7 @@ final class OrbitMacQuickPromptPanel: NSPanel {
         standardWindowButton(.zoomButton)?.isHidden = true
 
         // Mount SwiftUI hierarchy ONCE so repeated hotkey wakes stay well under 5ms.
-        contentViewController = NSHostingController(
+        let hostingController = NSHostingController(
             rootView: OrbitMacQuickPromptContentView(
                 store: store,
                 preferences: preferences,
@@ -54,6 +55,11 @@ final class OrbitMacQuickPromptPanel: NSPanel {
                 }
             )
         )
+        hostingController.sizingOptions = []
+        contentViewController = hostingController
+        contentView?.wantsLayer = true
+        contentView?.layer?.cornerRadius = 16
+        contentView?.layer?.masksToBounds = true
     }
 
     func toggleCentered() {
@@ -65,6 +71,7 @@ final class OrbitMacQuickPromptPanel: NSPanel {
     }
 
     func presentCentered() {
+        focusBox.isVisible = true
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             let visible = screen.visibleFrame
             let x = visible.midX - frame.width * 0.5
@@ -77,8 +84,19 @@ final class OrbitMacQuickPromptPanel: NSPanel {
         NSApp.activate(ignoringOtherApps: true)
         // Trigger focus strictly AFTER the panel becomes key so initial keyboard input never misses.
         DispatchQueue.main.async { [weak self] in
-            self?.focusBox.focusNonce &+= 1
+            guard let self, self.isVisible else { return }
+            self.focusBox.focusNonce &+= 1
         }
+    }
+
+    override func orderOut(_ sender: Any?) {
+        focusBox.isVisible = false
+        super.orderOut(sender)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        orderOut(nil)
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -99,6 +117,17 @@ private struct OrbitMacQuickPromptContentView: View {
     @FocusState private var isFieldFocused: Bool
 
     var body: some View {
+        // Gate SwiftUI content strictly on `focusBox.isVisible` so the hidden panel tracks ZERO
+        // store/fleet properties during background streaming while keeping sub-5ms hotkey wake.
+        if !focusBox.isVisible {
+            Color.clear
+        } else {
+            visibleBody
+        }
+    }
+
+    @ViewBuilder
+    private var visibleBody: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
         let activeLabel = store.activeAgent.map { $0.title.isEmpty ? $0.agentId : $0.title } ?? OrbitL10n.tr("New Session")
 
@@ -166,8 +195,8 @@ private struct OrbitMacQuickPromptContentView: View {
             }
             .padding(14)
         }
-        .padding(8)
         .environment(\.orbitPalette, palette)
+        .onAppear { isFieldFocused = true }
         .onChange(of: focusBox.focusNonce) { _, _ in isFieldFocused = true }
         .onExitCommand { onDismiss() }
     }

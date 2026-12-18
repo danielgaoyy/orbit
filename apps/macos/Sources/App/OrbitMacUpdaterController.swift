@@ -5,7 +5,7 @@ import Observation
 import Sparkle
 #endif
 
-// MARK: - Sparkle 2 Beta Updater Scaffolding & Remote-First Fleet Upgrade Planner (`apple-native-client-rfc.md` §5.4)
+// MARK: - Sparkle 2 Updater, Remote-First Fleet Upgrade Planner & SSH Fallback (`apple-native-client-rfc.md` §5.4)
 
 public enum OrbitMacUpdateChannel: String, Equatable, Sendable {
     case beta
@@ -24,13 +24,39 @@ public struct OrbitMacFleetUpgradeTarget: Equatable, Sendable {
     public let displayName: String
     public let isLocal: Bool
     public let isOnline: Bool
+    public let sshAlias: String?
+    public let remoteDaemonPort: UInt16?
+    public let daemonVersion: String?
+    public let daemonProtocolVersion: UInt32?
 
-    public init(hostId: String, displayName: String, isLocal: Bool, isOnline: Bool) {
+    public init(
+        hostId: String,
+        displayName: String,
+        isLocal: Bool,
+        isOnline: Bool,
+        sshAlias: String? = nil,
+        remoteDaemonPort: UInt16? = nil,
+        daemonVersion: String? = nil,
+        daemonProtocolVersion: UInt32? = nil
+    ) {
         self.hostId = hostId
         self.displayName = displayName
         self.isLocal = isLocal
         self.isOnline = isOnline
+        self.sshAlias = sshAlias
+        self.remoteDaemonPort = remoteDaemonPort
+        self.daemonVersion = daemonVersion
+        self.daemonProtocolVersion = daemonProtocolVersion
     }
+}
+
+public enum OrbitMacRemoteHostUpgradeState: Equatable, Sendable {
+    case pending
+    case upgradingWire
+    case upgradingSshFallback
+    case verifyingReconnect
+    case succeeded(version: String?)
+    case failed(String)
 }
 
 public enum OrbitMacFleetUpgradePlanner {
@@ -46,6 +72,70 @@ public enum OrbitMacFleetUpgradePlanner {
                 return lhs.hostId < rhs.hostId
             }
     }
+
+    /// Formats combined wire + SSH fallback failures without masking the root wire error
+    /// (mirrors `apps/desktop/src/state/host-upgrade-helpers.ts`).
+    public static func formatWireAndSshFallbackError(wireError: String, sshError: String) -> String {
+        let w = wireError.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s = sshError.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wireMsg = w.isEmpty ? "unknown error" : w
+        let sshMsg = s.isEmpty ? "unknown error" : s
+        return "Wire upgrade failed (\(wireMsg)); SSH fallback failed (\(sshMsg))"
+    }
+
+    /// Semver comparator handling optional leading `v`, prerelease tags, and build metadata cleanly.
+    public static func compareSemver(_ lhs: String, _ rhs: String) -> Int {
+        func parse(_ raw: String) -> (major: Int, minor: Int, patch: Int, prerelease: [String])? {
+            var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+                cleaned.removeFirst()
+            }
+            // Strip +build metadata
+            if let plusIdx = cleaned.firstIndex(of: "+") {
+                cleaned = String(cleaned[..<plusIdx])
+            }
+            let mainAndPre = cleaned.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let corePart = mainAndPre.first else { return nil }
+            let nums = corePart.split(separator: ".").compactMap { Int($0) }
+            guard nums.count == 3 else { return nil }
+            let pre: [String] = mainAndPre.count > 1
+                ? mainAndPre[1].split(separator: ".").map(String.init)
+                : []
+            return (nums[0], nums[1], nums[2], pre)
+        }
+
+        guard let a = parse(lhs), let b = parse(rhs) else {
+            let cmp = lhs.compare(rhs, options: .numeric)
+            if cmp == .orderedAscending { return -1 }
+            if cmp == .orderedDescending { return 1 }
+            return 0
+        }
+
+        if a.major != b.major { return a.major < b.major ? -1 : 1 }
+        if a.minor != b.minor { return a.minor < b.minor ? -1 : 1 }
+        if a.patch != b.patch { return a.patch < b.patch ? -1 : 1 }
+
+        if a.prerelease.isEmpty && b.prerelease.isEmpty { return 0 }
+        if a.prerelease.isEmpty { return 1 }
+        if b.prerelease.isEmpty { return -1 }
+
+        let count = min(a.prerelease.count, b.prerelease.count)
+        for idx in 0..<count {
+            let pA = a.prerelease[idx]
+            let pB = b.prerelease[idx]
+            if pA == pB { continue }
+            if let nA = Int(pA), let nB = Int(pB) {
+                return nA < nB ? -1 : 1
+            }
+            if Int(pA) != nil { return -1 }
+            if Int(pB) != nil { return 1 }
+            return pA < pB ? -1 : 1
+        }
+        if a.prerelease.count != b.prerelease.count {
+            return a.prerelease.count < b.prerelease.count ? -1 : 1
+        }
+        return 0
+    }
 }
 
 @MainActor
@@ -55,6 +145,7 @@ public final class OrbitMacUpdaterController: NSObject {
         case idle
         case checking
         case upgradingRemoteFleet(currentHost: String, completed: Int, total: Int)
+        case pausedWithFailures(failedHostIds: [String], summary: String)
         case readyToRelaunch
         case upToDate
         case unavailable(String)
@@ -67,10 +158,39 @@ public final class OrbitMacUpdaterController: NSObject {
     public private(set) var lastCheckedAt: Date?
     public private(set) var isSparkleLinked: Bool
 
+    /// Reactive update metadata for the ambient toolbar update pill (`UPD-02`).
+    public private(set) var availableUpdateVersion: String? = nil
+    public private(set) var availableUpdateReleaseNotesURL: URL? = nil
+    public private(set) var isCheckingForUpdates: Bool = false
+    public private(set) var isInstallingUpdate: Bool = false
+    public private(set) var lastCheckError: String? = nil
+    public private(set) var upgradingHostIds: Set<String> = []
+    public private(set) var failedRemoteHostIds: [String] = []
+    public private(set) var remoteHostUpgradeStates: [String: OrbitMacRemoteHostUpgradeState] = [:]
+
+    /// Optional provider supplying `OrbitDesktopCore` for SSH daemon upgrade fallback
+    /// when `runRemoteFirstFleetUpgradePreflight` / `installAvailableUpdateWithRemoteGate`
+    /// is invoked without an explicit `desktop` parameter.
+    @ObservationIgnored
+    public var desktopCoreProvider: (() -> OrbitDesktopCore?)?
+
+    @ObservationIgnored
+    private var ambientPollTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var activePreflightTask: Task<[String], Never>?
+    @ObservationIgnored
+    private var didFinishCycleAsUpToDate: Bool = false
+
     #if canImport(Sparkle)
     @ObservationIgnored
     private var sparkleController: SPUStandardUpdaterController?
     #endif
+
+    private static let fastReconnectPollAttempts = 10
+    private static let fastReconnectPollNs: UInt64 = 1_000_000_000
+    private static let slowReconnectPollAttempts = 18
+    private static let slowReconnectPollNs: UInt64 = 2_000_000_000
+    private static let reconnectNudgeCooldownNs: UInt64 = 10_000_000_000
 
     public init(bundle: Bundle = .main) {
         let rawChannel = (bundle.object(forInfoDictionaryKey: "OrbitUpdateChannel") as? String)?
@@ -99,7 +219,13 @@ public final class OrbitMacUpdaterController: NSObject {
         #endif
     }
 
+    deinit {
+        ambientPollTask?.cancel()
+        activePreflightTask?.cancel()
+    }
+
     public var canCheckForUpdates: Bool {
+        if isCheckingForUpdates || isInstallingUpdate { return false }
         if case .checking = status { return false }
         if case .upgradingRemoteFleet = status { return false }
         return true
@@ -110,23 +236,141 @@ public final class OrbitMacUpdaterController: NSObject {
     /// Sparkle, reports channel/appcast readiness cleanly without crashing.
     public func checkForUpdates() {
         lastCheckedAt = Date()
+        lastCheckError = nil
+        didFinishCycleAsUpToDate = false
         #if canImport(Sparkle)
+        isCheckingForUpdates = true
         status = .checking
         sparkleController?.checkForUpdates(nil)
+        OrbitMacLogger.shared.log(category: "updater", level: .info, message: "Started user-initiated Sparkle update check (\(channel.rawValue))")
         #else
+        isCheckingForUpdates = false
+        isInstallingUpdate = false
         status = .unavailable(
             "Sparkle 2 Beta appcast configured (\(feedURLString)); signed release packaging links Sparkle.framework."
         )
+        OrbitMacLogger.shared.log(category: "updater", level: .info, message: "Update check requested without Sparkle linked (\(feedURLString))")
         #endif
     }
 
-    /// Remote-first fleet daemon upgrade hook invoked prior to Sparkle relaunch (RFC §5.4).
-    /// Upgrades all online remote fleet hosts via `upgradeHostDaemonOverWire` before local relaunch.
+    /// Runs an ambient background update check without stealing window focus or showing
+    /// "You're up to date" alerts (`UPD-02`). Populates `availableUpdateVersion` via `SPUUpdaterDelegate`.
+    public func checkForUpdatesQuietly() {
+        guard canCheckForUpdates else { return }
+        lastCheckedAt = Date()
+        lastCheckError = nil
+        didFinishCycleAsUpToDate = false
+        #if canImport(Sparkle)
+        isCheckingForUpdates = true
+        status = .checking
+        sparkleController?.updater.checkForUpdatesInBackground()
+        OrbitMacLogger.shared.log(category: "updater", level: .debug, message: "Started quiet background Sparkle update check")
+        #else
+        isCheckingForUpdates = false
+        #endif
+    }
+
+    /// Starts periodic ambient background revalidation (default every 6 hours, matching `desktop-design-system.md`).
+    public func startAmbientUpdatePolling(intervalSeconds: TimeInterval = 6 * 3600) {
+        ambientPollTask?.cancel()
+        let clampedSeconds = max(300, intervalSeconds)
+        ambientPollTask = Task { @MainActor [weak self] in
+            // Initial gentle check after startup settles.
+            do {
+                try await Task.sleep(nanoseconds: 15_000_000_000)
+            } catch {
+                return
+            }
+            while !Task.isCancelled {
+                self?.checkForUpdatesQuietly()
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(clampedSeconds * 1_000_000_000))
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    public func stopAmbientUpdatePolling() {
+        ambientPollTask?.cancel()
+        ambientPollTask = nil
+    }
+
+    /// Remote-first fleet daemon upgrade preflight (`UPD-03`, `UPD-04`):
+    /// 1. Orders online remote hosts strictly remote-first (never local Mac first).
+    /// 2. Enforces per-host single-flight locking (`upgradingHostIds`).
+    /// 3. Upgrades over wire (`upgradeHostDaemonOverWire`) with automatic SSH fallback
+    ///    (`desktop.upgradeRemoteDaemonOverSsh(alias:explicitPort:)`) when wire fails (or protocol < 4)
+    ///    and `sshAlias` is configured.
+    /// 4. Runs multi-phase post-upgrade reconnect verification polling before marking each host ready.
     public func runRemoteFirstFleetUpgradePreflight(
         core: OrbitMobileCore,
+        desktop: OrbitDesktopCore? = nil,
         hosts: [FfiHostCard],
         targetVersion: String? = nil
     ) async -> [String] {
+        guard !Task.isCancelled else {
+            return ["Fleet upgrade cancelled"]
+        }
+
+        if let existingTask = activePreflightTask {
+            OrbitMacLogger.shared.log(
+                category: "updater",
+                level: .debug,
+                message: "Coalescing concurrent remote fleet upgrade preflight onto active task"
+            )
+            let coalescedErrors = await existingTask.value
+            if Task.isCancelled {
+                return ["Fleet upgrade cancelled"]
+            }
+            return coalescedErrors
+        }
+
+        let task = Task<[String], Never> { @MainActor [weak self] in
+            guard let self else { return ["Fleet upgrade cancelled"] }
+            return await self.executeRemoteFirstFleetUpgradePreflight(
+                core: core,
+                desktop: desktop,
+                hosts: hosts,
+                targetVersion: targetVersion
+            )
+        }
+        activePreflightTask = task
+        defer {
+            if activePreflightTask == task {
+                activePreflightTask = nil
+            }
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func executeRemoteFirstFleetUpgradePreflight(
+        core: OrbitMobileCore,
+        desktop: OrbitDesktopCore?,
+        hosts: [FfiHostCard],
+        targetVersion: String?
+    ) async -> [String] {
+        guard !Task.isCancelled else {
+            let cancelMessage = "Fleet upgrade cancelled"
+            lastCheckError = cancelMessage
+            status = .failed(cancelMessage)
+            return [cancelMessage]
+        }
+
+        let resolvedDesktop = desktop ?? desktopCoreProvider?()
+        let explicitTarget = targetVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let availableTarget = availableUpdateVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTarget: String? = {
+            if let explicitTarget, !explicitTarget.isEmpty { return explicitTarget }
+            if let availableTarget, !availableTarget.isEmpty { return availableTarget }
+            return nil
+        }()
+
         let targets = OrbitMacFleetUpgradePlanner.orderedRemoteFirstTargets(
             from: hosts.map { host in
                 let isOnline = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
@@ -134,33 +378,373 @@ public final class OrbitMacUpdaterController: NSObject {
                     hostId: host.hostId,
                     displayName: host.displayName,
                     isLocal: host.isLocal,
-                    isOnline: isOnline
+                    isOnline: isOnline,
+                    sshAlias: host.sshAlias,
+                    remoteDaemonPort: host.remoteDaemonPort > 0 ? host.remoteDaemonPort : nil,
+                    daemonVersion: host.daemonVersion,
+                    daemonProtocolVersion: host.daemonProtocolVersion
                 )
             }
         )
+
         guard !targets.isEmpty else {
+            failedRemoteHostIds = []
             status = .readyToRelaunch
             return []
         }
 
         var errors: [String] = []
+        var failedIds: [String] = []
+        var wasCancelled = false
+
+        for target in targets {
+            remoteHostUpgradeStates[target.hostId] = .pending
+        }
+
         for (idx, target) in targets.enumerated() {
+            if Task.isCancelled {
+                wasCancelled = true
+                break
+            }
+
+            upgradingHostIds.insert(target.hostId)
+            defer { upgradingHostIds.remove(target.hostId) }
+
             status = .upgradingRemoteFleet(currentHost: target.displayName, completed: idx, total: targets.count)
+
+            let hostError = await upgradeAndVerifySingleRemoteHost(
+                target: target,
+                core: core,
+                desktop: resolvedDesktop,
+                targetVersion: resolvedTarget
+            )
+
+            if Task.isCancelled {
+                wasCancelled = true
+                break
+            }
+
+            if let hostError {
+                failedIds.append(target.hostId)
+                errors.append("\(target.displayName): \(hostError)")
+                remoteHostUpgradeStates[target.hostId] = .failed(hostError)
+                OrbitMacLogger.shared.log(
+                    category: "updater",
+                    level: .error,
+                    message: "Remote daemon upgrade failed on \(target.displayName): \(hostError)"
+                )
+            }
+        }
+
+        if wasCancelled || Task.isCancelled {
+            let cancelMessage = "Fleet upgrade cancelled"
+            failedRemoteHostIds = failedIds
+            lastCheckError = cancelMessage
+            status = .failed(cancelMessage)
+            OrbitMacLogger.shared.log(
+                category: "updater",
+                level: .warning,
+                message: cancelMessage
+            )
+            return [cancelMessage]
+        }
+
+        failedRemoteHostIds = failedIds
+        if errors.isEmpty {
+            status = .readyToRelaunch
+            lastCheckError = nil
+        } else {
+            let summary = errors.joined(separator: "; ")
+            lastCheckError = summary
+            status = .pausedWithFailures(failedHostIds: failedIds, summary: summary)
+        }
+        return errors
+    }
+
+    /// Strict remote-first fleet upgrade gate followed by local Sparkle desktop installation (`UPD-03`):
+    /// upgrades all online remote daemons first (with SSH fallback + reconnect verification), pauses
+    /// local desktop relaunch if any remote host fails, and triggers Sparkle install only when fleet is green.
+    @discardableResult
+    public func installAvailableUpdateWithRemoteGate(
+        core: OrbitMobileCore,
+        desktop: OrbitDesktopCore? = nil,
+        hosts: [FfiHostCard],
+        targetVersion: String? = nil
+    ) async -> [String] {
+        let errors = await runRemoteFirstFleetUpgradePreflight(
+            core: core,
+            desktop: desktop,
+            hosts: hosts,
+            targetVersion: targetVersion ?? availableUpdateVersion
+        )
+        guard !Task.isCancelled else {
+            isInstallingUpdate = false
+            return ["Fleet upgrade cancelled"]
+        }
+        guard errors.isEmpty else {
+            isInstallingUpdate = false
+            OrbitMacLogger.shared.log(
+                category: "updater",
+                level: .warning,
+                message: "Paused local desktop update because \(errors.count) remote host upgrade(s) failed"
+            )
+            return errors
+        }
+
+        isInstallingUpdate = true
+        checkForUpdates()
+        return []
+    }
+
+    // MARK: - Single-Host Wire + SSH Fallback + Multi-Phase Reconnect Verification
+
+    private func upgradeAndVerifySingleRemoteHost(
+        target: OrbitMacFleetUpgradeTarget,
+        core: OrbitMobileCore,
+        desktop: OrbitDesktopCore?,
+        targetVersion: String?
+    ) async -> String? {
+        let supportsWireUpgrade = (target.daemonProtocolVersion ?? 4) >= 4
+        var wireError: String? = nil
+        var upgradeTriggered = false
+
+        if supportsWireUpgrade {
+            remoteHostUpgradeStates[target.hostId] = .upgradingWire
+            OrbitMacLogger.shared.log(
+                category: "updater",
+                level: .info,
+                message: "Upgrading remote daemon \(target.displayName) over wire (target=\(targetVersion ?? "latest"))"
+            )
             do {
                 _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
                     try core.upgradeHostDaemonOverWire(hostId: target.hostId, targetVersion: targetVersion)
                 }
+                upgradeTriggered = true
             } catch {
-                errors.append("\(target.displayName): \(error.localizedDescription)")
+                wireError = error.localizedDescription
+                OrbitMacLogger.shared.log(
+                    category: "updater",
+                    level: .warning,
+                    message: "Wire upgrade failed on \(target.displayName): \(error.localizedDescription)"
+                )
+            }
+        } else {
+            wireError = "Daemon protocol v\(target.daemonProtocolVersion ?? 0) does not support wire self-upgrade"
+        }
+
+        if Task.isCancelled {
+            return nil
+        }
+
+        // Automatic SSH fallback when wire upgrade fails (or protocol < 4) and host has `sshAlias` configured.
+        if !upgradeTriggered {
+            let trimmedAlias = target.sshAlias?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !trimmedAlias.isEmpty, let desktop else {
+                return wireError ?? OrbitL10n.tr("Remote daemon upgrade failed")
+            }
+
+            remoteHostUpgradeStates[target.hostId] = .upgradingSshFallback
+            OrbitMacLogger.shared.log(
+                category: "updater",
+                level: .info,
+                message: "Falling back to SSH daemon upgrade for \(target.displayName) (alias=\(trimmedAlias))"
+            )
+            do {
+                let sshResult = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                    try desktop.upgradeRemoteDaemonOverSsh(
+                        alias: trimmedAlias,
+                        explicitPort: target.remoteDaemonPort
+                    )
+                }
+                OrbitMacLogger.shared.log(
+                    category: "updater",
+                    level: .info,
+                    message: "SSH daemon upgrade succeeded on \(target.displayName): \(sshResult.summary)"
+                )
+                upgradeTriggered = true
+            } catch {
+                let combined = OrbitMacFleetUpgradePlanner.formatWireAndSshFallbackError(
+                    wireError: wireError ?? "wire skipped",
+                    sshError: error.localizedDescription
+                )
+                return combined
             }
         }
-        status = errors.isEmpty ? .readyToRelaunch : .failed(errors.joined(separator: "; "))
-        return errors
+
+        if Task.isCancelled {
+            return nil
+        }
+
+        // Multi-phase post-upgrade reconnect verification polling (`10 × 1s` + `18 × 2s`).
+        remoteHostUpgradeStates[target.hostId] = .verifyingReconnect
+        let verification = await verifyHostReconnectedAfterUpgrade(
+            hostId: target.hostId,
+            fromVersion: target.daemonVersion,
+            targetVersion: targetVersion,
+            core: core
+        )
+        if Task.isCancelled {
+            return nil
+        }
+        if verification.online {
+            remoteHostUpgradeStates[target.hostId] = .succeeded(version: verification.version)
+            OrbitMacLogger.shared.log(
+                category: "updater",
+                level: .info,
+                message: "Verified \(target.displayName) reconnected on v\(verification.version ?? "unknown")"
+            )
+            return nil
+        }
+
+        return OrbitL10n.tr("Daemon did not reconnect with updated version in time")
+    }
+
+    private func verifyHostReconnectedAfterUpgrade(
+        hostId: String,
+        fromVersion: String?,
+        targetVersion: String?,
+        core: OrbitMobileCore
+    ) async -> (online: Bool, version: String?) {
+        await OrbitCoreExecutor.shared.run(lane: .utility) {
+            core.connectHost(hostId: hostId)
+        }
+
+        let totalAttempts = Self.fastReconnectPollAttempts + Self.slowReconnectPollAttempts
+        var observedOffline = false
+        var cooldownRemainingNs = Self.reconnectNudgeCooldownNs
+        var lastVersion: String? = nil
+
+        for attempt in 0..<totalAttempts {
+            guard !Task.isCancelled else { break }
+
+            let overview: FfiFleetOverview = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                core.fleetOverview()
+            }
+            if let host = overview.hosts.first(where: { $0.hostId == hostId }) {
+                let isOnline = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
+                lastVersion = host.daemonVersion
+
+                if !isOnline {
+                    observedOffline = true
+                }
+
+                let versionAdvanced: Bool = {
+                    guard let live = host.daemonVersion, !live.isEmpty else { return false }
+                    if let fromVersion, !fromVersion.isEmpty {
+                        return OrbitMacFleetUpgradePlanner.compareSemver(live, fromVersion) > 0
+                    }
+                    return true
+                }()
+                let meetsTarget: Bool = {
+                    guard let live = host.daemonVersion, !live.isEmpty else { return targetVersion == nil }
+                    guard let targetVersion, !targetVersion.isEmpty else { return true }
+                    return OrbitMacFleetUpgradePlanner.compareSemver(live, targetVersion) >= 0
+                }()
+
+                if isOnline && meetsTarget && (versionAdvanced || (observedOffline && targetVersion == nil)) {
+                    return (true, host.daemonVersion)
+                }
+
+                if !isOnline && cooldownRemainingNs == 0 && host.connectionState == .disconnected {
+                    cooldownRemainingNs = Self.reconnectNudgeCooldownNs
+                    await OrbitCoreExecutor.shared.run(lane: .utility) {
+                        core.connectHost(hostId: hostId)
+                    }
+                }
+            } else {
+                observedOffline = true
+            }
+
+            if attempt + 1 < totalAttempts {
+                let delayNs = attempt < Self.fastReconnectPollAttempts
+                    ? Self.fastReconnectPollNs
+                    : Self.slowReconnectPollNs
+                do {
+                    try await Task.sleep(nanoseconds: delayNs)
+                } catch {
+                    break
+                }
+                cooldownRemainingNs = cooldownRemainingNs > delayNs ? (cooldownRemainingNs - delayNs) : 0
+            }
+        }
+
+        return (false, lastVersion)
     }
 }
 
 #if canImport(Sparkle)
 extension OrbitMacUpdaterController: SPUUpdaterDelegate {
+    public nonisolated func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        let version = item.displayVersionString.isEmpty ? item.versionString : item.displayVersionString
+        let notesURL = item.releaseNotesURL
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.didFinishCycleAsUpToDate = false
+            self.availableUpdateVersion = version
+            self.availableUpdateReleaseNotesURL = notesURL
+            self.isCheckingForUpdates = false
+            self.lastCheckError = nil
+            self.status = .readyToRelaunch
+            OrbitMacLogger.shared.log(
+                category: "updater",
+                level: .info,
+                message: "Sparkle found available Orbit update v\(version)"
+            )
+        }
+    }
+
+    public nonisolated func updaterDidNotFindUpdate(_ updater: SPUUpdater, error: any Error) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.didFinishCycleAsUpToDate = true
+            self.availableUpdateVersion = nil
+            self.availableUpdateReleaseNotesURL = nil
+            self.isCheckingForUpdates = false
+            self.isInstallingUpdate = false
+            self.lastCheckError = nil
+            self.status = .upToDate
+            OrbitMacLogger.shared.log(category: "updater", level: .debug, message: "Sparkle reported Orbit is up to date")
+        }
+    }
+
+    public nonisolated func updater(
+        _ updater: SPUUpdater,
+        willDownloadUpdate item: SUAppcastItem,
+        with request: NSMutableURLRequest
+    ) {
+        let version = item.displayVersionString.isEmpty ? item.versionString : item.displayVersionString
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isInstallingUpdate = true
+            self.lastCheckError = nil
+            OrbitMacLogger.shared.log(
+                category: "updater",
+                level: .info,
+                message: "Sparkle downloading Orbit update v\(version)"
+            )
+        }
+    }
+
+    public nonisolated func updater(
+        _ updater: SPUUpdater,
+        failedToDownloadUpdate item: SUAppcastItem,
+        error: any Error
+    ) {
+        let message = error.localizedDescription
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isInstallingUpdate = false
+            self.isCheckingForUpdates = false
+            self.lastCheckError = message
+            self.status = .failed(message)
+            OrbitMacLogger.shared.log(
+                category: "updater",
+                level: .error,
+                message: "Sparkle failed to download update: \(message)"
+            )
+        }
+    }
+
     public nonisolated func updater(
         _ updater: SPUUpdater,
         didFinishUpdateCycleFor updateCheck: SPUUpdateCheck,
@@ -169,10 +753,24 @@ extension OrbitMacUpdaterController: SPUUpdaterDelegate {
         let message = error?.localizedDescription
         Task { @MainActor [weak self] in
             guard let self else { return }
+            self.isCheckingForUpdates = false
+            if self.didFinishCycleAsUpToDate {
+                self.didFinishCycleAsUpToDate = false
+                self.isInstallingUpdate = false
+                return
+            }
             if let message {
+                self.isInstallingUpdate = false
+                self.lastCheckError = message
                 self.status = .failed(message)
+                OrbitMacLogger.shared.log(
+                    category: "updater",
+                    level: .warning,
+                    message: "Sparkle update cycle ended with error: \(message)"
+                )
             } else if case .checking = self.status {
-                self.status = .upToDate
+                self.isInstallingUpdate = false
+                self.status = self.availableUpdateVersion != nil ? .readyToRelaunch : .upToDate
             }
         }
     }

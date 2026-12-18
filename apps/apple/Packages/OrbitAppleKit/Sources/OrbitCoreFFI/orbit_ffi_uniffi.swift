@@ -1134,6 +1134,43 @@ public protocol OrbitDesktopCoreProtocol: AnyObject, Sendable {
     
     func upgradeRemoteDaemonOverSsh(alias: String, explicitPort: UInt16?) throws  -> FfiSshDaemonUpgradeResult
     
+    /**
+     * Ask a `/btw` side question via full JSON [`AskSideQuestionRequest`] (supporting
+     * `thread_key`, `attachments`, and `quotes`). When `context_summary` is empty and `agent_id`
+     * is provided, builds the default parent-session summary automatically.
+     */
+    func askSideQuestionJson(reqJson: String, listener: SideQuestionListener) throws  -> String
+    
+    /**
+     * Create a Cron Schedule from JSON supporting the full [`ScheduleTarget`] enum (`new_agent`
+     * with `profile_id`/`base_ref`/`background` AND `existing_agent`).
+     */
+    func createScheduleJson(reqJson: String) throws 
+    
+    /**
+     * Create a new session using full [`FfiCreateSessionRequest`] parameters plus an optional
+     * host-side Agent Profile ID (`profile_id`), leaving [`crate::OrbitMobileCore::create_session`]
+     * untouched for iOS/Android compatibility.
+     */
+    func createSessionWithProfile(req: FfiCreateSessionRequest, profileId: String?)  -> String
+    
+    /**
+     * Load a daemon-persisted `/btw` side thread for a specific optional `thread_key`.
+     */
+    func getSideQuestionThreadForKeyJson(hostId: String, agentId: String?, cwd: String, threadKey: String?) throws  -> String?
+    
+    /**
+     * Remove a queued prompt and await daemon confirmation (rolling back the optimistic removal
+     * if the daemon rejects or disconnects).
+     */
+    func removeQueuedPromptConfirmed(hostId: String, agentId: String, queueId: String) throws 
+    
+    /**
+     * Reset a warm `/btw` side thread for a specific optional `thread_key` (and optionally clear
+     * its persisted history).
+     */
+    func resetSideQuestionThreadForKey(hostId: String, agentId: String?, cwd: String, threadKey: String?, clearHistory: Bool) throws 
+    
     func addConnectedHost(hostId: String, label: String?, pairingUri: String, sshAlias: String?, remoteDaemonPort: UInt16?) throws 
     
     func cancelAccountSlotLoginJson(hostId: String, sessionId: String) throws  -> String
@@ -1280,12 +1317,19 @@ public protocol OrbitDesktopCoreProtocol: AnyObject, Sendable {
     func openTerminalByteStream(hostId: String, terminalId: String, slotFallback: UInt8?) throws  -> FfiTerminalByteStream
     
     /**
+     * Propagate viewport dimensions (`cols x rows`) addressed by `(host_id, terminal_id)`.
+     */
+    func resizeTerminalById(hostId: String, terminalId: String, cols: UInt16, rows: UInt16) throws 
+    
+    /**
      * Propagate viewport dimensions (`cols x rows`) for a bound terminal slot (`1..=250`).
      */
     func resizeTerminalSlotChecked(hostId: String, slot: UInt8, cols: UInt16, rows: UInt16) throws 
     
     /**
-     * Write raw PTY input bytes addressed by `(host_id, terminal_id)`.
+     * Write raw PTY input bytes addressed by `(host_id, terminal_id)`, auto-attaching a known
+     * detached terminal on the initial `"terminal not attached"` error (mirroring Tauri's
+     * fail-closed retry semantics).
      */
     func writeTerminalInputByIdBytes(hostId: String, terminalId: String, bytes: Data) throws 
     
@@ -1645,6 +1689,99 @@ open func upgradeRemoteDaemonOverSsh(alias: String, explicitPort: UInt16?)throws
         FfiConverterOptionUInt16.lower(explicitPort),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Ask a `/btw` side question via full JSON [`AskSideQuestionRequest`] (supporting
+     * `thread_key`, `attachments`, and `quotes`). When `context_summary` is empty and `agent_id`
+     * is provided, builds the default parent-session summary automatically.
+     */
+open func askSideQuestionJson(reqJson: String, listener: SideQuestionListener)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_ask_side_question_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),
+        FfiConverterTypeSideQuestionListener_lower(listener),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Create a Cron Schedule from JSON supporting the full [`ScheduleTarget`] enum (`new_agent`
+     * with `profile_id`/`base_ref`/`background` AND `existing_agent`).
+     */
+open func createScheduleJson(reqJson: String)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_create_schedule_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reqJson),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Create a new session using full [`FfiCreateSessionRequest`] parameters plus an optional
+     * host-side Agent Profile ID (`profile_id`), leaving [`crate::OrbitMobileCore::create_session`]
+     * untouched for iOS/Android compatibility.
+     */
+open func createSessionWithProfile(req: FfiCreateSessionRequest, profileId: String?) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_create_session_with_profile(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFfiCreateSessionRequest_lower(req),
+        FfiConverterOptionString.lower(profileId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Load a daemon-persisted `/btw` side thread for a specific optional `thread_key`.
+     */
+open func getSideQuestionThreadForKeyJson(hostId: String, agentId: String?, cwd: String, threadKey: String?)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_side_question_thread_for_key_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(agentId),
+        FfiConverterString.lower(cwd),
+        FfiConverterOptionString.lower(threadKey),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Remove a queued prompt and await daemon confirmation (rolling back the optimistic removal
+     * if the daemon rejects or disconnects).
+     */
+open func removeQueuedPromptConfirmed(hostId: String, agentId: String, queueId: String)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_remove_queued_prompt_confirmed(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),
+        FfiConverterString.lower(queueId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Reset a warm `/btw` side thread for a specific optional `thread_key` (and optionally clear
+     * its persisted history).
+     */
+open func resetSideQuestionThreadForKey(hostId: String, agentId: String?, cwd: String, threadKey: String?, clearHistory: Bool)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_reset_side_question_thread_for_key(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(agentId),
+        FfiConverterString.lower(cwd),
+        FfiConverterOptionString.lower(threadKey),
+        FfiConverterBool.lower(clearHistory),uniffiCallStatus
+    )
+}
 }
     
 open func addConnectedHost(hostId: String, label: String?, pairingUri: String, sshAlias: String?, remoteDaemonPort: UInt16?)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
@@ -2369,6 +2506,21 @@ open func openTerminalByteStream(hostId: String, terminalId: String, slotFallbac
 }
     
     /**
+     * Propagate viewport dimensions (`cols x rows`) addressed by `(host_id, terminal_id)`.
+     */
+open func resizeTerminalById(hostId: String, terminalId: String, cols: UInt16, rows: UInt16)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_resize_terminal_by_id(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(terminalId),
+        FfiConverterUInt16.lower(cols),
+        FfiConverterUInt16.lower(rows),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Propagate viewport dimensions (`cols x rows`) for a bound terminal slot (`1..=250`).
      */
 open func resizeTerminalSlotChecked(hostId: String, slot: UInt8, cols: UInt16, rows: UInt16)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
@@ -2384,7 +2536,9 @@ open func resizeTerminalSlotChecked(hostId: String, slot: UInt8, cols: UInt16, r
 }
     
     /**
-     * Write raw PTY input bytes addressed by `(host_id, terminal_id)`.
+     * Write raw PTY input bytes addressed by `(host_id, terminal_id)`, auto-attaching a known
+     * detached terminal on the initial `"terminal not attached"` error (mirroring Tauri's
+     * fail-closed retry semantics).
      */
 open func writeTerminalInputByIdBytes(hostId: String, terminalId: String, bytes: Data)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
@@ -3241,6 +3395,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func refreshHost(hostId: String) 
     
+    func refreshPendingPermissions(hostId: String) 
+    
     func refreshProviderModels(hostId: String, forceRefresh: Bool) 
     
     func refreshProviderModelsNowJson(hostId: String, forceRefresh: Bool) throws  -> String
@@ -3276,6 +3432,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func requestGitReposInspection(hostId: String, path: String, extraDirs: [String]) 
     
     func resetSideQuestionThread(hostId: String, agentId: String?, cwd: String, clearHistory: Bool) throws 
+    
+    func resetWorkspaceBoard(hostId: String, workspaceId: String, newGoal: String?, keepNotes: String?) 
     
     func resizeTerminal(hostId: String, cols: UInt16, rows: UInt16) 
     
@@ -5051,6 +5209,15 @@ open func refreshHost(hostId: String)  {try! rustCall() {
 }
 }
     
+open func refreshPendingPermissions(hostId: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_pending_permissions(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+}
+}
+    
 open func refreshProviderModels(hostId: String, forceRefresh: Bool)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_provider_models(
@@ -5238,6 +5405,18 @@ open func resetSideQuestionThread(hostId: String, agentId: String?, cwd: String,
         FfiConverterOptionString.lower(agentId),
         FfiConverterString.lower(cwd),
         FfiConverterBool.lower(clearHistory),uniffiCallStatus
+    )
+}
+}
+    
+open func resetWorkspaceBoard(hostId: String, workspaceId: String, newGoal: String?, keepNotes: String?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_reset_workspace_board(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(workspaceId),
+        FfiConverterOptionString.lower(newGoal),
+        FfiConverterOptionString.lower(keepNotes),uniffiCallStatus
     )
 }
 }
@@ -19616,12 +19795,14 @@ public func FfiConverterTypeFfiSpawnWorkspacePeerRequest_lower(_ value: FfiSpawn
 public struct FfiSshDaemonUpgradeResult: Equatable, Hashable {
     public var summary: String
     public var upgradedVersion: String?
+    public var pairUri: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(summary: String, upgradedVersion: String?) {
+    public init(summary: String, upgradedVersion: String?, pairUri: String? = nil) {
         self.summary = summary
         self.upgradedVersion = upgradedVersion
+        self.pairUri = pairUri
     }
 
     
@@ -19641,13 +19822,15 @@ public struct FfiConverterTypeFfiSshDaemonUpgradeResult: FfiConverterRustBuffer 
         return
             try FfiSshDaemonUpgradeResult(
                 summary: FfiConverterString.read(from: &buf), 
-                upgradedVersion: FfiConverterOptionString.read(from: &buf)
+                upgradedVersion: FfiConverterOptionString.read(from: &buf), 
+                pairUri: FfiConverterOptionString.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiSshDaemonUpgradeResult, into buf: inout [UInt8]) {
         FfiConverterString.write(value.summary, into: &buf)
         FfiConverterOptionString.write(value.upgradedVersion, into: &buf)
+        FfiConverterOptionString.write(value.pairUri, into: &buf)
     }
 }
 
@@ -41181,6 +41364,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_host() != 36414) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_pending_permissions() != 27535) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_provider_models() != 8616) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -41233,6 +41419,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reset_side_question_thread() != 2297) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reset_workspace_board() != 13351) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resize_terminal() != 57060) {
@@ -41757,6 +41946,24 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_upgrade_remote_daemon_over_ssh() != 35319) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_ask_side_question_json() != 12862) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_create_schedule_json() != 36736) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_create_session_with_profile() != 6735) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_side_question_thread_for_key_json() != 40849) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_remove_queued_prompt_confirmed() != 31263) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_reset_side_question_thread_for_key() != 4674) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_add_connected_host() != 58148) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -41946,10 +42153,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_open_terminal_byte_stream() != 61358) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_resize_terminal_by_id() != 53959) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_resize_terminal_slot_checked() != 37619) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_write_terminal_input_by_id_bytes() != 23888) {
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_write_terminal_input_by_id_bytes() != 15981) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_write_terminal_input_bytes() != 10654) {

@@ -14,6 +14,25 @@ use crate::FfiOrbitError;
 use crate::conversions::ffi_err;
 use crate::desktop::OrbitDesktopCore;
 
+/// Preserve structured JSON `{"code": ..., "message": ...}` error payloads for Voice RPCs
+/// (matching Tauri's `format_voice_rpc_error`), falling back to `Display` only if serialization
+/// fails.
+pub(crate) fn ffi_voice_err(err: orbit_client_core::VoiceRpcError) -> FfiOrbitError {
+    let detail = serde_json::to_string(&err).unwrap_or_else(|_| err.to_string());
+    FfiOrbitError::Core { detail }
+}
+
+impl OrbitDesktopCore {
+    fn voice_rpc_json<F, T>(&self, fut: F) -> Result<String, FfiOrbitError>
+    where
+        F: std::future::Future<Output = Result<T, orbit_client_core::VoiceRpcError>> + Send,
+        T: serde::Serialize + Send,
+    {
+        let value = self.inner.run_mobile_rpc(fut).map_err(ffi_voice_err)?;
+        ffi_to_json!(value)
+    }
+}
+
 #[uniffi::export]
 impl OrbitDesktopCore {
     // -----------------------------------------------------------------------
@@ -333,11 +352,7 @@ impl OrbitDesktopCore {
     // -----------------------------------------------------------------------
 
     pub fn get_voice_config_json(&self, host_id: String) -> Result<String, FfiOrbitError> {
-        let value = self
-            .inner
-            .run_mobile_rpc(self.inner.get_voice_config(host_id.trim()))
-            .map_err(ffi_err)?;
-        ffi_to_json!(value)
+        self.voice_rpc_json(self.inner.get_voice_config(host_id.trim()))
     }
 
     pub fn update_voice_config_json(
@@ -346,11 +361,7 @@ impl OrbitDesktopCore {
         config_json: String,
     ) -> Result<String, FfiOrbitError> {
         let config: VoiceConfig = ffi_from_json!(&config_json, VoiceConfig, "VoiceConfig")?;
-        let value = self
-            .inner
-            .run_mobile_rpc(self.inner.update_voice_config(host_id.trim(), config))
-            .map_err(ffi_err)?;
-        ffi_to_json!(value)
+        self.voice_rpc_json(self.inner.update_voice_config(host_id.trim(), config))
     }
 
     pub fn download_voice_model_json(
@@ -358,11 +369,7 @@ impl OrbitDesktopCore {
         host_id: String,
         model_id: String,
     ) -> Result<String, FfiOrbitError> {
-        let value = self
-            .inner
-            .run_mobile_rpc(self.inner.download_voice_model(host_id.trim(), model_id))
-            .map_err(ffi_err)?;
-        ffi_to_json!(value)
+        self.voice_rpc_json(self.inner.download_voice_model(host_id.trim(), model_id))
     }
 
     pub fn delete_voice_model_json(
@@ -370,11 +377,7 @@ impl OrbitDesktopCore {
         host_id: String,
         model_id: String,
     ) -> Result<String, FfiOrbitError> {
-        let value = self
-            .inner
-            .run_mobile_rpc(self.inner.delete_voice_model(host_id.trim(), model_id))
-            .map_err(ffi_err)?;
-        ffi_to_json!(value)
+        self.voice_rpc_json(self.inner.delete_voice_model(host_id.trim(), model_id))
     }
 
     pub fn transcribe_voice_audio_json(
@@ -385,17 +388,13 @@ impl OrbitDesktopCore {
         language: Option<String>,
         agent_id: Option<String>,
     ) -> Result<String, FfiOrbitError> {
-        let value = self
-            .inner
-            .run_mobile_rpc(self.inner.transcribe_voice_audio(
-                host_id.trim(),
-                pcm16_le_base64,
-                sample_rate_hz,
-                language,
-                agent_id,
-            ))
-            .map_err(ffi_err)?;
-        ffi_to_json!(value)
+        self.voice_rpc_json(self.inner.transcribe_voice_audio(
+            host_id.trim(),
+            pcm16_le_base64,
+            sample_rate_hz,
+            language,
+            agent_id,
+        ))
     }
 
     pub fn parse_voice_transcript_json(
@@ -405,16 +404,12 @@ impl OrbitDesktopCore {
         language: Option<String>,
         agent_id: Option<String>,
     ) -> Result<String, FfiOrbitError> {
-        let value = self
-            .inner
-            .run_mobile_rpc(self.inner.parse_voice_transcript(
-                host_id.trim(),
-                text,
-                language,
-                agent_id,
-            ))
-            .map_err(ffi_err)?;
-        ffi_to_json!(value)
+        self.voice_rpc_json(self.inner.parse_voice_transcript(
+            host_id.trim(),
+            text,
+            language,
+            agent_id,
+        ))
     }
 
     pub fn approve_voice_permission_json(
@@ -424,16 +419,12 @@ impl OrbitDesktopCore {
         permission_request_id: String,
         confirmed: bool,
     ) -> Result<String, FfiOrbitError> {
-        let value = self
-            .inner
-            .run_mobile_rpc(self.inner.approve_voice_permission(
-                host_id.trim(),
-                agent_id,
-                permission_request_id,
-                confirmed,
-            ))
-            .map_err(ffi_err)?;
-        ffi_to_json!(value)
+        self.voice_rpc_json(self.inner.approve_voice_permission(
+            host_id.trim(),
+            agent_id,
+            permission_request_id,
+            confirmed,
+        ))
     }
 
     pub fn synthesize_voice_speech_json(
@@ -443,16 +434,12 @@ impl OrbitDesktopCore {
         language: Option<String>,
         voice_id: Option<String>,
     ) -> Result<String, FfiOrbitError> {
-        let value = self
-            .inner
-            .run_mobile_rpc(self.inner.synthesize_voice_speech(
-                host_id.trim(),
-                text,
-                language,
-                voice_id,
-            ))
-            .map_err(ffi_err)?;
-        ffi_to_json!(value)
+        self.voice_rpc_json(self.inner.synthesize_voice_speech(
+            host_id.trim(),
+            text,
+            language,
+            voice_id,
+        ))
     }
 
     pub fn read_mcp_resource_json(

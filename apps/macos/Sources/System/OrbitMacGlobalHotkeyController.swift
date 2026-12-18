@@ -98,6 +98,32 @@ public final class OrbitMacGlobalHotkeyController {
 
     public init() {}
 
+    private struct CarbonCleanupRefs: @unchecked Sendable {
+        let hotKey: EventHotKeyRef?
+        let handler: EventHandlerRef?
+
+        func releaseOnMain() {
+            if let hotKey {
+                UnregisterEventHotKey(hotKey)
+            }
+            if let handler {
+                RemoveEventHandler(handler)
+            }
+        }
+    }
+
+    deinit {
+        let refs = CarbonCleanupRefs(hotKey: hotKeyRef, handler: eventHandlerRef)
+        guard refs.hotKey != nil || refs.handler != nil else { return }
+        if Thread.isMainThread {
+            refs.releaseOnMain()
+        } else {
+            DispatchQueue.main.async {
+                refs.releaseOnMain()
+            }
+        }
+    }
+
     public func register(preset: OrbitGlobalHotkeyPreset, onTrigger: @escaping () -> Void) {
         unregister()
         self.onTrigger = onTrigger
@@ -180,7 +206,7 @@ private func orbitCarbonHotKeyCallback(
     _ event: EventRef?,
     _ userData: UnsafeMutableRawPointer?
 ) -> OSStatus {
-    guard let event else { return noErr }
+    guard let event else { return OSStatus(eventNotHandledErr) }
     var hotKeyID = EventHotKeyID()
     let status = GetEventParameter(
         event,
@@ -194,7 +220,7 @@ private func orbitCarbonHotKeyCallback(
     guard status == noErr,
           hotKeyID.signature == 0x4F524254,
           hotKeyID.id == 1 else {
-        return noErr
+        return OSStatus(eventNotHandledErr)
     }
     Task { @MainActor in
         OrbitMacGlobalHotkeyController.activeController?.handleCarbonTrigger()

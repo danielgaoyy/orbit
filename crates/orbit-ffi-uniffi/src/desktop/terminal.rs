@@ -224,7 +224,9 @@ impl OrbitDesktopCore {
         )
     }
 
-    /// Write raw PTY input bytes addressed by `(host_id, terminal_id)`.
+    /// Write raw PTY input bytes addressed by `(host_id, terminal_id)`, auto-attaching a known
+    /// detached terminal on the initial `"terminal not attached"` error (mirroring Tauri's
+    /// fail-closed retry semantics).
     pub fn write_terminal_input_by_id_bytes(
         &self,
         host_id: String,
@@ -239,7 +241,30 @@ impl OrbitDesktopCore {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.rpc_ok(self.inner.write_terminal_input_checked(host, tid, &bytes))
+        self.rpc_ok(write_terminal_input_by_id_bytes_impl(
+            &self.inner,
+            host,
+            tid,
+            &bytes,
+        ))
+    }
+
+    /// Propagate viewport dimensions (`cols x rows`) addressed by `(host_id, terminal_id)`.
+    pub fn resize_terminal_by_id(
+        &self,
+        host_id: String,
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), FfiOrbitError> {
+        let host = host_id.trim();
+        let tid = terminal_id.trim();
+        if host.is_empty() || tid.is_empty() {
+            return Err(ffi_err("host_id and terminal_id are required"));
+        }
+        self.inner
+            .resize_terminal_by_id(host, tid, cols.clamp(20, 500), rows.clamp(4, 200));
+        Ok(())
     }
 
     /// Propagate viewport dimensions (`cols x rows`) for a bound terminal slot (`1..=250`).
@@ -337,6 +362,55 @@ impl OrbitDesktopCore {
         }
         #[cfg(not(unix))]
         let _ = relay_id;
+    }
+}
+
+/// Returns `true` ONLY when an initial write failed because the destination terminal was not yet
+/// attached. Never returns `true` for `"terminal attachment changed"` (an attachment invalidated
+/// mid-write must fail closed rather than silently re-attaching).
+pub(crate) fn should_attempt_initial_terminal_attach(err: &str) -> bool {
+    err == "terminal not attached"
+}
+
+async fn write_terminal_input_by_id_bytes_impl(
+    core: &Arc<OrbitAppCore>,
+    host_id: &str,
+    terminal_id: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    match core
+        .write_terminal_input_checked(host_id, terminal_id, bytes)
+        .await
+    {
+        Ok(()) => Ok(()),
+        // ONLY attempt initial attachment when the FIRST call reports `"terminal not attached"`.
+        // Never re-attach when `"terminal attachment changed"` or any other error occurs.
+        Err(err) if should_attempt_initial_terminal_attach(&err) => {
+            let known_terminal = core
+                .host_detail(host_id)
+                .is_some_and(|d| d.terminals.iter().any(|t| t.terminal_id == terminal_id));
+            if !known_terminal {
+                return Err(err);
+            }
+            core.ensure_terminal_attached_checked(host_id, terminal_id)?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                match core
+                    .write_terminal_input_checked(host_id, terminal_id, bytes)
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(retry_err) if retry_err == "terminal not attached" => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(retry_err);
+                        }
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+        Err(err) => Err(err),
     }
 }
 

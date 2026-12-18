@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Authentic Native macOS 16-Destination Settings Window (`⌘,`) across 4 Canonical Groups
+// MARK: - Authentic Native macOS 16-Destination Settings Modal Sheet (`⌘,`) across 4 Canonical Groups
 
 public enum OrbitMacSettingsGroup: String, CaseIterable, Identifiable, Sendable {
     case preferences
@@ -18,6 +18,28 @@ public enum OrbitMacSettingsGroup: String, CaseIterable, Identifiable, Sendable 
         case .agentsAndSafety: return OrbitL10n.tr("Agents & Safety")
         case .contextAndExtensions: return OrbitL10n.tr("Context & Extensions")
         }
+    }
+}
+
+public struct OrbitMacSettingsSearchRowHit: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let settingId: String
+    public let label: String
+    public let section: OrbitMacSettingsSection
+    public let score: Int
+
+    public init(
+        id: String,
+        settingId: String,
+        label: String,
+        section: OrbitMacSettingsSection,
+        score: Int
+    ) {
+        self.id = id
+        self.settingId = settingId
+        self.label = label
+        self.section = section
+        self.score = score
     }
 }
 
@@ -100,41 +122,274 @@ public enum OrbitMacSettingsSection: String, CaseIterable, Identifiable, Sendabl
         }
     }
 
-    public var searchKeywords: String {
+    /// Host-scoped settings destinations display the independent Scoped Host Switcher in the detail toolbar
+    /// without mutating the main Stage's active host selection.
+    public var isHostScoped: Bool {
         switch self {
-        case .general: return "startup login tray sparkle updates storage database"
-        case .appearance: return "theme dark light raycast obsidian font code zoom scale"
-        case .shortcuts: return "hotkey global keybindings quick dispatch space"
-        case .voice: return "speech whisper transcription microphone tts"
-        case .hosts: return "daemon sidecar ssh pair fleet machines"
-        case .relay: return "e2ee noise tunnel remote network"
-        case .cloudSync: return "vault zero-knowledge passphrase sync"
-        case .quotas: return "limits credits usage claude codex antigravity"
-        case .providers: return "cli harness acp models"
-        case .routing: return "subagent 10-role orchestration policy"
-        case .sandbox: return "guardian filesystem isolation writable"
-        case .security: return "keychain data protection audit diagnostics"
-        case .plugins: return "mcp servers extensions wasm"
-        case .skills: return "hooks slash commands prompts"
-        case .automations: return "goals schedules cron workflows archived"
-        case .migration: return "import cursor zed vscode ide"
+        case .hosts, .relay, .quotas, .providers, .routing, .sandbox, .security,
+             .plugins, .skills, .automations, .migration, .voice:
+            return true
+        case .general, .appearance, .shortcuts, .cloudSync:
+            return false
         }
     }
 
-    public static func matching(query: String) -> [OrbitMacSettingsSection] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return allCases }
-        return allCases.filter {
-            $0.title.lowercased().contains(q)
-                || $0.group.title.lowercased().contains(q)
-                || $0.searchKeywords.contains(q)
+    /// Trilingual search keywords (English, Simplified Chinese, Japanese) for each section.
+    /// Carefully curated so `"credits"` uniquely matches `.quotas` and `"hotkey"` uniquely matches `.shortcuts`.
+    public var searchKeywords: String {
+        switch self {
+        case .general:
+            return "startup login tray sparkle updates storage database language locale cli path worktree editor lsp notifications quiet hours chime push 通用 语言 通知 免打扰 勿扰 工作区 编辑器 提示音 一般 言語 通知 おやすみ時間 ワークスペース"
+        case .appearance:
+            return "theme dark light raycast obsidian font family typeface code zoom scale diff layout step display 外观 主题 字体 缩放 布局 外観 テーマ フォント ズーム レイアウト"
+        case .shortcuts:
+            return "hotkey global keybindings quick dispatch space recorder 快捷键 键位 录制 ショートカット キーバインド"
+        case .voice:
+            return "speech whisper transcription microphone tts dictation audio 语音 麦克风 听写 朗读 音声 マイク 読み上げ"
+        case .hosts:
+            return "daemon sidecar ssh pair fleet machines mesh qr diagnostic archived 主机 配对 集群 网格 诊断 归档 ホスト ペアリング フリート メッシュ 診断 アーカイブ"
+        case .relay:
+            return "e2ee noise tunnel remote network cloudflare self-hosted 中继 隧道 远程网络 リレー トンネル"
+        case .cloudSync:
+            return "vault zero-knowledge passphrase sync recovery oauth github google 云同步 保险库 口令 恢复密钥 クラウド同期 パスフレーズ"
+        case .quotas:
+            return "limits credits usage claude codex antigravity hermes accounts billing spend tokens 配额 用量 额度 账单 凭据 使用量 クォータ 認証"
+        case .providers:
+            return "cli harness acp models personal router profiles runtime keep awake 代理 模型 提供商 个人代理 プロバイダー エージェント モデル"
+        case .routing:
+            return "subagent 10-role orchestration policy orchestrator executor recommended 路由 编排 模型策略 ルーティング オーケストレーター"
+        case .sandbox:
+            return "guardian filesystem isolation writable permission rules auto-approve 沙箱 权限规则 自动审批 ガーディアン サンドボックス 権限ルール"
+        case .security:
+            return "keychain data protection audit chain cryptographic diagnostics 安全 钥匙串 审计链 加密审计 セキュリティ 監査ログ"
+        case .plugins:
+            return "mcp servers extensions wasm channels lark feishu telegram slack discord 插件 扩展 频道 渠道 プラグイン 拡張機能 チャネル"
+        case .skills:
+            return "hooks slash commands prompts instructions agents.md rules memory 技能 钩子 指令 路径规则 项目记忆 スキル フック 指示 メモリ"
+        case .automations:
+            return "goals schedules cron workflows timers monitors triggers 自动化 目标 定时任务 工作流 自動化 スケジュール ワークフロー"
+        case .migration:
+            return "import cursor zed vscode windsurf claude desktop ide migration 迁移 导入 移行 インポート"
         }
+    }
+
+    /// Maps any canonical row-level `OrbitSettingsSearchEntry` onto its hosting macOS Settings section.
+    public static func fromCatalogEntry(_ entry: OrbitSettingsSearchEntry) -> OrbitMacSettingsSection {
+        let id = entry.id
+        if id.hasPrefix("securityOps.migration") {
+            return .migration
+        }
+        if id == "settings.advancedRelayTitle" {
+            return .relay
+        }
+        if id == "securityOps.auditChainTitle" {
+            return .security
+        }
+        if id == "settings.orchestratorModel" || id == "settings.executorModel" {
+            return .routing
+        }
+
+        switch entry.targetPage {
+        case "general", "workspace", "lsp", "notifications":
+            return .general
+        case "appearance":
+            return .appearance
+        case "shortcuts":
+            return .shortcuts
+        case "voice":
+            return .voice
+        case "hosts", "connection", "data_diagnostics", "archived":
+            return .hosts
+        case "cloud_sync":
+            return .cloudSync
+        case "usage":
+            return .quotas
+        case "agents", "router":
+            return .providers
+        case "guardian", "permissions":
+            return .sandbox
+        case "mcp", "plugins", "channels":
+            return .plugins
+        case "instructions", "rules", "memory", "skills", "hooks":
+            return .skills
+        default:
+            switch entry.coreSection {
+            case .general, .workspace, .notifications: return .general
+            case .appearance: return .appearance
+            case .shortcuts: return .shortcuts
+            case .voice: return .voice
+            case .hosts: return .hosts
+            case .cloudSync: return .cloudSync
+            case .agents: return .providers
+            case .permissions: return .sandbox
+            case .usage: return .quotas
+            case .context, .hooks, .extensions: return .skills
+            case .mcp, .channels: return .plugins
+            }
+        }
+    }
+
+    private static func normalizedSearchText(_ raw: String) -> String {
+        raw.precomposedStringWithCompatibilityMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    /// Matches sections by localized section title, group title, trilingual section keywords,
+    /// AND row-level trilingual `OrbitSettingsSearchCatalog` entries (en / zh-Hans / ja).
+    public static func matching(query: String) -> [OrbitMacSettingsSection] {
+        let q = normalizedSearchText(query)
+        guard !q.isEmpty else { return allCases }
+
+        var catalogMatchedSections = Set<OrbitMacSettingsSection>()
+        for entry in OrbitSettingsSearchCatalog.entries {
+            if normalizedSearchText(entry.labelEn).contains(q)
+                || normalizedSearchText(entry.labelZh).contains(q)
+                || normalizedSearchText(entry.labelJa).contains(q)
+                || normalizedSearchText(entry.keywords).contains(q) {
+                catalogMatchedSections.insert(fromCatalogEntry(entry))
+            }
+        }
+
+        return allCases.filter { section in
+            normalizedSearchText(section.title).contains(q)
+                || normalizedSearchText(section.group.title).contains(q)
+                || normalizedSearchText(section.searchKeywords).contains(q)
+                || catalogMatchedSections.contains(section)
+        }
+    }
+
+    /// Returns ranked trilingual row-level search hits for quick jump pills inside the Settings shell.
+    @MainActor
+    public static func searchRowHits(query: String, limit: Int = 10) -> [OrbitMacSettingsSearchRowHit] {
+        let trimmed = query.precomposedStringWithCompatibilityMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let lang = OrbitLocalizationState.shared.resolvedLanguageCode.lowercased()
+        let rawMatches = OrbitSettingsSearchCatalog.search(trimmed)
+        var seenIds = Set<String>()
+        var hits: [OrbitMacSettingsSearchRowHit] = []
+        hits.reserveCapacity(min(limit, rawMatches.count))
+
+        for match in rawMatches {
+            let entry = match.entry
+            guard seenIds.insert(entry.id).inserted else { continue }
+            let localizedLabel: String
+            if lang.hasPrefix("zh") {
+                localizedLabel = entry.labelZh
+            } else if lang.hasPrefix("ja") {
+                localizedLabel = entry.labelJa
+            } else {
+                localizedLabel = entry.labelEn
+            }
+            hits.append(
+                OrbitMacSettingsSearchRowHit(
+                    id: entry.id,
+                    settingId: entry.id,
+                    label: localizedLabel,
+                    section: fromCatalogEntry(entry),
+                    score: match.score
+                )
+            )
+            if hits.count >= limit {
+                break
+            }
+        }
+        return hits
+    }
+}
+
+// MARK: - Settings Modal Sheet Window & Window Controller
+
+@MainActor
+final class OrbitMacSettingsSheetWindow: NSWindow {
+    var isPresentedAsSheet: Bool = false
+    var onDismissSheet: (() -> Void)?
+
+    override var toolbar: NSToolbar? {
+        didSet {
+            lockToolbarCustomization()
+        }
+    }
+
+    func lockToolbarCustomization() {
+        toolbar?.allowsUserCustomization = false
+        if #available(macOS 15.0, *) {
+            toolbar?.allowsDisplayModeCustomization = false
+        }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if isPresentedAsSheet {
+            onDismissSheet?()
+            return
+        }
+        super.cancelOperation(sender)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if isPresentedAsSheet,
+           event.keyCode == 53,
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+            cancelOperation(nil)
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func performClose(_ sender: Any?) {
+        if isPresentedAsSheet {
+            onDismissSheet?()
+            return
+        }
+        super.performClose(sender)
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if isPresentedAsSheet, item.action == #selector(NSWindow.performClose(_:)) {
+            return true
+        }
+        return super.validateUserInterfaceItem(item)
     }
 }
 
 @MainActor
-final class OrbitMacSettingsWindowController: NSWindowController {
+final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelegate {
+    static let defaultSheetSize = NSSize(width: 920, height: 660)
+    static let minSheetSize = NSSize(width: 640, height: 460)
+    static let maxSheetSize = NSSize(width: 920, height: 660)
+    /// Users can drag-resize the Settings sheet freely up to 1280×860 for wide Usage/Instructions panes.
+    static let maxUserResizableSheetSize = NSSize(width: 1280, height: 860)
+
+    static func resolveSheetSize(forParentSize parentSize: NSSize?) -> NSSize {
+        guard let parent = parentSize, parent.width > 0, parent.height > 0 else {
+            return defaultSheetSize
+        }
+        let horizontalMargin: CGFloat = 48
+        let verticalMargin: CGFloat = 64
+        let maxAvailableWidth = max(520, (parent.width - horizontalMargin).rounded())
+        let maxAvailableHeight = max(380, (parent.height - verticalMargin).rounded())
+        let proportionalWidth = (parent.width * 0.80).rounded()
+        let proportionalHeight = (parent.height * 0.82).rounded()
+        let width = min(maxSheetSize.width, min(maxAvailableWidth, max(minSheetSize.width, proportionalWidth)))
+        let height = min(maxSheetSize.height, min(maxAvailableHeight, max(minSheetSize.height, proportionalHeight)))
+        return NSSize(width: width, height: height)
+    }
+
     private let store: OrbitMacAppStore
+    private let preferences: OrbitMacWindowPreferences
+    private let hotkeyController: OrbitMacGlobalHotkeyController
+    private let onHotkeyPresetChanged: (OrbitGlobalHotkeyPreset) -> Void
+    private let onMenuBarVisibilityChanged: (Bool) -> Void
+    private weak var presentingParentWindow: NSWindow?
+    private weak var pendingParentWindow: NSWindow?
+    private var presentationGeneration: UInt64 = 0
+
+    var isPresentedAsSheet: Bool {
+        guard let sheetWindow = window as? OrbitMacSettingsSheetWindow else { return false }
+        return sheetWindow.isPresentedAsSheet || sheetWindow.sheetParent != nil || presentingParentWindow != nil
+    }
 
     init(
         store: OrbitMacAppStore,
@@ -144,8 +399,13 @@ final class OrbitMacSettingsWindowController: NSWindowController {
         onMenuBarVisibilityChanged: @escaping (Bool) -> Void
     ) {
         self.store = store
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 820, height: 580),
+        self.preferences = preferences
+        self.hotkeyController = hotkeyController
+        self.onHotkeyPresetChanged = onHotkeyPresetChanged
+        self.onMenuBarVisibilityChanged = onMenuBarVisibilityChanged
+
+        let window = OrbitMacSettingsSheetWindow(
+            contentRect: NSRect(origin: .zero, size: Self.defaultSheetSize),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -153,32 +413,178 @@ final class OrbitMacSettingsWindowController: NSWindowController {
         window.title = OrbitL10n.tr("Orbit Settings")
         window.toolbarStyle = .unified
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 680, height: 480)
+        window.minSize = Self.minSheetSize
+        window.maxSize = Self.maxUserResizableSheetSize
         window.center()
-        window.setFrameAutosaveName("OrbitSettingsWindow")
-        window.contentViewController = NSHostingController(
-            rootView: OrbitMacSettingsRootView(
-                store: store,
-                preferences: preferences,
-                hotkeyController: hotkeyController,
-                onHotkeyPresetChanged: onHotkeyPresetChanged,
-                onMenuBarVisibilityChanged: onMenuBarVisibilityChanged
-            )
-        )
+
         super.init(window: window)
+        window.delegate = self
+        window.onDismissSheet = { [weak self] in
+            self?.dismissSheet()
+        }
+        window.lockToolbarCustomization()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func showWindow(_ sender: Any?) {
-        super.showWindow(sender)
-        Task { @MainActor [weak self] in
-            await self?.store.refreshSettingsAndAutomations()
+    private func mountContentIfNeeded(on sheetWindow: OrbitMacSettingsSheetWindow) {
+        guard sheetWindow.contentViewController == nil else { return }
+        let initialSection = store.requestedSettingsSection ?? .general
+        store.requestedSettingsSection = nil
+        let hostingController = NSHostingController(
+            rootView: OrbitMacSettingsRootView(
+                store: store,
+                preferences: preferences,
+                hotkeyController: hotkeyController,
+                initialSection: initialSection,
+                onHotkeyPresetChanged: onHotkeyPresetChanged,
+                onMenuBarVisibilityChanged: onMenuBarVisibilityChanged,
+                onDismiss: { [weak self] in self?.dismissSheet() }
+            )
+        )
+        hostingController.sizingOptions = []
+        sheetWindow.contentViewController = hostingController
+        sheetWindow.lockToolbarCustomization()
+    }
+
+    private func unmountContentIfHidden() {
+        guard let sheetWindow = window as? OrbitMacSettingsSheetWindow,
+              !isPresentedAsSheet,
+              !sheetWindow.isVisible else { return }
+        store.shortcuts.isRecordingShortcut = false
+        sheetWindow.contentViewController = nil
+    }
+
+    func presentAsSheet(on parentWindow: NSWindow, initialSection: OrbitMacSettingsSection? = nil) {
+        if let initialSection {
+            store.requestedSettingsSection = initialSection
+        }
+        presentAsSheet(in: parentWindow)
+    }
+
+    func presentAsSheet(in parentWindow: NSWindow) {
+        guard let sheetWindow = window as? OrbitMacSettingsSheetWindow else { return }
+        if (presentingParentWindow === parentWindow || sheetWindow.sheetParent === parentWindow)
+            && sheetWindow.isPresentedAsSheet {
+            sheetWindow.makeKey()
+            return
+        }
+
+        presentationGeneration &+= 1
+        let gen = presentationGeneration
+
+        // If currently attached to another parent window, defer presenting on `parentWindow`
+        // until the prior `endSheet` completes so AppKit never throws a double-sheet exception.
+        if let existingParent = sheetWindow.sheetParent {
+            store.shortcuts.isRecordingShortcut = false
+            pendingParentWindow = parentWindow
+            presentingParentWindow = nil
+            sheetWindow.isPresentedAsSheet = false
+            existingParent.endSheet(sheetWindow)
+            return
+        }
+
+        pendingParentWindow = nil
+        if sheetWindow.isVisible {
+            sheetWindow.orderOut(nil)
+        }
+        beginSheetPresentation(on: parentWindow, sheetWindow: sheetWindow, generation: gen)
+    }
+
+    private func beginSheetPresentation(
+        on parentWindow: NSWindow,
+        sheetWindow: OrbitMacSettingsSheetWindow,
+        generation gen: UInt64
+    ) {
+        mountContentIfNeeded(on: sheetWindow)
+        let targetSize = Self.resolveSheetSize(forParentSize: parentWindow.frame.size)
+        sheetWindow.minSize = NSSize(
+            width: min(Self.minSheetSize.width, targetSize.width),
+            height: min(Self.minSheetSize.height, targetSize.height)
+        )
+        sheetWindow.maxSize = Self.maxUserResizableSheetSize
+        sheetWindow.setContentSize(targetSize)
+        sheetWindow.isPresentedAsSheet = true
+        sheetWindow.isMovable = false
+        sheetWindow.lockToolbarCustomization()
+        presentingParentWindow = parentWindow
+
+        parentWindow.beginSheet(sheetWindow) { [weak self, weak sheetWindow] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if let nextParent = self.pendingParentWindow, let sheetWindow {
+                    self.pendingParentWindow = nil
+                    if nextParent.isVisible {
+                        self.beginSheetPresentation(
+                            on: nextParent,
+                            sheetWindow: sheetWindow,
+                            generation: self.presentationGeneration
+                        )
+                        return
+                    }
+                }
+                // Guard against stale completion handlers clobbering a rapid reopen.
+                guard self.presentationGeneration == gen else {
+                    if self.pendingParentWindow == nil && !self.isPresentedAsSheet {
+                        self.unmountContentIfHidden()
+                    }
+                    return
+                }
+                self.presentingParentWindow = nil
+                sheetWindow?.isPresentedAsSheet = false
+                self.store.shortcuts.isRecordingShortcut = false
+                self.unmountContentIfHidden()
+            }
         }
     }
+
+    func dismissSheet() {
+        guard let sheetWindow = window as? OrbitMacSettingsSheetWindow else { return }
+        store.shortcuts.isRecordingShortcut = false
+        pendingParentWindow = nil
+        if let parent = sheetWindow.sheetParent ?? presentingParentWindow {
+            presentingParentWindow = nil
+            sheetWindow.isPresentedAsSheet = false
+            parent.endSheet(sheetWindow)
+        } else {
+            sheetWindow.isPresentedAsSheet = false
+            sheetWindow.orderOut(nil)
+            unmountContentIfHidden()
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        store.shortcuts.isRecordingShortcut = false
+        presentationGeneration &+= 1
+        pendingParentWindow = nil
+        presentingParentWindow = nil
+        if let sheetWindow = window as? OrbitMacSettingsSheetWindow {
+            sheetWindow.isPresentedAsSheet = false
+            sheetWindow.contentViewController = nil
+        }
+    }
+
+    override func showWindow(_ sender: Any?) {
+        if let sheetWindow = window as? OrbitMacSettingsSheetWindow, isPresentedAsSheet {
+            sheetWindow.makeKey()
+            return
+        }
+        presentationGeneration &+= 1
+        pendingParentWindow = nil
+        if let sheetWindow = window as? OrbitMacSettingsSheetWindow {
+            mountContentIfNeeded(on: sheetWindow)
+            sheetWindow.isPresentedAsSheet = false
+            sheetWindow.isMovable = true
+            sheetWindow.maxSize = Self.maxUserResizableSheetSize
+            sheetWindow.lockToolbarCustomization()
+        }
+        super.showWindow(sender)
+    }
 }
+
+// MARK: - Root Settings Shell (Sidebar + Trilingual Row Search + Independent Scoped Host Switcher)
 
 private struct OrbitMacSettingsRootView: View {
     @Bindable var store: OrbitMacAppStore
@@ -186,21 +592,67 @@ private struct OrbitMacSettingsRootView: View {
     @Bindable var hotkeyController: OrbitMacGlobalHotkeyController
     let onHotkeyPresetChanged: (OrbitGlobalHotkeyPreset) -> Void
     let onMenuBarVisibilityChanged: (Bool) -> Void
+    let onDismiss: () -> Void
 
-    @State private var selectedSection: OrbitMacSettingsSection = .general
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var selectedSection: OrbitMacSettingsSection
     @State private var searchQuery: String = ""
-    @State private var launchAtLogin: Bool = OrbitMacLaunchAtLoginService.isEnabled
-    @State private var relayUrlInput: String = ""
-    @State private var routingDraft: String = ""
-    @State private var voiceDraft: String = ""
+    @State private var highlightedSettingId: String? = nil
+    @State private var highlightClearTask: Task<Void, Never>? = nil
+
+    private let l10n = OrbitLocalizationState.shared
+
+    init(
+        store: OrbitMacAppStore,
+        preferences: OrbitMacWindowPreferences,
+        hotkeyController: OrbitMacGlobalHotkeyController,
+        initialSection: OrbitMacSettingsSection = .general,
+        onHotkeyPresetChanged: @escaping (OrbitGlobalHotkeyPreset) -> Void,
+        onMenuBarVisibilityChanged: @escaping (Bool) -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.store = store
+        self.preferences = preferences
+        self.hotkeyController = hotkeyController
+        self._selectedSection = State(initialValue: initialSection)
+        self.onHotkeyPresetChanged = onHotkeyPresetChanged
+        self.onMenuBarVisibilityChanged = onMenuBarVisibilityChanged
+        self.onDismiss = onDismiss
+    }
+
+    /// Independent host ID strictly for Settings views — never mutates `store.fleet.selectedHostId`.
+    private var effectiveSettingsHostId: String? {
+        if let explicit = store.ui.settingsHostId,
+           store.fleet.hosts.contains(where: { $0.hostId == explicit }) {
+            return explicit
+        }
+        return store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId
+    }
+
+    private var effectiveSettingsHost: FfiHostCard? {
+        guard let hostId = effectiveSettingsHostId else { return nil }
+        return store.fleet.hosts.first(where: { $0.hostId == hostId })
+    }
+
+    private var accountLoginBinding: Binding<OrbitMacAccountLoginRequest?> {
+        Binding(
+            get: { store.ui.accountLoginRequest },
+            set: { store.ui.accountLoginRequest = $0 }
+        )
+    }
 
     var body: some View {
-        let filtered = OrbitMacSettingsSection.matching(query: searchQuery)
+        let _ = l10n.revision
+        let palette = preferences.resolvedPalette(for: colorScheme)
+        let filteredSections = OrbitMacSettingsSection.matching(query: searchQuery)
+        let rowHits = OrbitMacSettingsSection.searchRowHits(query: searchQuery, limit: 12)
 
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: .constant(.all)) {
             List(selection: $selectedSection) {
                 ForEach(OrbitMacSettingsGroup.allCases) { group in
-                    let items = filtered.filter { $0.group == group }
+                    let items = filteredSections.filter { $0.group == group }
                     if !items.isEmpty {
                         Section(group.title) {
                             ForEach(items) { section in
@@ -212,407 +664,608 @@ private struct OrbitMacSettingsRootView: View {
                 }
             }
             .listStyle(.sidebar)
-            .searchable(text: $searchQuery, placement: .sidebar, prompt: OrbitL10n.tr("Search 16 sections…"))
-            .navigationSplitViewColumnWidth(min: 200, ideal: 224, max: 260)
+            .searchable(
+                text: $searchQuery,
+                placement: .sidebar,
+                prompt: OrbitL10n.tr("Search settings…")
+            )
+            .navigationSplitViewColumnWidth(min: 204, ideal: 228, max: 264)
+            .toolbar(removing: .sidebarToggle)
         } detail: {
-            Form {
-                detailFormBody
+            VStack(spacing: 0) {
+                if !rowHits.isEmpty {
+                    searchHitsPillStrip(hits: rowHits, palette: palette)
+                    OrbitMacHairline()
+                }
+                detailDestinationView
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .formStyle(.grouped)
             .navigationTitle(selectedSection.title)
-        }
-        .task {
-            await store.refreshSettingsAndAutomations()
-            routingDraft = store.taskRoutingPolicyJson
-            voiceDraft = store.voiceConfigJson
-        }
-        .onChange(of: store.taskRoutingPolicyJson) { _, next in
-            if !next.isEmpty {
-                routingDraft = next
+            .toolbar {
+                if selectedSection.isHostScoped, !store.fleet.hosts.isEmpty {
+                    ToolbarItem(placement: .automatic) {
+                        scopedHostSwitcherToolbarMenu(palette: palette)
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                    }
+                    .help("\(OrbitL10n.tr("Close")) (Esc)")
+                    .accessibilityLabel(OrbitL10n.tr("Close"))
+                }
             }
         }
-        .onChange(of: store.voiceConfigJson) { _, next in
-            if !next.isEmpty {
-                voiceDraft = next
+        .environment(\.orbitPalette, palette)
+        .environment(\.orbitDensity, preferences.density)
+        .onExitCommand {
+            guard !store.shortcuts.isRecordingShortcut else { return }
+            onDismiss()
+        }
+        .onAppear {
+            if let requested = store.requestedSettingsSection {
+                selectedSection = requested
+                store.requestedSettingsSection = nil
             }
+            if store.ui.settingsHostId == nil {
+                store.ui.settingsHostId = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId
+            }
+        }
+        .onDisappear {
+            highlightClearTask?.cancel()
+            highlightClearTask = nil
+            store.shortcuts.isRecordingShortcut = false
+        }
+        .task(id: "\(selectedSection.rawValue)::\(effectiveSettingsHostId ?? "")") {
+            await store.refreshSettingsAndAutomations(for: selectedSection)
+            if let hostId = effectiveSettingsHostId,
+               let core = store.session?.core,
+               hostId != store.fleet.selectedHostId {
+                await store.fleet.refreshHostDetail(hostId: hostId, core: core)
+            }
+        }
+        .onChange(of: store.requestedSettingsSection) { _, requested in
+            if let requested {
+                selectedSection = requested
+                store.requestedSettingsSection = nil
+            }
+        }
+        .sheet(item: accountLoginBinding) { request in
+            OrbitAccountLoginSheet(
+                store: store,
+                request: request,
+                onDismiss: { store.ui.accountLoginRequest = nil }
+            )
         }
     }
 
-    private var resolvedHostDetail: FfiHostDetail? {
-        store.fleet.activeHostDetail
-            ?? store.fleet.hosts.first.flatMap { store.fleet.detail(forHostId: $0.hostId) }
-    }
+    // MARK: - Independent Scoped Host Switcher (Toolbar)
 
     @ViewBuilder
-    private var detailFormBody: some View {
-        switch selectedSection {
-        case .general:
-            Section(OrbitL10n.tr("Window, MenuBar & Launch")) {
-                Toggle(OrbitL10n.tr("Launch Orbit at Login (SMAppService)"), isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { _, enabled in
-                        do {
-                            try OrbitMacLaunchAtLoginService.setEnabled(enabled)
-                        } catch {
-                            launchAtLogin = OrbitMacLaunchAtLoginService.isEnabled
-                            store.showToast(error.localizedDescription)
+    private func scopedHostSwitcherToolbarMenu(palette: OrbitPalette) -> some View {
+        Menu {
+            ForEach(store.fleet.hosts, id: \.hostId) { host in
+                Button {
+                    store.ui.settingsHostId = host.hostId
+                } label: {
+                    let isSelected = host.hostId == effectiveSettingsHostId
+                    let badge = OrbitSettingsHostBadge.transportLabel(for: host)
+                    HStack {
+                        Text("\(host.displayName) (\(badge))")
+                        if isSelected {
+                            Image(systemName: "checkmark")
                         }
                     }
-                LabeledContent(OrbitL10n.tr("Login Service Status"), value: OrbitMacLaunchAtLoginService.statusDescription)
-                Toggle(OrbitL10n.tr("Show Orbit MenuBar HUD"), isOn: $preferences.showMenuBarItem)
-                    .onChange(of: preferences.showMenuBarItem) { _, visible in
-                        onMenuBarVisibilityChanged(visible)
-                    }
-                Toggle(OrbitL10n.tr("Keep Orbit running when closing last window"), isOn: $preferences.closeToTray)
-                Toggle(OrbitL10n.tr("Send prompt on Return (Shift+Return for newline)"), isOn: $preferences.sendOnEnter)
-            }
-            Section(OrbitL10n.tr("Updates (Sparkle 2 Beta)")) {
-                LabeledContent(OrbitL10n.tr("Channel"), value: store.updater.channel.rawValue.uppercased())
-                LabeledContent(OrbitL10n.tr("Appcast Feed"), value: store.updater.feedURLString)
-                HStack(spacing: 10) {
-                    Button(OrbitL10n.tr("Check for Updates…")) {
-                        store.updater.checkForUpdates()
-                        if case let .unavailable(detail) = store.updater.status {
-                            store.showToast(detail)
-                        }
-                    }
-                    .disabled(!store.updater.canCheckForUpdates)
-
-                    Button(OrbitL10n.tr("Upgrade Remote Fleet First")) {
-                        Task { @MainActor in
-                            await store.runRemoteFirstFleetUpgradePreflight()
-                        }
-                    }
-                    .disabled(!store.updater.canCheckForUpdates || store.fleet.hosts.isEmpty)
                 }
             }
+        } label: {
+            HStack(spacing: 6) {
+                if let host = effectiveSettingsHost {
+                    OrbitSettingsHostStatusDot(state: host.connectionState)
+                    Text(host.displayName)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    OrbitSettingsStatusBadge(
+                        text: OrbitSettingsHostBadge.transportLabel(for: host),
+                        tone: OrbitSettingsHostBadge.transportTone(for: host)
+                    )
+                } else {
+                    Image(systemName: "desktopcomputer")
+                    Text(OrbitL10n.tr("No Host"))
+                        .font(.system(size: 12, weight: .medium))
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(palette.fgMuted)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(OrbitL10n.tr("Inspect and configure a specific host without changing your active conversation"))
+    }
+
+    // MARK: - Row-Level Search Jump Pills
+
+    private func searchHitsPillStrip(hits: [OrbitMacSettingsSearchRowHit], palette: OrbitPalette) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Label(OrbitL10n.tr("Matches"), systemImage: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.trailing, 2)
+
+                ForEach(hits) { hit in
+                    let isActive = selectedSection == hit.section && highlightedSettingId == hit.settingId
+                    Button {
+                        jumpToSearchHit(hit)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: hit.section.systemImage)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(isActive ? palette.onPrimary : palette.fgMuted)
+                            Text(hit.label)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(isActive ? palette.onPrimary : palette.fgPrimary)
+                                .lineLimit(1)
+                            Text(hit.section.title)
+                                .font(.system(size: 10, weight: .regular))
+                                .foregroundStyle(isActive ? palette.onPrimary.opacity(0.75) : palette.fgMuted)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule().fill(isActive ? palette.primary : palette.subtleFill)
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(isActive ? Color.clear : palette.hairline, lineWidth: 0.5)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+        .background(palette.recessed.opacity(0.65))
+    }
+
+    private func jumpToSearchHit(_ hit: OrbitMacSettingsSearchRowHit) {
+        withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
+            selectedSection = hit.section
+            highlightedSettingId = hit.settingId
+        }
+        highlightClearTask?.cancel()
+        highlightClearTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 1_600_000_000)
+            } catch {
+                return
+            }
+            if highlightedSettingId == hit.settingId {
+                withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
+                    highlightedSettingId = nil
+                }
+            }
+        }
+    }
+
+    // MARK: - 16-Destination Routing
+
+    @ViewBuilder
+    private var detailDestinationView: some View {
+        switch selectedSection {
+        // Group 1: Preferences (Worker 6A)
+        case .general:
+            OrbitMacSettingsGeneralView(
+                store: store,
+                preferences: preferences,
+                hostId: effectiveSettingsHostId,
+                highlightedSettingId: highlightedSettingId,
+                onMenuBarVisibilityChanged: onMenuBarVisibilityChanged,
+                onReopenOnboarding: {
+                    onDismiss()
+                    store.ui.isOnboardingPresented = true
+                },
+                onJumpToSection: { section in
+                    selectedSection = section
+                }
+            )
 
         case .appearance:
-            Section(OrbitL10n.tr("Theme")) {
-                Picker(OrbitL10n.tr("Appearance"), selection: $preferences.appearanceMode) {
-                    ForEach(OrbitAppearanceMode.allCases) { mode in
-                        Text(mode.label).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
-            Section(OrbitL10n.tr("Orthogonal Typography")) {
-                Slider(
-                    value: $preferences.readingFontSize,
-                    in: OrbitPlatformDensity.minReadingFontSize...OrbitPlatformDensity.maxReadingFontSize,
-                    step: 1
-                ) {
-                    Text(OrbitL10n.tr("Reading Font"))
-                }
-                LabeledContent(OrbitL10n.tr("Reading Size"), value: "\(Int(preferences.readingFontSize)) pt")
-
-                Slider(
-                    value: $preferences.codeFontSize,
-                    in: OrbitPlatformDensity.minCodeFontSize...OrbitPlatformDensity.maxCodeFontSize,
-                    step: 0.5
-                ) {
-                    Text(OrbitL10n.tr("Code Font"))
-                }
-                LabeledContent(OrbitL10n.tr("Code Size"), value: String(format: "%.1f pt", preferences.codeFontSize))
-
-                Slider(
-                    value: $preferences.uiScale,
-                    in: OrbitPlatformDensity.minUIScale...OrbitPlatformDensity.maxUIScale,
-                    step: 0.05
-                ) {
-                    Text(OrbitL10n.tr("UI Scale"))
-                }
-                LabeledContent(OrbitL10n.tr("Scale Factor"), value: "\(Int((preferences.uiScale * 100).rounded()))%")
-            }
+            OrbitMacSettingsAppearanceView(
+                store: store,
+                preferences: preferences,
+                highlightedSettingId: highlightedSettingId
+            )
 
         case .shortcuts:
-            Section(OrbitL10n.tr("Global Quick Dispatch Hotkey")) {
-                Picker(OrbitL10n.tr("Global Shortcut"), selection: $preferences.globalHotkeyPreset) {
-                    ForEach(OrbitGlobalHotkeyPreset.allCases) { preset in
-                        Text(preset.label).tag(preset)
-                    }
-                }
-                .onChange(of: preferences.globalHotkeyPreset) { _, next in
-                    onHotkeyPresetChanged(next)
-                }
-                LabeledContent(OrbitL10n.tr("Registration Status"), value: hotkeyController.status.summaryText)
-            }
-            Section(OrbitL10n.tr("Native macOS Shortcuts")) {
-                LabeledContent(OrbitL10n.tr("Command Palette"), value: "⌘K")
-                LabeledContent(OrbitL10n.tr("Toggle Right Workbench"), value: "⌘\\")
-                LabeledContent(OrbitL10n.tr("New Terminal Tab"), value: "⌘T")
-                LabeledContent(OrbitL10n.tr("Reopen Closed Tab"), value: "⌘⇧T")
-                LabeledContent(OrbitL10n.tr("Find in Conversation"), value: "⌘F")
-            }
+            OrbitMacSettingsShortcutsView(
+                store: store,
+                preferences: preferences,
+                hotkeyController: hotkeyController,
+                highlightedSettingId: highlightedSettingId,
+                onHotkeyPresetChanged: onHotkeyPresetChanged
+            )
 
         case .voice:
-            Section(OrbitL10n.tr("Voice Configuration JSON")) {
-                TextEditor(text: $voiceDraft)
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(minHeight: 160)
-                Button(OrbitL10n.tr("Save Voice Config")) {
-                    Task { @MainActor in await store.saveVoiceConfigJson(voiceDraft) }
-                }
-                .disabled(voiceDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
+            OrbitMacSettingsVoiceView(
+                store: store,
+                hostId: effectiveSettingsHostId
+            )
 
+        // Group 2: Fleet & Sync (Worker 6A: hosts/relay/cloudSync; Worker 6B: quotas)
         case .hosts:
-            Section(OrbitL10n.tr("Local Daemon Sidecar")) {
-                LabeledContent(OrbitL10n.tr("Sync Status"), value: store.localDaemonSyncResult?.status ?? OrbitL10n.tr("Pending"))
-                LabeledContent(OrbitL10n.tr("Daemon Version"), value: store.localDaemonSyncResult?.daemonVersion ?? "—")
-                LabeledContent(OrbitL10n.tr("Binary Source"), value: store.localDaemonSyncResult?.source ?? "—")
-            }
-            Section(OrbitL10n.tr("Paired Fleet Hosts")) {
-                if store.fleet.hosts.isEmpty {
-                    Text(OrbitL10n.tr("No paired hosts yet")).foregroundStyle(.secondary)
-                } else {
-                    ForEach(store.fleet.hosts, id: \.hostId) { host in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(host.displayName).fontWeight(.medium)
-                                Text(host.hostname).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Text(host.daemonVersion ?? "—")
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+            OrbitMacSettingsHostsView(
+                store: store,
+                hostId: effectiveSettingsHostId,
+                onOpenArchived: {
+                    onDismiss()
+                    store.ui.isArchivedSheetPresented = true
+                },
+                onJumpToSection: { section in
+                    selectedSection = section
                 }
-            }
-            Section(OrbitL10n.tr("Discovered SSH Hosts (~/.ssh/config)")) {
-                if store.sshHosts.isEmpty {
-                    Text(OrbitL10n.tr("No SSH aliases detected")).foregroundStyle(.secondary)
-                } else {
-                    ForEach(store.sshHosts.prefix(12), id: \.alias) { ssh in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(ssh.alias).fontWeight(.medium)
-                                Text(ssh.displayTarget).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button(OrbitL10n.tr("Pair")) {
-                                Task { @MainActor in await store.pairSshHost(alias: ssh.alias, remotePort: ssh.port) }
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                }
-            }
+            )
 
         case .relay:
-            Section(OrbitL10n.tr("Zero-Knowledge Noise E2EE Relay")) {
-                TextField("wss://relay.example.com", text: $relayUrlInput)
-                Button(OrbitL10n.tr("Apply Relay URL to Fleet")) {
-                    Task { @MainActor in await store.applyRelayUrlToFleet(relayUrlInput) }
-                }
-                .disabled(relayUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
+            OrbitMacSettingsRelayView(
+                store: store,
+                hostId: effectiveSettingsHostId
+            )
 
         case .cloudSync:
-            Section(OrbitL10n.tr("Zero-Knowledge Cloud Vault")) {
-                LabeledContent(OrbitL10n.tr("State"), value: "\(store.cloudSyncStatus?.state ?? .signedOut)")
-                LabeledContent(OrbitL10n.tr("Account"), value: store.cloudSyncStatus?.accountLogin ?? "—")
-                LabeledContent(OrbitL10n.tr("Synced Hosts"), value: "\(store.cloudSyncStatus?.syncedHostCount ?? 0)")
-                LabeledContent(OrbitL10n.tr("Vault Revision"), value: "\(store.cloudSyncStatus?.lastVaultRevision ?? 0)")
-                Button(OrbitL10n.tr("Sync Now")) {
-                    Task { @MainActor in await store.triggerCloudSyncNow() }
-                }
-            }
+            OrbitMacSettingsCloudSyncView(store: store)
 
         case .quotas:
-            Section(OrbitL10n.tr("Live Provider Quotas")) {
-                Button(OrbitL10n.tr("Refresh Quotas")) {
-                    Task { @MainActor in await store.refreshActiveHostQuotas() }
-                }
-                let quotas = resolvedHostDetail?.quotas ?? []
-                if quotas.isEmpty {
-                    Text(OrbitL10n.tr("No quota telemetry available for active host")).foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(quotas.enumerated()), id: \.offset) { _, q in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(q.providerLabel).fontWeight(.semibold)
-                            ForEach(q.windows, id: \.label) { win in
-                                HStack {
-                                    Text(win.label).font(.caption).foregroundStyle(.secondary)
-                                    Spacer()
-                                    Text(win.unknown ? "—" : "\(Int(win.usedPercent.rounded()))% used")
-                                        .font(.system(.caption, design: .monospaced))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            OrbitMacSettingsUsageAndAccountsView(
+                store: store,
+                hostId: effectiveSettingsHostId
+            )
 
+        // Group 3: Agents & Safety (Worker 6B)
         case .providers:
-            Section(OrbitL10n.tr("Installed ACP Agents & CLI Harnesses")) {
-                let acpAgents = resolvedHostDetail?.acpAgents ?? []
-                if acpAgents.isEmpty {
-                    Text(OrbitL10n.tr("No ACP agents discovered yet")).foregroundStyle(.secondary)
-                } else {
-                    ForEach(acpAgents, id: \.spec.id) { item in
-                        LabeledContent(item.spec.name, value: item.installed ? (item.spec.version ?? "Installed") : "Not installed")
-                    }
-                }
-            }
-            Section(OrbitL10n.tr("CLI Harness Inventory")) {
-                if store.cliHarnessesJson.isEmpty {
-                    Text(OrbitL10n.tr("No CLI harness metadata loaded yet")).foregroundStyle(.secondary)
-                } else {
-                    Text(verbatim: store.cliHarnessesJson)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .lineLimit(12)
-                }
-            }
+            OrbitMacSettingsProvidersAndRuntimesView(
+                store: store,
+                hostId: effectiveSettingsHostId
+            )
 
         case .routing:
-            Section(OrbitL10n.tr("10-Role Task Routing Policy JSON")) {
-                TextEditor(text: $routingDraft)
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(minHeight: 180)
-                Button(OrbitL10n.tr("Save Routing Policy")) {
-                    Task { @MainActor in await store.saveTaskRoutingPolicyJson(routingDraft) }
-                }
-                .disabled(routingDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
+            OrbitMacSettingsTaskRoutingView(
+                store: store,
+                hostId: effectiveSettingsHostId
+            )
 
         case .sandbox:
-            Section(OrbitL10n.tr("Host Sandbox & Guardian Policy")) {
-                if let policy = store.activeSandboxPolicy {
-                    LabeledContent(OrbitL10n.tr("Mode"), value: "\(policy.mode)")
-                    LabeledContent(OrbitL10n.tr("Network Access"), value: policy.allowNetwork ? OrbitL10n.tr("Allowed") : OrbitL10n.tr("Restricted"))
-                    LabeledContent(OrbitL10n.tr("Writable Roots"), value: "\(policy.writableRoots.count)")
-                } else {
-                    Text(OrbitL10n.tr("Default host sandbox policy active")).foregroundStyle(.secondary)
-                }
-            }
+            OrbitMacSettingsSandboxAndGuardianView(
+                store: store,
+                hostId: effectiveSettingsHostId
+            )
 
         case .security:
-            Section(OrbitL10n.tr("Database & Keychain Protection")) {
-                LabeledContent(OrbitL10n.tr("Orbit Home"), value: OrbitMacAppStore.resolveOrbitHomeDirectory().path)
-                LabeledContent(OrbitL10n.tr("Database"), value: store.activeDbURL?.path ?? "—")
-                LabeledContent(OrbitL10n.tr("Keychain Source"), value: store.masterKeySource?.rawValue ?? "—")
-                LabeledContent(
-                    OrbitL10n.tr("Database Mode"),
-                    value: store.isUsingIsolatedDevDatabase
-                        ? OrbitL10n.tr("Isolated Unsigned Debug DB")
-                        : OrbitL10n.tr("Production Exclusive-Locked Keyed DB")
-                )
-            }
+            OrbitMacSettingsSecurityAndAuditView(
+                store: store,
+                hostId: effectiveSettingsHostId
+            )
 
+        // Group 4: Context & Extensions (Worker 6B: plugins/skills/automations; Worker 6A: migration)
         case .plugins:
-            Section(OrbitL10n.tr("Installed Plugins & MCP Extensions")) {
-                if store.installedPlugins.isEmpty {
-                    Text(OrbitL10n.tr("No plugins installed on active host")).foregroundStyle(.secondary)
-                } else {
-                    ForEach(store.installedPlugins, id: \.manifest.id) { plugin in
-                        Toggle(isOn: Binding(
-                            get: { plugin.enabled },
-                            set: { enabled in
-                                Task { @MainActor in await store.setPluginEnabled(pluginId: plugin.manifest.id, enabled: enabled) }
-                            }
-                        )) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(plugin.manifest.name) v\(plugin.manifest.version)").fontWeight(.medium)
-                                Text(plugin.manifest.description).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-            }
+            OrbitMacSettingsPluginsMcpChannelsView(
+                store: store,
+                hostId: effectiveSettingsHostId
+            )
 
         case .skills:
-            Section(OrbitL10n.tr("Registered Slash Commands & Skills")) {
-                if store.slashCommands.isEmpty {
-                    Text(OrbitL10n.tr("Built-in directives active (/btw, /plan, /review, /compact, /clear)")).foregroundStyle(.secondary)
-                } else {
-                    ForEach(store.slashCommands.prefix(20), id: \.id) { cmd in
-                        LabeledContent(cmd.command, value: cmd.description.isEmpty ? cmd.label : cmd.description)
-                    }
-                }
-            }
+            OrbitMacSettingsContextSkillsHooksView(
+                store: store,
+                hostId: effectiveSettingsHostId
+            )
 
         case .automations:
-            Section(OrbitL10n.tr("Active Goal Runs")) {
-                let goals = resolvedHostDetail?.goalRuns ?? []
-                if goals.isEmpty {
-                    Text(OrbitL10n.tr("No autonomous goals running")).foregroundStyle(.secondary)
-                } else {
-                    ForEach(goals, id: \.goalId) { goal in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(goal.objective).fontWeight(.medium).lineLimit(1)
-                                Text(verbatim: "Iter \(goal.currentIteration)/\(goal.maxIterations) · \(String(describing: goal.status))")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button(goal.status == .paused ? OrbitL10n.tr("Resume") : OrbitL10n.tr("Pause")) {
-                                Task { @MainActor in
-                                    await store.controlGoalRun(goalId: goal.goalId, action: goal.status == .paused ? .resume : .pause)
-                                }
-                            }
-                            .controlSize(.small)
-                        }
-                    }
+            OrbitMacSettingsAutomationsOverviewView(
+                store: store,
+                hostId: effectiveSettingsHostId,
+                onOpenFullAutomations: {
+                    store.openAutomations()
+                    onDismiss()
                 }
+            )
+
+        case .migration:
+            OrbitMacSettingsMigrationView(
+                store: store,
+                hostId: effectiveSettingsHostId
+            )
+        }
+    }
+}
+
+// MARK: - Shared Internal Settings Chrome Helpers (Used Across Preferences & Fleet/Cloud Views)
+
+enum OrbitSettingsBadgeTone: Equatable, Sendable {
+    case neutral
+    case success
+    case warning
+    case danger
+    case info
+    case relay
+}
+
+struct OrbitSettingsStatusBadge: View, Equatable {
+    let text: String
+    var tone: OrbitSettingsBadgeTone = .neutral
+
+    @Environment(\.orbitPalette) private var palette
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.tone == rhs.tone
+    }
+
+    var body: some View {
+        let accent = resolvedAccent
+        Text(text)
+            .font(.system(size: 10.5, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(tone == .neutral ? palette.fgSecondary : accent)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                Capsule().fill(tone == .neutral ? palette.subtleFill : accent.opacity(0.14))
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    tone == .neutral ? palette.hairline : accent.opacity(0.28),
+                    lineWidth: 0.5
+                )
+            )
+            .lineLimit(1)
+    }
+
+    private var resolvedAccent: Color {
+        switch tone {
+        case .neutral: return palette.fgSecondary
+        case .success: return palette.direct
+        case .warning: return palette.warning
+        case .danger: return palette.danger
+        case .info: return palette.accentSky
+        case .relay: return palette.relay
+        }
+    }
+}
+
+struct OrbitSettingsHostStatusDot: View, Equatable {
+    let state: FfiConnectionState
+    var size: CGFloat = 7
+
+    @Environment(\.orbitPalette) private var palette
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.state == rhs.state && lhs.size == rhs.size
+    }
+
+    var body: some View {
+        Circle()
+            .fill(dotColor)
+            .frame(width: size, height: size)
+    }
+
+    private var dotColor: Color {
+        switch state {
+        case .onlineDirect: return palette.direct
+        case .onlineRelay: return palette.relay
+        case .connectingDirect, .connectingRelay: return palette.warning
+        case .disconnected: return palette.fgFaint
+        }
+    }
+}
+
+enum OrbitSettingsHostBadge {
+    static func transportLabel(for host: FfiHostCard) -> String {
+        switch host.connectionState {
+        case .onlineDirect:
+            if host.isLocal { return OrbitL10n.tr("Local") }
+            return host.viaSshTunnel ? OrbitL10n.tr("SSH Tunnel") : OrbitL10n.tr("Direct")
+        case .onlineRelay:
+            return OrbitL10n.tr("Relay")
+        case .connectingDirect, .connectingRelay:
+            return OrbitL10n.tr("Connecting")
+        case .disconnected:
+            return OrbitL10n.tr("Offline")
+        }
+    }
+
+    static func transportTone(for host: FfiHostCard) -> OrbitSettingsBadgeTone {
+        switch host.connectionState {
+        case .onlineDirect: return .success
+        case .onlineRelay: return .relay
+        case .connectingDirect, .connectingRelay: return .warning
+        case .disconnected: return .neutral
+        }
+    }
+
+    static func isOnline(_ host: FfiHostCard?) -> Bool {
+        guard let host else { return false }
+        return host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
+    }
+}
+
+struct OrbitSettingsFeedbackBanner: View {
+    let message: String
+    var tone: OrbitSettingsBadgeTone = .danger
+    var onDismiss: (() -> Void)? = nil
+
+    @Environment(\.orbitPalette) private var palette
+
+    var body: some View {
+        let tint: Color = {
+            switch tone {
+            case .danger: return palette.danger
+            case .warning: return palette.warning
+            case .success: return palette.direct
+            case .info: return palette.accentSky
+            case .relay: return palette.relay
+            case .neutral: return palette.fgSecondary
             }
-            Section(OrbitL10n.tr("Schedules & Cron Jobs")) {
-                let schedules = resolvedHostDetail?.schedules ?? []
-                if schedules.isEmpty {
-                    Text(OrbitL10n.tr("No schedules configured")).foregroundStyle(.secondary)
-                } else {
-                    ForEach(schedules, id: \.scheduleId) { sched in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(sched.name).fontWeight(.medium)
-                                Text(verbatim: "\(sched.cronExpr) · \(String(describing: sched.status))").font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button(OrbitL10n.tr("Run")) {
-                                Task { @MainActor in await store.runScheduleOnce(sched) }
-                            }
-                            .controlSize(.small)
-                            Button(sched.status == .active ? OrbitL10n.tr("Pause") : OrbitL10n.tr("Resume")) {
-                                Task { @MainActor in await store.toggleSchedulePaused(sched) }
-                            }
-                            .controlSize(.small)
-                        }
-                    }
+        }()
+
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: iconName)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.top, 1)
+            Text(message)
+                .font(.system(size: 12))
+                .foregroundStyle(palette.fgPrimary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
                 }
+                .buttonStyle(.plain)
             }
-            Section(OrbitL10n.tr("Archived Sessions")) {
-                let archived = resolvedHostDetail?.archivedAgents ?? []
-                if archived.isEmpty {
-                    Text(OrbitL10n.tr("No archived sessions on active host")).foregroundStyle(.secondary)
-                } else {
-                    ForEach(archived.prefix(20), id: \.agentId) { agent in
-                        HStack {
-                            Text(agent.title.isEmpty ? agent.agentId : agent.title).lineLimit(1)
-                            Spacer()
-                            Button(OrbitL10n.tr("Restore")) {
-                                Task { @MainActor in await store.unarchiveAgent(agentId: agent.agentId) }
-                            }
-                            .controlSize(.small)
-                        }
-                    }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(tint.opacity(0.28), lineWidth: 0.5)
+        )
+    }
+
+    private var iconName: String {
+        switch tone {
+        case .danger: return "exclamationmark.triangle.fill"
+        case .warning: return "exclamationmark.circle.fill"
+        case .success: return "checkmark.circle.fill"
+        case .info, .relay, .neutral: return "info.circle.fill"
+        }
+    }
+}
+
+enum OrbitSettingsPasteboard {
+    @MainActor
+    static func copy(_ value: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(value, forType: .string)
+    }
+
+    static func redactRelayURL(_ raw: String) -> String {
+        var result = raw
+        let patterns = [
+            (#"([?&])ft=[^&#]*"#, "$1ft=***"),
+            (#"([?&])token=[^&#]*"#, "$1token=***"),
+        ]
+        for (pattern, replacement) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(result.startIndex..<result.endIndex, in: result)
+                result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: replacement)
+            }
+        }
+        return result
+    }
+}
+
+enum OrbitSettingsSecureExport {
+    /// Atomically writes sensitive export payloads off the main thread with strict `0o600` POSIX permissions
+    /// from creation (never creating an intermediate world-readable `0o644` file).
+    static func writePrivateFile(data: Data, to destinationURL: URL) async throws {
+        try await Task.detached(priority: .utility) {
+            guard destinationURL.isFileURL else {
+                throw CocoaError(.fileWriteUnsupportedScheme)
+            }
+            let fm = FileManager.default
+            let parentDir = destinationURL.deletingLastPathComponent()
+            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+            let tempURL = parentDir.appendingPathComponent(
+                ".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp"
+            )
+            var movedToDestination = false
+            defer {
+                if !movedToDestination {
+                    try? fm.removeItem(at: tempURL)
                 }
             }
 
-        case .migration:
-            Section(OrbitL10n.tr("CLI & Legacy Tauri Migration")) {
-                LabeledContent(OrbitL10n.tr("Legacy DB Seeding"), value: OrbitL10n.tr("Automatic online backup copy from desktop-client.sqlite"))
-                LabeledContent(OrbitL10n.tr("Autostart Migration"), value: OrbitL10n.tr("Replaces legacy LaunchAgent plist with SMAppService.mainApp"))
-                Button(OrbitL10n.tr("Run Legacy LaunchAgent Cleanup Check")) {
-                    let removed = OrbitMacLaunchAtLoginService.migrateLegacyTauriAutostartIfNeeded()
-                    store.showToast(
-                        removed.isEmpty
-                            ? OrbitL10n.tr("No legacy Tauri LaunchAgent plists found")
-                            : "\(OrbitL10n.tr("Migrated")) \(removed.count) \(OrbitL10n.tr("legacy plist(s)"))"
-                    )
-                }
+            let created = fm.createFile(
+                atPath: tempURL.path,
+                contents: data,
+                attributes: [.posixPermissions: 0o600]
+            )
+            guard created else {
+                throw NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileWriteUnknownError,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Failed to create private export file at \(destinationURL.lastPathComponent)."
+                    ]
+                )
             }
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
+
+            let destinationExists = fm.fileExists(atPath: destinationURL.path)
+                || ((try? fm.attributesOfItem(atPath: destinationURL.path)) != nil)
+            if destinationExists {
+                do {
+                    _ = try fm.replaceItemAt(
+                        destinationURL,
+                        withItemAt: tempURL,
+                        backupItemName: nil,
+                        options: [.usingNewMetadataOnly]
+                    )
+                } catch {
+                    try fm.removeItem(at: destinationURL)
+                    try fm.moveItem(at: tempURL, to: destinationURL)
+                }
+            } else {
+                try fm.moveItem(at: tempURL, to: destinationURL)
+            }
+            movedToDestination = true
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destinationURL.path)
+        }.value
+    }
+}
+
+enum OrbitSettingsURLGuard {
+    /// Strictly allows only `http`/`https` web URLs with a non-empty host and no embedded credentials,
+    /// blocking `file://`, `javascript:`, and arbitrary custom OS URL schemes before `NSWorkspace.shared.open`.
+    static func validatedWebURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = components.host,
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              let url = components.url else {
+            return nil
+        }
+        return url
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func orbitSettingsHighlight(active: Bool, accent: Color) -> some View {
+        if active {
+            self
+                .padding(.vertical, 2)
+                .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(accent.opacity(0.45), lineWidth: 1)
+                )
+        } else {
+            self
         }
     }
 }

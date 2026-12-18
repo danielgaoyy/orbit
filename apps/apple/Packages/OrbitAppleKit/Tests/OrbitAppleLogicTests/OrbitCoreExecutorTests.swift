@@ -107,4 +107,36 @@ final class OrbitCoreExecutorTests: XCTestCase {
             // Expected!
         }
     }
+
+    func testRunCancellableReturnsNilWithoutExecutingWhenCancelledBeforeStart() async throws {
+        let executor = OrbitCoreExecutor(interactiveWidth: 1, initiatedWidth: 1, utilityWidth: 1)
+        let blockerStarted = DispatchSemaphore(value: 0)
+        let releaseBlocker = DispatchSemaphore(value: 0)
+
+        let blocker = Task {
+            await executor.run(lane: .userInitiated) {
+                blockerStarted.signal()
+                releaseBlocker.wait()
+                return "blocking"
+            }
+        }
+        XCTAssertEqual(blockerStarted.wait(timeout: .now() + 2), .success)
+
+        let ranWork = OSAllocatedUnfairLock(initialState: false)
+        let queued = Task<String?, Never> {
+            await executor.runCancellable(lane: .userInitiated) {
+                ranWork.withLock { $0 = true }
+                return "should-not-run"
+            }
+        }
+        try await Task.sleep(nanoseconds: 35_000_000)
+        queued.cancel()
+
+        let result = await queued.value
+        XCTAssertNil(result)
+        XCTAssertFalse(ranWork.withLock { $0 }, "Cancelled runCancellable must not execute queued work")
+
+        releaseBlocker.signal()
+        _ = await blocker.value
+    }
 }

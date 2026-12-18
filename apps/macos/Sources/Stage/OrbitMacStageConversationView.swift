@@ -1,0 +1,2648 @@
+import AppKit
+import Observation
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Observable Stage Viewport Controller (Bridges AppKit Container & Native SwiftUI Stream)
+
+@MainActor
+@Observable
+final class OrbitMacStageConversationController {
+    var isFindOpen: Bool = false
+    var findQuery: String = ""
+    var effectiveHighlightQuery: String = ""
+    var findFocusNonce: Int = 0
+    var activeFindMatchIndex: Int = 0
+    var scrollToTurnKey: String? = nil
+    var scrollToTurnNonce: Int = 0
+    var scrollToBottomNonce: Int = 0
+    var isNearBottom: Bool = true
+    var activeVisibleTurnKey: String? = nil
+    var highlightedTurnKey: String? = nil
+    var bottomDockInset: CGFloat = 140
+    var overviewReserveWidth: CGFloat = 0
+
+    func openFindBar() {
+        isFindOpen = true
+        findFocusNonce &+= 1
+    }
+
+    func closeFindBar() {
+        isFindOpen = false
+        findQuery = ""
+        effectiveHighlightQuery = ""
+        activeFindMatchIndex = 0
+        highlightedTurnKey = nil
+    }
+
+    func requestScrollToTurn(_ turnKey: String, highlight: Bool = false) {
+        scrollToTurnKey = turnKey
+        scrollToTurnNonce &+= 1
+        if highlight {
+            highlightedTurnKey = turnKey
+        } else if highlightedTurnKey != nil {
+            highlightedTurnKey = nil
+        }
+    }
+
+    func requestScrollToBottom() {
+        isNearBottom = true
+        scrollToBottomNonce &+= 1
+    }
+}
+
+@MainActor
+@Observable
+private final class OrbitStageRewindSheetState {
+    var request: (hostId: String, agentId: String, seq: UInt64, promptText: String)? = nil
+}
+
+// MARK: - Reusable Native macOS Conversation Stream View (Main Stage + Subagent/Peer Parity)
+
+struct OrbitMacStageConversationView: View {
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var preferences: OrbitMacWindowPreferences
+    @Bindable var controller: OrbitMacStageConversationController
+    let explicitScope: OrbitSessionScopeKey?
+    let compactMode: Bool
+    let mountsInlineDecisionsDeck: Bool
+
+    @State private var rewindState: OrbitStageRewindSheetState
+    @State private var actionRouter: OrbitMacStageActionRouter
+    @State private var clearHighlightTask: Task<Void, Never>? = nil
+    @State private var turnAnchorRegistry = OrbitMacStageTurnAnchorRegistry()
+    @State private var isPaginatingJump: Bool = false
+
+    init(
+        store: OrbitMacAppStore,
+        preferences: OrbitMacWindowPreferences,
+        controller: OrbitMacStageConversationController,
+        explicitScope: OrbitSessionScopeKey? = nil,
+        compactMode: Bool = false,
+        mountsInlineDecisionsDeck: Bool = false
+    ) {
+        self.store = store
+        self.preferences = preferences
+        self.controller = controller
+        self.explicitScope = explicitScope
+        self.compactMode = compactMode
+        self.mountsInlineDecisionsDeck = mountsInlineDecisionsDeck
+
+        let rewindBox = OrbitStageRewindSheetState()
+        _rewindState = State(initialValue: rewindBox)
+        _actionRouter = State(initialValue: OrbitMacStageActionRouter(
+            onOpenFile: { [weak store] path in
+                let title = OrbitPathLogic.basename(path)
+                store?.openInspectorTab(.fileViewer, title: title, targetId: path)
+            },
+            onOpenDiff: { [weak store] path in
+                store?.openInspectorTab(.review, targetId: path.isEmpty ? nil : path)
+            },
+            onOpenSubagent: { [weak store] childAgentId, title in
+                store?.openSubagentFromStage(childAgentId: childAgentId, title: title)
+            },
+            onOpenLink: { [weak store] target in
+                store?.openStageLink(target)
+            },
+            onOpenMedia: { [weak store] pathOrUrl, alt, mediaKind in
+                store?.openMediaPreview(pathOrUrl: pathOrUrl, alt: alt, mediaKind: mediaKind)
+            },
+            onResolveMediaURL: { [weak store] pathOrUrl in
+                await store?.resolveMediaURLAsync(pathOrUrl: pathOrUrl)
+            },
+            onSelectSourceSession: { [weak store] hostId, agentId in
+                store?.selectSession(hostId: hostId, agentId: agentId)
+            },
+            onRequestRewind: compactMode ? nil : { [weak store, weak rewindBox, explicitScope] seq, promptText in
+                guard let store, let rewindBox,
+                      let scope = explicitScope ?? store.activeScope else { return }
+                rewindBox.request = (scope.hostId, scope.agentId, seq, promptText)
+            },
+            onRequestFork: compactMode ? nil : { [weak store] upToSeq, worktree in
+                store?.forkActiveSession(upToSeq: upToSeq, worktree: worktree)
+            },
+            store: store,
+            onOpenArtifact: { [weak store] directive in
+                guard let store else { return }
+                Self.openInlineArtifact(directive, in: store)
+            }
+        ))
+    }
+
+    private var effectiveScope: OrbitSessionScopeKey? {
+        explicitScope ?? store.activeScope
+    }
+
+    /// Main Stage reads the dedicated `store.activeStageStore` reference so opening/evicting
+    /// background or subagent stores in `stagePool.storesByScope` never invalidates Main Stage.
+    private var stageStore: OrbitStageStore? {
+        if let explicitScope {
+            return store.stagePool.existingStore(for: explicitScope)
+        }
+        return store.activeStageStore
+    }
+
+    private var turns: [FfiStageTurn] {
+        stageStore?.turns ?? []
+    }
+
+    private var effectiveAgent: FfiAgentCard? {
+        stageStore?.agentCard
+    }
+
+    private var effectiveCwd: String {
+        if let cwd = effectiveAgent?.cwd, !cwd.isEmpty {
+            return cwd
+        }
+        return store.activeCwd
+    }
+
+    private var isForegroundRunning: Bool {
+        effectiveAgent?.isForegroundRunning ?? false
+    }
+
+    private var canForkWorktree: Bool {
+        if store.activeRepoIsGit {
+            return true
+        }
+        if let branch = effectiveAgent?.worktreeBranch, !branch.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private var shouldMountInlineDecisions: Bool {
+        compactMode || mountsInlineDecisionsDeck
+    }
+
+    var body: some View {
+        let density = preferences.density
+        let maxColumnWidth = compactMode ? 680.0 : density.stageMaxReadingWidth
+        let trailingReserve = compactMode ? 0.0 : controller.overviewReserveWidth
+        let horizontalInset: CGFloat = compactMode ? 14 : 34
+        let scopeKey = effectiveScope?.storageKey ?? "__none__"
+        let stageRevision = stageStore?.revision ?? 0
+        let latestSeq = stageStore?.latestSeq ?? 0
+        let oldestLoadedSeq = stageStore?.oldestLoadedSeq ?? 0
+        let prependVersion = stageStore?.prependCommitVersion ?? 0
+        let currentTurns = turns
+        let lastTurnKey = currentTurns.last?.key
+        let orderedTurnKeys = currentTurns.map(\.key)
+        let activeHighlightQuery = controller.effectiveHighlightQuery
+        let agentId = effectiveScope?.agentId ?? ""
+        let isPersonalAgent = effectiveAgent?.isPersonalRouter ?? store.isActiveSessionPersonalRouter
+        let hasParentAgent = (effectiveAgent?.parentAgentId?.isEmpty == false)
+        let hasPlanSteps = !(stageStore?.insights?.planSteps.isEmpty ?? true)
+        let isWaitingOnlyOnBackgroundTasks = (effectiveAgent?.isBackgroundWaiting == true) && !isForegroundRunning
+        let foregroundPhase = effectiveAgent?.foregroundPhase
+
+        VStack(spacing: 0) {
+            ZStack(alignment: .top) {
+                Color(nsColor: .textBackgroundColor)
+                    .ignoresSafeArea()
+
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        VStack(spacing: 0) {
+                            OrbitMacScrollViewObserver(
+                                scopeKey: scopeKey,
+                                turnsCount: currentTurns.count,
+                                contentRevision: stageRevision,
+                                latestSeq: latestSeq,
+                                oldestLoadedSeq: oldestLoadedSeq,
+                                prependCommitVersion: prependVersion,
+                                canPaginateTop: !compactMode
+                                    && (stageStore?.effectiveHasOlderHistory ?? false)
+                                    && !(stageStore?.isLoadingOlderTurns ?? false),
+                                isLoadingOlderTurns: stageStore?.isLoadingOlderTurns ?? false,
+                                scrollToBottomNonce: controller.scrollToBottomNonce,
+                                scrollToTurnKey: controller.scrollToTurnKey,
+                                scrollToTurnNonce: controller.scrollToTurnNonce,
+                                orderedTurnKeys: orderedTurnKeys,
+                                anchorRegistry: turnAnchorRegistry,
+                                onNearBottomChanged: { nearBottom in
+                                    if controller.isNearBottom != nearBottom {
+                                        controller.isNearBottom = nearBottom
+                                    }
+                                },
+                                onActiveTurnChanged: { activeKey in
+                                    if controller.activeVisibleTurnKey != activeKey {
+                                        controller.activeVisibleTurnKey = activeKey
+                                    }
+                                },
+                                onFallbackScrollToTurn: { key in
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        proxy.scrollTo(key, anchor: .top)
+                                    }
+                                },
+                                onReachedTop: {
+                                    guard !compactMode,
+                                          let stageStore,
+                                          stageStore.effectiveHasOlderHistory,
+                                          !stageStore.isLoadingOlderTurns else { return }
+                                    store.loadOlderTurnsForActiveStage()
+                                }
+                            )
+                            .frame(height: 0)
+
+                            // Deterministic VStack over the Rust-paginated turn window (`turnLimit = 40`):
+                            // zero LazyVStack height-estimation jitter, zero scroll bounce, pixel-exact
+                            // prepend compensation, and O(1) Equatable skipping for all historical turns.
+                            VStack(alignment: .leading, spacing: compactMode ? 16 : 22) {
+                                if !compactMode,
+                                   let scope = effectiveScope,
+                                   let sourceId = effectiveAgent?.forkedFromAgentId,
+                                   !sourceId.isEmpty {
+                                    OrbitMacStageForkedFromContainer(
+                                        store: store,
+                                        hostId: scope.hostId,
+                                        sourceId: sourceId
+                                    )
+                                }
+
+                                ForEach(currentTurns, id: \.key) { turn in
+                                    let isLast = turn.key == lastTurnKey
+                                    let isActive = isLast && isForegroundRunning
+                                    let needsLiveSubagents = Self.turnNeedsLiveSubagents(turn)
+                                    let askSideQuestion: ((String) -> Void)? = compactMode ? nil : { prompt in
+                                        store.openInspectorTab(.sideQuestion, title: OrbitL10n.tr("Side Question"))
+                                        store.askSideQuestion(prompt)
+                                    }
+                                    let resolvePermission: (String, String, String, String) async -> Bool = {
+                                        targetHostId, childAgentId, reqId, decision in
+                                        await store.resolvePermissionForScope(
+                                            hostId: targetHostId,
+                                            agentId: childAgentId,
+                                            requestId: reqId,
+                                            decision: decision
+                                        )
+                                    }
+                                    Group {
+                                        if needsLiveSubagents, let scope = effectiveScope {
+                                            OrbitMacStageSubagentAwareTurnCard(
+                                                store: store,
+                                                scope: scope,
+                                                stageStore: stageStore,
+                                                turn: turn,
+                                                cwd: effectiveCwd,
+                                                density: density,
+                                                isTurnActive: isActive,
+                                                isLastTurn: isLast,
+                                                isHighlighted: controller.highlightedTurnKey == turn.key,
+                                                canForkWorktree: canForkWorktree,
+                                                highlightQuery: activeHighlightQuery,
+                                                router: actionRouter,
+                                                agentId: agentId,
+                                                stepDisplayMode: preferences.stepDisplayMode,
+                                                isPersonalAgent: isPersonalAgent,
+                                                hasParentAgent: hasParentAgent,
+                                                hasPlanSteps: hasPlanSteps,
+                                                isWaitingOnlyOnBackgroundTasks: isLast && isWaitingOnlyOnBackgroundTasks,
+                                                foregroundPhase: isActive ? foregroundPhase : nil,
+                                                onAskSideQuestion: askSideQuestion,
+                                                onResolvePermissionCheckpoint: resolvePermission
+                                            )
+                                        } else {
+                                            OrbitMacStageTurnCardView(
+                                                turn: turn,
+                                                cwd: effectiveCwd,
+                                                density: density,
+                                                isTurnActive: isActive,
+                                                isLastTurn: isLast,
+                                                isHighlighted: controller.highlightedTurnKey == turn.key,
+                                                canForkWorktree: canForkWorktree,
+                                                highlightQuery: activeHighlightQuery,
+                                                router: actionRouter,
+                                                agentId: agentId,
+                                                stepDisplayMode: preferences.stepDisplayMode,
+                                                isPersonalAgent: isPersonalAgent,
+                                                hasParentAgent: hasParentAgent,
+                                                hasPlanSteps: hasPlanSteps,
+                                                isWaitingOnlyOnBackgroundTasks: isLast && isWaitingOnlyOnBackgroundTasks,
+                                                foregroundPhase: isActive ? foregroundPhase : nil,
+                                                liveSubagents: [],
+                                                onAskSideQuestion: askSideQuestion,
+                                                onResolvePermissionCheckpoint: resolvePermission
+                                            )
+                                            .equatable()
+                                        }
+                                    }
+                                    .background(
+                                        OrbitMacTurnFrameReporter(
+                                            turnKey: turn.key,
+                                            anchorRegistry: turnAnchorRegistry
+                                        )
+                                    )
+                                }
+
+                                if !compactMode, let scope = effectiveScope, let stageStore {
+                                    OrbitMacStageActivityWaveContainer(
+                                        store: store,
+                                        preferences: preferences,
+                                        scope: scope,
+                                        stageStore: stageStore,
+                                        isForegroundRunning: isForegroundRunning
+                                    )
+                                }
+                            }
+                            .frame(maxWidth: maxColumnWidth, alignment: .leading)
+                            .frame(maxWidth: .infinity)
+                            .padding(.leading, horizontalInset)
+                            .padding(.trailing, horizontalInset + trailingReserve)
+                            .padding(.top, compactMode ? 14 : 20)
+
+                            // Isolated bottom-dock clearance spacer so Composer height changes or
+                            // autocomplete popups NEVER invalidate the turn list above.
+                            OrbitMacStageBottomSpacer(controller: controller, compactMode: compactMode)
+                        }
+                        .coordinateSpace(name: OrbitMacTurnFrameReporter.coordinateSpaceName)
+                    }
+                    .onChange(of: controller.scrollToTurnNonce) { _, _ in
+                        guard let key = controller.scrollToTurnKey else { return }
+                        if let unloadedSeq = OrbitStageOutlineBuilder.parseUnloadedSeqJumpToken(key),
+                           let scope = effectiveScope {
+                            store.ui.requestJump(
+                                hostId: scope.hostId,
+                                agentId: scope.agentId,
+                                seq: unloadedSeq,
+                                highlight: false
+                            )
+                            return
+                        }
+                        controller.activeVisibleTurnKey = key
+                        if controller.highlightedTurnKey == key {
+                            scheduleHighlightFadeIfNeeded(for: key)
+                        }
+                    }
+                    .onChange(of: scopeKey) { _, _ in
+                        turnAnchorRegistry.removeAll()
+                        controller.isNearBottom = true
+                        controller.activeVisibleTurnKey = currentTurns.last?.key
+                        isPaginatingJump = false
+                    }
+                    .onChange(of: currentTurns.isEmpty) { _, isEmpty in
+                        if !isEmpty, let scope = effectiveScope {
+                            store.ui.rewoundToZeroScopes.remove(scope.storageKey)
+                        }
+                    }
+                    .onChange(of: store.stageScrollToBottomNonce) { _, _ in
+                        if !compactMode {
+                            controller.requestScrollToBottom()
+                        }
+                    }
+                }
+
+                // 24pt non-hit-testing bottom scroll fade mask above floating Composer dock.
+                if !compactMode && !currentTurns.isEmpty {
+                    OrbitMacStageBottomFadeMaskOverlay(controller: controller)
+                }
+
+                // Rewound-to-zero dedicated empty state when user rewound all turns back to beginning.
+                if let scope = effectiveScope, currentTurns.isEmpty {
+                    OrbitMacStageRewoundEmptyOverlay(
+                        store: store,
+                        scopeKey: scope.storageKey,
+                        cwd: effectiveCwd,
+                        trailingReserve: trailingReserve
+                    )
+                }
+
+                // 5-second slow-hydration retry banner.
+                if let scope = effectiveScope {
+                    OrbitMacStageSlowHydrationOverlay(
+                        store: store,
+                        stageStore: stageStore,
+                        scopeKey: scope.storageKey,
+                        latestKnownSeq: effectiveAgent?.latestSeq ?? 0,
+                        hasTurns: !currentTurns.isEmpty,
+                        trailingReserve: trailingReserve
+                    )
+                }
+
+                // Isolated top pagination / deep-link jump status pill.
+                if let stageStore {
+                    OrbitMacStageTopPaginationOverlay(
+                        stageStore: stageStore,
+                        controller: controller,
+                        isPaginatingJump: isPaginatingJump,
+                        compactMode: compactMode
+                    )
+                }
+
+                if !compactMode {
+                    OrbitMacStageFindOverlay(
+                        store: store,
+                        controller: controller,
+                        stageStore: stageStore,
+                        scope: effectiveScope
+                    )
+
+                    OrbitMacStageJumpToLatestOverlay(
+                        controller: controller,
+                        stageStore: stageStore
+                    )
+
+                    // Stage-wide drag-and-drop file attachment overlay.
+                    OrbitMacStageFileDropOverlay(
+                        store: store,
+                        trailingReserve: trailingReserve
+                    )
+                }
+            }
+            .overlay(alignment: .bottom) {
+                // Bottom floating Stage status dock (Live Stall Banner + Failover Dock + optional Inline Decisions),
+                // sized strictly to its intrinsic height so it never intercepts clicks/scroll above the dock.
+                if !compactMode, let scope = effectiveScope {
+                    OrbitMacStageFloatingDockOverlay(
+                        store: store,
+                        preferences: preferences,
+                        controller: controller,
+                        stageStore: stageStore,
+                        scope: scope,
+                        maxColumnWidth: maxColumnWidth,
+                        horizontalInset: horizontalInset,
+                        trailingReserve: trailingReserve,
+                        includePendingDecisions: mountsInlineDecisionsDeck
+                    )
+                }
+            }
+            .onDrop(
+                of: [UTType.fileURL, UTType.image],
+                isTargeted: Binding(
+                    get: { !compactMode && store.ui.isStageFileDropTargeted },
+                    set: { next in
+                        guard !compactMode else { return }
+                        if store.ui.isStageFileDropTargeted != next {
+                            store.ui.isStageFileDropTargeted = next
+                        }
+                    }
+                )
+            ) { providers in
+                guard !compactMode else { return false }
+                return handleStageFileDrop(providers: providers)
+            }
+
+            // Compact mode (Subagent / Peer panes): dock Failover + Pending Decisions + Live Stall
+            // cleanly beneath the viewport (collapses to 0pt whenever inactive).
+            if compactMode, let scope = effectiveScope {
+                OrbitMacStageCompactDecisionFooter(
+                    store: store,
+                    preferences: preferences,
+                    stageStore: stageStore,
+                    scope: scope
+                )
+            }
+        }
+        .overlay {
+            if !compactMode {
+                OrbitMacRewindSheetPresenter(
+                    store: store,
+                    rewindState: rewindState
+                )
+            }
+        }
+        .task(id: deepLinkJumpTaskId) {
+            await handlePendingJumpIfNeeded()
+        }
+        .onDisappear {
+            clearHighlightTask?.cancel()
+            if !compactMode && store.ui.isStageFileDropTargeted {
+                store.ui.isStageFileDropTargeted = false
+            }
+        }
+    }
+
+    private var deepLinkJumpTaskId: String {
+        guard !compactMode,
+              let target = store.ui.pendingJumpTarget,
+              let scope = effectiveScope,
+              target.hostId == scope.hostId,
+              target.agentId == scope.agentId else {
+            return ""
+        }
+        return "\(target.hostId)::\(target.agentId)::\(target.targetSeq)::\(target.nonce)"
+    }
+
+    private func handlePendingJumpIfNeeded() async {
+        guard !compactMode,
+              let target = store.ui.pendingJumpTarget,
+              let scope = effectiveScope,
+              target.hostId == scope.hostId,
+              target.agentId == scope.agentId,
+              let stageStore else {
+            return
+        }
+        var didPaginate = false
+        if Self.resolveExactTurnKey(forSeq: target.targetSeq, in: stageStore.turns) == nil,
+           let core = store.session?.core {
+            isPaginatingJump = true
+            defer { isPaginatingJump = false }
+            didPaginate = await stageStore.paginateUntilSeqLoaded(
+                targetSeq: target.targetSeq,
+                maxPages: 30,
+                core: core
+            )
+            guard !Task.isCancelled else { return }
+        }
+
+        if didPaginate {
+            // Allow SwiftUI one layout frame to report newly prepended turn anchors.
+            do {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+        }
+
+        if let matchKey = Self.resolveTurnKey(forSeq: target.targetSeq, in: stageStore.turns) {
+            controller.requestScrollToTurn(matchKey, highlight: target.highlight)
+        }
+        store.ui.clearPendingJump(matching: target.nonce)
+    }
+
+    private static func openInlineArtifact(
+        _ directive: OrbitParsedInlineArtifactDirective,
+        in store: OrbitMacAppStore
+    ) {
+        if let uri = directive.resourceUri?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !uri.isEmpty,
+           OrbitMacAppStore.isAllowedDirectRemoteMediaURL(uri) != nil {
+            store.openStageLink(uri)
+            return
+        }
+        store.openInspectorTab(
+            .artifacts,
+            title: directive.title ?? OrbitL10n.tr("Artifacts"),
+            targetId: directive.id ?? directive.resourceUri
+        )
+    }
+
+    private func handleStageFileDrop(providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty else { return false }
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        let imageOnlyProviders = providers.filter {
+            !$0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+                && $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        }
+        guard !fileProviders.isEmpty || !imageOnlyProviders.isEmpty else { return false }
+
+        Task { @MainActor in
+            var droppedURLs: [URL] = []
+            for provider in fileProviders {
+                if let url = await Self.loadDroppedFileURL(from: provider) {
+                    droppedURLs.append(url)
+                }
+            }
+            if !droppedURLs.isEmpty {
+                store.stageDroppedFilesSmart(droppedURLs)
+            }
+
+            for (idx, provider) in imageOnlyProviders.enumerated() {
+                if let pngData = await Self.loadDroppedImagePngData(from: provider) {
+                    let filename = imageOnlyProviders.count == 1
+                        ? "dropped-image.png"
+                        : "dropped-image-\(idx + 1).png"
+                    store.stageClipboardImageAttachment(pngData: pngData, filename: filename)
+                }
+            }
+            store.ui.isStageFileDropTargeted = false
+        }
+        return true
+    }
+
+    private static func loadDroppedFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else if let data = item as? Data,
+                          let raw = String(data: data, encoding: .utf8),
+                          let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    continuation.resume(returning: url)
+                } else if let str = item as? String,
+                          let url = URL(string: str.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private static func loadDroppedImagePngData(from provider: NSItemProvider) async -> Data? {
+        await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                guard let data,
+                      let image = NSImage(data: data),
+                      let tiff = image.tiffRepresentation,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let png = rep.representation(using: .png, properties: [:]) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: png)
+            }
+        }
+    }
+
+    private static func turnNeedsLiveSubagents(_ turn: FfiStageTurn) -> Bool {
+        for seg in OrbitMacStageLogic.resolvedSegments(for: turn) {
+            if case let .stepGroup(_, _, items, _, _, _, _, _, _, _, _, _) = seg {
+                for item in items {
+                    if case let .toolCall(_, _, _, _, _, .generic(toolName, argumentsJson), _, _, _) = item {
+                        if OrbitStageParityLogic.parseWaitAgentsToolCall(
+                            toolName: toolName,
+                            argumentsJson: argumentsJson
+                        ) != nil || OrbitStageParityLogic.classifyGenericSubagentTool(toolName) == .message {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func seqSpan(of turn: FfiStageTurn) -> (minSeq: UInt64, maxSeq: UInt64, allSeqs: Set<UInt64>) {
+        var seqs: Set<UInt64> = []
+        if turn.anchorSeq > 0 { seqs.insert(turn.anchorSeq) }
+        if let forkSeq = turn.forkUpToSeq, forkSeq > 0 { seqs.insert(forkSeq) }
+
+        func absorb(_ item: FfiTimelineItem) {
+            switch item {
+            case let .userPrompt(seq, _, _, _, _, _, _, _, _),
+                 let .assistantThinking(seq, _, _, _, _),
+                 let .assistantMessage(seq, _, _, _, _, _),
+                 let .toolCall(seq, _, _, _, _, _, _, _, _),
+                 let .permissionRequest(seq, _, _, _, _, _, _, _, _, _, _),
+                 let .questionRequest(seq, _, _, _, _),
+                 let .notice(seq, _, _, _, _),
+                 let .agentMessage(seq, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
+                if seq > 0 { seqs.insert(seq) }
+            }
+        }
+
+        if let prompt = turn.userPrompt { absorb(prompt) }
+        if let agentMsg = turn.agentMessage { absorb(agentMsg) }
+        for seg in OrbitMacStageLogic.resolvedSegments(for: turn) {
+            switch seg {
+            case let .assistantMessage(_, item),
+                 let .notice(_, item),
+                 let .agentMessage(_, item):
+                absorb(item)
+            case let .stepGroup(_, firstSeq, items, _, _, _, _, _, _, _, _, _):
+                if firstSeq > 0 { seqs.insert(firstSeq) }
+                for item in items { absorb(item) }
+            case .compaction, .wakeup:
+                break
+            }
+        }
+
+        let minSeq = seqs.min() ?? turn.anchorSeq
+        let maxSeq = seqs.max() ?? turn.anchorSeq
+        return (minSeq, maxSeq, seqs)
+    }
+
+    /// Returns the turn key ONLY when `targetSeq` strictly falls within a loaded turn's sequence span.
+    static func resolveExactTurnKey(forSeq targetSeq: UInt64, in turns: [FfiStageTurn]) -> String? {
+        guard targetSeq > 0, !turns.isEmpty else { return nil }
+        for turn in turns {
+            if turn.anchorSeq == targetSeq {
+                return turn.key
+            }
+            let span = seqSpan(of: turn)
+            if span.allSeqs.contains(targetSeq) || (span.minSeq > 0 && targetSeq >= span.minSeq && targetSeq <= span.maxSeq) {
+                return turn.key
+            }
+        }
+        return nil
+    }
+
+    /// Resolves the best loaded turn key for `targetSeq`, falling back to the closest preceding turn.
+    static func resolveTurnKey(forSeq targetSeq: UInt64, in turns: [FfiStageTurn]) -> String? {
+        guard !turns.isEmpty else { return nil }
+        if let exact = resolveExactTurnKey(forSeq: targetSeq, in: turns) {
+            return exact
+        }
+        var bestKey: String? = nil
+        var bestAnchor: UInt64 = 0
+        for turn in turns where turn.anchorSeq > 0 && turn.anchorSeq <= targetSeq {
+            if turn.anchorSeq >= bestAnchor {
+                bestAnchor = turn.anchorSeq
+                bestKey = turn.key
+            }
+        }
+        return bestKey ?? turns.first?.key
+    }
+
+    private func scheduleHighlightFadeIfNeeded(for turnKey: String) {
+        guard !controller.isFindOpen else { return }
+        clearHighlightTask?.cancel()
+        clearHighlightTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            if !Task.isCancelled && controller.highlightedTurnKey == turnKey && !controller.isFindOpen {
+                controller.highlightedTurnKey = nil
+            }
+        }
+    }
+}
+
+// MARK: - Isolated Stage Subviews & Overlays (Decouple Root Turn List from Volatile State)
+
+private struct OrbitMacStageBottomSpacer: View {
+    @Bindable var controller: OrbitMacStageConversationController
+    let compactMode: Bool
+
+    var body: some View {
+        let bottomInset: CGFloat = compactMode ? 24 : max(124, controller.bottomDockInset + 16)
+        Color.clear
+            .frame(height: bottomInset)
+    }
+}
+
+private struct OrbitMacStageForkedFromContainer: View {
+    @Bindable var store: OrbitMacAppStore
+    let hostId: String
+    let sourceId: String
+
+    var body: some View {
+        let parentAgent = store.fleet.hostDetailsById[hostId]?.agents.first(where: { $0.agentId == sourceId })
+        let title = parentAgent?.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? (parentAgent?.title ?? sourceId)
+            : (sourceId.count > 14 ? String(sourceId.prefix(12)) + "…" : sourceId)
+        let canJump = parentAgent != nil && parentAgent?.archivedAtRfc3339 == nil
+        OrbitMacForkedFromBanner(
+            parentTitle: title,
+            canJump: canJump,
+            onJump: { store.selectSession(hostId: hostId, agentId: sourceId) }
+        )
+    }
+}
+
+/// Scoped wrapper that isolates `store.fleet` subagent observation strictly to turns containing
+/// `wait_agents` or peer-message tool calls so Main Stage root `body` never invalidates on fleet ticks.
+private struct OrbitMacStageSubagentAwareTurnCard: View {
+    @Bindable var store: OrbitMacAppStore
+    let scope: OrbitSessionScopeKey
+    let stageStore: OrbitStageStore?
+    let turn: FfiStageTurn
+    let cwd: String
+    let density: OrbitPlatformDensity
+    let isTurnActive: Bool
+    let isLastTurn: Bool
+    let isHighlighted: Bool
+    let canForkWorktree: Bool
+    let highlightQuery: String
+    let router: OrbitMacStageActionRouter
+    let agentId: String
+    let stepDisplayMode: OrbitMacWindowPreferences.StepDisplayMode
+    let isPersonalAgent: Bool
+    let hasParentAgent: Bool
+    let hasPlanSteps: Bool
+    let isWaitingOnlyOnBackgroundTasks: Bool
+    let foregroundPhase: FfiForegroundTurnPhase?
+    let onAskSideQuestion: ((String) -> Void)?
+    let onResolvePermissionCheckpoint: ((String, String, String, String) async -> Bool)?
+
+    var body: some View {
+        let insights = stageStore?.insights
+        let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
+        let liveSubagents = OrbitMacStageOverviewLogic.collectSubagents(
+            hostId: scope.hostId,
+            parentAgentId: scope.agentId,
+            hostDetailsById: store.fleet.hostDetailsById,
+            hostsById: hostsById,
+            insightsSubagents: insights?.subagents ?? [],
+            archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
+            backgroundTasks: insights?.backgroundTasks ?? []
+        )
+        OrbitMacStageTurnCardView(
+            turn: turn,
+            cwd: cwd,
+            density: density,
+            isTurnActive: isTurnActive,
+            isLastTurn: isLastTurn,
+            isHighlighted: isHighlighted,
+            canForkWorktree: canForkWorktree,
+            highlightQuery: highlightQuery,
+            router: router,
+            agentId: agentId,
+            stepDisplayMode: stepDisplayMode,
+            isPersonalAgent: isPersonalAgent,
+            hasParentAgent: hasParentAgent,
+            hasPlanSteps: hasPlanSteps,
+            isWaitingOnlyOnBackgroundTasks: isWaitingOnlyOnBackgroundTasks,
+            foregroundPhase: foregroundPhase,
+            liveSubagents: liveSubagents,
+            onAskSideQuestion: onAskSideQuestion,
+            onResolvePermissionCheckpoint: onResolvePermissionCheckpoint
+        )
+        .equatable()
+    }
+}
+
+private struct OrbitMacStageActivityWaveContainer: View {
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var preferences: OrbitMacWindowPreferences
+    let scope: OrbitSessionScopeKey
+    @Bindable var stageStore: OrbitStageStore
+    let isForegroundRunning: Bool
+
+    var body: some View {
+        let hostDetail = store.fleet.hostDetailsById[scope.hostId]
+        let insights = stageStore.insights
+        let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
+        let subagents = OrbitMacStageOverviewLogic.collectSubagents(
+            hostId: scope.hostId,
+            parentAgentId: scope.agentId,
+            hostDetailsById: store.fleet.hostDetailsById,
+            hostsById: hostsById,
+            insightsSubagents: insights?.subagents ?? [],
+            archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
+            backgroundTasks: insights?.backgroundTasks ?? []
+        )
+        let armedTimers = OrbitMacStageOverviewLogic.armedTimers(for: scope.agentId, in: hostDetail)
+        let activeGoal = OrbitMacStageOverviewLogic.activeGoal(for: scope.agentId, in: hostDetail)
+
+        if let wave = OrbitMacStageOverviewLogic.resolveActivityWave(
+            isForegroundRunning: isForegroundRunning,
+            subagents: subagents,
+            backgroundTasks: insights?.backgroundTasks ?? [],
+            armedTimers: armedTimers,
+            activeGoal: activeGoal
+        ) {
+            OrbitMacStageOverviewActivityWaveView(model: wave) { section in
+                store.ui.openOverviewSectionRequest = section
+                store.toggleOverviewPanel(preferences: preferences, openOverride: true)
+            }
+        }
+    }
+}
+
+private struct OrbitMacStageTopPaginationOverlay: View {
+    @Bindable var stageStore: OrbitStageStore
+    @Bindable var controller: OrbitMacStageConversationController
+    let isPaginatingJump: Bool
+    let compactMode: Bool
+
+    var body: some View {
+        if stageStore.isLoadingOlderTurns || isPaginatingJump {
+            let trailingReserve = compactMode ? 0.0 : controller.overviewReserveWidth
+            let label = isPaginatingJump
+                ? OrbitL10n.tr("Jumping to earlier turn…")
+                : OrbitL10n.tr("Loading earlier turns…")
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .orbitLiquidGlassSurface(cornerRadius: 14)
+            .padding(.top, 10)
+            .padding(.trailing, trailingReserve)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+/// 24pt non-hit-testing bottom scroll fade mask so scrolling turns soften cleanly behind the floating Composer.
+private struct OrbitMacStageBottomFadeMaskOverlay: View {
+    @Bindable var controller: OrbitMacStageConversationController
+
+    var body: some View {
+        if !controller.isNearBottom {
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                LinearGradient(
+                    colors: [
+                        Color(nsColor: .textBackgroundColor).opacity(0),
+                        Color(nsColor: .textBackgroundColor),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 24)
+                .padding(.bottom, max(64, controller.bottomDockInset - 20))
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Dedicated empty state when the user rewound a conversation all the way back to turn zero.
+private struct OrbitMacStageRewoundEmptyOverlay: View {
+    @Bindable var store: OrbitMacAppStore
+    let scopeKey: String
+    let cwd: String
+    let trailingReserve: CGFloat
+
+    var body: some View {
+        if store.ui.rewoundToZeroScopes.contains(scopeKey) {
+            ZStack {
+                Color(nsColor: .textBackgroundColor)
+                    .ignoresSafeArea()
+                VStack(spacing: 10) {
+                    Image(systemName: "arrow.uturn.backward.circle")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    Text(OrbitL10n.tr("Conversation rewound to beginning — edit prompt below to continue"))
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 440)
+                    if !cwd.isEmpty {
+                        Text(OrbitPathLogic.shortPath(cwd))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                            .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
+                    }
+                }
+                .padding(24)
+                .padding(.bottom, 64)
+                .padding(.trailing, trailingReserve)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+/// 5-second slow-hydration retry banner when initial Stage load takes longer than expected.
+private struct OrbitMacStageSlowHydrationOverlay: View {
+    @Bindable var store: OrbitMacAppStore
+    let stageStore: OrbitStageStore?
+    let scopeKey: String
+    let latestKnownSeq: UInt64
+    let hasTurns: Bool
+    let trailingReserve: CGFloat
+
+    @State private var showRetryBanner: Bool = false
+    @State private var isRetrying: Bool = false
+
+    private var isHydrating: Bool {
+        !store.isDraftNewSession
+            && (stageStore?.isHydrating == true || (latestKnownSeq > 0 && !hasTurns))
+    }
+
+    var body: some View {
+        Group {
+            if showRetryBanner && isHydrating {
+                HStack(spacing: 10) {
+                    Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color(nsColor: .systemOrange))
+                    Text(OrbitL10n.tr("Still loading conversation history…"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color(nsColor: .labelColor))
+                    Button {
+                        retryHydration()
+                    } label: {
+                        if isRetrying {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Text(OrbitL10n.tr("Retry"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isRetrying)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .orbitLiquidGlassSurface(cornerRadius: 14)
+                .padding(.top, 14)
+                .padding(.trailing, trailingReserve)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .task(id: "\(scopeKey)::\(isHydrating)") {
+            showRetryBanner = false
+            guard isHydrating else { return }
+            do {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, isHydrating else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                showRetryBanner = true
+            }
+        }
+    }
+
+    private func retryHydration() {
+        guard !isRetrying, let core = store.session?.core, let stageStore else { return }
+        isRetrying = true
+        Task { @MainActor in
+            await stageStore.refreshDelta(core: core, forceFull: true)
+            isRetrying = false
+        }
+    }
+}
+
+/// Crisp macOS 26 Liquid Glass stage-wide file drag-and-drop drop ring.
+private struct OrbitMacStageFileDropOverlay: View {
+    @Bindable var store: OrbitMacAppStore
+    let trailingReserve: CGFloat
+
+    var body: some View {
+        if store.ui.isStageFileDropTargeted {
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.06))
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(
+                        Color.accentColor.opacity(0.65),
+                        style: StrokeStyle(lineWidth: 2, dash: [7, 5])
+                    )
+
+                VStack(spacing: 8) {
+                    Image(systemName: "paperclip.circle.fill")
+                        .font(.system(size: 28, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                    Text(OrbitL10n.tr("Drop files to attach to prompt"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: .labelColor))
+                    Text(OrbitL10n.tr("Files, images, PDFs & audio"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 16)
+                .orbitLiquidGlassSurface(cornerRadius: 18)
+            }
+            .padding(.top, 16)
+            .padding(.leading, 16)
+            .padding(.trailing, 16 + trailingReserve)
+            .padding(.bottom, 16)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+}
+
+/// Isolated Live Stall Detection Banner running a 1s periodic clock ONLY while the foreground turn runs.
+private struct OrbitMacStageLiveStallBanner: View {
+    @Bindable var store: OrbitMacAppStore
+    let stageStore: OrbitStageStore?
+    let scope: OrbitSessionScopeKey
+
+    @State private var isInterrupting: Bool = false
+
+    private var agentCard: FfiAgentCard? {
+        stageStore?.agentCard
+    }
+
+    private var isForegroundRunning: Bool {
+        agentCard?.isForegroundRunning ?? false
+    }
+
+    private static func phaseLabel(for phase: FfiForegroundTurnPhase?) -> String {
+        switch phase {
+        case .thinking: return "thinking"
+        case .working: return "working"
+        case .responding: return "responding"
+        case .compacting: return "compacting"
+        case nil: return "running"
+        }
+    }
+
+    var body: some View {
+        if isForegroundRunning {
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
+                let lastTurn = stageStore?.turns.last
+                let startedAtMs = lastTurn?.startedAtMs ?? agentCard?.foregroundStartedAtMs ?? nowMs
+                let lastActivityMs = lastTurn?.latestActivityMs ?? agentCard?.foregroundStartedAtMs
+                let lastVisibleProgressMs = lastTurn?.latestVisibleProgressMs ?? lastTurn?.latestActivityMs
+                let queuedCount = agentCard?.queuedPrompts.count ?? 0
+                let stall = OrbitStageParityLogic.computeLiveStallState(
+                    nowMs: nowMs,
+                    startedAtMs: startedAtMs,
+                    lastActivityMs: lastActivityMs,
+                    lastVisibleProgressMs: lastVisibleProgressMs,
+                    isNetworkOffline: store.ui.isNetworkOffline,
+                    stallLabel: Self.phaseLabel(for: agentCard?.foregroundPhase),
+                    queuedNotificationCount: queuedCount
+                )
+
+                if stall.isSilentStall || stall.isThinkingStall || stall.showInterruptContinue {
+                    stallBannerView(stall: stall)
+                }
+            }
+        }
+    }
+
+    private func stallBannerView(stall: OrbitLiveStallState) -> some View {
+        let headline: String = {
+            if stall.isThinkingStall {
+                return OrbitL10n.tr("Extended thinking — no visible output yet")
+            }
+            if stall.showInterruptContinue && !stall.isSilentStall {
+                return OrbitL10n.tr("Queued message waiting for turn progress")
+            }
+            return OrbitL10n.tr("Response is taking longer than usual")
+        }()
+        let elapsedText = OrbitMacStageLogic.formatCompactDuration(ms: stall.elapsedMs)
+
+        return HStack(spacing: 10) {
+            Image(systemName: "hourglass")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color(nsColor: .systemOrange))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(headline)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .lineLimit(1)
+                Text(OrbitL10n.fmt("Running for %@", elapsedText))
+                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                triggerInterruptAndContinue()
+            } label: {
+                if isInterrupting {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Text(OrbitL10n.tr("Interrupt & Continue"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color(nsColor: .systemOrange))
+            .controlSize(.small)
+            .disabled(isInterrupting)
+
+            Button(OrbitL10n.tr("Stop")) {
+                stopScopedAgent()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isInterrupting)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .orbitLiquidGlassSurface(cornerRadius: 14)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color(nsColor: .systemOrange).opacity(0.45), lineWidth: 0.75)
+        )
+    }
+
+    private func triggerInterruptAndContinue() {
+        guard !isInterrupting else { return }
+        isInterrupting = true
+        Task { @MainActor in
+            await store.interruptAgentAndContinue(
+                hostId: scope.hostId,
+                agentId: scope.agentId,
+                followUpPrompt: nil
+            )
+            isInterrupting = false
+        }
+    }
+
+    private func stopScopedAgent() {
+        if store.activeScope == scope {
+            store.stopActiveAgent()
+            return
+        }
+        guard let core = store.session?.core else { return }
+        let hostId = scope.hostId
+        let agentId = scope.agentId
+        Task { @MainActor in
+            await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+                core.interruptAgent(hostId: hostId, agentId: agentId)
+            }
+        }
+    }
+}
+
+/// Main Stage bottom floating status overlay above the Composer dock (Live Stall Banner + Failover Dock
+/// + optional standalone Pending Decisions Deck when not hosted by `OrbitStageContainerViewController`).
+private struct OrbitMacStageFloatingDockOverlay: View {
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var preferences: OrbitMacWindowPreferences
+    @Bindable var controller: OrbitMacStageConversationController
+    let stageStore: OrbitStageStore?
+    let scope: OrbitSessionScopeKey
+    let maxColumnWidth: CGFloat
+    let horizontalInset: CGFloat
+    let trailingReserve: CGFloat
+    let includePendingDecisions: Bool
+
+    var body: some View {
+        OrbitLiquidGlassGroup(spacing: 8) {
+            VStack(spacing: 8) {
+                OrbitMacStageLiveStallBanner(
+                    store: store,
+                    stageStore: stageStore,
+                    scope: scope
+                )
+
+                OrbitMacStageFailoverDock(
+                    store: store,
+                    preferences: preferences,
+                    hostId: scope.hostId,
+                    agentId: scope.agentId
+                )
+
+                if includePendingDecisions, let stageStore {
+                    OrbitMacStagePendingDecisionsDeck(
+                        store: store,
+                        preferences: preferences,
+                        stageStore: stageStore,
+                        hostId: scope.hostId,
+                        agentId: scope.agentId
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: maxColumnWidth)
+        .padding(.leading, horizontalInset)
+        .padding(.trailing, horizontalInset + trailingReserve)
+        .padding(.bottom, max(96, controller.bottomDockInset + 8))
+    }
+}
+
+/// Subagent / Peer compact viewport footer mounting Live Stall + Failover + Pending Decisions (incl. Editable Plan Approval).
+/// Each child collapses to `EmptyView` when inactive so the footer occupies 0pt whenever no card is active.
+private struct OrbitMacStageCompactDecisionFooter: View {
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var preferences: OrbitMacWindowPreferences
+    let stageStore: OrbitStageStore?
+    let scope: OrbitSessionScopeKey
+
+    var body: some View {
+        OrbitLiquidGlassGroup(spacing: 8) {
+            VStack(spacing: 6) {
+                OrbitMacStageLiveStallBanner(
+                    store: store,
+                    stageStore: stageStore,
+                    scope: scope
+                )
+
+                OrbitMacStageFailoverDock(
+                    store: store,
+                    preferences: preferences,
+                    hostId: scope.hostId,
+                    agentId: scope.agentId
+                )
+
+                if let stageStore {
+                    OrbitMacStagePendingDecisionsDeck(
+                        store: store,
+                        preferences: preferences,
+                        stageStore: stageStore,
+                        hostId: scope.hostId,
+                        agentId: scope.agentId
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+    }
+}
+
+private struct OrbitStageCombinedFindMatch: Equatable, Identifiable {
+    let id: String
+    let turnKey: String?
+    let seq: UInt64
+    let occurrenceInTurn: Int
+    let isLoaded: Bool
+    let snippet: String
+}
+
+private struct OrbitMacStageFindOverlay: View {
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var controller: OrbitMacStageConversationController
+    let stageStore: OrbitStageStore?
+    let scope: OrbitSessionScopeKey?
+
+    @State private var loadedMatches: [OrbitStageCombinedFindMatch] = []
+    @State private var unloadedMatches: [OrbitStageCombinedFindMatch] = []
+    @State private var isSearchingRemote: Bool = false
+    @State private var isPaginatingToMatch: Bool = false
+    /// User-typed query debounce (`autoScroll: true`, 80ms) — never cancelled by streaming updates.
+    @State private var queryDebounceTask: Task<Void, Never>? = nil
+    /// Trailing throttle for 30Hz streaming updates (`autoScroll: false`, 250ms) — never starves!
+    @State private var streamingRecomputeTask: Task<Void, Never>? = nil
+    /// Debounced local + remote FTS5 history search task.
+    @State private var remoteSearchTask: Task<Void, Never>? = nil
+    /// Pagination jump task for stepping onto an unloaded earlier-history match.
+    @State private var paginateJumpTask: Task<Void, Never>? = nil
+
+    private var combinedMatches: [OrbitStageCombinedFindMatch] {
+        loadedMatches + unloadedMatches
+    }
+
+    var body: some View {
+        if controller.isFindOpen {
+            HStack {
+                Spacer()
+                OrbitMacStageFindBar(
+                    query: $controller.findQuery,
+                    focusNonce: controller.findFocusNonce,
+                    activeIndex: controller.activeFindMatchIndex,
+                    totalMatches: combinedMatches.count,
+                    unloadedCount: unloadedMatches.count,
+                    isSearchingRemote: isSearchingRemote,
+                    isPaginatingToMatch: isPaginatingToMatch,
+                    onStep: { delta in
+                        stepFindMatch(delta: delta)
+                    },
+                    onClose: {
+                        cancelAllFindTasks()
+                        loadedMatches = []
+                        unloadedMatches = []
+                        isSearchingRemote = false
+                        isPaginatingToMatch = false
+                        controller.closeFindBar()
+                    }
+                )
+            }
+            .padding(.top, 10)
+            .padding(.trailing, 16 + controller.overviewReserveWidth)
+            .onChange(of: controller.findQuery) { _, nextQuery in
+                scheduleQueryDebounce(query: nextQuery, autoScroll: true, delayNs: 80_000_000)
+            }
+            .onChange(of: stageStore?.scope) { _, _ in
+                cancelAllFindTasks()
+                loadedMatches = []
+                unloadedMatches = []
+                isSearchingRemote = false
+                isPaginatingToMatch = false
+                controller.activeFindMatchIndex = 0
+                if !controller.findQuery.isEmpty {
+                    scheduleQueryDebounce(query: controller.findQuery, autoScroll: false, delayNs: 60_000_000)
+                }
+            }
+            .onChange(of: stageStore?.turns.count ?? 0) { _, _ in
+                if !controller.findQuery.isEmpty && !isPaginatingToMatch {
+                    scheduleStreamingRecompute(delayNs: 120_000_000)
+                }
+            }
+            .onChange(of: stageStore?.revision ?? 0) { _, _ in
+                if !controller.findQuery.isEmpty && !isPaginatingToMatch {
+                    scheduleStreamingRecompute(delayNs: 250_000_000)
+                }
+            }
+            .onDisappear {
+                cancelAllFindTasks()
+            }
+        }
+    }
+
+    private func cancelAllFindTasks() {
+        queryDebounceTask?.cancel()
+        queryDebounceTask = nil
+        streamingRecomputeTask?.cancel()
+        streamingRecomputeTask = nil
+        remoteSearchTask?.cancel()
+        remoteSearchTask = nil
+        paginateJumpTask?.cancel()
+        paginateJumpTask = nil
+    }
+
+    private func applyMatchesSynchronously(query: String, autoScroll: Bool, triggerRemote: Bool) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            remoteSearchTask?.cancel()
+            remoteSearchTask = nil
+            loadedMatches = []
+            unloadedMatches = []
+            isSearchingRemote = false
+            controller.effectiveHighlightQuery = ""
+            controller.activeFindMatchIndex = 0
+            controller.highlightedTurnKey = nil
+            return
+        }
+
+        let currentCombined = combinedMatches
+        let previousMatchId: String? = currentCombined.indices.contains(controller.activeFindMatchIndex)
+            ? currentCombined[controller.activeFindMatchIndex].id
+            : nil
+        let previousTurnKey: String? = currentCombined.indices.contains(controller.activeFindMatchIndex)
+            ? currentCombined[controller.activeFindMatchIndex].turnKey
+            : nil
+
+        let turns = stageStore?.turns ?? []
+        let nextLoaded = Self.buildLoadedOccurrenceMatches(query: trimmed, in: turns)
+        loadedMatches = nextLoaded
+        // Prune any previously fetched remote hits that are now loaded in `turns`.
+        if !unloadedMatches.isEmpty {
+            let oldestSeq = stageStore?.oldestLoadedSeq ?? 0
+            let hasOlder = stageStore?.effectiveHasOlderHistory ?? false
+            unloadedMatches = hasOlder
+                ? unloadedMatches.filter { hit in
+                    (oldestSeq == 0 || hit.seq < oldestSeq)
+                        && OrbitMacStageConversationView.resolveExactTurnKey(forSeq: hit.seq, in: turns) == nil
+                }
+                : []
+        }
+
+        controller.effectiveHighlightQuery = query
+        let nextCombined = loadedMatches + unloadedMatches
+
+        if autoScroll {
+            controller.activeFindMatchIndex = 0
+            if let first = nextCombined.first, let turnKey = first.turnKey {
+                controller.requestScrollToTurn(turnKey, highlight: true)
+            } else {
+                controller.highlightedTurnKey = nil
+            }
+        } else {
+            if let previousMatchId,
+               let preservedIdx = nextCombined.firstIndex(where: { $0.id == previousMatchId }) {
+                controller.activeFindMatchIndex = preservedIdx
+            } else if let previousTurnKey,
+                      let preservedIdx = nextCombined.firstIndex(where: { $0.turnKey == previousTurnKey }) {
+                controller.activeFindMatchIndex = preservedIdx
+            } else if !nextCombined.isEmpty {
+                controller.activeFindMatchIndex = min(controller.activeFindMatchIndex, nextCombined.count - 1)
+            } else {
+                controller.activeFindMatchIndex = 0
+                controller.highlightedTurnKey = nil
+            }
+        }
+
+        if triggerRemote {
+            scheduleRemoteHistorySearch(query: trimmed)
+        }
+    }
+
+    private func scheduleRemoteHistorySearch(query: String) {
+        remoteSearchTask?.cancel()
+        remoteSearchTask = nil
+        guard let scope,
+              let stageStore,
+              stageStore.effectiveHasOlderHistory else {
+            unloadedMatches = []
+            isSearchingRemote = false
+            return
+        }
+
+        isSearchingRemote = true
+        let expectedScope = scope
+        remoteSearchTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 140_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, controller.isFindOpen else {
+                isSearchingRemote = false
+                return
+            }
+
+            let hits = await store.searchMessagesCombined(
+                query: query,
+                hostId: expectedScope.hostId,
+                agentId: expectedScope.agentId,
+                limit: 60
+            )
+            guard !Task.isCancelled,
+                  controller.isFindOpen,
+                  controller.findQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query else {
+                isSearchingRemote = false
+                return
+            }
+
+            let turns = self.stageStore?.turns ?? []
+            let oldestSeq = self.stageStore?.oldestLoadedSeq ?? 0
+            let hasOlder = self.stageStore?.effectiveHasOlderHistory ?? false
+
+            var seenSeqs = Set<UInt64>()
+            var earlier: [OrbitStageCombinedFindMatch] = []
+            if hasOlder {
+                for hit in hits where hit.hostId == expectedScope.hostId && hit.agentId == expectedScope.agentId {
+                    guard hit.seq > 0 else { continue }
+                    guard oldestSeq == 0 || hit.seq < oldestSeq else { continue }
+                    guard OrbitMacStageConversationView.resolveExactTurnKey(forSeq: hit.seq, in: turns) == nil else {
+                        continue
+                    }
+                    guard seenSeqs.insert(hit.seq).inserted else { continue }
+                    earlier.append(
+                        OrbitStageCombinedFindMatch(
+                            id: "remote:\(hit.seq)",
+                            turnKey: nil,
+                            seq: hit.seq,
+                            occurrenceInTurn: 0,
+                            isLoaded: false,
+                            snippet: hit.snippet
+                        )
+                    )
+                }
+            }
+            // Order unloaded hits newest-first so stepping past loaded matches walks smoothly backward.
+            earlier.sort { $0.seq > $1.seq }
+            unloadedMatches = earlier
+            isSearchingRemote = false
+
+            let total = loadedMatches.count + unloadedMatches.count
+            if total == 0 {
+                controller.activeFindMatchIndex = 0
+            } else if controller.activeFindMatchIndex >= total {
+                controller.activeFindMatchIndex = total - 1
+            }
+        }
+    }
+
+    private func scheduleQueryDebounce(query: String, autoScroll: Bool, delayNs: UInt64) {
+        queryDebounceTask?.cancel()
+        queryDebounceTask = nil
+        streamingRecomputeTask?.cancel()
+        streamingRecomputeTask = nil
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            applyMatchesSynchronously(query: query, autoScroll: autoScroll, triggerRemote: false)
+            return
+        }
+        queryDebounceTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: delayNs)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, controller.isFindOpen else { return }
+            queryDebounceTask = nil
+            applyMatchesSynchronously(query: query, autoScroll: autoScroll, triggerRemote: true)
+        }
+    }
+
+    /// Trailing throttle for streaming updates: never cancels an in-flight `queryDebounceTask`
+    /// (`autoScroll: true`) and never resets its own timer when tokens stream at 30Hz.
+    private func scheduleStreamingRecompute(delayNs: UInt64) {
+        guard queryDebounceTask == nil, streamingRecomputeTask == nil else { return }
+        streamingRecomputeTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: delayNs)
+            } catch {
+                return
+            }
+            streamingRecomputeTask = nil
+            guard !Task.isCancelled, controller.isFindOpen, queryDebounceTask == nil else { return }
+            applyMatchesSynchronously(query: controller.findQuery, autoScroll: false, triggerRemote: false)
+        }
+    }
+
+    private func stepFindMatch(delta: Int) {
+        let isFreshQuery = controller.effectiveHighlightQuery != controller.findQuery
+        if isFreshQuery {
+            queryDebounceTask?.cancel()
+            queryDebounceTask = nil
+            streamingRecomputeTask?.cancel()
+            streamingRecomputeTask = nil
+            applyMatchesSynchronously(query: controller.findQuery, autoScroll: false, triggerRemote: true)
+        }
+        let matches = combinedMatches
+        guard !matches.isEmpty else { return }
+        let count = matches.count
+        let next = isFreshQuery
+            ? (delta >= 0 ? 0 : count - 1)
+            : (controller.activeFindMatchIndex + delta + count) % count
+        controller.activeFindMatchIndex = next
+        let chosen = matches[next]
+
+        if let turnKey = chosen.turnKey, chosen.isLoaded {
+            controller.requestScrollToTurn(turnKey, highlight: true)
+            return
+        }
+
+        // Unloaded earlier-history hit: auto-paginate seamlessly to its sequence and focus it!
+        paginateToUnloadedMatch(chosen)
+    }
+
+    private func paginateToUnloadedMatch(_ match: OrbitStageCombinedFindMatch) {
+        paginateJumpTask?.cancel()
+        guard let stageStore, let core = store.session?.core else { return }
+        let targetSeq = match.seq
+        let activeQuery = controller.findQuery
+
+        isPaginatingToMatch = true
+        paginateJumpTask = Task { @MainActor in
+            defer {
+                isPaginatingToMatch = false
+            }
+            _ = await stageStore.paginateUntilSeqLoaded(
+                targetSeq: targetSeq,
+                maxPages: 30,
+                core: core
+            )
+            guard !Task.isCancelled, controller.isFindOpen else { return }
+
+            // Recompute loaded + unloaded sets now that earlier turns are hydrated.
+            applyMatchesSynchronously(query: activeQuery, autoScroll: false, triggerRemote: false)
+            if let resolvedKey = OrbitMacStageConversationView.resolveTurnKey(
+                forSeq: targetSeq,
+                in: stageStore.turns
+            ) {
+                if let loadedIdx = loadedMatches.firstIndex(where: { $0.turnKey == resolvedKey }) {
+                    controller.activeFindMatchIndex = loadedIdx
+                }
+                do {
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                controller.requestScrollToTurn(resolvedKey, highlight: true)
+            }
+        }
+    }
+
+    /// Scans loaded turns for per-occurrence matches (capped at 25 per turn for 120Hz responsiveness).
+    private static func buildLoadedOccurrenceMatches(
+        query: String,
+        in turns: [FfiStageTurn]
+    ) -> [OrbitStageCombinedFindMatch] {
+        let baseTurnMatches = OrbitMacStageLogic.findMatches(query: query, in: turns)
+        guard !baseTurnMatches.isEmpty else { return [] }
+        let turnsByKey = Dictionary(uniqueKeysWithValues: turns.map { ($0.key, $0) })
+        let needle = query.lowercased()
+        var out: [OrbitStageCombinedFindMatch] = []
+        out.reserveCapacity(baseTurnMatches.count * 2)
+
+        for match in baseTurnMatches {
+            let turn = turnsByKey[match.turnKey]
+            let anchorSeq = turn?.anchorSeq ?? 0
+            let occurrenceCount: Int = {
+                guard let turn else { return 1 }
+                return max(1, countOccurrences(of: needle, in: turn, cap: 25))
+            }()
+            for occ in 0..<occurrenceCount {
+                out.append(
+                    OrbitStageCombinedFindMatch(
+                        id: "loaded:\(match.turnKey):\(occ)",
+                        turnKey: match.turnKey,
+                        seq: anchorSeq,
+                        occurrenceInTurn: occ,
+                        isLoaded: true,
+                        snippet: match.preview
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private static func countOccurrences(of lowerNeedle: String, in turn: FfiStageTurn, cap: Int) -> Int {
+        guard !lowerNeedle.isEmpty else { return 0 }
+        var total = 0
+
+        func scan(_ raw: String?) {
+            guard total < cap, let raw, !raw.isEmpty else { return }
+            let hay = raw.lowercased()
+            var start = hay.startIndex
+            while total < cap, let range = hay.range(of: lowerNeedle, range: start..<hay.endIndex) {
+                total += 1
+                start = range.upperBound
+            }
+        }
+
+        if let prompt = turn.userPrompt {
+            scan(OrbitMacStageLogic.extractPromptPresentation(from: prompt).cleanText)
+        }
+        if let agentMsg = turn.agentMessage {
+            scan(OrbitMacStageLogic.extractPromptPresentation(from: agentMsg).cleanText)
+        }
+        for seg in OrbitMacStageLogic.resolvedSegments(for: turn) {
+            guard total < cap else { break }
+            switch seg {
+            case let .assistantMessage(_, item):
+                if case let .assistantMessage(_, _, text, _, _, _) = item { scan(text) }
+            case let .stepGroup(_, _, items, summary, _, _, _, _, _, _, _, _):
+                scan(summary.label)
+                for item in items {
+                    guard total < cap else { break }
+                    switch item {
+                    case let .assistantThinking(_, _, text, _, _): scan(text)
+                    case let .assistantMessage(_, _, text, _, _, _): scan(text)
+                    case let .toolCall(_, _, _, title, previewBody, detail, _, _, _):
+                        scan(title)
+                        scan(previewBody)
+                        switch detail {
+                        case let .shell(command, _, _, outputPreview):
+                            scan(command)
+                            scan(outputPreview)
+                        case let .fileRead(path, _, _): scan(path)
+                        case let .fileEdit(path, unifiedDiff):
+                            scan(path)
+                            scan(unifiedDiff)
+                        case let .search(q, scope):
+                            scan(q)
+                            scan(scope)
+                        case let .subagent(_, role, promptPreview):
+                            scan(role)
+                            scan(promptPreview)
+                        case let .generic(toolName, argumentsJson):
+                            scan(toolName)
+                            scan(argumentsJson)
+                        }
+                    default:
+                        break
+                    }
+                }
+            case let .notice(_, item):
+                if case let .notice(_, _, message, retry, _) = item {
+                    scan(message)
+                    scan(retry?.summary)
+                    scan(retry?.detail)
+                }
+            case let .agentMessage(_, item):
+                if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, _, cleanText, _, _) = item {
+                    scan(cleanText ?? text)
+                }
+            case let .compaction(_, label):
+                scan(label)
+            case let .wakeup(_, label):
+                scan(label)
+            }
+        }
+        return total
+    }
+}
+
+private struct OrbitMacStageJumpToLatestOverlay: View {
+    @Bindable var controller: OrbitMacStageConversationController
+    let stageStore: OrbitStageStore?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let showButton = (stageStore?.hasTurns == true) && !controller.isNearBottom
+        let isRunning = stageStore?.agentCard?.isForegroundRunning ?? false
+        let shouldPulse = isRunning && !reduceMotion
+
+        VStack {
+            Spacer()
+            if showButton {
+                Button {
+                    controller.requestScrollToBottom()
+                } label: {
+                    jumpToLatestCircleSurface {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: .labelColor))
+                            .symbolEffect(
+                                .pulse.byLayer,
+                                options: .repeating.speed(0.75),
+                                isActive: shouldPulse
+                            )
+                    }
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(isRunning ? OrbitL10n.tr("Running") : "")
+                .help(OrbitL10n.tr("Jump to latest"))
+                .padding(.bottom, max(96, controller.bottomDockInset - 2))
+                .padding(.trailing, controller.overviewReserveWidth)
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: showButton)
+    }
+
+    @ViewBuilder
+    private func jumpToLatestCircleSurface<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content()
+                .frame(width: 30, height: 30)
+                .glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            content()
+                .frame(width: 30, height: 30)
+                .background(
+                    Circle()
+                        .fill(.regularMaterial)
+                        .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2)
+                )
+                .overlay(Circle().strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.5))
+        }
+    }
+}
+
+private struct OrbitMacRewindSheetPresenter: View {
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var rewindState: OrbitStageRewindSheetState
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .sheet(isPresented: Binding(
+                get: { rewindState.request != nil },
+                set: {
+                    if !$0 {
+                        rewindState.request = nil
+                    }
+                }
+            )) {
+                if let req = rewindState.request {
+                    OrbitMacStageRewindSheet(
+                        store: store,
+                        hostId: req.hostId,
+                        agentId: req.agentId,
+                        toBeforeSeq: req.seq,
+                        promptText: req.promptText,
+                        onDismiss: {
+                            rewindState.request = nil
+                        }
+                    )
+                }
+            }
+    }
+}
+
+// MARK: - Zero-Render Turn Frame Registry (Outline Jump Rail & Exact Turn Scrolling)
+
+@MainActor
+private final class OrbitMacStageTurnAnchorRegistry {
+    private(set) var framesByKey: [String: CGRect] = [:]
+
+    func update(turnKey: String, frame: CGRect) {
+        guard frame.height > 0 else { return }
+        framesByKey[turnKey] = frame
+    }
+
+    func frame(for turnKey: String) -> CGRect? {
+        framesByKey[turnKey]
+    }
+
+    func removeAll() {
+        framesByKey.removeAll(keepingCapacity: true)
+    }
+
+    func prune(keeping validKeys: Set<String>) {
+        guard framesByKey.count > validKeys.count + 8 else { return }
+        framesByKey = framesByKey.filter { validKeys.contains($0.key) }
+    }
+}
+
+private struct OrbitMacTurnFrameReporter: View {
+    static let coordinateSpaceName = "orbitStageScrollContent"
+    let turnKey: String
+    let anchorRegistry: OrbitMacStageTurnAnchorRegistry
+
+    var body: some View {
+        GeometryReader { proxy in
+            let rect = proxy.frame(in: .named(Self.coordinateSpaceName))
+            Color.clear
+                .onAppear {
+                    anchorRegistry.update(turnKey: turnKey, frame: rect)
+                }
+                .onChange(of: rect) { _, nextRect in
+                    anchorRegistry.update(turnKey: turnKey, frame: nextRect)
+                }
+        }
+    }
+}
+
+// MARK: - AppKit NSScrollView Observer Probe (Exact Bottom Pinning, Zero-Drift Prepend & Top Pagination)
+
+@MainActor
+private final class OrbitMacScrollProbeView: NSView {
+    var onHierarchyChanged: ((NSView) -> Void)?
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        onHierarchyChanged?(self)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onHierarchyChanged?(self)
+    }
+}
+
+private struct OrbitMacScrollViewObserver: NSViewRepresentable {
+    let scopeKey: String
+    let turnsCount: Int
+    let contentRevision: UInt64
+    let latestSeq: UInt64
+    let oldestLoadedSeq: UInt64
+    let prependCommitVersion: UInt64
+    let canPaginateTop: Bool
+    let isLoadingOlderTurns: Bool
+    let scrollToBottomNonce: Int
+    let scrollToTurnKey: String?
+    let scrollToTurnNonce: Int
+    let orderedTurnKeys: [String]
+    let anchorRegistry: OrbitMacStageTurnAnchorRegistry
+    let onNearBottomChanged: (Bool) -> Void
+    let onActiveTurnChanged: (String?) -> Void
+    let onFallbackScrollToTurn: (String) -> Void
+    let onReachedTop: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let probe = OrbitMacScrollProbeView(frame: .zero)
+        probe.isHidden = true
+        let coordinator = context.coordinator
+        probe.onHierarchyChanged = { [weak coordinator] view in
+            coordinator?.handleProbeHierarchyChanged(view)
+        }
+        coordinator.syncFromSwiftUI(self, probeView: probe)
+        return probe
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.syncFromSwiftUI(self, probeView: nsView)
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var observedScrollView: NSScrollView?
+        private weak var observedDocumentView: NSView?
+        private var boundsObserver: NSObjectProtocol?
+        private var docFrameObserver: NSObjectProtocol?
+        private var willLiveScrollObserver: NSObjectProtocol?
+        private var didLiveScrollObserver: NSObjectProtocol?
+
+        private var onNearBottom: ((Bool) -> Void)?
+        private var onActiveTurnChanged: ((String?) -> Void)?
+        private var onFallbackScrollToTurn: ((String) -> Void)?
+        private var onTop: (() -> Void)?
+        private var orderedTurnKeys: [String] = []
+        private var anchorRegistry: OrbitMacStageTurnAnchorRegistry?
+
+        private var lastScopeKey: String = ""
+        private var lastTurnsCount: Int = 0
+        private var lastContentRevision: UInt64 = 0
+        private var lastLatestSeq: UInt64 = 0
+        private var lastOldestLoadedSeq: UInt64 = 0
+        private var lastPrependVersion: UInt64 = 0
+        private var lastScrollToBottomNonce: Int = 0
+        private var lastScrollToTurnNonce: Int = 0
+
+        private var lastKnownContentHeight: CGFloat = 0
+        private var lastKnownOriginY: CGFloat = 0
+        private var lastReportedNearBottom: Bool = true
+        private var lastReportedActiveTurnKey: String? = nil
+
+        private var isPinnedToBottom: Bool = true
+        private var isLiveScrolling: Bool = false
+        private var programmaticScrollDepth: Int = 0
+        private var isProgrammaticScroll: Bool { programmaticScrollDepth > 0 }
+        private var isRestoringPrepend: Bool = false
+        private var initialScrollSettled: Bool = false
+        private var canPaginateTop: Bool = false
+        private var lastIsLoadingOlderTurns: Bool = false
+        private var topPaginationLatched: Bool = false
+        private var initialScrollToken: UInt64 = 0
+        private var pendingPrepend: (prevHeight: CGFloat, prevOriginY: CGFloat, token: UInt64)? = nil
+        private var prependToken: UInt64 = 0
+
+        deinit {
+            if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
+            if let docFrameObserver { NotificationCenter.default.removeObserver(docFrameObserver) }
+            if let willLiveScrollObserver { NotificationCenter.default.removeObserver(willLiveScrollObserver) }
+            if let didLiveScrollObserver { NotificationCenter.default.removeObserver(didLiveScrollObserver) }
+        }
+
+        func syncFromSwiftUI(_ rep: OrbitMacScrollViewObserver, probeView: NSView) {
+            onNearBottom = rep.onNearBottomChanged
+            onActiveTurnChanged = rep.onActiveTurnChanged
+            onFallbackScrollToTurn = rep.onFallbackScrollToTurn
+            onTop = rep.onReachedTop
+            anchorRegistry = rep.anchorRegistry
+
+            attachIfNeeded(to: probeView)
+            reattachDocumentObserverIfNeeded()
+
+            let scopeChanged = rep.scopeKey != lastScopeKey
+            let prependChanged = !scopeChanged && rep.prependCommitVersion != lastPrependVersion
+            let oldestChanged = !scopeChanged && rep.oldestLoadedSeq != lastOldestLoadedSeq
+            let prevTurnsCount = lastTurnsCount
+            let turnsCountChanged = rep.turnsCount != lastTurnsCount
+            let contentChanged = !scopeChanged && !prependChanged && (
+                turnsCountChanged
+                    || rep.contentRevision != lastContentRevision
+                    || rep.latestSeq != lastLatestSeq
+            )
+            let explicitScrollBottom = rep.scrollToBottomNonce != lastScrollToBottomNonce
+            let explicitScrollTurn = rep.scrollToTurnNonce != lastScrollToTurnNonce
+            let loadingFinished = lastIsLoadingOlderTurns && !rep.isLoadingOlderTurns
+            canPaginateTop = rep.canPaginateTop
+            lastIsLoadingOlderTurns = rep.isLoadingOlderTurns
+
+            let keysChanged = scopeChanged
+                || turnsCountChanged
+                || prependChanged
+                || oldestChanged
+                || orderedTurnKeys.first != rep.orderedTurnKeys.first
+                || orderedTurnKeys.last != rep.orderedTurnKeys.last
+                || (contentChanged && orderedTurnKeys != rep.orderedTurnKeys)
+            if keysChanged {
+                orderedTurnKeys = rep.orderedTurnKeys
+                rep.anchorRegistry.prune(keeping: Set(rep.orderedTurnKeys))
+            }
+
+            lastScopeKey = rep.scopeKey
+            lastTurnsCount = rep.turnsCount
+            lastContentRevision = rep.contentRevision
+            lastLatestSeq = rep.latestSeq
+            lastOldestLoadedSeq = rep.oldestLoadedSeq
+            lastPrependVersion = rep.prependCommitVersion
+            lastScrollToBottomNonce = rep.scrollToBottomNonce
+            lastScrollToTurnNonce = rep.scrollToTurnNonce
+
+            if prependChanged || oldestChanged || loadingFinished {
+                topPaginationLatched = false
+            }
+
+            if scopeChanged {
+                initialScrollSettled = false
+                topPaginationLatched = false
+                isPinnedToBottom = true
+                isRestoringPrepend = false
+                pendingPrepend = nil
+                lastReportedNearBottom = true
+                lastReportedActiveTurnKey = nil
+                DispatchQueue.main.async { [weak self] in
+                    self?.onNearBottom?(true)
+                }
+                if rep.turnsCount > 0 {
+                    scheduleInitialBottomSettle(for: rep.scopeKey)
+                }
+                return
+            }
+
+            if prependChanged {
+                beginPrependCompensation()
+                return
+            }
+
+            if explicitScrollBottom {
+                isPinnedToBottom = true
+                publishNearBottom(true)
+                scheduleScrollToBottom(animated: true)
+                return
+            }
+
+            if explicitScrollTurn, let targetKey = rep.scrollToTurnKey {
+                scrollToTurn(key: targetKey)
+                return
+            }
+
+            if !initialScrollSettled && prevTurnsCount == 0 && rep.turnsCount > 0 {
+                isPinnedToBottom = true
+                scheduleInitialBottomSettle(for: rep.scopeKey)
+                return
+            }
+
+            // Streaming growth is handled synchronously by `handleDocumentFrameDidChange`; only
+            // fall back here if height hasn't yet notified so we avoid double scroll passes per tick.
+            if contentChanged && isPinnedToBottom && !isLiveScrolling && !isRestoringPrepend {
+                if let docHeight = observedScrollView?.documentView?.frame.height,
+                   abs(docHeight - lastKnownContentHeight) > 0.5 {
+                    followBottomForwardIfPinned()
+                }
+            }
+        }
+
+        func handleProbeHierarchyChanged(_ view: NSView) {
+            if let scrollView = view.enclosingScrollView {
+                let wasAttached = observedScrollView === scrollView
+                installObservers(on: scrollView)
+                if !wasAttached && !initialScrollSettled && lastTurnsCount > 0 {
+                    scheduleInitialBottomSettle(for: lastScopeKey)
+                }
+            }
+        }
+
+        private func attachIfNeeded(to view: NSView) {
+            if observedScrollView != nil { return }
+            if let immediateScrollView = view.enclosingScrollView {
+                installObservers(on: immediateScrollView)
+                return
+            }
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view, let scrollView = view.enclosingScrollView else { return }
+                let wasAttached = self.observedScrollView === scrollView
+                self.installObservers(on: scrollView)
+                if !wasAttached && !self.initialScrollSettled && self.lastTurnsCount > 0 {
+                    self.scheduleInitialBottomSettle(for: self.lastScopeKey)
+                }
+            }
+        }
+
+        private func installObservers(on scrollView: NSScrollView) {
+            guard observedScrollView !== scrollView else { return }
+            if let old = boundsObserver { NotificationCenter.default.removeObserver(old) }
+            if let old = willLiveScrollObserver { NotificationCenter.default.removeObserver(old) }
+            if let old = didLiveScrollObserver { NotificationCenter.default.removeObserver(old) }
+
+            observedScrollView = scrollView
+            scrollView.contentView.postsBoundsChangedNotifications = true
+
+            boundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleBoundsDidChange()
+                }
+            }
+
+            willLiveScrollObserver = NotificationCenter.default.addObserver(
+                forName: NSScrollView.willStartLiveScrollNotification,
+                object: scrollView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isLiveScrolling = true
+                }
+            }
+
+            didLiveScrollObserver = NotificationCenter.default.addObserver(
+                forName: NSScrollView.didEndLiveScrollNotification,
+                object: scrollView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isLiveScrolling = false
+                    self.handleBoundsDidChange()
+                }
+            }
+
+            reattachDocumentObserverIfNeeded()
+        }
+
+        private func reattachDocumentObserverIfNeeded() {
+            guard let docView = observedScrollView?.documentView else { return }
+            guard observedDocumentView !== docView else { return }
+            if let old = docFrameObserver {
+                NotificationCenter.default.removeObserver(old)
+            }
+            observedDocumentView = docView
+            docView.postsFrameChangedNotifications = true
+            docFrameObserver = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: docView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleDocumentFrameDidChange()
+                }
+            }
+            lastKnownContentHeight = docView.frame.height
+            lastKnownOriginY = observedScrollView?.contentView.bounds.origin.y ?? 0
+        }
+
+        private func publishNearBottom(_ nearBottom: Bool) {
+            guard nearBottom != lastReportedNearBottom else { return }
+            lastReportedNearBottom = nearBottom
+            DispatchQueue.main.async { [weak self] in
+                self?.onNearBottom?(nearBottom)
+            }
+        }
+
+        private func publishActiveTurn(_ turnKey: String?) {
+            guard turnKey != lastReportedActiveTurnKey else { return }
+            lastReportedActiveTurnKey = turnKey
+            DispatchQueue.main.async { [weak self] in
+                self?.onActiveTurnChanged?(turnKey)
+            }
+        }
+
+        private func publishReachedTop() {
+            DispatchQueue.main.async { [weak self] in
+                self?.onTop?()
+            }
+        }
+
+        private func makeGeometry(scrollView: NSScrollView, docView: NSView) -> OrbitMacStageScrollGeometry {
+            let clipView = scrollView.contentView
+            let insets = clipView.contentInsets
+            return OrbitMacStageScrollGeometry(
+                documentHeight: docView.frame.height,
+                visibleHeight: clipView.bounds.height,
+                contentOriginY: clipView.bounds.origin.y,
+                topInset: insets.top,
+                bottomInset: insets.bottom,
+                isFlipped: docView.isFlipped
+            )
+        }
+
+        private func scheduleInitialBottomSettle(for expectedScope: String) {
+            initialScrollToken &+= 1
+            let token = initialScrollToken
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.initialScrollToken == token, self.lastScopeKey == expectedScope else { return }
+                let firstPassOk = self.performScrollToBottom(animated: false)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                    guard let self, self.initialScrollToken == token, self.lastScopeKey == expectedScope else { return }
+                    var settled = firstPassOk
+                    if self.isPinnedToBottom && !self.isLiveScrolling {
+                        if self.performScrollToBottom(animated: false) {
+                            settled = true
+                        }
+                    }
+                    if settled {
+                        self.initialScrollSettled = true
+                        self.updateActiveTurnFromCurrentBounds()
+                    }
+                }
+            }
+        }
+
+        private func scheduleScrollToBottom(animated: Bool) {
+            DispatchQueue.main.async { [weak self] in
+                self?.performScrollToBottom(animated: animated)
+            }
+        }
+
+        @discardableResult
+        private func performScrollToBottom(animated: Bool) -> Bool {
+            guard let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return false }
+            scrollView.layoutSubtreeIfNeeded()
+            guard docView.frame.height > 0 else { return false }
+            let clipView = scrollView.contentView
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            let targetY = geometry.bottomOriginY
+
+            isPinnedToBottom = true
+            programmaticScrollDepth += 1
+            if animated {
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    clipView.animator().setBoundsOrigin(NSPoint(x: 0, y: targetY))
+                }, completionHandler: { [weak self, weak scrollView] in
+                    Task { @MainActor [weak self, weak scrollView] in
+                        guard let self else { return }
+                        self.programmaticScrollDepth = max(0, self.programmaticScrollDepth - 1)
+                        guard let scrollView else { return }
+                        scrollView.reflectScrolledClipView(scrollView.contentView)
+                        self.lastKnownContentHeight = scrollView.documentView?.frame.height ?? self.lastKnownContentHeight
+                        self.lastKnownOriginY = scrollView.contentView.bounds.origin.y
+                        self.publishNearBottom(true)
+                        self.updateActiveTurnFromCurrentBounds()
+                    }
+                })
+            } else {
+                clipView.setBoundsOrigin(NSPoint(x: 0, y: targetY))
+                scrollView.reflectScrolledClipView(clipView)
+                lastKnownContentHeight = docView.frame.height
+                lastKnownOriginY = clipView.bounds.origin.y
+                programmaticScrollDepth = max(0, programmaticScrollDepth - 1)
+                publishNearBottom(true)
+                updateActiveTurnFromCurrentBounds()
+            }
+            return true
+        }
+
+        private func followBottomForwardIfPinned() {
+            guard isPinnedToBottom,
+                  !isLiveScrolling,
+                  !isRestoringPrepend,
+                  !isProgrammaticScroll,
+                  let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return }
+            let clipView = scrollView.contentView
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            guard let forwardY = geometry.forwardAutoFollowOriginY else {
+                lastKnownContentHeight = docView.frame.height
+                lastKnownOriginY = clipView.bounds.origin.y
+                return
+            }
+            programmaticScrollDepth += 1
+            clipView.setBoundsOrigin(NSPoint(x: 0, y: forwardY))
+            scrollView.reflectScrolledClipView(clipView)
+            lastKnownContentHeight = docView.frame.height
+            lastKnownOriginY = clipView.bounds.origin.y
+            programmaticScrollDepth = max(0, programmaticScrollDepth - 1)
+            publishNearBottom(true)
+        }
+
+        private func scrollToTurn(key: String) {
+            isPinnedToBottom = false
+            guard let scrollView = observedScrollView,
+                  let docView = scrollView.documentView,
+                  let frame = anchorRegistry?.frame(for: key) else {
+                onFallbackScrollToTurn?(key)
+                return
+            }
+            let clipView = scrollView.contentView
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            let targetY = geometry.originYForTurn(frameMinY: frame.minY, topPadding: 16)
+            programmaticScrollDepth += 1
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                clipView.animator().setBoundsOrigin(NSPoint(x: 0, y: targetY))
+            }, completionHandler: { [weak self, weak scrollView] in
+                Task { @MainActor [weak self, weak scrollView] in
+                    guard let self else { return }
+                    self.programmaticScrollDepth = max(0, self.programmaticScrollDepth - 1)
+                    guard let scrollView else { return }
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                    self.handleBoundsDidChange()
+                }
+            })
+        }
+
+        private func beginPrependCompensation() {
+            guard let scrollView = observedScrollView, lastKnownContentHeight > 0 else { return }
+            prependToken &+= 1
+            let token = prependToken
+            let snapshot = (prevHeight: lastKnownContentHeight, prevOriginY: lastKnownOriginY, token: token)
+            isPinnedToBottom = false
+            isRestoringPrepend = true
+            pendingPrepend = snapshot
+
+            if tryApplyPendingPrependCompensation(in: scrollView) {
+                return
+            }
+
+            // Safety valve in case prepended turns had 0 height change or frame notification was coalesced.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self, weak scrollView] in
+                guard let self, let pending = self.pendingPrepend, pending.token == token else { return }
+                if let scrollView {
+                    _ = self.tryApplyPendingPrependCompensation(in: scrollView)
+                }
+                self.pendingPrepend = nil
+                self.isRestoringPrepend = false
+            }
+        }
+
+        @discardableResult
+        private func tryApplyPendingPrependCompensation(in scrollView: NSScrollView) -> Bool {
+            guard let pending = pendingPrepend,
+                  let docView = scrollView.documentView else { return false }
+            let newHeight = docView.frame.height
+            let delta = newHeight - pending.prevHeight
+            guard delta > 1.0 else { return false }
+
+            let clipView = scrollView.contentView
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            let targetY = geometry.compensatedOriginYAfterPrepend(
+                previousOriginY: pending.prevOriginY,
+                addedHeight: delta
+            )
+            clipView.setBoundsOrigin(NSPoint(x: 0, y: targetY))
+            scrollView.reflectScrolledClipView(clipView)
+            lastKnownContentHeight = newHeight
+            lastKnownOriginY = clipView.bounds.origin.y
+            pendingPrepend = nil
+            isRestoringPrepend = false
+            return true
+        }
+
+        private func handleDocumentFrameDidChange() {
+            guard let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return }
+            if pendingPrepend != nil {
+                _ = tryApplyPendingPrependCompensation(in: scrollView)
+                return
+            }
+            if !initialScrollSettled && lastTurnsCount > 0 && isPinnedToBottom {
+                performScrollToBottom(animated: false)
+                return
+            }
+            if isPinnedToBottom && !isLiveScrolling && !isRestoringPrepend && !isProgrammaticScroll {
+                followBottomForwardIfPinned()
+                return
+            }
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            lastKnownContentHeight = docView.frame.height
+            lastKnownOriginY = geometry.contentOriginY
+            publishNearBottom(geometry.isNearBottom)
+        }
+
+        private func handleBoundsDidChange() {
+            guard !isRestoringPrepend,
+                  !isProgrammaticScroll,
+                  let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return }
+
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            let movedUpward = geometry.isFlipped
+                ? (geometry.contentOriginY < lastKnownOriginY - 2.0)
+                : (geometry.contentOriginY > lastKnownOriginY + 2.0)
+
+            if movedUpward && !geometry.isInPinReengageZone {
+                isPinnedToBottom = false
+            } else if geometry.isInPinReengageZone {
+                isPinnedToBottom = true
+            }
+
+            lastKnownContentHeight = docView.frame.height
+            lastKnownOriginY = geometry.contentOriginY
+
+            publishNearBottom(geometry.isNearBottom)
+            updateActiveTurn(using: geometry)
+
+            if geometry.distanceFromTop > OrbitMacStageLogic.topPaginateThresholdPx + 60 {
+                topPaginationLatched = false
+            } else if canPaginateTop
+                && !topPaginationLatched
+                && geometry.shouldTriggerTopPagination(initialScrollSettled: initialScrollSettled) {
+                topPaginationLatched = true
+                publishReachedTop()
+            }
+        }
+
+        private func updateActiveTurnFromCurrentBounds() {
+            guard let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return }
+            updateActiveTurn(using: makeGeometry(scrollView: scrollView, docView: docView))
+        }
+
+        private func updateActiveTurn(using geometry: OrbitMacStageScrollGeometry) {
+            guard let anchorRegistry, !orderedTurnKeys.isEmpty else { return }
+            let anchorY = geometry.distanceFromTop + min(160, geometry.visibleHeight * 0.25)
+            let resolved = OrbitMacStageLogic.resolveActiveVisibleTurnKey(
+                framesByKey: anchorRegistry.framesByKey,
+                orderedTurnKeys: orderedTurnKeys,
+                viewportAnchorY: anchorY
+            )
+            publishActiveTurn(resolved)
+        }
+    }
+}
+
+// MARK: - Native macOS Floating `⌘F` Find Bar (Loaded + Earlier History FTS5)
+
+struct OrbitMacStageFindBar: View {
+    @Binding var query: String
+    let focusNonce: Int
+    let activeIndex: Int
+    let totalMatches: Int
+    let unloadedCount: Int
+    let isSearchingRemote: Bool
+    let isPaginatingToMatch: Bool
+    let onStep: (Int) -> Void
+    let onClose: () -> Void
+
+    @FocusState private var isFieldFocused: Bool
+    @State private var previousFirstResponder: NSResponder? = nil
+
+    init(
+        query: Binding<String>,
+        focusNonce: Int,
+        activeIndex: Int,
+        totalMatches: Int,
+        unloadedCount: Int = 0,
+        isSearchingRemote: Bool = false,
+        isPaginatingToMatch: Bool = false,
+        onStep: @escaping (Int) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self._query = query
+        self.focusNonce = focusNonce
+        self.activeIndex = activeIndex
+        self.totalMatches = totalMatches
+        self.unloadedCount = unloadedCount
+        self.isSearchingRemote = isSearchingRemote
+        self.isPaginatingToMatch = isPaginatingToMatch
+        self.onStep = onStep
+        self.onClose = onClose
+    }
+
+    private var counterLabel: String {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if totalMatches == 0 {
+            return isSearchingRemote ? OrbitL10n.tr("Searching…") : OrbitL10n.tr("0 of 0")
+        }
+        let displayPos = min(max(activeIndex, 0) + 1, totalMatches)
+        if unloadedCount > 0 {
+            return OrbitL10n.fmt("%d of %d (%d in earlier history)", displayPos, totalMatches, unloadedCount)
+        }
+        return OrbitL10n.fmt("%d of %d", displayPos, totalMatches)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if isSearchingRemote || isPaginatingToMatch {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.75)
+                    .frame(width: 13, height: 13)
+            } else {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+            }
+
+            TextField(OrbitL10n.tr("Find in conversation…"), text: $query)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .focused($isFieldFocused)
+                .onSubmit {
+                    let shiftPressed = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+                    onStep(shiftPressed ? -1 : 1)
+                }
+                .onKeyPress(.upArrow) {
+                    guard totalMatches > 0 else { return .ignored }
+                    onStep(-1)
+                    return .handled
+                }
+                .onKeyPress(.downArrow) {
+                    guard totalMatches > 0 else { return .ignored }
+                    onStep(1)
+                    return .handled
+                }
+                .onKeyPress(.escape) {
+                    closeAndRestoreFocus()
+                    return .handled
+                }
+                .onExitCommand {
+                    closeAndRestoreFocus()
+                }
+                .frame(minWidth: 160, maxWidth: 210)
+
+            if !counterLabel.isEmpty {
+                Text(counterLabel)
+                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(
+                        (totalMatches == 0 && !isSearchingRemote)
+                            ? Color(nsColor: .systemRed)
+                            : Color(nsColor: .secondaryLabelColor)
+                    )
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Rectangle()
+                .fill(Color(nsColor: .separatorColor).opacity(0.6))
+                .frame(width: 0.5, height: 14)
+
+            Button {
+                onStep(-1)
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .disabled(totalMatches == 0 || isPaginatingToMatch)
+            .help(OrbitL10n.tr("Previous match"))
+
+            Button {
+                onStep(1)
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .disabled(totalMatches == 0 || isPaginatingToMatch)
+            .help(OrbitL10n.tr("Next match"))
+
+            Button {
+                closeAndRestoreFocus()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .help(OrbitL10n.tr("Close"))
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 34)
+        .orbitLiquidGlassSurface(cornerRadius: 12)
+        .onAppear {
+            if previousFirstResponder == nil {
+                previousFirstResponder = NSApp.keyWindow?.firstResponder
+            }
+            isFieldFocused = true
+        }
+        .onChange(of: focusNonce) { _, _ in
+            isFieldFocused = true
+        }
+    }
+
+    private func closeAndRestoreFocus() {
+        let responderToRestore = previousFirstResponder
+        previousFirstResponder = nil
+        onClose()
+        if let responderToRestore {
+            DispatchQueue.main.async {
+                NSApp.keyWindow?.makeFirstResponder(responderToRestore)
+            }
+        }
+    }
+}

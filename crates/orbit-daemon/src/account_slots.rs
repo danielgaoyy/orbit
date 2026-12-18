@@ -19,9 +19,10 @@ use orbit_protocol::{
     AccountSlotAuthState, ConversationFailoverState, ConversationFailoverStatus,
     DEFAULT_ACCOUNT_SLOT_ID, FailoverCandidateSummary, FailoverReconcileAction,
     MAX_ACCOUNT_SLOTS_PER_PROVIDER, ProviderAccountSlot, ProviderKind, ProviderLoginMethodOption,
-    ProviderMultiAccountCapability, ProviderQuotaSnapshot, QuotaSignal, QuotaSignalKind,
-    model_quota_pool_key, quota_snapshot_other_pool_healthy, quota_snapshot_pool_exhausted,
-    quota_snapshot_pool_remaining_for_model, quota_snapshot_pool_reset_at,
+    ProviderMultiAccountCapability, ProviderQuotaSnapshot, QuotaProbeStatus, QuotaSignal,
+    QuotaSignalKind, model_quota_pool_key, quota_snapshot_other_pool_healthy,
+    quota_snapshot_pool_exhausted, quota_snapshot_pool_remaining_for_model,
+    quota_snapshot_pool_reset_at,
 };
 use orbit_providers::{detect_pi_wrapper_override, find_provider_executable};
 use serde::{Deserialize, Serialize};
@@ -897,7 +898,10 @@ impl AccountSlotsManager {
         }
         self.clear_recovered_pool_cooldowns(std::slice::from_ref(&snap))
             .await;
-        if snap.error.is_none()
+        if quota_snapshot_indicates_auth_required(&snap) {
+            self.mark_slot_auth_state(provider, slot_id, AccountSlotAuthState::AuthRequired, None)
+                .await;
+        } else if snap.error.is_none()
             && let Some(rem) = quota_snapshot_pool_remaining_for_model(&snap, None, false)
         {
             if rem <= 0.01 {
@@ -1773,13 +1777,9 @@ impl AccountSlotsManager {
                 });
             }
             let rem = quota_snapshot_pool_remaining_for_model(&snap, None, false);
-            if let Some(err) = snap.error.as_deref() {
-                if err.contains("401")
-                    || err.contains("not found")
-                    || err.contains("missing")
-                    || err.contains("not signed in")
-                    || err.contains("Please sign in")
-                {
+            if snap.error.is_some() || snap.effective_status() == QuotaProbeStatus::Unauthenticated
+            {
+                if quota_snapshot_indicates_auth_required(&snap) {
                     self.mark_slot_auth_state(
                         slot.provider,
                         &slot.slot_id,
@@ -2523,6 +2523,22 @@ async fn probe_default_account_for(
         }
         _ => None,
     }
+}
+
+fn quota_snapshot_indicates_auth_required(snap: &ProviderQuotaSnapshot) -> bool {
+    if snap.effective_status() == QuotaProbeStatus::Unauthenticated {
+        return true;
+    }
+    snap.error.as_deref().is_some_and(|err| {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("401")
+            || lower.contains("not found")
+            || lower.contains("missing")
+            || lower.contains("not signed in")
+            || lower.contains("not logged in")
+            || lower.contains("please sign in")
+            || lower.contains("expired or revoked")
+    })
 }
 
 fn find_quota_for_slot<'a>(
@@ -3932,5 +3948,41 @@ mod tests {
         assert!(slot_after.cooldown_until.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_snapshot_indicates_auth_required_matches_unauthenticated_status_and_revoked_errors() {
+        let now = Utc::now();
+        let make = |status, error: Option<&str>| ProviderQuotaSnapshot {
+            provider: ProviderKind::Antigravity,
+            status,
+            account_slot_id: Some("slot_2".into()),
+            account_label: None,
+            windows: Vec::new(),
+            credits_remaining: None,
+            error: error.map(ToOwned::to_owned),
+            updated_at: now,
+        };
+
+        assert!(quota_snapshot_indicates_auth_required(&make(
+            Some(QuotaProbeStatus::Unauthenticated),
+            None,
+        )));
+        assert!(quota_snapshot_indicates_auth_required(&make(
+            Some(QuotaProbeStatus::Error),
+            Some("Saved credentials are expired or revoked"),
+        )));
+        assert!(quota_snapshot_indicates_auth_required(&make(
+            None,
+            Some("Not signed in to Antigravity"),
+        )));
+        assert!(!quota_snapshot_indicates_auth_required(&make(
+            Some(QuotaProbeStatus::Error),
+            Some("HTTP 503 service unavailable"),
+        )));
+        assert!(!quota_snapshot_indicates_auth_required(&make(
+            Some(QuotaProbeStatus::Ready),
+            None,
+        )));
     }
 }

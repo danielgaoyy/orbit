@@ -83,12 +83,9 @@ impl OrbitDesktopCore {
         if trimmed.is_empty() {
             return Err(ffi_err("SSH host alias is required"));
         }
-        let (summary, upgraded_version) =
+        let (upgraded_version, pair_uri) =
             upgrade_remote_daemon_over_ssh(trimmed, explicit_port).map_err(ffi_err)?;
-        Ok(FfiSshDaemonUpgradeResult {
-            summary,
-            upgraded_version,
-        })
+        Ok(format_ssh_daemon_upgrade_result(upgraded_version, pair_uri))
     }
 
     pub fn provision_ssh_relay(
@@ -281,5 +278,30 @@ impl OrbitDesktopCore {
         orbit_client_core::export::write_file_atomically(&target, exported.content.as_bytes())
             .map_err(ffi_err)?;
         Ok(exported.byte_len as u64)
+    }
+}
+
+pub(crate) fn format_ssh_daemon_upgrade_result(
+    upgraded_version: String,
+    pair_uri: Option<String>,
+) -> FfiSshDaemonUpgradeResult {
+    let trimmed_ver = upgraded_version.trim();
+    let concrete_version =
+        if trimmed_ver.is_empty() || trimmed_ver.eq_ignore_ascii_case("orbit upgraded") {
+            None
+        } else {
+            Some(trimmed_ver.to_string())
+        };
+    let summary = match &concrete_version {
+        Some(ver) => format!("Upgraded to {ver}"),
+        None => "Upgraded remote daemon".to_string(),
+    };
+    let clean_pair_uri = pair_uri
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+    FfiSshDaemonUpgradeResult {
+        summary,
+        upgraded_version: concrete_version,
+        pair_uri: clean_pair_uri,
     }
 }

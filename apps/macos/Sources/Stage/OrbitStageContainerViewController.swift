@@ -10,37 +10,47 @@ private final class OrbitPassThroughHostingView<Content: View>: NSHostingView<Co
     }
 }
 
-// MARK: - AppKit Stage Container (120Hz OrbitStageDocumentView + Floating Composer + Pending Decisions)
+// MARK: - AppKit Stage Container (Native macOS Conversation Stream + Floating Composer + Pending Decisions)
 
 @MainActor
 final class OrbitStageContainerViewController: NSViewController {
     private let store: OrbitMacAppStore
     private let preferences: OrbitMacWindowPreferences
+    private let onOpenSettings: () -> Void
     private let paneDockMetrics = OrbitStageDockMetrics()
+    private let conversationController = OrbitMacStageConversationController()
+    private let outlineRailModel = OrbitStageOutlineRailModel()
+    private let overviewHostState = OrbitStageOverviewHostState()
+    private let bottomDockHostState = OrbitStageBottomDockHostState()
+    private let emptyStateHostState = OrbitStageEmptyStateHostState()
 
-    private let scrollView = NSScrollView()
-    private let documentView = OrbitStageDocumentView()
+    private var conversationHostingView: NSHostingView<OrbitMacStageConversationView>?
+    private var workspacePanelHostingView: NSHostingView<OrbitMacWorkspacePanelsView>?
     private var emptyStateHostingView: NSHostingView<OrbitStageEmptyStateView>?
-    private var outlineRailHostingView: NSHostingView<OrbitStageOutlineRailView>?
+    private(set) var outlineRailHostingView: OrbitOutlineRailHostingView?
     private var bottomDockHostingView: NSHostingView<OrbitStageBottomDockView>?
+    private var overviewPanelHostingView: NSHostingView<OrbitMacStageOverviewPanel>?
     private var toastHostingView: OrbitPassThroughHostingView<OrbitStageToastView>?
-    private var outlineEntries: [OrbitStageOutlineEntry] = []
-    private var activeOutlineTurnKey: String?
-    private var focusComposerNonce: Int = 0
-    private var lastRenderedKey: String = ""
-    private var lastRenderedRevision: UInt64 = 0
-    private var lastRenderedPrependVersion: UInt64 = 0
-    private var lastRenderedDark: Bool = true
-    private var lastRenderedDensity: OrbitPlatformDensity = .macOSPointerDefault
-    private var lastViewportWidth: CGFloat = 0
-    private var isUserPinnedToBottom: Bool = true
-    private var isAdjustingLayout: Bool = false
-    private var boundsObserver: NSObjectProtocol?
+    private weak var cachedConversationScrollView: NSScrollView?
+    private var emptyStateCenterXConstraint: NSLayoutConstraint?
+    private var toastTrailingConstraint: NSLayoutConstraint?
+    private var lastOverviewCanDock: Bool = true
+    private var currentOverviewReserveWidth: CGFloat = 0
+    private var lastOutlineScopeKey: String = ""
+    private var lastOutlineFingerprint: String = ""
     private var isObserving = false
+    private var observationGeneration: UInt64 = 0
+    private var pendingDockInsetHeight: CGFloat? = nil
+    private var pendingOverviewLayout: OrbitOverviewDockLayout? = nil
 
-    init(store: OrbitMacAppStore, preferences: OrbitMacWindowPreferences) {
+    init(
+        store: OrbitMacAppStore,
+        preferences: OrbitMacWindowPreferences,
+        onOpenSettings: @escaping () -> Void = {}
+    ) {
         self.store = store
         self.preferences = preferences
+        self.onOpenSettings = onOpenSettings
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -53,63 +63,86 @@ final class OrbitStageContainerViewController: NSViewController {
         root.wantsLayer = true
         self.view = root
 
-        // 1. 120Hz Virtualized AppKit ScrollView + DocumentView + Native `⌘F` Find Bar
-        // Receives 100% of reading-area mouse/scroll/selection events directly (zero full-screen SwiftUI overlay!).
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
-        scrollView.drawsBackground = true
-        scrollView.documentView = documentView
-        scrollView.contentView.postsBoundsChangedNotifications = true
-
-        documentView.textFinder.findBarContainer = scrollView
-        documentView.onOpenDiffInspector = { [weak self] path in
-            self?.store.openInspectorTab(.review, targetId: path)
-        }
-        documentView.onCopyCodeSnippet = { [weak self] code in
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setString(code, forType: .string)
-            self?.store.showToast(OrbitL10n.tr("Copied code"))
-        }
-        documentView.onOpenMediaPreview = { [weak self] pathOrUrl, alt, mediaKind in
-            self?.store.openMediaPreview(pathOrUrl: pathOrUrl, alt: alt, mediaKind: mediaKind)
-        }
-
-        root.addSubview(scrollView)
+        // 1. Native macOS Conversation Stream (unconstrained sizingOptions so window resizes freely)
+        let conversationHost = NSHostingView(
+            rootView: OrbitMacStageConversationView(
+                store: store,
+                preferences: preferences,
+                controller: conversationController
+            )
+        )
+        conversationHost.sizingOptions = []
+        conversationHost.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(conversationHost)
         NSLayoutConstraint.activate([
-            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scrollView.topAnchor.constraint(equalTo: root.topAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            conversationHost.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            conversationHost.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            conversationHost.topAnchor.constraint(equalTo: root.topAnchor),
+            conversationHost.bottomAnchor.constraint(equalTo: root.bottomAnchor),
         ])
+        conversationHostingView = conversationHost
 
-        // 2. Empty / Boot State Overlay (hidden whenever turns are present so scrollView owns all clicks)
-        let emptyHost = NSHostingView(rootView: OrbitStageEmptyStateView(store: store, preferences: preferences))
+        // 2. Empty / Boot State Overlay (unsubscribes when hidden via `emptyStateHostState.isVisible`)
+        let emptyHost = NSHostingView(
+            rootView: OrbitStageEmptyStateView(
+                store: store,
+                preferences: preferences,
+                hostState: emptyStateHostState
+            )
+        )
         emptyHost.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(emptyHost)
+        let emptyCenterX = emptyHost.centerXAnchor.constraint(equalTo: root.centerXAnchor)
+        emptyStateCenterXConstraint = emptyCenterX
         NSLayoutConstraint.activate([
-            emptyHost.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            emptyCenterX,
             emptyHost.centerYAnchor.constraint(equalTo: root.centerYAnchor, constant: -48),
             emptyHost.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, constant: -48),
         ])
         emptyStateHostingView = emptyHost
 
-        // 2b. Serene Trailing-Edge Inline Outline Jump Rail (only visible when >= 2 turns)
-        let outlineHost = NSHostingView(rootView: makeOutlineRailView())
+        // 2b. Serene Leading-Edge macOS 26 Liquid Glass Outline Jump Rail
+        // Fixed-width pass-through host: zero AutoLayout churn on hover/resize, zero Overview collision,
+        // and forwards left-edge scroll-wheel gestures to the conversation scroll view.
+        let outlineHost = OrbitOutlineRailHostingView(
+            rootView: OrbitStageOutlineRailView(
+                model: outlineRailModel,
+                onJumpToBlock: { [weak self] turnKey in
+                    self?.conversationController.requestScrollToTurn(turnKey, highlight: false)
+                }
+            )
+        )
+        outlineHost.railModel = outlineRailModel
+        outlineHost.sizingOptions = []
+        outlineHost.onUnhandledScrollWheel = { [weak self] event in
+            self?.forwardScrollWheelToConversation(event)
+        }
         outlineHost.translatesAutoresizingMaskIntoConstraints = false
         outlineHost.isHidden = true
         root.addSubview(outlineHost)
+        let outlineBottom = outlineHost.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -108)
+        outlineBottom.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            outlineHost.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            outlineHost.centerYAnchor.constraint(equalTo: root.centerYAnchor, constant: -36),
+            outlineHost.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            outlineHost.widthAnchor.constraint(equalToConstant: OrbitStageOutlineLayout.hostWidth),
+            outlineHost.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 12),
+            outlineBottom,
+            outlineHost.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
         ])
         outlineRailHostingView = outlineHost
 
-        // 3. Bottom-Pinned Floating Composer + Sticky Approval Deck (only claims its intrinsic bottom frame!)
-        let bottomHost = NSHostingView(rootView: makeBottomDockView())
+        // 3. Bottom-Pinned Floating Composer + Pending Decisions Deck (zero `.rootView` resets)
+        let bottomHost = NSHostingView(
+            rootView: OrbitStageBottomDockView(
+                store: store,
+                preferences: preferences,
+                dockMetrics: paneDockMetrics,
+                hostState: bottomDockHostState
+            )
+        )
+        bottomHost.sizingOptions = [.intrinsicContentSize]
+        bottomHost.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        bottomHost.setContentHuggingPriority(.defaultLow, for: .horizontal)
         bottomHost.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(bottomHost)
         NSLayoutConstraint.activate([
@@ -119,275 +152,425 @@ final class OrbitStageContainerViewController: NSViewController {
         ])
         bottomDockHostingView = bottomHost
 
+        // 3a. Native macOS Right-Side Stage Overview Panel (unsubscribes when hidden via `overviewHostState`)
+        let overviewHost = NSHostingView(
+            rootView: OrbitMacStageOverviewPanel(
+                store: store,
+                preferences: preferences,
+                hostState: overviewHostState,
+                onClose: { [weak self] in
+                    guard let self else { return }
+                    self.store.toggleOverviewPanel(preferences: self.preferences, openOverride: false)
+                }
+            )
+        )
+        overviewHost.sizingOptions = [.intrinsicContentSize]
+        overviewHost.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        overviewHost.translatesAutoresizingMaskIntoConstraints = false
+        overviewHost.isHidden = true
+        root.addSubview(overviewHost)
+        NSLayoutConstraint.activate([
+            overviewHost.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 12),
+            overviewHost.trailingAnchor.constraint(
+                equalTo: root.trailingAnchor,
+                constant: -OrbitMacStageOverviewLogic.rightInset
+            ),
+            overviewHost.widthAnchor.constraint(equalToConstant: OrbitMacStageOverviewLogic.panelWidth),
+        ])
+        overviewPanelHostingView = overviewHost
+
+        // 3b. Native macOS Workspace Panels (Automations & Personal Agent Overview when not in conversation mode)
+        let panelHost = NSHostingView(
+            rootView: OrbitMacWorkspacePanelsView(
+                store: store,
+                preferences: preferences,
+                onOpenSettings: onOpenSettings
+            )
+        )
+        panelHost.sizingOptions = []
+        panelHost.translatesAutoresizingMaskIntoConstraints = false
+        panelHost.isHidden = store.workspacePanel == .conversation
+        root.addSubview(panelHost)
+        NSLayoutConstraint.activate([
+            panelHost.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            panelHost.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            panelHost.topAnchor.constraint(equalTo: root.topAnchor),
+            panelHost.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+        workspacePanelHostingView = panelHost
+
         // 4. Passive Top-Trailing Toast Pill (never intercepts clicks!)
         let toastHost = OrbitPassThroughHostingView(rootView: OrbitStageToastView(store: store, preferences: preferences))
         toastHost.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(toastHost)
+        let toastTrailing = toastHost.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20)
+        toastTrailingConstraint = toastTrailing
         NSLayoutConstraint.activate([
-            toastHost.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            toastHost.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            toastHost.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 12),
+            toastTrailing,
         ])
         toastHostingView = toastHost
     }
 
     override func viewDidAppear() {
         super.viewDidAppear()
-        if boundsObserver == nil {
-            boundsObserver = NotificationCenter.default.addObserver(
-                forName: NSView.boundsDidChangeNotification,
-                object: scrollView.contentView,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, !self.isAdjustingLayout else { return }
-                    self.isUserPinnedToBottom = self.isScrollNearBottom()
-                    self.handleScrollPositionChanged()
-                }
-            }
-        }
         if !isObserving {
             isObserving = true
-            observeStateChanges()
+            observationGeneration &+= 1
+            let gen = observationGeneration
+            observeStateChanges(generation: gen)
+            observeActiveOutlineTurn(generation: gen)
         }
-        syncDocumentView(force: true)
+        syncStageState()
     }
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
         isObserving = false
-        if let observer = boundsObserver {
-            NotificationCenter.default.removeObserver(observer)
-            boundsObserver = nil
-        }
+        observationGeneration &+= 1
+        outlineRailModel.resetTransientState()
+        outlineRailHostingView?.teardownEventMonitor()
     }
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        let clipWidth = scrollView.contentView.bounds.width
-        let widthChanged = clipWidth > 0 && abs(clipWidth - lastViewportWidth) > 1.0
-        var insetChanged = false
-        if let dockHeight = bottomDockHostingView?.fittingSize.height, dockHeight > 0 {
-            let nextInset = max(140, dockHeight + 24)
-            paneDockMetrics.updateBottomDockHeight(dockHeight)
-            if abs(documentView.bottomContentInset - nextInset) > 1.0 {
-                documentView.bottomContentInset = nextInset
-                insetChanged = true
-            }
-        }
-        if widthChanged || insetChanged {
-            let preserveBottomPin = isUserPinnedToBottom
-            isAdjustingLayout = true
-            defer { isAdjustingLayout = false }
-            if widthChanged {
-                lastViewportWidth = clipWidth
-            }
-            let targetWidth = max(320, clipWidth)
-            // Avoid double `rebuildLayout` when `autoresizingMask = [.width]` already reflowed in `setFrameSize`.
-            if insetChanged || abs(documentView.frame.width - targetWidth) > 1.0 {
-                documentView.rebuildLayout(forWidth: targetWidth)
-            }
-            documentView.needsDisplay = true
-            if preserveBottomPin && !documentView.entries.isEmpty {
-                scrollToBottom()
-                isUserPinnedToBottom = true
+        _ = syncOverviewLayout(deferStoreMutations: true)
+        let frameHeight = bottomDockHostingView?.frame.height ?? 0
+        // Short-circuit `fittingSize` lazily: NEVER run a synchronous SwiftUI `sizeThatFits`
+        // measurement pass when AppKit already laid out `bottomDockHostingView.frame.height`.
+        let dockHeight = frameHeight > 0 ? frameHeight : (bottomDockHostingView?.fittingSize.height ?? 0)
+        if dockHeight > 0, abs(conversationController.bottomDockInset - dockHeight) > 1.0 {
+            let needsSchedule = pendingDockInsetHeight == nil
+            pendingDockInsetHeight = dockHeight
+            if needsSchedule {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let height = self.pendingDockInsetHeight else { return }
+                    self.pendingDockInsetHeight = nil
+                    self.paneDockMetrics.updateBottomDockHeight(height)
+                    if abs(self.conversationController.bottomDockInset - height) > 1.0 {
+                        self.conversationController.bottomDockInset = height
+                    }
+                }
             }
         }
     }
 
     func focusComposer() {
-        focusComposerNonce &+= 1
-        bottomDockHostingView?.rootView = makeBottomDockView()
+        bottomDockHostState.focusNonce &+= 1
     }
 
     func performFindBarAction() {
-        view.window?.makeFirstResponder(documentView)
-        documentView.textFinder.performAction(.showFindInterface)
+        conversationController.openFindBar()
     }
 
-    private func makeBottomDockView() -> OrbitStageBottomDockView {
-        OrbitStageBottomDockView(
-            store: store,
-            preferences: preferences,
-            dockMetrics: paneDockMetrics,
-            focusNonce: focusComposerNonce
+    var renderedDocumentEntriesCount: Int {
+        OrbitMacStageLogic.countRenderedEntries(turns: store.activeStageStore?.turns ?? [])
+    }
+
+    var isEmptyStateVisible: Bool {
+        emptyStateHostingView?.isHidden == false
+    }
+
+    @discardableResult
+    private func syncOverviewLayout(deferStoreMutations: Bool = false) -> Bool {
+        let stageWidth = view.bounds.width
+        let stageHeight = view.bounds.height
+        let topInset = view.safeAreaInsets.top + 12
+        let hasActiveConversation = store.workspacePanel == .conversation
+            && !store.isDraftNewSession
+            && store.activeScope != nil
+
+        let layout = OrbitMacStageOverviewLogic.resolveDockLayout(
+            stageWidth: stageWidth,
+            stageHeight: stageHeight,
+            topInset: topInset,
+            wasDocked: lastOverviewCanDock,
+            isDesktopOpenPref: preferences.isOverviewPanelOpen,
+            isPopoverOpen: store.isOverviewPopoverOpen,
+            hasActiveConversation: hasActiveConversation
         )
+        lastOverviewCanDock = layout.canDock
+        if deferStoreMutations {
+            // Coalesce ALL @Observable host updates & constraint constant writes off `viewDidLayout()`
+            // into a single async main-queue pass so window resize never triggers re-entrant layout loops.
+            let needsSchedule = pendingOverviewLayout == nil
+            pendingOverviewLayout = layout
+            if needsSchedule {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let pending = self.pendingOverviewLayout else { return }
+                    self.pendingOverviewLayout = nil
+                    _ = self.applyOverviewLayout(pending)
+                }
+            }
+            return abs(currentOverviewReserveWidth - layout.reserveWidth) > 0.5
+        }
+        pendingOverviewLayout = nil
+        return applyOverviewLayout(layout)
     }
 
-    private func observeStateChanges() {
-        guard isObserving else { return }
+    @discardableResult
+    private func applyOverviewLayout(_ layout: OrbitOverviewDockLayout) -> Bool {
+        let shouldUpdateSharedCanDock = view.window?.isKeyWindow == true || NSApp.keyWindow == nil
+        if shouldUpdateSharedCanDock && store.stageCanDockOverview != layout.canDock {
+            store.stageCanDockOverview = layout.canDock
+            if layout.canDock && store.isOverviewPopoverOpen {
+                store.isOverviewPopoverOpen = false
+            }
+        }
+
+        overviewPanelHostingView?.isHidden = !layout.isVisible
+        if overviewHostState.isVisible != layout.isVisible {
+            overviewHostState.isVisible = layout.isVisible
+        }
+        if overviewHostState.isDocked != layout.canDock {
+            overviewHostState.isDocked = layout.canDock
+        }
+        if abs(overviewHostState.maxHeight - layout.maxHeight) > 1.0 {
+            overviewHostState.maxHeight = layout.maxHeight
+        }
+
+        let targetEmptyX = -layout.reserveWidth * 0.5
+        if emptyStateCenterXConstraint?.constant != targetEmptyX {
+            emptyStateCenterXConstraint?.constant = targetEmptyX
+        }
+        let targetToastTrailing: CGFloat = layout.isVisible
+            ? -(OrbitMacStageOverviewLogic.panelWidth + OrbitMacStageOverviewLogic.rightInset + 12)
+            : -20
+        if toastTrailingConstraint?.constant != targetToastTrailing {
+            toastTrailingConstraint?.constant = targetToastTrailing
+        }
+
+        let reserveChanged = abs(currentOverviewReserveWidth - layout.reserveWidth) > 0.5
+        if reserveChanged {
+            currentOverviewReserveWidth = layout.reserveWidth
+            if abs(conversationController.overviewReserveWidth - layout.reserveWidth) > 0.5 {
+                conversationController.overviewReserveWidth = layout.reserveWidth
+            }
+            if abs(bottomDockHostState.overviewReserveWidth - layout.reserveWidth) > 0.5 {
+                bottomDockHostState.overviewReserveWidth = layout.reserveWidth
+            }
+        }
+        return reserveChanged
+    }
+
+    /// Lightweight dedicated observation of `activeVisibleTurnKey` during 120Hz scrolling — updates
+    /// ONLY `outlineRailModel.activeTurnKey` in O(1) without ever running `OrbitStageOutlineBuilder.build`.
+    private func observeActiveOutlineTurn(generation: UInt64) {
+        guard isObserving, observationGeneration == generation else { return }
         withObservationTracking {
-            _ = store.bootState
-            _ = store.isDraftNewSession
-            _ = store.fleet.selectedHostId
-            _ = store.fleet.selectedAgentId
-            _ = store.activeStageStore?.revision
-            _ = store.activeStageStore?.prependCommitVersion
-            _ = store.activeStageStore?.stage?.turns.count
-            _ = preferences.appearanceMode
-            _ = preferences.systemAppearanceEpoch
-            _ = preferences.density
+            _ = conversationController.activeVisibleTurnKey
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isObserving else { return }
-                self.syncDocumentView(force: false)
-                self.observeStateChanges()
+                guard let self, self.isObserving, self.observationGeneration == generation else { return }
+                let nextActive = self.conversationController.activeVisibleTurnKey
+                    ?? self.outlineRailModel.entries.last?.turnKey
+                if self.outlineRailModel.activeTurnKey != nextActive {
+                    self.outlineRailModel.activeTurnKey = nextActive
+                }
+                self.observeActiveOutlineTurn(generation: generation)
             }
         }
     }
 
-    private func syncDocumentView(force: Bool) {
-        let isDark = preferences.effectiveIsDark
-        let density = preferences.density
-        let scopeKey = store.activeScope?.storageKey ?? "__draft__"
+    /// Structural Stage observation: subscribes strictly to `outlineVersion` (never `turns`, `revision`,
+    /// or `latestSeq`) so 30Hz streaming text tokens fire ZERO container syncs while turn additions,
+    /// removals, prompt edits, diffs, and errors still update the Outline Jump Rail immediately.
+    private func observeStateChanges(generation: UInt64) {
+        guard isObserving, observationGeneration == generation else { return }
+        withObservationTracking {
+            _ = store.bootState
+            _ = store.workspacePanel
+            _ = store.isDraftNewSession
+            _ = store.isOverviewPopoverOpen
+            _ = store.sidePanel.isActiveScopeOpen
+            _ = store.fleet.selectedHostId
+            _ = store.fleet.selectedAgentId
+            _ = store.activeStageStore
+            _ = store.activeStageStore?.hasTurns
+            _ = store.activeStageStore?.outlineVersion
+            _ = store.activeStageStore?.prependCommitVersion
+            _ = store.activeStageStore?.isHydrating
+            _ = store.ui.rewoundToZeroScopes
+            _ = preferences.isOverviewPanelOpen
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isObserving, self.observationGeneration == generation else { return }
+                self.syncStageState()
+                self.observeStateChanges(generation: generation)
+            }
+        }
+    }
+
+    private func syncStageState() {
         let stageStore = store.activeStageStore
-        let rev = stageStore?.revision ?? 0
-        let prependVer = stageStore?.prependCommitVersion ?? 0
         let turns = stageStore?.turns ?? []
+        let isConversationMode = store.workspacePanel == .conversation
 
-        emptyStateHostingView?.isHidden = !turns.isEmpty
+        _ = syncOverviewLayout(deferStoreMutations: false)
 
-        let canvasColor = isDark ? NSColor.orbitHex("#0E1015") : NSColor.orbitHex("#FCFCFE")
-        scrollView.backgroundColor = canvasColor
-        documentView.isDark = isDark
-        documentView.styleSignature = "\(density.readingFontSize)|\(density.codeFontSize)|\(density.uiScale)|\(isDark ? 1 : 0)"
-        documentView.maxReadingWidth = density.stageMaxReadingWidth
-
-        let needsRender = force
-            || scopeKey != lastRenderedKey
-            || rev != lastRenderedRevision
-            || prependVer != lastRenderedPrependVersion
-            || isDark != lastRenderedDark
-            || density != lastRenderedDensity
-
-        guard needsRender else { return }
-
-        let isPrepend = (scopeKey == lastRenderedKey) && (prependVer != lastRenderedPrependVersion)
-        let wasNearBottom = isUserPinnedToBottom || isScrollNearBottom()
-
-        lastRenderedKey = scopeKey
-        lastRenderedRevision = rev
-        lastRenderedPrependVersion = prependVer
-        lastRenderedDark = isDark
-        lastRenderedDensity = density
-
-        let entries = OrbitStageRichTextBuilder.buildEntries(turns: turns, isDark: isDark, density: density)
-        isAdjustingLayout = true
-        defer { isAdjustingLayout = false }
-        documentView.applyEntries(entries, preserveTopAnchor: isPrepend)
-        let nextOutline = OrbitStageOutlineBuilder.build(turns: turns, entries: entries)
-        let outlineChanged = nextOutline != outlineEntries
-        outlineEntries = nextOutline
-
-        if !isPrepend && (wasNearBottom || force) && !entries.isEmpty {
-            scrollToBottom()
-            isUserPinnedToBottom = true
-        } else {
-            isUserPinnedToBottom = isScrollNearBottom()
+        workspacePanelHostingView?.isHidden = isConversationMode
+        conversationHostingView?.isHidden = !isConversationMode
+        bottomDockHostingView?.isHidden = !isConversationMode
+        let scopeKey = store.activeScope?.storageKey ?? "__none__"
+        let isRewoundToZero = store.ui.rewoundToZeroScopes.contains(scopeKey)
+        let showEmpty = isConversationMode && turns.isEmpty && !isRewoundToZero
+        emptyStateHostingView?.isHidden = !showEmpty
+        if emptyStateHostState.isVisible != showEmpty {
+            emptyStateHostState.isVisible = showEmpty
         }
-        refreshOutlineRail(forceRebuild: outlineChanged)
-    }
 
-    private func makeOutlineRailView() -> OrbitStageOutlineRailView {
-        OrbitStageOutlineRailView(
-            entries: outlineEntries,
-            activeTurnKey: activeOutlineTurnKey,
-            preferences: preferences,
-            onJumpToBlock: { [weak self] blockKey in
-                self?.documentView.scrollToBlockKey(blockKey)
-                self?.refreshOutlineRail(forceRebuild: false)
+        // Only rebuild outline entries when scope or `outlineVersion` (keys / prompts / diffs / errors) changed.
+        if scopeKey != lastOutlineScopeKey {
+            lastOutlineScopeKey = scopeKey
+            outlineRailModel.resetTransientState()
+            if let scope = store.activeScope {
+                outlineRailModel.bindFullHistoryJump(store: store, hostId: scope.hostId, agentId: scope.agentId)
+            } else {
+                outlineRailModel.onJumpToUnloadedSeq = nil
             }
-        )
-    }
-
-    private func handleScrollPositionChanged() {
-        let visibleMinY = scrollView.contentView.bounds.origin.y
-        let canScrollVertically = documentView.frame.height > scrollView.contentView.bounds.height + 16
-        if canScrollVertically,
-           visibleMinY <= 96,
-           let stageStore = store.activeStageStore,
-           stageStore.effectiveHasOlderHistory,
-           !stageStore.isLoadingOlderTurns {
-            store.loadOlderTurnsForActiveStage()
         }
-        refreshOutlineRail(forceRebuild: false)
-    }
-
-    private func refreshOutlineRail(forceRebuild: Bool) {
-        let nextTurnKey = documentView.topVisibleTurnKey(at: scrollView.contentView.bounds.origin.y)
-        let activeChanged = nextTurnKey != activeOutlineTurnKey
-        if activeChanged {
-            activeOutlineTurnKey = nextTurnKey
+        let outlineVer = stageStore?.outlineVersion ?? 0
+        let outlinePrompts = stageStore?.insights?.outlinePrompts ?? []
+        let fingerprint = "\(scopeKey):\(outlineVer):\(turns.count):\(outlinePrompts.count)"
+        if fingerprint != lastOutlineFingerprint {
+            lastOutlineFingerprint = fingerprint
+            let nextOutline = OrbitStageOutlineBuilder.build(
+                turns: turns,
+                outlinePrompts: outlinePrompts
+            )
+            if outlineRailModel.entries != nextOutline {
+                outlineRailModel.entries = nextOutline
+            }
         }
-        outlineRailHostingView?.isHidden = outlineEntries.count < 2
-        if forceRebuild || activeChanged {
-            outlineRailHostingView?.rootView = makeOutlineRailView()
+
+        let nextActiveTurn = conversationController.activeVisibleTurnKey
+            ?? outlineRailModel.entries.last?.turnKey
+        if outlineRailModel.activeTurnKey != nextActiveTurn {
+            outlineRailModel.activeTurnKey = nextActiveTurn
+        }
+
+        let showOutline = isConversationMode && outlineRailModel.entries.count >= 2
+        outlineRailHostingView?.isHidden = !showOutline
+        if outlineRailModel.isVisible != showOutline {
+            outlineRailModel.isVisible = showOutline
         }
     }
 
-    private func isScrollNearBottom() -> Bool {
-        let visible = scrollView.contentView.bounds
-        let maxScrollY = max(0, documentView.frame.height - visible.height)
-        return (maxScrollY - visible.origin.y) <= 80
+    private func forwardScrollWheelToConversation(_ event: NSEvent) {
+        if let scrollView = resolvedConversationScrollView() {
+            scrollView.scrollWheel(with: event)
+        }
     }
 
-    private func scrollToBottom() {
-        let visible = scrollView.contentView.bounds
-        let maxScrollY = max(0, documentView.frame.height - visible.height)
-        scrollView.contentView.setBoundsOrigin(NSPoint(x: 0, y: maxScrollY))
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+    private func resolvedConversationScrollView() -> NSScrollView? {
+        if let cached = cachedConversationScrollView,
+           cached.window != nil,
+           let host = conversationHostingView,
+           cached.isDescendant(of: host) {
+            return cached
+        }
+        guard let host = conversationHostingView else { return nil }
+        let found = Self.firstScrollView(in: host)
+        cachedConversationScrollView = found
+        return found
+    }
+
+    private static func firstScrollView(in root: NSView) -> NSScrollView? {
+        if let scrollView = root as? NSScrollView {
+            return scrollView
+        }
+        for child in root.subviews {
+            if let found = firstScrollView(in: child) {
+                return found
+            }
+        }
+        return nil
     }
 }
 
-// MARK: - Decoupled Stage Subviews (Empty State, Bottom Dock, Toast)
+// MARK: - Persistent Host State Boxes & Decoupled Stage Subviews
+
+@MainActor
+@Observable
+private final class OrbitStageEmptyStateHostState {
+    var isVisible: Bool = true
+}
+
+@MainActor
+@Observable
+private final class OrbitStageBottomDockHostState {
+    var focusNonce: Int = 0
+    var overviewReserveWidth: CGFloat = 0
+}
 
 private struct OrbitStageEmptyStateView: View {
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
+    @Bindable var hostState: OrbitStageEmptyStateHostState
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = preferences.resolvedPalette(for: colorScheme)
-        VStack(spacing: 12) {
-            switch store.bootState {
-            case .idle, .booting:
-                ProgressView()
-                    .controlSize(.small)
-                Text(OrbitL10n.tr("Starting Orbit Core…"))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-            case let .failed(message):
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 24))
-                    .foregroundStyle(palette.danger)
-                Text(OrbitL10n.tr("Failed to open local Orbit store"))
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(palette.fgPrimary)
-                Text(message)
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.fgMuted)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
-                OrbitMacPillButton(title: OrbitL10n.tr("Retry"), isProminent: true) {
-                    Task { @MainActor in await store.bootstrap() }
+        if !hostState.isVisible {
+            EmptyView()
+        } else {
+            let palette = preferences.resolvedPalette(for: colorScheme)
+            VStack(spacing: 12) {
+                switch store.bootState {
+                case .idle, .booting:
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(OrbitL10n.tr("Starting Orbit Core…"))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                case let .failed(message):
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 24))
+                        .foregroundStyle(Color(nsColor: .systemRed))
+                    Text(OrbitL10n.tr("Failed to open local Orbit store"))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: .labelColor))
+                    Text(message)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    Button(OrbitL10n.tr("Retry")) {
+                        Task { @MainActor in await store.bootstrap() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                case .ready:
+                    let stageStore = store.activeStageStore
+                    let isHydratingConversation = !store.isDraftNewSession
+                        && store.activeScope != nil
+                        && (stageStore?.isHydrating == true
+                            || ((store.activeAgent?.latestSeq ?? 0) > 0 && stageStore?.hasTurns != true))
+                    if isHydratingConversation {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(OrbitL10n.tr("Loading conversation…"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 22, weight: .light))
+                            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                        Text(
+                            store.isDraftNewSession
+                                ? OrbitL10n.tr("Start a new conversation")
+                                : OrbitL10n.tr("Ready — send a message to continue")
+                        )
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Color(nsColor: .labelColor))
+                        Text(OrbitPathLogic.shortPath(store.activeCwd))
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    }
                 }
-            case .ready:
-                Image(systemName: "sparkles")
-                    .font(.system(size: 22, weight: .light))
-                    .foregroundStyle(palette.fgMuted)
-                Text(
-                    store.isDraftNewSession
-                        ? OrbitL10n.tr("Start a new conversation")
-                        : OrbitL10n.tr("Ready — send a message to continue")
-                )
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(palette.fgPrimary)
-                Text(OrbitPathLogic.shortPath(store.activeCwd))
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(palette.fgMuted)
             }
+            .padding(24)
+            .environment(\.orbitPalette, palette)
         }
-        .padding(24)
-        .environment(\.orbitPalette, palette)
     }
 }
 
@@ -395,74 +578,38 @@ private struct OrbitStageBottomDockView: View {
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
     let dockMetrics: OrbitStageDockMetrics
-    let focusNonce: Int
+    @Bindable var hostState: OrbitStageBottomDockHostState
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
-        let pendingPermissions = store.activeStageStore?.stage?.pendingPermissions ?? []
 
-        VStack(spacing: 10) {
-            if !pendingPermissions.isEmpty {
-                ForEach(Array(pendingPermissions.prefix(2).enumerated()), id: \.offset) { _, item in
-                    if case let .permissionRequest(_, requestId, title, _, _, _, _, _, _, _, _) = item {
-                        OrbitMacSurfaceCard(cornerRadius: 11, fill: palette.overlay) {
-                            HStack(spacing: 10) {
-                                Circle()
-                                    .fill(palette.warning)
-                                    .frame(width: 8, height: 8)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(OrbitL10n.tr("Approval Required"))
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(palette.warning)
-                                    Text(title)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(palette.fgPrimary)
-                                        .lineLimit(2)
-                                }
-                                Spacer(minLength: 8)
-                                OrbitMacPillButton(title: OrbitL10n.tr("Deny"), tint: palette.danger) {
-                                    store.resolvePermission(requestId: requestId, decision: "decline")
-                                }
-                                OrbitMacPillButton(title: OrbitL10n.tr("Allow"), isProminent: true, tint: palette.direct) {
-                                    store.resolvePermission(requestId: requestId, decision: "allow")
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                        }
-                        .frame(maxWidth: preferences.density.stageMaxReadingWidth)
-                    }
+        OrbitLiquidGlassGroup(spacing: 10) {
+            VStack(spacing: 10) {
+                if let scope = store.activeScope, let stageStore = store.activeStageStore {
+                    OrbitMacStagePendingDecisionsDeck(
+                        store: store,
+                        preferences: preferences,
+                        stageStore: stageStore,
+                        hostId: scope.hostId,
+                        agentId: scope.agentId
+                    )
+                    .frame(maxWidth: preferences.density.stageMaxReadingWidth)
                 }
-            }
 
-            if store.activeStageStore?.effectiveHasOlderHistory == true {
-                OrbitMacPillButton(
-                    title: OrbitL10n.tr("Load earlier turns"),
-                    systemImage: "arrow.up.circle"
-                ) {
-                    store.loadOlderTurnsForActiveStage()
-                }
+                OrbitMacComposerBarView(
+                    store: store,
+                    preferences: preferences,
+                    focusNonce: hostState.focusNonce
+                )
+                .frame(maxWidth: preferences.density.stageMaxReadingWidth)
             }
-
-            OrbitMacComposerBarView(
-                store: store,
-                preferences: preferences,
-                focusNonce: focusNonce
-            )
-            .frame(maxWidth: preferences.density.stageMaxReadingWidth)
         }
-        .padding(.horizontal, 28)
-        .padding(.top, 18)
+        .padding(.leading, 34)
+        .padding(.trailing, 34 + hostState.overviewReserveWidth)
+        .padding(.top, 12)
         .padding(.bottom, 18)
         .frame(maxWidth: .infinity)
-        .background(
-            LinearGradient(
-                colors: [palette.canvas.opacity(0), palette.canvas.opacity(0.92), palette.canvas],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
         .environment(\.orbitPalette, palette)
         .environment(\.orbitDensity, preferences.density)
         .environment(\.orbitStageDockMetrics, dockMetrics)
@@ -475,8 +622,8 @@ private struct OrbitStageToastView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette = preferences.resolvedPalette(for: colorScheme)
         if let toast = store.toastBanner {
+            let palette = preferences.resolvedPalette(for: colorScheme)
             HStack(spacing: 6) {
                 Circle()
                     .fill(palette.direct)
@@ -487,9 +634,12 @@ private struct OrbitStageToastView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(palette.overlay, in: Capsule())
+            .background(
+                Capsule()
+                    .fill(palette.overlay)
+                    .shadow(color: Color.black.opacity(0.25), radius: 10, x: 0, y: 4)
+            )
             .overlay(Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5))
-            .shadow(color: Color.black.opacity(0.25), radius: 10, x: 0, y: 4)
             .environment(\.orbitPalette, palette)
         }
     }

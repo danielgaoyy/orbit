@@ -39,6 +39,7 @@ apps/apple/Packages/OrbitAppleKit/.build/
 apps/apple/Packages/OrbitAppleKit/.swiftpm/
 apps/macos/build/
 apps/macos/Orbit.xcodeproj/
+apps/macos/OrbitMac.xcodeproj/
 scripts/__pycache__/
 
 # Android Native (Gradle + JNI build outputs)

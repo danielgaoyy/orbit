@@ -10,6 +10,7 @@
 
 mod host_ops;
 mod records;
+mod session_ops;
 mod settings_crud;
 mod terminal;
 mod workbench;

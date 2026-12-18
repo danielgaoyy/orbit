@@ -1,6 +1,49 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 // MARK: - Platform Density & Orthogonal Typography (`apple-native-client-rfc.md` §4.4)
+
+/// Optional custom font-family overrides across UI chrome, conversation reading content,
+/// and monospaced code/diff surfaces (`nil` or `"system"` falls back to native Apple system fonts).
+public struct OrbitFontFamilySettings: Equatable, Hashable, Sendable, Codable {
+    public static let systemDefault = OrbitFontFamilySettings()
+
+    public var uiFontFamily: String?
+    public var contentFontFamily: String?
+    public var codeFontFamily: String?
+
+    public init(
+        uiFontFamily: String? = nil,
+        contentFontFamily: String? = nil,
+        codeFontFamily: String? = nil
+    ) {
+        self.uiFontFamily = Self.normalizeFamilyName(uiFontFamily)
+        self.contentFontFamily = Self.normalizeFamilyName(contentFontFamily)
+        self.codeFontFamily = Self.normalizeFamilyName(codeFontFamily)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let ui = try container.decodeIfPresent(String.self, forKey: .uiFontFamily)
+        let content = try container.decodeIfPresent(String.self, forKey: .contentFontFamily)
+        let code = try container.decodeIfPresent(String.self, forKey: .codeFontFamily)
+        self.init(uiFontFamily: ui, contentFontFamily: content, codeFontFamily: code)
+    }
+
+    public static func normalizeFamilyName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased() == "system" {
+            return nil
+        }
+        return trimmed
+    }
+}
 
 /// Separates mobile touch ergonomics (44pt hit targets + Dynamic Type) from macOS pointer
 /// ergonomics (26–30pt row heights, integer 15/13/11pt 3-tier scale, independent reading/code
@@ -29,6 +72,7 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
     public let readingFontSize: CGFloat
     public let codeFontSize: CGFloat
     public let uiScale: CGFloat
+    public let fontFamilies: OrbitFontFamilySettings
 
     public init(
         mode: Mode,
@@ -41,7 +85,8 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
         metaFontSize: CGFloat,
         readingFontSize: CGFloat,
         codeFontSize: CGFloat,
-        uiScale: CGFloat = 1.0
+        uiScale: CGFloat = 1.0,
+        fontFamilies: OrbitFontFamilySettings = .systemDefault
     ) {
         self.mode = mode
         self.hitTargetHeight = hitTargetHeight
@@ -54,6 +99,7 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
         self.readingFontSize = Self.clamp(readingFontSize, min: Self.minReadingFontSize, max: Self.maxReadingFontSize)
         self.codeFontSize = Self.clamp(codeFontSize, min: Self.minCodeFontSize, max: Self.maxCodeFontSize)
         self.uiScale = Self.clamp(uiScale, min: Self.minUIScale, max: Self.maxUIScale)
+        self.fontFamilies = fontFamilies
     }
 
     /// iOS / iPadOS / iPhone Duo touch ergonomics.
@@ -71,13 +117,24 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
         uiScale: 1.0
     )
 
-    /// macOS Raycast Agents-inspired pointer ergonomics (calm 28pt sidebar rows, 15/13/11pt scale).
+    /// Native macOS pointer ergonomics: follows Apple's AppKit `NSOutlineView(.sourceList)` Medium
+    /// row height (`32pt` on macOS 26+ Liquid Glass, `28pt` on macOS 14–15), `13pt` system UI font,
+    /// and `740pt` stage reading column.
+    private static var defaultMacOSSidebarRowHeight: CGFloat {
+        #if os(macOS)
+        if #available(macOS 26.0, *) {
+            return 32
+        }
+        #endif
+        return 28
+    }
+
     public static let macOSPointerDefault = OrbitPlatformDensity(
         mode: .pointer,
-        hitTargetHeight: 28,
-        sidebarRowHeight: 28,
+        hitTargetHeight: defaultMacOSSidebarRowHeight,
+        sidebarRowHeight: defaultMacOSSidebarRowHeight,
         toolbarHeight: 38,
-        stageMaxReadingWidth: 820,
+        stageMaxReadingWidth: 740,
         primaryFontSize: 15,
         secondaryFontSize: 13,
         metaFontSize: 11,
@@ -97,7 +154,8 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
     public func withOverrides(
         readingFontSize: CGFloat? = nil,
         codeFontSize: CGFloat? = nil,
-        uiScale: CGFloat? = nil
+        uiScale: CGFloat? = nil,
+        fontFamilies: OrbitFontFamilySettings? = nil
     ) -> OrbitPlatformDensity {
         OrbitPlatformDensity(
             mode: mode,
@@ -110,16 +168,207 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
             metaFontSize: metaFontSize,
             readingFontSize: readingFontSize ?? self.readingFontSize,
             codeFontSize: codeFontSize ?? self.codeFontSize,
-            uiScale: uiScale ?? self.uiScale
+            uiScale: uiScale ?? self.uiScale,
+            fontFamilies: fontFamilies ?? self.fontFamilies
         )
     }
 
+    public var scaledPrimaryFontSize: CGFloat {
+        (primaryFontSize * uiScale).rounded()
+    }
+
+    public var scaledSecondaryFontSize: CGFloat {
+        (secondaryFontSize * uiScale).rounded()
+    }
+
+    public var scaledMetaFontSize: CGFloat {
+        (metaFontSize * uiScale).rounded()
+    }
+
+    public var scaledReadingFontSize: CGFloat {
+        (readingFontSize * uiScale).rounded()
+    }
+
+    public var scaledCodeFontSize: CGFloat {
+        (codeFontSize * uiScale).rounded()
+    }
+
+    /// Resolves a SwiftUI `Font` for interface chrome controls, honoring optional `uiFontFamily`.
+    public func uiFont(
+        size: CGFloat? = nil,
+        weight: Font.Weight = .regular,
+        italic: Bool = false,
+        scaled: Bool = true,
+        families: OrbitFontFamilySettings? = nil
+    ) -> Font {
+        let baseSize = size ?? secondaryFontSize
+        let resolvedSize = Self.resolvedPointSize(baseSize, scale: scaled ? uiScale : 1.0)
+        let family = OrbitFontFamilySettings.normalizeFamilyName((families ?? fontFamilies).uiFontFamily)
+        return Self.resolveSwiftUIFont(family: family, size: resolvedSize, weight: weight, italic: italic, design: .default)
+    }
+
+    /// Resolves a SwiftUI `Font` for conversation reading prose, honoring optional `contentFontFamily`.
+    public func contentFont(
+        size: CGFloat? = nil,
+        weight: Font.Weight = .regular,
+        italic: Bool = false,
+        scaled: Bool = true,
+        families: OrbitFontFamilySettings? = nil
+    ) -> Font {
+        let baseSize = size ?? readingFontSize
+        let resolvedSize = Self.resolvedPointSize(baseSize, scale: scaled ? uiScale : 1.0)
+        let family = OrbitFontFamilySettings.normalizeFamilyName((families ?? fontFamilies).contentFontFamily)
+        return Self.resolveSwiftUIFont(family: family, size: resolvedSize, weight: weight, italic: italic, design: .default)
+    }
+
+    /// Resolves a SwiftUI `Font` for monospaced code, diffs, and paths, honoring optional `codeFontFamily`.
+    public func codeFont(
+        size: CGFloat? = nil,
+        weight: Font.Weight = .regular,
+        italic: Bool = false,
+        scaled: Bool = true,
+        families: OrbitFontFamilySettings? = nil
+    ) -> Font {
+        let baseSize = size ?? codeFontSize
+        let resolvedSize = Self.resolvedPointSize(baseSize, scale: scaled ? uiScale : 1.0)
+        let family = OrbitFontFamilySettings.normalizeFamilyName((families ?? fontFamilies).codeFontFamily)
+        return Self.resolveSwiftUIFont(family: family, size: resolvedSize, weight: weight, italic: italic, design: .monospaced)
+    }
+
     public var scaledReadingFont: Font {
-        .system(size: (readingFontSize * uiScale).rounded(), weight: .regular, design: .default)
+        contentFont()
     }
 
     public var scaledCodeFont: Font {
-        .system(size: (codeFontSize * uiScale).rounded(), weight: .regular, design: .monospaced)
+        codeFont()
+    }
+
+    #if canImport(AppKit) && !canImport(UIKit)
+    /// Resolves a native AppKit `NSFont` for interface chrome, honoring optional `uiFontFamily`.
+    public func nsUIFont(
+        size: CGFloat? = nil,
+        weight: NSFont.Weight = .regular,
+        italic: Bool = false,
+        scaled: Bool = true,
+        families: OrbitFontFamilySettings? = nil
+    ) -> NSFont {
+        let baseSize = size ?? secondaryFontSize
+        let resolvedSize = Self.resolvedPointSize(baseSize, scale: scaled ? uiScale : 1.0)
+        let family = OrbitFontFamilySettings.normalizeFamilyName((families ?? fontFamilies).uiFontFamily)
+        return Self.resolveNSFont(family: family, size: resolvedSize, weight: weight, italic: italic, monospaced: false)
+    }
+
+    /// Resolves a native AppKit `NSFont` for conversation reading prose, honoring optional `contentFontFamily`.
+    public func nsContentFont(
+        size: CGFloat? = nil,
+        weight: NSFont.Weight = .regular,
+        italic: Bool = false,
+        scaled: Bool = true,
+        families: OrbitFontFamilySettings? = nil
+    ) -> NSFont {
+        let baseSize = size ?? readingFontSize
+        let resolvedSize = Self.resolvedPointSize(baseSize, scale: scaled ? uiScale : 1.0)
+        let family = OrbitFontFamilySettings.normalizeFamilyName((families ?? fontFamilies).contentFontFamily)
+        return Self.resolveNSFont(family: family, size: resolvedSize, weight: weight, italic: italic, monospaced: false)
+    }
+
+    /// Resolves a native AppKit `NSFont` for code/diff surfaces, honoring optional `codeFontFamily`.
+    public func nsCodeFont(
+        size: CGFloat? = nil,
+        weight: NSFont.Weight = .regular,
+        italic: Bool = false,
+        scaled: Bool = true,
+        families: OrbitFontFamilySettings? = nil
+    ) -> NSFont {
+        let baseSize = size ?? codeFontSize
+        let resolvedSize = Self.resolvedPointSize(baseSize, scale: scaled ? uiScale : 1.0)
+        let family = OrbitFontFamilySettings.normalizeFamilyName((families ?? fontFamilies).codeFontFamily)
+        return Self.resolveNSFont(family: family, size: resolvedSize, weight: weight, italic: italic, monospaced: true)
+    }
+
+    private static func resolveNSFont(
+        family: String?,
+        size: CGFloat,
+        weight: NSFont.Weight,
+        italic: Bool,
+        monospaced: Bool
+    ) -> NSFont {
+        let fallback: NSFont = monospaced
+            ? .monospacedSystemFont(ofSize: size, weight: weight)
+            : .systemFont(ofSize: size, weight: weight)
+        let base: NSFont
+        if let family, let custom = NSFont(name: family, size: size) {
+            base = custom
+        } else {
+            base = fallback
+        }
+        let wantsBold = weight.rawValue >= NSFont.Weight.semibold.rawValue
+        guard italic || (family != nil && wantsBold) else {
+            return base
+        }
+        var traits = base.fontDescriptor.symbolicTraits
+        if italic { traits.insert(.italic) }
+        if family != nil && wantsBold { traits.insert(.bold) }
+        let descriptor = base.fontDescriptor.withSymbolicTraits(traits)
+        return NSFont(descriptor: descriptor, size: size) ?? base
+    }
+    #endif
+
+    #if canImport(UIKit)
+    /// Resolves a native UIKit `UIFont` for code/diff surfaces, honoring optional `codeFontFamily`.
+    public func uiPlatformCodeFont(
+        size: CGFloat? = nil,
+        weight: UIFont.Weight = .regular,
+        italic: Bool = false,
+        scaled: Bool = true,
+        families: OrbitFontFamilySettings? = nil
+    ) -> UIFont {
+        let baseSize = size ?? codeFontSize
+        let resolvedSize = Self.resolvedPointSize(baseSize, scale: scaled ? uiScale : 1.0)
+        let family = OrbitFontFamilySettings.normalizeFamilyName((families ?? fontFamilies).codeFontFamily)
+        let base: UIFont
+        if let family, let custom = UIFont(name: family, size: resolvedSize) {
+            base = custom
+        } else {
+            base = .monospacedSystemFont(ofSize: resolvedSize, weight: weight)
+        }
+        let wantsBold = weight.rawValue >= UIFont.Weight.semibold.rawValue
+        guard italic || (family != nil && wantsBold) else {
+            return base
+        }
+        var traits = base.fontDescriptor.symbolicTraits
+        if italic { traits.insert(.traitItalic) }
+        if family != nil && wantsBold { traits.insert(.traitBold) }
+        if let descriptor = base.fontDescriptor.withSymbolicTraits(traits) {
+            return UIFont(descriptor: descriptor, size: resolvedSize)
+        }
+        return base
+    }
+    #endif
+
+    private static func resolvedPointSize(_ base: CGFloat, scale: CGFloat) -> CGFloat {
+        let safeBase = base.isFinite && base > 0 ? base : 13
+        let safeScale = scale.isFinite && scale > 0 ? scale : 1.0
+        return max(8, (safeBase * safeScale).rounded())
+    }
+
+    private static func resolveSwiftUIFont(
+        family: String?,
+        size: CGFloat,
+        weight: Font.Weight,
+        italic: Bool,
+        design: Font.Design
+    ) -> Font {
+        var font: Font
+        if let family {
+            font = Font.custom(family, fixedSize: size).weight(weight)
+        } else {
+            font = Font.system(size: size, weight: weight, design: design)
+        }
+        if italic {
+            font = font.italic()
+        }
+        return font
     }
 
     private static func clamp(_ value: CGFloat, min lower: CGFloat, max upper: CGFloat) -> CGFloat {

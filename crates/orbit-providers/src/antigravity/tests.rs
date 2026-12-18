@@ -17364,3 +17364,338 @@ done
     assert!(captured_env.contains("KEY=\n"));
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_antigravity_quota_preflight_skips_usage_when_unauthenticated_or_revoked_and_labels_keyring_email()
+ {
+    let root = std::env::temp_dir().join(format!(
+        "orbit_agy_quota_preflight_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let mode_path = root.join("mode");
+    let calls_path = root.join("calls.log");
+    let mock_agy = root.join("agy");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+mode = open({mode_path:?}).read().strip()
+args = sys.argv[1:]
+with open({calls_path:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+
+if args == ["login", "--status"]:
+    if mode == "not_signed_in":
+        sys.stderr.write("Error: not signed in; run 'agy login' to sign in\n")
+        sys.exit(1)
+    if mode == "revoked":
+        sys.stderr.write("Error: not signed in (saved credentials are expired or revoked); run 'agy login' to sign in\n")
+        sys.exit(1)
+    if mode == "adc_invalid":
+        sys.stderr.write("W1218 21:57:33.848183 54 adc_auth.go:43] adcAuth: failed to load credentials\n")
+        sys.stderr.write("Error: application default credentials (ADC) are not configured or invalid; run 'gcloud auth application-default login'\n")
+        sys.exit(1)
+    if mode == "signed_in":
+        print("Signed in as keyring@example.com (Google OAuth).")
+        sys.exit(0)
+    if mode == "legacy_cli":
+        sys.stderr.write("unknown flag: --status\n")
+        sys.exit(2)
+
+if args[:2] == ["-p", "/usage"]:
+    print(json.dumps({{
+        "status": "SUCCESS",
+        "command": {{"data": {{
+            "tier": "Pro",
+            "remaining_credits": 12.0,
+            "groups": [{{"name": "Gemini", "buckets": [{{"name": "5h", "remaining_fraction": 0.7}}]}}]
+        }}}}
+    }}))
+    sys.exit(0)
+
+sys.exit(1)
+"#,
+        mode_path = mode_path.to_string_lossy(),
+        calls_path = calls_path.to_string_lossy(),
+    );
+    write_executable_mock_agy_script(&mock_agy, &script);
+    let probe_mutex = tokio::sync::Mutex::new(());
+
+    // A. Host default not signed in -> Unauthenticated, `/usage` never invoked.
+    std::fs::write(&mode_path, "not_signed_in").expect("mode");
+    std::fs::write(&calls_path, "").expect("clear");
+    let snap = probe_antigravity_quota_with_options(AgyQuotaProbeOptions {
+        executable: &mock_agy,
+        mutex: &probe_mutex,
+        lock_path: None,
+        usage_timeout: Duration::from_secs(5),
+        credits_timeout: Duration::from_secs(5),
+        lock_wait_timeout: Duration::from_secs(5),
+        agy_data_dir: None,
+        preflight_login_status: true,
+        uses_api_key_fallback: false,
+    })
+    .await;
+    assert_eq!(
+        snap.status,
+        Some(orbit_protocol::QuotaProbeStatus::Unauthenticated)
+    );
+    assert!(
+        snap.error
+            .as_deref()
+            .is_some_and(|e| e.contains("not signed in"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(&calls_path).expect("calls").trim(),
+        "login --status"
+    );
+
+    // B. Host default credentials expired/revoked -> Unauthenticated, `/usage` never invoked.
+    std::fs::write(&mode_path, "revoked").expect("mode");
+    std::fs::write(&calls_path, "").expect("clear");
+    let snap = probe_antigravity_quota_with_options(AgyQuotaProbeOptions {
+        executable: &mock_agy,
+        mutex: &probe_mutex,
+        lock_path: None,
+        usage_timeout: Duration::from_secs(5),
+        credits_timeout: Duration::from_secs(5),
+        lock_wait_timeout: Duration::from_secs(5),
+        agy_data_dir: None,
+        preflight_login_status: true,
+        uses_api_key_fallback: false,
+    })
+    .await;
+    assert_eq!(
+        snap.status,
+        Some(orbit_protocol::QuotaProbeStatus::Unauthenticated)
+    );
+    assert!(
+        snap.error
+            .as_deref()
+            .is_some_and(|e| e.contains("expired or revoked"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(&calls_path).expect("calls").trim(),
+        "login --status"
+    );
+
+    // C. Invalid ADC -> UnsupportedAuth, extracts `Error:` line, `/usage` never invoked.
+    std::fs::write(&mode_path, "adc_invalid").expect("mode");
+    std::fs::write(&calls_path, "").expect("clear");
+    let snap = probe_antigravity_quota_with_options(AgyQuotaProbeOptions {
+        executable: &mock_agy,
+        mutex: &probe_mutex,
+        lock_path: None,
+        usage_timeout: Duration::from_secs(5),
+        credits_timeout: Duration::from_secs(5),
+        lock_wait_timeout: Duration::from_secs(5),
+        agy_data_dir: None,
+        preflight_login_status: true,
+        uses_api_key_fallback: false,
+    })
+    .await;
+    assert_eq!(
+        snap.status,
+        Some(orbit_protocol::QuotaProbeStatus::UnsupportedAuth)
+    );
+    assert!(
+        snap.error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Error: application default credentials (ADC)"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(&calls_path).expect("calls").trim(),
+        "login --status"
+    );
+
+    // D. GEMINI_API_KEY without OAuth -> UnsupportedAuth, `/usage` never invoked.
+    std::fs::write(&mode_path, "not_signed_in").expect("mode");
+    std::fs::write(&calls_path, "").expect("clear");
+    let snap = probe_antigravity_quota_with_options(AgyQuotaProbeOptions {
+        executable: &mock_agy,
+        mutex: &probe_mutex,
+        lock_path: None,
+        usage_timeout: Duration::from_secs(5),
+        credits_timeout: Duration::from_secs(5),
+        lock_wait_timeout: Duration::from_secs(5),
+        agy_data_dir: None,
+        preflight_login_status: true,
+        uses_api_key_fallback: true,
+    })
+    .await;
+    assert_eq!(
+        snap.status,
+        Some(orbit_protocol::QuotaProbeStatus::UnsupportedAuth)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&calls_path).expect("calls").trim(),
+        "login --status"
+    );
+
+    // E. Signed-in host keyring -> runs `/usage` and uses preflight email as label fallback.
+    std::fs::write(&mode_path, "signed_in").expect("mode");
+    std::fs::write(&calls_path, "").expect("clear");
+    let snap = probe_antigravity_quota_with_options(AgyQuotaProbeOptions {
+        executable: &mock_agy,
+        mutex: &probe_mutex,
+        lock_path: None,
+        usage_timeout: Duration::from_secs(5),
+        credits_timeout: Duration::from_secs(5),
+        lock_wait_timeout: Duration::from_secs(5),
+        agy_data_dir: None,
+        preflight_login_status: true,
+        uses_api_key_fallback: false,
+    })
+    .await;
+    assert_eq!(snap.status, Some(orbit_protocol::QuotaProbeStatus::Ready));
+    assert_eq!(
+        snap.account_label.as_deref(),
+        Some("keyring@example.com (Pro)")
+    );
+    assert_eq!(snap.windows.len(), 1);
+
+    // F. Older `agy` without `login --status` -> indeterminate preflight falls back to `/usage`.
+    std::fs::write(&mode_path, "legacy_cli").expect("mode");
+    std::fs::write(&calls_path, "").expect("clear");
+    let snap = probe_antigravity_quota_with_options(AgyQuotaProbeOptions {
+        executable: &mock_agy,
+        mutex: &probe_mutex,
+        lock_path: None,
+        usage_timeout: Duration::from_secs(5),
+        credits_timeout: Duration::from_secs(5),
+        lock_wait_timeout: Duration::from_secs(5),
+        agy_data_dir: None,
+        preflight_login_status: true,
+        uses_api_key_fallback: false,
+    })
+    .await;
+    assert_eq!(snap.status, Some(orbit_protocol::QuotaProbeStatus::Ready));
+    assert_eq!(snap.account_label.as_deref(), Some("Pro"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_antigravity_quota_in_dir_skips_usage_when_isolated_slot_token_is_revoked() {
+    let home = std::env::temp_dir().join(format!(
+        "orbit_agy_slot_revoked_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let data = home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&data).expect("mkdir slot");
+    std::fs::write(data.join("antigravity-oauth-token-unified-session"), b"").expect("flag");
+    std::fs::write(
+        data.join("antigravity-oauth-token-unified"),
+        r#"{"auth_method":"consumer","id_token_email":"revoked@example.com","token":{"refresh_token":"r_expired"}}"#,
+    )
+    .expect("token file");
+
+    let calls_path = home.join("calls.log");
+    let mock_agy = home.join("agy");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{calls}'
+if test "$1" = login && test "${{2:-}}" = --status; then
+    printf '%s\n' "Error: not signed in (saved credentials are expired or revoked); run 'agy login' to sign in" >&2
+    exit 1
+fi
+exit 99
+"#,
+        calls = calls_path.to_string_lossy().replace('\'', "'\\''"),
+    );
+    write_executable_mock_agy_script(&mock_agy, &script);
+
+    let snap = probe_antigravity_quota_in_dir(&mock_agy, &home, "slot_2").await;
+    assert_eq!(
+        snap.status,
+        Some(orbit_protocol::QuotaProbeStatus::Unauthenticated)
+    );
+    assert_eq!(snap.account_slot_id.as_deref(), Some("slot_2"));
+    assert_eq!(snap.account_label.as_deref(), Some("revoked@example.com"));
+    assert!(
+        snap.error
+            .as_deref()
+            .is_some_and(|e| e.contains("expired or revoked"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(&calls_path).expect("calls").trim(),
+        "login --status",
+        "revoked isolated slot must never invoke `agy -p /usage`"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_antigravity_quota_headless_guard_suppresses_browser_launch_and_aborts_immediately() {
+    let root = std::env::temp_dir().join(format!(
+        "orbit_agy_nobrowser_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let pid_path = root.join("child.pid");
+    let mock_agy = root.join("agy");
+    // Simulate `agy -p /usage` falling into interactive OAuth (`open <url>` then waiting on
+    // localhost OAuth callback) after an indeterminate preflight or mid-probe revocation.
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s' "$$" > '{pid}'
+open "https://accounts.google.com/o/oauth2/auth?client_id=test" || true
+exec sleep 30
+"#,
+        pid = pid_path.to_string_lossy().replace('\'', "'\\''"),
+    );
+    write_executable_mock_agy_script(&mock_agy, &script);
+
+    let probe_mutex = tokio::sync::Mutex::new(());
+    let started = std::time::Instant::now();
+    let snap = probe_antigravity_quota_with_options(AgyQuotaProbeOptions {
+        executable: &mock_agy,
+        mutex: &probe_mutex,
+        lock_path: None,
+        usage_timeout: Duration::from_secs(10),
+        credits_timeout: Duration::from_secs(5),
+        lock_wait_timeout: Duration::from_secs(5),
+        agy_data_dir: None,
+        preflight_login_status: false,
+        uses_api_key_fallback: false,
+    })
+    .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "headless browser-suppression guard must abort promptly instead of waiting 10s (took {elapsed:?})"
+    );
+    assert_eq!(
+        snap.status,
+        Some(orbit_protocol::QuotaProbeStatus::Unauthenticated)
+    );
+    assert!(
+        snap.error
+            .as_deref()
+            .is_some_and(|e| e.contains("suppressed interactive browser login")),
+        "unexpected error: {:?}",
+        snap.error
+    );
+
+    let pid_str = std::fs::read_to_string(&pid_path)
+        .expect("read pid")
+        .trim()
+        .to_string();
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", "--", &pid_str])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        !alive,
+        "suppressed agy child pid={pid_str} must be killed and reaped"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -21,6 +21,10 @@ public final class OrbitFleetStore {
     public private(set) var isRefreshingFleet: Bool = false
     public private(set) var lastFleetRevision: UInt64 = 0
     public private(set) var lastSidebarRevision: UInt64 = 0
+    /// Monotonic snapshot counters bumped strictly when `sidebar` or `hosts` actually mutate
+    /// (including same-revision search/filter refreshes and quiet read updates).
+    public private(set) var sidebarSnapshotVersion: UInt64 = 0
+    public private(set) var hostsVersion: UInt64 = 0
 
     public var selectedHostId: String?
     public var selectedAgentId: String?
@@ -59,45 +63,75 @@ public final class OrbitFleetStore {
     }
 
     public func selectSession(hostId: String?, agentId: String?, cwd: String? = nil) {
-        selectedHostId = hostId
-        selectedAgentId = agentId
-        if let cwd {
+        if selectedHostId != hostId {
+            selectedHostId = hostId
+        }
+        if selectedAgentId != agentId {
+            selectedAgentId = agentId
+        }
+        if let cwd, activeCwd != cwd {
             activeCwd = cwd
         }
     }
 
     /// Directly applies a fleet overview snapshot (useful for facade bridging and unit tests).
     public func applyOverview(_ next: FfiFleetOverview) {
-        overview = next
-        hosts = next.hosts
-        totalPendingApprovals = next.totalPendingApprovals
-        lastFleetRevision = max(lastFleetRevision, next.revision)
+        if overview != next {
+            overview = next
+        }
+        if hosts != next.hosts {
+            hosts = next.hosts
+            hostsVersion &+= 1
+        }
+        if totalPendingApprovals != next.totalPendingApprovals {
+            totalPendingApprovals = next.totalPendingApprovals
+        }
+        let nextRev = max(lastFleetRevision, next.revision)
+        if lastFleetRevision != nextRev {
+            lastFleetRevision = nextRev
+        }
 
-        // Prune removed hosts from cached details so deleted hosts never linger in memory.
-        let liveIds = Set(next.hosts.map(\.hostId))
-        hostDetailsById = hostDetailsById.filter { liveIds.contains($0.key) }
+        // Prune removed hosts from cached details only when a stale key is actually present,
+        // preventing unconditional `@Observable` invalidation of `hostDetailsById` on every tick.
+        if !hostDetailsById.isEmpty {
+            let liveIds = Set(next.hosts.map(\.hostId))
+            if hostDetailsById.keys.contains(where: { !liveIds.contains($0) }) {
+                hostDetailsById = hostDetailsById.filter { liveIds.contains($0.key) }
+            }
+        }
     }
 
     public func applySidebar(_ next: FfiFleetSidebar) {
-        sidebar = next
-        lastSidebarRevision = max(lastSidebarRevision, next.revision)
+        if sidebar != next {
+            sidebar = next
+            sidebarSnapshotVersion &+= 1
+        }
+        let nextRev = max(lastSidebarRevision, next.revision)
+        if lastSidebarRevision != nextRev {
+            lastSidebarRevision = nextRev
+        }
     }
 
     public func applyHostDetail(_ detail: FfiHostDetail, forHostId hostId: String) {
-        hostDetailsById[hostId] = detail
+        if hostDetailsById[hostId] != detail {
+            hostDetailsById[hostId] = detail
+        }
     }
 
     /// Pulls `fleetOverview()` off the main thread with stale-response suppression.
     public func refreshOverview(
-        core: OrbitMobileCore,
+        core: OrbitMobileCoreProtocol,
         executor: OrbitCoreExecutor = .shared,
-        lane: OrbitCoreLane = .userInitiated
+        lane: OrbitCoreLane = .userInitiated,
+        silent: Bool = false
     ) async {
         overviewGeneration &+= 1
         let gen = overviewGeneration
-        isRefreshingFleet = true
+        if !silent && !isRefreshingFleet {
+            isRefreshingFleet = true
+        }
         defer {
-            if overviewGeneration == gen {
+            if overviewGeneration == gen && isRefreshingFleet {
                 isRefreshingFleet = false
             }
         }
@@ -111,7 +145,7 @@ public final class OrbitFleetStore {
 
     /// Pulls `fleetSidebar(...)` off the main thread with stale-response suppression.
     public func refreshSidebar(
-        core: OrbitMobileCore,
+        core: OrbitMobileCoreProtocol,
         executor: OrbitCoreExecutor = .shared,
         lane: OrbitCoreLane = .userInitiated
     ) async {
@@ -141,7 +175,7 @@ public final class OrbitFleetStore {
     /// Pulls `hostDetail(hostId:)` off the main thread with per-host stale-response suppression.
     public func refreshHostDetail(
         hostId: String,
-        core: OrbitMobileCore,
+        core: OrbitMobileCoreProtocol,
         executor: OrbitCoreExecutor = .shared,
         lane: OrbitCoreLane = .userInitiated
     ) async {
@@ -154,28 +188,78 @@ public final class OrbitFleetStore {
         }
         guard hostDetailGenerationByHost[hostId] == nextGen else { return }
         if let fetched {
-            hostDetailsById[hostId] = fetched
-        } else {
+            applyHostDetail(fetched, forHostId: hostId)
+        } else if hostDetailsById[hostId] != nil {
             hostDetailsById.removeValue(forKey: hostId)
         }
     }
 
-    /// Reacts to a coalesced `OrbitCoreInvalidationBatch` from `OrbitCoreEventBridge`.
-    public func applyInvalidation(
-        _ batch: OrbitCoreInvalidationBatch,
-        core: OrbitMobileCore,
+    /// Warms per-host detail snapshots (`discoveredProjects`, `archivedAgents`, `goalRuns`,
+    /// `schedules`, `providerSubagents`, `quotas`) across every online host in the fleet.
+    /// Uses `.userInitiated` for the currently selected host and `.utility` for non-selected hosts
+    /// so background fleet warming never contends with foreground UX.
+    public func refreshAllOnlineHostDetails(
+        core: OrbitMobileCoreProtocol,
         executor: OrbitCoreExecutor = .shared
     ) async {
-        if batch.fleetRevision != nil {
-            await refreshOverview(core: core, executor: executor)
-            await refreshSidebar(core: core, executor: executor)
-        } else if !batch.hosts.isEmpty {
-            await refreshSidebar(core: core, executor: executor)
+        var seen = Set<String>()
+        var onlineHostIds: [String] = []
+        for host in hosts {
+            let isOnline = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
+            guard isOnline, !host.hostId.isEmpty, seen.insert(host.hostId).inserted else {
+                continue
+            }
+            onlineHostIds.append(host.hostId)
+        }
+        guard !onlineHostIds.isEmpty else { return }
+
+        let activeHostId = selectedHostId
+        onlineHostIds.sort { lhs, rhs in
+            lhs == activeHostId && rhs != activeHostId
         }
 
-        for hostId in batch.hosts.keys {
-            if hostId == selectedHostId || hostDetailsById[hostId] != nil {
-                await refreshHostDetail(hostId: hostId, core: core, executor: executor)
+        await withTaskGroup(of: Void.self) { group in
+            for hostId in onlineHostIds {
+                guard !Task.isCancelled else { break }
+                let lane: OrbitCoreLane = (hostId == activeHostId) ? .userInitiated : .utility
+                group.addTask { @MainActor in
+                    guard !Task.isCancelled else { return }
+                    await self.refreshHostDetail(hostId: hostId, core: core, executor: executor, lane: lane)
+                }
+            }
+        }
+    }
+
+    /// Reacts to a coalesced `OrbitCoreInvalidationBatch` from `OrbitCoreEventBridge`,
+    /// running independent overview, sidebar, and per-host detail pulls concurrently.
+    public func applyInvalidation(
+        _ batch: OrbitCoreInvalidationBatch,
+        core: OrbitMobileCoreProtocol,
+        executor: OrbitCoreExecutor = .shared
+    ) async {
+        let shouldRefreshOverview = batch.fleetRevision != nil
+        let shouldRefreshSidebar = shouldRefreshOverview || !batch.hosts.isEmpty
+        let activeHostId = selectedHostId
+        let hostIdsToRefresh = batch.hosts.keys.filter { hostId in
+            hostId == activeHostId || hostDetailsById[hostId] != nil
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            if shouldRefreshOverview {
+                group.addTask { @MainActor in
+                    await self.refreshOverview(core: core, executor: executor, silent: true)
+                }
+            }
+            if shouldRefreshSidebar {
+                group.addTask { @MainActor in
+                    await self.refreshSidebar(core: core, executor: executor)
+                }
+            }
+            for hostId in hostIdsToRefresh {
+                let lane: OrbitCoreLane = (hostId == activeHostId) ? .userInitiated : .utility
+                group.addTask { @MainActor in
+                    await self.refreshHostDetail(hostId: hostId, core: core, executor: executor, lane: lane)
+                }
             }
         }
     }
@@ -191,6 +275,8 @@ public final class OrbitFleetStore {
         totalPendingApprovals = 0
         lastFleetRevision = 0
         lastSidebarRevision = 0
+        sidebarSnapshotVersion &+= 1
+        hostsVersion &+= 1
         isRefreshingFleet = false
         selectedHostId = nil
         selectedAgentId = nil

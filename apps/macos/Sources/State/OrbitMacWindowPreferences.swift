@@ -18,6 +18,29 @@ public final class OrbitMacWindowPreferences {
         static let sendOnEnter = "orbit.macos.sendOnEnter"
         static let globalHotkeyPreset = "orbit.macos.globalHotkeyPreset"
         static let showMenuBarItem = "orbit.macos.showMenuBarItem"
+        static let isOverviewPanelOpen = "orbit.macos.overviewPanelOpen"
+        static let collapsedOverviewSections = "orbit.macos.collapsedOverviewSections"
+        static let uiFontFamily = "orbit.macos.uiFontFamily"
+        static let contentFontFamily = "orbit.macos.contentFontFamily"
+        static let codeFontFamily = "orbit.macos.codeFontFamily"
+        static let diffLayoutMode = "orbit.macos.diffLayoutMode"
+        static let stepDisplayMode = "orbit.macos.stepDisplayMode"
+        static let defaultUseWorktree = "orbit.macos.defaultUseWorktree"
+        static let worktreeBranchPrefix = "orbit.macos.worktreeBranchPrefix"
+        static let preferredExternalEditor = "orbit.macos.preferredExternalEditor"
+        static let hasCompletedOnboarding = "orbit.macos.hasCompletedOnboarding"
+        static let detachedTerminalSize = "orbit.macos.detachedTerminalSize"
+    }
+
+    public enum DiffLayoutMode: String, CaseIterable, Equatable, Sendable {
+        case unified
+        case split
+    }
+
+    public enum StepDisplayMode: String, CaseIterable, Equatable, Sendable {
+        case alwaysCollapsed = "always_collapsed"
+        case expandActive = "expand_active"
+        case alwaysExpanded = "always_expanded"
     }
 
     @ObservationIgnored
@@ -79,11 +102,90 @@ public final class OrbitMacWindowPreferences {
         didSet { defaults.set(showMenuBarItem, forKey: Keys.showMenuBarItem) }
     }
 
+    public var isOverviewPanelOpen: Bool {
+        didSet { defaults.set(isOverviewPanelOpen, forKey: Keys.isOverviewPanelOpen) }
+    }
+
+    public var collapsedOverviewSections: Set<String> {
+        didSet {
+            defaults.set(Array(collapsedOverviewSections).sorted(), forKey: Keys.collapsedOverviewSections)
+        }
+    }
+
+    public var fontFamilies: OrbitFontFamilySettings {
+        didSet {
+            defaults.set(fontFamilies.uiFontFamily, forKey: Keys.uiFontFamily)
+            defaults.set(fontFamilies.contentFontFamily, forKey: Keys.contentFontFamily)
+            defaults.set(fontFamilies.codeFontFamily, forKey: Keys.codeFontFamily)
+        }
+    }
+
+    public var diffLayoutMode: DiffLayoutMode {
+        didSet { defaults.set(diffLayoutMode.rawValue, forKey: Keys.diffLayoutMode) }
+    }
+
+    public var stepDisplayMode: StepDisplayMode {
+        didSet { defaults.set(stepDisplayMode.rawValue, forKey: Keys.stepDisplayMode) }
+    }
+
+    public var defaultUseWorktree: Bool {
+        didSet { defaults.set(defaultUseWorktree, forKey: Keys.defaultUseWorktree) }
+    }
+
+    public var worktreeBranchPrefix: String {
+        didSet { defaults.set(worktreeBranchPrefix, forKey: Keys.worktreeBranchPrefix) }
+    }
+
+    public var preferredExternalEditor: String {
+        didSet { defaults.set(preferredExternalEditor, forKey: Keys.preferredExternalEditor) }
+    }
+
+    public var hasCompletedOnboarding: Bool {
+        didSet { defaults.set(hasCompletedOnboarding, forKey: Keys.hasCompletedOnboarding) }
+    }
+
+    public var detachedTerminalSize: CGSize {
+        didSet {
+            let clamped = Self.clampDetachedTerminalSize(detachedTerminalSize)
+            if clamped != detachedTerminalSize {
+                detachedTerminalSize = clamped
+                return
+            }
+            defaults.set("\(Int(clamped.width))x\(Int(clamped.height))", forKey: Keys.detachedTerminalSize)
+        }
+    }
+
+    private static func clampDetachedTerminalSize(_ size: CGSize) -> CGSize {
+        let width = size.width.isFinite ? size.width : 860
+        let height = size.height.isFinite ? size.height : 540
+        return CGSize(
+            width: min(max(width, 460), 2000),
+            height: min(max(height, 300), 1400)
+        )
+    }
+
+    /// Monotonic signal incremented on every explicit zoom shortcut/menu action (including boundary hits).
+    public private(set) var zoomHudNonce: UInt64 = 0
+    public private(set) var zoomHudBoundaryHit: Int = 0 // -1 min, 0 normal, +1 max
+
+    public func isOverviewSectionCollapsed(_ section: OrbitOverviewSectionID) -> Bool {
+        collapsedOverviewSections.contains(section.rawValue)
+    }
+
+    public func toggleOverviewSection(_ section: OrbitOverviewSectionID) {
+        if collapsedOverviewSections.contains(section.rawValue) {
+            collapsedOverviewSections.remove(section.rawValue)
+        } else {
+            collapsedOverviewSections.insert(section.rawValue)
+        }
+    }
+
     /// Bumped whenever `NSApp.effectiveAppearance` changes so `.system` Dark/Light toggles
     /// immediately trigger `@Observable` CoreText redraws in `OrbitStageDocumentView`.
     public private(set) var systemAppearanceEpoch: UInt64 = 0
 
     public func notifySystemAppearanceChanged() {
+        guard appearanceMode == .system else { return }
         systemAppearanceEpoch &+= 1
     }
 
@@ -93,18 +195,18 @@ public final class OrbitMacWindowPreferences {
         self.appearanceMode = OrbitAppearanceMode.fromStorage(storedMode)
 
         let storedReading = defaults.double(forKey: Keys.readingFontSize)
-        self.readingFontSize = storedReading > 0
-            ? CGFloat(storedReading)
+        self.readingFontSize = (storedReading > 0 && storedReading.isFinite)
+            ? min(max(CGFloat(storedReading), OrbitPlatformDensity.minReadingFontSize), OrbitPlatformDensity.maxReadingFontSize)
             : OrbitPlatformDensity.macOSPointerDefault.readingFontSize
 
         let storedCode = defaults.double(forKey: Keys.codeFontSize)
-        self.codeFontSize = storedCode > 0
-            ? CGFloat(storedCode)
+        self.codeFontSize = (storedCode > 0 && storedCode.isFinite)
+            ? min(max(CGFloat(storedCode), OrbitPlatformDensity.minCodeFontSize), OrbitPlatformDensity.maxCodeFontSize)
             : OrbitPlatformDensity.macOSPointerDefault.codeFontSize
 
         let storedScale = defaults.double(forKey: Keys.uiScale)
-        self.uiScale = storedScale > 0
-            ? CGFloat(storedScale)
+        self.uiScale = (storedScale > 0 && storedScale.isFinite)
+            ? min(max(CGFloat(storedScale), OrbitPlatformDensity.minUIScale), OrbitPlatformDensity.maxUIScale)
             : OrbitPlatformDensity.macOSPointerDefault.uiScale
 
         self.closeToTray = defaults.object(forKey: Keys.closeToTray) as? Bool ?? true
@@ -112,13 +214,43 @@ public final class OrbitMacWindowPreferences {
         let storedHotkey = defaults.string(forKey: Keys.globalHotkeyPreset) ?? OrbitGlobalHotkeyPreset.controlOptionSpace.rawValue
         self.globalHotkeyPreset = OrbitGlobalHotkeyPreset(rawValue: storedHotkey) ?? .controlOptionSpace
         self.showMenuBarItem = defaults.object(forKey: Keys.showMenuBarItem) as? Bool ?? true
+        self.isOverviewPanelOpen = defaults.object(forKey: Keys.isOverviewPanelOpen) as? Bool ?? true
+        if let storedCollapsed = defaults.stringArray(forKey: Keys.collapsedOverviewSections) {
+            self.collapsedOverviewSections = Set(storedCollapsed)
+        } else {
+            self.collapsedOverviewSections = Set(OrbitOverviewSectionID.defaultCollapsed.map(\.rawValue))
+        }
+        self.fontFamilies = OrbitFontFamilySettings(
+            uiFontFamily: defaults.string(forKey: Keys.uiFontFamily),
+            contentFontFamily: defaults.string(forKey: Keys.contentFontFamily),
+            codeFontFamily: defaults.string(forKey: Keys.codeFontFamily)
+        )
+        self.diffLayoutMode = DiffLayoutMode(rawValue: defaults.string(forKey: Keys.diffLayoutMode) ?? "") ?? .unified
+        self.stepDisplayMode = StepDisplayMode(rawValue: defaults.string(forKey: Keys.stepDisplayMode) ?? "") ?? .expandActive
+        self.defaultUseWorktree = defaults.object(forKey: Keys.defaultUseWorktree) as? Bool ?? false
+        self.worktreeBranchPrefix = defaults.string(forKey: Keys.worktreeBranchPrefix) ?? "auto"
+        self.preferredExternalEditor = defaults.string(forKey: Keys.preferredExternalEditor) ?? ""
+        self.hasCompletedOnboarding = defaults.object(forKey: Keys.hasCompletedOnboarding) as? Bool ?? false
+        if let rawSize = defaults.string(forKey: Keys.detachedTerminalSize) {
+            let parts = rawSize.split(separator: "x").compactMap { Double($0) }
+            if parts.count == 2 {
+                self.detachedTerminalSize = Self.clampDetachedTerminalSize(
+                    CGSize(width: parts[0], height: parts[1])
+                )
+            } else {
+                self.detachedTerminalSize = CGSize(width: 860, height: 540)
+            }
+        } else {
+            self.detachedTerminalSize = CGSize(width: 860, height: 540)
+        }
     }
 
     public var density: OrbitPlatformDensity {
         OrbitPlatformDensity.macOSPointerDefault.withOverrides(
             readingFontSize: readingFontSize,
             codeFontSize: codeFontSize,
-            uiScale: uiScale
+            uiScale: uiScale,
+            fontFamilies: fontFamilies
         )
     }
 
@@ -140,6 +272,7 @@ public final class OrbitMacWindowPreferences {
         case .dark:
             return true
         case .system:
+            _ = systemAppearanceEpoch
             let match = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
             return match == .darkAqua
         }
@@ -149,12 +282,35 @@ public final class OrbitMacWindowPreferences {
         effectiveIsDark ? .raycastObsidian : .light
     }
 
+    public var canZoomIn: Bool {
+        uiScale < OrbitPlatformDensity.maxUIScale - 0.001
+    }
+
+    public var canZoomOut: Bool {
+        uiScale > OrbitPlatformDensity.minUIScale + 0.001
+    }
+
+    public var isDefaultZoom: Bool {
+        abs(uiScale - 1.0) < 0.001
+    }
+
     public func adjustZoom(by delta: CGFloat) {
-        uiScale = ((uiScale + delta) * 10).rounded() / 10
+        let target = ((uiScale + delta) * 10).rounded() / 10
+        if delta > 0 && target > OrbitPlatformDensity.maxUIScale {
+            zoomHudBoundaryHit = 1
+        } else if delta < 0 && target < OrbitPlatformDensity.minUIScale {
+            zoomHudBoundaryHit = -1
+        } else {
+            zoomHudBoundaryHit = 0
+        }
+        uiScale = target
+        zoomHudNonce &+= 1
     }
 
     public func resetZoom() {
+        zoomHudBoundaryHit = 0
         uiScale = 1.0
+        zoomHudNonce &+= 1
     }
 
     private func applyToApp() {

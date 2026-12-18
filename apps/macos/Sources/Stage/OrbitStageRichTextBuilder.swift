@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 
 // MARK: - Rich AppKit Attributed-Text Builder & Raycast-Grade Stream Block Entries
 
@@ -44,6 +45,21 @@ public struct OrbitStageRenderEntry: Equatable {
         hasher.combine(blockKey)
         hasher.combine(plainText)
         hasher.combine(markdownText)
+        // Include attributed styling hash so unhighlighted -> syntax-highlighted upgrades
+        // cleanly invalidate `OrbitStageDocumentView` CTFramesetter/CTFrame caches.
+        hasher.combine(attributedText.length)
+        if attributedText.length > 0 {
+            attributedText.enumerateAttributes(
+                in: NSRange(location: 0, length: min(attributedText.length, 512)),
+                options: []
+            ) { attrs, range, _ in
+                hasher.combine(range.location)
+                hasher.combine(range.length)
+                if let color = attrs[.foregroundColor] as? NSColor {
+                    hasher.combine(color.hash)
+                }
+            }
+        }
         self.contentHash = hasher.finalize()
     }
 
@@ -55,47 +71,74 @@ public struct OrbitStageRenderEntry: Equatable {
 /// Builds high-craft CoreText / AppKit `NSAttributedString` blocks from Rust `FfiStageTurn`s
 /// using `OrbitPlatformDensity` and Raycast-inspired typography & syntax highlighting.
 public enum OrbitStageRichTextBuilder {
+    private struct FontVariantKey: Hashable {
+        let fontName: String
+        let pointSizeTenths: Int
+        let bold: Bool
+        let italic: Bool
+    }
+
+    private static let fontVariantCache = OSAllocatedUnfairLock<[FontVariantKey: NSFont]>(initialState: [:])
+
+    private static func cachedFontVariant(base: NSFont, bold: Bool, italic: Bool) -> NSFont {
+        guard bold || italic else { return base }
+        let key = FontVariantKey(
+            fontName: base.fontName,
+            pointSizeTenths: Int((base.pointSize * 10).rounded()),
+            bold: bold,
+            italic: italic
+        )
+        if let hit = fontVariantCache.withLock({ $0[key] }) {
+            return hit
+        }
+        var traits: NSFontDescriptor.SymbolicTraits = base.fontDescriptor.symbolicTraits
+        if bold { traits.insert(.bold) }
+        if italic { traits.insert(.italic) }
+        let descriptor = base.fontDescriptor.withSymbolicTraits(traits)
+        let converted = NSFont(descriptor: descriptor, size: base.pointSize) ?? base
+        fontVariantCache.withLock { cache in
+            if cache.count >= 256 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[key] = converted
+        }
+        return converted
+    }
+
     public struct StyleContext {
         public let isDark: Bool
         public let readingFontSize: CGFloat
         public let codeFontSize: CGFloat
+        public let primaryTextColor: NSColor
+        public let secondaryTextColor: NSColor
+        public let mutedTextColor: NSColor
+        public let codeBgColor: NSColor
+        public let inlineCodeBgColor: NSColor
+        public let linkColor: NSColor
+        public let readingFont: NSFont
+        public let codeFont: NSFont
+        let codeBoldFont: NSFont
+        let codeItalicFont: NSFont
+        let codeBoldItalicFont: NSFont
 
         public init(isDark: Bool, density: OrbitPlatformDensity) {
             self.isDark = isDark
-            self.readingFontSize = (density.readingFontSize * density.uiScale).rounded()
-            self.codeFontSize = (density.codeFontSize * density.uiScale).rounded()
-        }
-
-        public var primaryTextColor: NSColor {
-            isDark ? .orbitHex("#F3F4F8") : .orbitHex("#14161D")
-        }
-
-        public var secondaryTextColor: NSColor {
-            isDark ? .orbitHex("#B2B6C7") : .orbitHex("#4A5060")
-        }
-
-        public var mutedTextColor: NSColor {
-            isDark ? .orbitHex("#83889C") : .orbitHex("#6E7487")
-        }
-
-        public var codeBgColor: NSColor {
-            isDark ? .orbitHex("#0B0C10") : .orbitHex("#F5F6F8")
-        }
-
-        public var inlineCodeBgColor: NSColor {
-            isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.06)
-        }
-
-        public var linkColor: NSColor {
-            isDark ? .orbitHex("#6FA8FF") : .orbitHex("#2563EB")
-        }
-
-        public var readingFont: NSFont {
-            .systemFont(ofSize: readingFontSize, weight: .regular)
-        }
-
-        public var codeFont: NSFont {
-            .monospacedSystemFont(ofSize: codeFontSize, weight: .regular)
+            let readingSize = (density.readingFontSize * density.uiScale).rounded()
+            let codeSize = (density.codeFontSize * density.uiScale).rounded()
+            self.readingFontSize = readingSize
+            self.codeFontSize = codeSize
+            self.primaryTextColor = isDark ? .orbitHex("#F3F4F8") : .orbitHex("#14161D")
+            self.secondaryTextColor = isDark ? .orbitHex("#B2B6C7") : .orbitHex("#4A5060")
+            self.mutedTextColor = isDark ? .orbitHex("#83889C") : .orbitHex("#6E7487")
+            self.codeBgColor = isDark ? .orbitHex("#0B0C10") : .orbitHex("#F5F6F8")
+            self.inlineCodeBgColor = isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.06)
+            self.linkColor = isDark ? .orbitHex("#6FA8FF") : .orbitHex("#2563EB")
+            self.readingFont = .systemFont(ofSize: readingSize, weight: .regular)
+            let mono = NSFont.monospacedSystemFont(ofSize: codeSize, weight: .regular)
+            self.codeFont = mono
+            self.codeBoldFont = OrbitStageRichTextBuilder.cachedFontVariant(base: mono, bold: true, italic: false)
+            self.codeItalicFont = OrbitStageRichTextBuilder.cachedFontVariant(base: mono, bold: false, italic: true)
+            self.codeBoldItalicFont = OrbitStageRichTextBuilder.cachedFontVariant(base: mono, bold: true, italic: true)
         }
     }
 
@@ -110,7 +153,7 @@ public enum OrbitStageRichTextBuilder {
         entries.reserveCapacity(turns.count * 3)
 
         for turn in turns {
-            // 1. User Prompt
+            // 1. User Prompt (or delegated Agent Directive when turn has no human prompt)
             if case let .userPrompt(_, _, text, displayText, _, _, _, _, _)? = turn.userPrompt {
                 let resolved = displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : displayText
                 let clean = resolved.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -129,6 +172,27 @@ public enum OrbitStageRichTextBuilder {
                             attributedText: attr,
                             plainText: clean,
                             markdownText: clean
+                        )
+                    )
+                }
+            } else if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, _, cleanText, _, _)? = turn.agentMessage {
+                let resolved = (cleanText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? cleanText! : text)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !resolved.isEmpty {
+                    let attr = attributedParagraph(
+                        text: resolved,
+                        font: .systemFont(ofSize: style.readingFontSize, weight: .medium),
+                        color: style.primaryTextColor,
+                        lineSpacing: 4
+                    )
+                    entries.append(
+                        OrbitStageRenderEntry(
+                            blockKey: "\(turn.key)::agent-prompt",
+                            turnKey: turn.key,
+                            kind: .userPrompt,
+                            attributedText: attr,
+                            plainText: resolved,
+                            markdownText: resolved
                         )
                     )
                 }
@@ -180,38 +244,53 @@ public enum OrbitStageRichTextBuilder {
                 )
             }
 
-            // 4. Assistant Reply (Rust-parsed FfiRichBlock AST with syntect highlighting)
-            let replyItem = turn.terminalReply ?? turn.lastAssistantReply
-            if case let .assistantMessage(_, _, text, _, blocks, _)? = replyItem {
-                if !blocks.isEmpty {
-                    for (bIdx, block) in blocks.enumerated() {
-                        if let entry = buildRichBlockEntry(
-                            block: block,
-                            blockKey: "\(turn.key)::reply::\(bIdx)",
-                            turnKey: turn.key,
-                            style: style
-                        ) {
-                            entries.append(entry)
-                        }
+            // 4. Assistant Reply (Rust-parsed FfiRichBlock AST with syntect highlighting;
+            //    falls back to displaySegments / liveSegments so live streaming & segmented turns always paint)
+            let replyItems: [FfiTimelineItem] = {
+                if let primary = turn.terminalReply ?? turn.lastAssistantReply {
+                    return [primary]
+                }
+                let segments = turn.displaySegments ?? turn.liveSegments
+                return segments.compactMap { seg in
+                    if case let .assistantMessage(_, item) = seg {
+                        return item
                     }
-                } else {
-                    let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !clean.isEmpty {
-                        entries.append(
-                            OrbitStageRenderEntry(
-                                blockKey: "\(turn.key)::reply::raw",
+                    return nil
+                }
+            }()
+            for (rIdx, replyItem) in replyItems.enumerated() {
+                let replyPrefix = replyItems.count == 1 ? "\(turn.key)::reply" : "\(turn.key)::reply\(rIdx)"
+                if case let .assistantMessage(_, _, text, _, blocks, _) = replyItem {
+                    if !blocks.isEmpty {
+                        for (bIdx, block) in blocks.enumerated() {
+                            if let entry = buildRichBlockEntry(
+                                block: block,
+                                blockKey: "\(replyPrefix)::\(bIdx)",
                                 turnKey: turn.key,
-                                kind: .assistantProse,
-                                attributedText: attributedParagraph(
-                                    text: clean,
-                                    font: style.readingFont,
-                                    color: style.primaryTextColor,
-                                    lineSpacing: 5
-                                ),
-                                plainText: clean,
-                                markdownText: clean
+                                style: style
+                            ) {
+                                entries.append(entry)
+                            }
+                        }
+                    } else {
+                        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty {
+                            entries.append(
+                                OrbitStageRenderEntry(
+                                    blockKey: "\(replyPrefix)::raw",
+                                    turnKey: turn.key,
+                                    kind: .assistantProse,
+                                    attributedText: attributedParagraph(
+                                        text: clean,
+                                        font: style.readingFont,
+                                        color: style.primaryTextColor,
+                                        lineSpacing: 5
+                                    ),
+                                    plainText: clean,
+                                    markdownText: clean
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
@@ -442,14 +521,8 @@ public enum OrbitStageRichTextBuilder {
             if let link = span.linkUrl, !link.isEmpty { mdToken = "[\(mdToken)](\(link))" }
             md.append(mdToken)
 
-            var font = span.inlineCode ? style.codeFont : baseFont
-            if span.bold && span.italic {
-                font = NSFontManager.shared.convert(font, toHaveTrait: [.boldFontMask, .italicFontMask])
-            } else if span.bold {
-                font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
-            } else if span.italic {
-                font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
-            }
+            let fontBase = span.inlineCode ? style.codeFont : baseFont
+            let font = cachedFontVariant(base: fontBase, bold: span.bold, italic: span.italic)
 
             var attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
@@ -501,12 +574,15 @@ public enum OrbitStageRichTextBuilder {
             }
             for token in line.tokens {
                 let hex = style.isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
-                var font = style.codeFont
-                if token.bold {
-                    font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
-                }
-                if token.italic {
-                    font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+                let font: NSFont
+                if token.bold && token.italic {
+                    font = style.codeBoldItalicFont
+                } else if token.bold {
+                    font = style.codeBoldFont
+                } else if token.italic {
+                    font = style.codeItalicFont
+                } else {
+                    font = style.codeFont
                 }
                 out.append(
                     NSAttributedString(

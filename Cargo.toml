@@ -121,8 +121,10 @@ strip = "symbols"
 panic = "abort"
 
 # Fast optimized profile for CI iOS Simulator smoke/unit testing (skips thin-LTO & full debuginfo).
+# Keep `strip = "none"` so macOS 27+ / Xcode 27+ `dlopen` never rejects stripped host proc-macro dylibs.
 [profile.ci-sim]
 inherits = "dev"
 opt-level = 1
 debug = false
+strip = "none"
 incremental = false

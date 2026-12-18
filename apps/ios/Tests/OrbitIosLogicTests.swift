@@ -1,4 +1,5 @@
 import Foundation
+import OrbitAppleLogic
 import SQLite3
 
 #if !ORBIT_CLI_TEST_RUNNER

@@ -103,6 +103,9 @@ const etsFiles = walk(
   path.join(ROOT, "apps/harmony/entry/src/main/ets"),
   (p) => p.endsWith(".ets"),
 );
+if (etsFiles.length === 0) {
+  errors.push("HarmonyOS guard scan found 0 .ets files under apps/harmony/entry/src/main/ets");
+}
 for (const file of etsFiles) {
   const rel = path.relative(ROOT, file).replace(/\\/g, "/");
   if (allowedWebFiles.has(rel)) continue;
@@ -118,6 +121,9 @@ const ohosRsFiles = walk(
   path.join(ROOT, "crates/orbit-ffi-ohos/src"),
   (p) => p.endsWith(".rs"),
 );
+if (ohosRsFiles.length === 0) {
+  errors.push("HarmonyOS guard scan found 0 .rs files under crates/orbit-ffi-ohos/src");
+}
 for (const file of ohosRsFiles) {
   const rel = path.relative(ROOT, file).replace(/\\/g, "/");
   const content = fs.readFileSync(file, "utf8");
@@ -137,10 +143,21 @@ if (!/ITSAppUsesNonExemptEncryption:\s*true/.test(iosProject)) {
 }
 
 // Check SwiftUI views do not apply `.equatable()` AFTER `.listRow*` / `.swipeActions` on the same immediate chain
-const swiftFiles = walk(
+const iosSwiftFiles = walk(
   path.join(ROOT, "apps/ios/Sources"),
   (p) => p.endsWith(".swift"),
 );
+if (iosSwiftFiles.length === 0) {
+  errors.push("iOS guard scan found 0 .swift files under apps/ios/Sources");
+}
+const appleKitSwiftFiles = walk(
+  path.join(ROOT, "apps/apple/Packages/OrbitAppleKit/Sources"),
+  (p) => p.endsWith(".swift"),
+);
+if (appleKitSwiftFiles.length === 0) {
+  errors.push("AppleKit guard scan found 0 .swift files under apps/apple/Packages/OrbitAppleKit/Sources");
+}
+const swiftFiles = [...iosSwiftFiles, ...appleKitSwiftFiles];
 for (const file of swiftFiles) {
   const rel = path.relative(ROOT, file).replace(/\\/g, "/");
   const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
@@ -164,5 +181,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `[check-mobile-guards] PASS: Android (${baseStrings.size} trilingual strings), HarmonyOS (${etsFiles.length} .ets + ${ohosRsFiles.length} .rs), iOS (${swiftFiles.length} .swift).`,
+  `[check-mobile-guards] PASS: Android (${baseStrings.size} trilingual strings), HarmonyOS (${etsFiles.length} .ets + ${ohosRsFiles.length} .rs), Apple (${iosSwiftFiles.length} iOS + ${appleKitSwiftFiles.length} OrbitAppleKit .swift).`,
 );

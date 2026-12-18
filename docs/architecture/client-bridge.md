@@ -18,7 +18,7 @@ Desktop, iOS, Android, and HarmonyOS share one pure-Rust presentation model in `
    Clients own view rendering, platform lifecycle/permissions, native pickers/haptics/keybindings, GPU transitions, and transient UI state only. Never duplicate business logic in TypeScript, Swift, Kotlin, or ArkTS.
 3. **Standardized Contract v2 Across Three Bridges**
    - **Desktop (Tauri v2)**: Tauri v2 IPC commands & typed `Channel` streams (`apps/desktop/src-tauri/src/commands/` -> `apps/desktop/src/lib/ipc/`).
-   - **Apple (iOS / macOS) & Android**: UniFFI typed records/enums, `MobileCoreListener`, and feature-gated `OrbitDesktopCore` (`crates/orbit-ffi-uniffi` -> `apps/ios/Generated/*` & `apps/android/.../uniffi/orbit_ffi_uniffi/`).
+   - **Apple (iOS / macOS) & Android**: UniFFI typed records/enums, `MobileCoreListener`, and feature-gated `OrbitDesktopCore` (`crates/orbit-ffi-uniffi` -> `apps/apple/Packages/OrbitAppleKit/Sources/{OrbitCoreFFI,orbit_ffi_uniffiFFI/include}` & `apps/android/.../uniffi/orbit_ffi_uniffi/`).
    - **HarmonyOS**: `ohos-rs` N-API JSON DTOs & `subscribeEvents` (`crates/orbit-ffi-ohos/src/{facade,napi}/` -> `apps/harmony/entry/src/main/cpp/types/liborbit_ohos/index.d.ts`).
 
 ---
@@ -165,6 +165,6 @@ TMPDIR=/tmp cargo test -p orbit-ffi-uniffi --features desktop-ffi -- --test-thre
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 (cd apps/desktop && npx tsc -p tsconfig.app.json --noEmit && npm test && npm run build)
 
-# 4. iOS Swift parse verification against generated bindings
-swiftc -parse apps/ios/Generated/orbit_ffi_uniffi.swift $(find apps/ios/Sources -name '*.swift' | sort)
+# 4. Apple shared SwiftPM unit tests (fresh-clone safe) & iOS Swift parse verification
+swift test --package-path apps/apple/Packages/OrbitAppleKit
 ```

@@ -43,6 +43,8 @@ SENSITIVE_VERSION_FILES = {
     "apps/desktop/src/lib/ipc/client.ts",
     "apps/desktop/scripts/smoke-render.mjs",
     "apps/docs/src/data/landing-copy.ts",
+    # Also wires OrbitAppleKit packages, XCFramework links, and deployment targets: only pure version bumps may skip Apple CI.
+    "apps/ios/project.yml",
     "apps/ios/Sources/Store/OrbitIosStore.swift",
 }
 
@@ -50,6 +52,7 @@ VERSION_LINE_RE = re.compile(
     r'(version\s*=\s*"\d+\.\d+\.\d+"|"version":\s*"\d+\.\d+\.\d+",?\s*$|daemon_version:\s*"\d+\.\d+\.\d+"|core_version:\s*"\d+\.\d+\.\d+"|'
     r'return\s+"\d+\.\d+\.\d+"|get_app_version",\s*"\d+\.\d+\.\d+"|normalizeSemver\(storeAppVersion\)\s*\?\?\s*"\d+\.\d+\.\d+"|'
     r'CFBundleShortVersionString"\]\s+as\?\s+String\s+\?\?\s+"\d+\.\d+\.\d+"|'
+    r'MARKETING_VERSION:\s*"\d+\.\d+\.\d+"|CURRENT_PROJECT_VERSION:\s*"\d+"|'
     r'export const ORBIT_VERSION\s*=\s*"v\d+\.\d+\.\d+";|export const ORBIT_VERSION_SHORT\s*=\s*"v\d+\.\d+";)'
 )
 
@@ -319,6 +322,8 @@ def main() -> int:
                 files,
                 (
                     "apps/ios/",
+                    "apps/apple/",
+                    "apps/macos/",
                     "crates/orbit-ffi-uniffi/",
                     "crates/orbit-uniffi-bindgen/",
                     "crates/orbit-client-core/",
@@ -365,7 +370,8 @@ def main() -> int:
                     "crates/orbit-uniffi-bindgen/",
                     "crates/orbit-client-core/",
                     "crates/orbit-protocol/",
-                    "apps/ios/Generated/",
+                    "apps/apple/Packages/OrbitAppleKit/Sources/OrbitCoreFFI/",
+                    "apps/apple/Packages/OrbitAppleKit/Sources/orbit_ffi_uniffiFFI/",
                     "apps/android/app/src/main/java/uniffi/",
                 ),
                 {"scripts/sync-bindings.sh"},

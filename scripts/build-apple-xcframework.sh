@@ -1,29 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build unified multi-platform `OrbitCoreFFI.xcframework` with `--features desktop-ffi`
-# covering macOS 14.0+ (arm64), iOS 17.0+ Device (arm64), and iOS Simulator (arm64),
-# plus regenerate matching Swift UniFFI bindings (identical ABI across all Apple slices).
+# Build unified multi-platform headerless `OrbitCoreFFI.xcframework` with `--features desktop-ffi`
+# covering macOS 14.0+ (arm64), iOS 17.0+ Device (arm64), and iOS 17.0+ Simulator (arm64),
+# plus refresh matching Swift UniFFI bindings and C headers inside `OrbitAppleKit`.
+#
+# Headerless XCFramework design:
+# C headers + `module.modulemap` live once in `OrbitAppleKit/Sources/orbit_ffi_uniffiFFI/include/`
+# so fresh clones run `swift test` without Rust compilation and Xcode never hits duplicate
+# `module orbit_ffi_uniffiFFI` redefinitions.
 #
 # Usage:
-#   scripts/build-apple-xcframework.sh [--platform all|macos|ios|ios-sim] [--profile release|ci-sim|dev] [--out-xcframework <path>] [--out-swift-dir <dir>]
+#   scripts/build-apple-xcframework.sh [--platform all|macos|ios|ios-sim|ios-both] [--profile release|ci-sim|dev] [--out-xcframework <path>] [--out-swift-dir <dir>] [--out-c-dir <dir>]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 PLATFORM="all"
 CARGO_PROFILE="release"
-# Keep unified Phase 0 output aligned with `apps/ios/project.yml` (16.4 + apps/ios/Frameworks)
-# until Phase 1 migrates both targets to `apps/apple/Frameworks` and iOS 17.0.
-OUT_XCFRAMEWORK="$REPO_ROOT/apps/ios/Frameworks/OrbitCoreFFI.xcframework"
-OUT_SWIFT_DIR="$REPO_ROOT/apps/ios/Generated"
-IOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.4}"
+OUT_XCFRAMEWORK="$REPO_ROOT/apps/apple/Frameworks/OrbitCoreFFI.xcframework"
+OUT_SWIFT_DIR="$REPO_ROOT/apps/apple/Packages/OrbitAppleKit/Sources/OrbitCoreFFI"
+OUT_C_DIR="$REPO_ROOT/apps/apple/Packages/OrbitAppleKit/Sources/orbit_ffi_uniffiFFI/include"
+IOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 MACOS_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --platform)
-      PLATFORM="${2:?--platform requires all|macos|ios|ios-sim}"
+      PLATFORM="${2:?--platform requires all|macos|ios|ios-sim|ios-both}"
       shift 2
       ;;
     --profile)
@@ -38,18 +42,22 @@ while [ "$#" -gt 0 ]; do
       OUT_SWIFT_DIR="${2:?--out-swift-dir requires a path}"
       shift 2
       ;;
+    --out-c-dir)
+      OUT_C_DIR="${2:?--out-c-dir requires a path}"
+      shift 2
+      ;;
     *)
       echo "Unknown argument: $1" >&2
-      echo "Usage: $0 [--platform all|macos|ios|ios-sim] [--profile release|ci-sim|dev] [--out-xcframework <path>] [--out-swift-dir <dir>]" >&2
+      echo "Usage: $0 [--platform all|macos|ios|ios-sim|ios-both] [--profile release|ci-sim|dev] [--out-xcframework <path>] [--out-swift-dir <dir>] [--out-c-dir <dir>]" >&2
       exit 2
       ;;
   esac
 done
 
 case "$PLATFORM" in
-  all|macos|ios|ios-sim) ;;
+  all|macos|ios|ios-sim|ios-both) ;;
   *)
-    echo "Invalid --platform: $PLATFORM (expected all|macos|ios|ios-sim)" >&2
+    echo "Invalid --platform: $PLATFORM (expected all|macos|ios|ios-sim|ios-both)" >&2
     exit 2
     ;;
 esac
@@ -82,6 +90,9 @@ case "$PLATFORM" in
   ios-sim)
     TARGETS=(aarch64-apple-ios-sim)
     ;;
+  ios-both)
+    TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim)
+    ;;
 esac
 
 rustup target add "${TARGETS[@]}"
@@ -98,22 +109,22 @@ for target in "${TARGETS[@]}"; do
   fi
 done
 
-mkdir -p "$OUT_SWIFT_DIR"
+BINDGEN_TMP="$(mktemp -d)"
+trap 'rm -rf "$BINDGEN_TMP"' EXIT
 cargo run -p orbit-uniffi-bindgen --bin uniffi-bindgen -- generate \
   --library "$BINDGEN_LIB" \
   --language swift \
-  --out-dir "$OUT_SWIFT_DIR"
+  --out-dir "$BINDGEN_TMP"
 
-HEADERS_STAGE="$(mktemp -d)"
-trap 'rm -rf "$HEADERS_STAGE"' EXIT
-cp "$OUT_SWIFT_DIR/orbit_ffi_uniffiFFI.h" "$HEADERS_STAGE/"
-cp "$OUT_SWIFT_DIR/orbit_ffi_uniffiFFI.modulemap" "$HEADERS_STAGE/module.modulemap"
+mkdir -p "$OUT_SWIFT_DIR" "$OUT_C_DIR"
+cp "$BINDGEN_TMP/orbit_ffi_uniffi.swift" "$OUT_SWIFT_DIR/orbit_ffi_uniffi.swift"
+cp "$BINDGEN_TMP/orbit_ffi_uniffiFFI.h" "$OUT_C_DIR/orbit_ffi_uniffiFFI.h"
+cp "$BINDGEN_TMP/orbit_ffi_uniffiFFI.modulemap" "$OUT_C_DIR/module.modulemap"
 
 XCFRAMEWORK_ARGS=()
 for target in "${TARGETS[@]}"; do
   XCFRAMEWORK_ARGS+=(
     -library "$TARGET_BASE/$target/$PROFILE_DIR/liborbit_ffi_uniffi.a"
-    -headers "$HEADERS_STAGE"
   )
 done
 
@@ -123,4 +134,4 @@ xcodebuild -create-xcframework \
   "${XCFRAMEWORK_ARGS[@]}" \
   -output "$OUT_XCFRAMEWORK"
 
-echo "Built $OUT_XCFRAMEWORK (platform=$PLATFORM, profile=$CARGO_PROFILE, features=desktop-ffi)"
+echo "Built $OUT_XCFRAMEWORK (platform=$PLATFORM, ios=$IOS_DEPLOYMENT_TARGET+, macos=$MACOS_DEPLOYMENT_TARGET+, profile=$CARGO_PROFILE, features=desktop-ffi)"

@@ -1010,7 +1010,7 @@ jobs:
           path: apps/android/Orbit-Android-*.apk
 
   build-ios-ipa:
-    name: Build Native iOS App (SwiftUI iOS 16.4+ + UniFFI XCFramework)
+    name: Build Native iOS App (SwiftUI iOS 17.0+ + UniFFI XCFramework)
     if: ${{ inputs.warm_caches_only != true }}
     runs-on: macos-latest
     timeout-minutes: 25

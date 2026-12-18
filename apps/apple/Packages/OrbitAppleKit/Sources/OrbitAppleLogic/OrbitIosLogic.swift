@@ -40,7 +40,7 @@ public enum OrbitPathLogic {
         return result
     }
 
-    static func workspaceScopeKey(hostId: String, cwd: String) -> String {
+    public static func workspaceScopeKey(hostId: String, cwd: String) -> String {
         "\(hostId)::\(normalizePath(cwd))"
     }
 
@@ -229,6 +229,12 @@ public enum OrbitPathLogic {
         public let path: String
         public let line: Int?
         public let endLine: Int?
+
+        public init(path: String, line: Int? = nil, endLine: Int? = nil) {
+            self.path = path
+            self.line = line
+            self.endLine = endLine
+        }
     }
 
     /// Parses file references such as `file:///path/to/file.swift#L12-L20`, `src/foo.rs:42`, or `src/foo.rs:42:5`.

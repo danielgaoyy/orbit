@@ -1,29 +1,36 @@
 import CoreGraphics
 import SwiftUI
-import UIKit
 
-/// Native vector Agent/Provider icons aligned 1:1 with Orbit Desktop (`provider-icons.tsx`).
-public struct OrbitProviderIcon: View {
-    public let provider: FfiProviderKind
-    public var size: CGFloat
+/// Platform-agnostic provider brand identifier (zero FFI dependency so `OrbitAppleDesign`
+/// builds and tests on fresh clones without Rust compilation).
+public enum OrbitProviderBrand: String, CaseIterable, Equatable, Hashable, Sendable {
+    case antigravity
+    case codex
+    case claudeCode
+    case openCode
+    case geminiCli
+    case cursorAgent
+    case copilot
+    case goose
+    case pi
+    case kimi
+    case cline
+    case mistralVibe
+    case augment
+    case acp
+}
 
-    @Environment(\.orbitPalette) private var palette
-    @Environment(\.displayScale) private var displayScale
-
-    @MainActor
-    private static let imageCache: NSCache<NSString, UIImage> = {
-        let cache = NSCache<NSString, UIImage>()
+/// Pure `CoreGraphics` (`CGContext` + `CGImage` + `NSCache`) vector provider icon rasterizer
+/// aligned 1:1 with Orbit Desktop (`provider-icons.tsx`), usable identically on iOS and macOS.
+public enum OrbitProviderIconRenderer {
+    private static let imageCache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
         cache.totalCostLimit = 2 * 1024 * 1024
         return cache
     }()
 
-    public init(provider: FfiProviderKind, size: CGFloat = 16) {
-        self.provider = provider
-        self.size = size
-    }
-
-    private static func isMultiColorBrandMark(_ provider: FfiProviderKind) -> Bool {
-        switch provider {
+    public static func isMultiColorBrandMark(_ brand: OrbitProviderBrand) -> Bool {
+        switch brand {
         case .codex, .claudeCode, .antigravity, .geminiCli, .mistralVibe:
             return true
         case .openCode, .cursorAgent, .copilot, .goose, .pi, .kimi, .cline, .augment, .acp:
@@ -31,258 +38,254 @@ public struct OrbitProviderIcon: View {
         }
     }
 
-    /// Cached high-DPI `UIImage` for SwiftUI views and UIKit-backed controls (`Picker`, `Menu`, etc.).
-    /// Multi-color brand marks always use `.alwaysOriginal`; monochrome marks render with adaptive
-    /// `OrbitPalette.fgPrimary` when `isDark` is provided, or `.alwaysTemplate` when `isDark == nil`
-    /// so UIKit controls tint them automatically across light and dark modes.
-    @MainActor
-    public static func uiImage(
-        for provider: FfiProviderKind,
+    /// Renders (or returns from cache) a top-down Retina `CGImage` for `brand`.
+    /// When `isDark == nil` on monochrome marks, renders opaque black suitable for template tinting.
+    public static func cgImage(
+        for brand: OrbitProviderBrand,
         size: CGFloat = 18,
-        displayScale: CGFloat? = nil,
+        displayScale: CGFloat = 2.0,
         isDark: Bool? = nil
-    ) -> UIImage {
+    ) -> CGImage? {
         let safeSize = max(size, 1.0)
-        let format = UIGraphicsImageRendererFormat.preferred()
-        let effectiveScale = max(displayScale ?? format.scale, 1.0)
+        let effectiveScale = max(displayScale, 1.0)
         let pixelSize = max(1, Int((safeSize * effectiveScale).rounded()))
-        let isMultiColor = isMultiColorBrandMark(provider)
+        let isMultiColor = isMultiColorBrandMark(brand)
         let themeKey: String = {
             if isMultiColor { return "orig" }
             guard let isDark else { return "tpl" }
             return isDark ? "1" : "0"
         }()
-        let cacheKey = "\(provider):\(pixelSize):\(themeKey)" as NSString
+        let cacheKey = "\(brand.rawValue):\(pixelSize):\(themeKey)" as NSString
         if let cached = imageCache.object(forKey: cacheKey) {
             return cached
         }
 
-        format.scale = effectiveScale
-        format.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: safeSize, height: safeSize), format: format)
-
-        let inkColor: UIColor = {
-            guard let isDark else { return UIColor.black }
-            return UIColor(isDark ? OrbitPalette.graphiteDark.fgPrimary : OrbitPalette.light.fgPrimary)
-        }()
-
-        let rendered = renderer.image { rendererCtx in
-            let cg = rendererCtx.cgContext
-            let scale = safeSize / 24.0
-            cg.scaleBy(x: scale, y: scale)
-
-            switch provider {
-            case .codex:
-                cg.saveGState()
-                cg.addPath(codexCGPath)
-                cg.clip(using: .evenOdd)
-                let colors = [
-                    UIColor(Color(hex: "#9E94FF")).cgColor,
-                    UIColor(Color(hex: "#6B8CFF")).cgColor,
-                    UIColor(Color(hex: "#3B43FF")).cgColor
-                ] as CFArray
-                let locations: [CGFloat] = [0.0, 0.5, 1.0]
-                if let gradient = CGGradient(
-                    colorsSpace: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                    colors: colors,
-                    locations: locations
-                ) {
-                    cg.drawLinearGradient(
-                        gradient,
-                        start: CGPoint(x: 12, y: 0),
-                        end: CGPoint(x: 12, y: 24),
-                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-                    )
-                }
-                cg.restoreGState()
-
-            case .claudeCode:
-                cg.saveGState()
-                cg.setFillColor(UIColor(Color(hex: "#D97757")).cgColor)
-                cg.addPath(claudeCGPath)
-                cg.fillPath(using: .winding)
-                cg.restoreGState()
-
-            case .antigravity:
-                cg.saveGState()
-                cg.addPath(antigravityCGPath)
-                cg.clip(using: .winding)
-
-                cg.setFillColor(UIColor(Color(hex: "#3186FF")).cgColor)
-                cg.fill(CGRect(x: 0, y: 0, width: 24, height: 24))
-
-                let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-                drawRadialOverlay(
-                    in: cg,
-                    space: space,
-                    center: CGPoint(x: 2, y: 11),
-                    radius: 14,
-                    stops: [
-                        (UIColor(Color(hex: "#00B95C")), 0.0),
-                        (UIColor(Color(hex: "#00B95C")).withAlphaComponent(0.82), 0.58),
-                        (UIColor(Color(hex: "#00B95C")).withAlphaComponent(0.0), 1.0)
-                    ]
-                )
-                drawRadialOverlay(
-                    in: cg,
-                    space: space,
-                    center: CGPoint(x: 20, y: 6),
-                    radius: 13,
-                    stops: [
-                        (UIColor(Color(hex: "#FC413D")), 0.0),
-                        (UIColor(Color(hex: "#FC413D")).withAlphaComponent(0.78), 0.55),
-                        (UIColor(Color(hex: "#FC413D")).withAlphaComponent(0.0), 1.0)
-                    ]
-                )
-                drawRadialOverlay(
-                    in: cg,
-                    space: space,
-                    center: CGPoint(x: 10.5, y: 2),
-                    radius: 10.5,
-                    stops: [
-                        (UIColor(Color(hex: "#FFE432")), 0.0),
-                        (UIColor(Color(hex: "#FBBC04")).withAlphaComponent(0.90), 0.55),
-                        (UIColor(Color(hex: "#FBBC04")).withAlphaComponent(0.0), 1.0)
-                    ]
-                )
-                cg.restoreGState()
-
-            case .openCode:
-                cg.saveGState()
-                cg.setFillColor(inkColor.cgColor)
-                cg.addPath(openCodeFrameCGPath)
-                cg.fillPath(using: .evenOdd)
-                cg.setFillColor(inkColor.withAlphaComponent(0.55).cgColor)
-                cg.addPath(openCodeInnerRectCGPath)
-                cg.fillPath()
-                cg.restoreGState()
-
-            case .geminiCli:
-                cg.saveGState()
-                cg.addPath(geminiCGPath)
-                cg.clip(using: .winding)
-                let colors = [
-                    UIColor(Color(hex: "#4E8CFF")).cgColor,
-                    UIColor(Color(hex: "#8B7BFF")).cgColor
-                ] as CFArray
-                let locations: [CGFloat] = [0.0, 1.0]
-                if let gradient = CGGradient(
-                    colorsSpace: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                    colors: colors,
-                    locations: locations
-                ) {
-                    cg.drawLinearGradient(
-                        gradient,
-                        start: CGPoint(x: 3, y: 3),
-                        end: CGPoint(x: 21, y: 21),
-                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-                    )
-                }
-                cg.restoreGState()
-
-            case .cursorAgent:
-                cg.saveGState()
-                cg.setFillColor(inkColor.withAlphaComponent(0.35).cgColor)
-                cg.addPath(cursorBackCGPath)
-                cg.fillPath()
-                cg.setFillColor(inkColor.cgColor)
-                cg.addPath(cursorTopCGPath)
-                cg.fillPath()
-                cg.setFillColor(inkColor.withAlphaComponent(0.72).cgColor)
-                cg.addPath(cursorRightCGPath)
-                cg.fillPath()
-                cg.restoreGState()
-
-            case .copilot:
-                cg.saveGState()
-                cg.setFillColor(inkColor.cgColor)
-                cg.addPath(copilotCGPath)
-                cg.fillPath(using: .evenOdd)
-                cg.addPath(copilotLeftEyeCGPath)
-                cg.addPath(copilotRightEyeCGPath)
-                cg.fillPath()
-                cg.restoreGState()
-
-            case .goose:
-                cg.saveGState()
-                cg.setFillColor(inkColor.cgColor)
-                cg.addPath(gooseCGPath)
-                cg.fillPath(using: .winding)
-                cg.restoreGState()
-
-            case .pi:
-                cg.saveGState()
-                cg.setFillColor(inkColor.cgColor)
-                cg.addPath(piCGPath)
-                cg.fillPath(using: .winding)
-                cg.restoreGState()
-
-            case .kimi:
-                cg.saveGState()
-                cg.setFillColor(inkColor.cgColor)
-                cg.addPath(kimiCGPath)
-                cg.fillPath(using: .winding)
-                cg.setFillColor(inkColor.withAlphaComponent(0.6).cgColor)
-                cg.fillEllipse(in: CGRect(x: 16.6, y: 3.6, width: 3.2, height: 3.2))
-                cg.restoreGState()
-
-            case .cline:
-                cg.saveGState()
-                cg.setStrokeColor(inkColor.cgColor)
-                cg.setLineWidth(2.0)
-                cg.addPath(clineFrameCGPath)
-                cg.strokePath()
-                cg.setLineCap(.round)
-                cg.setLineJoin(.round)
-                cg.addPath(clinePromptCGPath)
-                cg.strokePath()
-                cg.restoreGState()
-
-            case .mistralVibe:
-                cg.saveGState()
-                cg.setFillColor(UIColor(Color(hex: "#F59E0B")).cgColor)
-                cg.fill(CGRect(x: 3, y: 4, width: 3.6, height: 3.2))
-                cg.fill(CGRect(x: 17.4, y: 4, width: 3.6, height: 3.2))
-                cg.setFillColor(UIColor(Color(hex: "#F97316")).cgColor)
-                cg.fill(CGRect(x: 3, y: 7.6, width: 7.2, height: 3.2))
-                cg.fill(CGRect(x: 13.8, y: 7.6, width: 7.2, height: 3.2))
-                cg.setFillColor(UIColor(Color(hex: "#EA580C")).cgColor)
-                cg.fill(CGRect(x: 3, y: 11.2, width: 18, height: 3.2))
-                cg.setFillColor(UIColor(Color(hex: "#C2410C")).cgColor)
-                cg.fill(CGRect(x: 3, y: 14.8, width: 3.6, height: 4.8))
-                cg.fill(CGRect(x: 10.2, y: 14.8, width: 3.6, height: 4.8))
-                cg.fill(CGRect(x: 17.4, y: 14.8, width: 3.6, height: 4.8))
-                cg.restoreGState()
-
-            case .augment:
-                cg.saveGState()
-                cg.setFillColor(inkColor.cgColor)
-                cg.addPath(augmentCGPath)
-                cg.fillPath(using: .evenOdd)
-                cg.restoreGState()
-
-            case .acp:
-                cg.saveGState()
-                let acpInk = inkColor.withAlphaComponent(0.85).cgColor
-                cg.setStrokeColor(acpInk)
-                cg.setLineWidth(1.8)
-                cg.setLineJoin(.round)
-                cg.addPath(acpHexCGPath)
-                cg.strokePath()
-                cg.setFillColor(acpInk)
-                cg.fillEllipse(in: CGRect(x: 9.4, y: 9.4, width: 5.2, height: 5.2))
-                cg.setLineWidth(1.7)
-                cg.setLineCap(.round)
-                cg.addPath(acpSpokesCGPath)
-                cg.strokePath()
-                cg.restoreGState()
-            }
+        let space = OrbitCGColor.sRGBSpace
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let cg = CGContext(
+            data: nil,
+            width: pixelSize,
+            height: pixelSize,
+            bitsPerComponent: 8,
+            bytesPerRow: pixelSize * 4,
+            space: space,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
         }
 
-        let renderingMode: UIImage.RenderingMode = (isMultiColor || isDark != nil) ? .alwaysOriginal : .alwaysTemplate
-        let image = rendered.withRenderingMode(renderingMode)
-        imageCache.setObject(image, forKey: cacheKey, cost: pixelSize * pixelSize * 4)
-        return image
+        // Flip to top-down 24×24 SVG viewBox coordinates matching `provider-icons.tsx`.
+        cg.translateBy(x: 0, y: CGFloat(pixelSize))
+        cg.scaleBy(x: 1, y: -1)
+        let scale = CGFloat(pixelSize) / 24.0
+        cg.scaleBy(x: scale, y: scale)
+
+        let inkColor: CGColor = {
+            guard let isDark else { return OrbitCGColor.fromHex("#000000") }
+            return OrbitCGColor.fromHex(isDark ? "#F1F2F7" : "#14161D")
+        }()
+
+        switch brand {
+        case .codex:
+            cg.saveGState()
+            cg.addPath(codexCGPath)
+            cg.clip(using: .evenOdd)
+            let colors = [
+                OrbitCGColor.fromHex("#9E94FF"),
+                OrbitCGColor.fromHex("#6B8CFF"),
+                OrbitCGColor.fromHex("#3B43FF")
+            ] as CFArray
+            let locations: [CGFloat] = [0.0, 0.5, 1.0]
+            if let gradient = CGGradient(colorsSpace: space, colors: colors, locations: locations) {
+                cg.drawLinearGradient(
+                    gradient,
+                    start: CGPoint(x: 12, y: 0),
+                    end: CGPoint(x: 12, y: 24),
+                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                )
+            }
+            cg.restoreGState()
+
+        case .claudeCode:
+            cg.saveGState()
+            cg.setFillColor(OrbitCGColor.fromHex("#D97757"))
+            cg.addPath(claudeCGPath)
+            cg.fillPath(using: .winding)
+            cg.restoreGState()
+
+        case .antigravity:
+            cg.saveGState()
+            cg.addPath(antigravityCGPath)
+            cg.clip(using: .winding)
+
+            cg.setFillColor(OrbitCGColor.fromHex("#3186FF"))
+            cg.fill(CGRect(x: 0, y: 0, width: 24, height: 24))
+
+            drawRadialOverlay(
+                in: cg,
+                space: space,
+                center: CGPoint(x: 2, y: 11),
+                radius: 14,
+                stops: [
+                    (OrbitCGColor.fromHex("#00B95C"), 0.0),
+                    (OrbitCGColor.fromHex("#00B95C", alphaOverride: 0.82), 0.58),
+                    (OrbitCGColor.fromHex("#00B95C", alphaOverride: 0.0), 1.0)
+                ]
+            )
+            drawRadialOverlay(
+                in: cg,
+                space: space,
+                center: CGPoint(x: 20, y: 6),
+                radius: 13,
+                stops: [
+                    (OrbitCGColor.fromHex("#FC413D"), 0.0),
+                    (OrbitCGColor.fromHex("#FC413D", alphaOverride: 0.78), 0.55),
+                    (OrbitCGColor.fromHex("#FC413D", alphaOverride: 0.0), 1.0)
+                ]
+            )
+            drawRadialOverlay(
+                in: cg,
+                space: space,
+                center: CGPoint(x: 10.5, y: 2),
+                radius: 10.5,
+                stops: [
+                    (OrbitCGColor.fromHex("#FFE432"), 0.0),
+                    (OrbitCGColor.fromHex("#FBBC04", alphaOverride: 0.90), 0.55),
+                    (OrbitCGColor.fromHex("#FBBC04", alphaOverride: 0.0), 1.0)
+                ]
+            )
+            cg.restoreGState()
+
+        case .openCode:
+            cg.saveGState()
+            cg.setFillColor(inkColor)
+            cg.addPath(openCodeFrameCGPath)
+            cg.fillPath(using: .evenOdd)
+            cg.setFillColor(OrbitCGColor.withAlpha(inkColor, 0.55))
+            cg.addPath(openCodeInnerRectCGPath)
+            cg.fillPath()
+            cg.restoreGState()
+
+        case .geminiCli:
+            cg.saveGState()
+            cg.addPath(geminiCGPath)
+            cg.clip(using: .winding)
+            let colors = [
+                OrbitCGColor.fromHex("#4E8CFF"),
+                OrbitCGColor.fromHex("#8B7BFF")
+            ] as CFArray
+            let locations: [CGFloat] = [0.0, 1.0]
+            if let gradient = CGGradient(colorsSpace: space, colors: colors, locations: locations) {
+                cg.drawLinearGradient(
+                    gradient,
+                    start: CGPoint(x: 3, y: 3),
+                    end: CGPoint(x: 21, y: 21),
+                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                )
+            }
+            cg.restoreGState()
+
+        case .cursorAgent:
+            cg.saveGState()
+            cg.setFillColor(OrbitCGColor.withAlpha(inkColor, 0.35))
+            cg.addPath(cursorBackCGPath)
+            cg.fillPath()
+            cg.setFillColor(inkColor)
+            cg.addPath(cursorTopCGPath)
+            cg.fillPath()
+            cg.setFillColor(OrbitCGColor.withAlpha(inkColor, 0.72))
+            cg.addPath(cursorRightCGPath)
+            cg.fillPath()
+            cg.restoreGState()
+
+        case .copilot:
+            cg.saveGState()
+            cg.setFillColor(inkColor)
+            cg.addPath(copilotCGPath)
+            cg.fillPath(using: .evenOdd)
+            cg.addPath(copilotLeftEyeCGPath)
+            cg.addPath(copilotRightEyeCGPath)
+            cg.fillPath()
+            cg.restoreGState()
+
+        case .goose:
+            cg.saveGState()
+            cg.setFillColor(inkColor)
+            cg.addPath(gooseCGPath)
+            cg.fillPath(using: .winding)
+            cg.restoreGState()
+
+        case .pi:
+            cg.saveGState()
+            cg.setFillColor(inkColor)
+            cg.addPath(piCGPath)
+            cg.fillPath(using: .winding)
+            cg.restoreGState()
+
+        case .kimi:
+            cg.saveGState()
+            cg.setFillColor(inkColor)
+            cg.addPath(kimiCGPath)
+            cg.fillPath(using: .winding)
+            cg.setFillColor(OrbitCGColor.withAlpha(inkColor, 0.6))
+            cg.fillEllipse(in: CGRect(x: 16.6, y: 3.6, width: 3.2, height: 3.2))
+            cg.restoreGState()
+
+        case .cline:
+            cg.saveGState()
+            cg.setStrokeColor(inkColor)
+            cg.setLineWidth(2.0)
+            cg.addPath(clineFrameCGPath)
+            cg.strokePath()
+            cg.setLineCap(.round)
+            cg.setLineJoin(.round)
+            cg.addPath(clinePromptCGPath)
+            cg.strokePath()
+            cg.restoreGState()
+
+        case .mistralVibe:
+            cg.saveGState()
+            cg.setFillColor(OrbitCGColor.fromHex("#F59E0B"))
+            cg.fill(CGRect(x: 3, y: 4, width: 3.6, height: 3.2))
+            cg.fill(CGRect(x: 17.4, y: 4, width: 3.6, height: 3.2))
+            cg.setFillColor(OrbitCGColor.fromHex("#F97316"))
+            cg.fill(CGRect(x: 3, y: 7.6, width: 7.2, height: 3.2))
+            cg.fill(CGRect(x: 13.8, y: 7.6, width: 7.2, height: 3.2))
+            cg.setFillColor(OrbitCGColor.fromHex("#EA580C"))
+            cg.fill(CGRect(x: 3, y: 11.2, width: 18, height: 3.2))
+            cg.setFillColor(OrbitCGColor.fromHex("#C2410C"))
+            cg.fill(CGRect(x: 3, y: 14.8, width: 3.6, height: 4.8))
+            cg.fill(CGRect(x: 10.2, y: 14.8, width: 3.6, height: 4.8))
+            cg.fill(CGRect(x: 17.4, y: 14.8, width: 3.6, height: 4.8))
+            cg.restoreGState()
+
+        case .augment:
+            cg.saveGState()
+            cg.setFillColor(inkColor)
+            cg.addPath(augmentCGPath)
+            cg.fillPath(using: .evenOdd)
+            cg.restoreGState()
+
+        case .acp:
+            cg.saveGState()
+            let acpInk = OrbitCGColor.withAlpha(inkColor, 0.85)
+            cg.setStrokeColor(acpInk)
+            cg.setLineWidth(1.8)
+            cg.setLineJoin(.round)
+            cg.addPath(acpHexCGPath)
+            cg.strokePath()
+            cg.setFillColor(acpInk)
+            cg.fillEllipse(in: CGRect(x: 9.4, y: 9.4, width: 5.2, height: 5.2))
+            cg.setLineWidth(1.7)
+            cg.setLineCap(.round)
+            cg.addPath(acpSpokesCGPath)
+            cg.strokePath()
+            cg.restoreGState()
+        }
+
+        guard let rendered = cg.makeImage() else { return nil }
+        imageCache.setObject(rendered, forKey: cacheKey, cost: pixelSize * pixelSize * 4)
+        return rendered
     }
 
     private static func drawRadialOverlay(
@@ -290,9 +293,9 @@ public struct OrbitProviderIcon: View {
         space: CGColorSpace,
         center: CGPoint,
         radius: CGFloat,
-        stops: [(UIColor, CGFloat)]
+        stops: [(CGColor, CGFloat)]
     ) {
-        let cgColors = stops.map { $0.0.cgColor } as CFArray
+        let cgColors = stops.map(\.0) as CFArray
         let locations = stops.map(\.1)
         guard let gradient = CGGradient(colorsSpace: space, colors: cgColors, locations: locations) else {
             return
@@ -305,13 +308,6 @@ public struct OrbitProviderIcon: View {
             endRadius: radius,
             options: []
         )
-    }
-
-    public var body: some View {
-        Image(uiImage: Self.uiImage(for: provider, size: size, displayScale: displayScale, isDark: palette.isDark))
-            .resizable()
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
     }
 
     // MARK: - Cached Static Vector Paths (24×24 ViewBox, exact Desktop SVGs)

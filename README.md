@@ -139,7 +139,7 @@ All connection pooling, encryption, SQLite WAL caching, Markdown/GFM parsing, sy
 | Platform | Target Baseline | Stack & Bridge | Directory |
 | --- | --- | --- | --- |
 | **Desktop** | macOS (Apple Silicon), Linux (`x64`/`arm64`), Windows (`x64`/`arm64`) | Tauri v2 + React 19 + Base UI + CodeMirror 6 + xterm.js WebGL | [`apps/desktop`](apps/desktop) |
-| **iOS** | iOS `16.4+` | Swift + SwiftUI + Live Activity · Mozilla UniFFI | [`apps/ios`](apps/ios) |
+| **iOS** | iOS `17.0+` | Swift + SwiftUI + `OrbitAppleKit` + Live Activity · Mozilla UniFFI | [`apps/ios`](apps/ios) |
 | **Android** | Android 10+ (`API 29–36`) | Kotlin 2.1 + Jetpack Compose Material 3 · Mozilla UniFFI | [`apps/android`](apps/android) |
 | **HarmonyOS** | HarmonyOS `7.0+` (`API 26`) | Stage Model + ArkTS + ArkUI V2 · `ohos-rs` N-API | [`apps/harmony`](apps/harmony) |
 | **Host CLI** | macOS, Linux (`x64`/`arm64`), Windows (`x64`/`arm64`) | Single static Rust binary (`daemon` / `shim` / `relay` / CLI) | [`crates/orbit-cli`](crates/orbit-cli) |

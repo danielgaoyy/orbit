@@ -3,10 +3,11 @@ import Security
 
 // MARK: - Hardware Keychain Master Key & Stable Device Identity
 
-public enum OrbitKeychainError: LocalizedError, Equatable {
+public enum OrbitKeychainError: LocalizedError, Equatable, Sendable {
     case csprngFailed(OSStatus)
     case keychainStatus(OSStatus)
     case invalidKeyLength(Int)
+    case protectedFileFallbackDisabled
 
     public var errorDescription: String? {
         switch self {
@@ -16,14 +17,54 @@ public enum OrbitKeychainError: LocalizedError, Equatable {
             return "Keychain operation failed (status \(status))."
         case let .invalidKeyLength(count):
             return "Expected a 32-byte master key, got \(count) bytes."
+        case .protectedFileFallbackDisabled:
+            return "Protected file fallback is disabled on this platform; a signed Data Protection Keychain entitlement is required."
         }
     }
 }
 
+/// Platform security policy controlling Keychain access and file fallback behavior.
+/// - On **macOS**, Data Protection Keychain (`kSecUseDataProtectionKeychain = true`) is required
+///   and silent plaintext file fallback is strictly disabled so unsigned/misconfigured builds
+///   never silently downgrade SQLite master key storage to a disk file (`apple-native-client-rfc.md` §8).
+/// - On **iOS**, hardware Keychain is default with protected file fallback permitted solely when
+///   explicitly passed a `fallbackDirectory` in unsigned simulator/unit-test sandboxes.
+public struct OrbitKeychainPolicy: Equatable, Hashable, Sendable {
+    public let useDataProtectionKeychain: Bool
+    public let allowProtectedFileFallback: Bool
+    public let accessGroup: String?
+
+    public init(
+        useDataProtectionKeychain: Bool,
+        allowProtectedFileFallback: Bool,
+        accessGroup: String? = nil
+    ) {
+        self.useDataProtectionKeychain = useDataProtectionKeychain
+        self.allowProtectedFileFallback = allowProtectedFileFallback
+        self.accessGroup = accessGroup
+    }
+
+    public static let iOSDefault = OrbitKeychainPolicy(
+        useDataProtectionKeychain: false,
+        allowProtectedFileFallback: true
+    )
+
+    public static let macOSDefault = OrbitKeychainPolicy(
+        useDataProtectionKeychain: true,
+        allowProtectedFileFallback: false
+    )
+
+    public static var platformDefault: OrbitKeychainPolicy {
+        #if os(macOS)
+        return .macOSDefault
+        #else
+        return .iOSDefault
+        #endif
+    }
+}
+
 /// Manages the 32-byte AES-256 master key protecting `orbit-store` SQLite secrets
-/// inside iOS hardware-backed Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`),
-/// with a protected file fallback exclusively when Keychain entitlements are unavailable
-/// (for example in unsigned unit-test sandboxes).
+/// inside Apple Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
 public final class OrbitKeychain: @unchecked Sendable {
     public static let shared = OrbitKeychain()
 
@@ -33,9 +74,14 @@ public final class OrbitKeychain: @unchecked Sendable {
     public static let pushDeviceIdAccount = "orbit.push.device-id.v1"
 
     private let service: String
+    public let policy: OrbitKeychainPolicy
 
-    public init(service: String = OrbitKeychain.defaultService) {
+    public init(
+        service: String = OrbitKeychain.defaultService,
+        policy: OrbitKeychainPolicy = .platformDefault
+    ) {
         self.service = service
+        self.policy = policy
     }
 
     public enum MasterKeySource: String, Equatable, Sendable {
@@ -49,10 +95,11 @@ public final class OrbitKeychain: @unchecked Sendable {
         public let newlyGenerated: Bool
     }
 
-    /// Loads or generates the 32-byte master key for `OrbitMobileCore.newWithMasterKey`.
-    /// Never overwrites an existing key; if the Keychain is unavailable in an unsigned sandbox
-    /// or transiently unreadable, falls back cleanly to a 0600 backup-excluded file inside `fallbackDirectory`.
+    /// Loads or generates the 32-byte master key for `OrbitMobileCore.newWithMasterKey` / `openDesktop`.
+    /// Never overwrites an existing key. When `policy.allowProtectedFileFallback == false` (default on macOS),
+    /// `fallbackDirectory` is ignored and any Keychain entitlement failure throws immediately.
     public func loadOrCreateMasterKey(fallbackDirectory: URL? = nil) throws -> MasterKeyResult {
+        let effectiveFallbackDir: URL? = policy.allowProtectedFileFallback ? fallbackDirectory : nil
         var keychainUnavailable = false
         var keychainReadError: Error?
         do {
@@ -63,16 +110,16 @@ public final class OrbitKeychain: @unchecked Sendable {
                 return MasterKeyResult(key: existing, source: .hardwareKeychain, newlyGenerated: false)
             }
         } catch {
-            if fallbackDirectory == nil {
+            if effectiveFallbackDir == nil {
                 throw error
             }
             keychainUnavailable = true
             keychainReadError = error
         }
 
-        // If a protected fallback key already exists (e.g. from an unsigned local build),
+        // If a protected fallback key already exists (e.g. from an unsigned local iOS build),
         // prefer reusing it directly rather than generating a conflicting new key.
-        if let dir = fallbackDirectory, let migrated = readProtectedFallbackKey(in: dir) {
+        if let dir = effectiveFallbackDir, let migrated = readProtectedFallbackKey(in: dir) {
             if !keychainUnavailable, (try? writeKeychainData(migrated, account: Self.masterKeyAccount)) != nil {
                 try? FileManager.default.removeItem(at: fallbackKeyURL(in: dir))
                 return MasterKeyResult(key: migrated, source: .hardwareKeychain, newlyGenerated: false)
@@ -82,7 +129,7 @@ public final class OrbitKeychain: @unchecked Sendable {
 
         // Never fabricate a brand-new fallback key when Keychain failed transiently (e.g. pre-first-unlock
         // `errSecInteractionNotAllowed`) and an existing encrypted SQLite database is already on disk.
-        if keychainUnavailable, let dir = fallbackDirectory {
+        if keychainUnavailable, let dir = effectiveFallbackDir {
             let existingDb = dir.appendingPathComponent("orbit_ios_v3.sqlite", isDirectory: false)
             if FileManager.default.fileExists(atPath: existingDb.path), let err = keychainReadError {
                 throw err
@@ -95,13 +142,13 @@ public final class OrbitKeychain: @unchecked Sendable {
                 try writeKeychainData(fresh, account: Self.masterKeyAccount)
                 return MasterKeyResult(key: fresh, source: .hardwareKeychain, newlyGenerated: true)
             } catch {
-                if let dir = fallbackDirectory {
+                if let dir = effectiveFallbackDir {
                     try writeProtectedFallbackKey(fresh, in: dir)
                     return MasterKeyResult(key: fresh, source: .protectedFileFallback, newlyGenerated: true)
                 }
                 throw error
             }
-        } else if let dir = fallbackDirectory {
+        } else if let dir = effectiveFallbackDir {
             try writeProtectedFallbackKey(fresh, in: dir)
             return MasterKeyResult(key: fresh, source: .protectedFileFallback, newlyGenerated: true)
         }
@@ -148,21 +195,37 @@ public final class OrbitKeychain: @unchecked Sendable {
 
     // MARK: - Keychain Primitives
 
-    private func readKeychainData(account: String) throws -> Data? {
-        let query: [CFString: Any] = [
+    private func baseQuery(account: String) -> [CFString: Any] {
+        var query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecMatchLimit: kSecMatchLimitOne,
-            kSecReturnData: true
+            kSecAttrAccount: account
         ]
+        #if os(macOS)
+        if policy.useDataProtectionKeychain {
+            query[kSecUseDataProtectionKeychain] = true
+        }
+        #endif
+        if let accessGroup = policy.accessGroup, !accessGroup.isEmpty {
+            query[kSecAttrAccessGroup] = accessGroup
+        }
+        return query
+    }
+
+    private func readKeychainData(account: String) throws -> Data? {
+        var query = baseQuery(account: account)
+        query[kSecMatchLimit] = kSecMatchLimitOne
+        query[kSecReturnData] = true
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound {
             return nil
         }
         if status == errSecMissingEntitlement {
-            return nil
+            if policy.allowProtectedFileFallback {
+                return nil
+            }
+            throw OrbitKeychainError.keychainStatus(status)
         }
         guard status == errSecSuccess else {
             throw OrbitKeychainError.keychainStatus(status)
@@ -171,22 +234,14 @@ public final class OrbitKeychain: @unchecked Sendable {
     }
 
     private func writeKeychainData(_ data: Data, account: String) throws {
-        let baseQuery: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account
-        ]
-        let attributes: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecValueData: data,
-            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
+        let query = baseQuery(account: account)
+        var attributes = query
+        attributes[kSecValueData] = data
+        attributes[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(attributes as CFDictionary, nil)
         if status == errSecDuplicateItem {
             let updateStatus = SecItemUpdate(
-                baseQuery as CFDictionary,
+                query as CFDictionary,
                 [
                     kSecValueData: data,
                     kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly

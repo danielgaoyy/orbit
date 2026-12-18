@@ -76,7 +76,8 @@ Layer 3 (Client Bridges & Static CLI)
 
 Client Applications & Website
 ├── apps/desktop/                 # macOS / Linux / Windows (Tauri v2 + React 19 + Base UI + xterm.js)
-├── apps/ios/                     # iOS 16.4+ (Swift + SwiftUI + Live Activity)
+├── apps/apple/                   # Shared Apple SwiftPM package (`OrbitAppleKit`: Logic, CoreFFI, Design, Core)
+├── apps/ios/                     # iOS 17.0+ / iPadOS / iPhone Duo (Swift + SwiftUI + Live Activity)
 ├── apps/android/                 # Android 10+ / API 29-36 (Kotlin 2.1 + Jetpack Compose Material 3)
 ├── apps/harmony/                 # HarmonyOS 7+ / API 26 (Stage Model + ArkTS + ArkUI V2)
 └── apps/docs/                    # Bilingual Astro Starlight showcase & documentation site

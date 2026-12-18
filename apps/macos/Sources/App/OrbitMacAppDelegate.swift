@@ -47,8 +47,13 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
             )
         }
 
-        // Phase 4: Migrate any legacy Tauri LaunchAgent plist cleanly to SMAppService.mainApp (RFC §5.4).
-        _ = OrbitMacLaunchAtLoginService.migrateLegacyTauriAutostartIfNeeded()
+        // Phase 4/5: Migrate any legacy Tauri LaunchAgent plist cleanly to SMAppService.mainApp
+        // strictly on signed GA (`dev.orbit.desktop`) builds—never disturb Tauri during Beta or Debug previews.
+        #if !DEBUG
+        if Bundle.main.bundleIdentifier == "dev.orbit.desktop" {
+            _ = OrbitMacLaunchAtLoginService.migrateLegacyTauriAutostartIfNeeded()
+        }
+        #endif
 
         // Configure native macOS interactive approval notifications, global hotkey & MenuBar HUD.
         notificationController.configure(

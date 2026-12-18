@@ -198,7 +198,9 @@ public final class OrbitMacAppStore {
 
             bootState = .ready
 
-            // Zero-config local daemon sync off main thread (never downgrades newer/dev daemons).
+            #if !DEBUG
+            // Zero-config local daemon sync off main thread (never downgrades newer/dev daemons;
+            // skipped in Debug previews so local developer daemons stay untouched).
             let desktop = opened.session.desktop
             Task { @MainActor [weak self] in
                 let result: FfiLocalDaemonSyncResult? = await OrbitCoreExecutor.shared.run(lane: .utility) {
@@ -208,6 +210,7 @@ public final class OrbitMacAppStore {
                 self.localDaemonSyncResult = result
                 await self.refreshFleetAndActiveStage()
             }
+            #endif
 
             await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                 core.connectAllHosts()
@@ -258,7 +261,7 @@ public final class OrbitMacAppStore {
                 )
                 let opened = try await OrbitDesktopBootstrap.openDesktopCore(
                     dbURL: devDbURL,
-                    legacySeedURL: nil,
+                    legacySeedURL: seedURL,
                     keychain: devKeychain
                 )
                 return (opened, true)

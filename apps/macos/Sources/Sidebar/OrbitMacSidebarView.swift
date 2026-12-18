@@ -11,7 +11,6 @@ struct OrbitMacSidebarView: View {
     @FocusState.Binding var isSearchFocused: Bool
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var hoveredRowId: String?
 
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
@@ -189,7 +188,6 @@ struct OrbitMacSidebarView: View {
         let isSelected = !store.isDraftNewSession
             && store.fleet.selectedHostId == item.hostId
             && store.fleet.selectedAgentId == item.agent.agentId
-        let isHovered = hoveredRowId == item.id
         let dotColor: Color? = {
             if item.agent.isAwaitingPermission { return palette.warning }
             if item.agent.isForegroundRunning || item.agent.isRunning { return palette.direct }
@@ -225,16 +223,10 @@ struct OrbitMacSidebarView: View {
             }
             .padding(.horizontal, 8)
             .frame(height: preferences.density.sidebarRowHeight)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isSelected ? palette.activeRowFill : (isHovered ? palette.subtleFill : Color.clear))
-            )
+            .orbitHoverHighlight(cornerRadius: 7, isSelected: isSelected)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hovering in
-            hoveredRowId = hovering ? item.id : (hoveredRowId == item.id ? nil : hoveredRowId)
-        }
     }
 }
 

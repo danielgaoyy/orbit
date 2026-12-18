@@ -1,7 +1,14 @@
+import CoreGraphics
 import Foundation
 import Observation
+import OrbitAppleDesign
 import OrbitAppleLogic
 import OrbitCoreFFI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 // MARK: - Pooled Per-Session Observable Stage Store (Concurrent Stage + Subagent/Peer Isolation)
 
@@ -13,8 +20,21 @@ import OrbitCoreFFI
 @Observable
 public final class OrbitStageStore {
     public let scope: OrbitSessionScopeKey
+    @ObservationIgnored
+    public let defaultTurnLimit: UInt32?
 
     public private(set) var stage: FfiAgentStage?
+    public private(set) var hasLoadedStage: Bool = false
+    public private(set) var turns: [FfiStageTurn] = []
+    public private(set) var hasTurns: Bool = false
+    public private(set) var outlineVersion: UInt64 = 0
+    public private(set) var agentCard: FfiAgentCard?
+    public private(set) var pendingPermissions: [FfiTimelineItem] = []
+    public private(set) var pendingQuestions: [FfiTimelineItem] = []
+    public private(set) var sessionTurnDiffs: [FfiDiffFile] = []
+    public private(set) var insights: FfiSessionInsights?
+    public private(set) var latestSeq: UInt64 = 0
+
     public private(set) var revision: UInt64 = 0
     public private(set) var auxRevision: UInt64 = 0
     public private(set) var windowStartTurnIndex: UInt32 = 0
@@ -29,43 +49,105 @@ public final class OrbitStageStore {
     public private(set) var loadError: String?
     public private(set) var prependCommitVersion: UInt64 = 0
     public private(set) var lastPrependAddedTurnCount: Int = 0
-    public internal(set) var lastAccessedMs: Int64
 
+    @ObservationIgnored
+    public internal(set) var lastAccessedMs: Int64
+    @ObservationIgnored
+    public internal(set) var needsRefresh: Bool = false
+    @ObservationIgnored
+    private var hasExpandedWindow: Bool = false
+    @ObservationIgnored
+    private var lastOutlineSignature: Int? = nil
     @ObservationIgnored
     private var deltaGeneration: UInt64 = 0
     @ObservationIgnored
     private var prependGeneration: UInt64 = 0
+    @ObservationIgnored
+    private var scopeGeneration: UInt64 = 0
 
-    public init(scope: OrbitSessionScopeKey, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+    private static let remotePrependBackoffMs: [UInt64] = [25, 50, 80, 120]
+    private static let remotePrependMaxWaitMs: UInt64 = 6_000
+
+    public init(
+        scope: OrbitSessionScopeKey,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        defaultTurnLimit: UInt32? = nil
+    ) {
         self.scope = scope
         self.lastAccessedMs = nowMs
-    }
-
-    public var turns: [FfiStageTurn] {
-        stage?.turns ?? []
+        self.defaultTurnLimit = defaultTurnLimit
     }
 
     public var effectiveHasOlderHistory: Bool {
         hasOlderTurns || hasOlderHistory
     }
 
+    /// Bumps the scope generation so any in-flight remote pagination or adaptive backoff polling
+    /// aborts cleanly on session switches or resets.
+    public func invalidateScopeGeneration() {
+        scopeGeneration &+= 1
+        prependGeneration &+= 1
+        if isLoadingOlderTurns { isLoadingOlderTurns = false }
+    }
+
     /// Replaces the entire stage snapshot (full hydration / reset).
     public func applyFullStage(_ next: FfiAgentStage) {
         deltaGeneration &+= 1
         prependGeneration &+= 1
+        scopeGeneration &+= 1
+        needsRefresh = false
+        hasExpandedWindow = false
         stage = next
-        revision = next.revision
-        auxRevision = 0
-        pendingPlanApproval = next.pendingPlanApproval
-        totalTurnCount = UInt32(next.turns.count)
-        windowStartTurnIndex = 0
-        hasOlderTurns = false
-        hasOlderHistory = false
-        oldestLoadedSeq = next.turns.first.map { Self.earliestSeq(in: $0) } ?? 0
-        activeTurnKey = nil
-        loadError = nil
-        isHydrating = false
-        isLoadingOlderTurns = false
+        if !hasLoadedStage { hasLoadedStage = true }
+        if turns != next.turns {
+            turns = next.turns
+            updateOutlineVersionIfNeeded(for: next.turns)
+        }
+        let nextHasTurns = !next.turns.isEmpty
+        if hasTurns != nextHasTurns { hasTurns = nextHasTurns }
+        if agentCard != next.agent { agentCard = next.agent }
+        if pendingPermissions != next.pendingPermissions { pendingPermissions = next.pendingPermissions }
+        if pendingQuestions != next.pendingQuestions { pendingQuestions = next.pendingQuestions }
+        if sessionTurnDiffs != next.sessionTurnDiffs { sessionTurnDiffs = next.sessionTurnDiffs }
+        if insights != next.insights { insights = next.insights }
+        if latestSeq != next.latestSeq { latestSeq = next.latestSeq }
+        if revision != next.revision { revision = next.revision }
+        if auxRevision != 0 { auxRevision = 0 }
+        if pendingPlanApproval != next.pendingPlanApproval { pendingPlanApproval = next.pendingPlanApproval }
+        let count32 = UInt32(next.turns.count)
+        if totalTurnCount != count32 { totalTurnCount = count32 }
+        if windowStartTurnIndex != 0 { windowStartTurnIndex = 0 }
+        if hasOlderTurns { hasOlderTurns = false }
+        if hasOlderHistory { hasOlderHistory = false }
+        let nextOldest = next.turns.first.map { Self.earliestSeq(in: $0) } ?? 0
+        if oldestLoadedSeq != nextOldest { oldestLoadedSeq = nextOldest }
+        if activeTurnKey != nil { activeTurnKey = nil }
+        if loadError != nil { loadError = nil }
+        if isHydrating { isHydrating = false }
+        if isLoadingOlderTurns { isLoadingOlderTurns = false }
+    }
+
+    private func updateOutlineVersionIfNeeded(for currentTurns: [FfiStageTurn]) {
+        var hasher = Hasher()
+        hasher.combine(currentTurns.count)
+        for turn in currentTurns {
+            hasher.combine(turn.key)
+            hasher.combine(turn.isCompactionCommand)
+            hasher.combine(turn.hasError || turn.workSummaryIncludesFailure)
+            hasher.combine(!turn.turnDiffs.isEmpty)
+            // Only hash fields `OrbitStageOutlineBuilder.build(turns:)` actually consumes (never `agentMessage`,
+            // which streams at 30Hz on prompt-less autonomous/subagent turns).
+            if case let .userPrompt(_, _, text, displayText, _, _, _, _, _)? = turn.userPrompt {
+                hasher.combine(displayText.isEmpty ? text.prefix(64) : displayText.prefix(64))
+            } else {
+                hasher.combine(0)
+            }
+        }
+        let sig = hasher.finalize()
+        if sig != lastOutlineSignature {
+            lastOutlineSignature = sig
+            outlineVersion &+= 1
+        }
     }
 
     private static func earliestSeq(in turn: FfiStageTurn) -> UInt64 {
@@ -84,9 +166,33 @@ public final class OrbitStageStore {
               delta.agent.map({ $0.agentId == scope.agentId }) ?? true else {
             return true
         }
+        needsRefresh = false
         let existing = stage
         if !isFullRead && !delta.reset, let existing {
             if delta.revision < existing.revision {
+                return true
+            }
+            let sameAux = (delta.auxUnchanged && delta.auxRevision == auxRevision)
+                || (delta.auxRevision == auxRevision
+                    && delta.pendingPermissions == existing.pendingPermissions
+                    && delta.pendingQuestions == existing.pendingQuestions
+                    && delta.sessionTurnDiffs == existing.sessionTurnDiffs
+                    && delta.insights == existing.insights
+                    && delta.pendingPlanApproval == existing.pendingPlanApproval)
+            let sameAgent = delta.agent == nil || delta.agent == existing.agent
+            let sameWindow = delta.windowStartTurnIndex == windowStartTurnIndex
+                && delta.totalTurnCount == totalTurnCount
+                && delta.hasOlderTurns == hasOlderTurns
+                && delta.hasOlderHistory == hasOlderHistory
+                && delta.activeTurnKey == activeTurnKey
+                && delta.latestSeq == existing.latestSeq
+            if delta.revision == existing.revision
+                && delta.changedTurns.isEmpty
+                && sameAux
+                && sameAgent
+                && sameWindow {
+                if loadError != nil { loadError = nil }
+                if isHydrating { isHydrating = false }
                 return true
             }
             if delta.windowStartTurnIndex != windowStartTurnIndex
@@ -98,51 +204,126 @@ public final class OrbitStageStore {
         let canIncremental = !isFullRead && !delta.reset && existing != nil
             && Int(delta.replaceFromTurnIndex) <= (existing?.turns.count ?? 0)
         let mergedTurns: [FfiStageTurn]
+        let turnsChanged: Bool
         if canIncremental, let currentTurns = existing?.turns {
-            var updated = Array(currentTurns.prefix(Int(delta.replaceFromTurnIndex)))
-            updated.append(contentsOf: delta.changedTurns)
-            mergedTurns = updated
+            if delta.changedTurns.isEmpty && Int(delta.replaceFromTurnIndex) == currentTurns.count {
+                mergedTurns = currentTurns
+                turnsChanged = false
+            } else {
+                var updated = Array(currentTurns.prefix(Int(delta.replaceFromTurnIndex)))
+                updated.append(contentsOf: delta.changedTurns)
+                mergedTurns = updated
+                turnsChanged = (updated != currentTurns)
+            }
         } else {
             mergedTurns = delta.changedTurns
+            turnsChanged = (existing?.turns != mergedTurns)
+        }
+
+        // Detect head-prepend that arrived via a full/reset delta (e.g., async remote
+        // `FetchTimelineBefore` page or drift fallback) so scroll anchor compensation always runs.
+        // Mirrors Rust `stage_cache/views.rs` by falling back to `existing.turns[1].key` if the
+        // previous first turn merged across a page boundary.
+        var detectedPrependCount = 0
+        if !canIncremental, let existingTurns = existing?.turns, !existingTurns.isEmpty {
+            if let firstKey = existingTurns.first?.key,
+               !firstKey.isEmpty,
+               let shiftIndex = mergedTurns.firstIndex(where: { $0.key == firstKey }),
+               shiftIndex > 0 {
+                detectedPrependCount = shiftIndex
+            } else if existingTurns.count > 1 {
+                let secondKey = existingTurns[1].key
+                if !secondKey.isEmpty,
+                   let secondIndex = mergedTurns.firstIndex(where: { $0.key == secondKey }),
+                   secondIndex > 1 {
+                    detectedPrependCount = secondIndex - 1
+                }
+            }
         }
 
         let reuseAux = canIncremental && delta.auxUnchanged && delta.auxRevision == auxRevision
+        let resolvedAgent = delta.agent ?? existing?.agent
         let permissions = reuseAux ? (existing?.pendingPermissions ?? delta.pendingPermissions) : delta.pendingPermissions
         let questions = reuseAux ? (existing?.pendingQuestions ?? delta.pendingQuestions) : delta.pendingQuestions
         let diffs = reuseAux ? (existing?.sessionTurnDiffs ?? delta.sessionTurnDiffs) : delta.sessionTurnDiffs
-        let insights = reuseAux ? (existing?.insights ?? delta.insights) : delta.insights
+        let nextInsights = reuseAux ? (existing?.insights ?? delta.insights) : delta.insights
         let planApproval = reuseAux ? existing?.pendingPlanApproval : delta.pendingPlanApproval
 
-        stage = FfiAgentStage(
+        let nextStage = FfiAgentStage(
             revision: delta.revision,
             hostId: delta.hostId,
-            agent: delta.agent ?? existing?.agent,
+            agent: resolvedAgent,
             turns: mergedTurns,
             pendingPermissions: permissions,
             pendingQuestions: questions,
             sessionTurnDiffs: diffs,
-            insights: insights,
+            insights: nextInsights,
             latestSeq: delta.latestSeq,
             pendingPlanApproval: planApproval
         )
-        revision = delta.revision
+        if existing != nextStage {
+            stage = nextStage
+        }
+        if !hasLoadedStage {
+            hasLoadedStage = true
+        }
+        if turnsChanged {
+            turns = mergedTurns
+            updateOutlineVersionIfNeeded(for: mergedTurns)
+        }
+        let nextHasTurns = !mergedTurns.isEmpty
+        if hasTurns != nextHasTurns {
+            hasTurns = nextHasTurns
+        }
+        if agentCard != resolvedAgent {
+            agentCard = resolvedAgent
+        }
+        if latestSeq != delta.latestSeq {
+            latestSeq = delta.latestSeq
+        }
+        if revision != delta.revision {
+            revision = delta.revision
+        }
         if !reuseAux {
-            auxRevision = delta.auxRevision
-            pendingPlanApproval = delta.pendingPlanApproval
+            if auxRevision != delta.auxRevision { auxRevision = delta.auxRevision }
+            if pendingPermissions != permissions { pendingPermissions = permissions }
+            if pendingQuestions != questions { pendingQuestions = questions }
+            if sessionTurnDiffs != diffs { sessionTurnDiffs = diffs }
+            if insights != nextInsights { insights = nextInsights }
+            if pendingPlanApproval != planApproval { pendingPlanApproval = planApproval }
         }
-        windowStartTurnIndex = delta.windowStartTurnIndex
-        totalTurnCount = delta.totalTurnCount
-        hasOlderTurns = delta.hasOlderTurns
-        hasOlderHistory = delta.hasOlderHistory
-        if delta.oldestLoadedSeq > 0 {
-            oldestLoadedSeq = delta.oldestLoadedSeq
-        } else if let first = mergedTurns.first {
-            let derived = Self.earliestSeq(in: first)
-            if derived > 0 { oldestLoadedSeq = derived }
+        if windowStartTurnIndex != delta.windowStartTurnIndex {
+            windowStartTurnIndex = delta.windowStartTurnIndex
         }
-        activeTurnKey = delta.activeTurnKey
-        loadError = nil
-        isHydrating = false
+        if totalTurnCount != delta.totalTurnCount {
+            totalTurnCount = delta.totalTurnCount
+        }
+        if hasOlderTurns != delta.hasOlderTurns {
+            hasOlderTurns = delta.hasOlderTurns
+        }
+        if hasOlderHistory != delta.hasOlderHistory {
+            hasOlderHistory = delta.hasOlderHistory
+        }
+        let resolvedOldest: UInt64 = {
+            if delta.oldestLoadedSeq > 0 { return delta.oldestLoadedSeq }
+            if let first = mergedTurns.first {
+                let derived = Self.earliestSeq(in: first)
+                if derived > 0 { return derived }
+            }
+            return oldestLoadedSeq
+        }()
+        if oldestLoadedSeq != resolvedOldest {
+            oldestLoadedSeq = resolvedOldest
+        }
+        if activeTurnKey != delta.activeTurnKey {
+            activeTurnKey = delta.activeTurnKey
+        }
+        if detectedPrependCount > 0 {
+            lastPrependAddedTurnCount = detectedPrependCount
+            prependCommitVersion &+= 1
+        }
+        if loadError != nil { loadError = nil }
+        if isHydrating { isHydrating = false }
         return true
     }
 
@@ -186,44 +367,80 @@ public final class OrbitStageStore {
         let planApproval = reuseAux ? existing.pendingPlanApproval : delta.pendingPlanApproval
 
         let addedCount = max(0, merged.count - existing.turns.count)
-        stage = FfiAgentStage(
+        let resolvedAgent = delta.agent ?? existing.agent
+        let nextLatestSeq = max(delta.latestSeq, existing.latestSeq)
+        let nextStage = FfiAgentStage(
             revision: delta.revision,
             hostId: delta.hostId,
-            agent: delta.agent ?? existing.agent,
+            agent: resolvedAgent,
             turns: merged,
             pendingPermissions: permissions,
             pendingQuestions: questions,
             sessionTurnDiffs: diffs,
             insights: insights,
-            latestSeq: max(delta.latestSeq, existing.latestSeq),
+            latestSeq: nextLatestSeq,
             pendingPlanApproval: planApproval
         )
-        revision = delta.revision
+        if existing != nextStage {
+            stage = nextStage
+        }
+        if !hasLoadedStage {
+            hasLoadedStage = true
+        }
+        if turns != merged {
+            turns = merged
+            updateOutlineVersionIfNeeded(for: merged)
+        }
+        let nextHasTurns = !merged.isEmpty
+        if hasTurns != nextHasTurns { hasTurns = nextHasTurns }
+        if agentCard != resolvedAgent { agentCard = resolvedAgent }
+        if latestSeq != nextLatestSeq { latestSeq = nextLatestSeq }
+        if revision != delta.revision { revision = delta.revision }
         if !reuseAux {
-            auxRevision = delta.auxRevision
-            pendingPlanApproval = delta.pendingPlanApproval
+            if auxRevision != delta.auxRevision { auxRevision = delta.auxRevision }
+            if pendingPermissions != permissions { pendingPermissions = permissions }
+            if pendingQuestions != questions { pendingQuestions = questions }
+            if sessionTurnDiffs != diffs { sessionTurnDiffs = diffs }
+            if self.insights != insights { self.insights = insights }
+            if pendingPlanApproval != planApproval { pendingPlanApproval = planApproval }
         }
-        windowStartTurnIndex = delta.windowStartTurnIndex
-        totalTurnCount = delta.totalTurnCount
-        hasOlderTurns = delta.hasOlderTurns
-        hasOlderHistory = delta.hasOlderHistory
-        if delta.oldestLoadedSeq > 0 {
-            oldestLoadedSeq = delta.oldestLoadedSeq
-        } else if let first = merged.first {
-            let derived = Self.earliestSeq(in: first)
-            if derived > 0 { oldestLoadedSeq = derived }
-        }
-        activeTurnKey = delta.activeTurnKey
+        if windowStartTurnIndex != delta.windowStartTurnIndex { windowStartTurnIndex = delta.windowStartTurnIndex }
+        if totalTurnCount != delta.totalTurnCount { totalTurnCount = delta.totalTurnCount }
+        if hasOlderTurns != delta.hasOlderTurns { hasOlderTurns = delta.hasOlderTurns }
+        if hasOlderHistory != delta.hasOlderHistory { hasOlderHistory = delta.hasOlderHistory }
+        let resolvedOldest: UInt64 = {
+            if delta.oldestLoadedSeq > 0 { return delta.oldestLoadedSeq }
+            if let first = merged.first {
+                let derived = Self.earliestSeq(in: first)
+                if derived > 0 { return derived }
+            }
+            return oldestLoadedSeq
+        }()
+        if oldestLoadedSeq != resolvedOldest { oldestLoadedSeq = resolvedOldest }
+        if activeTurnKey != delta.activeTurnKey { activeTurnKey = delta.activeTurnKey }
         if addedCount > 0 {
+            hasExpandedWindow = true
             lastPrependAddedTurnCount = addedCount
             prependCommitVersion &+= 1
         }
         return true
     }
 
+    public func resolvedTurnLimit(explicit: UInt32? = nil) -> UInt32? {
+        if let explicit { return explicit }
+        guard let configured = defaultTurnLimit, configured > 0 else { return nil }
+        // Once the user has paginated upward into older turns, keep the exact expanded turn count
+        // (NOT `turns.count + 24`, which would force Rust `DeltaWindow::Relative`'s `prev <= start`
+        // check to fail and trigger full resets on every streaming token!).
+        if hasExpandedWindow || turns.count > Int(configured) {
+            return windowStartTurnIndex == 0 ? nil : UInt32(max(Int(configured), turns.count))
+        }
+        return configured
+    }
+
     /// Pulls the latest incremental delta off the main thread with generation & cursor-drift guarding.
     public func refreshDelta(
-        core: OrbitMobileCore,
+        core: OrbitMobileCoreProtocol,
         executor: OrbitCoreExecutor = .shared,
         turnLimit: UInt32? = nil,
         forceFull: Bool = false,
@@ -232,7 +449,7 @@ public final class OrbitStageStore {
     ) async {
         deltaGeneration &+= 1
         let gen = deltaGeneration
-        if stage == nil {
+        if stage == nil && !isHydrating {
             isHydrating = true
         }
         let isFull = forceFull || stage == nil
@@ -240,13 +457,14 @@ public final class OrbitStageStore {
         let capturedWindowStart = windowStartTurnIndex
         let capturedAuxRevision = auxRevision
         let capturedPrependVersion = prependCommitVersion
+        let effectiveLimit = resolvedTurnLimit(explicit: turnLimit)
 
         let req = FfiAgentStageDeltaRequest(
             hostId: scope.hostId,
             agentId: scope.agentId,
             sinceRevision: isFull ? 0 : capturedRevision,
             sinceAuxRevision: (!isFull && capturedAuxRevision > 0) ? capturedAuxRevision : nil,
-            turnLimit: turnLimit,
+            turnLimit: effectiveLimit,
             sinceWindowStartTurnIndex: isFull ? nil : capturedWindowStart
         )
         let delta = await executor.run(lane: lane) {
@@ -284,28 +502,117 @@ public final class OrbitStageStore {
         }
     }
 
-    /// Loads an older history page using the O(K) prepend delta contract, verifying all 4 cursor
-    /// invariants across `await` and falling back cleanly if the core requests `fallbackFull`.
+    /// Loads an older history page.
+    /// 1. When `windowStartTurnIndex > 0`, slices the next cached window page directly from Rust
+    ///    (`agentStageTurnsSlice`) in O(K) without reloading SQLite or remote daemon history.
+    ///    When `targetTurnIndex` is supplied, widens the slice/window cleanly to reach it directly.
+    /// 2. When `windowStartTurnIndex == 0 && hasOlderHistory`, requests an older timeline page via
+    ///    `loadOlderAgentTimeline` and merges it using the O(K) `agentStagePrependDelta` contract,
+    ///    polling with adaptive backoff (`25ms -> 50ms -> 80ms -> 120ms`, up to 6s total) while
+    ///    checking `Task.isCancelled` and `scopeGeneration` on every step for high-latency Relay hosts.
     public func loadOlderTurns(
-        core: OrbitMobileCore,
+        core: OrbitMobileCoreProtocol,
         executor: OrbitCoreExecutor = .shared,
+        pageSize: UInt32 = 24,
+        targetTurnIndex: UInt32? = nil,
         lane: OrbitCoreLane = .userInitiated
     ) async {
         guard effectiveHasOlderHistory, !isLoadingOlderTurns, let existing = stage else { return }
         prependGeneration &+= 1
         let gen = prependGeneration
+        let capturedScopeGen = scopeGeneration
         isLoadingOlderTurns = true
         defer {
-            if prependGeneration == gen {
+            if prependGeneration == gen && isLoadingOlderTurns {
                 isLoadingOlderTurns = false
             }
         }
 
+        // Fast Path: Reveal the next cached older turn slice inside Rust's already-loaded timeline.
+        let capturedHostId = scope.hostId
+        let capturedAgentId = scope.agentId
+        if windowStartTurnIndex > 0 {
+            let capturedWindowStart = windowStartTurnIndex
+            let step = max(1, pageSize)
+            let defaultNextStart = capturedWindowStart > step ? (capturedWindowStart - step) : 0
+            let nextStart: UInt32
+            if let targetTurnIndex, targetTurnIndex < capturedWindowStart {
+                nextStart = min(targetTurnIndex, defaultNextStart)
+            } else {
+                nextStart = defaultNextStart
+            }
+            let sliceCount = capturedWindowStart - nextStart
+            let olderSlice: [FfiStageTurn] = await executor.run(lane: lane) {
+                core.agentStageTurnsSlice(
+                    hostId: capturedHostId,
+                    agentId: capturedAgentId,
+                    startTurnIndex: nextStart,
+                    count: sliceCount
+                )
+            }
+            guard !Task.isCancelled, prependGeneration == gen, scopeGeneration == capturedScopeGen else { return }
+            let expectedFirstKey = stage?.turns.first?.key
+            let sliceContinuous = olderSlice.count == Int(sliceCount)
+                && (expectedFirstKey == nil || olderSlice.last?.key != expectedFirstKey)
+            if !olderSlice.isEmpty,
+               sliceContinuous,
+               windowStartTurnIndex == capturedWindowStart,
+               let latestExisting = stage {
+                let merged = olderSlice + latestExisting.turns
+                let nextStage = FfiAgentStage(
+                    revision: latestExisting.revision,
+                    hostId: latestExisting.hostId,
+                    agent: latestExisting.agent,
+                    turns: merged,
+                    pendingPermissions: latestExisting.pendingPermissions,
+                    pendingQuestions: latestExisting.pendingQuestions,
+                    sessionTurnDiffs: latestExisting.sessionTurnDiffs,
+                    insights: latestExisting.insights,
+                    latestSeq: latestExisting.latestSeq,
+                    pendingPlanApproval: latestExisting.pendingPlanApproval
+                )
+                stage = nextStage
+                if !hasLoadedStage { hasLoadedStage = true }
+                turns = merged
+                updateOutlineVersionIfNeeded(for: merged)
+                if !hasTurns { hasTurns = !merged.isEmpty }
+                windowStartTurnIndex = nextStart
+                hasOlderTurns = (nextStart > 0) || hasOlderHistory
+                if oldestLoadedSeq == 0, let first = merged.first {
+                    let derived = Self.earliestSeq(in: first)
+                    if derived > 0 {
+                        oldestLoadedSeq = derived
+                    }
+                }
+                hasExpandedWindow = true
+                lastPrependAddedTurnCount = olderSlice.count
+                prependCommitVersion &+= 1
+                return
+            }
+            hasExpandedWindow = true
+            let widenedLimit = UInt32(max(Int(defaultTurnLimit ?? 0), turns.count + Int(sliceCount)))
+            await refreshDelta(core: core, executor: executor, turnLimit: widenedLimit, forceFull: true, lane: lane)
+            return
+        }
+
+        // Deep History Path: windowStartTurnIndex == 0 && hasOlderHistory -> fetch older events
+        // from SQLite / remote daemon before merging via `agentStagePrependDelta`.
+        guard hasOlderHistory else {
+            if hasOlderTurns { hasOlderTurns = false }
+            return
+        }
+        hasExpandedWindow = true
         let capturedRevision = revision
         let capturedWindowStart = windowStartTurnIndex
         let capturedAuxRevision = auxRevision
         let capturedPrependVersion = prependCommitVersion
+        let capturedOldestSeq = oldestLoadedSeq
         let currentTurns = existing.turns
+
+        let requested = await executor.run(lane: lane) {
+            core.loadOlderAgentTimeline(hostId: capturedHostId, agentId: capturedAgentId, limitEvents: 250)
+        }
+        guard !Task.isCancelled, prependGeneration == gen, scopeGeneration == capturedScopeGen else { return }
 
         let req = FfiAgentStagePrependRequest(
             hostId: scope.hostId,
@@ -319,17 +626,153 @@ public final class OrbitStageStore {
             knownLatestSeq: existing.latestSeq,
             omitSessionDiffs: true
         )
-        let delta = await executor.run(lane: lane) {
-            core.agentStagePrependDelta(req: req)
-        }
-        guard prependGeneration == gen else { return }
 
-        let drifted = revision != capturedRevision
-            || windowStartTurnIndex != capturedWindowStart
-            || auxRevision != capturedAuxRevision
-            || prependCommitVersion != capturedPrependVersion
-        if drifted || !applyPrependDelta(delta) {
-            await refreshDelta(core: core, executor: executor, forceFull: true, lane: .userInitiated)
+        var elapsedMs: UInt64 = 0
+        var attempt = 0
+
+        while true {
+            guard !Task.isCancelled, prependGeneration == gen, scopeGeneration == capturedScopeGen else { return }
+
+            // If an event-bridge delta already delivered older turns concurrently, stop immediately.
+            let landedConcurrently = (capturedOldestSeq > 0 && oldestLoadedSeq > 0 && oldestLoadedSeq < capturedOldestSeq)
+                || !hasOlderHistory
+                || prependCommitVersion != capturedPrependVersion
+            if landedConcurrently {
+                return
+            }
+
+            let delta = await executor.run(lane: lane) {
+                core.agentStagePrependDelta(req: req)
+            }
+            guard !Task.isCancelled, prependGeneration == gen, scopeGeneration == capturedScopeGen else { return }
+
+            let landedDuringFfi = (capturedOldestSeq > 0 && oldestLoadedSeq > 0 && oldestLoadedSeq < capturedOldestSeq)
+                || !hasOlderHistory
+                || prependCommitVersion != capturedPrependVersion
+            if landedDuringFfi {
+                return
+            }
+
+            let fallbackSignalsHistoryProgress = delta.fallbackFull && (
+                !delta.hasOlderHistory
+                    || (capturedOldestSeq > 0 && delta.oldestLoadedSeq > 0 && delta.oldestLoadedSeq < capturedOldestSeq)
+                    || delta.totalTurnCount < UInt32(currentTurns.count)
+            )
+            let deltaHasProgress = fallbackSignalsHistoryProgress
+                || !delta.prependedTurns.isEmpty
+                || (capturedOldestSeq > 0 && delta.oldestLoadedSeq > 0 && delta.oldestLoadedSeq < capturedOldestSeq)
+                || !delta.hasOlderHistory
+                || delta.windowStartTurnIndex < capturedWindowStart
+
+            if deltaHasProgress || !requested || elapsedMs >= Self.remotePrependMaxWaitMs {
+                let drifted = revision != capturedRevision
+                    || windowStartTurnIndex != capturedWindowStart
+                    || auxRevision != capturedAuxRevision
+                    || prependCommitVersion != capturedPrependVersion
+                if drifted || !applyPrependDelta(delta) {
+                    await refreshDelta(core: core, executor: executor, forceFull: true, lane: lane)
+                }
+                return
+            }
+
+            let scheduleIdx = min(attempt, Self.remotePrependBackoffMs.count - 1)
+            let stepMs = min(Self.remotePrependBackoffMs[scheduleIdx], Self.remotePrependMaxWaitMs - elapsedMs)
+            attempt += 1
+            elapsedMs += stepMs
+            do {
+                try await Task.sleep(nanoseconds: stepMs * 1_000_000)
+            } catch {
+                return
+            }
+        }
+    }
+
+    /// Auto-paginates older history until a turn covering `targetSeq` is loaded in `turns` (or
+    /// `maxPages` / the origin of history is reached), enabling Outline Rail, Stage Find, and
+    /// Command Palette deep-links to jump seamlessly into unloaded turns.
+    @discardableResult
+    public func paginateUntilSeqLoaded(
+        targetSeq: UInt64,
+        maxPages: Int = 30,
+        core: OrbitMobileCoreProtocol,
+        executor: OrbitCoreExecutor = .shared,
+        pageSize: UInt32 = 24,
+        lane: OrbitCoreLane = .userInitiated
+    ) async -> Bool {
+        guard targetSeq > 0 else { return !turns.isEmpty }
+        let capturedScopeGen = scopeGeneration
+
+        if stage == nil {
+            await refreshDelta(core: core, executor: executor, lane: lane)
+            guard !Task.isCancelled, scopeGeneration == capturedScopeGen else { return false }
+        }
+        if isSeqLoaded(targetSeq) {
+            return true
+        }
+
+        // Wait briefly if a scroll-top `loadOlderTurns` is already in flight so we don't abort early.
+        if isLoadingOlderTurns {
+            var waitedMs: UInt64 = 0
+            while isLoadingOlderTurns && waitedMs < 2_000 {
+                guard !Task.isCancelled, scopeGeneration == capturedScopeGen else { return false }
+                do {
+                    try await Task.sleep(nanoseconds: 25_000_000)
+                } catch {
+                    return false
+                }
+                waitedMs += 25
+            }
+            guard !Task.isCancelled, scopeGeneration == capturedScopeGen else { return false }
+            if isSeqLoaded(targetSeq) {
+                return true
+            }
+        }
+
+        let boundedPages = max(0, maxPages)
+        for _ in 0..<boundedPages {
+            guard !Task.isCancelled, scopeGeneration == capturedScopeGen else { return false }
+            guard effectiveHasOlderHistory else { break }
+
+            let prevOldest = oldestLoadedSeq
+            let prevWindowStart = windowStartTurnIndex
+            let prevTurnCount = turns.count
+            let prevHasOlder = effectiveHasOlderHistory
+
+            await loadOlderTurns(
+                core: core,
+                executor: executor,
+                pageSize: pageSize,
+                lane: lane
+            )
+            guard !Task.isCancelled, scopeGeneration == capturedScopeGen else { return false }
+            if isSeqLoaded(targetSeq) {
+                return true
+            }
+
+            let madeProgress = (oldestLoadedSeq > 0 && (prevOldest == 0 || oldestLoadedSeq < prevOldest))
+                || windowStartTurnIndex < prevWindowStart
+                || turns.count > prevTurnCount
+                || effectiveHasOlderHistory != prevHasOlder
+            if !madeProgress {
+                break
+            }
+        }
+
+        return isSeqLoaded(targetSeq)
+    }
+
+    private func isSeqLoaded(_ targetSeq: UInt64) -> Bool {
+        guard !turns.isEmpty else { return false }
+        // `oldestLoadedSeq` reflects the floor of Rust's full in-memory timeline, not just the
+        // currently windowed turn slice — only trust it once `windowStartTurnIndex == 0`.
+        if windowStartTurnIndex == 0 && oldestLoadedSeq > 0 && targetSeq >= oldestLoadedSeq {
+            return true
+        }
+        if let firstAnchor = turns.first?.anchorSeq, firstAnchor > 0, targetSeq >= firstAnchor {
+            return true
+        }
+        return turns.contains { turn in
+            turn.anchorSeq == targetSeq || turn.forkUpToSeq == targetSeq
         }
     }
 }
@@ -342,17 +785,23 @@ public final class OrbitStageStorePool {
     nonisolated public static let defaultMaxActiveStores: Int = 12
 
     public let maxActiveStores: Int
+    @ObservationIgnored
+    public let defaultTurnLimit: UInt32?
     public private(set) var storesByScope: [OrbitSessionScopeKey: OrbitStageStore] = [:]
     public private(set) var pinnedScopes: Set<OrbitSessionScopeKey> = []
 
+    @ObservationIgnored
+    private var pinOwnersByScope: [OrbitSessionScopeKey: Set<String>] = [:]
     @ObservationIgnored
     private let clockMs: () -> Int64
 
     public init(
         maxActiveStores: Int = OrbitStageStorePool.defaultMaxActiveStores,
+        defaultTurnLimit: UInt32? = nil,
         clockMs: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     ) {
         self.maxActiveStores = max(2, maxActiveStores)
+        self.defaultTurnLimit = defaultTurnLimit
         self.clockMs = clockMs
     }
 
@@ -365,53 +814,109 @@ public final class OrbitStageStorePool {
     public func store(for scope: OrbitSessionScopeKey) -> OrbitStageStore {
         let now = clockMs()
         guard scope.isValid else {
-            return OrbitStageStore(scope: scope, nowMs: now)
+            return OrbitStageStore(scope: scope, nowMs: now, defaultTurnLimit: defaultTurnLimit)
         }
         if let existing = storesByScope[scope] {
             existing.lastAccessedMs = now
             return existing
         }
-        let created = OrbitStageStore(scope: scope, nowMs: now)
+        let created = OrbitStageStore(scope: scope, nowMs: now, defaultTurnLimit: defaultTurnLimit)
         storesByScope[scope] = created
         evictIfNeeded(protecting: scope)
         return created
     }
 
-    /// Marks a scope as visibly mounted (e.g., Main Stage or open inline Subagent pane) so LRU
-    /// eviction never tears down a live visible pane.
-    public func pin(_ scope: OrbitSessionScopeKey) {
+    public func isPinned(_ scope: OrbitSessionScopeKey) -> Bool {
+        pinnedScopes.contains(scope)
+    }
+
+    /// Marks a scope as visibly mounted by `owner` (idempotent per `(scope, owner)` so repeated
+    /// calls from the same surface never over-increment, while concurrent panes/windows sharing a
+    /// session stay safely pinned until every owner unpins).
+    public func pin(_ scope: OrbitSessionScopeKey, owner: String = "main") {
         guard scope.isValid else { return }
-        pinnedScopes.insert(scope)
+        var owners = pinOwnersByScope[scope] ?? []
+        owners.insert(owner)
+        pinOwnersByScope[scope] = owners
+        if !pinnedScopes.contains(scope) {
+            pinnedScopes.insert(scope)
+        }
         storesByScope[scope]?.lastAccessedMs = clockMs()
     }
 
-    public func unpin(_ scope: OrbitSessionScopeKey) {
-        pinnedScopes.remove(scope)
-        evictIfNeeded(protecting: nil)
+    public func unpin(_ scope: OrbitSessionScopeKey, owner: String = "main") {
+        guard var owners = pinOwnersByScope[scope] else {
+            if pinnedScopes.remove(scope) != nil {
+                evictIfNeeded(protecting: nil)
+            }
+            return
+        }
+        owners.remove(owner)
+        if !owners.isEmpty {
+            pinOwnersByScope[scope] = owners
+            return
+        }
+        pinOwnersByScope.removeValue(forKey: scope)
+        if pinnedScopes.remove(scope) != nil {
+            evictIfNeeded(protecting: nil)
+        }
     }
 
     public func evict(_ scope: OrbitSessionScopeKey) {
+        pinOwnersByScope.removeValue(forKey: scope)
         pinnedScopes.remove(scope)
         storesByScope.removeValue(forKey: scope)
+    }
+
+    public func resetAll() {
+        pinOwnersByScope.removeAll()
+        pinnedScopes.removeAll()
+        storesByScope.removeAll()
     }
 
     /// Trims unpinned cached stage stores under OS memory warnings.
     public func trimForMemoryPressure(keeping extraProtected: Set<OrbitSessionScopeKey> = []) {
         let protected = pinnedScopes.union(extraProtected)
-        storesByScope = storesByScope.filter { protected.contains($0.key) }
+        if storesByScope.keys.contains(where: { !protected.contains($0) }) {
+            storesByScope = storesByScope.filter { protected.contains($0.key) }
+        }
     }
 
-    /// Pulls incremental deltas only for currently pooled (mounted/warm) stage scopes invalidated
-    /// by a coalesced `OrbitCoreInvalidationBatch`.
+    /// Pulls incremental deltas strictly for visibly mounted (`pinnedScopes`) stores invalidated
+    /// by a coalesced `OrbitCoreInvalidationBatch` (prioritizing `primaryScope` and running
+    /// concurrently), while marking unpinned warm stores `needsRefresh = true` for lazy refresh.
     public func applyInvalidation(
         _ batch: OrbitCoreInvalidationBatch,
-        core: OrbitMobileCore,
-        executor: OrbitCoreExecutor = .shared
+        core: OrbitMobileCoreProtocol,
+        executor: OrbitCoreExecutor = .shared,
+        primaryScope: OrbitSessionScopeKey? = nil
     ) async {
+        var pinnedTargets: [OrbitStageStore] = []
         for timelineKey in batch.timelines.keys {
             let scope = OrbitSessionScopeKey(hostId: timelineKey.hostId, agentId: timelineKey.agentId)
             guard let targetStore = storesByScope[scope] else { continue }
-            await targetStore.refreshDelta(core: core, executor: executor)
+            if pinnedScopes.contains(scope) || scope == primaryScope {
+                pinnedTargets.append(targetStore)
+            } else {
+                targetStore.needsRefresh = true
+            }
+        }
+        guard !pinnedTargets.isEmpty else { return }
+        if pinnedTargets.count == 1 {
+            await pinnedTargets[0].refreshDelta(core: core, executor: executor)
+            return
+        }
+        // Pull primary visible stage first, alongside any pinned aux panes concurrently.
+        pinnedTargets.sort { lhs, rhs in
+            lhs.scope == primaryScope && rhs.scope != primaryScope
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for targetStore in pinnedTargets {
+                let lane: OrbitCoreLane = (targetStore.scope == primaryScope) ? .userInteractive : .userInitiated
+                group.addTask { @MainActor in
+                    await targetStore.refreshDelta(core: core, executor: executor, lane: lane)
+                }
+            }
         }
     }
 
@@ -432,4 +937,107 @@ public final class OrbitStageStorePool {
             storesByScope.removeValue(forKey: entry.key)
         }
     }
+}
+
+// MARK: - FFI Syntax Highlight Bridge (Keeps OrbitAppleDesign Free of Rust FFI Dependencies)
+
+public extension OrbitSyntaxToken {
+    init(ffi token: FfiHighlightedToken) {
+        self.init(
+            text: token.text,
+            fgHex: token.fgHex,
+            bold: token.bold,
+            italic: token.italic,
+            lightFgHex: token.lightFgHex
+        )
+    }
+}
+
+public extension OrbitSyntaxLine {
+    init(ffi line: FfiHighlightedLine) {
+        self.init(
+            lineNumber: line.lineNumber,
+            tokens: line.tokens.map(OrbitSyntaxToken.init(ffi:))
+        )
+    }
+}
+
+public extension OrbitHighlightedCodeBlock {
+    init(ffi code: FfiHighlightedCode) {
+        self.init(
+            language: code.language,
+            lines: code.lines.map(OrbitSyntaxLine.init(ffi:)),
+            totalLines: code.totalLines,
+            totalLinesExact: code.totalLinesExact,
+            truncated: code.truncated
+        )
+    }
+}
+
+public extension OrbitSyntaxHighlightRenderer {
+    static func attributedLine(
+        tokens: [FfiHighlightedToken],
+        fallbackText: String = "",
+        palette: OrbitPalette,
+        density: OrbitPlatformDensity = .platformDefault,
+        fontSize: CGFloat? = nil
+    ) -> AttributedString {
+        attributedLine(
+            tokens: tokens.map(OrbitSyntaxToken.init(ffi:)),
+            fallbackText: fallbackText,
+            palette: palette,
+            density: density,
+            fontSize: fontSize
+        )
+    }
+
+    static func attributedString(
+        code: FfiHighlightedCode,
+        palette: OrbitPalette,
+        density: OrbitPlatformDensity = .platformDefault,
+        fontSize: CGFloat? = nil
+    ) -> AttributedString {
+        attributedString(
+            code: OrbitHighlightedCodeBlock(ffi: code),
+            palette: palette,
+            density: density,
+            fontSize: fontSize
+        )
+    }
+
+    #if canImport(AppKit) || canImport(UIKit)
+    static func nsAttributedLine(
+        tokens: [FfiHighlightedToken],
+        fallbackText: String = "",
+        palette: OrbitPalette,
+        density: OrbitPlatformDensity = .platformDefault,
+        fontSize: CGFloat? = nil,
+        lineHeight: CGFloat? = nil
+    ) -> NSAttributedString {
+        nsAttributedLine(
+            tokens: tokens.map(OrbitSyntaxToken.init(ffi:)),
+            fallbackText: fallbackText,
+            palette: palette,
+            density: density,
+            fontSize: fontSize,
+            lineHeight: lineHeight
+        )
+    }
+
+    static func nsAttributedString(
+        code: FfiHighlightedCode,
+        palette: OrbitPalette,
+        density: OrbitPlatformDensity = .platformDefault,
+        fontSize: CGFloat? = nil,
+        lineHeight: CGFloat? = nil
+    ) -> NSAttributedString {
+        nsAttributedString(
+            code: OrbitHighlightedCodeBlock(ffi: code),
+            palette: palette,
+            density: density,
+            fontSize: fontSize,
+            lineHeight: lineHeight
+        )
+    }
+    #endif
 }

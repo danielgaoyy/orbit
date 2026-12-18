@@ -1,12 +1,35 @@
 import Foundation
+import Observation
 
 // MARK: - Bundle.module-Backed Trilingual Localization (en / zh-Hans / ja)
 
 public enum OrbitL10n {
-    private static let languageDefaultsKey = "orbit.ios.preferredLanguage"
+    public static let languageDefaultsKey = "orbit.ios.preferredLanguage"
 
     /// Canonical localization bundle owned by `OrbitAppleDesign` (`Localizable.xcstrings`).
     public static var resourceBundle: Bundle { Bundle.module }
+
+    /// Normalizes a stored or user-selected language preference into one of
+    /// `"system"`, `"en"`, `"zh-Hans"`, `"ja"`, or a trimmed BCP-47 tag.
+    public static func normalizePreferredLanguage(_ raw: String?) -> String {
+        guard let raw else { return "system" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "system" }
+        let lower = trimmed.lowercased().replacingOccurrences(of: "_", with: "-")
+        if lower == "system" || lower == "auto" {
+            return "system"
+        }
+        if lower == "en" || lower.hasPrefix("en-") {
+            return "en"
+        }
+        if lower == "zh" || lower.hasPrefix("zh-hans") || lower.hasPrefix("zh-cn") {
+            return "zh-Hans"
+        }
+        if lower == "ja" || lower.hasPrefix("ja-") {
+            return "ja"
+        }
+        return trimmed
+    }
 
     private struct XcstringsCatalog: Decodable {
         struct Entry: Decodable {
@@ -72,7 +95,10 @@ public enum OrbitL10n {
             let seenGeneration = generation
             lock.unlock()
 
-            let code = UserDefaults.standard.string(forKey: languageDefaultsKey) ?? ""
+            let normalized = OrbitL10n.normalizePreferredLanguage(
+                UserDefaults.standard.string(forKey: languageDefaultsKey)
+            )
+            let code = (normalized == "system") ? "" : normalized
 
             lock.lock()
             defer { lock.unlock() }
@@ -233,5 +259,96 @@ public enum OrbitL10n {
         let resolved = cacheState.resolved()
         let format = lookup(key, defaultValue: defaultValue, resolved: resolved)
         return String(format: format, locale: resolved.locale, arguments: args)
+    }
+}
+
+// MARK: - Reactive In-App Language State (SwiftUI + AppKit NSMenu Live Reload)
+
+/// `@MainActor @Observable` singleton tracking Orbit's active language override (`system` / `en` /
+/// `zh-Hans` / `ja`) and bumping `revision` on every change so SwiftUI views and native macOS
+/// `NSMenu` bars reload in-place without requiring an app restart.
+@MainActor
+@Observable
+public final class OrbitLocalizationState {
+    public static let shared = OrbitLocalizationState()
+
+    nonisolated public static let didChangeNotification = Notification.Name("dev.orbit.localization.didChange")
+    nonisolated public static let supportedLanguageCodes: [String] = ["system", "en", "zh-Hans", "ja"]
+
+    /// Normalized preference: `"system"`, `"en"`, `"zh-Hans"`, `"ja"`, or a trimmed BCP-47 tag.
+    public private(set) var preferredLanguage: String
+    /// Monotonically incremented whenever the language selection changes so SwiftUI views and
+    /// AppKit observers reading `revision` update immediately.
+    public private(set) var revision: UInt64 = 0
+
+    @ObservationIgnored
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let stored = defaults.string(forKey: OrbitL10n.languageDefaultsKey)
+        self.preferredLanguage = OrbitL10n.normalizePreferredLanguage(stored)
+    }
+
+    public static func normalizeLanguageCode(_ raw: String) -> String {
+        OrbitL10n.normalizePreferredLanguage(raw)
+    }
+
+    /// Updates `preferredLanguage`, persists to `UserDefaults` (`""` for `"system"` to stay 100%
+    /// compatible with iOS `OrbitIosStore`), invalidates `OrbitL10n`'s cache, bumps `revision`,
+    /// and posts `OrbitLocalizationState.didChangeNotification`.
+    public func setLanguage(_ code: String) {
+        let normalized = Self.normalizeLanguageCode(code)
+        let storedValue = (normalized == "system") ? "" : normalized
+        let previousStored = defaults.string(forKey: OrbitL10n.languageDefaultsKey)
+        let changed = (preferredLanguage != normalized) || (previousStored != storedValue)
+
+        defaults.set(storedValue, forKey: OrbitL10n.languageDefaultsKey)
+        OrbitL10n.invalidateCache()
+
+        if preferredLanguage != normalized {
+            preferredLanguage = normalized
+        }
+        if changed {
+            revision &+= 1
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+
+    /// Re-reads `UserDefaults` (e.g. after Cloud Sync or external preference import) and bumps
+    /// `revision` if the effective language changed.
+    public func refreshFromDefaults() {
+        let normalized = OrbitL10n.normalizePreferredLanguage(
+            defaults.string(forKey: OrbitL10n.languageDefaultsKey)
+        )
+        OrbitL10n.invalidateCache()
+        guard preferredLanguage != normalized else { return }
+        preferredLanguage = normalized
+        revision &+= 1
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+    }
+
+    /// Reactive effective `Locale` (subscribes SwiftUI observers to `revision`).
+    public var effectiveLocale: Locale {
+        _ = revision
+        return OrbitL10n.effectiveLocale
+    }
+
+    /// Reactive resolved language identifier (`en`, `zh-Hans`, `ja`, etc.).
+    public var resolvedLanguageCode: String {
+        _ = revision
+        return OrbitL10n.resolvedLanguageCode
+    }
+
+    /// Reactive `OrbitL10n.tr(_:)` wrapper subscribing SwiftUI views to in-place language swaps.
+    public func tr(_ key: String) -> String {
+        _ = revision
+        return OrbitL10n.tr(key)
+    }
+
+    /// Reactive `OrbitL10n.tr(_:defaultValue:)` wrapper subscribing SwiftUI views to in-place swaps.
+    public func tr(_ key: String, defaultValue: String) -> String {
+        _ = revision
+        return OrbitL10n.tr(key, defaultValue: defaultValue)
     }
 }

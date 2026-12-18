@@ -33,18 +33,46 @@ public final class OrbitMacAppStore {
         case failed(String)
     }
 
+    public enum WorkspacePanel: Equatable, Sendable {
+        case conversation
+        case automations
+        case personalAgentOverview
+    }
+
     public let fleet = OrbitFleetStore()
-    public let stagePool = OrbitStageStorePool(maxActiveStores: 16)
+    public let stagePool = OrbitStageStorePool(maxActiveStores: 16, defaultTurnLimit: 40)
     public let composer = OrbitComposerDomainStore()
     public let sidePanel = OrbitSidePanelScopeStore()
     public let updater = OrbitMacUpdaterController()
+    public let ui = OrbitMacUIState()
+    public let notifications = OrbitMacNotificationState()
+    public let shortcuts = OrbitMacShortcutStore()
+    public let sidebarPrefs = OrbitMacSidebarExtraPrefs()
 
+    public private(set) var activeStageStore: OrbitStageStore?
+    public private(set) var sidebarScrollToSelectedNonce: UInt64 = 0
+    public private(set) var activeRepoIsGit: Bool = false
+    public private(set) var isActiveSessionPersonalRouter: Bool = false
+    public private(set) var activeAgentBusy: Bool = false
+    public private(set) var cachedTotalArchivedCount: Int = 0
+    public private(set) var cachedOrganizeStatusByProjectKey: [String: FfiWorkspaceOrganizeStatus] = [:]
+    public private(set) var cachedHiddenOverviewIndicatorTone: OrbitOverviewIndicatorTone = .none
     public private(set) var bootState: BootState = .idle
-    public private(set) var localDaemonSyncResult: FfiLocalDaemonSyncResult?
+    public internal(set) var localDaemonSyncResult: FfiLocalDaemonSyncResult?
     public private(set) var activeDbURL: URL?
     public private(set) var masterKeySource: OrbitKeychain.MasterKeySource?
     public private(set) var isUsingIsolatedDevDatabase: Bool = false
     public private(set) var isDraftNewSession: Bool = false
+    public private(set) var workspacePanel: WorkspacePanel = .conversation
+    public internal(set) var personalAgentBriefing: FfiPersonalAgentBriefing?
+    public var collapsedProjectIds: Set<String> = []
+    public var expandedMoreProjectIds: Set<String> = []
+    public var collapsedWorkspaceIds: Set<String> = []
+    public var isOverviewPopoverOpen: Bool = false
+    public var stageCanDockOverview: Bool = true
+    public var remoteFolderPickerHostId: String?
+    public var requestedSettingsSection: OrbitMacSettingsSection?
+    public var stageScrollToBottomNonce: UInt64 = 0
     public internal(set) var activeGitReview: FfiGitReview?
     public var activeGitStashes: [GitStashEntry] = []
     public var activeGitConflicts: [GitConflictFile] = []
@@ -64,24 +92,104 @@ public final class OrbitMacAppStore {
     public var voiceConfigJson: String = ""
     public var cliHarnessesJson: String = ""
     public private(set) var activeWorkspaceFiles: [String] = []
+    public private(set) var workspaceFilesVersion: UInt64 = 0
     public private(set) var slashCommands: [FfiSlashCommand] = []
+    public private(set) var slashCommandsVersion: UInt64 = 0
     public private(set) var activeFilePreview: FfiWorkspaceFile?
     public private(set) var activeFilePreviewPath: String?
     public private(set) var toastBanner: String?
     public internal(set) var lastActionError: String?
-    public private(set) var attachmentsByDraftKey: [String: [OrbitMacComposerAttachment]] = [:]
+    public internal(set) var attachmentsByDraftKey: [String: [OrbitMacComposerAttachment]] = [:]
     public private(set) var inFlightSubmitKeys: Set<String> = []
 
+    @ObservationIgnored
+    public weak var windowPreferences: OrbitMacWindowPreferences?
     @ObservationIgnored
     public var onPresentMediaPreview: ((OrbitMacMediaPreviewItem) -> Void)?
     @ObservationIgnored
     public var onNewPendingApproval: ((String, String, String, String, String) -> Void)?
     @ObservationIgnored
+    public var onNotificationEvent: ((OrbitMacNotificationPayload) -> Void)?
+    @ObservationIgnored
+    public var onOpenSettingsRequested: ((OrbitMacSettingsSection) -> Void)?
+    @ObservationIgnored
     var notifiedApprovalRequestIds: Set<String> = []
+    @ObservationIgnored
+    var notifiedApprovalOrder: [String] = []
+    @ObservationIgnored
+    var lastCheckedApprovalSeqByScope: [String: UInt64] = [:]
+    @ObservationIgnored
+    var approvalNotificationTask: Task<Void, Never>?
+    @ObservationIgnored
+    var approvalNotificationGeneration: UInt64 = 0
+    @ObservationIgnored
+    var pendingApprovalNotificationRescan: Bool = false
+    @ObservationIgnored
+    var sessionGeneration: UInt64 = 0
+    @ObservationIgnored
+    var uiPreferencesMutationGeneration: UInt64 = 0
+    @ObservationIgnored
+    var inFlightUiPreferenceWrites: Int = 0
+    @ObservationIgnored
+    var pendingSidebarRefreshAfterUiPrefsWrite: Bool = false
+    @ObservationIgnored
+    var uiPreferencesWriteTailTask: Task<Void, Never>?
+    @ObservationIgnored
+    var settingsRefreshGeneration: UInt64 = 0
+    @ObservationIgnored
+    var composerDraftSyncTaskByWireKey: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored
+    var composerDraftSyncGenerationByWireKey: [String: UInt64] = [:]
+    @ObservationIgnored
+    var composerDraftSyncPendingImmediateByWireKey: [String: Bool] = [:]
+    @ObservationIgnored
+    var sideQuestionDeltaPendingById: [String: String] = [:]
+    @ObservationIgnored
+    var sideQuestionFlushTask: Task<Void, Never>?
+    @ObservationIgnored
+    var sideQuestionFlushToken: UInt64 = 0
+    @ObservationIgnored
+    var sideQuestionAskGeneration: UInt64 = 0
+    @ObservationIgnored
+    var workspaceFilesLoadedKey: String? = nil
+    @ObservationIgnored
+    var workspaceFilesLoadingKey: String? = nil
+    @ObservationIgnored
+    private var inFlightFilePreviewTasksByKey: [String: Task<FfiWorkspaceFile?, Never>] = [:]
+    @ObservationIgnored
+    private var hasCompletedInitialBootstrap: Bool = false
+    @ObservationIgnored
+    private var invalidationDrainToken: UInt64 = 0
+    @ObservationIgnored
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     public var draftProvider: FfiProviderKind = .claudeCode
+    public var draftAcpAgentId: String? = nil
+    public var draftModel: String? = nil
+    public var draftEffort: FfiReasoningEffort? = nil
+    public var draftFastMode: Bool = false
     public var draftMode: FfiSessionMode = .acceptEdits
     public var draftCwd: String = "~"
+    public var draftModelsByProvider: [FfiProviderKind: String] = [:]
+    public var draftEffortsByProvider: [FfiProviderKind: FfiReasoningEffort] = [:]
+    public var draftFastModeByProvider: [FfiProviderKind: Bool] = [:]
+
+    @ObservationIgnored
+    var isApplyingRemoteComposerDraft: Bool = false
+    @ObservationIgnored
+    var hasHydratedLiveDraftConfig: Bool = false
+    @ObservationIgnored
+    var remoteDraftSequence: UInt64 = 0
+    @ObservationIgnored
+    var remoteDraftSnapshotSeqByHost: [String: UInt64] = [:]
+    @ObservationIgnored
+    var remoteDraftScopeSeqByKey: [String: UInt64] = [:]
+    @ObservationIgnored
+    var remoteSyncedComposerScopesByHost: [String: Set<String>] = [:]
+    @ObservationIgnored
+    var locallyEditedComposerWireScopes: Set<String> = []
+    @ObservationIgnored
+    var onlineDraftSyncHostIds: Set<String> = []
 
     @ObservationIgnored
     var session: OrbitDesktopCoreSession?
@@ -102,19 +210,133 @@ public final class OrbitMacAppStore {
     @ObservationIgnored
     private var filePreviewGeneration: UInt64 = 0
     @ObservationIgnored
+    private var briefingRefreshGeneration: UInt64 = 0
+    @ObservationIgnored
     private var pendingDeepLinkURL: URL?
 
     public init() {}
 
+    public var resolvedPersonalAgentRef: FfiBriefingAgentRef? {
+        personalAgentBriefing?.personalAgent
+    }
+
+    public var personalAgentNeedsYouCount: Int {
+        Int(personalAgentBriefing?.counts.needsYou ?? 0)
+    }
+
+    public var isPersonalAgentSelected: Bool {
+        if workspacePanel == .personalAgentOverview {
+            return true
+        }
+        guard workspacePanel == .conversation, !isDraftNewSession else {
+            return false
+        }
+        if activeAgent?.isPersonalRouter == true {
+            return true
+        }
+        if let ref = resolvedPersonalAgentRef {
+            return fleet.selectedHostId == ref.hostId && fleet.selectedAgentId == ref.agentId
+        }
+        return false
+    }
+
     public var activeScope: OrbitSessionScopeKey? {
-        guard !isDraftNewSession else { return nil }
+        guard workspacePanel == .conversation, !isDraftNewSession else { return nil }
         return fleet.activeScope
     }
 
-    /// Pure read-only lookup (never mutates `stagePool` during SwiftUI/observation tracking!).
-    public var activeStageStore: OrbitStageStore? {
-        guard let scope = activeScope else { return nil }
-        return stagePool.existingStore(for: scope)
+    /// Synchronizes narrow derived scalar observables (`activeStageStore`, `activeRepoIsGit`,
+    /// `isActiveSessionPersonalRouter`, `activeAgentBusy`, `composer.isAwaitingDecision`,
+    /// `cachedTotalArchivedCount`, `cachedOrganizeStatusByProjectKey`, `cachedHiddenOverviewIndicatorTone`)
+    /// only when values actually change, preventing coarse cross-surface `@Observable` invalidations.
+    public func syncDerivedActiveState() {
+        let nextStore: OrbitStageStore? = {
+            guard let scope = activeScope else { return nil }
+            return stagePool.existingStore(for: scope)
+        }()
+        if activeStageStore !== nextStore {
+            activeStageStore = nextStore
+        }
+        let nextRepoIsGit = activeGitReview?.isGitRepo ?? false
+        if activeRepoIsGit != nextRepoIsGit {
+            activeRepoIsGit = nextRepoIsGit
+        }
+        let nextPersonal = isActiveConversationPersonalAgent
+        if isActiveSessionPersonalRouter != nextPersonal {
+            isActiveSessionPersonalRouter = nextPersonal
+        }
+        let nextBusy = isActiveAgentBusy
+        if activeAgentBusy != nextBusy {
+            activeAgentBusy = nextBusy
+        }
+        let nextAwaiting = isActiveAgentAwaitingDecision
+        if composer.isAwaitingDecision != nextAwaiting {
+            composer.isAwaitingDecision = nextAwaiting
+        }
+        let nextArchivedCount = OrbitMacSidebarPresentation.totalArchivedConversationCount(
+            hostDetailsById: fleet.hostDetailsById
+        )
+        if cachedTotalArchivedCount != nextArchivedCount {
+            cachedTotalArchivedCount = nextArchivedCount
+        }
+        var nextOrganizeByKey: [String: FfiWorkspaceOrganizeStatus] = [:]
+        for (hostId, detail) in fleet.hostDetailsById where !detail.workspaceOrganizeStatus.isEmpty {
+            for (rawRoot, status) in detail.workspaceOrganizeStatus {
+                let effectiveRoot = status.projectRoot.isEmpty ? rawRoot : status.projectRoot
+                let normRoot = OrbitProjectMatcher.normalizeProjectPath(effectiveRoot)
+                nextOrganizeByKey["\(hostId)::\(normRoot)"] = status
+                let normRaw = OrbitProjectMatcher.normalizeProjectPath(rawRoot)
+                if normRaw != normRoot {
+                    nextOrganizeByKey["\(hostId)::\(normRaw)"] = status
+                }
+            }
+        }
+        if cachedOrganizeStatusByProjectKey != nextOrganizeByKey {
+            cachedOrganizeStatusByProjectKey = nextOrganizeByKey
+        }
+        let nextIndicatorTone = computeHiddenOverviewIndicatorTone()
+        if cachedHiddenOverviewIndicatorTone != nextIndicatorTone {
+            cachedHiddenOverviewIndicatorTone = nextIndicatorTone
+        }
+    }
+
+    private func computeHiddenOverviewIndicatorTone() -> OrbitOverviewIndicatorTone {
+        guard workspacePanel == .conversation,
+              !isDraftNewSession,
+              let scope = activeScope else {
+            return .none
+        }
+        let hostDetail = fleet.hostDetailsById[scope.hostId]
+        let insights = activeStageStore?.insights
+
+        var hasRunningSubagent = false
+        for (_, detail) in fleet.hostDetailsById {
+            for agent in detail.agents where agent.archivedAtRfc3339 == nil && agent.parentAgentId == scope.agentId {
+                if let parentHost = agent.parentHostId, !parentHost.isEmpty, parentHost != scope.hostId {
+                    continue
+                }
+                if agent.isAwaitingPermission {
+                    return .approval
+                }
+                if agent.isForegroundRunning || agent.isRunning {
+                    hasRunningSubagent = true
+                }
+            }
+        }
+        if hasRunningSubagent {
+            return .running
+        }
+        if let insights {
+            if insights.subagents.contains(where: { $0.status == .running })
+                || insights.backgroundTasks.contains(where: { $0.status == .running }) {
+                return .running
+            }
+        }
+        if OrbitMacStageOverviewLogic.activeGoal(for: scope.agentId, in: hostDetail) != nil
+            || !OrbitMacStageOverviewLogic.armedTimers(for: scope.agentId, in: hostDetail).isEmpty {
+            return .goal
+        }
+        return .none
     }
 
     public var activeAttachments: [OrbitMacComposerAttachment] {
@@ -122,11 +344,17 @@ public final class OrbitMacAppStore {
     }
 
     public var activeAgent: FfiAgentCard? {
-        guard !isDraftNewSession, let aid = fleet.selectedAgentId else { return nil }
-        if let stageAgent = activeStageStore?.stage?.agent, stageAgent.agentId == aid {
+        guard workspacePanel == .conversation, !isDraftNewSession, let aid = fleet.selectedAgentId else { return nil }
+        // Prefer `hostDetail.agents` FIRST (matching Tauri `hostAgent ?? stageView?.agent`) so
+        // live `AgentUpdated` config/status changes from peer devices reflect immediately even
+        // when no new timeline item was appended.
+        if let hostAgent = fleet.activeHostDetail?.agents.first(where: { $0.agentId == aid }) {
+            return hostAgent
+        }
+        if let stageAgent = activeStageStore?.agentCard, stageAgent.agentId == aid {
             return stageAgent
         }
-        return fleet.activeHostDetail?.agents.first(where: { $0.agentId == aid })
+        return nil
     }
 
     public var activeCwd: String {
@@ -140,6 +368,7 @@ public final class OrbitMacAppStore {
     }
 
     public var activeBranch: String? {
+        guard workspacePanel == .conversation else { return nil }
         if let review = activeGitReview, let branch = review.branch, !branch.isEmpty {
             return branch
         }
@@ -148,16 +377,302 @@ public final class OrbitMacAppStore {
 
     public var isActiveAgentBusy: Bool {
         guard let agent = activeAgent else { return false }
-        return agent.isForegroundRunning || agent.isRunning
+        return agent.isForegroundRunning
     }
 
     public var isActiveAgentAwaitingDecision: Bool {
-        guard let stage = activeStageStore?.stage else {
+        guard let stageStore = activeStageStore, stageStore.hasLoadedStage else {
             return activeAgent?.isAwaitingPermission ?? false
         }
-        return !stage.pendingPermissions.isEmpty
-            || !stage.pendingQuestions.isEmpty
-            || stage.pendingPlanApproval != nil
+        return !stageStore.pendingPermissions.isEmpty
+            || !stageStore.pendingQuestions.isEmpty
+            || stageStore.pendingPlanApproval != nil
+    }
+
+    // MARK: - Composer Model, Thinking Effort, Fast Mode & Permission Mode State
+
+    public var activeComposerHostId: String? {
+        fleet.selectedHostId ?? fleet.hosts.first?.hostId
+    }
+
+    /// Whether the currently active host is the local Mac daemon. Fails closed (`false`)
+    /// when unknown so remote host paths are never read off the local Mac filesystem.
+    public var isActiveHostLocal: Bool {
+        guard let hostId = activeComposerHostId else { return false }
+        if let card = fleet.hostDetailsById[hostId]?.host {
+            return card.isLocal
+        }
+        if let card = fleet.hosts.first(where: { $0.hostId == hostId }) {
+            return card.isLocal
+        }
+        return false
+    }
+
+    public var activeProviderCatalogs: [FfiProviderModelCatalog] {
+        if let hid = activeComposerHostId, let catalogs = fleet.hostDetailsById[hid]?.providerCatalogs, !catalogs.isEmpty {
+            return catalogs
+        }
+        return fleet.hostDetailsById.values.first(where: { !$0.providerCatalogs.isEmpty })?.providerCatalogs ?? []
+    }
+
+    public var effectiveComposerProvider: FfiProviderKind {
+        activeAgent?.provider ?? draftProvider
+    }
+
+    public var activeProviderCatalog: FfiProviderModelCatalog? {
+        activeProviderCatalogs.first(where: { $0.provider == effectiveComposerProvider })
+    }
+
+    public var effectiveComposerModelSpec: FfiProviderModelSpec? {
+        let rawModel = activeAgent?.model ?? draftModel
+        return OrbitMacComposerLogic.resolveActiveModelSpec(modelId: rawModel, catalog: activeProviderCatalog)
+    }
+
+    public var effectiveComposerModelId: String? {
+        effectiveComposerModelSpec?.id
+            ?? activeAgent?.model
+            ?? draftModel
+            ?? activeProviderCatalog?.configuredDefaultModel
+    }
+
+    public var effectiveComposerModelLabel: String {
+        OrbitMacComposerLogic.displayModelLabel(
+            modelId: activeAgent?.model ?? draftModel,
+            spec: effectiveComposerModelSpec,
+            provider: effectiveComposerProvider,
+            providerLabel: activeAgent?.providerLabel
+        )
+    }
+
+    public var effectiveComposerThinkingOptions: [FfiThinkingOptionSpec] {
+        OrbitMacComposerLogic.thinkingOptions(
+            for: effectiveComposerModelSpec,
+            provider: effectiveComposerProvider
+        )
+    }
+
+    public var effectiveComposerEffort: FfiReasoningEffort? {
+        OrbitMacComposerLogic.resolveEffectiveEffort(
+            spec: effectiveComposerModelSpec,
+            provider: effectiveComposerProvider,
+            desired: activeAgent?.effort ?? draftEffort,
+            catalogDefault: activeProviderCatalog?.configuredDefaultEffort
+        )
+    }
+
+    public var effectiveComposerSupportsFastMode: Bool {
+        OrbitMacComposerLogic.modelSupportsFastMode(
+            provider: effectiveComposerProvider,
+            spec: effectiveComposerModelSpec
+        )
+    }
+
+    public var effectiveComposerFastMode: Bool {
+        effectiveComposerSupportsFastMode && (activeAgent?.fastMode ?? draftFastMode)
+    }
+
+    public var effectiveComposerMode: FfiSessionMode {
+        OrbitMacComposerLogic.normalizePermissionMode(activeAgent?.mode ?? draftMode)
+    }
+
+    public var isActiveConversationPersonalAgent: Bool {
+        guard workspacePanel == .conversation, !isDraftNewSession else { return false }
+        if activeAgent?.isPersonalRouter == true {
+            return true
+        }
+        return isPersonalAgentSelected
+    }
+
+    public func selectComposerProvider(_ provider: FfiProviderKind) {
+        guard activeAgent == nil else { return }
+        draftProvider = provider
+        draftAcpAgentId = nil
+        draftModel = draftModelsByProvider[provider]
+        draftEffort = draftEffortsByProvider[provider]
+        draftFastMode = draftFastModeByProvider[provider] ?? false
+        hasHydratedLiveDraftConfig = true
+        syncDraftConfigToPeersAndPreferences(providerChanged: true)
+    }
+
+    public func selectComposerModel(_ modelId: String) {
+        let catalog = activeProviderCatalog
+        let targetSpec = OrbitMacComposerLogic.resolveActiveModelSpec(modelId: modelId, catalog: catalog)
+        let resolvedEffort = OrbitMacComposerLogic.resolveSupportedEffort(
+            spec: targetSpec,
+            desired: activeAgent?.effort ?? draftEffort,
+            catalogDefault: catalog?.configuredDefaultEffort
+        )
+        selectComposerModelAndEffort(
+            provider: nil,
+            modelId: modelId,
+            effort: resolvedEffort,
+            fastMode: nil
+        )
+    }
+
+    /// Atomically applies `(provider?, modelId, effort, fastMode?)` — mirrors Tauri's unified
+    /// `ComposerModelPicker` so direct Level-1 clicks commit that model's default effort and
+    /// Level-2 clicks commit `(model, chosenEffort)` in a single RPC call.
+    public func selectComposerModelAndEffort(
+        provider explicitProvider: FfiProviderKind? = nil,
+        modelId: String,
+        effort: FfiReasoningEffort?,
+        fastMode explicitFastMode: Bool? = nil
+    ) {
+        let effectiveProvider: FfiProviderKind = {
+            if activeAgent == nil, let explicitProvider {
+                return explicitProvider
+            }
+            return effectiveComposerProvider
+        }()
+        let catalog = activeProviderCatalogs.first(where: { $0.provider == effectiveProvider })
+        let normalizedModelId: String? = modelId == "default" ? nil : modelId
+        let targetSpec = OrbitMacComposerLogic.resolveActiveModelSpec(modelId: normalizedModelId, catalog: catalog)
+        let resolvedEffort = OrbitMacComposerLogic.resolveSupportedEffort(
+            spec: targetSpec,
+            desired: effort,
+            catalogDefault: catalog?.configuredDefaultEffort
+        )
+        let supportsFast = OrbitMacComposerLogic.modelSupportsFastMode(
+            provider: effectiveProvider,
+            spec: targetSpec
+        )
+        let resolvedFast: Bool? = {
+            if !supportsFast { return false }
+            if let explicitFastMode { return explicitFastMode }
+            return activeAgent?.fastMode ?? draftFastMode
+        }()
+
+        if let scope = activeScope, let core = session?.core {
+            Task { @MainActor [weak self] in
+                await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                    core.setAgentConfigWithFastMode(
+                        hostId: scope.hostId,
+                        agentId: scope.agentId,
+                        model: normalizedModelId,
+                        effort: resolvedEffort,
+                        fastMode: resolvedFast
+                    )
+                }
+                guard let self, self.session != nil else { return }
+                await self.fleet.refreshHostDetail(hostId: scope.hostId, core: core)
+                if let stage = self.stagePool.existingStore(for: scope) {
+                    await stage.refreshDelta(core: core)
+                }
+                self.syncDerivedActiveState()
+            }
+        } else {
+            let providerChanged = explicitProvider != nil && explicitProvider != draftProvider
+            if let explicitProvider {
+                draftProvider = explicitProvider
+            }
+            let effectiveDraftProvider = draftProvider
+            draftModel = normalizedModelId
+            if let normalizedModelId {
+                draftModelsByProvider[effectiveDraftProvider] = normalizedModelId
+            } else {
+                draftModelsByProvider.removeValue(forKey: effectiveDraftProvider)
+            }
+            draftEffort = resolvedEffort
+            if let resolvedEffort {
+                draftEffortsByProvider[effectiveDraftProvider] = resolvedEffort
+            } else {
+                draftEffortsByProvider.removeValue(forKey: effectiveDraftProvider)
+            }
+            let nextFast = supportsFast && (resolvedFast ?? false)
+            draftFastMode = nextFast
+            draftFastModeByProvider[effectiveDraftProvider] = nextFast
+            hasHydratedLiveDraftConfig = true
+            syncDraftConfigToPeersAndPreferences(
+                providerChanged: providerChanged,
+                modelChanged: true,
+                effortChanged: resolvedEffort != nil,
+                fastModeChanged: explicitFastMode != nil || !supportsFast
+            )
+        }
+    }
+
+    public func selectComposerEffort(_ effort: FfiReasoningEffort) {
+        if let scope = activeScope, let core = session?.core {
+            let modelId = effectiveComposerModelId
+            let fastMode: Bool? = effectiveComposerSupportsFastMode ? effectiveComposerFastMode : nil
+            Task { @MainActor [weak self] in
+                await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                    core.setAgentConfigWithFastMode(
+                        hostId: scope.hostId,
+                        agentId: scope.agentId,
+                        model: modelId,
+                        effort: effort,
+                        fastMode: fastMode
+                    )
+                }
+                guard let self, self.session != nil else { return }
+                await self.fleet.refreshHostDetail(hostId: scope.hostId, core: core)
+                if let stage = self.stagePool.existingStore(for: scope) {
+                    await stage.refreshDelta(core: core)
+                }
+                self.syncDerivedActiveState()
+            }
+        } else {
+            draftEffort = effort
+            draftEffortsByProvider[draftProvider] = effort
+            hasHydratedLiveDraftConfig = true
+            syncDraftConfigToPeersAndPreferences(effortChanged: true)
+        }
+    }
+
+    public func setComposerFastMode(_ enabled: Bool) {
+        guard effectiveComposerSupportsFastMode else { return }
+        if let scope = activeScope, let core = session?.core {
+            Task { @MainActor [weak self] in
+                await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                    core.setAgentFastMode(hostId: scope.hostId, agentId: scope.agentId, fastMode: enabled)
+                }
+                guard let self, self.session != nil else { return }
+                await self.fleet.refreshHostDetail(hostId: scope.hostId, core: core)
+                if let stage = self.stagePool.existingStore(for: scope) {
+                    await stage.refreshDelta(core: core)
+                }
+                self.syncDerivedActiveState()
+            }
+        } else {
+            draftFastMode = enabled
+            draftFastModeByProvider[draftProvider] = enabled
+            hasHydratedLiveDraftConfig = true
+            syncDraftConfigToPeersAndPreferences(fastModeChanged: true)
+        }
+    }
+
+    public func selectComposerMode(_ mode: FfiSessionMode) {
+        let normalized = OrbitMacComposerLogic.normalizePermissionMode(mode)
+        if let scope = activeScope, let core = session?.core {
+            Task { @MainActor [weak self] in
+                await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                    core.setSessionMode(hostId: scope.hostId, agentId: scope.agentId, mode: normalized)
+                }
+                guard let self, self.session != nil else { return }
+                await self.fleet.refreshHostDetail(hostId: scope.hostId, core: core)
+                if let stage = self.stagePool.existingStore(for: scope) {
+                    await stage.refreshDelta(core: core)
+                }
+                self.syncDerivedActiveState()
+            }
+        } else {
+            draftMode = normalized
+            hasHydratedLiveDraftConfig = true
+            syncDraftConfigToPeersAndPreferences(modeChanged: true)
+        }
+    }
+
+    public func refreshComposerModels(forceRefresh: Bool = true) {
+        guard let hostId = activeComposerHostId, let core = session?.core else { return }
+        Task { @MainActor [weak self] in
+            await OrbitCoreExecutor.shared.run(lane: .utility) {
+                core.refreshProviderModels(hostId: hostId, forceRefresh: forceRefresh)
+            }
+            guard let self, self.session != nil else { return }
+            await self.fleet.refreshHostDetail(hostId: hostId, core: core)
+        }
     }
 
     // MARK: - Bootstrap & Local Daemon Sync
@@ -192,11 +707,17 @@ public final class OrbitMacAppStore {
             self.eventBridge = bridge
 
             let core = opened.session.core
+            // Hydrate persisted sidebar sort/filter/collapse preferences BEFORE subscribing live
+            // events or connecting hosts so cold-launch auto-selection never races with stale
+            // defaults and gets retroactively collapsed or filtered out.
+            _ = await hydrateSidebarUiPreferences(core: core)
+
             await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                 core.subscribeThrottled(listener: bridge, intervalMs: 32)
             }
 
             bootState = .ready
+            installMemoryPressureMonitorIfNeeded()
 
             #if !DEBUG
             // Zero-config local daemon sync off main thread (never downgrades newer/dev daemons;
@@ -209,6 +730,12 @@ public final class OrbitMacAppStore {
                 guard let self, self.session != nil else { return }
                 self.localDaemonSyncResult = result
                 await self.refreshFleetAndActiveStage()
+                if self.hasCompletedInitialBootstrap
+                    && self.activeScope == nil
+                    && !self.isDraftNewSession
+                    && self.workspacePanel == .conversation {
+                    self.autoSelectInitialSessionIfNeeded()
+                }
             }
             #endif
 
@@ -218,7 +745,10 @@ public final class OrbitMacAppStore {
             let loadedSlashCommands: [FfiSlashCommand] = await OrbitCoreExecutor.shared.run(lane: .utility) {
                 core.slashCommands(platform: .desktop, query: nil)
             }
-            self.slashCommands = loadedSlashCommands
+            if self.slashCommands != loadedSlashCommands {
+                self.slashCommands = loadedSlashCommands
+                self.slashCommandsVersion &+= 1
+            }
             await refreshFleetAndActiveStage()
 
             if let queuedLink = pendingDeepLinkURL {
@@ -227,6 +757,7 @@ public final class OrbitMacAppStore {
             } else {
                 autoSelectInitialSessionIfNeeded()
             }
+            hasCompletedInitialBootstrap = true
         } catch {
             bootState = .failed(error.localizedDescription)
         }
@@ -290,7 +821,45 @@ public final class OrbitMacAppStore {
         }
     }
 
+    private func installMemoryPressureMonitorIfNeeded() {
+        guard memoryPressureSource == nil else { return }
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleMemoryPressure()
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    public func handleMemoryPressure() {
+        stagePool.trimForMemoryPressure()
+        OrbitStageMarkdownCache.clearAll()
+        OrbitMacStageLogic.clearCaches()
+        let activeDraft = composer.activeDraftKey
+        if attachmentsByDraftKey.count > 16 {
+            attachmentsByDraftKey = attachmentsByDraftKey.filter { $0.key == activeDraft }
+        }
+        if remoteDraftScopeSeqByKey.count > 64 {
+            remoteDraftScopeSeqByKey.removeAll()
+        }
+        if lastCheckedApprovalSeqByScope.count > 64 {
+            lastCheckedApprovalSeqByScope.removeAll()
+        }
+        if composerDraftSyncGenerationByWireKey.count > 64 {
+            let liveKeys = Set(composerDraftSyncTaskByWireKey.keys)
+            composerDraftSyncGenerationByWireKey = composerDraftSyncGenerationByWireKey.filter { liveKeys.contains($0.key) }
+            composerDraftSyncPendingImmediateByWireKey = composerDraftSyncPendingImmediateByWireKey.filter { liveKeys.contains($0.key) }
+        }
+    }
+
     public func shutdown() {
+        sessionGeneration &+= 1
+        hasCompletedInitialBootstrap = false
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        invalidationDrainToken &+= 1
         invalidationDrainTask?.cancel()
         invalidationDrainTask = nil
         pendingInvalidationBatch = OrbitCoreInvalidationBatch()
@@ -298,30 +867,121 @@ public final class OrbitMacAppStore {
         selectSessionTask = nil
         sidebarSearchTask?.cancel()
         sidebarSearchTask = nil
+        approvalNotificationGeneration &+= 1
+        approvalNotificationTask?.cancel()
+        approvalNotificationTask = nil
+        pendingApprovalNotificationRescan = false
+        uiPreferencesWriteTailTask?.cancel()
+        uiPreferencesWriteTailTask = nil
+        inFlightUiPreferenceWrites = 0
+        pendingSidebarRefreshAfterUiPrefsWrite = false
+        sideQuestionFlushTask?.cancel()
+        sideQuestionFlushTask = nil
+        sideQuestionFlushToken &+= 1
+        sideQuestionDeltaPendingById.removeAll()
+        for (_, task) in composerDraftSyncTaskByWireKey {
+            task.cancel()
+        }
+        composerDraftSyncTaskByWireKey.removeAll()
+        composerDraftSyncGenerationByWireKey.removeAll()
+        composerDraftSyncPendingImmediateByWireKey.removeAll()
         toastClearTask?.cancel()
         toastClearTask = nil
         eventBridge?.stop()
         eventBridge = nil
         OrbitTerminalSurfaceRegistry.shared.closeAll()
+        OrbitMacBrowserSurfaceRegistry.shared.closeAll()
+        for (_, task) in workbench.sideQuestionFlushTaskByThreadKey {
+            task.cancel()
+        }
+        workbench.sideQuestionFlushTaskByThreadKey.removeAll()
+        workbench.sideQuestionDeltaPendingByThreadKey.removeAll()
         sidePanel.persist()
+        stagePool.resetAll()
+        fleet.reset()
+        composer.resetAll()
+        OrbitStageMarkdownCache.clearAll()
+        activeStageStore = nil
+        attachmentsByDraftKey.removeAll()
+        remoteDraftSnapshotSeqByHost.removeAll()
+        remoteDraftScopeSeqByKey.removeAll()
+        remoteSyncedComposerScopesByHost.removeAll()
+        locallyEditedComposerWireScopes.removeAll()
+        onlineDraftSyncHostIds.removeAll()
+        lastCheckedApprovalSeqByScope.removeAll()
+        notifiedApprovalRequestIds.removeAll()
+        notifiedApprovalOrder.removeAll()
+        workspaceFilesLoadedKey = nil
+        workspaceFilesLoadingKey = nil
+        for (_, task) in inFlightFilePreviewTasksByKey {
+            task.cancel()
+        }
+        inFlightFilePreviewTasksByKey.removeAll()
+        ui.clearFilePreviews()
+        if !activeWorkspaceFiles.isEmpty {
+            activeWorkspaceFiles = []
+            workspaceFilesVersion &+= 1
+        }
+        if !slashCommands.isEmpty {
+            slashCommands = []
+            slashCommandsVersion &+= 1
+        }
         session = nil
+        syncDerivedActiveState()
     }
 
     // MARK: - Fleet & Session Navigation
 
     public func refreshFleetAndActiveStage() async {
         guard let core = session?.core else { return }
-        await fleet.refreshOverview(core: core)
-        await fleet.refreshSidebar(core: core)
-        if let hid = fleet.selectedHostId {
-            await fleet.refreshHostDetail(hostId: hid, core: core)
+        let selectedHostId = fleet.selectedHostId
+        let capturedScope = activeScope
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in
+                await self.fleet.refreshOverview(core: core)
+            }
+            group.addTask { @MainActor in
+                await self.fleet.refreshSidebar(core: core)
+            }
+            if let hid = selectedHostId {
+                group.addTask { @MainActor in
+                    await self.fleet.refreshHostDetail(hostId: hid, core: core)
+                }
+            }
+            if let scope = capturedScope {
+                group.addTask { @MainActor in
+                    await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+                        core.openAgentTimeline(hostId: scope.hostId, agentId: scope.agentId)
+                    }
+                    // Guard against session switch while awaiting `openAgentTimeline` so we never
+                    // re-pin an already-backgrounded stage store.
+                    guard self.activeScope == scope else { return }
+                    let stageStore = self.stagePool.store(for: scope)
+                    self.stagePool.pin(scope)
+                    if self.activeStageStore !== stageStore {
+                        self.activeStageStore = stageStore
+                    }
+                    await stageStore.refreshDelta(core: core)
+                }
+            }
         }
-        if let scope = activeScope {
-            let stageStore = stagePool.store(for: scope)
-            stagePool.pin(scope)
-            await stageStore.refreshDelta(core: core)
-            composer.isAwaitingDecision = isActiveAgentAwaitingDecision
+        if capturedScope == nil,
+           isDraftNewSession,
+           composer.activeDraftKey.isEmpty,
+           let resolvedHost = fleet.selectedHostId ?? fleet.hosts.first?.hostId {
+            let draftKey = OrbitComposerDomainStore.draftKey(hostId: resolvedHost, agentId: nil)
+            await composer.switchScope(to: draftKey, core: core)
+            hydrateComposerScopeStateAfterSwitch(forDraftKey: draftKey)
         }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in
+                await self.reconcileOnlineDraftSyncHosts(core: core)
+            }
+            group.addTask { @MainActor in
+                await self.refreshPersonalAgentBriefing(openIfDiscovered: false)
+            }
+        }
+        syncDerivedActiveState()
     }
 
     /// Debounced (150ms) sidebar-only filter refresh so typing in the sidebar filter never
@@ -340,80 +1000,458 @@ public final class OrbitMacAppStore {
         }
     }
 
+    /// Ensures the containing project and curated workspace in `fleet.sidebar` are expanded so
+    /// the selected conversation is visible in the sidebar, and bumps `sidebarScrollToSelectedNonce`
+    /// so the sidebar `ScrollViewReader` scrolls the row into view.
+    public func revealSessionInSidebar(
+        hostId: String,
+        agentId: String,
+        persistExpansion: Bool = true
+    ) {
+        guard let sidebar = fleet.sidebar else { return }
+
+        // If the conversation is already promoted into `Needs Attention` or `Pinned`, it is
+        // visible at the top of the sidebar (and deduplicated out of project groups). Never
+        // expand a collapsed project/workspace unnecessarily for promoted items.
+        let isPromoted = sidebar.needsAttention.contains(where: {
+            $0.hostId == hostId && $0.agent.agentId == agentId && $0.agent.archivedAtRfc3339 == nil
+        }) || sidebar.pinnedConversations.contains(where: {
+            $0.hostId == hostId && $0.agent.agentId == agentId && $0.agent.archivedAtRfc3339 == nil
+        })
+        if isPromoted {
+            sidebarScrollToSelectedNonce &+= 1
+            return
+        }
+
+        var projectIdsToExpand: [String: Bool] = [:]
+        var workspaceIdsToExpand: [String: Bool] = [:]
+
+        for project in sidebar.projects where project.hostId == hostId {
+            var foundInProject = project.conversations.contains(where: { $0.agent.agentId == agentId })
+                || project.unclassifiedConversations.contains(where: { $0.agent.agentId == agentId })
+            for workspace in project.workspaces {
+                if workspace.conversations.contains(where: { $0.agent.agentId == agentId }) {
+                    foundInProject = true
+                    if collapsedWorkspaceIds.contains(workspace.workspaceId) {
+                        collapsedWorkspaceIds.remove(workspace.workspaceId)
+                        workspaceIdsToExpand[workspace.workspaceId] = false
+                    }
+                }
+            }
+            if foundInProject {
+                if collapsedProjectIds.contains(project.id) {
+                    collapsedProjectIds.remove(project.id)
+                    projectIdsToExpand[project.id] = false
+                }
+                break
+            }
+        }
+
+        sidebarScrollToSelectedNonce &+= 1
+
+        if persistExpansion,
+           (!projectIdsToExpand.isEmpty || !workspaceIdsToExpand.isEmpty) {
+            let patch = FfiClientUiPreferencesPatch(
+                collapsedProjectIds: projectIdsToExpand.isEmpty ? nil : projectIdsToExpand,
+                collapsedWorkspaceIds: workspaceIdsToExpand.isEmpty ? nil : workspaceIdsToExpand
+            )
+            enqueueUiPreferencesWrite(patch: patch, refreshSidebarAfter: false)
+        }
+    }
+
+    private func resolvedConversationCwd(hostId: String, agentId: String) -> String? {
+        if let agent = fleet.hostDetailsById[hostId]?.agents.first(where: { $0.agentId == agentId }),
+           !agent.cwd.isEmpty {
+            return agent.cwd
+        }
+        if let sidebar = fleet.sidebar {
+            if let item = sidebar.needsAttention.first(where: { $0.hostId == hostId && $0.agent.agentId == agentId }),
+               !item.agent.cwd.isEmpty {
+                return item.agent.cwd
+            }
+            if let item = sidebar.pinnedConversations.first(where: { $0.hostId == hostId && $0.agent.agentId == agentId }),
+               !item.agent.cwd.isEmpty {
+                return item.agent.cwd
+            }
+            for project in sidebar.projects where project.hostId == hostId {
+                if let item = project.conversations.first(where: { $0.agent.agentId == agentId }),
+                   !item.agent.cwd.isEmpty {
+                    return item.agent.cwd
+                }
+                for ws in project.workspaces {
+                    if let item = ws.conversations.first(where: { $0.agent.agentId == agentId }),
+                       !item.agent.cwd.isEmpty {
+                        return item.agent.cwd
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    func resolvedConversationWorkspaceId(hostId: String, agentId: String) -> String? {
+        if let wsId = fleet.hostDetailsById[hostId]?.agents.first(where: { $0.agentId == agentId })?.workspaceId,
+           !wsId.isEmpty {
+            return wsId
+        }
+        if let sidebar = fleet.sidebar {
+            if let item = sidebar.needsAttention.first(where: { $0.hostId == hostId && $0.agent.agentId == agentId }),
+               !item.agent.workspaceId.isEmpty {
+                return item.agent.workspaceId
+            }
+            if let item = sidebar.pinnedConversations.first(where: { $0.hostId == hostId && $0.agent.agentId == agentId }),
+               !item.agent.workspaceId.isEmpty {
+                return item.agent.workspaceId
+            }
+            for project in sidebar.projects where project.hostId == hostId {
+                for ws in project.workspaces {
+                    if ws.conversations.contains(where: { $0.agent.agentId == agentId }), !ws.workspaceId.isEmpty {
+                        return ws.workspaceId
+                    }
+                }
+                if let item = project.conversations.first(where: { $0.agent.agentId == agentId }),
+                   !item.agent.workspaceId.isEmpty {
+                    return item.agent.workspaceId
+                }
+                if let item = project.unclassifiedConversations.first(where: { $0.agent.agentId == agentId }),
+                   !item.agent.workspaceId.isEmpty {
+                    return item.agent.workspaceId
+                }
+            }
+        }
+        return nil
+    }
+
     public func selectSession(hostId: String, agentId: String) {
-        let prevScope = activeScope
-        isDraftNewSession = false
-        fleet.selectSession(hostId: hostId, agentId: agentId)
         let nextScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+        guard nextScope.isValid else { return }
+
+        if let workspaceId = resolvedConversationWorkspaceId(hostId: hostId, agentId: agentId),
+           !workspaceId.isEmpty {
+            let wsKey = "\(hostId)::\(workspaceId)"
+            if ui.lastSelectedAgentByWorkspace[wsKey] != agentId {
+                ui.lastSelectedAgentByWorkspace[wsKey] = agentId
+            }
+        }
+
+        // Idempotency guard (Bug 2): re-clicking the already-selected conversation must NOT wipe
+        // git/files state, cancel hydration, re-subscribe timelines, or force a full stage reload.
+        if workspacePanel == .conversation, !isDraftNewSession, activeScope == nextScope {
+            if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+            revealSessionInSidebar(hostId: hostId, agentId: agentId, persistExpansion: false)
+            if activeStageStore == nil {
+                let reattached = stagePool.store(for: nextScope)
+                stagePool.pin(nextScope)
+                activeStageStore = reattached
+            }
+            if let existing = activeStageStore,
+               !existing.isHydrating,
+               (existing.stage == nil || existing.needsRefresh),
+               let core = session?.core {
+                Task { @MainActor [weak self] in
+                    await existing.refreshDelta(core: core)
+                    self?.syncDerivedActiveState()
+                }
+            }
+            return
+        }
+
+        let prevScope = activeScope
+        let prevHostId = fleet.selectedHostId
+        let prevCwd = activeCwd
+        let nextKnownCwd = resolvedConversationCwd(hostId: hostId, agentId: agentId)
+
+        if workspacePanel != .conversation { workspacePanel = .conversation }
+        if isDraftNewSession { isDraftNewSession = false }
+        if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+        fleet.selectSession(hostId: hostId, agentId: agentId, cwd: nextKnownCwd)
         if let prevScope, prevScope != nextScope {
             stagePool.unpin(prevScope)
         }
-        _ = stagePool.store(for: nextScope)
+        let stageStore = stagePool.store(for: nextScope)
         stagePool.pin(nextScope)
+        if activeStageStore !== stageStore {
+            activeStageStore = stageStore
+        }
         sidePanel.setActiveScope(hostId: hostId, agentId: agentId)
-        activeGitReview = nil
-        activeWorkspaceFiles = []
-        clearFilePreview()
+        revealSessionInSidebar(hostId: hostId, agentId: agentId)
+
+        let sameRepo = (prevHostId == hostId)
+            && (nextKnownCwd != nil)
+            && OrbitPathLogic.areCanonicalPathsEqual(prevCwd, nextKnownCwd ?? "")
+        if !sameRepo {
+            if activeGitReview != nil { activeGitReview = nil }
+            if !activeWorkspaceFiles.isEmpty {
+                activeWorkspaceFiles = []
+                workspaceFilesVersion &+= 1
+            }
+            workspaceFilesLoadedKey = nil
+            workspaceFilesLoadingKey = nil
+        }
+        if activeFilePreview != nil || activeFilePreviewPath != nil {
+            clearFilePreview()
+        }
+        syncLegacySideQuestionMirrorForActiveScope()
+        syncDerivedActiveState()
 
         selectSessionTask?.cancel()
-        guard let core = session?.core else { return }
         let targetDraftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: agentId)
+        guard let core = session?.core else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.composer.switchScope(to: targetDraftKey, core: nil)
+                self.hydrateComposerScopeStateAfterSwitch(forDraftKey: targetDraftKey)
+            }
+            return
+        }
+        let shouldConnectHost = fleet.hosts.first(where: { $0.hostId == hostId })?.connectionState == .disconnected
         selectSessionTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // Switch composer scope FIRST so `activeDraftKey` and draft text match the selected
+            // session immediately before any network/timeline awaits.
             await self.composer.switchScope(to: targetDraftKey, core: core)
             guard !Task.isCancelled, self.activeScope == nextScope else { return }
-            await self.fleet.refreshHostDetail(hostId: hostId, core: core)
+            self.hydrateComposerScopeStateAfterSwitch(forDraftKey: targetDraftKey)
+
+            // Prioritize opening/subscribing the agent timeline so local SQLite prehydrates
+            // and the daemon immediately streams catchup turns + live deltas for the Stage.
+            guard await OrbitCoreExecutor.shared.runCancellable(lane: .userInteractive, {
+                if shouldConnectHost {
+                    core.connectHost(hostId: hostId)
+                }
+                core.openAgentTimeline(hostId: hostId, agentId: agentId)
+                return true
+            }) != nil else { return }
             guard !Task.isCancelled, self.activeScope == nextScope else { return }
-            let store = self.stagePool.store(for: nextScope)
-            await store.refreshDelta(core: core)
+            let targetStageStore = self.stagePool.store(for: nextScope)
+            await targetStageStore.refreshDelta(core: core)
             guard !Task.isCancelled, self.activeScope == nextScope else { return }
-            self.composer.isAwaitingDecision = self.isActiveAgentAwaitingDecision
-            await OrbitCoreExecutor.shared.run(lane: .utility) {
-                core.markAgentRead(hostId: hostId, agentId: agentId)
+            self.syncDerivedActiveState()
+
+            // Run secondary metadata pulls concurrently off `.userInteractive`.
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { @MainActor in
+                    await self.pullAndApplySingleSyncedComposerDraft(hostId: hostId, scopeKey: agentId, core: core)
+                }
+                group.addTask { @MainActor in
+                    await self.fleet.refreshHostDetail(hostId: hostId, core: core)
+                }
+                group.addTask { @MainActor in
+                    _ = await OrbitCoreExecutor.shared.runCancellable(lane: .utility) {
+                        core.markAgentRead(hostId: hostId, agentId: agentId)
+                        return true
+                    }
+                }
             }
+            guard !Task.isCancelled, self.activeScope == nextScope else { return }
+            if let workspaceId = self.resolvedConversationWorkspaceId(hostId: hostId, agentId: agentId),
+               !workspaceId.isEmpty {
+                let wsKey = "\(hostId)::\(workspaceId)"
+                if self.ui.lastSelectedAgentByWorkspace[wsKey] != agentId {
+                    self.ui.lastSelectedAgentByWorkspace[wsKey] = agentId
+                }
+            }
+            self.syncDerivedActiveState()
+
             if self.sidePanel.isOpen && self.activeScope == nextScope {
                 await self.refreshActiveInspectorContent()
             } else if self.activeScope == nextScope {
                 let cwd = self.activeCwd
-                let files: [String] = await OrbitCoreExecutor.shared.run(lane: .utility) {
-                    core.workspaceFiles(hostId: hostId, cwd: cwd)
+                if let review: FfiGitReview = await OrbitCoreExecutor.shared.runCancellable(lane: .utility, {
+                    let cached = core.gitReview(hostId: hostId, cwd: cwd, path: nil)
+                    if cached.statusRevision == 0 {
+                        core.fetchGitStatus(hostId: hostId, cwd: cwd)
+                    }
+                    return cached
+                }), !Task.isCancelled, self.activeScope == nextScope {
+                    if self.activeGitReview != review {
+                        self.activeGitReview = review
+                    }
+                    self.syncDerivedActiveState()
                 }
-                if !Task.isCancelled && self.activeScope == nextScope {
-                    self.activeWorkspaceFiles = files
+            }
+        }
+    }
+
+    /// Lazily loads workspace files for the active `(hostId, cwd)` when Files Explorer or
+    /// `@` mention autocomplete actually needs them, avoiding 2,500-file fetches on every session click.
+    public func ensureWorkspaceFilesLoaded(force: Bool = false) {
+        guard let core = session?.core,
+              let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+        let cwd = activeCwd
+        let cacheKey = "\(hostId)::\(cwd)"
+        if !force && workspaceFilesLoadedKey == cacheKey && !activeWorkspaceFiles.isEmpty {
+            return
+        }
+        // Coalesce duplicate concurrent in-flight loads (e.g., typing `@Orbit` while Files tab opens).
+        if !force && workspaceFilesLoadingKey == cacheKey {
+            return
+        }
+        workspaceFilesLoadingKey = cacheKey
+        Task { @MainActor [weak self] in
+            defer {
+                if self?.workspaceFilesLoadingKey == cacheKey {
+                    self?.workspaceFilesLoadingKey = nil
                 }
+            }
+            let files: [String]? = await OrbitCoreExecutor.shared.runCancellable(lane: .utility) {
+                let cached = core.workspaceFiles(hostId: hostId, cwd: cwd)
+                if force || cached.isEmpty {
+                    core.fetchWorkspaceFiles(hostId: hostId, cwd: cwd)
+                }
+                return cached
+            }
+            guard let self, let files, !Task.isCancelled else { return }
+            let currentHost = self.fleet.selectedHostId ?? self.fleet.hosts.first?.hostId
+            guard currentHost == hostId, OrbitPathLogic.areCanonicalPathsEqual(self.activeCwd, cwd) else { return }
+            self.workspaceFilesLoadedKey = cacheKey
+            if self.activeWorkspaceFiles != files {
+                self.activeWorkspaceFiles = files
+                self.workspaceFilesVersion &+= 1
             }
         }
     }
 
     public func selectHost(_ hostId: String) {
+        if let prevScope = activeScope {
+            stagePool.unpin(prevScope)
+        }
         selectSessionTask?.cancel()
         fleet.selectSession(hostId: hostId, agentId: nil)
+        activeStageStore = nil
+        syncLegacySideQuestionMirrorForActiveScope()
+        syncDerivedActiveState()
         guard let core = session?.core else { return }
-        Task { @MainActor [weak self] in
+        selectSessionTask = Task { @MainActor [weak self] in
             guard let self, self.session != nil else { return }
-            await self.fleet.refreshHostDetail(hostId: hostId, core: core)
-            await self.fleet.refreshSidebar(core: core)
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { @MainActor in
+                    await self.fleet.refreshHostDetail(hostId: hostId, core: core)
+                }
+                group.addTask { @MainActor in
+                    await self.fleet.refreshSidebar(core: core)
+                }
+            }
+            self.syncDerivedActiveState()
         }
     }
 
     public func startNewSessionDraft(hostId: String? = nil, cwd: String? = nil) {
+        let resolvedHost = hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId
+        let resolvedCwd = (cwd?.isEmpty == false) ? cwd! : draftCwd
+        if workspacePanel == .conversation,
+           isDraftNewSession,
+           fleet.selectedHostId == resolvedHost,
+           draftCwd == resolvedCwd {
+            if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+            return
+        }
+
         selectSessionTask?.cancel()
         if let prevScope = activeScope {
             stagePool.unpin(prevScope)
         }
-        isDraftNewSession = true
-        let resolvedHost = hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId
-        if let cwd, !cwd.isEmpty {
+        if workspacePanel != .conversation { workspacePanel = .conversation }
+        if !isDraftNewSession { isDraftNewSession = true }
+        if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+        if let cwd, !cwd.isEmpty, draftCwd != cwd {
             draftCwd = cwd
         }
         fleet.selectSession(hostId: resolvedHost, agentId: nil, cwd: draftCwd)
+        activeStageStore = nil
         sidePanel.setActiveScope(hostId: nil, agentId: nil)
-        composer.isAwaitingDecision = false
+        syncLegacySideQuestionMirrorForActiveScope()
+        syncDerivedActiveState()
 
         let draftKey = OrbitComposerDomainStore.draftKey(hostId: resolvedHost, agentId: nil)
-        Task { @MainActor [weak self] in
+        selectSessionTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.composer.switchScope(to: draftKey, core: self.session?.core)
+            let core = self.session?.core
+            await self.composer.switchScope(to: draftKey, core: core)
+            guard !Task.isCancelled else { return }
+            self.hydrateComposerScopeStateAfterSwitch(forDraftKey: draftKey)
+            if let core, let resolvedHost, !resolvedHost.isEmpty {
+                await self.pullAndApplySingleSyncedComposerDraft(
+                    hostId: resolvedHost,
+                    scopeKey: OrbitComposerDomainStore.newSessionWireScope,
+                    core: core
+                )
+            }
+        }
+    }
+
+    public func openAutomations() {
+        if workspacePanel == .automations {
+            if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+            return
+        }
+        if let prevScope = activeScope {
+            stagePool.unpin(prevScope)
+        }
+        selectSessionTask?.cancel()
+        workspacePanel = .automations
+        if isDraftNewSession { isDraftNewSession = false }
+        if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+        activeStageStore = nil
+        syncDerivedActiveState()
+        guard let core = session?.core else { return }
+        let hostIds = fleet.hosts.map(\.hostId)
+        selectSessionTask = Task { @MainActor [weak self] in
+            guard let self, self.session != nil else { return }
+            await withTaskGroup(of: Void.self) { group in
+                for hostId in hostIds {
+                    group.addTask { @MainActor in
+                        await self.fleet.refreshHostDetail(hostId: hostId, core: core)
+                    }
+                }
+            }
+            self.syncDerivedActiveState()
+        }
+    }
+
+    public func openPersonalAgent() {
+        if let ref = resolvedPersonalAgentRef {
+            selectSession(hostId: ref.hostId, agentId: ref.agentId)
+            Task { @MainActor [weak self] in
+                await self?.refreshPersonalAgentBriefing(openIfDiscovered: false)
+            }
+            return
+        }
+        if workspacePanel == .personalAgentOverview {
+            if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+            return
+        }
+        if let prevScope = activeScope {
+            stagePool.unpin(prevScope)
+        }
+        selectSessionTask?.cancel()
+        workspacePanel = .personalAgentOverview
+        if isDraftNewSession { isDraftNewSession = false }
+        if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+        activeStageStore = nil
+        syncDerivedActiveState()
+        selectSessionTask = Task { @MainActor [weak self] in
+            await self?.refreshPersonalAgentBriefing(openIfDiscovered: true)
+        }
+    }
+
+    public func refreshPersonalAgentBriefing(openIfDiscovered: Bool = false) async {
+        guard let core = session?.core else { return }
+        briefingRefreshGeneration &+= 1
+        let gen = briefingRefreshGeneration
+        let primaryRouterHostId = sidebarPrefs.primaryRouterHostId
+        let fetched: FfiPersonalAgentBriefing = await OrbitCoreExecutor.shared.run(lane: .utility) {
+            core.personalAgentBriefing(primaryRouterHostId: primaryRouterHostId)
+        }
+        guard !Task.isCancelled, session != nil, briefingRefreshGeneration == gen else { return }
+        if personalAgentBriefing != fetched {
+            personalAgentBriefing = fetched
+        }
+        syncDerivedActiveState()
+        if openIfDiscovered,
+           workspacePanel == .personalAgentOverview,
+           let ref = fetched.personalAgent {
+            selectSession(hostId: ref.hostId, agentId: ref.agentId)
         }
     }
 
@@ -422,6 +1460,7 @@ public final class OrbitMacAppStore {
     public func scheduleComposerDraftPersist() {
         guard let core = session?.core else { return }
         composer.schedulePersist(core: core)
+        publishLiveComposerDraft(immediate: composer.text.isEmpty)
     }
 
     public func addDroppedFileAttachments(_ urls: [URL]) {
@@ -440,6 +1479,20 @@ public final class OrbitMacAppStore {
             )
         }
         attachmentsByDraftKey[key] = list
+        pruneAttachmentsCacheIfNeeded(keeping: key)
+    }
+
+    private func pruneAttachmentsCacheIfNeeded(keeping activeKey: String) {
+        guard attachmentsByDraftKey.count > 32 else { return }
+        attachmentsByDraftKey = attachmentsByDraftKey.filter { $0.key == activeKey || !$0.value.isEmpty }
+        if attachmentsByDraftKey.count > 32 {
+            let overflow = attachmentsByDraftKey.count - 32
+            for key in attachmentsByDraftKey.keys where key != activeKey {
+                attachmentsByDraftKey.removeValue(forKey: key)
+                if attachmentsByDraftKey.count <= 32 { break }
+            }
+            _ = overflow
+        }
     }
 
     public func removeAttachment(id: String) {
@@ -450,6 +1503,7 @@ public final class OrbitMacAppStore {
 
     /// Reads a local image file off the main thread and stages it onto the target host.
     public func attachLatestScreenshotAsync() {
+        let targetDraftKey = composer.activeDraftKey
         Task { @MainActor [weak self] in
             let found: (url: URL, data: Data)? = await Task.detached(priority: .userInitiated) {
                 guard let url = OrbitMacContextCaptureService.latestScreenshotURL(),
@@ -459,22 +1513,74 @@ public final class OrbitMacAppStore {
                 return (url, data)
             }.value
             guard let self else { return }
+            guard self.composer.activeDraftKey == targetDraftKey else { return }
             guard let found else {
                 self.showToast(OrbitL10n.tr("No recent screenshot found"))
                 return
             }
-            self.stageClipboardImageAttachment(pngData: found.data, filename: found.url.lastPathComponent)
+            self.stageClipboardImageAttachment(
+                pngData: found.data,
+                filename: found.url.lastPathComponent,
+                expectedDraftKey: targetDraftKey
+            )
+        }
+    }
+
+    /// Converts clipboard TIFF bytes to PNG off the main thread and stages them only if the
+    /// user is still on the same Composer draft scope.
+    public func stageClipboardTiffImageAttachment(
+        tiffData: Data,
+        filename: String,
+        showFailureToast: Bool = false,
+        onSettled: (@MainActor (_ succeeded: Bool) -> Void)? = nil
+    ) {
+        let targetDraftKey = composer.activeDraftKey
+        Task { @MainActor [weak self] in
+            let png: Data? = await Task.detached(priority: .userInitiated) {
+                NSBitmapImageRep(data: tiffData)?.representation(using: .png, properties: [:])
+            }.value
+            guard let self else {
+                onSettled?(false)
+                return
+            }
+            guard self.composer.activeDraftKey == targetDraftKey else {
+                onSettled?(false)
+                return
+            }
+            if let png {
+                self.stageClipboardImageAttachment(
+                    pngData: png,
+                    filename: filename,
+                    expectedDraftKey: targetDraftKey,
+                    onSettled: onSettled
+                )
+            } else {
+                if showFailureToast {
+                    self.showToast(OrbitL10n.tr("No image found on clipboard"))
+                }
+                onSettled?(false)
+            }
         }
     }
 
     /// Stages real PNG bytes onto the target host via Rust `stageHostAttachmentBytes` (never drops
     /// image bytes or invents nonexistent `@clipboard-image-*` paths!).
-    public func stageClipboardImageAttachment(pngData: Data, filename: String) {
-        let targetDraftKey = composer.activeDraftKey
+    public func stageClipboardImageAttachment(
+        pngData: Data,
+        filename: String,
+        expectedDraftKey: String? = nil,
+        onSettled: (@MainActor (_ succeeded: Bool) -> Void)? = nil
+    ) {
+        if let expectedDraftKey, composer.activeDraftKey != expectedDraftKey {
+            onSettled?(false)
+            return
+        }
+        let targetDraftKey = expectedDraftKey ?? composer.activeDraftKey
         guard !targetDraftKey.isEmpty,
               let desktop = session?.desktop,
               let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else {
             showToast(OrbitL10n.tr("Connect a host before pasting images"))
+            onSettled?(false)
             return
         }
         Task { @MainActor [weak self] in
@@ -482,7 +1588,10 @@ public final class OrbitMacAppStore {
                 let staged: FfiStagedAttachmentInfo = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     try desktop.stageHostAttachmentBytes(hostId: hostId, filename: filename, bytes: pngData)
                 }
-                guard let self else { return }
+                guard let self else {
+                    onSettled?(false)
+                    return
+                }
                 var list = self.attachmentsByDraftKey[targetDraftKey] ?? []
                 list.append(
                     OrbitMacComposerAttachment(
@@ -492,10 +1601,13 @@ public final class OrbitMacAppStore {
                     )
                 )
                 self.attachmentsByDraftKey[targetDraftKey] = list
+                self.syncRichAttachmentsToDraftStore(forDraftKey: targetDraftKey)
                 self.showToast(OrbitL10n.fmt("Attached %@", filename))
+                onSettled?(true)
             } catch {
                 self?.lastActionError = error.localizedDescription
                 self?.showToast(error.localizedDescription)
+                onSettled?(false)
             }
         }
     }
@@ -527,21 +1639,28 @@ public final class OrbitMacAppStore {
             }
             let cwd = draftCwd.isEmpty ? "~" : draftCwd
             let provider = draftProvider
-            let mode = draftMode
-            let createdAgentId: String = await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
-                core.createAgentFull(
-                    hostId: hostId,
-                    cwd: cwd,
-                    extraDirs: [],
-                    provider: provider,
-                    acpAgentId: nil,
-                    model: nil,
-                    effort: nil,
-                    mode: mode,
-                    initialPrompt: composedPrompt,
-                    initialDisplayPrompt: rawText.isEmpty ? nil : rawText,
-                    initialBadges: [],
-                    worktreeBranch: nil
+            let acpAgentId = draftAcpAgentId
+            let model = draftModel
+            let effort = effectiveComposerEffort
+            let fastMode: Bool? = effectiveComposerSupportsFastMode ? effectiveComposerFastMode : nil
+            let mode = OrbitMacComposerLogic.normalizePermissionMode(draftMode)
+            let createdAgentId: String = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                core.createSession(
+                    req: FfiCreateSessionRequest(
+                        hostId: hostId,
+                        cwd: cwd,
+                        extraDirs: [],
+                        provider: provider,
+                        acpAgentId: acpAgentId,
+                        model: model,
+                        effort: effort,
+                        fastMode: fastMode,
+                        mode: mode,
+                        initialPrompt: composedPrompt,
+                        initialDisplayPrompt: rawText.isEmpty ? nil : rawText,
+                        initialBadges: [],
+                        worktreeBranch: nil
+                    )
                 )
             }
             guard !createdAgentId.isEmpty else {
@@ -549,11 +1668,15 @@ public final class OrbitMacAppStore {
                 return
             }
             composer.clearDraft(forKey: draftKey, core: core)
+            publishLiveComposerDraft(forDraftKey: draftKey, text: "", immediate: true)
             attachmentsByDraftKey.removeValue(forKey: draftKey)
             if composer.activeDraftKey == draftKey {
                 selectSession(hostId: hostId, agentId: createdAgentId)
             }
             await fleet.refreshSidebar(core: core)
+            if activeScope == OrbitSessionScopeKey(hostId: hostId, agentId: createdAgentId) {
+                revealSessionInSidebar(hostId: hostId, agentId: createdAgentId)
+            }
             return
         }
 
@@ -561,7 +1684,7 @@ public final class OrbitMacAppStore {
         let behavior = composer.effectiveDeliveryMode.ffiBehavior
 
         do {
-            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.sendPromptWithBehavior(
                     req: FfiSendPromptWithBehaviorRequest(
                         hostId: scope.hostId,
@@ -577,7 +1700,11 @@ public final class OrbitMacAppStore {
             // Clear only the submitted draftKey post-await so switching sessions mid-send
             // never wipes the newly focused session's draft.
             composer.clearDraft(forKey: draftKey, core: core)
+            publishLiveComposerDraft(forDraftKey: draftKey, text: "", immediate: true)
             attachmentsByDraftKey.removeValue(forKey: draftKey)
+            if activeScope == scope {
+                stageScrollToBottomNonce &+= 1
+            }
         } catch {
             lastActionError = error.localizedDescription
             showToast(error.localizedDescription)
@@ -596,7 +1723,7 @@ public final class OrbitMacAppStore {
     public func resolvePermission(requestId: String, decision: String) {
         guard let core = session?.core, let scope = activeScope else { return }
         Task { @MainActor [weak self] in
-            await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                 core.resolvePermission(
                     hostId: scope.hostId,
                     agentId: scope.agentId,
@@ -608,24 +1735,299 @@ public final class OrbitMacAppStore {
             if let store = self.stagePool.existingStore(for: scope) {
                 await store.refreshDelta(core: core)
                 if self.activeScope == scope {
-                    self.composer.isAwaitingDecision = self.isActiveAgentAwaitingDecision
+                    self.syncDerivedActiveState()
                 }
             }
         }
     }
 
-    public func loadOlderTurnsForActiveStage() {
+    public func answerPendingQuestion(requestId: String, answers: [[String]]) {
         guard let core = session?.core, let scope = activeScope else { return }
-        let store = stagePool.store(for: scope)
-        Task { @MainActor in
-            await store.loadOlderTurns(core: core)
+        Task { @MainActor [weak self] in
+            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                core.answerQuestion(
+                    hostId: scope.hostId,
+                    agentId: scope.agentId,
+                    questionRequestId: requestId,
+                    answers: answers
+                )
+            }
+            guard let self, self.session != nil else { return }
+            if let store = self.stagePool.existingStore(for: scope) {
+                await store.refreshDelta(core: core)
+                if self.activeScope == scope {
+                    self.syncDerivedActiveState()
+                }
+            }
         }
     }
 
-    // MARK: - Inspector Helpers (Phase 2 On-Demand Right Panel)
+    public func resolvePendingPlanApproval(
+        requestId: String,
+        action: PlanApprovalAction,
+        feedback: String?
+    ) {
+        guard let core = session?.core, let scope = activeScope else { return }
+        Task { @MainActor [weak self] in
+            do {
+                try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                    try core.resolvePlanApproval(
+                        hostId: scope.hostId,
+                        agentId: scope.agentId,
+                        permissionRequestId: requestId,
+                        action: action,
+                        editedPlanMarkdown: nil,
+                        feedback: feedback,
+                        targetMode: action == .approveAndBuild ? .acceptEdits : nil
+                    )
+                }
+                guard let self, self.session != nil else { return }
+                if let store = self.stagePool.existingStore(for: scope) {
+                    await store.refreshDelta(core: core)
+                    if self.activeScope == scope {
+                        self.syncDerivedActiveState()
+                    }
+                }
+            } catch {
+                self?.lastActionError = error.localizedDescription
+                self?.showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    public func forkActiveSession(upToSeq: UInt64?, worktree: Bool) {
+        guard let core = session?.core, let scope = activeScope else { return }
+        Task { @MainActor [weak self] in
+            do {
+                let result: FfiForkAgentResult = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                    try core.forkAgentRequest(
+                        req: FfiForkAgentRequest(
+                            hostId: scope.hostId,
+                            sourceAgentId: scope.agentId,
+                            upToSeq: upToSeq,
+                            worktree: worktree,
+                            branch: nil,
+                            baseRef: nil,
+                            title: nil,
+                            initialPrompt: nil
+                        )
+                    )
+                }
+                guard let self, self.session != nil else { return }
+                await self.fleet.refreshHostDetail(hostId: scope.hostId, core: core)
+                await self.fleet.refreshSidebar(core: core)
+                self.selectSession(hostId: scope.hostId, agentId: result.agent.agentId)
+                self.showToast(OrbitL10n.tr("Forked conversation"))
+            } catch {
+                self?.lastActionError = error.localizedDescription
+                self?.showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    public func previewRewindActiveSession(toSeq: UInt64) async -> FfiRewindPreview? {
+        guard let core = session?.core, let scope = activeScope else { return nil }
+        return await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+            try? core.previewRewindAgent(hostId: scope.hostId, agentId: scope.agentId, toSeq: toSeq)
+        }
+    }
+
+    public func rewindActiveSession(toBeforeSeq: UInt64, restoreFiles: Bool) async -> Bool {
+        guard let core = session?.core, let scope = activeScope else { return false }
+        do {
+            let result: FfiRewindAgentResult = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.rewindAgentRequest(
+                    req: FfiRewindAgentRequest(
+                        hostId: scope.hostId,
+                        agentId: scope.agentId,
+                        toBeforeSeq: toBeforeSeq,
+                        restoreFiles: restoreFiles,
+                        restorePaths: nil
+                    )
+                )
+            }
+            if let restoredPrompt = result.restoredPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !restoredPrompt.isEmpty,
+               composer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                composer.text = restoredPrompt
+                composer.schedulePersist(core: core)
+                publishLiveComposerDraft(immediate: true)
+            }
+            if let stageStore = stagePool.existingStore(for: scope) {
+                await stageStore.refreshDelta(core: core, forceFull: true)
+            }
+            await fleet.refreshHostDetail(hostId: scope.hostId, core: core)
+            await fleet.refreshSidebar(core: core)
+            syncDerivedActiveState()
+            if result.restoredFiles > 0 {
+                showToast(OrbitL10n.fmt("Rewound turn and restored %d file(s)", result.restoredFiles))
+            } else {
+                showToast(OrbitL10n.tr("Rewound conversation"))
+            }
+            return true
+        } catch {
+            lastActionError = error.localizedDescription
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    public func resolveMediaURLAsync(pathOrUrl: String) async -> URL? {
+        let trimmed = pathOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !Self.isFileSchemeURL(trimmed) else { return nil }
+        if let direct = Self.isAllowedDirectRemoteMediaURL(trimmed) {
+            return direct
+        }
+        guard let core = session?.core,
+              let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else {
+            return nil
+        }
+        let cwd = activeCwd
+        let resolved: FfiMediaUrl? = await OrbitCoreExecutor.shared.run(lane: .utility) {
+            try? core.resolveMediaUrl(hostId: hostId, cwd: cwd, path: trimmed)
+        }
+        guard let rawUrl = resolved?.url else { return nil }
+        return URL(string: rawUrl)
+    }
+
+    public func openStageLink(_ rawTarget: String) {
+        let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let url = Self.isAllowedDirectRemoteMediaURL(trimmed) {
+            let host = url.host?.lowercased() ?? ""
+            if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") {
+                openInspectorTab(.browser, title: host, targetId: trimmed)
+            } else {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        if trimmed.lowercased().hasPrefix("mailto:"), let url = URL(string: trimmed) {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        // Strip optional `#L123` line suffix before opening in File Viewer inspector.
+        let cleanedPath: String = {
+            if let hashIdx = trimmed.firstIndex(of: "#") {
+                return String(trimmed[..<hashIdx])
+            }
+            return trimmed
+        }()
+        let normalizedPath: String = {
+            if cleanedPath.lowercased().hasPrefix("file://"), let fileURL = URL(string: cleanedPath) {
+                return fileURL.path
+            }
+            return cleanedPath
+        }()
+        guard !normalizedPath.isEmpty else { return }
+        openInspectorTab(.fileViewer, title: OrbitPathLogic.basename(normalizedPath), targetId: normalizedPath)
+    }
+
+    public func openSubagentFromStage(childAgentId: String, title: String) {
+        guard !childAgentId.isEmpty else { return }
+        openInspectorTab(.subagent, title: title.isEmpty ? OrbitL10n.tr("Subagent") : title, targetId: childAgentId)
+    }
+
+    public func loadOlderTurnsForActiveStage() {
+        guard let core = session?.core, let scope = activeScope else { return }
+        let stageStore = stagePool.store(for: scope)
+        // Synchronous guard prevents concurrent task storms across rapid 120Hz top-edge scroll frames.
+        guard stageStore.effectiveHasOlderHistory, !stageStore.isLoadingOlderTurns else { return }
+        Task { @MainActor in
+            await stageStore.loadOlderTurns(core: core)
+        }
+    }
+
+    // MARK: - Inspector & Stage Overview Helpers
+
+    public func toggleOverviewPanel(
+        preferences: OrbitMacWindowPreferences,
+        openOverride: Bool? = nil
+    ) {
+        if !stageCanDockOverview {
+            let nextPopover = openOverride ?? !isOverviewPopoverOpen
+            isOverviewPopoverOpen = nextPopover
+        } else {
+            isOverviewPopoverOpen = false
+            preferences.isOverviewPanelOpen = openOverride ?? !preferences.isOverviewPanelOpen
+        }
+    }
+
+    public func toggleOrOpenInspectorTab(
+        _ kind: OrbitSidePanelTabKind,
+        title: String? = nil,
+        targetId: String? = nil
+    ) {
+        guard let scope = activeScope else { return }
+        if sidePanel.isOpen,
+           let active = sidePanel.activeTab,
+           active.kind == kind,
+           targetId == nil || active.targetId == targetId {
+            sidePanel.setOpen(false, in: scope)
+            return
+        }
+        openInspectorTab(kind, title: title, targetId: targetId)
+    }
+
+    public func openOverviewLink(_ item: OrbitOverviewLinkItem) {
+        switch item.kind {
+        case .local:
+            openInspectorTab(.browser, title: item.label, targetId: item.url)
+        case .external:
+            guard let url = Self.isAllowedDirectRemoteMediaURL(item.url) else { return }
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func fireConditionalTimerNow(hostId: String, timerId: String) async {
+        guard let core = session?.core else { return }
+        do {
+            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.fireConditionalTimerNow(hostId: hostId, timerId: timerId)
+            }
+            await fleet.refreshHostDetail(hostId: hostId, core: core)
+            showToast(OrbitL10n.tr("Triggered timer wakeup"))
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func cancelConditionalTimer(hostId: String, timerId: String) async {
+        guard let core = session?.core else { return }
+        do {
+            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.cancelConditionalTimer(hostId: hostId, timerId: timerId)
+            }
+            await fleet.refreshHostDetail(hostId: hostId, core: core)
+            showToast(OrbitL10n.tr("Canceled timer"))
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func archiveAgents(hostId: String, agentIds: [String]) async {
+        guard let core = session?.core, !agentIds.isEmpty else { return }
+        await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+            for agentId in agentIds {
+                core.archiveAgent(hostId: hostId, agentId: agentId)
+            }
+        }
+        for agentId in agentIds {
+            stagePool.evict(OrbitSessionScopeKey(hostId: hostId, agentId: agentId))
+        }
+        await fleet.refreshHostDetail(hostId: hostId, core: core)
+        await fleet.refreshSidebar(core: core)
+        syncDerivedActiveState()
+        if agentIds.count == 1 {
+            showToast(OrbitL10n.tr("Archived 1 finished subagent"))
+        } else {
+            showToast(OrbitL10n.fmt("Archived %d finished subagents", agentIds.count))
+        }
+    }
 
     public func openInspectorTab(_ kind: OrbitSidePanelTabKind, title: String? = nil, targetId: String? = nil) {
         guard let scope = activeScope else { return }
+        if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
         let resolvedTitle = title ?? Self.defaultTitle(for: kind)
         let tabId = targetId.map { "\(kind.rawValue):\($0)" } ?? kind.rawValue
         sidePanel.openTab(
@@ -633,48 +2035,158 @@ public final class OrbitMacAppStore {
             in: scope
         )
         Task { @MainActor [weak self] in
-            await self?.refreshActiveInspectorContent()
+            await self?.refreshActiveInspectorContent(targetKind: kind)
         }
     }
 
-    public func refreshActiveInspectorContent() async {
+    public func refreshActiveInspectorContent(targetKind: OrbitSidePanelTabKind? = nil) async {
         guard let core = session?.core, let hostId = fleet.selectedHostId else { return }
         let cwd = activeCwd
+        let resolvedKind = targetKind ?? sidePanel.activeTab?.kind
         inspectorRefreshGeneration &+= 1
         let gen = inspectorRefreshGeneration
 
-        let review = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            core.gitReview(hostId: hostId, cwd: cwd, path: nil)
+        // Only pull Git review if Review/Overview is active (or unspecified), avoiding redundant
+        // workspace file scans on unrelated git status updates.
+        if resolvedKind == nil || resolvedKind == .review || resolvedKind == .overview {
+            if let review = await OrbitCoreExecutor.shared.runCancellable(lane: .userInitiated, {
+                core.gitReview(hostId: hostId, cwd: cwd, path: nil)
+            }) {
+                guard inspectorRefreshGeneration == gen,
+                      fleet.selectedHostId == hostId,
+                      OrbitPathLogic.areCanonicalPathsEqual(activeCwd, cwd) else { return }
+                if activeGitReview != review {
+                    activeGitReview = review
+                }
+                let wsKey = "\(hostId)::\(cwd)"
+                workbench.gitStagedCountByWorkspaceKey[wsKey] = review.changedFiles.filter(\.staged).count
+                workbench.gitUnstagedCountByWorkspaceKey[wsKey] = review.changedFiles.filter { !$0.staged || $0.untracked }.count
+                syncDerivedActiveState()
+                await refreshPendingUntrackedDiffsIfNeeded(hostId: hostId, cwd: cwd)
+            }
         }
-        guard inspectorRefreshGeneration == gen, fleet.selectedHostId == hostId else { return }
-        activeGitReview = review
 
-        let files = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            core.workspaceFiles(hostId: hostId, cwd: cwd)
+        if resolvedKind == .files {
+            if let files = await OrbitCoreExecutor.shared.runCancellable(lane: .userInitiated, {
+                core.workspaceFiles(hostId: hostId, cwd: cwd)
+            }) {
+                guard inspectorRefreshGeneration == gen,
+                      fleet.selectedHostId == hostId,
+                      OrbitPathLogic.areCanonicalPathsEqual(activeCwd, cwd) else { return }
+                workspaceFilesLoadedKey = "\(hostId)::\(cwd)"
+                if activeWorkspaceFiles != files {
+                    activeWorkspaceFiles = files
+                    workspaceFilesVersion &+= 1
+                }
+            }
         }
-        guard inspectorRefreshGeneration == gen, fleet.selectedHostId == hostId else { return }
-        activeWorkspaceFiles = files
 
-        if let tab = sidePanel.activeTab, tab.kind == .fileViewer, let path = tab.targetId {
-            await loadFilePreview(path: path)
+        if resolvedKind == nil || resolvedKind == .fileViewer {
+            if let tab = sidePanel.activeTab, tab.kind == .fileViewer, let path = tab.targetId {
+                let previewKey = Self.filePreviewCacheKey(hostId: hostId, cwd: cwd, path: path)
+                if ui.filePreviewsByKey[previewKey] == nil || activeFilePreviewPath != path || activeFilePreview == nil {
+                    await loadFilePreview(path: path)
+                }
+            }
+            if let secondary = sidePanel.splitSecondaryTab,
+               secondary.kind == .fileViewer,
+               let path = secondary.targetId,
+               secondary.id != sidePanel.activeTab?.id {
+                let previewKey = Self.filePreviewCacheKey(hostId: hostId, cwd: cwd, path: path)
+                if ui.filePreviewsByKey[previewKey] == nil {
+                    _ = await loadFilePreviewReturning(path: path)
+                }
+            }
         }
     }
 
-    public func loadFilePreview(path: String) async {
-        guard let core = session?.core, let hostId = fleet.selectedHostId else { return }
+    public static func filePreviewCacheKey(hostId: String, cwd: String, path: String) -> String {
+        "\(hostId)::\(cwd)::\(path)"
+    }
+
+    @discardableResult
+    public func loadFilePreviewReturning(path: String) async -> FfiWorkspaceFile? {
+        guard let core = session?.core,
+              let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else {
+            return nil
+        }
         let cwd = activeCwd
+        let requestKey = Self.filePreviewCacheKey(hostId: hostId, cwd: cwd, path: path)
+        let startSessionGen = sessionGeneration
         filePreviewGeneration &+= 1
         let gen = filePreviewGeneration
         activeFilePreviewPath = path
-        let loaded: FfiWorkspaceFile? = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            try? core.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
+
+        // Coalesce identical concurrent file-preview loads per-`requestKey` so split-pane
+        // `.fileViewer` tabs loading different files concurrently never cancel or clobber each other.
+        if let existing = inFlightFilePreviewTasksByKey[requestKey] {
+            let loaded = await existing.value
+            if self.sessionGeneration == startSessionGen,
+               self.filePreviewGeneration == gen,
+               (self.fleet.selectedHostId ?? self.fleet.hosts.first?.hostId) == hostId,
+               self.activeFilePreviewPath == path {
+                self.activeFilePreview = loaded
+            }
+            return loaded
         }
-        guard filePreviewGeneration == gen,
-              fleet.selectedHostId == hostId,
-              activeFilePreviewPath == path else {
+
+        let task = Task<FfiWorkspaceFile?, Never> { @MainActor [weak self] in
+            let loaded: FfiWorkspaceFile? = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                try? core.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
+            }
+            guard let self else { return loaded }
+            self.inFlightFilePreviewTasksByKey.removeValue(forKey: requestKey)
+            guard self.sessionGeneration == startSessionGen else {
+                return loaded
+            }
+            if let loaded {
+                self.ui.cacheFilePreview(loaded, forKey: requestKey)
+            }
+            if self.filePreviewGeneration == gen,
+               (self.fleet.selectedHostId ?? self.fleet.hosts.first?.hostId) == hostId,
+               self.activeFilePreviewPath == path {
+                self.activeFilePreview = loaded
+            }
+            return loaded
+        }
+        inFlightFilePreviewTasksByKey[requestKey] = task
+        return await task.value
+    }
+
+    public func loadFilePreview(path: String) async {
+        _ = await loadFilePreviewReturning(path: path)
+    }
+
+    func applyFilePreviewAfterSave(_ file: FfiWorkspaceFile, hostId: String, cwd: String, path: String) {
+        let key = Self.filePreviewCacheKey(hostId: hostId, cwd: cwd, path: path)
+        ui.cacheFilePreview(file, forKey: key)
+        if activeFilePreviewPath == path,
+           (fleet.selectedHostId ?? fleet.hosts.first?.hostId) == hostId,
+           OrbitPathLogic.areCanonicalPathsEqual(activeCwd, cwd) {
+            activeFilePreview = file
+        }
+    }
+
+    func remapActiveFilePreviewAfterRename(hostId: String, cwd: String, oldPath: String, newPath: String) {
+        let cleanOld = oldPath.hasSuffix("/") ? String(oldPath.dropLast()) : oldPath
+        let cleanNew = newPath.hasSuffix("/") ? String(newPath.dropLast()) : newPath
+        guard !cleanOld.isEmpty, cleanOld != cleanNew,
+              (fleet.selectedHostId ?? fleet.hosts.first?.hostId) == hostId,
+              OrbitPathLogic.areCanonicalPathsEqual(activeCwd, cwd),
+              let curPath = activeFilePreviewPath,
+              curPath == cleanOld || curPath.hasPrefix(cleanOld + "/") else {
             return
         }
-        activeFilePreview = loaded
+        let suffix = String(curPath.dropFirst(cleanOld.count))
+        let remappedPath = cleanNew + suffix
+        activeFilePreviewPath = remappedPath
+        let remappedKey = Self.filePreviewCacheKey(hostId: hostId, cwd: cwd, path: remappedPath)
+        if let cached = ui.filePreviewsByKey[remappedKey] {
+            activeFilePreview = cached
+        } else if var preview = activeFilePreview {
+            preview.path = remappedPath
+            activeFilePreview = preview
+        }
     }
 
     public var autocompleteAgentHandles: [(handle: String, title: String, hostName: String)] {
@@ -702,13 +2214,27 @@ public final class OrbitMacAppStore {
         return result
     }
 
-    /// Strict external-scheme allowlist for direct media previewing: only `http`/`https` may skip
-    /// Rust's `core.resolveMediaUrl` workspace confinement (never allow untrusted `file://` URLs!).
+    /// Rejects any `file:` URL scheme (including single-slash `file:/etc/passwd`, `file://...`,
+    /// or mixed-case `FILE:...`) so untrusted markdown/tool payloads never bypass workspace confinement.
+    public static func isFileSchemeURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.lowercased().hasPrefix("file:") {
+            return true
+        }
+        return URL(string: trimmed)?.scheme?.lowercased() == "file"
+    }
+
+    /// Strict external-scheme allowlist for direct media previewing & external links: only `http`/`https`
+    /// with a non-empty host and no embedded credentials may open directly (never `file:` or custom OS schemes).
     public static func isAllowedDirectRemoteMediaURL(_ raw: String) -> URL? {
         guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              url.host != nil else {
+              let host = url.host,
+              !host.isEmpty,
+              url.user == nil,
+              url.password == nil else {
             return nil
         }
         return url
@@ -718,9 +2244,9 @@ public final class OrbitMacAppStore {
         let trimmed = pathOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        // Reject raw `file://` URLs emitted in model markdown (must resolve via workspace-confined
+        // Reject raw `file:` URLs emitted in model markdown (must resolve via workspace-confined
         // `core.resolveMediaUrl`, never bypassing host path sandboxing).
-        if trimmed.lowercased().hasPrefix("file://") {
+        if Self.isFileSchemeURL(trimmed) {
             showToast(OrbitL10n.tr("Blocked direct file:// media URL; use workspace-relative path"))
             return
         }
@@ -752,7 +2278,7 @@ public final class OrbitMacAppStore {
         let cwd = activeCwd
         Task { @MainActor [weak self] in
             do {
-                let resolved: FfiMediaUrl = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+                let resolved: FfiMediaUrl = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     try core.resolveMediaUrl(hostId: hostId, cwd: cwd, path: trimmed)
                 }
                 guard let self, let url = URL(string: resolved.url) else { return }
@@ -852,19 +2378,43 @@ public final class OrbitMacAppStore {
         activeFilePreviewPath = nil
     }
 
-    public func showToast(_ message: String) {
+    public func showToast(
+        _ message: String,
+        style: OrbitMacToast.Style = .info,
+        actionLabel: String? = nil,
+        actionKind: OrbitMacToast.ActionKind? = nil,
+        durationSeconds: TimeInterval = 3.5
+    ) {
+        let toast = OrbitMacToast(
+            message: message,
+            style: style,
+            actionLabel: actionLabel,
+            actionKind: actionKind
+        )
         toastBanner = message
+        ui.activeToast = toast
         toastClearTask?.cancel()
+        let nanos = UInt64(max(1.5, durationSeconds) * 1_000_000_000)
         toastClearTask = Task { @MainActor [weak self] in
             do {
-                try await Task.sleep(nanoseconds: 3_000_000_000)
+                try await Task.sleep(nanoseconds: nanos)
             } catch {
                 return
+            }
+            if self?.ui.activeToast?.id == toast.id {
+                self?.ui.activeToast = nil
             }
             if self?.toastBanner == message {
                 self?.toastBanner = nil
             }
         }
+    }
+
+    public func dismissToast() {
+        toastClearTask?.cancel()
+        toastClearTask = nil
+        ui.activeToast = nil
+        toastBanner = nil
     }
 
     public func handleDeepLink(_ url: URL) {
@@ -878,8 +2428,15 @@ public final class OrbitMacAppStore {
             if let hostId = queryItems.first(where: { $0.name == "host_id" })?.value,
                let agentId = queryItems.first(where: { $0.name == "agent_id" })?.value,
                !hostId.isEmpty, !agentId.isEmpty {
-                selectSession(hostId: hostId, agentId: agentId)
+                let seqParam = queryItems.first(where: { $0.name == "seq" })?.value.flatMap(UInt64.init)
+                selectSession(hostId: hostId, agentId: agentId, jumpToSeq: seqParam)
             }
+        } else if components.host == "pair" || url.absoluteString.lowercased().hasPrefix("orbit://pair") {
+            let rawUri = url.absoluteString
+            ui.pairingUriPrefill = rawUri
+            requestedSettingsSection = .hosts
+            onOpenSettingsRequested?(.hosts)
+            showToast(OrbitL10n.tr("Pairing link ready in Hosts settings"), style: .info)
         }
     }
 
@@ -910,52 +2467,235 @@ public final class OrbitMacAppStore {
         }
 
         guard invalidationDrainTask == nil else { return }
+        invalidationDrainToken &+= 1
+        let token = invalidationDrainToken
         invalidationDrainTask = Task { @MainActor [weak self] in
-            await self?.drainPendingInvalidationsLoop()
+            await self?.drainPendingInvalidationsLoop(token: token)
         }
     }
 
-    private func drainPendingInvalidationsLoop() async {
-        defer { invalidationDrainTask = nil }
+    private func drainPendingInvalidationsLoop(token: UInt64) async {
+        defer {
+            if invalidationDrainToken == token {
+                invalidationDrainTask = nil
+            }
+        }
         while !Task.isCancelled, let core = session?.core, !pendingInvalidationBatch.isEmpty {
             let batch = pendingInvalidationBatch
             pendingInvalidationBatch = OrbitCoreInvalidationBatch()
 
-            await fleet.applyInvalidation(batch, core: core)
+            let currentScope = activeScope
+            let fleetTouched = batch.fleetRevision != nil || !batch.hosts.isEmpty
+
+            // 1. Prioritize pinned visible Stages FIRST (zero waterfall behind fleet/sidebar pulls!).
+            if !batch.timelines.isEmpty {
+                await stagePool.applyInvalidation(batch, core: core, primaryScope: currentScope)
+                guard !Task.isCancelled, session != nil else { return }
+            }
+
+            // 2. Hydrate UI preferences BEFORE `fleet.applyInvalidation` so `fleet.refreshSidebar`
+            //    always snapshots the newly synced `sort` / `filter` instead of stale values.
+            var sidebarQueryParamsChanged = false
+            if batch.uiPreferencesRevision != nil {
+                sidebarQueryParamsChanged = await hydrateSidebarUiPreferences(core: core)
+                guard !Task.isCancelled, session != nil else { return }
+            }
+
+            // 3. Run fleet overview/sidebar/hostDetail refreshes concurrently with draft sync.
+            await withTaskGroup(of: Void.self) { group in
+                if fleetTouched {
+                    group.addTask { @MainActor in
+                        await self.fleet.applyInvalidation(batch, core: core)
+                    }
+                } else if sidebarQueryParamsChanged {
+                    group.addTask { @MainActor in
+                        await self.fleet.refreshSidebar(core: core)
+                    }
+                }
+                if !batch.composerDrafts.isEmpty {
+                    group.addTask { @MainActor in
+                        await self.handleComposerDraftInvalidations(batch.composerDrafts, core: core)
+                    }
+                }
+            }
             guard !Task.isCancelled, session != nil else { return }
 
-            await stagePool.applyInvalidation(batch, core: core)
-            guard !Task.isCancelled, session != nil else { return }
+            if fleetTouched {
+                // Prune removed hosts from unbounded host-keyed caches.
+                let liveHostIds = Set(fleet.hosts.map(\.hostId))
+                if !liveHostIds.isEmpty {
+                    remoteDraftSnapshotSeqByHost = remoteDraftSnapshotSeqByHost.filter { liveHostIds.contains($0.key) }
+                    remoteSyncedComposerScopesByHost = remoteSyncedComposerScopesByHost.filter { liveHostIds.contains($0.key) }
+                }
 
-            composer.isAwaitingDecision = isActiveAgentAwaitingDecision
-            dispatchNewApprovalNotificationsIfNeeded()
+                // Reconcile cold-launch / live-snapshot selection against live fleet (Bug 1).
+                reconcileActiveScopeWithLiveFleet()
 
-            if sidePanel.isOpen,
-               let activeHostId = fleet.selectedHostId,
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask { @MainActor in
+                        await self.reconcileOnlineDraftSyncHosts(core: core)
+                    }
+                    group.addTask { @MainActor in
+                        await self.refreshPersonalAgentBriefing(openIfDiscovered: false)
+                    }
+                }
+                guard !Task.isCancelled, session != nil else { return }
+            }
+
+            // If late-arriving synced UI preferences re-collapsed the active session's parent
+            // project/workspace, keep the active session revealed in the sidebar.
+            if batch.uiPreferencesRevision != nil, let scope = activeScope {
+                revealSessionInSidebar(hostId: scope.hostId, agentId: scope.agentId, persistExpansion: false)
+            }
+
+            // When `HostChanged` arrives for the active host, only refresh the active stage store
+            // if the embedded `agentCard` actually differs (never trigger no-op stage pulls!).
+            if let scope = activeScope,
+               batch.hosts[scope.hostId] != nil,
+               batch.timelines[OrbitCoreInvalidationBatch.TimelineKey(hostId: scope.hostId, agentId: scope.agentId)] == nil,
+               let activeStage = stagePool.existingStore(for: scope) {
+                let latestHostAgent = fleet.hostDetailsById[scope.hostId]?.agents.first(where: { $0.agentId == scope.agentId })
+                if let latestHostAgent, latestHostAgent != activeStage.agentCard {
+                    await activeStage.refreshDelta(core: core)
+                    guard !Task.isCancelled, session != nil else { return }
+                }
+            }
+
+            syncDerivedActiveState()
+
+            // Gate approval notifications strictly to batches that can introduce new approvals,
+            // and scan turn-complete / error / goal transitions on fleet/timeline updates.
+            if (fleetTouched || !batch.timelines.isEmpty)
+                && (fleet.totalPendingApprovals > 0 || activeStageStore?.pendingPermissions.isEmpty == false) {
+                dispatchNewApprovalNotificationsIfNeeded()
+            }
+            if fleetTouched || !batch.timelines.isEmpty {
+                scanNonApprovalNotificationTransitions()
+            }
+
+            if let activeHostId = fleet.selectedHostId,
                batch.gitWorkspaces.keys.contains(where: { key in
                    key.hostId == activeHostId
                        && OrbitPathLogic.areCanonicalPathsEqual(key.cwd, activeCwd)
                }) {
-                await refreshActiveInspectorContent()
+                if sidePanel.isOpen,
+                   let tabKind = sidePanel.activeTab?.kind,
+                   (tabKind == .review || tabKind == .overview) {
+                    await refreshActiveInspectorContent(targetKind: tabKind)
+                } else {
+                    let cwd = activeCwd
+                    let review = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                        core.gitReview(hostId: activeHostId, cwd: cwd, path: nil)
+                    }
+                    if fleet.selectedHostId == activeHostId,
+                       OrbitPathLogic.areCanonicalPathsEqual(activeCwd, cwd) {
+                        if activeGitReview != review {
+                            activeGitReview = review
+                        }
+                        syncDerivedActiveState()
+                    }
+                }
             }
         }
     }
 
-    private func autoSelectInitialSessionIfNeeded() {
-        guard activeScope == nil, !isDraftNewSession else { return }
-        if let firstAttention = fleet.sidebar?.needsAttention.first {
+    private func reconcileActiveScopeWithLiveFleet() {
+        guard hasCompletedInitialBootstrap, workspacePanel == .conversation, !isDraftNewSession else { return }
+        if activeScope == nil {
+            if fleet.sidebar != nil {
+                autoSelectInitialSessionIfNeeded()
+            }
+            return
+        }
+        guard let scope = activeScope,
+              let hostDetail = fleet.hostDetailsById[scope.hostId],
+              let hostCard = fleet.hosts.first(where: { $0.hostId == scope.hostId }),
+              (hostCard.connectionState == .onlineDirect || hostCard.connectionState == .onlineRelay) else {
+            return
+        }
+        // If a cold-launch SQLite-cached conversation was archived or removed on another device
+        // while this app was closed, fall back to a live visible conversation so Stage & Sidebar stay in sync.
+        let stillActive = hostDetail.agents.contains {
+            $0.agentId == scope.agentId && $0.archivedAtRfc3339 == nil
+        }
+        if !stillActive && !scope.agentId.hasPrefix("opt_") {
+            selectSessionTask?.cancel()
+            selectSessionTask = nil
+            stagePool.unpin(scope)
+            stagePool.evict(scope)
+            fleet.selectSession(hostId: scope.hostId, agentId: nil)
+            sidePanel.setActiveScope(hostId: nil, agentId: nil)
+            activeStageStore = nil
+            autoSelectInitialSessionIfNeeded()
+        }
+    }
+
+    private static func isConversationActiveUnderUnreadFilter(_ conv: FfiSidebarConversation) -> Bool {
+        let a = conv.agent
+        return a.isRunning
+            || a.hasBackgroundTasks
+            || a.hasArmedTimers
+            || a.hasRunningSubagents
+            || a.hasPendingAsyncWork
+            || a.isAwaitingPermission
+    }
+
+    public func autoSelectInitialSessionIfNeeded() {
+        guard workspacePanel == .conversation, activeScope == nil, !isDraftNewSession else { return }
+        let sidebar = fleet.sidebar
+        let isActiveUnreadOnly = fleet.filter == .activeUnread
+
+        func isSelectable(_ item: FfiSidebarConversation) -> Bool {
+            guard OrbitMacSidebarPresentation.isVisibleSidebarCard(item.agent) else { return false }
+            // Under `.activeUnread`, auto-selecting an idle unread conversation triggers `markAgentRead`
+            // which immediately evicts it from the filtered sidebar! Prefer actively-running threads.
+            if isActiveUnreadOnly {
+                return Self.isConversationActiveUnderUnreadFilter(item)
+            }
+            return true
+        }
+
+        if let firstAttention = sidebar?.needsAttention.first(where: isSelectable) {
             selectSession(hostId: firstAttention.hostId, agentId: firstAttention.agent.agentId)
             return
         }
-        if let firstPinned = fleet.sidebar?.pinnedConversations.first {
+        if let firstPinned = sidebar?.pinnedConversations.first(where: isSelectable) {
             selectSession(hostId: firstPinned.hostId, agentId: firstPinned.agent.agentId)
             return
         }
-        if let firstProject = fleet.sidebar?.projects.first,
-           let firstConv = firstProject.conversations.first ?? firstProject.workspaces.first?.conversations.first {
-            selectSession(hostId: firstConv.hostId, agentId: firstConv.agent.agentId)
-            return
+
+        let projects = sidebar?.projects ?? []
+        // First pass: prefer an already-expanded project & uncollapsed workspace so cold launch
+        // lands directly on a visible row without mutating user collapse state unnecessarily.
+        for project in projects where !isProjectCollapsed(project) {
+            if let conv = project.unclassifiedConversations.first(where: isSelectable) {
+                selectSession(hostId: conv.hostId, agentId: conv.agent.agentId)
+                return
+            }
+            for ws in project.workspaces where !collapsedWorkspaceIds.contains(ws.workspaceId) {
+                if let conv = ws.conversations.first(where: isSelectable) {
+                    selectSession(hostId: conv.hostId, agentId: conv.agent.agentId)
+                    return
+                }
+            }
+            if project.unclassifiedConversations.isEmpty && project.workspaces.isEmpty,
+               let conv = project.conversations.first(where: isSelectable) {
+                selectSession(hostId: conv.hostId, agentId: conv.agent.agentId)
+                return
+            }
         }
+
+        // Second pass: if all non-empty projects/workspaces are collapsed, select the first
+        // conversation across all projects; `selectSession` -> `revealSessionInSidebar` expands its parent.
+        for project in projects {
+            if let conv = project.unclassifiedConversations.first(where: isSelectable)
+                ?? project.conversations.first(where: isSelectable)
+                ?? project.workspaces.lazy.compactMap({ $0.conversations.first(where: isSelectable) }).first {
+                selectSession(hostId: conv.hostId, agentId: conv.agent.agentId)
+                return
+            }
+        }
+
         if let firstHost = fleet.hosts.first {
             startNewSessionDraft(hostId: firstHost.hostId, cwd: "~")
         }

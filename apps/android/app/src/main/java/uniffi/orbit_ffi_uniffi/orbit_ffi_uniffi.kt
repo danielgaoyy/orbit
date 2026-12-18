@@ -991,6 +991,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_host(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_pending_permissions(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_provider_models(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_provider_models_now_json(
@@ -1026,6 +1028,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_request_git_repos_inspection(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reset_side_question_thread(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reset_workspace_board(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resize_terminal(
     ): Int
@@ -1639,6 +1643,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_host(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_pending_permissions(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_provider_models(`ptr`: Long,`hostId`: RustBuffer.ByValue,`forceRefresh`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_provider_models_now_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`forceRefresh`: Byte,uniffi_out_err: UniffiRustCallStatus, 
@@ -1674,6 +1680,8 @@ internal object UniffiLib {
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_request_git_repos_inspection(`ptr`: Long,`hostId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`extraDirs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_reset_side_question_thread(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`clearHistory`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_reset_workspace_board(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,`newGoal`: RustBuffer.ByValue,`keepNotes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resize_terminal(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cols`: Short,`rows`: Short,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -2531,6 +2539,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_host() and 0xFFFF) != 36414) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_pending_permissions() and 0xFFFF) != 27535) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_provider_models() and 0xFFFF) != 8616) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2583,6 +2594,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reset_side_question_thread() and 0xFFFF) != 2297) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reset_workspace_board() and 0xFFFF) != 13351) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resize_terminal() and 0xFFFF) != 57060) {
@@ -4202,6 +4216,8 @@ public interface OrbitMobileCoreInterface {
     
     fun `refreshHost`(`hostId`: kotlin.String)
     
+    fun `refreshPendingPermissions`(`hostId`: kotlin.String)
+    
     fun `refreshProviderModels`(`hostId`: kotlin.String, `forceRefresh`: kotlin.Boolean)
     
     fun `refreshProviderModelsNowJson`(`hostId`: kotlin.String, `forceRefresh`: kotlin.Boolean): kotlin.String
@@ -4237,6 +4253,8 @@ public interface OrbitMobileCoreInterface {
     fun `requestGitReposInspection`(`hostId`: kotlin.String, `path`: kotlin.String, `extraDirs`: List<kotlin.String>)
     
     fun `resetSideQuestionThread`(`hostId`: kotlin.String, `agentId`: kotlin.String?, `cwd`: kotlin.String, `clearHistory`: kotlin.Boolean)
+    
+    fun `resetWorkspaceBoard`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `newGoal`: kotlin.String?, `keepNotes`: kotlin.String?)
     
     fun `resizeTerminal`(`hostId`: kotlin.String, `cols`: kotlin.UShort, `rows`: kotlin.UShort)
     
@@ -6561,6 +6579,19 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
     
 
+    override fun `refreshPendingPermissions`(`hostId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_pending_permissions(
+        it,
+        
+        FfiConverterString.lower(`hostId`),_status)
+}
+    }
+    
+    
+
     override fun `refreshProviderModels`(`hostId`: kotlin.String, `forceRefresh`: kotlin.Boolean)
         = 
     callWithHandle {
@@ -6830,6 +6861,22 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
         FfiConverterOptionalString.lower(`agentId`),
         FfiConverterString.lower(`cwd`),
         FfiConverterBoolean.lower(`clearHistory`),_status)
+}
+    }
+    
+    
+
+    override fun `resetWorkspaceBoard`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `newGoal`: kotlin.String?, `keepNotes`: kotlin.String?)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_reset_workspace_board(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`workspaceId`),
+        FfiConverterOptionalString.lower(`newGoal`),
+        FfiConverterOptionalString.lower(`keepNotes`),_status)
 }
     }
     

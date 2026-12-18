@@ -19,6 +19,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         public let frame: CGRect
         public let textRect: CGRect
         public let framesetter: CTFramesetter?
+        public let frameCacheKey: NSString?
         public let copyButtonRect: CGRect?
         public let reviewButtonRect: CGRect?
         public let previewButtonRect: CGRect?
@@ -30,6 +31,13 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         init(framesetter: CTFramesetter, size: CGSize) {
             self.framesetter = framesetter
             self.size = size
+        }
+    }
+
+    private final class CachedCTFrame {
+        let frame: CTFrame
+        init(frame: CTFrame) {
+            self.frame = frame
         }
     }
 
@@ -45,7 +53,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
     public var isDark: Bool = true {
         didSet {
             if oldValue != isDark {
-                measurementCache.removeAllObjects()
+                clearCaches()
                 needsDisplay = true
             }
         }
@@ -55,12 +63,15 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
     public var styleSignature: String = "default" {
         didSet {
             if oldValue != styleSignature {
-                measurementCache.removeAllObjects()
+                clearCaches()
                 needsDisplay = true
             }
         }
     }
-    public var maxReadingWidth: CGFloat = 820
+    public var maxReadingWidth: CGFloat = 740
+    /// Trailing horizontal reserve (e.g. `320pt` when the right-docked Overview panel is open)
+    /// so the `740pt` reading column centers cleanly in the unobstructed reading lane.
+    public var trailingReservedWidth: CGFloat = 0
     public var topContentInset: CGFloat = 24
     public var bottomContentInset: CGFloat = 156
 
@@ -70,8 +81,22 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         return cache
     }()
 
+    /// Lazily-populated `CTFrame` cache keyed by `(blockKey, contentHash, widthBucket, styleSignature, isDark)`
+    /// so 120Hz scrolling, drag selection, and `NSTextFinder` hit-testing never recreate `CTFrame`s per pass.
+    private let frameCache: NSCache<NSString, CachedCTFrame> = {
+        let cache = NSCache<NSString, CachedCTFrame>()
+        cache.countLimit = 2_000
+        return cache
+    }()
+
+    public func clearCaches() {
+        measurementCache.removeAllObjects()
+        frameCache.removeAllObjects()
+    }
+
     private var slotIndexByBlockKey: [String: Int] = [:]
     private var lastLaidOutWidth: CGFloat = 0
+    private var lastLaidOutReservedWidth: CGFloat = 0
     private var isDraggingSelection = false
 
     public override var isFlipped: Bool { true }
@@ -158,7 +183,8 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
 
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        if abs(newSize.width - lastLaidOutWidth) > 1.0 && !entries.isEmpty {
+        let reserved = max(0, trailingReservedWidth)
+        if (abs(newSize.width - lastLaidOutWidth) > 1.0 || abs(reserved - lastLaidOutReservedWidth) > 0.5) && !entries.isEmpty {
             rebuildLayout(forWidth: newSize.width)
             needsDisplay = true
         }
@@ -167,9 +193,12 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
     /// Computes flat `LayoutSlot` geometry for all blocks using cached `CTFramesetter`s.
     public func rebuildLayout(forWidth viewportWidth: CGFloat) {
         let safeWidth = max(320, viewportWidth)
+        let reserved = max(0, trailingReservedWidth)
+        let effectiveWidth = max(320, safeWidth - reserved)
         lastLaidOutWidth = safeWidth
-        let columnWidth = min(maxReadingWidth, max(280, safeWidth - 64))
-        let leadingX = floor((safeWidth - columnWidth) * 0.5)
+        lastLaidOutReservedWidth = reserved
+        let columnWidth = min(maxReadingWidth, max(280, effectiveWidth - 48))
+        let leadingX = floor((effectiveWidth - columnWidth) * 0.5)
         let widthBucket = Int((columnWidth / 4.0).rounded())
 
         var nextSlots: [LayoutSlot] = []
@@ -181,9 +210,12 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
             let availableTextWidth = max(120, columnWidth - padding.left - padding.right)
             var measuredHeight: CGFloat = 0
             var framesetter: CTFramesetter? = nil
+            var frameCacheKey: NSString? = nil
 
             if entry.attributedText.length > 0 {
-                let cacheKey = "\(entry.blockKey)|\(entry.contentHash)|\(widthBucket)|\(styleSignature)|\(isDark ? 1 : 0)" as NSString
+                let textWidthBucket = Int(availableTextWidth.rounded())
+                let cacheKey = "\(entry.blockKey)|\(entry.contentHash)|\(widthBucket)|\(textWidthBucket)|\(styleSignature)|\(isDark ? 1 : 0)" as NSString
+                frameCacheKey = cacheKey
                 if let cached = measurementCache.object(forKey: cacheKey) {
                     framesetter = cached.framesetter
                     measuredHeight = cached.size.height
@@ -243,6 +275,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
                     frame: frameRect,
                     textRect: textRect,
                     framesetter: framesetter,
+                    frameCacheKey: frameCacheKey,
                     copyButtonRect: copyRect,
                     reviewButtonRect: reviewRect,
                     previewButtonRect: previewRect
@@ -284,10 +317,10 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
             let entry = entries[slot.entryIndex]
             drawCardChrome(for: entry, slot: slot, in: ctx)
 
-            if let framesetter = slot.framesetter, slot.textRect.height > 0 {
+            if slot.framesetter != nil, slot.textRect.height > 0, let ctFrame = resolveCTFrame(for: slot) {
                 let selectionRange = selectionController.selectedLocalRange(forBlockKey: slot.blockKey)
                 drawCoreTextBlock(
-                    framesetter: framesetter,
+                    frame: ctFrame,
                     textRect: slot.textRect,
                     selectionRange: selectionRange,
                     in: ctx
@@ -428,15 +461,25 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         )
     }
 
+    private func resolveCTFrame(for slot: LayoutSlot) -> CTFrame? {
+        guard let framesetter = slot.framesetter, slot.textRect.height > 0 else { return nil }
+        if let key = slot.frameCacheKey, let cached = frameCache.object(forKey: key) {
+            return cached.frame
+        }
+        let localPath = CGPath(rect: CGRect(origin: .zero, size: slot.textRect.size), transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), localPath, nil)
+        if let key = slot.frameCacheKey {
+            frameCache.setObject(CachedCTFrame(frame: frame), forKey: key)
+        }
+        return frame
+    }
+
     private func drawCoreTextBlock(
-        framesetter: CTFramesetter,
+        frame: CTFrame,
         textRect: CGRect,
         selectionRange: NSRange?,
         in ctx: CGContext
     ) {
-        let localPath = CGPath(rect: CGRect(origin: .zero, size: textRect.size), transform: nil)
-        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), localPath, nil)
-
         ctx.saveGState()
         ctx.translateBy(x: textRect.minX, y: textRect.maxY)
         ctx.scaleBy(x: 1, y: -1)
@@ -492,11 +535,9 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
 
     /// Transforms block-local unflipped CoreText rects into flipped `OrbitStageDocumentView` coordinates.
     public func viewRects(forLocalRange range: NSRange, in slot: LayoutSlot) -> [CGRect] {
-        guard let framesetter = slot.framesetter, slot.textRect.height > 0, range.length > 0 else {
+        guard range.length > 0, let frame = resolveCTFrame(for: slot) else {
             return []
         }
-        let localPath = CGPath(rect: CGRect(origin: .zero, size: slot.textRect.size), transform: nil)
-        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), localPath, nil)
         return localCoreTextRects(in: frame, for: range).map { localRect in
             CGRect(
                 x: slot.textRect.minX + localRect.minX,
@@ -716,10 +757,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
             }
         }
         let entry = entries[slot.entryIndex]
-        guard entry.isSelectableText, let framesetter = slot.framesetter else { return nil }
-
-        let localPath = CGPath(rect: CGRect(origin: .zero, size: slot.textRect.size), transform: nil)
-        let ctFrame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), localPath, nil)
+        guard entry.isSelectableText, let ctFrame = resolveCTFrame(for: slot) else { return nil }
         let lines = CTFrameGetLines(ctFrame) as? [CTLine] ?? []
         guard !lines.isEmpty else {
             return OrbitStageSelectionPoint(blockKey: entry.blockKey, utf16Offset: 0)

@@ -709,6 +709,7 @@ public struct OrbitSubagentAvatarView: View {
     public var assetOverride: OrbitSubagentAvatarAsset? = nil
     public var statusDotColor: Color? = nil
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.displayScale) private var displayScale
 
     public init(
         seed: String,
@@ -728,20 +729,33 @@ public struct OrbitSubagentAvatarView: View {
 
     public var body: some View {
         let current = asset
-        let bgHex = palette.isDark ? current.darkBgHex : current.lightBgHex
+        let safeScale = max(displayScale, 1.0)
         ZStack(alignment: .bottomTrailing) {
-            Canvas { context, canvasSize in
-                let scale = min(canvasSize.width, canvasSize.height) / 64.0
-                context.scaleBy(x: scale, y: scale)
-                for layer in current.layers {
-                    let path = OrbitSvgPathBuilder.cgPath(from: layer.pathData)
-                    context.fill(path, with: .color(Color(hex: layer.fillHex).opacity(layer.opacity)))
+            if let cgImage = OrbitAvatarRasterizer.shared.cgImage(
+                for: current,
+                size: size,
+                displayScale: safeScale,
+                isDark: palette.isDark
+            ) {
+                Image(decorative: cgImage, scale: safeScale)
+                    .resizable()
+                    .frame(width: size, height: size)
+                    .overlay(Circle().stroke(palette.hairline, lineWidth: 0.75))
+            } else {
+                let bgHex = palette.isDark ? current.darkBgHex : current.lightBgHex
+                let cachedPaths = OrbitAvatarRasterizer.shared.cachedPaths(for: current)
+                Canvas { context, canvasSize in
+                    let scale = min(canvasSize.width, canvasSize.height) / 64.0
+                    context.scaleBy(x: scale, y: scale)
+                    for (layer, cgPath) in zip(current.layers, cachedPaths) {
+                        context.fill(Path(cgPath), with: .color(Color(hex: layer.fillHex).opacity(layer.opacity)))
+                    }
                 }
+                .frame(width: size, height: size)
+                .background(Color(hex: bgHex), in: Circle())
+                .clipShape(Circle())
+                .overlay(Circle().stroke(palette.hairline, lineWidth: 0.75))
             }
-            .frame(width: size, height: size)
-            .background(Color(hex: bgHex), in: Circle())
-            .clipShape(Circle())
-            .overlay(Circle().stroke(palette.hairline, lineWidth: 0.75))
 
             if let dotColor = statusDotColor {
                 let dotSize = max(7, size * 0.34)

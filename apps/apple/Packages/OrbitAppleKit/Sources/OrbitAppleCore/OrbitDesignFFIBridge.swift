@@ -111,26 +111,43 @@ public struct OrbitProviderIcon: View {
     }
     #endif
 
-    #if canImport(AppKit)
-    /// Cached high-DPI `NSImage` for AppKit menus, toolbars, and popovers.
+    #if canImport(AppKit) && !canImport(UIKit)
+    @MainActor
+    private static let nsImageCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
+
+    /// Cached high-DPI immutable `NSImage` for AppKit menus, toolbars, and popovers.
+    /// Callers must treat the returned shared instance as read-only (never mutate `.size` or `.isTemplate`).
+    @MainActor
     public static func nsImage(
         for provider: FfiProviderKind,
         size: CGFloat = 18,
         displayScale: CGFloat = 2.0,
         isDark: Bool? = nil
     ) -> NSImage {
+        let safeSize = size.isFinite ? min(max(size, 1), 1024) : 18
+        let safeScale = displayScale.isFinite ? min(max(displayScale, 1), 4) : 2.0
         let brand = OrbitProviderBrand(ffi: provider)
+        let darkTag = isDark.map { $0 ? "1" : "0" } ?? "t"
+        let key = "\(brand.rawValue):\(Int((safeSize * 10).rounded())):\(Int((safeScale * 10).rounded())):\(darkTag)" as NSString
+        if let cached = nsImageCache.object(forKey: key) {
+            return cached
+        }
         let isMultiColor = OrbitProviderIconRenderer.isMultiColorBrandMark(brand)
         guard let cg = OrbitProviderIconRenderer.cgImage(
             for: brand,
-            size: size,
-            displayScale: displayScale,
+            size: safeSize,
+            displayScale: safeScale,
             isDark: isDark
         ) else {
             return NSImage()
         }
-        let img = NSImage(cgImage: cg, size: NSSize(width: size, height: size))
+        let img = NSImage(cgImage: cg, size: NSSize(width: safeSize, height: safeSize))
         img.isTemplate = !isMultiColor && isDark == nil
+        nsImageCache.setObject(img, forKey: key)
         return img
     }
     #endif

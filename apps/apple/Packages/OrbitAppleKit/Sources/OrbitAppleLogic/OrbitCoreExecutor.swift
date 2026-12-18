@@ -171,6 +171,23 @@ public final class OrbitCoreExecutor: @unchecked Sendable {
         }
     }
 
+    /// Runs cancellable non-throwing work on `lane`. If the calling Swift `Task` is cancelled
+    /// before execution begins, returns `nil` immediately without consuming a lane slot or running `work`.
+    public func runCancellable<T: Sendable>(
+        lane: OrbitCoreLane = .userInitiated,
+        _ work: @escaping @Sendable () -> T
+    ) async -> T? {
+        do {
+            return try await runThrowing(lane: lane) {
+                work()
+            }
+        } catch is CancellationError {
+            return nil
+        } catch {
+            return nil
+        }
+    }
+
     /// Runs cancellable throwing work on `lane`. If the Swift `Task` is cancelled or
     /// `cancelQueued(on:)` is invoked before the operation starts, resumes immediately with
     /// `CancellationError()` without executing `work`.

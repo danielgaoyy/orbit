@@ -4,7 +4,7 @@ import Foundation
 
 extension OrbitMacAppStore {
     public var totalPendingApprovalCount: Int {
-        fleet.hosts.reduce(0) { $0 + Int($1.pendingApprovalCount) }
+        Int(fleet.totalPendingApprovals)
     }
 
     /// Dispatches a prompt directly from the global Quick Dispatch floating panel WITHOUT reading,
@@ -21,7 +21,7 @@ extension OrbitMacAppStore {
             let cwd = draftCwd.isEmpty ? "~" : draftCwd
             let provider = draftProvider
             let mode = draftMode
-            let createdAgentId: String = await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+            let createdAgentId: String = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                 core.createAgentFull(
                     hostId: hostId,
                     cwd: cwd,
@@ -48,7 +48,7 @@ extension OrbitMacAppStore {
 
         guard let scope = activeScope else { return }
         do {
-            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.sendPromptWithBehavior(
                     req: FfiSendPromptWithBehaviorRequest(
                         hostId: scope.hostId,
@@ -67,47 +67,145 @@ extension OrbitMacAppStore {
         }
     }
 
-    /// Scans active/attention sessions for newly arrived pending approvals and fires
-    /// `onNewPendingApproval` exactly once per `requestId` for native macOS notifications.
+    /// Scans active/attention sessions awaiting permission for newly arrived pending approvals and
+    /// fires `onNewPendingApproval` once per `requestId`. Coalesced with rescan support so concurrent
+    /// arrivals never drop, skips fresh unchanged `(hostId, agentId, latestSeq)`, and pulls bounded
+    /// `turnLimit: 1` deltas when unpooled or stale.
     public func dispatchNewApprovalNotificationsIfNeeded() {
-        guard onNewPendingApproval != nil, let core = session?.core else { return }
-        var candidates: [(hostId: String, agentId: String, title: String)] = []
-        if let scope = activeScope {
-            candidates.append((scope.hostId, scope.agentId, activeAgent?.title ?? scope.agentId))
+        guard (onNotificationEvent != nil || onNewPendingApproval != nil), let core = session?.core else { return }
+        if approvalNotificationTask != nil {
+            pendingApprovalNotificationRescan = true
+            return
         }
-        for item in (fleet.sidebar?.needsAttention ?? []).prefix(4) {
-            if !candidates.contains(where: { $0.hostId == item.hostId && $0.agentId == item.agent.agentId }) {
-                candidates.append((item.hostId, item.agent.agentId, item.agent.title))
-            }
-        }
-        guard !candidates.isEmpty else { return }
 
-        Task { @MainActor [weak self] in
+        approvalNotificationGeneration &+= 1
+        let runGen = approvalNotificationGeneration
+        approvalNotificationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            for entry in candidates {
-                let stage: FfiAgentStage
-                if let cached = self.stagePool.existingStore(
-                    for: OrbitSessionScopeKey(hostId: entry.hostId, agentId: entry.agentId)
-                )?.stage {
-                    stage = cached
-                } else {
-                    stage = await OrbitCoreExecutor.shared.run(lane: .utility) {
-                        core.agentStage(hostId: entry.hostId, agentId: entry.agentId)
+            defer {
+                if self.approvalNotificationGeneration == runGen {
+                    self.approvalNotificationTask = nil
+                }
+            }
+            repeat {
+                self.pendingApprovalNotificationRescan = false
+                guard !Task.isCancelled, self.session != nil else { return }
+
+                var candidates: [(hostId: String, agentId: String, title: String, latestSeq: UInt64)] = []
+                if let scope = self.activeScope {
+                    let activeHasPending = self.activeStageStore?.pendingPermissions.isEmpty == false
+                        || self.activeAgent?.isAwaitingPermission == true
+                    if activeHasPending {
+                        let seq = max(self.activeStageStore?.latestSeq ?? 0, self.activeAgent?.latestSeq ?? 0)
+                        candidates.append((scope.hostId, scope.agentId, self.activeAgent?.title ?? scope.agentId, seq))
                     }
                 }
-                for item in stage.pendingPermissions {
-                    if case let .permissionRequest(_, requestId, title, commandOrPath, _, _, resolvedDecision, _, _, _, _) = item,
-                       resolvedDecision == nil,
-                       !requestId.isEmpty,
-                       !self.notifiedApprovalRequestIds.contains(requestId) {
-                        if self.notifiedApprovalRequestIds.count > 256 {
-                            self.notifiedApprovalRequestIds.removeAll()
+                for item in (self.fleet.sidebar?.needsAttention ?? []).prefix(4) where item.agent.isAwaitingPermission {
+                    if !candidates.contains(where: { $0.hostId == item.hostId && $0.agentId == item.agent.agentId }) {
+                        candidates.append((item.hostId, item.agent.agentId, item.agent.title, item.agent.latestSeq))
+                    }
+                }
+
+                let unchecked = candidates.filter { entry in
+                    let key = "\(entry.hostId)::\(entry.agentId)"
+                    return entry.latestSeq == 0 || (self.lastCheckedApprovalSeqByScope[key] ?? 0) < entry.latestSeq
+                }
+                for entry in unchecked {
+                    guard !Task.isCancelled, self.session != nil else { return }
+                    let scope = OrbitSessionScopeKey(hostId: entry.hostId, agentId: entry.agentId)
+                    let pendingItems: [FfiTimelineItem]
+                    let resolvedLatestSeq: UInt64
+                    if let cachedStore = self.stagePool.existingStore(for: scope),
+                       cachedStore.stage != nil,
+                       !cachedStore.needsRefresh,
+                       cachedStore.latestSeq >= entry.latestSeq {
+                        pendingItems = cachedStore.pendingPermissions
+                        resolvedLatestSeq = cachedStore.latestSeq
+                    } else {
+                        let delta: FfiAgentStageDelta = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                            core.agentStageDeltaRequest(
+                                req: FfiAgentStageDeltaRequest(
+                                    hostId: entry.hostId,
+                                    agentId: entry.agentId,
+                                    sinceRevision: 0,
+                                    sinceAuxRevision: nil,
+                                    turnLimit: 1,
+                                    sinceWindowStartTurnIndex: nil
+                                )
+                            )
                         }
-                        self.notifiedApprovalRequestIds.insert(requestId)
-                        let body = commandOrPath.isEmpty ? title : "\(title): \(commandOrPath)"
-                        self.onNewPendingApproval?(entry.hostId, entry.agentId, requestId, entry.title, body)
+                        guard !Task.isCancelled, self.session != nil else { return }
+                        pendingItems = delta.pendingPermissions
+                        resolvedLatestSeq = delta.latestSeq
+                    }
+
+                    // Only stamp `lastCheckedApprovalSeqByScope` once we actually observed permissions
+                    // or caught up to `entry.latestSeq`, avoiding premature poisoning before timeline catchup.
+                    if entry.latestSeq > 0 && (!pendingItems.isEmpty || resolvedLatestSeq >= entry.latestSeq) {
+                        let key = "\(entry.hostId)::\(entry.agentId)"
+                        self.lastCheckedApprovalSeqByScope[key] = max(entry.latestSeq, resolvedLatestSeq)
+                        if self.lastCheckedApprovalSeqByScope.count > 128 {
+                            self.lastCheckedApprovalSeqByScope.removeAll()
+                            self.lastCheckedApprovalSeqByScope[key] = max(entry.latestSeq, resolvedLatestSeq)
+                        }
+                    }
+
+                    for item in pendingItems {
+                        if case let .permissionRequest(_, requestId, title, commandOrPath, detail, allowedDecisions, resolvedDecision, guardianAssessment, planApproval, _, _) = item,
+                           resolvedDecision == nil,
+                           !requestId.isEmpty,
+                           !self.notifiedApprovalRequestIds.contains(requestId) {
+                            self.recordNotifiedApprovalId(requestId)
+                            let body = commandOrPath.isEmpty ? title : "\(title): \(commandOrPath)"
+                            let isPlan = planApproval != nil
+                                || OrbitPlanApprovalLogic.isPlanApprovalPermission(
+                                    title: title,
+                                    commandOrPath: commandOrPath,
+                                    toolName: Self.extractToolName(from: detail),
+                                    argumentsJson: Self.extractToolArgumentsJson(from: detail)
+                                )
+                            let assessedRisk = Self.resolveEffectivePermissionRisk(
+                                guardianAssessment: guardianAssessment,
+                                title: title,
+                                commandOrPath: commandOrPath,
+                                toolName: Self.extractToolName(from: detail)
+                            )
+                            let humanOnly = guardianAssessment?.decision == .requireHuman
+                            let allowToken = Self.resolveWireAllowDecision(from: allowedDecisions)
+                            let denyToken = Self.resolveWireDenyDecision(from: allowedDecisions)
+                            let payload = OrbitMacNotificationPayload(
+                                trigger: .approval,
+                                hostId: entry.hostId,
+                                agentId: entry.agentId,
+                                title: entry.title,
+                                body: body,
+                                permissionRequestId: requestId,
+                                isPlanApproval: isPlan,
+                                humanOnly: humanOnly,
+                                riskLevel: assessedRisk,
+                                allowDecision: allowToken,
+                                denyDecision: denyToken,
+                                tag: "approval:\(requestId)"
+                            )
+                            self.onNotificationEvent?(payload)
+                            self.onNewPendingApproval?(entry.hostId, entry.agentId, requestId, entry.title, body)
+                        }
                     }
                 }
+            } while self.pendingApprovalNotificationRescan
+        }
+    }
+
+    private func recordNotifiedApprovalId(_ requestId: String) {
+        if notifiedApprovalRequestIds.insert(requestId).inserted {
+            notifiedApprovalOrder.append(requestId)
+            // Keep the newest 128 IDs when exceeding 256 so active approvals never re-notify.
+            if notifiedApprovalOrder.count > 256 {
+                let dropCount = notifiedApprovalOrder.count - 128
+                for oldId in notifiedApprovalOrder.prefix(dropCount) {
+                    notifiedApprovalRequestIds.remove(oldId)
+                }
+                notifiedApprovalOrder.removeFirst(dropCount)
             }
         }
     }
@@ -116,7 +214,7 @@ extension OrbitMacAppStore {
     public func resolveApproval(hostId: String, agentId: String, requestId: String, decision: String) {
         guard let core = session?.core else { return }
         Task { @MainActor [weak self] in
-            await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                 core.resolvePermission(
                     hostId: hostId,
                     agentId: agentId,
@@ -130,6 +228,7 @@ extension OrbitMacAppStore {
                 await store.refreshDelta(core: core)
             }
             await self.fleet.refreshSidebar(core: core)
+            self.syncDerivedActiveState()
         }
     }
 
@@ -138,11 +237,20 @@ extension OrbitMacAppStore {
     public func resolveFirstPendingApproval(hostId: String, agentId: String, decision: String) {
         guard let core = session?.core else { return }
         Task { @MainActor [weak self] in
-            let stage: FfiAgentStage = await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
-                core.agentStage(hostId: hostId, agentId: agentId)
+            let delta: FfiAgentStageDelta = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                core.agentStageDeltaRequest(
+                    req: FfiAgentStageDeltaRequest(
+                        hostId: hostId,
+                        agentId: agentId,
+                        sinceRevision: 0,
+                        sinceAuxRevision: nil,
+                        turnLimit: 1,
+                        sinceWindowStartTurnIndex: nil
+                    )
+                )
             }
             guard let self, self.session != nil else { return }
-            for item in stage.pendingPermissions {
+            for item in delta.pendingPermissions {
                 if case let .permissionRequest(_, requestId, _, _, _, _, _, _, _, _, _) = item {
                     self.resolveApproval(hostId: hostId, agentId: agentId, requestId: requestId, decision: decision)
                     self.showToast(decision == "allow" ? OrbitL10n.tr("Approved tool request") : OrbitL10n.tr("Denied tool request"))
@@ -155,44 +263,95 @@ extension OrbitMacAppStore {
 
     // MARK: - 16-Section Settings & Automations Hydration
 
-    public func refreshSettingsAndAutomations() async {
+    public func refreshSettingsAndAutomations(for section: OrbitMacSettingsSection? = nil) async {
         guard let core = session?.core, let desktop = session?.desktop else { return }
+        settingsRefreshGeneration &+= 1
+        let gen = settingsRefreshGeneration
         let targetHostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId
 
-        let hosts = await OrbitCoreExecutor.shared.run(lane: .utility) {
-            (try? desktop.listSshHosts()) ?? []
-        }
-        sshHosts = hosts
+        let wantAll = section == nil
+        let wantSshHosts = wantAll || section == .hosts || section == .relay
+        let wantCloudSync = wantAll || section == .cloudSync || section == .general
+        let wantHostDetail = targetHostId != nil
+        let wantPlugins = wantAll || section == .plugins
+        let wantSandbox = wantAll || section == .sandbox
+        let wantRouting = wantAll || section == .routing
+        let wantVoice = wantAll || section == .voice
+        let wantHarnesses = wantAll || section == .providers || section == .routing
 
-        let sync = await OrbitCoreExecutor.shared.run(lane: .utility) {
-            core.cloudSyncStatus()
+        await withTaskGroup(of: Void.self) { group in
+            if wantSshHosts {
+                group.addTask { @MainActor in
+                    let hosts: [FfiSshHostItem] = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                        (try? desktop.listSshHosts()) ?? []
+                    }
+                    guard self.settingsRefreshGeneration == gen else { return }
+                    if self.sshHosts != hosts { self.sshHosts = hosts }
+                }
+            }
+            if wantCloudSync {
+                group.addTask { @MainActor in
+                    let sync: FfiCloudSyncStatus = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                        core.cloudSyncStatus()
+                    }
+                    guard self.settingsRefreshGeneration == gen else { return }
+                    if self.cloudSyncStatus != sync { self.cloudSyncStatus = sync }
+                }
+            }
+            if let hostId = targetHostId {
+                if wantHostDetail {
+                    group.addTask { @MainActor in
+                        await self.fleet.refreshHostDetail(hostId: hostId, core: core)
+                    }
+                }
+                if wantPlugins {
+                    group.addTask { @MainActor in
+                        let plugins: [FfiInstalledPlugin] = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                            (try? core.listPlugins(hostId: hostId)) ?? []
+                        }
+                        guard self.settingsRefreshGeneration == gen else { return }
+                        if self.installedPlugins != plugins { self.installedPlugins = plugins }
+                    }
+                }
+                if wantSandbox {
+                    group.addTask { @MainActor in
+                        let sandbox: FfiSandboxPolicy? = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                            (try? core.getSandboxConfig(hostId: hostId)) ?? nil
+                        }
+                        guard self.settingsRefreshGeneration == gen else { return }
+                        if self.activeSandboxPolicy != sandbox { self.activeSandboxPolicy = sandbox }
+                    }
+                }
+                if wantRouting {
+                    group.addTask { @MainActor in
+                        let routing: String = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                            (try? core.getTaskRoutingPolicyJson(hostId: hostId)) ?? ""
+                        }
+                        guard self.settingsRefreshGeneration == gen else { return }
+                        if self.taskRoutingPolicyJson != routing { self.taskRoutingPolicyJson = routing }
+                    }
+                }
+                if wantVoice {
+                    group.addTask { @MainActor in
+                        let voice: String = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                            (try? desktop.getVoiceConfigJson(hostId: hostId)) ?? ""
+                        }
+                        guard self.settingsRefreshGeneration == gen else { return }
+                        if self.voiceConfigJson != voice { self.voiceConfigJson = voice }
+                    }
+                }
+                if wantHarnesses {
+                    group.addTask { @MainActor in
+                        let harnesses: String = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                            (try? core.listCliHarnessesJson(hostId: hostId, includeAcp: true)) ?? ""
+                        }
+                        guard self.settingsRefreshGeneration == gen else { return }
+                        if self.cliHarnessesJson != harnesses { self.cliHarnessesJson = harnesses }
+                    }
+                }
+            }
         }
-        cloudSyncStatus = sync
-
-        guard let hostId = targetHostId else { return }
-        await fleet.refreshHostDetail(hostId: hostId, core: core)
-
-        let plugins = await OrbitCoreExecutor.shared.run(lane: .utility) {
-            (try? core.listPlugins(hostId: hostId)) ?? []
-        }
-        let sandbox = await OrbitCoreExecutor.shared.run(lane: .utility) {
-            (try? core.getSandboxConfig(hostId: hostId)) ?? nil
-        }
-        let routing = await OrbitCoreExecutor.shared.run(lane: .utility) {
-            (try? core.getTaskRoutingPolicyJson(hostId: hostId)) ?? ""
-        }
-        let voice = await OrbitCoreExecutor.shared.run(lane: .utility) {
-            (try? desktop.getVoiceConfigJson(hostId: hostId)) ?? ""
-        }
-        let harnesses = await OrbitCoreExecutor.shared.run(lane: .utility) {
-            (try? core.listCliHarnessesJson(hostId: hostId, includeAcp: true)) ?? ""
-        }
-
-        installedPlugins = plugins
-        activeSandboxPolicy = sandbox
-        taskRoutingPolicyJson = routing
-        voiceConfigJson = voice
-        cliHarnessesJson = harnesses
+        syncDerivedActiveState()
     }
 
     public func pairSshHost(alias: String, remotePort: UInt16? = nil) async {
@@ -215,7 +374,7 @@ extension OrbitMacAppStore {
         let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         do {
-            let count = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+            let count = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.applyRelayToFleet(rawRelayUrl: trimmed)
             }
             showToast("\(OrbitL10n.tr("Updated relay on")) \(count) \(OrbitL10n.tr("host(s)"))")
@@ -251,7 +410,7 @@ extension OrbitMacAppStore {
     public func setPluginEnabled(pluginId: String, enabled: Bool) async {
         guard let core = session?.core, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
         do {
-            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.setPluginEnabled(hostId: hostId, pluginId: pluginId, enabled: enabled)
             }
             installedPlugins = await OrbitCoreExecutor.shared.run(lane: .utility) {
@@ -262,10 +421,11 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func controlGoalRun(goalId: String, action: FfiGoalControlAction) async {
-        guard let core = session?.core, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+    public func controlGoalRun(hostId explicitHostId: String? = nil, goalId: String, action: FfiGoalControlAction) async {
+        guard let core = session?.core,
+              let hostId = explicitHostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
         do {
-            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.controlGoalRun(hostId: hostId, goalId: goalId, action: action)
             }
             await fleet.refreshHostDetail(hostId: hostId, core: core)
@@ -274,10 +434,11 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func toggleSchedulePaused(_ schedule: FfiScheduleSpec) async {
-        guard let core = session?.core, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+    public func toggleSchedulePaused(_ schedule: FfiScheduleSpec, hostId explicitHostId: String? = nil) async {
+        guard let core = session?.core,
+              let hostId = explicitHostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
         let shouldPause = schedule.status == .active
-        await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+        await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             if shouldPause {
                 core.pauseSchedule(hostId: hostId, scheduleId: schedule.scheduleId)
             } else {
@@ -287,9 +448,10 @@ extension OrbitMacAppStore {
         await fleet.refreshHostDetail(hostId: hostId, core: core)
     }
 
-    public func runScheduleOnce(_ schedule: FfiScheduleSpec) async {
-        guard let core = session?.core, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
-        await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+    public func runScheduleOnce(_ schedule: FfiScheduleSpec, hostId explicitHostId: String? = nil) async {
+        guard let core = session?.core,
+              let hostId = explicitHostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+        await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             core.runScheduleOnce(hostId: hostId, scheduleId: schedule.scheduleId)
         }
         showToast("\(OrbitL10n.tr("Triggered schedule")) \(schedule.name)")
@@ -297,7 +459,7 @@ extension OrbitMacAppStore {
 
     public func unarchiveAgent(agentId: String) async {
         guard let core = session?.core, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
-        await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+        await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             core.unarchiveAgent(hostId: hostId, agentId: agentId)
         }
         await refreshFleetAndActiveStage()
@@ -307,7 +469,7 @@ extension OrbitMacAppStore {
     public func saveTaskRoutingPolicyJson(_ json: String) async {
         guard let core = session?.core, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
         do {
-            let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+            let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.updateTaskRoutingPolicyJson(hostId: hostId, policyJson: json)
             }
             taskRoutingPolicyJson = updated
@@ -320,13 +482,302 @@ extension OrbitMacAppStore {
     public func saveVoiceConfigJson(_ json: String) async {
         guard let desktop = session?.desktop, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
         do {
-            let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+            let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.updateVoiceConfigJson(hostId: hostId, configJson: json)
             }
             voiceConfigJson = updated
             showToast(OrbitL10n.tr("Updated Voice configuration"))
         } catch {
             showToast(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Sidebar Preferences, Project Management & Conversation Actions (Tauri Parity)
+
+    /// Returns `true` if `fleet.sort` or `fleet.filter` changed during hydration.
+    @discardableResult
+    func hydrateSidebarUiPreferences(core: OrbitMobileCore) async -> Bool {
+        let genBefore = uiPreferencesMutationGeneration
+        let fetched: (prefs: FfiClientUiPreferences, rawJson: String) = await OrbitCoreExecutor.shared.run(lane: .utility) {
+            (core.uiPreferences(), core.uiPreferencesJson())
+        }
+        guard session != nil,
+              inFlightUiPreferenceWrites == 0,
+              uiPreferencesMutationGeneration == genBefore else {
+            return false
+        }
+        let prefs = fetched.prefs
+        var queryParamsChanged = false
+        if fleet.sort != prefs.sidebarSortMode {
+            fleet.sort = prefs.sidebarSortMode
+            queryParamsChanged = true
+        }
+        if fleet.filter != prefs.sidebarFilterMode {
+            fleet.filter = prefs.sidebarFilterMode
+            queryParamsChanged = true
+        }
+        let nextCollapsedProjects = Set(prefs.collapsedProjectIds)
+        if collapsedProjectIds != nextCollapsedProjects {
+            collapsedProjectIds = nextCollapsedProjects
+        }
+        let nextCollapsedWorkspaces = Set(prefs.collapsedWorkspaceIds)
+        if collapsedWorkspaceIds != nextCollapsedWorkspaces {
+            collapsedWorkspaceIds = nextCollapsedWorkspaces
+        }
+        applyExtendedUiPreferences(prefs, rawJson: fetched.rawJson)
+        applyComposerUiPreferences(prefs)
+        return queryParamsChanged
+    }
+
+    /// Serializes UI preference writes in strict FIFO order so rapid sort/filter/collapse toggles
+    /// can never execute out of order on a multi-slot executor queue or flicker via stale notifications.
+    func enqueueUiPreferencesWrite(
+        patch: FfiClientUiPreferencesPatch,
+        refreshSidebarAfter: Bool
+    ) {
+        guard let core = session?.core else { return }
+        uiPreferencesMutationGeneration &+= 1
+        let capturedSessionGen = sessionGeneration
+        if refreshSidebarAfter {
+            pendingSidebarRefreshAfterUiPrefsWrite = true
+        }
+        inFlightUiPreferenceWrites += 1
+        let previous = uiPreferencesWriteTailTask
+        let lane: OrbitCoreLane = refreshSidebarAfter ? .userInitiated : .utility
+        let next = Task { @MainActor [weak self] in
+            if let previous { await previous.value }
+            guard let self, !Task.isCancelled, self.sessionGeneration == capturedSessionGen else { return }
+            await OrbitCoreExecutor.shared.run(lane: lane) {
+                _ = try? core.updateUiPreferences(patch: patch)
+            }
+            guard !Task.isCancelled, self.sessionGeneration == capturedSessionGen else { return }
+            self.inFlightUiPreferenceWrites = max(0, self.inFlightUiPreferenceWrites - 1)
+            if self.inFlightUiPreferenceWrites == 0 {
+                self.uiPreferencesWriteTailTask = nil
+                if self.pendingSidebarRefreshAfterUiPrefsWrite,
+                   self.session != nil {
+                    self.pendingSidebarRefreshAfterUiPrefsWrite = false
+                    await self.fleet.refreshSidebar(core: core)
+                }
+            }
+        }
+        uiPreferencesWriteTailTask = next
+    }
+
+    public func setSidebarSort(_ sort: FfiSidebarProjectSort) {
+        guard fleet.sort != sort else { return }
+        fleet.sort = sort
+        enqueueUiPreferencesWrite(
+            patch: FfiClientUiPreferencesPatch(sidebarSortMode: sort),
+            refreshSidebarAfter: true
+        )
+    }
+
+    public func setSidebarFilter(_ filter: FfiSidebarThreadFilter) {
+        guard fleet.filter != filter else { return }
+        fleet.filter = filter
+        enqueueUiPreferencesWrite(
+            patch: FfiClientUiPreferencesPatch(sidebarFilterMode: filter),
+            refreshSidebarAfter: true
+        )
+    }
+
+    public func isProjectCollapsed(_ project: FfiSidebarProjectGroup) -> Bool {
+        if fleet.filter == .activeUnread {
+            return false
+        }
+        return collapsedProjectIds.contains(project.id)
+    }
+
+    public func toggleProjectCollapsed(_ projectId: String) {
+        let nextCollapsed: Bool
+        if collapsedProjectIds.contains(projectId) {
+            collapsedProjectIds.remove(projectId)
+            nextCollapsed = false
+        } else {
+            collapsedProjectIds.insert(projectId)
+            nextCollapsed = true
+        }
+        enqueueUiPreferencesWrite(
+            patch: FfiClientUiPreferencesPatch(collapsedProjectIds: [projectId: nextCollapsed]),
+            refreshSidebarAfter: false
+        )
+    }
+
+    public func setAllProjectsCollapsed(_ projectIds: [String], collapsed: Bool) {
+        guard !projectIds.isEmpty else { return }
+        var patchMap: [String: Bool] = [:]
+        var changed = false
+        for id in projectIds {
+            if collapsed {
+                if collapsedProjectIds.insert(id).inserted { changed = true }
+            } else {
+                if collapsedProjectIds.remove(id) != nil { changed = true }
+            }
+            patchMap[id] = collapsed
+        }
+        guard changed else { return }
+        enqueueUiPreferencesWrite(
+            patch: FfiClientUiPreferencesPatch(collapsedProjectIds: patchMap),
+            refreshSidebarAfter: false
+        )
+    }
+
+    public func toggleWorkspaceCollapsed(_ workspaceId: String) {
+        let nextCollapsed: Bool
+        if collapsedWorkspaceIds.contains(workspaceId) {
+            collapsedWorkspaceIds.remove(workspaceId)
+            nextCollapsed = false
+        } else {
+            collapsedWorkspaceIds.insert(workspaceId)
+            nextCollapsed = true
+        }
+        enqueueUiPreferencesWrite(
+            patch: FfiClientUiPreferencesPatch(collapsedWorkspaceIds: [workspaceId: nextCollapsed]),
+            refreshSidebarAfter: false
+        )
+    }
+
+    public func setProjectShowMore(_ projectId: String, expanded: Bool) {
+        if expanded {
+            if !expandedMoreProjectIds.contains(projectId) {
+                expandedMoreProjectIds.insert(projectId)
+            }
+        } else {
+            if expandedMoreProjectIds.contains(projectId) {
+                expandedMoreProjectIds.remove(projectId)
+            }
+        }
+    }
+
+    @discardableResult
+    public func addProjectDirectory(hostId: String, directory: String) async -> Bool {
+        guard !directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let core = session?.core else { return false }
+        // Preserve trailing spaces on valid POSIX paths (apps/AGENTS.md §3).
+        let name = OrbitPathLogic.basename(directory)
+        do {
+            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.upsertProject(
+                    projectId: nil,
+                    hostId: hostId,
+                    name: name.isEmpty ? directory : name,
+                    directories: [directory]
+                )
+            }
+            guard session != nil else { return false }
+            await fleet.refreshSidebar(core: core)
+            showToast("\(OrbitL10n.tr("Add Project")): \(name.isEmpty ? directory : name)")
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    public func removePinnedProject(projectId: String) async {
+        guard let core = session?.core else { return }
+        do {
+            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.removeProject(projectId: projectId)
+            }
+            guard session != nil else { return }
+            await fleet.refreshSidebar(core: core)
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func listRemoteDirectory(hostId: String, path: String?) async -> FfiDirectoryListing? {
+        guard let core = session?.core else { return nil }
+        return await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+            try? core.listDirectoryConfirmed(hostId: hostId, path: path)
+        }
+    }
+
+    public func archiveConversation(hostId: String, agentId: String) {
+        guard let core = session?.core else { return }
+        let targetScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+        let wasSelected = activeScope == targetScope
+        let nextSibling = wasSelected ? nextSiblingSessionAfterRemoving(hostId: hostId, agentId: agentId) : nil
+        let title = conversationTitle(hostId: hostId, agentId: agentId)
+        let draftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: agentId)
+        let savedDraftText = (composer.activeDraftKey == draftKey) ? composer.text : ""
+        let savedAttachments = attachmentsByDraftKey[draftKey] ?? []
+
+        recordPendingArchiveUndo(
+            OrbitMacPendingArchiveUndoRecord(
+                hostId: hostId,
+                agentId: agentId,
+                title: title,
+                draftKey: draftKey,
+                savedDraftText: savedDraftText,
+                savedAttachments: savedAttachments,
+                archivedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+            )
+        )
+
+        Task { @MainActor [weak self] in
+            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                core.archiveAgent(hostId: hostId, agentId: agentId)
+            }
+            guard let self, self.session != nil else { return }
+            self.stagePool.evict(targetScope)
+            self.attachmentsByDraftKey.removeValue(forKey: draftKey)
+            self.lastCheckedApprovalSeqByScope.removeValue(forKey: "\(hostId)::\(agentId)")
+            if wasSelected {
+                if let nextSibling {
+                    self.selectSession(hostId: nextSibling.hostId, agentId: nextSibling.agentId)
+                } else {
+                    self.startNewSessionDraft(hostId: hostId)
+                }
+            }
+            await self.fleet.refreshSidebar(core: core)
+            self.showToast(
+                OrbitL10n.fmt("Archived %@", title),
+                style: .info,
+                actionLabel: OrbitL10n.tr("Undo"),
+                actionKind: .undoArchive,
+                durationSeconds: 8.0
+            )
+        }
+    }
+
+    public func setConversationPinned(hostId: String, agentId: String, pinned: Bool) {
+        guard let core = session?.core else { return }
+        Task { @MainActor [weak self] in
+            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                core.setAgentPinned(hostId: hostId, agentId: agentId, pinned: pinned)
+            }
+            guard let self, self.session != nil else { return }
+            await self.fleet.refreshSidebar(core: core)
+        }
+    }
+
+    public func setConversationUnread(hostId: String, agentId: String, unread: Bool) {
+        guard let core = session?.core else { return }
+        Task { @MainActor [weak self] in
+            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                if unread {
+                    core.markAgentUnread(hostId: hostId, agentId: agentId)
+                } else {
+                    core.markAgentRead(hostId: hostId, agentId: agentId)
+                }
+            }
+            guard let self, self.session != nil else { return }
+            await self.fleet.refreshSidebar(core: core)
+        }
+    }
+
+    public func reconnectHost(hostId: String) {
+        guard let core = session?.core else { return }
+        Task { @MainActor [weak self] in
+            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                core.connectHost(hostId: hostId)
+            }
+            guard let self, self.session != nil else { return }
+            await self.fleet.refreshOverview(core: core)
+            await self.fleet.refreshSidebar(core: core)
         }
     }
 }

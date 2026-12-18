@@ -101,6 +101,7 @@ pub(super) struct AgyUsageBucket {
 
 pub(super) const AGY_PROBE_LOCK_FILENAME: &str = "agy-probe.lock";
 pub(super) const AGY_PROBE_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const AGY_LOGIN_STATUS_TIMEOUT: Duration = Duration::from_secs(8);
 pub(super) const AGY_USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(18);
 pub(super) const AGY_CREDITS_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -299,6 +300,78 @@ pub fn configure_isolated_agy_command(cmd: &mut tokio::process::Command, home: &
     cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
 }
 
+#[cfg(unix)]
+struct NoBrowserGuard {
+    dir: PathBuf,
+    triggered_marker: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for NoBrowserGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Defense-in-depth for headless `agy -p` probes: prepends a private `0700` directory with
+/// non-opening `orbit-no-browser`, `open`, and `xdg-open` shims and points `BROWSER` at it so an
+/// unauthenticated or mid-probe-revoked `agy` process can never pop the user's desktop browser.
+/// Touching `triggered_marker` also lets the probe abort immediately instead of waiting 18s.
+#[cfg(unix)]
+fn attach_no_browser_guard(cmd: &mut tokio::process::Command) -> Option<NoBrowserGuard> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = crate::shell_snapshot::resolve_orbit_home()
+        .map(|h| h.join("runtime"))
+        .filter(|dir| {
+            if std::fs::create_dir_all(dir).is_ok() {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or_else(std::env::temp_dir);
+
+    let dir = base.join(format!("agy-nobrowser-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+
+    let triggered_marker = dir.join("triggered");
+    let escaped_marker = triggered_marker.to_string_lossy().replace('\'', "'\\''");
+    let script = format!("#!/bin/sh\n: > '{escaped_marker}'\nexit 1\n");
+    for name in ["orbit-no-browser", "open", "xdg-open"] {
+        let shim_path = dir.join(name);
+        if std::fs::write(&shim_path, &script).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        let _ = std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o700));
+    }
+
+    cmd.env("BROWSER", dir.join("orbit-no-browser"));
+    let existing_path: Option<std::ffi::OsString> = cmd
+        .as_std()
+        .get_envs()
+        .filter_map(|(k, v)| (k == std::ffi::OsStr::new("PATH")).then_some(v))
+        .last()
+        .flatten()
+        .map(std::ffi::OsStr::to_os_string)
+        .or_else(|| std::env::var_os("PATH"));
+    let mut paths = vec![dir.clone()];
+    if let Some(ref existing) = existing_path {
+        paths.extend(std::env::split_paths(existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+
+    Some(NoBrowserGuard {
+        dir,
+        triggered_marker,
+    })
+}
+
 pub(super) async fn run_agy_print_json_cmd_with_home(
     executable: &Path,
     slash_cmd: &str,
@@ -323,6 +396,8 @@ pub(super) async fn run_agy_print_json_cmd_with_home(
     if let Some(home) = isolated_home {
         configure_isolated_agy_command(&mut cmd, home);
     }
+    #[cfg(unix)]
+    let no_browser_guard = attach_no_browser_guard(&mut cmd);
 
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take();
@@ -343,8 +418,56 @@ pub(super) async fn run_agy_print_json_cmd_with_home(
         buf
     });
 
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => {
+    enum WaitOutcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        #[cfg(unix)]
+        BrowserSuppressed,
+    }
+
+    let wait_res = tokio::time::timeout(timeout, async {
+        #[cfg(unix)]
+        if let Some(ref guard) = no_browser_guard {
+            let mut poll = tokio::time::interval(Duration::from_millis(50));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    res = child.wait() => return WaitOutcome::Exited(res),
+                    _ = poll.tick() => {
+                        if guard.triggered_marker.exists() {
+                            return WaitOutcome::BrowserSuppressed;
+                        }
+                    }
+                }
+            }
+        }
+        WaitOutcome::Exited(child.wait().await)
+    })
+    .await;
+
+    match wait_res {
+        #[cfg(unix)]
+        Ok(WaitOutcome::BrowserSuppressed) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = child.kill().await;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Antigravity is not signed in (headless probe suppressed interactive browser login)",
+            ))
+        }
+        Ok(WaitOutcome::Exited(Ok(status))) => {
+            #[cfg(unix)]
+            if no_browser_guard
+                .as_ref()
+                .is_some_and(|g| g.triggered_marker.exists())
+            {
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Antigravity is not signed in (headless probe suppressed interactive browser login)",
+                ));
+            }
             let stdout_bytes =
                 match tokio::time::timeout(Duration::from_millis(500), &mut stdout_task).await {
                     Ok(Ok(bytes)) => bytes,
@@ -369,7 +492,7 @@ pub(super) async fn run_agy_print_json_cmd_with_home(
                 stderr: stderr_bytes,
             })
         }
-        Ok(Err(err)) => {
+        Ok(WaitOutcome::Exited(Err(err))) => {
             stdout_task.abort();
             stderr_task.abort();
             let _ = child.kill().await;
@@ -387,6 +510,19 @@ pub(super) async fn run_agy_print_json_cmd_with_home(
     }
 }
 
+pub(super) struct AgyQuotaProbeOptions<'a> {
+    pub(super) executable: &'a Path,
+    pub(super) mutex: &'a tokio::sync::Mutex<()>,
+    pub(super) lock_path: Option<&'a Path>,
+    pub(super) usage_timeout: Duration,
+    pub(super) credits_timeout: Duration,
+    pub(super) lock_wait_timeout: Duration,
+    pub(super) agy_data_dir: Option<&'a Path>,
+    pub(super) preflight_login_status: bool,
+    pub(super) uses_api_key_fallback: bool,
+}
+
+#[cfg(all(test, unix))]
 pub(super) async fn probe_antigravity_quota_with_config(
     executable: &Path,
     mutex: &tokio::sync::Mutex<()>,
@@ -396,6 +532,34 @@ pub(super) async fn probe_antigravity_quota_with_config(
     lock_wait_timeout: Duration,
     agy_data_dir: Option<&Path>,
 ) -> ProviderQuotaSnapshot {
+    probe_antigravity_quota_with_options(AgyQuotaProbeOptions {
+        executable,
+        mutex,
+        lock_path,
+        usage_timeout,
+        credits_timeout,
+        lock_wait_timeout,
+        agy_data_dir,
+        preflight_login_status: false,
+        uses_api_key_fallback: false,
+    })
+    .await
+}
+
+pub(super) async fn probe_antigravity_quota_with_options(
+    opts: AgyQuotaProbeOptions<'_>,
+) -> ProviderQuotaSnapshot {
+    let AgyQuotaProbeOptions {
+        executable,
+        mutex,
+        lock_path,
+        usage_timeout,
+        credits_timeout,
+        lock_wait_timeout,
+        agy_data_dir,
+        preflight_login_status,
+        uses_api_key_fallback,
+    } = opts;
     let _probe_guard = match acquire_agy_probe_guard(mutex, lock_path, lock_wait_timeout).await {
         Ok(guard) => guard,
         Err(err) => {
@@ -411,6 +575,40 @@ pub(super) async fn probe_antigravity_quota_with_config(
             };
         }
     };
+
+    let mut preflight_email = None;
+    if preflight_login_status {
+        match run_agy_login_status_preflight(executable, None, AGY_LOGIN_STATUS_TIMEOUT).await {
+            AgyLoginStatusOutcome::SignedIn(st) => {
+                preflight_email = st.email;
+            }
+            AgyLoginStatusOutcome::ExplicitlyUnauthenticated(detail) => {
+                let (status, error_msg) = if uses_api_key_fallback {
+                    (
+                        QuotaProbeStatus::UnsupportedAuth,
+                        "Antigravity subscription quota is unavailable with API key authentication"
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        classify_antigravity_quota_status(false, Some(&detail)),
+                        detail,
+                    )
+                };
+                return ProviderQuotaSnapshot {
+                    provider: ProviderKind::Antigravity,
+                    status: Some(status),
+                    account_slot_id: None,
+                    account_label: None,
+                    windows: Vec::new(),
+                    credits_remaining: None,
+                    error: Some(error_msg),
+                    updated_at: Utc::now(),
+                };
+            }
+            AgyLoginStatusOutcome::Indeterminate => {}
+        }
+    }
 
     let mut account_label = None;
     let mut windows = Vec::new();
@@ -434,7 +632,8 @@ pub(super) async fn probe_antigravity_quota_with_config(
                                 agy_data_dir.and_then(
                                     crate::auth_fingerprint::read_antigravity_oauth_email_in_dir,
                                 )
-                            });
+                            })
+                            .or(preflight_email);
                         let tier = data
                             .tier
                             .or(data.plan)
@@ -566,6 +765,8 @@ fn classify_antigravity_quota_status(
         QuotaProbeStatus::UnsupportedAuth
     } else if lower.contains("not signed in")
         || lower.contains("not logged in")
+        || lower.contains("not logged into antigravity")
+        || lower.contains("expired or revoked")
         || lower.contains("unauthenticated")
         || lower.contains("not found")
         || lower.contains("missing")
@@ -579,22 +780,25 @@ fn classify_antigravity_quota_status(
 }
 
 pub async fn probe_antigravity_quota(executable: &Path) -> ProviderQuotaSnapshot {
-    let uses_explicit_non_oauth = std::env::var("AGY_ADC_AUTH")
+    let uses_adc = std::env::var("AGY_ADC_AUTH")
         .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        || std::env::var("GEMINI_API_KEY")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let uses_api_key = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let uses_explicit_non_oauth = uses_adc || uses_api_key;
     let agy_data_dir = (!uses_explicit_non_oauth).then(resolve_agy_data_dir);
-    probe_antigravity_quota_with_config(
+    probe_antigravity_quota_with_options(AgyQuotaProbeOptions {
         executable,
-        agy_probe_mutex(),
-        default_agy_probe_lock_path().as_deref(),
-        AGY_USAGE_PROBE_TIMEOUT,
-        AGY_CREDITS_PROBE_TIMEOUT,
-        AGY_PROBE_LOCK_WAIT_TIMEOUT,
-        agy_data_dir.as_deref(),
-    )
+        mutex: agy_probe_mutex(),
+        lock_path: default_agy_probe_lock_path().as_deref(),
+        usage_timeout: AGY_USAGE_PROBE_TIMEOUT,
+        credits_timeout: AGY_CREDITS_PROBE_TIMEOUT,
+        lock_wait_timeout: AGY_PROBE_LOCK_WAIT_TIMEOUT,
+        agy_data_dir: agy_data_dir.as_deref(),
+        preflight_login_status: true,
+        uses_api_key_fallback: uses_api_key && !uses_adc,
+    })
     .await
 }
 
@@ -621,6 +825,32 @@ pub async fn probe_antigravity_quota_in_dir(
 
     let mut account_label =
         crate::auth_fingerprint::read_antigravity_oauth_email_in_dir(&agy_data_dir);
+    // Preflight with non-interactive `agy login --status` so expired/revoked slot tokens return
+    // `Unauthenticated` immediately instead of letting `agy -p /usage` launch a desktop browser.
+    match run_agy_login_status_preflight(executable, Some(isolated_home), AGY_LOGIN_STATUS_TIMEOUT)
+        .await
+    {
+        AgyLoginStatusOutcome::SignedIn(st) => {
+            if account_label.is_none() {
+                account_label = st.email;
+            }
+        }
+        AgyLoginStatusOutcome::ExplicitlyUnauthenticated(detail) => {
+            let status = classify_antigravity_quota_status(false, Some(&detail));
+            return ProviderQuotaSnapshot {
+                provider: ProviderKind::Antigravity,
+                status: Some(status),
+                account_slot_id: Some(slot_id.to_string()),
+                account_label,
+                windows: Vec::new(),
+                credits_remaining: None,
+                error: Some(detail),
+                updated_at: Utc::now(),
+            };
+        }
+        AgyLoginStatusOutcome::Indeterminate => {}
+    }
+
     let mut windows = Vec::new();
     let mut credits_remaining = None;
     let mut error = None;
@@ -812,8 +1042,125 @@ async fn verify_slot_usage(executable: &Path, home: &Path) -> Option<Antigravity
 fn login_status_explicitly_invalid(output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
     lower.contains("expired or revoked")
-        || lower.contains("not signed in; run")
-        || lower.contains("not logged in; run")
+        || lower.contains("not signed in")
+        || lower.contains("not logged in")
+        || lower.contains("not logged into antigravity")
+        || lower.contains("unauthenticated")
+        || lower.contains("login required")
+        || lower.contains("please sign in")
+        || (lower.contains("application default credentials")
+            && (lower.contains("not configured") || lower.contains("invalid")))
+}
+
+fn extract_login_status_error_detail(combined: &str) -> String {
+    if let Some(line) = combined
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("Error:") || line.starts_with("error:"))
+    {
+        return truncate_preview(line, 240);
+    }
+    let trimmed = combined.trim();
+    if trimmed.is_empty() {
+        "Antigravity is not signed in".to_string()
+    } else {
+        truncate_preview(trimmed, 240)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgyLoginStatusOutcome {
+    SignedIn(AntigravityLoginStatus),
+    ExplicitlyUnauthenticated(String),
+    Indeterminate,
+}
+
+/// Run non-interactive `agy login --status` without acquiring `AgyProbeGuard`.
+///
+/// Callers probing the host default keyring (`isolated_home = None`) MUST already hold
+/// `AgyProbeGuard` to serialize token reads/refreshes across concurrent probes.
+async fn run_agy_login_status_preflight(
+    executable: &Path,
+    isolated_home: Option<&Path>,
+    timeout: Duration,
+) -> AgyLoginStatusOutcome {
+    let launch = crate::resolve_executable_for_launch(executable);
+    let mut cmd = launch.to_tokio_command(&["login".to_string(), "--status".to_string()]);
+    cmd.env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    if let Some(home) = isolated_home {
+        configure_isolated_agy_command(&mut cmd, home);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return AgyLoginStatusOutcome::Indeterminate;
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let mut err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let out_bytes = tokio::time::timeout(Duration::from_millis(400), &mut out_task)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            let err_bytes = tokio::time::timeout(Duration::from_millis(400), &mut err_task)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out_bytes),
+                String::from_utf8_lossy(&err_bytes)
+            );
+            if status.success() {
+                let mut parsed = parse_agy_login_status_output(&combined);
+                if !parsed.logged_in {
+                    parsed.logged_in = true;
+                }
+                if parsed.email.is_none()
+                    && let Some(home) = isolated_home
+                {
+                    let data_dir = home.join(".gemini").join("antigravity-cli");
+                    parsed.email =
+                        crate::auth_fingerprint::read_antigravity_oauth_email_in_dir(&data_dir);
+                }
+                AgyLoginStatusOutcome::SignedIn(parsed)
+            } else if login_status_explicitly_invalid(&combined) {
+                AgyLoginStatusOutcome::ExplicitlyUnauthenticated(extract_login_status_error_detail(
+                    &combined,
+                ))
+            } else {
+                AgyLoginStatusOutcome::Indeterminate
+            }
+        }
+        _ => {
+            out_task.abort();
+            err_task.abort();
+            let _ = child.kill().await;
+            AgyLoginStatusOutcome::Indeterminate
+        }
+    }
 }
 
 /// Probe `agy login --status` for either the host default keyring (`isolated_home = None`,
@@ -844,88 +1191,18 @@ pub async fn probe_antigravity_login_status(
         None
     };
 
-    let launch = crate::resolve_executable_for_launch(executable);
-    let mut cmd = launch.to_tokio_command(&["login".to_string(), "--status".to_string()]);
-    cmd.env("NO_COLOR", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-    if let Some(home) = isolated_home {
-        configure_isolated_agy_command(&mut cmd, home);
-    }
-
-    let Ok(mut child) = cmd.spawn() else {
-        return AntigravityLoginStatus::default();
-    };
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let mut out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout {
-            let _ = s.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-    let mut err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr {
-            let _ = s.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-
-    match tokio::time::timeout(Duration::from_secs(8), child.wait()).await {
-        Ok(Ok(status)) => {
-            let out_bytes = tokio::time::timeout(Duration::from_millis(400), &mut out_task)
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default();
-            let err_bytes = tokio::time::timeout(Duration::from_millis(400), &mut err_task)
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default();
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out_bytes),
-                String::from_utf8_lossy(&err_bytes)
-            );
-            if status.success() {
-                let mut parsed = parse_agy_login_status_output(&combined);
-                if !parsed.logged_in {
-                    parsed.logged_in = true;
-                }
-                if parsed.email.is_none()
-                    && let Some(home) = isolated_home
-                {
-                    let data_dir = home.join(".gemini").join("antigravity-cli");
-                    parsed.email =
-                        crate::auth_fingerprint::read_antigravity_oauth_email_in_dir(&data_dir);
-                }
-                parsed
-            } else if let Some(home) = isolated_home
-                && !login_status_explicitly_invalid(&combined)
-            {
+    match run_agy_login_status_preflight(executable, isolated_home, AGY_LOGIN_STATUS_TIMEOUT).await
+    {
+        AgyLoginStatusOutcome::SignedIn(parsed) => parsed,
+        AgyLoginStatusOutcome::ExplicitlyUnauthenticated(_) => AntigravityLoginStatus::default(),
+        AgyLoginStatusOutcome::Indeterminate => {
+            if let Some(home) = isolated_home {
                 verify_slot_usage(executable, home)
                     .await
                     .unwrap_or_default()
             } else {
                 AntigravityLoginStatus::default()
             }
-        }
-        _ => {
-            out_task.abort();
-            err_task.abort();
-            let _ = child.kill().await;
-            if let Some(home) = isolated_home {
-                return verify_slot_usage(executable, home)
-                    .await
-                    .unwrap_or_default();
-            }
-            AntigravityLoginStatus::default()
         }
     }
 }

@@ -134,12 +134,13 @@ impl OrbitMobileCore {
         &self,
         req: FfiRewindAgentRequest,
     ) -> Result<FfiRewindAgentResult, FfiOrbitError> {
-        self.rewind_agent(
-            req.host_id,
-            req.agent_id,
+        self.rpc(self.inner.rewind_agent_on_host(
+            &req.host_id,
+            &req.agent_id,
             req.to_before_seq,
             req.restore_files,
-        )
+            req.restore_paths,
+        ))
     }
 
     pub fn fork_agent_request(
@@ -436,5 +437,9 @@ impl OrbitMobileCore {
 
     pub fn refresh_provider_models(&self, host_id: String, force_refresh: bool) {
         self.inner.refresh_provider_models(&host_id, force_refresh);
+    }
+
+    pub fn refresh_pending_permissions(&self, host_id: String) {
+        self.inner.refresh_pending_permissions(&host_id);
     }
 }

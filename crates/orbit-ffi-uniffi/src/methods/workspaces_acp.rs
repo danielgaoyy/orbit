@@ -265,6 +265,17 @@ impl OrbitMobileCore {
             .update_workspace_board(&host_id, &workspace_id, content, section, updated_by);
     }
 
+    pub fn reset_workspace_board(
+        &self,
+        host_id: String,
+        workspace_id: String,
+        new_goal: Option<String>,
+        keep_notes: Option<String>,
+    ) {
+        self.inner
+            .reset_workspace_board(&host_id, &workspace_id, new_goal, keep_notes);
+    }
+
     pub fn fetch_workspace_events(
         &self,
         host_id: String,

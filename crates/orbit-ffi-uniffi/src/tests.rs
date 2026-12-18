@@ -488,3 +488,64 @@ fn subscribe_and_subscribe_throttled_replace_previous_listener_without_leaking()
     assert_eq!(first_hits.load(Ordering::SeqCst), 0);
     assert!(second_hits.load(Ordering::SeqCst) >= 1);
 }
+
+#[test]
+fn rewind_agent_request_forwards_restore_paths_and_runs_reentrant_safe() {
+    let core = OrbitMobileCore::open_in_memory().expect("open in-memory");
+
+    // Optimistic agent rejects rewind before RPC dispatch even when restore_paths is set.
+    let opt_err = core
+        .rewind_agent_request(FfiRewindAgentRequest {
+            host_id: "host_1".into(),
+            agent_id: "opt_pending".into(),
+            to_before_seq: 3,
+            restore_files: true,
+            restore_paths: Some(vec!["src/main.rs".into(), "Cargo.toml".into()]),
+        })
+        .expect_err("optimistic agent rewind must fail");
+    let FfiOrbitError::Core { detail } = opt_err;
+    assert!(detail.contains("initializing"));
+
+    // Calling from inside an active Tokio runtime via `self.rpc(rewind_agent_on_host(...))`
+    // must not panic and must return a clean host error.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    rt.block_on(async {
+        let res = core.rewind_agent_request(FfiRewindAgentRequest {
+            host_id: "missing_host".into(),
+            agent_id: "ag_1".into(),
+            to_before_seq: 2,
+            restore_files: true,
+            restore_paths: Some(vec!["src/lib.rs".into()]),
+        });
+        assert!(res.is_err());
+    });
+}
+
+#[test]
+fn refresh_pending_permissions_and_reset_workspace_board_dispatch_cleanly() {
+    let core = OrbitMobileCore::open_in_memory().expect("open in-memory");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("keypair");
+    let offer = orbit_crypto::PairingOffer {
+        host_id: "host_ops".into(),
+        hostname: "orbit-dev".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "secret".into(),
+    };
+    core.pair_host(offer.to_qr_uri().expect("uri"))
+        .expect("pair host");
+
+    core.refresh_pending_permissions("host_ops".into());
+    core.reset_workspace_board(
+        "host_ops".into(),
+        "ws_1".into(),
+        Some("Ship full macOS parity".into()),
+        Some("Keep regression checklist".into()),
+    );
+    core.reset_workspace_board("host_ops".into(), "ws_1".into(), None, None);
+}

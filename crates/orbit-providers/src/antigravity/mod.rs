@@ -47,6 +47,11 @@ pub use probes::{
 use actor::run_agy_actor;
 use actor::run_agy_actor_with_readiness;
 use maintenance::*;
+#[cfg(all(test, unix))]
+use probes::{
+    AgyQuotaProbeOptions, probe_antigravity_models_with_config,
+    probe_antigravity_quota_with_config, probe_antigravity_quota_with_options,
+};
 #[cfg(test)]
 use probes::{acquire_agy_probe_file_lock, resolve_agy_wire_model_id};
 use probes::{
@@ -55,8 +60,6 @@ use probes::{
     resolve_agy_wire_model_id_with_default, strip_trailing_effort_suffix, sync_agy_config_options,
     truncate_preview,
 };
-#[cfg(all(test, unix))]
-use probes::{probe_antigravity_models_with_config, probe_antigravity_quota_with_config};
 use subagents::*;
 use transcript::*;
 

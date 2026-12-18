@@ -1,4 +1,5 @@
 import AppKit
+import os
 import SwiftUI
 
 // MARK: - Raycast Agents + Apple HIG Native macOS Chrome Primitives
@@ -107,17 +108,83 @@ struct OrbitMacSurfaceCard<Content: View>: View {
     }
 }
 
-/// Converts `OrbitPalette` colors cleanly to `NSColor` for AppKit CoreText / CALayer surfaces.
-extension NSColor {
-    static func orbitHex(_ hex: String, alpha: CGFloat = 1.0) -> NSColor {
-        guard let parsed = OrbitTimeLogic.parseHexColor(hex) else {
-            return .labelColor
+/// Converts `OrbitPalette` colors cleanly to `NSColor` for AppKit CoreText / CALayer surfaces,
+/// backed by a bounded thread-safe cache so syntax-highlighted tokens hit in O(1) with zero parsing.
+private enum OrbitHexColorCache {
+    private static let lock = OSAllocatedUnfairLock<[String: NSColor]>(initialState: [:])
+
+    static func baseColor(for hex: String) -> NSColor? {
+        if let cached = lock.withLock({ $0[hex] }) {
+            return cached
         }
-        return NSColor(
+        guard let parsed = OrbitTimeLogic.parseHexColor(hex) else {
+            return nil
+        }
+        let color = NSColor(
             srgbRed: CGFloat(parsed.red),
             green: CGFloat(parsed.green),
             blue: CGFloat(parsed.blue),
-            alpha: alpha * CGFloat(parsed.alpha)
+            alpha: CGFloat(parsed.alpha)
         )
+        lock.withLock { dict in
+            if dict.count >= 256 {
+                dict.removeAll(keepingCapacity: true)
+            }
+            dict[hex] = color
+        }
+        return color
+    }
+}
+
+extension NSColor {
+    static func orbitHex(_ hex: String, alpha: CGFloat = 1.0) -> NSColor {
+        guard let base = OrbitHexColorCache.baseColor(for: hex) else {
+            return .labelColor
+        }
+        if abs(alpha - 1.0) < 0.001 {
+            return base
+        }
+        return base.withAlphaComponent(base.alphaComponent * alpha)
+    }
+}
+
+/// Groups adjacent macOS 26+ Liquid Glass floating cards (e.g., pending approval cards + Composer bar)
+/// inside a single `GlassEffectContainer` compositing pass for unified refraction and higher 120Hz FPS.
+struct OrbitLiquidGlassGroup<Content: View>: View {
+    var spacing: CGFloat = 10
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+    }
+}
+
+extension View {
+    /// Applies native macOS 26+ Liquid Glass (`glassEffect`) for floating surfaces such as the
+    /// Composer, autocomplete popover, and floating approval cards, with a clean `.regularMaterial`
+    /// fallback on macOS 14–15 whose shadow is attached strictly to the backing shape layer
+    /// (analytic CoreAnimation shadow — zero offscreen GPU alpha-mask pass over child text/controls).
+    @ViewBuilder
+    func orbitLiquidGlassSurface(cornerRadius: CGFloat = 20, interactive: Bool = false) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if #available(macOS 26.0, *) {
+            self.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+        } else {
+            self
+                .background(
+                    shape
+                        .fill(.regularMaterial)
+                        .shadow(color: Color.black.opacity(0.16), radius: 14, x: 0, y: 6)
+                )
+                .overlay(
+                    shape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.5)
+                )
+        }
     }
 }

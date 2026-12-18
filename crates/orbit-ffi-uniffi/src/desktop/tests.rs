@@ -350,3 +350,423 @@ fn open_term_relay_enforces_handshake_unlinks_socket_and_closes_cleanly() {
     let _ = good.flush();
     bridge.close_term_relay(session.relay_id);
 }
+
+#[test]
+fn ssh_daemon_upgrade_result_unpacks_version_summary_pair_uri_and_redacts_debug() {
+    use crate::desktop::host_ops::format_ssh_daemon_upgrade_result;
+
+    let res = format_ssh_daemon_upgrade_result(
+        "  orbit 0.9.4  ".into(),
+        Some("  orbit://pair/super-secret-token  ".into()),
+    );
+    assert_eq!(res.summary, "Upgraded to orbit 0.9.4");
+    assert_eq!(res.upgraded_version.as_deref(), Some("orbit 0.9.4"));
+    assert_eq!(
+        res.pair_uri.as_deref(),
+        Some("orbit://pair/super-secret-token")
+    );
+    let dbg = format!("{res:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("super-secret-token"));
+
+    let fallback = format_ssh_daemon_upgrade_result("orbit upgraded".into(), Some("   ".into()));
+    assert_eq!(fallback.summary, "Upgraded remote daemon");
+    assert_eq!(fallback.upgraded_version, None);
+    assert_eq!(fallback.pair_uri, None);
+}
+
+#[test]
+fn terminal_by_id_resize_and_auto_attach_retry_guards() {
+    use crate::desktop::terminal::should_attempt_initial_terminal_attach;
+
+    assert!(should_attempt_initial_terminal_attach(
+        "terminal not attached"
+    ));
+    assert!(!should_attempt_initial_terminal_attach(
+        "terminal attachment changed"
+    ));
+    assert!(!should_attempt_initial_terminal_attach("host not found"));
+    assert!(!should_attempt_initial_terminal_attach(""));
+
+    let core = OrbitMobileCore::open_in_memory().expect("in-memory");
+    let bridge = core.desktop_bridge();
+
+    assert!(
+        bridge
+            .resize_terminal_by_id("".into(), "term-1".into(), 80, 24)
+            .is_err()
+    );
+    assert!(
+        bridge
+            .resize_terminal_by_id("host-a".into(), "   ".into(), 80, 24)
+            .is_err()
+    );
+    assert!(
+        bridge
+            .resize_terminal_by_id("host-a".into(), "term-1".into(), 0, u16::MAX)
+            .is_ok()
+    );
+
+    assert!(
+        bridge
+            .write_terminal_input_by_id_bytes("".into(), "term-1".into(), b"ls\n".to_vec())
+            .is_err()
+    );
+    assert!(
+        bridge
+            .write_terminal_input_by_id_bytes("host-a".into(), "term-1".into(), Vec::new())
+            .is_ok()
+    );
+    // Unknown terminal on missing host fails immediately without waiting for the 2s retry loop.
+    let started = Instant::now();
+    assert!(
+        bridge
+            .write_terminal_input_by_id_bytes("host-a".into(), "term-unknown".into(), b"hi".into())
+            .is_err()
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn create_session_with_profile_preserves_profile_id_on_optimistic_agent() {
+    use crate::{FfiCreateSessionRequest, FfiProviderKind, FfiSessionMode};
+
+    let core = OrbitMobileCore::open_in_memory().expect("in-memory");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("keypair");
+    let offer = orbit_crypto::PairingOffer {
+        host_id: "host_prof".into(),
+        hostname: "orbit-mac".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "secret".into(),
+    };
+    core.pair_host(offer.to_qr_uri().expect("uri"))
+        .expect("pair host");
+
+    let bridge = core.desktop_bridge();
+    let req = FfiCreateSessionRequest {
+        host_id: "host_prof".into(),
+        cwd: "/tmp/repo".into(),
+        extra_dirs: Vec::new(),
+        provider: FfiProviderKind::ClaudeCode,
+        acp_agent_id: None,
+        model: Some("claude-opus-5-5".into()),
+        effort: None,
+        fast_mode: Some(true),
+        mode: FfiSessionMode::Default,
+        initial_prompt: "Test profile session".into(),
+        initial_display_prompt: None,
+        initial_badges: Vec::new(),
+        worktree_branch: None,
+        workspace_id: None,
+        handle: None,
+        auto_cluster: None,
+        account_slot_id: None,
+    };
+
+    let opt_id = bridge.create_session_with_profile(req.clone(), Some("  prof_reviewer  ".into()));
+    let detail = core.inner.host_detail("host_prof").expect("host_detail");
+    let created = detail
+        .agents
+        .iter()
+        .find(|a| a.agent_id == opt_id)
+        .expect("optimistic agent exists");
+    assert_eq!(created.profile_id.as_deref(), Some("prof_reviewer"));
+
+    let blank_opt_id = bridge.create_session_with_profile(req, Some("   ".into()));
+    let detail2 = core.inner.host_detail("host_prof").expect("host_detail");
+    let created2 = detail2
+        .agents
+        .iter()
+        .find(|a| a.agent_id == blank_opt_id)
+        .expect("second optimistic agent exists");
+    assert_eq!(created2.profile_id, None);
+}
+
+#[test]
+fn desktop_multi_thread_btw_json_parsing_and_for_key_methods() {
+    use crate::desktop::session_ops::parse_desktop_ask_side_question_request;
+    use crate::{FfiSideQuestionEvent, SideQuestionListener};
+
+    struct NoopListener;
+    impl SideQuestionListener for NoopListener {
+        fn on_side_question_event(&self, _event: FfiSideQuestionEvent) {}
+    }
+
+    let rich_json = serde_json::json!({
+        "host_id": "  host_1 ",
+        "agent_id": "ag_1",
+        "cwd": "/repo",
+        "provider": "claude_code",
+        "question": "Explain this diff",
+        "thread_key": "  thread_alpha  ",
+        "attachments": [{
+            "path": "/tmp/shot.png",
+            "display_name": "shot.png",
+            "mime_type": "image/png"
+        }],
+        "quotes": [{
+            "label": "src/lib.rs:10",
+            "content": "fn main() {}",
+            "path": "src/lib.rs",
+            "start_line": 10,
+            "end_line": 12
+        }],
+        "force_fresh_fork": true,
+        "entry_id": "ent_1"
+    })
+    .to_string();
+
+    let parsed = parse_desktop_ask_side_question_request(&rich_json).expect("parse rich btw");
+    assert_eq!(parsed.host_id, "host_1");
+    assert_eq!(parsed.thread_key.as_deref(), Some("thread_alpha"));
+    assert_eq!(parsed.attachments.len(), 1);
+    assert_eq!(parsed.attachments[0].path, "/tmp/shot.png");
+    assert_eq!(parsed.quotes.len(), 1);
+    assert_eq!(parsed.quotes[0].label, "src/lib.rs:10");
+    assert!(parsed.force_fresh_fork);
+    assert_eq!(parsed.context_summary, "");
+
+    // Explicit null values for optional/defaulted fields must deserialize cleanly.
+    let null_fields_json = serde_json::json!({
+        "host_id": "host_1",
+        "cwd": "/repo",
+        "provider": "codex",
+        "question": "Quick check?",
+        "context_summary": null,
+        "attachments": null,
+        "quotes": null,
+        "force_fresh_fork": null,
+        "thread_key": null
+    })
+    .to_string();
+    let parsed_nulls =
+        parse_desktop_ask_side_question_request(&null_fields_json).expect("parse nulls");
+    assert_eq!(parsed_nulls.context_summary, "");
+    assert!(parsed_nulls.attachments.is_empty());
+    assert!(parsed_nulls.quotes.is_empty());
+    assert!(!parsed_nulls.force_fresh_fork);
+    assert_eq!(parsed_nulls.thread_key, None);
+
+    // Blank host_id and invalid JSON fail closed.
+    let blank_host_json = serde_json::json!({
+        "host_id": "   ",
+        "cwd": "/repo",
+        "provider": "codex",
+        "question": "Hi"
+    })
+    .to_string();
+    assert!(parse_desktop_ask_side_question_request(&blank_host_json).is_err());
+
+    let core = OrbitMobileCore::open_in_memory().expect("in-memory");
+    let bridge = core.desktop_bridge();
+    assert!(
+        bridge
+            .ask_side_question_json("{bad".into(), Arc::new(NoopListener))
+            .is_err()
+    );
+    assert!(
+        bridge
+            .ask_side_question_json(rich_json, Arc::new(NoopListener))
+            .is_err()
+    );
+    assert!(
+        bridge
+            .get_side_question_thread_for_key_json(" ".into(), None, "/repo".into(), None)
+            .is_err()
+    );
+    assert_eq!(
+        bridge
+            .get_side_question_thread_for_key_json(
+                "host_1".into(),
+                Some("ag_1".into()),
+                "/repo".into(),
+                Some("thread_alpha".into()),
+            )
+            .expect("unsupported rich side session returns None"),
+        None
+    );
+    assert!(
+        bridge
+            .reset_side_question_thread_for_key(" ".into(), None, "/repo".into(), None, true)
+            .is_err()
+    );
+    bridge
+        .reset_side_question_thread_for_key(
+            "host_1".into(),
+            Some("ag_1".into()),
+            "/repo".into(),
+            Some("thread_alpha".into()),
+            true,
+        )
+        .expect("unsupported rich side session reset returns Ok");
+}
+
+#[test]
+fn desktop_create_schedule_json_supports_new_agent_full_fields_and_existing_agent() {
+    use orbit_protocol::{ProviderKind, ScheduleTarget, SessionMode};
+
+    use crate::desktop::session_ops::parse_desktop_create_schedule_request;
+
+    let new_agent_json = serde_json::json!({
+        "host_id": "  host_1 ",
+        "name": "Nightly Audit",
+        "cron_expr": "0 2 * * *",
+        "timezone": "UTC",
+        "prompt": "Audit repo",
+        "target": {
+            "type": "new_agent",
+            "cwd": "/repo",
+            "provider": "claude_code",
+            "mode": "plan",
+            "mode_exact": true,
+            "profile_id": "prof_sec",
+            "worktree": true,
+            "base_ref": "origin/main",
+            "archive_on_finish": false,
+            "background": true
+        },
+        "max_runs": 10
+    })
+    .to_string();
+
+    let parsed_new = parse_desktop_create_schedule_request(&new_agent_json).expect("new_agent");
+    assert_eq!(parsed_new.host_id, "host_1");
+    assert_eq!(parsed_new.timezone.as_deref(), Some("UTC"));
+    assert_eq!(parsed_new.max_runs, Some(10));
+    match parsed_new.target {
+        ScheduleTarget::NewAgent(cfg) => {
+            assert_eq!(cfg.cwd, "/repo");
+            assert_eq!(cfg.provider, ProviderKind::ClaudeCode);
+            assert_eq!(cfg.mode, SessionMode::Plan);
+            assert!(cfg.mode_exact);
+            assert_eq!(cfg.profile_id.as_deref(), Some("prof_sec"));
+            assert!(cfg.worktree);
+            assert_eq!(cfg.base_ref.as_deref(), Some("origin/main"));
+            assert!(!cfg.archive_on_finish);
+            assert!(cfg.background);
+        }
+        other => panic!("expected NewAgent target, got {other:?}"),
+    }
+
+    let existing_agent_json = serde_json::json!({
+        "host_id": "host_1",
+        "name": "Ping existing",
+        "cron_expr": "*/30 * * * *",
+        "prompt": "Status check",
+        "target": {
+            "type": "existing_agent",
+            "agent_id": "  ag_42  "
+        }
+    })
+    .to_string();
+
+    let parsed_existing =
+        parse_desktop_create_schedule_request(&existing_agent_json).expect("existing_agent");
+    assert_eq!(
+        parsed_existing.target,
+        ScheduleTarget::ExistingAgent {
+            agent_id: "ag_42".into()
+        }
+    );
+
+    let core = OrbitMobileCore::open_in_memory().expect("in-memory");
+    let bridge = core.desktop_bridge();
+    bridge
+        .create_schedule_json(new_agent_json)
+        .expect("create new_agent schedule");
+    bridge
+        .create_schedule_json(existing_agent_json)
+        .expect("create existing_agent schedule");
+
+    assert!(bridge.create_schedule_json("{bad".into()).is_err());
+    let empty_existing_id = serde_json::json!({
+        "host_id": "host_1",
+        "name": "Bad",
+        "cron_expr": "* * * * *",
+        "prompt": "Hi",
+        "target": { "type": "existing_agent", "agent_id": "  " }
+    })
+    .to_string();
+    assert!(bridge.create_schedule_json(empty_existing_id).is_err());
+}
+
+#[test]
+fn remove_queued_prompt_confirmed_validates_args_and_fails_when_disconnected() {
+    let core = OrbitMobileCore::open_in_memory().expect("in-memory");
+    let bridge = core.desktop_bridge();
+
+    assert!(
+        bridge
+            .remove_queued_prompt_confirmed(" ".into(), "ag_1".into(), "q_1".into())
+            .is_err()
+    );
+    assert!(
+        bridge
+            .remove_queued_prompt_confirmed("host_1".into(), "".into(), "q_1".into())
+            .is_err()
+    );
+    assert!(
+        bridge
+            .remove_queued_prompt_confirmed("host_1".into(), "ag_1".into(), "  ".into())
+            .is_err()
+    );
+
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("keypair");
+    let offer = orbit_crypto::PairingOffer {
+        host_id: "host_q".into(),
+        hostname: "orbit-mac".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "secret".into(),
+    };
+    core.pair_host(offer.to_qr_uri().expect("uri"))
+        .expect("pair host");
+
+    let err = bridge
+        .remove_queued_prompt_confirmed("host_q".into(), "ag_1".into(), "q_1".into())
+        .expect_err("disconnected host must fail confirmed removal");
+    let FfiOrbitError::Core { detail } = err;
+    assert!(
+        detail.contains("disconnected"),
+        "expected disconnected error, got: {detail}"
+    );
+}
+
+#[test]
+fn voice_rpc_errors_preserve_structured_json_code_and_message() {
+    use orbit_client_core::VoiceRpcError;
+
+    use crate::desktop::workbench::ffi_voice_err;
+
+    let FfiOrbitError::Core { detail } = ffi_voice_err(VoiceRpcError {
+        code: "voice_client_tts_required".into(),
+        message: "Use client speech synthesis".into(),
+    });
+    let parsed: VoiceRpcError =
+        serde_json::from_str(&detail).expect("ffi_voice_err detail must be valid JSON");
+    assert_eq!(parsed.code, "voice_client_tts_required");
+    assert_eq!(parsed.message, "Use client speech synthesis");
+
+    // End-to-end voice RPC failure through OrbitDesktopCore preserves structured JSON payload.
+    let core = OrbitMobileCore::open_in_memory().expect("in-memory");
+    let bridge = core.desktop_bridge();
+    let FfiOrbitError::Core { detail } = bridge
+        .get_voice_config_json("missing-host".into())
+        .expect_err("missing host must return VoiceRpcError JSON");
+    let parsed_rpc: VoiceRpcError =
+        serde_json::from_str(&detail).expect("voice RPC error detail must parse as VoiceRpcError");
+    assert_eq!(parsed_rpc.code, "voice_transport_error");
+    assert!(!parsed_rpc.message.is_empty());
+
+    let FfiOrbitError::Core { detail: tts_detail } = bridge
+        .synthesize_voice_speech_json("missing-host".into(), "hello".into(), None, None)
+        .expect_err("missing host TTS must return VoiceRpcError JSON");
+    let parsed_tts: VoiceRpcError =
+        serde_json::from_str(&tts_detail).expect("voice TTS error detail must parse as JSON");
+    assert_eq!(parsed_tts.code, "voice_transport_error");
+}

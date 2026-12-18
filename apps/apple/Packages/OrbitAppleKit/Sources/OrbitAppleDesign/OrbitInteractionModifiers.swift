@@ -31,17 +31,20 @@ public struct OrbitHoverHighlightModifier: ViewModifier {
             if isHovered { return palette.subtleFill }
             return Color.clear
         }()
+        let showBorder = showsHairline && isHovered && !isSelected
 
         let styled = content
-            .background(shape.fill(fillColor))
-            .overlay(
-                shape.stroke(
-                    (showsHairline && isHovered && !isSelected) ? palette.hairline : Color.clear,
-                    lineWidth: 0.5
-                )
+            .background(
+                shape
+                    .fill(fillColor)
+                    .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
             )
+            .overlay {
+                if showBorder {
+                    shape.stroke(palette.hairline, lineWidth: 0.5)
+                }
+            }
             .contentShape(shape)
-            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
             .onHover { hovering in
                 isHovered = hovering
             }

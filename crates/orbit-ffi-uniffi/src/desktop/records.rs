@@ -152,10 +152,22 @@ impl From<LocalDaemonSyncResult> for FfiLocalDaemonSyncResult {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiSshDaemonUpgradeResult {
     pub summary: String,
     pub upgraded_version: Option<String>,
+    #[uniffi(default = None)]
+    pub pair_uri: Option<String>,
+}
+
+impl std::fmt::Debug for FfiSshDaemonUpgradeResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiSshDaemonUpgradeResult")
+            .field("summary", &self.summary)
+            .field("upgraded_version", &self.upgraded_version)
+            .field("pair_uri", &self.pair_uri.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Connection descriptor returned by [`crate::desktop::OrbitDesktopCore::open_term_relay`].

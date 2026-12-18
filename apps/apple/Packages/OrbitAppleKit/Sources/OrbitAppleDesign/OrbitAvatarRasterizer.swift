@@ -18,7 +18,7 @@ public final class OrbitAvatarRasterizer: @unchecked Sendable {
 
     private init() {}
 
-    private func paths(for asset: OrbitSubagentAvatarAsset) -> [CGPath] {
+    public func cachedPaths(for asset: OrbitSubagentAvatarAsset) -> [CGPath] {
         pathLock.lock()
         defer { pathLock.unlock() }
         if let cached = pathsByAssetId[asset.id] { return cached }
@@ -61,10 +61,15 @@ public final class OrbitAvatarRasterizer: @unchecked Sendable {
         let scale = CGFloat(pixels) / 64.0
         cg.scaleBy(x: scale, y: scale)
 
+        // Pre-clip to circle inside CoreGraphics so the cached CGImage already has anti-aliased
+        // transparent corners — eliminating runtime `.clipShape(Circle())` offscreen GPU passes!
+        cg.addEllipse(in: CGRect(x: 0, y: 0, width: 64, height: 64))
+        cg.clip()
+
         cg.setFillColor(OrbitCGColor.fromHex(isDark ? asset.darkBgHex : asset.lightBgHex))
         cg.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
 
-        let layerPaths = paths(for: asset)
+        let layerPaths = cachedPaths(for: asset)
         for (layer, path) in zip(asset.layers, layerPaths) {
             cg.setFillColor(OrbitCGColor.fromHex(layer.fillHex, alphaOverride: CGFloat(layer.opacity)))
             cg.addPath(path)
@@ -115,7 +120,6 @@ public struct CachedSubagentAvatarView: View {
                 Image(decorative: cgImage, scale: safeScale)
                     .resizable()
                     .frame(width: size, height: size)
-                    .clipShape(Circle())
                     .overlay(Circle().stroke(palette.hairline, lineWidth: 0.75))
             } else {
                 OrbitSubagentAvatarView(

@@ -136,7 +136,7 @@ impl OrbitAppCore {
         agent_id: &str,
         since_seq: u64,
     ) -> AgentTimelineDeltaView {
-        let rev = self.revision.load(Ordering::SeqCst);
+        let rev = self.notifications.revision();
         // Hydrate from local SQLite replica OUTSIDE `self.hosts` locks.
         self.prehydrate_timeline_outside_lock(host_id, agent_id);
         let Ok(mut guard) = self.hosts.write() else {

@@ -1,6 +1,8 @@
-//! Multi-host connection lifecycle, reconnect backoff, wire outbox, and sync state.
+//! Multi-host connection lifecycle, reconnect backoff, and sync state.
 
 use super::*;
+
+mod mobile;
 
 pub(super) fn take_reconnect_requests(host: &mut HostMemoryState) -> Vec<WireMessage> {
     let mut requests = std::mem::take(&mut host.transient_requests);
@@ -184,6 +186,19 @@ pub(super) fn should_adopt_daemon_relay(
     is_local && !is_legacy_ssh_relay_without_ft(daemon_trimmed)
 }
 
+async fn send_timeline_subscriptions(handle: &HostSessionHandle, timelines: Vec<(String, u64)>) {
+    for (agent_id, since_seq) in timelines {
+        let _ = handle
+            .send_wire(WireMessage::SubscribeTimeline {
+                request_id: Uuid::new_v4(),
+                agent_id,
+                since_seq,
+                tail_limit: Some(300),
+            })
+            .await;
+    }
+}
+
 struct TimelineSubscriptions {
     timelines: Vec<(String, u64)>,
     parents: Vec<String>,
@@ -192,16 +207,7 @@ struct TimelineSubscriptions {
 
 impl TimelineSubscriptions {
     async fn send(self, handle: &HostSessionHandle) {
-        for (agent_id, since_seq) in self.timelines {
-            let _ = handle
-                .send_wire(WireMessage::SubscribeTimeline {
-                    request_id: Uuid::new_v4(),
-                    agent_id,
-                    since_seq,
-                    tail_limit: Some(300),
-                })
-                .await;
-        }
+        send_timeline_subscriptions(handle, self.timelines).await;
         for parent_agent_id in self.parents {
             let _ = handle
                 .send_wire(WireMessage::ListProviderSubagents {
@@ -224,7 +230,19 @@ impl TimelineSubscriptions {
     }
 }
 
-async fn refresh_host_state(handle: &HostSessionHandle) {
+async fn refresh_agents(handle: &HostSessionHandle) {
+    let _ = handle
+        .send_wire(WireMessage::ListAgents {
+            request_id: Uuid::new_v4(),
+            workspace_id: None,
+            include_archived: true,
+            include_background: false,
+            parent_agent_id: None,
+        })
+        .await;
+}
+
+async fn refresh_host_overview(handle: &HostSessionHandle) {
     let _ = handle
         .send_wire(WireMessage::GetHostSyncState {
             request_id: Uuid::new_v4(),
@@ -237,15 +255,11 @@ async fn refresh_host_state(handle: &HostSessionHandle) {
             include_background: false,
         })
         .await;
-    let _ = handle
-        .send_wire(WireMessage::ListAgents {
-            request_id: Uuid::new_v4(),
-            workspace_id: None,
-            include_archived: true,
-            include_background: false,
-            parent_agent_id: None,
-        })
-        .await;
+    refresh_agents(handle).await;
+}
+
+async fn refresh_host_state(handle: &HostSessionHandle) {
+    refresh_host_overview(handle).await;
     let _ = handle
         .send_wire(WireMessage::ListPendingPermissions {
             request_id: Uuid::new_v4(),
@@ -254,9 +268,39 @@ async fn refresh_host_state(handle: &HostSessionHandle) {
         .await;
 }
 
+impl HostMemoryState {
+    // Drop per-connection state, keeping cached timelines and the commands awaiting replay.
+    fn clear_session_requests(&mut self) {
+        self.caught_up_agents.clear();
+        self.timeline_loading_older.clear();
+        self.pending_timeline_before_requests.clear();
+        self.pending_tail_catchups.clear();
+        self.slot_attach_dispatched_gen.clear();
+        self.slot_confirmed_gen.clear();
+        self.pending_slot_frames.clear();
+        self.pending_slot_create_by_slot.clear();
+        self.pending_slot_create_by_req.clear();
+        self.pending_slot_attach_by_slot.clear();
+        self.pending_slot_attach_by_req.clear();
+        self.rebinding_drop_slots.clear();
+        self.pending_workspace_scripts_requests.clear();
+        self.applied_workspace_scripts_request_ids.clear();
+        self.suppressed_legacy_temp_slots.clear();
+        self.blocked_terminal_slots.clear();
+    }
+}
+
 impl OrbitAppCore {
+    fn host_requests_drained(&self, host_id: &str, host: &HostMemoryState) -> bool {
+        host.transient_requests.is_empty()
+            && self
+                .store
+                .has_pending_outbox(host_id)
+                .is_ok_and(|pending| !pending)
+    }
+
     // Update catchup state while the host generation is locked. Send only after unlocking.
-    fn prepare_timeline_subscriptions(&self, host: &mut HostMemoryState) -> TimelineSubscriptions {
+    fn prepare_timeline_catchups(&self, host: &mut HostMemoryState) -> Vec<(String, u64)> {
         let timelines = self.collect_timeline_resubscriptions(host);
         for (aid, since_seq) in &timelines {
             host.caught_up_agents.remove(aid);
@@ -264,6 +308,11 @@ impl OrbitAppCore {
                 host.pending_tail_catchups.insert(aid.clone());
             }
         }
+        timelines
+    }
+
+    fn prepare_timeline_subscriptions(&self, host: &mut HostMemoryState) -> TimelineSubscriptions {
+        let timelines = self.prepare_timeline_catchups(host);
         TimelineSubscriptions {
             timelines,
             parents: collect_running_provider_subagent_parents(host),
@@ -417,28 +466,8 @@ impl OrbitAppCore {
             h.board_cas_supported = false;
             h.supports_media_preview = false;
             reset_host_composer_draft_session_state(h);
-            h.caught_up_agents.clear();
-            h.timeline_loading_older.clear();
-            h.pending_timeline_before_requests.clear();
-            h.pending_tail_catchups.clear();
-            h.slot_attach_dispatched_gen.clear();
-            h.slot_confirmed_gen.clear();
-            h.pending_slot_frames.clear();
-            h.pending_slot_create_by_slot.clear();
-            h.pending_slot_create_by_req.clear();
-            h.pending_slot_attach_by_slot.clear();
-            h.pending_slot_attach_by_req.clear();
-            h.rebinding_drop_slots.clear();
-            h.pending_workspace_scripts_requests.clear();
-            h.applied_workspace_scripts_request_ids.clear();
-            h.suppressed_legacy_temp_slots.clear();
-            h.blocked_terminal_slots.clear();
-            if h.transient_requests.is_empty()
-                && self
-                    .store
-                    .has_pending_outbox(host_id)
-                    .is_ok_and(|pending| !pending)
-            {
+            h.clear_session_requests();
+            if self.host_requests_drained(host_id, h) {
                 h.agent_req_by_req_id.clear();
                 h.promote_pending_optimistic_prompts_to_catchup_check();
             }
@@ -506,7 +535,7 @@ impl OrbitAppCore {
                 .unwrap_or(false);
         let smart_options = crate::native::ConnectSmartOptions {
             prefer_relay_immediately,
-            app_in_background: Some(Arc::clone(&self.app_in_background)),
+            app_in_background: Some(Arc::clone(&self.notifications.app_in_background)),
         };
 
         let connect_fut = async {
@@ -679,37 +708,8 @@ impl OrbitAppCore {
                     h.slot_confirmed_gen.clear();
                     h.suppressed_legacy_temp_slots.clear();
                     h.blocked_terminal_slots.clear();
-                    prune_pending_git_diff_requests_not_queued(h);
-
+                    // fail_pending_host_requests already retained queued Git and terminal requests.
                     let outbox = take_reconnect_requests(h);
-                    let queued_create_ids: HashSet<Uuid> = outbox
-                        .iter()
-                        .filter_map(|m| match m {
-                            WireMessage::CreateTerminal { request_id, .. }
-                            | WireMessage::AttachTerminal { request_id, .. } => Some(*request_id),
-                            _ => None,
-                        })
-                        .collect();
-                    h.pending_slot_create_by_slot.retain(|slot, entry| {
-                        let keep = queued_create_ids.contains(&entry.request_id);
-                        if !keep {
-                            h.pending_slot_frames.remove(slot);
-                        }
-                        keep
-                    });
-                    h.pending_slot_create_by_req
-                        .retain(|req_id, _| queued_create_ids.contains(req_id));
-                    h.pending_slot_attach_by_slot.retain(|slot, entry| {
-                        let keep = queued_create_ids.contains(&entry.request_id);
-                        if !keep {
-                            h.pending_slot_frames.remove(slot);
-                        }
-                        keep
-                    });
-                    h.pending_slot_attach_by_req
-                        .retain(|req_id, _| queued_create_ids.contains(req_id));
-                    h.rebinding_drop_slots
-                        .retain(|_, req_id| queued_create_ids.contains(req_id));
                     let subscriptions = self.prepare_timeline_subscriptions(h);
                     let resub_terms =
                         self.collect_reconnect_terminal_attaches(host_id, h, conn_gen, &outbox);
@@ -892,7 +892,11 @@ impl OrbitAppCore {
                         target_env = "ohos"
                     )) {
                         tokio::time::sleep(Duration::from_millis(320)).await;
-                        if tier2_core.app_in_background.load(Ordering::Relaxed) {
+                        if tier2_core
+                            .notifications
+                            .app_in_background
+                            .load(Ordering::Relaxed)
+                        {
                             return;
                         }
                         let still_same_gen = tier2_core
@@ -1286,20 +1290,18 @@ impl OrbitAppCore {
         host_id: &str,
         expected_gen: Option<u64>,
     ) {
-        let mut should_reconnect = false;
-        let mut did_disconnect = false;
-        if let Ok(mut guard) = self.hosts.write()
-            && let Some(h) = guard.get_mut(host_id)
         {
-            if h.session.is_none() {
+            let Ok(mut guard) = self.hosts.write() else {
                 return;
-            }
-            if let Some(gen_id) = expected_gen
-                && h.session_gen != gen_id
+            };
+            let Some(h) = guard.get_mut(host_id) else {
+                return;
+            };
+            if h.session.is_none()
+                || expected_gen.is_some_and(|generation| h.session_gen != generation)
             {
                 return;
             }
-            did_disconnect = true;
             // Non-destructive disconnect: keep ALL workspaces, agents & timelines intact!
             h.profile.state = HostConnectionState::Disconnected;
             h.via_ssh_tunnel = false;
@@ -1310,28 +1312,8 @@ impl OrbitAppCore {
             reset_host_composer_draft_session_state(h);
             h.session = None;
             let _ = h.session_gen_tx.send(h.session_gen);
-            h.caught_up_agents.clear();
-            h.timeline_loading_older.clear();
-            h.pending_timeline_before_requests.clear();
-            h.pending_tail_catchups.clear();
-            h.slot_attach_dispatched_gen.clear();
-            h.slot_confirmed_gen.clear();
-            h.pending_slot_frames.clear();
-            h.pending_slot_create_by_slot.clear();
-            h.pending_slot_create_by_req.clear();
-            h.pending_slot_attach_by_slot.clear();
-            h.pending_slot_attach_by_req.clear();
-            h.rebinding_drop_slots.clear();
-            h.pending_workspace_scripts_requests.clear();
-            h.applied_workspace_scripts_request_ids.clear();
-            h.suppressed_legacy_temp_slots.clear();
-            h.blocked_terminal_slots.clear();
-            if h.transient_requests.is_empty()
-                && self
-                    .store
-                    .has_pending_outbox(host_id)
-                    .is_ok_and(|pending| !pending)
-            {
+            h.clear_session_requests();
+            if self.host_requests_drained(host_id, h) {
                 h.agent_req_by_req_id.clear();
                 h.promote_pending_optimistic_prompts_to_catchup_check();
                 h.pending_queue_adds.clear();
@@ -1340,10 +1322,6 @@ impl OrbitAppCore {
                 h.pending_queue_reorders.clear();
             }
             fail_pending_host_requests(h, "Host disconnected before request completed");
-            should_reconnect = true;
-        }
-        if !did_disconnect {
-            return;
         }
         self.cancel_pending_composer_drafts_for_host(host_id);
         tracing::warn!(host_id = %host_id, "Host session disconnected unexpectedly; scheduling reconnect");
@@ -1352,13 +1330,11 @@ impl OrbitAppCore {
             revision,
             host_id: host_id.to_string(),
         });
-        if should_reconnect {
-            self.schedule_reconnect(host_id.to_string(), 1500);
-        }
+        self.schedule_reconnect(host_id.to_string(), 1500);
     }
 
     pub(super) fn schedule_reconnect(self: &Arc<Self>, host_id: String, delay_ms: u64) {
-        if self.app_in_background.load(Ordering::Relaxed)
+        if self.notifications.app_in_background.load(Ordering::Relaxed)
             || !self.network_online.load(Ordering::Relaxed)
         {
             return;
@@ -1374,7 +1350,7 @@ impl OrbitAppCore {
         let core = Arc::clone(self);
         self.runtime.spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            let paused = core.app_in_background.load(Ordering::Relaxed)
+            let paused = core.notifications.app_in_background.load(Ordering::Relaxed)
                 || !core.network_online.load(Ordering::Relaxed);
             let still_disconnected = core
                 .hosts
@@ -1584,331 +1560,6 @@ impl OrbitAppCore {
             if ui_mask.sidebar_changed {
                 self.emit(|revision| CoreNotification::FleetChanged { revision });
             }
-        }
-    }
-
-    fn enqueue_handle_wire(&self, handle: HostSessionHandle, msg: WireMessage) {
-        if let Some(msg) = handle.try_send_wire_or_return_if_full(msg) {
-            self.runtime.spawn(async move {
-                let _ = handle.send_wire(msg).await;
-            });
-        }
-    }
-
-    pub(super) fn dispatch_wire(&self, host_id: &str, msg: WireMessage) {
-        let session = self
-            .hosts
-            .read()
-            .ok()
-            .and_then(|g| g.get(host_id).and_then(|h| h.session.clone()));
-        if let Some(handle) = session {
-            self.enqueue_handle_wire(handle, msg);
-        }
-    }
-
-    pub(super) fn flush_host_outbox(&self, host_id: &str) {
-        const OUTBOX_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-        const MAX_OUTBOX_ATTEMPTS: u32 = 8;
-        let Some(writer) = self.hosts.read().ok().and_then(|hosts| {
-            let h = hosts.get(host_id)?;
-            h.session.as_ref()?;
-            Some(h.outbox_writer.clone())
-        }) else {
-            return;
-        };
-        let hosts = Arc::clone(&self.hosts);
-        let store = Arc::clone(&self.store);
-        let subscribers = Arc::clone(&self.subscribers);
-        let revision = Arc::clone(&self.revision);
-        let app_in_background = Arc::clone(&self.app_in_background);
-        let pending_bg_resync = Arc::clone(&self.pending_bg_resync);
-        let host_id = host_id.to_owned();
-        self.runtime.spawn(async move {
-            let emit_ev = |make_event: Box<dyn FnOnce(u64) -> CoreNotification + Send>| {
-                let rev = revision.fetch_add(1, Ordering::SeqCst) + 1;
-                if app_in_background.load(Ordering::Relaxed) {
-                    pending_bg_resync.store(true, Ordering::Relaxed);
-                    return;
-                }
-                let ev = make_event(rev);
-                let subs = subscribers
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                for s in subs {
-                    s.on_notification(ev.clone());
-                }
-            };
-            let rollback_evicted_send_prompt =
-                |hosts: &Arc<RwLock<HashMap<String, HostMemoryState>>>,
-                 host_id: &str,
-                 msg: &WireMessage,
-                 reason: &str| {
-                    if let WireMessage::SendPrompt(req) = msg {
-                        let mut mutated_timeline = false;
-                        let mut mutated_host = false;
-                        if let Ok(mut guard) = hosts.write()
-                            && let Some(h) = guard.get_mut(host_id)
-                        {
-                            h.agent_req_by_req_id.remove(&req.request_id);
-                            h.pending_optimistic_prompt_by_req_id.remove(&req.request_id);
-                            if let Some(ref mid) = req.message_id {
-                                let (mt, mh) =
-                                    h.rollback_optimistic_prompt_by_message_id(&req.agent_id, mid);
-                                mutated_timeline = mt;
-                                mutated_host = mh;
-                            }
-                            if mutated_timeline {
-                                record_agent_rpc_error(
-                                    h,
-                                    &req.agent_id,
-                                    reason,
-                                    format!("[send_prompt_failed] {reason}"),
-                                    false,
-                                );
-                            }
-                        }
-                        if mutated_host {
-                            let hid = host_id.to_string();
-                            emit_ev(Box::new(move |rev| CoreNotification::HostChanged {
-                                revision: rev,
-                                host_id: hid,
-                            }));
-                        }
-                        if mutated_timeline {
-                            let hid = host_id.to_string();
-                            let aid = req.agent_id.clone();
-                            emit_ev(Box::new(move |rev| CoreNotification::TimelineChanged {
-                                revision: rev,
-                                host_id: hid,
-                                agent_id: aid,
-                            }));
-                        }
-                    }
-                };
-            let _guard = writer.lock().await;
-            let Some(handle) = hosts.read().ok().and_then(|hosts| {
-                let h = hosts.get(&host_id)?;
-                if Arc::ptr_eq(&writer, &h.outbox_writer) {
-                    h.session.clone()
-                } else {
-                    None
-                }
-            }) else {
-                return;
-            };
-            let list_store = Arc::clone(&store);
-            let list_host = host_id.clone();
-            let rows = match tokio::task::spawn_blocking(move || {
-                let _ = list_store.prune_stale_outbox(OUTBOX_MAX_AGE_MS);
-                list_store.list_pending_outbox(&list_host)
-            })
-            .await
-            {
-                Ok(Ok(rows)) => rows,
-                Ok(Err(error)) => {
-                    tracing::warn!(%host_id, %error, "outbox load deferred");
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(%host_id, %error, "outbox load worker failed");
-                    return;
-                }
-            };
-            for row in rows {
-                if row.attempts >= MAX_OUTBOX_ATTEMPTS {
-                    tracing::warn!(
-                        %host_id,
-                        outbox_id = row.id,
-                        attempts = row.attempts,
-                        "evicting poison-pill outbox entry after max retries"
-                    );
-                    if let Ok(evicted_msg) = WireMessage::from_json_str(&row.payload_json) {
-                        rollback_evicted_send_prompt(
-                            &hosts,
-                            &host_id,
-                            &evicted_msg,
-                            "Prompt could not be delivered after repeated retries",
-                        );
-                    }
-                    let rm_store = Arc::clone(&store);
-                    let row_id = row.id;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        rm_store.remove_pending_outbox(row_id)
-                    })
-                    .await;
-                    continue;
-                }
-                let msg: WireMessage = match WireMessage::from_json_str(&row.payload_json) {
-                    Ok(msg) => msg,
-                    Err(error) => {
-                        tracing::warn!(
-                            %host_id,
-                            outbox_id = row.id,
-                            %error,
-                            "evicting unparseable stored outbox frame"
-                        );
-                        let rm_store = Arc::clone(&store);
-                        let row_id = row.id;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            rm_store.remove_pending_outbox(row_id)
-                        })
-                        .await;
-                        continue;
-                    }
-                };
-                let evicted_prompt_info = match &msg {
-                    WireMessage::SendPrompt(req) => Some((
-                        req.request_id,
-                        req.agent_id.clone(),
-                        req.message_id.clone(),
-                    )),
-                    _ => None,
-                };
-                match handle.send_wire_confirmed(msg).await {
-                    Ok(()) => {
-                        let rm_store = Arc::clone(&store);
-                        let row_id = row.id;
-                        if let Ok(Err(error)) = tokio::task::spawn_blocking(move || {
-                            rm_store.remove_pending_outbox(row_id)
-                        })
-                        .await
-                        {
-                            tracing::warn!(%host_id, outbox_id = row_id, %error, "outbox remove failed");
-                        }
-                    }
-                    Err(crate::OutboxSendError::EncodeFailed) => {
-                        tracing::warn!(
-                            %host_id,
-                            outbox_id = row.id,
-                            "evicting non-encodable outbox frame"
-                        );
-                        if let Some((req_id, aid, mid)) = evicted_prompt_info {
-                            let synth = WireMessage::SendPrompt(Box::new(
-                                orbit_protocol::SendPromptRequest {
-                                    request_id: req_id,
-                                    agent_id: aid,
-                                    prompt: String::new(),
-                                    display_prompt: None,
-                                    badges: Vec::new(),
-                                    active_turn_behavior: orbit_protocol::ActiveTurnBehavior::default(),
-                                    message_id: mid,
-                                    caller_agent_id: None,
-                                    caller_host_id: None,
-                                    caller_title: None,
-                                    notify_on_finish: None,
-                                },
-                            ));
-                            rollback_evicted_send_prompt(
-                                &hosts,
-                                &host_id,
-                                &synth,
-                                "Prompt could not be encoded for transport",
-                            );
-                        }
-                        let rm_store = Arc::clone(&store);
-                        let row_id = row.id;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            rm_store.remove_pending_outbox(row_id)
-                        })
-                        .await;
-                    }
-                    Err(crate::OutboxSendError::TransportFailed) => {
-                        let mark_store = Arc::clone(&store);
-                        let row_id = row.id;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            mark_store.mark_outbox_attempt(row_id, "transport write failed")
-                        })
-                        .await;
-                        tracing::warn!(%host_id, outbox_id = row_id, "outbox delivery deferred");
-                        break;
-                    }
-                }
-            }
-        });
-    }
-
-    pub(super) fn dispatch_wire_or_queue(&self, host_id: &str, msg: WireMessage) {
-        if matches!(msg, WireMessage::Ping { .. } | WireMessage::Pong { .. }) {
-            self.dispatch_wire(host_id, msg);
-            return;
-        }
-        let is_transient = matches!(
-            msg,
-            WireMessage::AttachTerminal { .. }
-                | WireMessage::SubscribeTimeline { .. }
-                | WireMessage::SubscribeProviderSubagent { .. }
-                | WireMessage::GetGitDiff { .. }
-                | WireMessage::GetGitStatus { .. }
-                | WireMessage::GetWorkspaceBoard { .. }
-                | WireMessage::InspectGitRepos { .. }
-                | WireMessage::ListAcpAgents { .. }
-                | WireMessage::ListDirectory { .. }
-                | WireMessage::ListPendingPermissions { .. }
-                | WireMessage::ListProviderModels { .. }
-                | WireMessage::ListProviderSubagents { .. }
-                | WireMessage::ListScheduleRuns { .. }
-                | WireMessage::ListWorkspaceEvents { .. }
-                | WireMessage::ListWorkspaceFiles { .. }
-                | WireMessage::ListWorkspaceScripts { .. }
-                | WireMessage::RefreshQuotas { .. }
-                | WireMessage::GetTaskRoutingPolicy { .. }
-                | WireMessage::ListCliHarnesses { .. }
-                | WireMessage::ResolveTaskRoute { .. }
-                | WireMessage::ListAccountSlots { .. }
-        );
-        if is_transient {
-            if let Ok(mut hosts) = self.hosts.write()
-                && let Some(h) = hosts.get_mut(host_id)
-            {
-                if let Some(handle) = h.session.clone() {
-                    drop(hosts);
-                    self.enqueue_handle_wire(handle, msg);
-                } else {
-                    h.transient_requests.push(msg);
-                }
-            }
-            return;
-        }
-        let host_exists = self
-            .hosts
-            .read()
-            .ok()
-            .is_some_and(|hosts| hosts.contains_key(host_id));
-        if !host_exists {
-            return;
-        }
-        // Perform JSON serialization and SQLite outbox persistence OUTSIDE `self.hosts.write()`
-        // so disk I/O never stalls UI readers or incoming wire handlers.
-        let result = msg
-            .to_json_string()
-            .map_err(orbit_store::StoreError::from)
-            .and_then(|json| self.store.enqueue_pending_outbox(host_id, &json));
-        if let Err(error) = result {
-            if let Ok(mut hosts) = self.hosts.write()
-                && let Some(h) = hosts.get_mut(host_id)
-            {
-                h.last_error = Some(error.to_string());
-            }
-            tracing::warn!(%host_id, %error, "could not queue host request");
-            self.emit(|revision| CoreNotification::HostChanged {
-                revision,
-                host_id: host_id.to_owned(),
-            });
-            return;
-        }
-        self.flush_host_outbox(host_id);
-    }
-
-    pub(super) fn dispatch_wire_queued(self: &Arc<Self>, host_id: &str, msg: WireMessage) {
-        self.dispatch_wire_or_queue(host_id, msg);
-        if self.hosts.read().ok().and_then(|hosts| {
-            hosts
-                .get(host_id)
-                .map(|h| h.session.is_none() && !h.connecting_in_flight)
-        }) == Some(true)
-        {
-            self.connect_host_async(host_id.to_owned());
         }
     }
 
@@ -2151,290 +1802,6 @@ impl OrbitAppCore {
             }
         }
         None
-    }
-
-    // --- Mobile App & Network Lifecycle Hooks (iOS / Android / HarmonyOS) ---
-
-    pub(super) async fn wait_inbound_liveness(
-        rx: &mut tokio::sync::broadcast::Receiver<ClientInboundEvent>,
-        timeout: Duration,
-    ) -> bool {
-        matches!(
-            tokio::time::timeout(timeout, rx.recv()).await,
-            Ok(
-                Ok(ClientInboundEvent::Wire(_) | ClientInboundEvent::Terminal(_))
-                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-            )
-        )
-    }
-
-    /// Invoked when a mobile client returns to foreground:
-    /// - Resets `reconnect_attempt = 0` and immediately reconnects disconnected hosts (preempting stalled dials).
-    /// - Sends a fresh `Ping` + `ListWorkspaces` + `ListAgents` (plus active timeline catch-ups)
-    ///   on connected hosts and verifies remote inbound liveness within 4s so suspended mobile
-    ///   sockets immediately detect staleness or catch up.
-    pub fn on_app_foreground(self: &Arc<Self>) {
-        type ConnectedRefresh = (String, HostSessionHandle, u64, bool, Vec<(String, u64)>);
-
-        self.app_in_background.store(false, Ordering::Release);
-        let had_bg_changes = self.pending_bg_resync.swap(false, Ordering::AcqRel);
-        let is_online = self.network_online.load(Ordering::Relaxed);
-
-        let mut reconnect_ids: Vec<(String, bool)> = Vec::new();
-        let mut connected: Vec<ConnectedRefresh> = Vec::new();
-        let mut resync_hosts: Vec<(String, Option<String>)> = Vec::new();
-
-        if let Ok(mut guard) = self.hosts.write() {
-            for (host_id, h) in guard.iter_mut() {
-                if had_bg_changes {
-                    resync_hosts.push((host_id.clone(), h.active_timeline_agent_id.clone()));
-                }
-                if let Some(ref handle) = h.session
-                    && h.profile.state != HostConnectionState::Disconnected
-                {
-                    let resubs = self.collect_timeline_resubscriptions(h);
-                    for (aid, since_seq) in &resubs {
-                        h.caught_up_agents.remove(aid);
-                        if *since_seq == 0 {
-                            h.pending_tail_catchups.insert(aid.clone());
-                        }
-                    }
-                    connected.push((
-                        host_id.clone(),
-                        handle.clone(),
-                        h.session_gen,
-                        h.is_local,
-                        resubs,
-                    ));
-                } else if is_online {
-                    h.reconnect_attempt = 0;
-                    h.ssh_heal_attempted = false;
-                    if !h.connecting_in_flight {
-                        reconnect_ids.push((host_id.clone(), false));
-                    } else if h
-                        .connect_started_at
-                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
-                    {
-                        reconnect_ids.push((host_id.clone(), true));
-                    }
-                }
-            }
-        }
-
-        if had_bg_changes {
-            self.emit(|revision| CoreNotification::FleetChanged { revision });
-            for (hid, active_agent) in resync_hosts {
-                self.emit(|revision| CoreNotification::HostChanged {
-                    revision,
-                    host_id: hid.clone(),
-                });
-                if let Some(agent_id) = active_agent {
-                    self.emit(|revision| CoreNotification::TimelineChanged {
-                        revision,
-                        host_id: hid,
-                        agent_id,
-                    });
-                }
-            }
-        }
-
-        for (host_id, force_preempt) in reconnect_ids {
-            self.connect_host_async_with_options(host_id, force_preempt);
-        }
-
-        for (host_id, handle, conn_gen, is_local, resubs) in connected {
-            self.flush_host_outbox(&host_id);
-            let core = Arc::clone(self);
-            self.runtime.spawn(async move {
-                let mut rx = handle.subscribe_wire();
-                let ping_res = handle
-                    .send_wire(WireMessage::Ping {
-                        ts_ms: unix_ms_now(),
-                    })
-                    .await;
-                if ping_res.is_err() {
-                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
-                    return;
-                }
-                let _ = handle
-                    .send_wire(WireMessage::GetHostSyncState {
-                        request_id: Uuid::new_v4(),
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListWorkspaces {
-                        request_id: Uuid::new_v4(),
-                        include_archived: true,
-                        include_background: false,
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListAgents {
-                        request_id: Uuid::new_v4(),
-                        workspace_id: None,
-                        include_archived: true,
-                        include_background: false,
-                        parent_agent_id: None,
-                    })
-                    .await;
-                let draft_sync_ok = core
-                    .hosts
-                    .read()
-                    .ok()
-                    .and_then(|g| g.get(&host_id).map(|h| h.composer_draft_sync_supported))
-                    .unwrap_or(false);
-                if draft_sync_ok {
-                    let _ = handle.send_wire(WireMessage::ListComposerDrafts).await;
-                }
-                for (agent_id, since_seq) in resubs {
-                    let _ = handle
-                        .send_wire(WireMessage::SubscribeTimeline {
-                            request_id: Uuid::new_v4(),
-                            agent_id,
-                            since_seq,
-                            tail_limit: Some(300),
-                        })
-                        .await;
-                }
-                if !is_local && !Self::wait_inbound_liveness(&mut rx, Duration::from_secs(4)).await
-                {
-                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
-                }
-            });
-        }
-        if is_online {
-            self.schedule_cloud_auto_sync(true);
-        }
-    }
-
-    /// Invoked when a mobile client enters background: pauses UI emissions, background pollers,
-    /// reconnect timers, and idle keepalive pings, then flushes queued replica writes and runs a
-    /// passive SQLite WAL checkpoint without dropping active Noise E2EE sessions.
-    pub fn on_app_background(&self) {
-        self.mark_app_background();
-        self.flush_mobile_replica();
-    }
-
-    pub fn mark_app_background(&self) {
-        self.app_in_background.store(true, Ordering::Release);
-    }
-
-    pub fn flush_mobile_replica(&self) {
-        self.replica_writer.flush_sync();
-        let _ = self.store.checkpoint_passive();
-    }
-
-    /// Invoked when mobile network reachability changes (e.g. Wi-Fi <-> Cellular).
-    pub fn on_network_changed(self: &Arc<Self>) {
-        self.on_network_state_changed_inner(true, false, true);
-    }
-
-    /// Reachability- and bearer-aware mobile network transition handler:
-    /// - When offline (`is_online == false`), suppresses reconnect dials to save battery.
-    /// - Preserves cold-start handshakes younger than `1.5s` when bearer did not change.
-    /// - Passes `is_cellular` into Happy Eyeballs routing so cellular connects race Relay at `0ms`.
-    pub fn on_network_state_changed(self: &Arc<Self>, is_online: bool, is_cellular: bool) {
-        self.on_network_state_changed_inner(is_online, is_cellular, false);
-    }
-
-    fn on_network_state_changed_inner(
-        self: &Arc<Self>,
-        is_online: bool,
-        is_cellular: bool,
-        force_preempt_young: bool,
-    ) {
-        type ConnectedNetRefresh = (String, HostSessionHandle, u64, bool, Vec<(String, u64)>);
-
-        let prev_cellular = self
-            .network_is_cellular
-            .swap(is_cellular, Ordering::Relaxed);
-        self.network_online.store(is_online, Ordering::Release);
-        if !is_online || self.app_in_background.load(Ordering::Relaxed) {
-            return;
-        }
-        let bearer_changed = prev_cellular != is_cellular;
-
-        let mut reconnect_ids: Vec<(String, bool)> = Vec::new();
-        let mut connected: Vec<ConnectedNetRefresh> = Vec::new();
-
-        if let Ok(mut guard) = self.hosts.write() {
-            for (host_id, h) in guard.iter_mut() {
-                h.reconnect_attempt = 0;
-                h.ssh_heal_attempted = false;
-                if let Some(ref handle) = h.session
-                    && h.profile.state != HostConnectionState::Disconnected
-                {
-                    let resubs = self.collect_timeline_resubscriptions(h);
-                    for (aid, since_seq) in &resubs {
-                        h.caught_up_agents.remove(aid);
-                        if *since_seq == 0 {
-                            h.pending_tail_catchups.insert(aid.clone());
-                        }
-                    }
-                    connected.push((
-                        host_id.clone(),
-                        handle.clone(),
-                        h.session_gen,
-                        h.is_local,
-                        resubs,
-                    ));
-                } else if !h.connecting_in_flight {
-                    reconnect_ids.push((host_id.clone(), false));
-                } else if force_preempt_young
-                    || bearer_changed
-                    || h.connect_started_at
-                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
-                {
-                    reconnect_ids.push((host_id.clone(), true));
-                }
-            }
-        }
-
-        for (host_id, force_preempt) in reconnect_ids {
-            self.connect_host_async_with_options(host_id, force_preempt);
-        }
-
-        for (host_id, handle, conn_gen, is_local, resubs) in connected {
-            let core = Arc::clone(self);
-            self.runtime.spawn(async move {
-                let mut rx = handle.subscribe_wire();
-                if handle
-                    .send_wire(WireMessage::Ping {
-                        ts_ms: unix_ms_now(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
-                    return;
-                }
-                let _ = handle
-                    .send_wire(WireMessage::ListAgents {
-                        request_id: Uuid::new_v4(),
-                        workspace_id: None,
-                        include_archived: true,
-                        include_background: false,
-                        parent_agent_id: None,
-                    })
-                    .await;
-                for (agent_id, since_seq) in resubs {
-                    let _ = handle
-                        .send_wire(WireMessage::SubscribeTimeline {
-                            request_id: Uuid::new_v4(),
-                            agent_id,
-                            since_seq,
-                            tail_limit: Some(300),
-                        })
-                        .await;
-                }
-                if is_local {
-                    return;
-                }
-                if !Self::wait_inbound_liveness(&mut rx, Duration::from_secs(4)).await {
-                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
-                }
-            });
-        }
     }
 
     pub(super) fn require_online_session(

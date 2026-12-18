@@ -429,6 +429,110 @@ impl<K: Eq + std::hash::Hash + Clone, V> TopicCoalescer<K, V> {
     }
 }
 
+// Outbox workers can publish after a failed write without owning the core or its runtime.
+pub(super) struct CoreNotifications {
+    subscribers: Mutex<Vec<Arc<dyn CoreEventSubscriber>>>,
+    revision: AtomicU64,
+    pub(super) app_in_background: Arc<AtomicBool>,
+    pub(super) pending_bg_resync: AtomicBool,
+}
+
+impl CoreNotifications {
+    pub(super) fn new() -> Self {
+        Self {
+            subscribers: Mutex::new(Vec::new()),
+            revision: AtomicU64::new(1),
+            app_in_background: Arc::new(AtomicBool::new(false)),
+            pending_bg_resync: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn emit(&self, make_event: impl FnOnce(u64) -> CoreNotification) {
+        let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.app_in_background.load(Ordering::Relaxed) {
+            self.pending_bg_resync.store(true, Ordering::Relaxed);
+            return;
+        }
+        let ev = make_event(rev);
+        let subs = self
+            .subscribers
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for s in subs {
+            s.on_notification(ev.clone());
+        }
+    }
+}
+
+impl OrbitAppCore {
+    pub(super) fn emit(&self, make_event: impl FnOnce(u64) -> CoreNotification) {
+        self.notifications.emit(make_event);
+    }
+
+    fn wrap_subscriber(
+        &self,
+        options: SubscribeOptions,
+        sub: Arc<dyn CoreEventSubscriber>,
+    ) -> Arc<dyn CoreEventSubscriber> {
+        if options.min_interval_ms == 0 {
+            if options.include_terminal_raw_bytes {
+                sub
+            } else {
+                Arc::new(StripTerminalBytesSubscriber { downstream: sub })
+            }
+        } else {
+            Arc::new(CoalescingSubscriber::new(
+                sub,
+                self.runtime.clone(),
+                Duration::from_millis(options.min_interval_ms),
+                options.include_terminal_raw_bytes,
+            ))
+        }
+    }
+
+    pub fn subscribe(&self, sub: Arc<dyn CoreEventSubscriber>) {
+        self.subscribe_with_options(SubscribeOptions::default(), sub);
+    }
+
+    pub fn subscribe_coalesced(&self, min_interval_ms: u64, sub: Arc<dyn CoreEventSubscriber>) {
+        self.subscribe_with_options(
+            SubscribeOptions {
+                min_interval_ms,
+                include_terminal_raw_bytes: false,
+            },
+            sub,
+        );
+    }
+
+    pub fn subscribe_with_options(
+        &self,
+        options: SubscribeOptions,
+        sub: Arc<dyn CoreEventSubscriber>,
+    ) {
+        let wrapped = self.wrap_subscriber(options, sub);
+        if let Ok(mut guard) = self.notifications.subscribers.lock() {
+            guard.push(wrapped);
+        }
+    }
+
+    pub fn replace_subscribers(
+        &self,
+        options: SubscribeOptions,
+        sub: Arc<dyn CoreEventSubscriber>,
+    ) {
+        let wrapped = self.wrap_subscriber(options, sub);
+        if let Ok(mut guard) = self.notifications.subscribers.lock() {
+            guard.clear();
+            guard.push(wrapped);
+        }
+    }
+}
+
 pub(super) struct StripTerminalBytesSubscriber {
     pub(super) downstream: Arc<dyn CoreEventSubscriber>,
 }

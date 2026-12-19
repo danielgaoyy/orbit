@@ -652,26 +652,64 @@ extension OrbitMacAppStore {
     }
 
     @discardableResult
-    public func addProjectDirectory(hostId: String, directory: String) async -> Bool {
-        guard !directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+    public func addProjectDirectory(hostId: String, directory: String, name: String? = nil) async -> Bool {
+        guard !hostId.isEmpty,
+              !directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let core = session?.core else { return false }
         // Preserve trailing spaces on valid POSIX paths (apps/AGENTS.md §3).
-        let name = OrbitPathLogic.basename(directory)
+        let explicitName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedName = explicitName.isEmpty ? OrbitPathLogic.basename(directory) : explicitName
+        let displayName = resolvedName.isEmpty ? directory : resolvedName
         do {
-            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+            let created: FfiClientProject = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.upsertProject(
                     projectId: nil,
                     hostId: hostId,
-                    name: name.isEmpty ? directory : name,
+                    name: displayName,
                     directories: [directory]
                 )
             }
             guard session != nil else { return false }
+
+            // Unhide every key variant (canonical `hostId::norm`, legacy `proj:hostId::norm`, raw,
+            // and `projectId`) and uncollapse the added project, mirroring Tauri `addProjectDirectory`.
+            var keysToUnhide = OrbitMacSidebarPresentation.projectHiddenKeyCandidates(
+                hostId: hostId,
+                primaryCwd: directory,
+                projectId: created.projectId
+            )
+            if let createdPrimary = created.directories.first, !createdPrimary.isEmpty {
+                keysToUnhide.formUnion(
+                    OrbitMacSidebarPresentation.projectHiddenKeyCandidates(
+                        hostId: hostId,
+                        primaryCwd: createdPrimary,
+                        projectId: created.projectId
+                    )
+                )
+            }
+            var hiddenPatch: [String: Bool] = [:]
+            for key in keysToUnhide {
+                sidebarPrefs.hiddenProjectKeys.remove(key)
+                hiddenPatch[key] = false
+            }
+            collapsedProjectIds.remove(created.projectId)
+            enqueueUiPreferencesWrite(
+                patch: FfiClientUiPreferencesPatch(
+                    collapsedProjectIds: [created.projectId: false],
+                    hiddenProjectKeys: hiddenPatch.isEmpty ? nil : hiddenPatch
+                ),
+                refreshSidebarAfter: true
+            )
+
+            await fleet.refreshOverview(core: core)
             await fleet.refreshSidebar(core: core)
-            showToast("\(OrbitL10n.tr("Add Project")): \(name.isEmpty ? directory : name)")
+            syncDerivedActiveState()
+            startNewSessionDraft(hostId: hostId, cwd: created.directories.first ?? directory)
+            showToast("\(OrbitL10n.tr("Add Project")): \(displayName)", style: .success)
             return true
         } catch {
-            showToast(error.localizedDescription)
+            lastActionError = error.localizedDescription
+            showToast(error.localizedDescription, style: .error)
             return false
         }
     }

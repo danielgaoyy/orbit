@@ -1592,6 +1592,7 @@ struct OrbitMacSidebarView: View {
         let flatRows = structuralIndex.buildFlatRows(
             selectedHostId: store.fleet.selectedHostId,
             selectedAgentId: store.fleet.selectedAgentId,
+            activeCwd: store.activeCwd,
             isConversationMode: store.workspacePanel == .conversation,
             isDraftNewSession: store.isDraftNewSession,
             hasFilterActive: hasFilterActive,

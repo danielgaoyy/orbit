@@ -5079,4 +5079,703 @@ final class OrbitMacTests: XCTestCase {
         let tunnels = OrbitActivePreviewTunnelLogic.parseTunnels(from: ["h1::5173": "http://127.0.0.1:49152"])
         XCTAssertEqual(tunnels.first?.port, 5173)
     }
+
+    @MainActor
+    func testStepWorkFoldAndThoughtSummaryAlignWithTauriContract() {
+        func makeCounts(
+            actionSteps: UInt32 = 0,
+            thoughtCount: UInt32 = 0,
+            unrecoveredFailures: UInt32 = 0
+        ) -> FfiTurnWorkCounts {
+            FfiTurnWorkCounts(
+                editedFileCount: 0,
+                createdFileCount: 0,
+                commandCount: actionSteps,
+                readFileCount: 0,
+                searchCount: 0,
+                subagentCount: 0,
+                mcpServerCount: 0,
+                otherToolCount: 0,
+                thoughtCount: thoughtCount,
+                narrationCount: 0,
+                actionSteps: actionSteps,
+                totalSteps: actionSteps + thoughtCount,
+                failedCount: unrecoveredFailures,
+                deniedCount: 0,
+                unrecoveredFailureCount: unrecoveredFailures,
+                additions: 0,
+                deletions: 0
+            )
+        }
+
+        func makeTurn(
+            segments: [FfiTurnLiveSegment],
+            hasUnrecoveredError: Bool = false,
+            foldHint: FfiTurnFoldHint? = nil
+        ) -> FfiStageTurn {
+            FfiStageTurn(
+                key: "t_fold",
+                turnIndex: 0,
+                anchorSeq: 1,
+                userPrompt: nil,
+                agentMessage: nil,
+                isCompactionCommand: false,
+                foldedSteps: [],
+                workCounts: makeCounts(),
+                workSummaryLabel: "Ran a command",
+                workSummaryLiveLabel: "Running command…",
+                workSummaryLiveDetail: nil,
+                workSummaryIncludesFailure: false,
+                thoughtDurationMs: 5_000,
+                workDurationMs: 12_000,
+                turnDurationMs: 14_000,
+                terminalReply: nil,
+                lastAssistantReply: nil,
+                notices: [],
+                compactions: [],
+                liveSegments: segments,
+                turnDiffs: [],
+                hasError: hasUnrecoveredError,
+                hasUnrecoveredError: hasUnrecoveredError,
+                hasActiveItem: false,
+                startedAtMs: 1_700_000_000,
+                completedAtMs: 1_700_000_014,
+                latestActivityMs: 1_700_000_014,
+                latestVisibleProgressMs: 1_700_000_014,
+                foldHint: foldHint,
+                displaySegments: segments,
+                hasVisibleBody: true,
+                forkUpToSeq: 10,
+                footerReplyText: "Done.",
+                effectiveWorkDurationMs: 12_000
+            )
+        }
+
+        let thoughtItem = FfiTimelineItem.assistantThinking(
+            seq: 2,
+            itemId: "th_1",
+            text: "Checking layout bounds",
+            headline: "",
+            timestampMs: 1_700_000_001
+        )
+        let shellItem = FfiTimelineItem.toolCall(
+            seq: 3,
+            callId: "c_1",
+            status: .completed,
+            summaryTitle: "Run swift test",
+            previewBody: nil,
+            detail: .shell(command: "swift test", cwd: "/repo", exitCode: 0, outputPreview: "ok"),
+            stepDescriptor: nil,
+            diffFiles: [],
+            timestampMs: 1_700_000_002
+        )
+        let interimReply = FfiTimelineItem.assistantMessage(
+            seq: 4,
+            itemId: "m_interim",
+            text: "Checking the second file next.",
+            streaming: false,
+            blocks: [],
+            timestampMs: 1_700_000_004
+        )
+        let finalReply = FfiTimelineItem.assistantMessage(
+            seq: 5,
+            itemId: "m_final",
+            text: "All checks passed.",
+            streaming: false,
+            blocks: [],
+            timestampMs: 1_700_000_014
+        )
+        let streamingReply = FfiTimelineItem.assistantMessage(
+            seq: 6,
+            itemId: "m_stream",
+            text: "Still typing…",
+            streaming: true,
+            blocks: [],
+            timestampMs: 1_700_000_015
+        )
+
+        // 1. Thought-only detection & Tauri-aligned thought summary labels.
+        let thoughtSummary = FfiWorkSummaryResult(
+            counts: makeCounts(actionSteps: 0, thoughtCount: 1),
+            label: "Thought about it",
+            liveLabel: "Thinking…",
+            liveDetail: nil,
+            labelIncludesFailure: false
+        )
+        let toolSummary = FfiWorkSummaryResult(
+            counts: makeCounts(actionSteps: 1, thoughtCount: 1, unrecoveredFailures: 1),
+            label: "Ran a command",
+            liveLabel: "Running swift test",
+            liveDetail: nil,
+            labelIncludesFailure: false
+        )
+        XCTAssertTrue(OrbitMacStageLogic.isThoughtOnlyStepGroup(items: [thoughtItem], summary: thoughtSummary))
+        XCTAssertFalse(OrbitMacStageLogic.isThoughtOnlyStepGroup(items: [thoughtItem, shellItem], summary: toolSummary))
+        XCTAssertEqual(
+            OrbitMacStageLogic.formatThoughtSummaryLabel(durationMs: 5_000, thoughtCount: 1),
+            OrbitL10n.fmt("Thought for %@", "5s")
+        )
+        XCTAssertEqual(
+            OrbitMacStageLogic.formatThoughtSummaryLabel(durationMs: nil, thoughtCount: 1),
+            OrbitL10n.tr("Thought about it")
+        )
+        XCTAssertEqual(
+            OrbitMacStageLogic.formatThoughtSummaryLabel(durationMs: nil, thoughtCount: 3),
+            OrbitL10n.tr("Thought process")
+        )
+
+        // 2. Pure thinking-only turns do NOT wrap behind `Worked for` (keep dedicated Thought disclosure).
+        let thoughtOnlySegments: [FfiTurnLiveSegment] = [
+            .stepGroup(
+                key: "sg_thought",
+                firstSeq: 2,
+                items: [thoughtItem],
+                summary: thoughtSummary,
+                thoughtDurationMs: 5_000,
+                workDurationMs: nil,
+                startedAtMs: 1_700_000_001,
+                latestActivityMs: 1_700_000_006,
+                hasFollowingContent: true,
+                hasRunningStep: false,
+                workOrdinal: 0,
+                foldHint: nil
+            ),
+            .assistantMessage(key: "am_final", item: finalReply),
+        ]
+        XCTAssertFalse(
+            OrbitMacStageLogic.resolveCompletedTurnWorkFold(
+                turn: makeTurn(segments: thoughtOnlySegments),
+                segments: thoughtOnlySegments,
+                isTurnActive: false
+            ).shouldWrap
+        )
+
+        // 3. Interim assistant replies stay top-level and prevent `Worked for` wrapping.
+        let toolSeg: FfiTurnLiveSegment = .stepGroup(
+            key: "sg_tool",
+            firstSeq: 3,
+            items: [shellItem],
+            summary: toolSummary,
+            thoughtDurationMs: nil,
+            workDurationMs: 12_000,
+            startedAtMs: 1_700_000_002,
+            latestActivityMs: 1_700_000_014,
+            hasFollowingContent: true,
+            hasRunningStep: false,
+            workOrdinal: 0,
+            foldHint: nil
+        )
+        let multiReplySegments: [FfiTurnLiveSegment] = [
+            toolSeg,
+            .assistantMessage(key: "am_interim", item: interimReply),
+            .assistantMessage(key: "am_final", item: finalReply),
+        ]
+        XCTAssertFalse(
+            OrbitMacStageLogic.resolveCompletedTurnWorkFold(
+                turn: makeTurn(segments: multiReplySegments),
+                segments: multiReplySegments,
+                isTurnActive: false
+            ).shouldWrap
+        )
+
+        // 4. Streaming final replies or explicit `isWorkedOnlyFoldable == false` foldHints skip wrapping.
+        let streamingSegments: [FfiTurnLiveSegment] = [
+            toolSeg,
+            .assistantMessage(key: "am_stream", item: streamingReply),
+        ]
+        XCTAssertFalse(
+            OrbitMacStageLogic.resolveCompletedTurnWorkFold(
+                turn: makeTurn(segments: streamingSegments),
+                segments: streamingSegments,
+                isTurnActive: false
+            ).shouldWrap
+        )
+        let settledSegments: [FfiTurnLiveSegment] = [
+            toolSeg,
+            .assistantMessage(key: "am_final", item: finalReply),
+        ]
+        let blockedHint = FfiTurnFoldHint(
+            threshold: 12,
+            recentVisible: 8,
+            hiddenCount: 0,
+            isWorkedOnlyFoldable: false,
+            trailingFailureStart: nil
+        )
+        XCTAssertFalse(
+            OrbitMacStageLogic.resolveCompletedTurnWorkFold(
+                turn: makeTurn(segments: settledSegments, foldHint: blockedHint),
+                segments: settledSegments,
+                isTurnActive: false
+            ).shouldWrap
+        )
+
+        // 5. Pure pre-final tool step group wraps cleanly and respects `turn.hasUnrecoveredError`.
+        let recoveredFold = OrbitMacStageLogic.resolveCompletedTurnWorkFold(
+            turn: makeTurn(segments: settledSegments, hasUnrecoveredError: false),
+            segments: settledSegments,
+            isTurnActive: false
+        )
+        XCTAssertTrue(recoveredFold.shouldWrap)
+        XCTAssertEqual(recoveredFold.unrecoveredFailureCount, 0)
+        XCTAssertFalse(recoveredFold.autoOpenForError)
+
+        let failedFold = OrbitMacStageLogic.resolveCompletedTurnWorkFold(
+            turn: makeTurn(segments: settledSegments, hasUnrecoveredError: true),
+            segments: settledSegments,
+            isTurnActive: false
+        )
+        XCTAssertTrue(failedFold.shouldWrap)
+        XCTAssertEqual(failedFold.unrecoveredFailureCount, 1)
+        XCTAssertTrue(failedFold.autoOpenForError)
+    }
+
+    @MainActor
+    func testTopAnchoredDisclosureLayoutClampedScrollBoxAndRightSideChevronGeometry() {
+        func renderAndMeasure<V: View>(_ view: V, size: NSSize = NSSize(width: 480, height: 320)) {
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(origin: .zero, size: size)
+            let window = NSWindow(
+                contentRect: host.frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+            host.layoutSubtreeIfNeeded()
+            window.orderOut(nil)
+        }
+
+        // 1. Top-anchored disclosure layout interpolates height cleanly 0 -> 0.5 -> 1.0 with zero overlap
+        // against following sibling content and strict top pinning.
+        let naturalContentHeight: CGFloat = 120
+        for progress in [CGFloat(0.0), CGFloat(0.5), CGFloat(1.0)] {
+            var disclosureRect: CGRect = .zero
+            var innerRect: CGRect = .zero
+            var siblingRect: CGRect = .zero
+
+            let stack = VStack(alignment: .leading, spacing: 0) {
+                OrbitMacTopAnchoredDisclosureLayout(progress: progress) {
+                    Color.clear
+                        .frame(width: 300, height: naturalContentHeight)
+                        .background(
+                            GeometryReader { proxy in
+                                let rect = proxy.frame(in: .named("stage"))
+                                Color.clear
+                                    .onAppear { innerRect = rect }
+                                    .onChange(of: rect) { _, next in innerRect = next }
+                            }
+                        )
+                }
+                .clipped()
+                .background(
+                    GeometryReader { proxy in
+                        let rect = proxy.frame(in: .named("stage"))
+                        Color.clear
+                            .onAppear { disclosureRect = rect }
+                            .onChange(of: rect) { _, next in disclosureRect = next }
+                    }
+                )
+
+                Text("Following assistant reply")
+                    .frame(height: 24)
+                    .background(
+                        GeometryReader { proxy in
+                            let rect = proxy.frame(in: .named("stage"))
+                            Color.clear
+                                .onAppear { siblingRect = rect }
+                                .onChange(of: rect) { _, next in siblingRect = next }
+                        }
+                    )
+            }
+            .coordinateSpace(name: "stage")
+            .frame(width: 360, alignment: .topLeading)
+
+            renderAndMeasure(stack)
+
+            let expectedHeight = naturalContentHeight * progress
+            XCTAssertEqual(
+                disclosureRect.height,
+                expectedHeight,
+                accuracy: 1.0,
+                "Disclosure height at progress \(progress) should equal \(expectedHeight)"
+            )
+            XCTAssertEqual(
+                innerRect.minY,
+                disclosureRect.minY,
+                accuracy: 1.0,
+                "Expanding/collapsing child must stay pinned at top edge"
+            )
+            XCTAssertGreaterThanOrEqual(
+                siblingRect.minY,
+                disclosureRect.maxY - 0.5,
+                "Following sibling must never overlap disclosure bounds at progress \(progress)"
+            )
+        }
+
+        // 2. `OrbitMacBoundedScrollBox` caps tall outputs strictly at `maxHeight` with zero sibling overlap,
+        // while keeping short outputs compact.
+        var shortBoxRect: CGRect = .zero
+        var tallBoxRect: CGRect = .zero
+        var afterTallRect: CGRect = .zero
+        let longOutput = (1...50).map { "Output line \($0): swift test verification" }.joined(separator: "\n")
+
+        let boundedHarness = VStack(alignment: .leading, spacing: 6) {
+            OrbitMacBoundedScrollBox(maxHeight: 120) {
+                Text("Short output")
+                    .font(.system(size: 12, design: .monospaced))
+                    .padding(6)
+            }
+            .background(
+                GeometryReader { proxy in
+                    let rect = proxy.frame(in: .named("bounded"))
+                    Color.clear
+                        .onAppear { shortBoxRect = rect }
+                        .onChange(of: rect) { _, next in shortBoxRect = next }
+                }
+            )
+
+            OrbitMacBoundedScrollBox(maxHeight: 120) {
+                Text(longOutput)
+                    .font(.system(size: 12, design: .monospaced))
+                    .padding(6)
+            }
+            .background(
+                GeometryReader { proxy in
+                    let rect = proxy.frame(in: .named("bounded"))
+                    Color.clear
+                        .onAppear { tallBoxRect = rect }
+                        .onChange(of: rect) { _, next in tallBoxRect = next }
+                }
+            )
+
+            Text("Next step row")
+                .frame(height: 20)
+                .background(
+                    GeometryReader { proxy in
+                        let rect = proxy.frame(in: .named("bounded"))
+                        Color.clear
+                            .onAppear { afterTallRect = rect }
+                            .onChange(of: rect) { _, next in afterTallRect = next }
+                    }
+                )
+        }
+        .coordinateSpace(name: "bounded")
+        .frame(width: 400, alignment: .topLeading)
+
+        renderAndMeasure(boundedHarness, size: NSSize(width: 440, height: 420))
+
+        XCTAssertGreaterThan(shortBoxRect.height, 14)
+        XCTAssertLessThan(shortBoxRect.height, 80, "Short step output must not inflate to maxHeight")
+        XCTAssertLessThanOrEqual(tallBoxRect.height, 120.5, "Tall step output must stay strictly <= maxHeight")
+        XCTAssertGreaterThanOrEqual(
+            afterTallRect.minY,
+            tallBoxRect.maxY + 5.0,
+            "Next step row must start strictly below capped scroll box with zero overlap"
+        )
+
+        // 3. Trailing disclosure chevron always lays out to the right of the label even under truncation.
+        var labelRect: CGRect = .zero
+        var chevronRect: CGRect = .zero
+        let triggerRow = HStack(spacing: 5) {
+            Text("Edited apps/macos/Sources/Stage/OrbitMacStageStepTraceView.swift")
+                .font(.system(size: 12.5, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .background(
+                    GeometryReader { proxy in
+                        let rect = proxy.frame(in: .named("trigger"))
+                        Color.clear
+                            .onAppear { labelRect = rect }
+                            .onChange(of: rect) { _, next in labelRect = next }
+                    }
+                )
+            OrbitMacDisclosureChevron(isExpanded: false, isHovered: false, size: 9.5)
+                .background(
+                    GeometryReader { proxy in
+                        let rect = proxy.frame(in: .named("trigger"))
+                        Color.clear
+                            .onAppear { chevronRect = rect }
+                            .onChange(of: rect) { _, next in chevronRect = next }
+                    }
+                )
+        }
+        .frame(maxWidth: 220, alignment: .leading)
+        .coordinateSpace(name: "trigger")
+
+        renderAndMeasure(triggerRow, size: NSSize(width: 240, height: 32))
+
+        XCTAssertGreaterThan(labelRect.width, 40)
+        XCTAssertGreaterThan(chevronRect.width, 4, "Chevron must keep non-zero fixed width under truncation")
+        XCTAssertGreaterThanOrEqual(
+            chevronRect.minX,
+            labelRect.maxX - 0.5,
+            "Step disclosure chevron must sit on the right side of the label"
+        )
+    }
+
+    @MainActor
+    func testSidebarHiddenProjectOverlayAndLocalHostProjectsParity() {
+        func makeCard(id: String, cwd: String, archivedAt: String? = nil) -> FfiAgentCard {
+            FfiAgentCard(
+                agentId: id,
+                workspaceId: "ws_\(id)",
+                cwd: cwd,
+                title: "Session \(id)",
+                provider: .claudeCode,
+                providerLabel: "Claude Code",
+                model: nil,
+                effort: nil,
+                fastMode: false,
+                mode: .default,
+                statusLabel: "Idle",
+                isRunning: false,
+                hasBackgroundTasks: false,
+                hasArmedTimers: false,
+                hasRunningSubagents: false,
+                hasPendingAsyncWork: false,
+                isAwaitingPermission: false,
+                parentAgentId: nil,
+                parentHostId: nil,
+                archivedAtRfc3339: archivedAt,
+                handle: nil,
+                clusterSuggestion: nil,
+                worktreeBranch: nil,
+                taskSummary: nil,
+                forkedFromAgentId: nil,
+                forkedAtSeq: nil,
+                acpAgentId: nil,
+                attentionLabel: nil,
+                latestSeq: 2,
+                createdAtRfc3339: "2026-12-19T00:00:00Z",
+                lastHumanPromptAtRfc3339: "2026-12-19T00:00:00Z",
+                updatedAtRfc3339: "2026-12-19T00:00:00Z",
+                isPinned: false,
+                seenSeq: 2,
+                isUnread: false,
+                queuedPrompts: [],
+                labels: [:],
+                isPersonalRouter: false,
+                isForegroundRunning: false
+            )
+        }
+
+        // 1. Canonical lookup key & multi-format candidate set match Tauri + Rust Core.
+        XCTAssertEqual(
+            OrbitMacSidebarPresentation.projectHiddenLookupKey(
+                hostId: "h_local",
+                primaryCwd: "/Users/jess/Code/orbit/"
+            ),
+            "h_local::/Users/jess/Code/orbit"
+        )
+        let candidates = OrbitMacSidebarPresentation.projectHiddenKeyCandidates(
+            hostId: "h_local",
+            primaryCwd: "/Users/jess/Code/orbit/",
+            projectId: "proj_id_1",
+            scopeKey: "proj:h_local::/Users/jess/Code/orbit"
+        )
+        XCTAssertTrue(candidates.contains("h_local::/Users/jess/Code/orbit"))
+        XCTAssertTrue(candidates.contains("proj:h_local::/Users/jess/Code/orbit"))
+        XCTAssertTrue(candidates.contains("h_local::/Users/jess/Code/orbit/"))
+        XCTAssertTrue(candidates.contains("proj_id_1"))
+
+        let activeConv = FfiSidebarConversation(
+            hostId: "h_local",
+            agent: makeCard(id: "ag_active", cwd: "/Users/jess/Code/active-app"),
+            isWorktree: false,
+            isPinned: false,
+            isUnread: false,
+            seenSeq: 2
+        )
+        let archivedConv = FfiSidebarConversation(
+            hostId: "h_local",
+            agent: makeCard(id: "ag_arch", cwd: "/Users/jess/Code/archived-only", archivedAt: "2026-12-19T01:00:00Z"),
+            isWorktree: false,
+            isPinned: false,
+            isUnread: false,
+            seenSeq: 2
+        )
+        let curatedWs = FfiSidebarWorkspaceGroup(
+            workspaceId: "ws_curated",
+            title: "Launch",
+            missionGoal: "",
+            cwd: "/Users/jess/Code/curated-app",
+            gitBranch: "main",
+            isWorktree: false,
+            boardRevision: 1,
+            hasConflict: false,
+            peerCount: 0,
+            runningCount: 0,
+            unreadCount: 0,
+            isMultiAgent: false,
+            isCurated: true,
+            conversations: [],
+            scopeKey: "ws:h_local::ws_curated",
+            isCollapsed: false
+        )
+
+        let pinnedLocal = FfiSidebarProjectGroup(
+            id: "h_local::/Users/jess/Code/pinned-app",
+            hostId: "h_local",
+            name: "pinned-app",
+            primaryCwd: "/Users/jess/Code/pinned-app",
+            directories: ["/Users/jess/Code/pinned-app"],
+            gitBranch: "main",
+            isGitRepo: true,
+            nestedGitRepos: [],
+            pinnedProjectId: "h_local::/Users/jess/Code/pinned-app",
+            isHomeWorkspace: false,
+            sortWeightMs: 100,
+            sortOrderKey: "a",
+            conversations: [],
+            workspaces: [],
+            unclassifiedConversations: [],
+            scopeKey: "proj:h_local::/Users/jess/Code/pinned-app"
+        )
+        let activeConvsLocal = FfiSidebarProjectGroup(
+            id: "h_local::/Users/jess/Code/active-app",
+            hostId: "h_local",
+            name: "active-app",
+            primaryCwd: "/Users/jess/Code/active-app",
+            directories: ["/Users/jess/Code/active-app"],
+            gitBranch: "main",
+            isGitRepo: true,
+            nestedGitRepos: [],
+            pinnedProjectId: nil,
+            isHomeWorkspace: false,
+            sortWeightMs: 99,
+            sortOrderKey: "b",
+            conversations: [activeConv],
+            workspaces: [],
+            unclassifiedConversations: [activeConv],
+            scopeKey: "proj:h_local::/Users/jess/Code/active-app"
+        )
+        let curatedLocal = FfiSidebarProjectGroup(
+            id: "h_local::/Users/jess/Code/curated-app",
+            hostId: "h_local",
+            name: "curated-app",
+            primaryCwd: "/Users/jess/Code/curated-app",
+            directories: ["/Users/jess/Code/curated-app"],
+            gitBranch: "main",
+            isGitRepo: true,
+            nestedGitRepos: [],
+            pinnedProjectId: nil,
+            isHomeWorkspace: false,
+            sortWeightMs: 98,
+            sortOrderKey: "c",
+            conversations: [],
+            workspaces: [curatedWs],
+            unclassifiedConversations: [],
+            scopeKey: "proj:h_local::/Users/jess/Code/curated-app"
+        )
+        let activeTargetEmptyLocal = FfiSidebarProjectGroup(
+            id: "h_local::/Users/jess/Code/draft-target",
+            hostId: "h_local",
+            name: "draft-target",
+            primaryCwd: "/Users/jess/Code/draft-target",
+            directories: ["/Users/jess/Code/draft-target"],
+            gitBranch: "main",
+            isGitRepo: true,
+            nestedGitRepos: [],
+            pinnedProjectId: nil,
+            isHomeWorkspace: false,
+            sortWeightMs: 97,
+            sortOrderKey: "d",
+            conversations: [],
+            workspaces: [],
+            unclassifiedConversations: [],
+            scopeKey: "proj:h_local::/Users/jess/Code/draft-target"
+        )
+        let hiddenEmptyLocal = FfiSidebarProjectGroup(
+            id: "h_local::/Users/jess/Code/hidden-empty",
+            hostId: "h_local",
+            name: "hidden-empty",
+            primaryCwd: "/Users/jess/Code/hidden-empty",
+            directories: ["/Users/jess/Code/hidden-empty"],
+            gitBranch: "main",
+            isGitRepo: true,
+            nestedGitRepos: [],
+            pinnedProjectId: nil,
+            isHomeWorkspace: false,
+            sortWeightMs: 96,
+            sortOrderKey: "e",
+            conversations: [],
+            workspaces: [],
+            unclassifiedConversations: [],
+            scopeKey: "proj:h_local::/Users/jess/Code/hidden-empty"
+        )
+        let allArchivedLocal = FfiSidebarProjectGroup(
+            id: "h_local::/Users/jess/Code/archived-only",
+            hostId: "h_local",
+            name: "archived-only",
+            primaryCwd: "/Users/jess/Code/archived-only",
+            directories: ["/Users/jess/Code/archived-only"],
+            gitBranch: "main",
+            isGitRepo: true,
+            nestedGitRepos: [],
+            pinnedProjectId: nil,
+            isHomeWorkspace: false,
+            sortWeightMs: 95,
+            sortOrderKey: "f",
+            conversations: [archivedConv],
+            workspaces: [],
+            unclassifiedConversations: [archivedConv],
+            scopeKey: "proj:h_local::/Users/jess/Code/archived-only"
+        )
+
+        let sidebar = FfiFleetSidebar(
+            revision: 12,
+            projects: [
+                pinnedLocal,
+                activeConvsLocal,
+                curatedLocal,
+                activeTargetEmptyLocal,
+                hiddenEmptyLocal,
+                allArchivedLocal,
+            ],
+            launchpadProjects: [],
+            needsAttention: [],
+            pinnedConversations: [],
+            sort: .recent,
+            filter: .all
+        )
+        let index = OrbitMacSidebarStructuralIndex(sidebar: sidebar, hosts: [])
+        // Even if every local project's key exists in `hiddenProjectKeys` (via Tauri or legacy macOS format),
+        // pinned, active-conversation, curated-workspace, and active-target local projects MUST stay visible.
+        let hiddenKeys: Set<String> = [
+            "proj:h_local::/Users/jess/Code/pinned-app",
+            "h_local::/Users/jess/Code/active-app",
+            "proj:h_local::/Users/jess/Code/curated-app",
+            "h_local::/Users/jess/Code/draft-target",
+            "h_local::/Users/jess/Code/hidden-empty",
+        ]
+        let rows = index.buildFlatRows(
+            selectedHostId: "h_local",
+            selectedAgentId: nil,
+            activeCwd: "/Users/jess/Code/draft-target/",
+            isConversationMode: true,
+            isDraftNewSession: true,
+            hasFilterActive: false,
+            bootIsReady: true,
+            isProjectCollapsed: { _ in false },
+            collapsedWorkspaceIds: [],
+            expandedMoreProjectIds: [],
+            hiddenProjectKeys: hiddenKeys
+        )
+        let visibleProjectIds = Set(
+            rows.compactMap { row -> String? in
+                if case let .projectHeader(model) = row { return model.projectId }
+                return nil
+            }
+        )
+
+        XCTAssertTrue(visibleProjectIds.contains(pinnedLocal.id), "Pinned local project must never be hidden by stale hiddenProjectKeys")
+        XCTAssertTrue(visibleProjectIds.contains(activeConvsLocal.id), "Local project with active conversations must stay visible")
+        XCTAssertTrue(visibleProjectIds.contains(curatedLocal.id), "Local project with curated workspace must stay visible")
+        XCTAssertTrue(visibleProjectIds.contains(activeTargetEmptyLocal.id), "Active-target local project must stay visible")
+        XCTAssertFalse(visibleProjectIds.contains(hiddenEmptyLocal.id), "Empty unpinned non-active project in hiddenProjectKeys stays hidden")
+        XCTAssertFalse(visibleProjectIds.contains(allArchivedLocal.id), "All-archived unpinned non-active project stays hidden")
+    }
 }

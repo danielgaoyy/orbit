@@ -499,40 +499,20 @@ struct OrbitMacRemoteFolderPickerSheet: View {
         isAdding = true
         Task { @MainActor in
             defer { isAdding = false }
-            guard let core = store.session?.core else {
+            guard store.session != nil else {
                 alertErrorMessage = OrbitL10n.tr("Orbit Core is not ready yet")
                 return
             }
             let name = OrbitPathLogic.basename(trimmed)
-            do {
-                _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.upsertProject(
-                        projectId: nil,
-                        hostId: host.hostId,
-                        name: name.isEmpty ? trimmed : name,
-                        directories: [trimmed]
-                    )
-                }
-                guard store.session != nil else { return }
-                let projectKey = "\(host.hostId)::\(trimmed)"
-                let normKey = "\(host.hostId)::\(OrbitProjectMatcher.normalizeProjectPath(trimmed))"
-                var unhidePatch: [String: Bool] = [:]
-                for candidate in [projectKey, normKey] {
-                    if store.sidebarPrefs.hiddenProjectKeys.remove(candidate) != nil {
-                        unhidePatch[candidate] = false
-                    }
-                }
-                if !unhidePatch.isEmpty {
-                    store.enqueueUiPreferencesWrite(
-                        patch: FfiClientUiPreferencesPatch(hiddenProjectKeys: unhidePatch),
-                        refreshSidebarAfter: false
-                    )
-                }
-                await store.fleet.refreshSidebar(core: core)
-                store.showToast("\(OrbitL10n.tr("Add Project")): \(name.isEmpty ? trimmed : name)", style: .success)
+            let ok = await store.addProjectDirectory(
+                hostId: host.hostId,
+                directory: trimmed,
+                name: name.isEmpty ? trimmed : name
+            )
+            if ok {
                 onDismiss()
-            } catch {
-                alertErrorMessage = error.localizedDescription
+            } else {
+                alertErrorMessage = store.lastActionError ?? OrbitL10n.tr("Failed to add project")
             }
         }
     }

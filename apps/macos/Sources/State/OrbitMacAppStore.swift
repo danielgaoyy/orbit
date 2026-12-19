@@ -253,6 +253,20 @@ public final class OrbitMacAppStore {
         return fleet.activeScope
     }
 
+    /// Effective scope for the Right Inspector (`docs/design/side-panel.md` §2):
+    /// returns the active conversation scope, OR `draft::hostId` while composing a new draft session
+    /// so Launchpad, Files, Terminal, Review, and Browser work seamlessly before the first prompt.
+    public var activeInspectorScope: OrbitSessionScopeKey? {
+        if let scope = activeScope {
+            return scope
+        }
+        guard workspacePanel == .conversation, isDraftNewSession else { return nil }
+        guard let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId, !hostId.isEmpty else {
+            return nil
+        }
+        return sidePanel.draftScopeKey(hostId: hostId)
+    }
+
     /// Lightweight O(1) active-stage scalar sync used on the 32ms streaming timeline fast path
     /// (zero fleet-wide host/agent iterations, zero dictionary allocations).
     private func syncActiveStageScalarsOnly() {
@@ -1403,7 +1417,12 @@ public final class OrbitMacAppStore {
         }
         fleet.selectSession(hostId: resolvedHost, agentId: nil, cwd: draftCwd)
         activeStageStore = nil
-        sidePanel.setActiveScope(hostId: nil, agentId: nil)
+        if let resolvedHost, !resolvedHost.isEmpty {
+            let draftScope = sidePanel.draftScopeKey(hostId: resolvedHost)
+            sidePanel.setActiveScope(hostId: draftScope.hostId, agentId: draftScope.agentId)
+        } else {
+            sidePanel.setActiveScope(hostId: nil, agentId: nil)
+        }
         syncLegacySideQuestionMirrorForActiveScope()
         syncDerivedActiveState()
 
@@ -1714,6 +1733,7 @@ public final class OrbitMacAppStore {
             composer.clearDraft(forKey: draftKey, core: core)
             publishLiveComposerDraft(forDraftKey: draftKey, text: "", immediate: true)
             attachmentsByDraftKey.removeValue(forKey: draftKey)
+            promoteDraftSidePanelScope(hostId: hostId, toAgentId: createdAgentId)
             if composer.activeDraftKey == draftKey {
                 selectSession(hostId: hostId, agentId: createdAgentId)
             }
@@ -2002,8 +2022,10 @@ public final class OrbitMacAppStore {
         title: String? = nil,
         targetId: String? = nil
     ) {
-        guard let scope = activeScope else { return }
+        guard let scope = activeInspectorScope else { return }
+        let isLaunchpadVisible = workbench.isLaunchpadActiveByScopeKey[scope.storageKey] ?? false
         if sidePanel.isOpen,
+           !isLaunchpadVisible,
            let active = sidePanel.activeTab,
            active.kind == kind,
            targetId == nil || active.targetId == targetId {
@@ -2011,6 +2033,87 @@ public final class OrbitMacAppStore {
             return
         }
         openInspectorTab(kind, title: title, targetId: targetId)
+    }
+
+    public func openNewSideTabLaunchpad() {
+        guard let scope = activeInspectorScope else { return }
+        if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+        workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = true
+        sidePanel.setOpen(true, in: scope)
+    }
+
+    public func isSidePanelTabTargetAlive(_ tab: OrbitSidePanelTab) -> Bool {
+        let hostId = tab.hostId ?? activeInspectorScope?.hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId ?? ""
+        switch tab.kind {
+        case .subagent, .peerSplit:
+            if let rawTarget = tab.targetId, !rawTarget.isEmpty {
+                let parts = rawTarget.split(separator: "::", maxSplits: 1).map(String.init)
+                let targetHost = parts.count == 2 ? parts[0] : hostId
+                let targetAgent = parts.count == 2 ? parts[1] : rawTarget
+                if let agents = fleet.hostDetailsById[targetHost]?.agents {
+                    if let agent = agents.first(where: { $0.agentId == targetAgent }) {
+                        return agent.archivedAtRfc3339 == nil
+                    }
+                    // Allow provider-native subagents if providerSubagentId is present
+                    if tab.providerSubagentId != nil {
+                        return true
+                    }
+                    return false
+                }
+            }
+            return true
+        case .artifacts:
+            if let artifactId = tab.targetId, !artifactId.isEmpty,
+               let hostDetail = fleet.hostDetailsById[hostId],
+               !hostDetail.artifacts.isEmpty {
+                return hostDetail.artifacts.contains(where: { $0.artifactId == artifactId })
+            }
+            return true
+        default:
+            return true
+        }
+    }
+
+    @discardableResult
+    public func reopenLastClosedSideTab() -> OrbitSidePanelTab? {
+        guard let scope = activeInspectorScope else { return nil }
+        guard let restored = sidePanel.reopenLastClosedTab(
+            in: scope,
+            isTargetAlive: { [weak self] tab in
+                self?.isSidePanelTabTargetAlive(tab) ?? true
+            }
+        ) else {
+            return nil
+        }
+        workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = false
+        Task { @MainActor [weak self] in
+            await self?.refreshActiveInspectorContent(targetKind: restored.kind)
+        }
+        return restored
+    }
+
+    public func promoteDraftSidePanelScope(hostId: String, toAgentId: String) {
+        let draftScope = sidePanel.draftScopeKey(hostId: hostId)
+        let targetScope = OrbitSessionScopeKey(hostId: hostId, agentId: toAgentId)
+        if let wasLaunchpad = workbench.isLaunchpadActiveByScopeKey.removeValue(forKey: draftScope.storageKey) {
+            workbench.isLaunchpadActiveByScopeKey[targetScope.storageKey] = wasLaunchpad
+        }
+        if let comments = workbench.reviewCommentsByScopeKey.removeValue(forKey: draftScope.storageKey) {
+            workbench.reviewCommentsByScopeKey[targetScope.storageKey] = comments
+        }
+        if let viewed = workbench.viewedDiffPathsByScopeKey.removeValue(forKey: draftScope.storageKey) {
+            workbench.viewedDiffPathsByScopeKey[targetScope.storageKey] = viewed
+        }
+        if let reviewState = workbench.reviewViewStateByScopeKey.removeValue(forKey: draftScope.storageKey) {
+            workbench.storeReviewViewState(reviewState, forScopeKey: targetScope.storageKey)
+        }
+        sidePanel.promoteDraftScope(hostId: hostId, toAgentId: toAgentId)
+    }
+
+    public func cleanupInspectorResources(for scope: OrbitSessionScopeKey) {
+        sidePanel.dropScope(scope)
+        workbench.cleanupScopeState(scopeKey: scope.storageKey)
+        OrbitMacBrowserSurfaceRegistry.shared.evictScope(prefix: "\(scope.storageKey)::browser::")
     }
 
     public func openOverviewLink(_ item: OrbitOverviewLinkItem) {
@@ -2057,7 +2160,9 @@ public final class OrbitMacAppStore {
             }
         }
         for agentId in agentIds {
-            stagePool.evict(OrbitSessionScopeKey(hostId: hostId, agentId: agentId))
+            let childScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+            stagePool.evict(childScope)
+            cleanupInspectorResources(for: childScope)
         }
         await fleet.refreshHostDetail(hostId: hostId, core: core)
         await fleet.refreshSidebar(core: core)
@@ -2069,14 +2174,52 @@ public final class OrbitMacAppStore {
         }
     }
 
-    public func openInspectorTab(_ kind: OrbitSidePanelTabKind, title: String? = nil, targetId: String? = nil) {
-        guard let scope = activeScope else { return }
-        if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+    public func openInspectorTab(
+        _ kind: OrbitSidePanelTabKind,
+        title: String? = nil,
+        targetId: String? = nil,
+        source: OrbitSidePanelOpenSource = .user,
+        focusLine: Int? = nil,
+        focusEndLine: Int? = nil,
+        focusColumn: Int? = nil,
+        providerSubagentId: String? = nil,
+        parentAgentId: String? = nil,
+        threadKey: String? = nil
+    ) {
+        guard let scope = activeInspectorScope else { return }
+        if source == .user {
+            if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+            workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = false
+        }
         let resolvedTitle = title ?? Self.defaultTitle(for: kind)
-        let tabId = targetId.map { "\(kind.rawValue):\($0)" } ?? kind.rawValue
+        let tabId: String = {
+            if kind == .sideQuestion, let threadKey, !threadKey.isEmpty, threadKey != "default" {
+                return "\(kind.rawValue):\(threadKey)"
+            }
+            return targetId.map { "\(kind.rawValue):\($0)" } ?? kind.rawValue
+        }()
+        let existingNonce = sidePanel.state(for: scope).tabs.first(where: { $0.id == tabId })?.focusNonce ?? 0
+        let nextNonce: UInt64 = (focusLine != nil || focusEndLine != nil || focusColumn != nil)
+            ? (existingNonce &+ 1)
+            : existingNonce
         sidePanel.openTab(
-            OrbitSidePanelTab(id: tabId, kind: kind, title: resolvedTitle, targetId: targetId),
-            in: scope
+            OrbitSidePanelTab(
+                id: tabId,
+                kind: kind,
+                title: resolvedTitle,
+                targetId: targetId,
+                focusLine: focusLine,
+                focusEndLine: focusEndLine,
+                focusColumn: focusColumn,
+                focusNonce: nextNonce,
+                providerSubagentId: providerSubagentId,
+                parentAgentId: parentAgentId,
+                threadKey: threadKey,
+                hostId: scope.hostId,
+                cwd: activeCwd
+            ),
+            in: scope,
+            source: source
         )
         Task { @MainActor [weak self] in
             await self?.refreshActiveInspectorContent(targetKind: kind)
@@ -2784,7 +2927,7 @@ public final class OrbitMacAppStore {
         case .terminal: return OrbitL10n.tr("Terminal")
         case .subagent: return OrbitL10n.tr("Subagent")
         case .peerSplit: return OrbitL10n.tr("Peer")
-        case .sideQuestion: return OrbitL10n.tr("Side Q&A")
+        case .sideQuestion: return OrbitL10n.tr("Side Question")
         case .board: return OrbitL10n.tr("Board")
         case .scripts: return OrbitL10n.tr("Scripts")
         case .artifacts: return OrbitL10n.tr("Artifacts")

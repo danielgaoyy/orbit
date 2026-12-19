@@ -77,6 +77,12 @@ public struct OrbitSidePanelTab: Codable, Equatable, Hashable, Identifiable, Sen
     public var parentAgentId: String?
     /// Optional isolated thread key (e.g. per-invocation `/btw` side-question thread).
     public var threadKey: String?
+    /// Explicit host identifier bound to this tab (`docs/design/side-panel.md` §3).
+    public var hostId: String?
+    /// Explicit workspace working directory bound to this tab.
+    public var cwd: String?
+    /// Optional parent host identifier when a subagent/peer spans hosts.
+    public var parentHostId: String?
 
     public init(
         id: String,
@@ -90,7 +96,10 @@ public struct OrbitSidePanelTab: Codable, Equatable, Hashable, Identifiable, Sen
         focusNonce: UInt64 = 0,
         providerSubagentId: String? = nil,
         parentAgentId: String? = nil,
-        threadKey: String? = nil
+        threadKey: String? = nil,
+        hostId: String? = nil,
+        cwd: String? = nil,
+        parentHostId: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -104,6 +113,9 @@ public struct OrbitSidePanelTab: Codable, Equatable, Hashable, Identifiable, Sen
         self.providerSubagentId = providerSubagentId
         self.parentAgentId = parentAgentId
         self.threadKey = threadKey
+        self.hostId = hostId
+        self.cwd = cwd
+        self.parentHostId = parentHostId
     }
 
     public init(from decoder: Decoder) throws {
@@ -120,6 +132,9 @@ public struct OrbitSidePanelTab: Codable, Equatable, Hashable, Identifiable, Sen
         let providerSubagentId = try container.decodeIfPresent(String.self, forKey: .providerSubagentId)
         let parentAgentId = try container.decodeIfPresent(String.self, forKey: .parentAgentId)
         let threadKey = try container.decodeIfPresent(String.self, forKey: .threadKey)
+        let hostId = try container.decodeIfPresent(String.self, forKey: .hostId)
+        let cwd = try container.decodeIfPresent(String.self, forKey: .cwd)
+        let parentHostId = try container.decodeIfPresent(String.self, forKey: .parentHostId)
         self.init(
             id: id,
             kind: kind,
@@ -132,8 +147,22 @@ public struct OrbitSidePanelTab: Codable, Equatable, Hashable, Identifiable, Sen
             focusNonce: focusNonce,
             providerSubagentId: providerSubagentId,
             parentAgentId: parentAgentId,
-            threadKey: threadKey
+            threadKey: threadKey,
+            hostId: hostId,
+            cwd: cwd,
+            parentHostId: parentHostId
         )
+    }
+
+    /// Returns a persistence-safe copy stripping transient line-jump cursors so relaunching
+    /// never replays stale scroll-to-line jumps (`docs/design/side-panel.md` §1).
+    public func sanitizedForPersistence() -> OrbitSidePanelTab {
+        var copy = self
+        copy.focusLine = nil
+        copy.focusEndLine = nil
+        copy.focusColumn = nil
+        copy.focusNonce = 0
+        return copy
     }
 }
 
@@ -148,6 +177,8 @@ public struct OrbitSessionSidePanelState: Codable, Equatable, Sendable {
     public var userDismissed: Bool
     public var unseenTabIDs: Set<String>
     public var splitRatio: Double
+    /// Most-recently-used tab IDs (front = most recent) for smart fallback on close.
+    public var mruTabIds: [String]
 
     public init(
         isOpen: Bool = false,
@@ -158,7 +189,8 @@ public struct OrbitSessionSidePanelState: Codable, Equatable, Sendable {
         lastAccessedMs: Int64 = 0,
         userDismissed: Bool = false,
         unseenTabIDs: Set<String> = [],
-        splitRatio: Double = OrbitSidePanelScopeModel.defaultSplitRatio
+        splitRatio: Double = OrbitSidePanelScopeModel.defaultSplitRatio,
+        mruTabIds: [String] = []
     ) {
         self.isOpen = isOpen
         self.tabs = tabs
@@ -169,6 +201,7 @@ public struct OrbitSessionSidePanelState: Codable, Equatable, Sendable {
         self.userDismissed = userDismissed
         self.unseenTabIDs = unseenTabIDs
         self.splitRatio = OrbitSidePanelScopeModel.clampSplitRatio(splitRatio)
+        self.mruTabIds = mruTabIds
     }
 
     public init(from decoder: Decoder) throws {
@@ -182,6 +215,7 @@ public struct OrbitSessionSidePanelState: Codable, Equatable, Sendable {
         let userDismissed = try container.decodeIfPresent(Bool.self, forKey: .userDismissed) ?? false
         let unseenTabIDs = try container.decodeIfPresent(Set<String>.self, forKey: .unseenTabIDs) ?? []
         let splitRatio = try container.decodeIfPresent(Double.self, forKey: .splitRatio) ?? OrbitSidePanelScopeModel.defaultSplitRatio
+        let mruTabIds = try container.decodeIfPresent([String].self, forKey: .mruTabIds) ?? []
         self.init(
             isOpen: isOpen,
             tabs: tabs,
@@ -191,8 +225,15 @@ public struct OrbitSessionSidePanelState: Codable, Equatable, Sendable {
             lastAccessedMs: lastAccessedMs,
             userDismissed: userDismissed,
             unseenTabIDs: unseenTabIDs,
-            splitRatio: splitRatio
+            splitRatio: splitRatio,
+            mruTabIds: mruTabIds
         )
+    }
+
+    public func sanitizedForPersistence() -> OrbitSessionSidePanelState {
+        var copy = self
+        copy.tabs = tabs.map { $0.sanitizedForPersistence() }
+        return copy
     }
 
     public var activeTab: OrbitSidePanelTab? {
@@ -221,21 +262,47 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
     public static let maxScopes: Int = 100
     public static let maxClosedHistoryPerScope: Int = 20
     public static let minWidth: Double = 320
-    public static let maxWidth: Double = 880
+    public static let maxWidth: Double = 1400
     public static let defaultWidth: Double = 460
     public static let minSplitRatio: Double = 0.25
     public static let maxSplitRatio: Double = 0.75
     public static let defaultSplitRatio: Double = 0.5
 
+    /// Global persisted inspector width shared across sessions (`docs/design/side-panel.md` §1).
+    public private(set) var panelWidth: Double
     public private(set) var scopes: [OrbitSessionScopeKey: OrbitSessionSidePanelState]
     private var closedTabsByScope: [OrbitSessionScopeKey: [OrbitSidePanelTab]]
 
     public init(
         scopes: [OrbitSessionScopeKey: OrbitSessionSidePanelState] = [:],
-        closedTabsByScope: [OrbitSessionScopeKey: [OrbitSidePanelTab]] = [:]
+        closedTabsByScope: [OrbitSessionScopeKey: [OrbitSidePanelTab]] = [:],
+        panelWidth: Double = OrbitSidePanelScopeModel.defaultWidth
     ) {
         self.scopes = scopes
         self.closedTabsByScope = closedTabsByScope
+        self.panelWidth = Self.clampWidth(panelWidth)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let scopes = try container.decodeIfPresent([OrbitSessionScopeKey: OrbitSessionSidePanelState].self, forKey: .scopes) ?? [:]
+        let closedTabsByScope = try container.decodeIfPresent([OrbitSessionScopeKey: [OrbitSidePanelTab]].self, forKey: .closedTabsByScope) ?? [:]
+        let decodedWidth = try container.decodeIfPresent(Double.self, forKey: .panelWidth)
+            ?? scopes.values.max(by: { $0.lastAccessedMs < $1.lastAccessedMs })?.width
+            ?? Self.defaultWidth
+        self.init(scopes: scopes, closedTabsByScope: closedTabsByScope, panelWidth: decodedWidth)
+    }
+
+    public func sanitizedForPersistence() -> OrbitSidePanelScopeModel {
+        let cleanScopes = scopes.mapValues { $0.sanitizedForPersistence() }
+        let cleanClosed = closedTabsByScope.mapValues { tabs in
+            tabs.map { $0.sanitizedForPersistence() }
+        }
+        return OrbitSidePanelScopeModel(
+            scopes: cleanScopes,
+            closedTabsByScope: cleanClosed,
+            panelWidth: panelWidth
+        )
     }
 
     public static func clampWidth(_ proposed: Double, viewportWidth: Double? = nil) -> Double {
@@ -300,8 +367,26 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
             if let threadKey = tab.threadKey {
                 state.tabs[idx].threadKey = threadKey
             }
+            if let hostId = tab.hostId {
+                state.tabs[idx].hostId = hostId
+            }
+            if let cwd = tab.cwd {
+                state.tabs[idx].cwd = cwd
+            }
+            if let parentHostId = tab.parentHostId {
+                state.tabs[idx].parentHostId = parentHostId
+            }
         } else {
-            state.tabs.append(tab)
+            var enriched = tab
+            if enriched.hostId == nil {
+                enriched.hostId = scope.hostId
+            }
+            if enriched.isPinned {
+                let firstUnpinned = state.tabs.firstIndex(where: { !$0.isPinned }) ?? state.tabs.count
+                state.tabs.insert(enriched, at: firstUnpinned)
+            } else {
+                state.tabs.append(enriched)
+            }
         }
 
         switch source {
@@ -310,11 +395,13 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
             state.isOpen = true
             state.userDismissed = false
             state.unseenTabIDs.removeAll()
+            Self.recordMru(tabId: tab.id, in: &state)
         case .auto:
             if state.isOpen {
                 if state.activeTabId == nil && activate {
                     state.activeTabId = tab.id
                     state.unseenTabIDs.remove(tab.id)
+                    Self.recordMru(tabId: tab.id, in: &state)
                 } else if state.activeTabId != tab.id {
                     state.unseenTabIDs.insert(tab.id)
                 }
@@ -327,6 +414,7 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
                 state.isOpen = true
                 state.activeTabId = tab.id
                 state.unseenTabIDs.removeAll()
+                Self.recordMru(tabId: tab.id, in: &state)
             }
         }
 
@@ -377,6 +465,7 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
         state.activeTabId = tabId
         state.isOpen = true
         state.userDismissed = false
+        Self.recordMru(tabId: tabId, in: &state)
         if !wasOpen {
             state.unseenTabIDs.removeAll()
         } else {
@@ -394,12 +483,8 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
         guard let idx = state.tabs.firstIndex(where: { $0.id == tabId }) else { return }
         let removed = state.tabs.remove(at: idx)
         state.unseenTabIDs.remove(tabId)
-        var history = closedTabsByScope[scope] ?? []
-        history.append(removed)
-        if history.count > Self.maxClosedHistoryPerScope {
-            history.removeFirst(history.count - Self.maxClosedHistoryPerScope)
-        }
-        closedTabsByScope[scope] = history
+        state.mruTabIds.removeAll(where: { $0 == tabId })
+        pushClosedHistory(removed, in: scope)
 
         if state.splitSecondaryTabId == tabId {
             state.splitSecondaryTabId = nil
@@ -409,6 +494,8 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
                 state.activeTabId = nil
                 state.isOpen = false
                 state.userDismissed = true
+            } else if let mruCandidate = state.mruTabIds.first(where: { id in state.tabs.contains(where: { $0.id == id }) }) {
+                state.activeTabId = mruCandidate
             } else {
                 let nextIdx = min(idx, state.tabs.count - 1)
                 state.activeTabId = state.tabs[nextIdx].id
@@ -419,6 +506,142 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
         }
         state.lastAccessedMs = nowMs
         scopes[scope] = state
+    }
+
+    public mutating func togglePinTab(id tabId: String, in scope: OrbitSessionScopeKey, nowMs: Int64) {
+        guard scope.isValid, let state = scopes[scope],
+              let tab = state.tabs.first(where: { $0.id == tabId }) else { return }
+        setTabPinned(!tab.isPinned, id: tabId, in: scope, nowMs: nowMs)
+    }
+
+    public mutating func setTabPinned(_ pinned: Bool, id tabId: String, in scope: OrbitSessionScopeKey, nowMs: Int64) {
+        guard scope.isValid, var state = scopes[scope],
+              let idx = state.tabs.firstIndex(where: { $0.id == tabId }) else { return }
+        guard state.tabs[idx].isPinned != pinned else { return }
+        var tab = state.tabs.remove(at: idx)
+        tab.isPinned = pinned
+        if pinned {
+            let insertIdx = state.tabs.firstIndex(where: { !$0.isPinned }) ?? state.tabs.count
+            state.tabs.insert(tab, at: insertIdx)
+        } else {
+            let insertIdx = state.tabs.firstIndex(where: { !$0.isPinned }) ?? state.tabs.count
+            state.tabs.insert(tab, at: insertIdx)
+        }
+        state.lastAccessedMs = nowMs
+        scopes[scope] = state
+    }
+
+    public mutating func closeOtherTabs(keepingId tabId: String, in scope: OrbitSessionScopeKey, nowMs: Int64) {
+        guard scope.isValid, var state = scopes[scope],
+              state.tabs.contains(where: { $0.id == tabId }) else { return }
+        let toRemove = state.tabs.filter { $0.id != tabId && !$0.isPinned }
+        guard !toRemove.isEmpty else { return }
+        let removedIds = Set(toRemove.map(\.id))
+        for tab in toRemove {
+            pushClosedHistory(tab, in: scope)
+        }
+        state.tabs.removeAll { removedIds.contains($0.id) }
+        state.unseenTabIDs.subtract(removedIds)
+        state.mruTabIds.removeAll { removedIds.contains($0) }
+        state.activeTabId = tabId
+        Self.recordMru(tabId: tabId, in: &state)
+        if let splitId = state.splitSecondaryTabId, removedIds.contains(splitId) || splitId == tabId {
+            state.splitSecondaryTabId = nil
+        }
+        state.lastAccessedMs = nowMs
+        scopes[scope] = state
+    }
+
+    public mutating func closeTabsToRight(ofId tabId: String, in scope: OrbitSessionScopeKey, nowMs: Int64) {
+        guard scope.isValid, var state = scopes[scope],
+              let pivot = state.tabs.firstIndex(where: { $0.id == tabId }),
+              pivot + 1 < state.tabs.count else { return }
+        let toRemove = state.tabs[(pivot + 1)...].filter { !$0.isPinned }
+        guard !toRemove.isEmpty else { return }
+        let removedIds = Set(toRemove.map(\.id))
+        for tab in toRemove {
+            pushClosedHistory(tab, in: scope)
+        }
+        state.tabs.removeAll { removedIds.contains($0.id) }
+        state.unseenTabIDs.subtract(removedIds)
+        state.mruTabIds.removeAll { removedIds.contains($0) }
+        if let activeId = state.activeTabId, removedIds.contains(activeId) {
+            state.activeTabId = tabId
+            Self.recordMru(tabId: tabId, in: &state)
+        }
+        if let splitId = state.splitSecondaryTabId, removedIds.contains(splitId) || splitId == state.activeTabId {
+            state.splitSecondaryTabId = nil
+        }
+        state.lastAccessedMs = nowMs
+        scopes[scope] = state
+    }
+
+    public mutating func closeAllUnpinnedTabs(in scope: OrbitSessionScopeKey, nowMs: Int64) {
+        guard scope.isValid, var state = scopes[scope] else { return }
+        let toRemove = state.tabs.filter { !$0.isPinned }
+        guard !toRemove.isEmpty else { return }
+        let removedIds = Set(toRemove.map(\.id))
+        for tab in toRemove {
+            pushClosedHistory(tab, in: scope)
+        }
+        state.tabs.removeAll { removedIds.contains($0.id) }
+        state.unseenTabIDs.subtract(removedIds)
+        state.mruTabIds.removeAll { removedIds.contains($0) }
+        if let splitId = state.splitSecondaryTabId, removedIds.contains(splitId) {
+            state.splitSecondaryTabId = nil
+        }
+        if state.tabs.isEmpty {
+            state.activeTabId = nil
+            state.isOpen = false
+            state.userDismissed = true
+        } else if let activeId = state.activeTabId, removedIds.contains(activeId) {
+            state.activeTabId = state.mruTabIds.first(where: { id in state.tabs.contains(where: { $0.id == id }) })
+                ?? state.tabs.first?.id
+        }
+        if state.splitSecondaryTabId == state.activeTabId {
+            state.splitSecondaryTabId = nil
+        }
+        state.lastAccessedMs = nowMs
+        scopes[scope] = state
+    }
+
+    @discardableResult
+    public mutating func stepActiveTab(delta: Int, in scope: OrbitSessionScopeKey, nowMs: Int64) -> OrbitSidePanelTab? {
+        guard scope.isValid, var state = scopes[scope], state.tabs.count > 1 else { return nil }
+        let currentIdx = state.activeTabId.flatMap { activeId in
+            state.tabs.firstIndex(where: { $0.id == activeId })
+        } ?? 0
+        let count = state.tabs.count
+        let nextIdx = ((currentIdx + delta) % count + count) % count
+        let nextTab = state.tabs[nextIdx]
+        state.activeTabId = nextTab.id
+        state.isOpen = true
+        state.userDismissed = false
+        state.unseenTabIDs.remove(nextTab.id)
+        Self.recordMru(tabId: nextTab.id, in: &state)
+        if state.splitSecondaryTabId == state.activeTabId {
+            state.splitSecondaryTabId = nil
+        }
+        state.lastAccessedMs = nowMs
+        scopes[scope] = state
+        return nextTab
+    }
+
+    private mutating func pushClosedHistory(_ tab: OrbitSidePanelTab, in scope: OrbitSessionScopeKey) {
+        var history = closedTabsByScope[scope] ?? []
+        history.append(tab)
+        if history.count > Self.maxClosedHistoryPerScope {
+            history.removeFirst(history.count - Self.maxClosedHistoryPerScope)
+        }
+        closedTabsByScope[scope] = history
+    }
+
+    private static func recordMru(tabId: String, in state: inout OrbitSessionSidePanelState) {
+        state.mruTabIds.removeAll(where: { $0 == tabId })
+        state.mruTabIds.insert(tabId, at: 0)
+        if state.mruTabIds.count > 32 {
+            state.mruTabIds.removeLast(state.mruTabIds.count - 32)
+        }
     }
 
     /// Reopens the most recently closed valid tab in `scope` (`⌘⇧T`), skipping and pruning any
@@ -514,12 +737,14 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
     public mutating func setWidth(
         _ width: Double,
         viewportWidth: Double? = nil,
-        in scope: OrbitSessionScopeKey,
+        in scope: OrbitSessionScopeKey? = nil,
         nowMs: Int64
     ) {
-        guard scope.isValid else { return }
+        let clamped = Self.clampWidth(width, viewportWidth: viewportWidth)
+        panelWidth = clamped
+        guard let scope, scope.isValid else { return }
         var state = scopes[scope] ?? OrbitSessionSidePanelState(lastAccessedMs: nowMs)
-        state.width = Self.clampWidth(width, viewportWidth: viewportWidth)
+        state.width = clamped
         if state.splitSecondaryTabId == state.activeTabId {
             state.splitSecondaryTabId = nil
         }
@@ -749,7 +974,10 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
             focusNonce: tab.focusNonce,
             providerSubagentId: nextProviderSubagent,
             parentAgentId: nextParent,
-            threadKey: tab.threadKey
+            threadKey: tab.threadKey,
+            hostId: tab.hostId,
+            cwd: tab.cwd,
+            parentHostId: tab.parentHostId
         )
     }
 

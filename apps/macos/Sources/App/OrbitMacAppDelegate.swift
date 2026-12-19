@@ -314,6 +314,24 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             appStore.stopActiveAgent()
             appStore.showToast(OrbitL10n.tr("Interrupting active agent…"), style: .info, durationSeconds: 2.0)
             return true
+        case .closeActiveInspectorTab:
+            closeActiveSideTabAction(nil)
+            return true
+        case .prevInspectorTab:
+            prevSideTabAction(nil)
+            return true
+        case .nextInspectorTab:
+            nextSideTabAction(nil)
+            return true
+        case .focusInspectorFind:
+            appStore.workbench.inspectorFindFocusNonce &+= 1
+            return true
+        case .reloadInspectorBrowser:
+            appStore.workbench.browserReloadNonce &+= 1
+            return true
+        case .saveActiveEditorFile:
+            saveActiveEditorFileAction(nil)
+            return true
         }
     }
 
@@ -771,6 +789,13 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     @objc func openWorkspaceDirectoryAction(_ sender: Any?) {
+        if appStore.sidePanel.isActiveScopeOpen,
+           appStore.sidePanel.activeTab?.kind == .fileViewer,
+           let controller = activeWorkspaceController,
+           controller.isResponderInsideInspector(controller.window?.firstResponder) {
+            appStore.workbench.editorToggleEditNonce &+= 1
+            return
+        }
         bringWorkspaceToFront()
         appStore.ui.workspaceDirectoryFocusNonce &+= 1
         appStore.ui.isWorkspaceDirectoryOpen.toggle()
@@ -797,36 +822,54 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     @objc func newSideTabAction(_ sender: Any?) {
-        guard appStore.activeScope != nil else { return }
-        appStore.openInspectorTab(.overview, title: OrbitL10n.tr("Overview"))
+        guard appStore.activeInspectorScope != nil else { return }
+        appStore.openNewSideTabLaunchpad()
+    }
+
+    @objc func closeActiveSideTabAction(_ sender: Any?) {
+        guard appStore.sidePanel.isActiveScopeOpen, appStore.sidePanel.activeTab != nil else { return }
+        appStore.workbench.inspectorCloseActiveTabNonce &+= 1
+    }
+
+    @objc func prevSideTabAction(_ sender: Any?) {
+        guard let scope = appStore.activeInspectorScope, appStore.sidePanel.tabs.count > 1 else { return }
+        appStore.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = false
+        _ = appStore.sidePanel.stepActiveTab(delta: -1, in: scope)
+    }
+
+    @objc func nextSideTabAction(_ sender: Any?) {
+        guard let scope = appStore.activeInspectorScope, appStore.sidePanel.tabs.count > 1 else { return }
+        appStore.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = false
+        _ = appStore.sidePanel.stepActiveTab(delta: 1, in: scope)
+    }
+
+    @objc func saveActiveEditorFileAction(_ sender: Any?) {
+        guard appStore.sidePanel.isActiveScopeOpen, appStore.sidePanel.activeTab?.kind == .fileViewer else { return }
+        appStore.workbench.editorSaveFileNonce &+= 1
     }
 
     @objc func openTerminalTabAction(_ sender: Any?) {
-        guard appStore.activeScope != nil else { return }
+        guard appStore.activeInspectorScope != nil else { return }
         appStore.openInspectorTab(.terminal, title: OrbitL10n.tr("Terminal"))
     }
 
     @objc func toggleTerminalTabAction(_ sender: Any?) {
-        guard appStore.activeScope != nil else { return }
+        guard appStore.activeInspectorScope != nil else { return }
         appStore.toggleOrOpenInspectorTab(.terminal, title: OrbitL10n.tr("Terminal"))
     }
 
     @objc func toggleDiffTabAction(_ sender: Any?) {
-        guard appStore.activeScope != nil else { return }
+        guard appStore.activeInspectorScope != nil else { return }
         appStore.toggleOrOpenInspectorTab(.review, title: OrbitL10n.tr("Review"))
     }
 
     @objc func toggleSideQuestionAction(_ sender: Any?) {
-        guard appStore.activeScope != nil else { return }
+        guard appStore.activeInspectorScope != nil else { return }
         appStore.toggleOrOpenInspectorTab(.sideQuestion, title: OrbitL10n.tr("Side Question"))
     }
 
     @objc func reopenClosedSideTabAction(_ sender: Any?) {
-        if appStore.sidePanel.reopenLastClosedTab() != nil {
-            if !appStore.sidePanel.isOpen, let scope = appStore.activeScope {
-                appStore.sidePanel.setOpen(true, in: scope)
-            }
-        }
+        _ = appStore.reopenLastClosedSideTab()
     }
 
     @objc func reopenClosedSidePanelTabAction(_ sender: Any?) {
@@ -1000,6 +1043,13 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     @objc func refreshFleetAction(_ sender: Any?) {
+        if appStore.sidePanel.isActiveScopeOpen,
+           appStore.sidePanel.activeTab?.kind == .browser,
+           let controller = activeWorkspaceController,
+           controller.isResponderInsideInspector(controller.window?.firstResponder) {
+            appStore.workbench.browserReloadNonce &+= 1
+            return
+        }
         Task { @MainActor [weak self] in
             await self?.appStore.refreshFleetAndActiveStage()
         }
@@ -1030,15 +1080,23 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
              #selector(exportTranscriptAction(_:)),
              #selector(copyCodeBlocksAction(_:)),
              #selector(archiveConversationAction(_:)),
-             #selector(reclaimConversationAction(_:)),
-             #selector(newSideTabAction(_:)),
+             #selector(reclaimConversationAction(_:)):
+            return hasActiveConversation
+        case #selector(newSideTabAction(_:)),
              #selector(reopenClosedSideTabAction(_:)),
              #selector(reopenClosedSidePanelTabAction(_:)),
              #selector(toggleDiffTabAction(_:)),
              #selector(toggleTerminalTabAction(_:)),
              #selector(openTerminalTabAction(_:)),
              #selector(toggleSideQuestionAction(_:)):
-            return hasActiveConversation
+            return appStore.activeInspectorScope != nil
+        case #selector(closeActiveSideTabAction(_:)):
+            return appStore.sidePanel.isActiveScopeOpen && appStore.sidePanel.activeTab != nil
+        case #selector(prevSideTabAction(_:)),
+             #selector(nextSideTabAction(_:)):
+            return appStore.sidePanel.isActiveScopeOpen && appStore.sidePanel.tabs.count > 1
+        case #selector(saveActiveEditorFileAction(_:)):
+            return appStore.sidePanel.isActiveScopeOpen && appStore.sidePanel.activeTab?.kind == .fileViewer
         case #selector(openWorktreeHandoffAction(_:)):
             return hasActiveConversation
                 && ((appStore.activeAgent?.worktreeBranch?.isEmpty == false) || appStore.activeRepoIsGit)

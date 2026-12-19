@@ -21,16 +21,18 @@ struct OrbitMacInspectorView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private static let secondarySplitHeaderHeight: CGFloat = 29
+
     @State private var draggedTabId: String?
     @State private var dropTargetTabId: String?
-    @State private var showServicesPopover: Bool = false
-    @State private var showPluginsPopover: Bool = false
+    @State private var dropInsertAfter: Bool = true
+    @State private var tabWidthsById: [String: CGFloat] = [:]
 
     private let catalogTabs: [(kind: OrbitSidePanelTabKind, title: String, icon: String)] = [
         (.review, "Review", "arrow.left.arrow.right"),
         (.files, "Files", "folder"),
         (.terminal, "Terminal", "terminal"),
-        (.sideQuestion, "/btw", "bubble.left.and.text.bubble.right"),
+        (.sideQuestion, "Side Question", "bubble.left.and.text.bubble.right"),
         (.board, "Board", "rectangle.3.group"),
         (.scripts, "Scripts", "play.square.stack"),
         (.artifacts, "Artifacts", "sparkles.rectangle.stack"),
@@ -50,15 +52,13 @@ struct OrbitMacInspectorView: View {
     @ViewBuilder
     private var mountedBody: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
-        let scopeKey = store.activeScope?.storageKey ?? "__draft__"
+        let scopeKey = store.activeInspectorScope?.storageKey ?? "__draft__"
         let openTabs = store.sidePanel.tabs
         let activeTab = store.sidePanel.activeTab
         let secondaryTab = store.sidePanel.splitSecondaryTab
         let isLaunchpadVisible = openTabs.isEmpty
             || (store.workbench.isLaunchpadActiveByScopeKey[scopeKey] ?? false)
         let browserTabs = openTabs.filter { $0.kind == .browser }
-        let uiPlugins = enabledWorkspaceUiPlugins
-        let runningScriptsCount = store.activeWorkspaceScripts.filter { $0.status == .running }.count
 
         VStack(spacing: 0) {
             tabBarHeader(
@@ -67,9 +67,7 @@ struct OrbitMacInspectorView: View {
                 openTabs: openTabs,
                 activeTab: activeTab,
                 secondaryTab: secondaryTab,
-                isLaunchpadVisible: isLaunchpadVisible,
-                runningScriptsCount: runningScriptsCount,
-                uiPlugins: uiPlugins
+                isLaunchpadVisible: isLaunchpadVisible
             )
 
             OrbitMacHairline()
@@ -160,7 +158,7 @@ struct OrbitMacInspectorView: View {
                                 let primaryWidth = usableWidth * CGFloat(ratio)
                                 let secondaryWidth = max(60, usableWidth - primaryWidth)
                                 if inSecondary {
-                                    let headerHeight: CGFloat = 29
+                                    let headerHeight = Self.secondarySplitHeaderHeight
                                     return (
                                         secondaryWidth,
                                         max(40, geometry.size.height - headerHeight),
@@ -196,13 +194,21 @@ struct OrbitMacInspectorView: View {
         }
         .environment(\.orbitPalette, palette)
         .environment(\.orbitDensity, preferences.density)
+        .onChange(of: store.workbench.inspectorCloseActiveTabNonce) { _, _ in
+            if let active = store.sidePanel.activeTab,
+               !(store.workbench.isLaunchpadActiveByScopeKey[scopeKey] ?? false) {
+                confirmAndCloseWorkbenchTab(active)
+            } else if openTabs.isEmpty {
+                onClose()
+            }
+        }
         .task(id: "\(store.fleet.selectedHostId ?? "")::\(store.activeWorkspaceId ?? "")") {
             await store.refreshWorkspaceScripts()
             await store.refreshInstalledPluginsForActiveHost()
         }
     }
 
-    // MARK: - Header Tab Bar
+    // MARK: - Header Tab Bar (Tahoe Native Translucent Chrome + Auto-Reveal + Overflow)
 
     @ViewBuilder
     private func tabBarHeader(
@@ -211,101 +217,95 @@ struct OrbitMacInspectorView: View {
         openTabs: [OrbitSidePanelTab],
         activeTab: OrbitSidePanelTab?,
         secondaryTab: OrbitSidePanelTab?,
-        isLaunchpadVisible: Bool,
-        runningScriptsCount: Int,
-        uiPlugins: [FfiInstalledPlugin]
+        isLaunchpadVisible: Bool
     ) -> some View {
         HStack(spacing: 4) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    if openTabs.isEmpty {
-                        HStack(spacing: 5) {
-                            Image(systemName: "square.grid.2x2")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(palette.accentSky)
-                            Text(OrbitL10n.tr("Launchpad"))
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(palette.fgPrimary)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 3) {
+                        if openTabs.isEmpty {
+                            HStack(spacing: 5) {
+                                Image(systemName: "square.grid.2x2")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.fgPrimary)
+                                Text(OrbitL10n.tr("Launchpad"))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.fgPrimary)
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: 25)
+                            .background(palette.activeRowFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        } else {
+                            ForEach(openTabs) { tab in
+                                tabPill(
+                                    tab: tab,
+                                    isSelected: !isLaunchpadVisible && activeTab?.id == tab.id,
+                                    isSplit: secondaryTab?.id == tab.id,
+                                    isUnseen: store.sidePanel.unseenTabIDs.contains(tab.id),
+                                    openTabCount: openTabs.count,
+                                    scopeKey: scopeKey,
+                                    palette: palette
+                                )
+                                .id(tab.id)
+                            }
                         }
-                        .padding(.horizontal, 8)
-                        .frame(height: 25)
-                        .background(palette.activeRowFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    } else {
-                        ForEach(openTabs) { tab in
-                            tabPill(
-                                tab: tab,
-                                isSelected: !isLaunchpadVisible && activeTab?.id == tab.id,
-                                isSplit: secondaryTab?.id == tab.id,
-                                isUnseen: store.sidePanel.unseenTabIDs.contains(tab.id),
-                                openTabCount: openTabs.count,
-                                scopeKey: scopeKey,
-                                palette: palette
-                            )
-                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                .onChange(of: activeTab?.id) { _, newId in
+                    guard let newId, !isLaunchpadVisible else { return }
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
+                        proxy.scrollTo(newId, anchor: .center)
                     }
                 }
             }
 
             Spacer(minLength: 4)
 
-            // Header Utility Popovers: Services / Scripts (`SP-06`)
-            if !store.activeWorkspaceScripts.isEmpty || store.activeWorkspaceId != nil {
-                Button {
-                    showServicesPopover.toggle()
-                    if showServicesPopover {
-                        Task { @MainActor in await store.refreshWorkspaceScripts() }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(runningScriptsCount > 0 ? palette.direct : palette.fgFaint.opacity(0.6))
-                            .frame(width: 6, height: 6)
-                        if runningScriptsCount > 0 {
-                            Text("\(runningScriptsCount)/\(store.activeWorkspaceScripts.count)")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(palette.fgSecondary)
-                        } else {
-                            Image(systemName: "play.square.stack")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(palette.fgMuted)
+            // Tab Overflow Switcher when 4+ tabs are open
+            if openTabs.count >= 4 {
+                Menu {
+                    ForEach(openTabs) { tab in
+                        Button {
+                            store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
+                            store.sidePanel.selectTab(id: tab.id)
+                        } label: {
+                            HStack {
+                                Label(
+                                    tab.isPinned ? "\(tab.title) ★" : tab.title,
+                                    systemImage: iconName(for: tab)
+                                )
+                                if !isLaunchpadVisible && activeTab?.id == tab.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .frame(height: 22)
-                    .background(
-                        showServicesPopover ? palette.activeRowFill : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    )
-                }
-                .buttonStyle(.plain)
-                .help(OrbitL10n.tr("Workspace Services & Scripts"))
-                .popover(isPresented: $showServicesPopover, arrowEdge: .bottom) {
-                    OrbitMacInspectorServicesPopover(store: store, preferences: preferences) {
-                        showServicesPopover = false
+                    Divider()
+                    Button(OrbitL10n.tr("Close All Unpinned Tabs")) {
+                        closeAllUnpinnedTabsSafely()
                     }
+                } label: {
+                    HStack(spacing: 2) {
+                        Text("\(openTabs.count)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 5)
+                    .frame(height: 22)
+                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                 }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(OrbitL10n.tr("All Open Tabs"))
             }
 
-            // Header Utility Popovers: Workspace Plugins (`PLUG-01`)
-            if !uiPlugins.isEmpty {
-                Button {
-                    showPluginsPopover.toggle()
-                } label: {
-                    Image(systemName: "puzzlepiece.extension")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(showPluginsPopover ? palette.accentSky : palette.fgMuted)
-                        .frame(width: 22, height: 22)
-                        .background(
-                            showPluginsPopover ? palette.activeRowFill : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help(OrbitL10n.tr("Workspace Plugins"))
-                .popover(isPresented: $showPluginsPopover, arrowEdge: .bottom) {
-                    OrbitMacWorkspacePluginsPopover(store: store)
-                }
-            }
+            // Isolated Header Utility Popovers (zero root `@Observable` invalidation!)
+            OrbitInspectorServicesHeaderButton(store: store, preferences: preferences)
+            OrbitInspectorPluginsHeaderButton(store: store)
 
             // Split Toggle Button (`SP-04`)
             if openTabs.count > 1 {
@@ -313,9 +313,13 @@ struct OrbitMacInspectorView: View {
                     toggleSplitPane(openTabs: openTabs, activeTab: activeTab, secondaryTab: secondaryTab)
                 } label: {
                     Image(systemName: secondaryTab != nil ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(secondaryTab != nil ? palette.accentSky : palette.fgMuted)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(secondaryTab != nil ? palette.fgPrimary : palette.fgMuted)
                         .frame(width: 22, height: 22)
+                        .background(
+                            secondaryTab != nil ? palette.activeRowFill : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        )
                 }
                 .buttonStyle(.plain)
                 .help(secondaryTab != nil ? OrbitL10n.tr("Close Split Pane") : OrbitL10n.tr("Split Active Tab (⌥-Click Tab)"))
@@ -331,7 +335,7 @@ struct OrbitMacInspectorView: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isLaunchpadVisible ? palette.accentSky : palette.fgMuted)
+                        .foregroundStyle(isLaunchpadVisible ? palette.fgPrimary : palette.fgMuted)
                         .frame(width: 22, height: 22)
                         .background(
                             isLaunchpadVisible ? palette.activeRowFill : Color.clear,
@@ -351,9 +355,7 @@ struct OrbitMacInspectorView: View {
                     }
                     Divider()
                     Button {
-                        if store.sidePanel.reopenLastClosedTab() != nil {
-                            store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
-                        }
+                        _ = store.reopenLastClosedSideTab()
                     } label: {
                         Label(OrbitL10n.tr("Reopen Closed Tab (⌘⇧T)"), systemImage: "arrow.uturn.backward")
                     }
@@ -387,7 +389,7 @@ struct OrbitMacInspectorView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 38)
-        .background(palette.drawer)
+        .background(.bar)
     }
 
     @ViewBuilder
@@ -401,7 +403,6 @@ struct OrbitMacInspectorView: View {
         palette: OrbitPalette
     ) -> some View {
         let isDirty = isFileTabDirty(tab)
-        let isStreaming = isTabLiveBusy(tab)
         let isDropTarget = dropTargetTabId == tab.id && draggedTabId != tab.id
 
         HStack(spacing: 4) {
@@ -422,8 +423,13 @@ struct OrbitMacInspectorView: View {
                 }
             } label: {
                 HStack(spacing: 4) {
+                    if tab.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(palette.fgMuted)
+                    }
                     Image(systemName: iconName(for: tab))
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                     Text(tab.title)
                         .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
                         .lineLimit(1)
@@ -431,70 +437,85 @@ struct OrbitMacInspectorView: View {
                     if isDirty {
                         Circle()
                             .fill(palette.warning)
-                            .frame(width: 5.5, height: 5.5)
+                            .frame(width: 6, height: 6)
                             .help(OrbitL10n.tr("Unsaved changes"))
-                    } else if isStreaming {
-                        Circle()
-                            .fill(palette.direct)
-                            .frame(width: 5.5, height: 5.5)
-                    } else if isUnseen {
-                        Circle()
-                            .fill(palette.accentSky)
-                            .frame(width: 5.5, height: 5.5)
+                    } else {
+                        OrbitInspectorTabLiveDot(
+                            store: store,
+                            tab: tab,
+                            isUnseen: isUnseen,
+                            palette: palette
+                        )
                     }
 
-                    if tab.kind == .artifacts && !store.activeArtifacts.isEmpty {
-                        Text("\(store.activeArtifacts.count)")
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(palette.fgMuted)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 0.5)
-                            .background(palette.subtleFill, in: Capsule())
+                    if tab.kind == .artifacts {
+                        OrbitInspectorArtifactCountPill(store: store, palette: palette)
                     }
 
                     if isSplit {
                         Image(systemName: "rectangle.split.2x1")
                             .font(.system(size: 9))
-                            .foregroundStyle(palette.accentSky)
+                            .foregroundStyle(palette.fgSecondary)
                     }
                 }
                 .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
             }
             .buttonStyle(.plain)
 
-            Button {
-                closeWorkbenchTab(tab)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(palette.fgFaint)
-                    .frame(width: 14, height: 14)
+            if !tab.isPinned {
+                Button {
+                    confirmAndCloseWorkbenchTab(tab)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(palette.fgFaint)
+                        .frame(width: 14, height: 14)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(.leading, 8)
-        .padding(.trailing, 5)
+        .padding(.trailing, tab.isPinned ? 8 : 5)
         .frame(height: 25)
         .background(
-            isSelected ? palette.activeRowFill : Color.clear,
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { tabWidthsById[tab.id] = geo.size.width }
+                    .onChange(of: geo.size.width) { _, w in tabWidthsById[tab.id] = w }
+            }
+        )
+        .background(
+            isSelected ? palette.elevated : Color.clear,
             in: RoundedRectangle(cornerRadius: 6, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .strokeBorder(
-                    isDropTarget ? palette.accentSky : (isSplit ? palette.accentSky.opacity(0.45) : Color.clear),
-                    lineWidth: isDropTarget ? 1.5 : 0.75
+                    isSelected
+                        ? palette.borderDefault
+                        : (isSplit ? palette.borderStrong : Color.clear),
+                    lineWidth: 0.5
                 )
         )
+        .overlay(alignment: dropInsertAfter ? .trailing : .leading) {
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(palette.accentSky)
+                    .frame(width: 2.5, height: 18)
+                    .offset(x: dropInsertAfter ? 2 : -2)
+            }
+        }
         .overlay(
             OrbitMiddleClickCatcher {
-                closeWorkbenchTab(tab)
+                if !tab.isPinned {
+                    confirmAndCloseWorkbenchTab(tab)
+                }
             }
         )
         .draggable(tab.id) {
             HStack(spacing: 5) {
                 Image(systemName: iconName(for: tab))
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11))
                 Text(tab.title)
                     .font(.system(size: 11, weight: .medium))
             }
@@ -503,26 +524,69 @@ struct OrbitMacInspectorView: View {
             .background(palette.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .onAppear { draggedTabId = tab.id }
         }
-        .dropDestination(for: String.self) { items, _ in
+        .dropDestination(for: String.self) { items, location in
+            let width = max(24, tabWidthsById[tab.id] ?? 80)
+            let insertAfter = location.x >= (width * 0.5)
             defer {
                 draggedTabId = nil
                 dropTargetTabId = nil
             }
             guard let sourceId = items.first, sourceId != tab.id else { return false }
-            store.sidePanel.reorderTabs(sourceId: sourceId, targetId: tab.id, insertAfter: true)
+            store.sidePanel.reorderTabs(sourceId: sourceId, targetId: tab.id, insertAfter: insertAfter)
             return true
         } isTargeted: { targeted in
-            dropTargetTabId = targeted ? tab.id : (dropTargetTabId == tab.id ? nil : dropTargetTabId)
+            if targeted {
+                dropTargetTabId = tab.id
+                // Default visual indicator to leading edge when hovering leftmost tab, trailing otherwise
+                if let firstId = store.sidePanel.tabs.first?.id, tab.id == firstId {
+                    dropInsertAfter = false
+                } else {
+                    dropInsertAfter = true
+                }
+            } else if dropTargetTabId == tab.id {
+                dropTargetTabId = nil
+            }
         }
         .contextMenu {
+            Button(tab.isPinned ? OrbitL10n.tr("Unpin Tab") : OrbitL10n.tr("Pin Tab")) {
+                store.sidePanel.togglePinTab(id: tab.id)
+            }
             if openTabCount > 1 && !isSelected {
                 Button(isSplit ? OrbitL10n.tr("Unsplit Tab") : OrbitL10n.tr("Open in Split Pane (⌥-Click)")) {
                     store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
                     store.sidePanel.setSplitSecondaryTab(id: isSplit ? nil : tab.id)
                 }
             }
+            Divider()
             Button(OrbitL10n.tr("Close Tab")) {
-                closeWorkbenchTab(tab)
+                if tab.isPinned {
+                    store.sidePanel.setTabPinned(false, id: tab.id)
+                }
+                confirmAndCloseWorkbenchTab(tab)
+            }
+            if openTabCount > 1 {
+                Button(OrbitL10n.tr("Close Other Tabs")) {
+                    closeOtherTabsSafely(keepingId: tab.id)
+                }
+                Button(OrbitL10n.tr("Close Tabs to the Right")) {
+                    closeTabsToRightSafely(ofId: tab.id)
+                }
+                Button(OrbitL10n.tr("Close All Unpinned Tabs")) {
+                    closeAllUnpinnedTabsSafely()
+                }
+            }
+            if tab.kind == .fileViewer, let path = tab.targetId, !path.isEmpty {
+                Divider()
+                Button(OrbitL10n.tr("Copy Relative Path")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(path, forType: .string)
+                    store.showToast(OrbitL10n.tr("Copied relative path"), style: .info)
+                }
+                Button(OrbitL10n.tr("Reveal in Finder")) {
+                    let base = (store.activeCwd as NSString).expandingTildeInPath
+                    let full = path.hasPrefix("/") ? path : (base as NSString).appendingPathComponent(path)
+                    _ = OrbitExternalEditorService.revealInFinder(full)
+                }
             }
         }
     }
@@ -656,10 +720,33 @@ struct OrbitMacInspectorView: View {
         }
     }
 
-    // MARK: - Overview Pane
+    // MARK: - Live Session Overview Pane
 
     @ViewBuilder
     private func overviewPane(palette: OrbitPalette) -> some View {
+        let hostId = store.activeScope?.hostId ?? store.fleet.selectedHostId ?? ""
+        let agentId = store.activeScope?.agentId ?? ""
+        let hostDetail = store.fleet.hostDetailsById[hostId]
+        let insights = store.activeStageStore?.insights
+        let diffs = store.activeStageStore?.sessionTurnDiffs ?? []
+        let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
+        let subagents = OrbitMacStageOverviewLogic.collectSubagents(
+            hostId: hostId,
+            parentAgentId: agentId,
+            hostDetailsById: store.fleet.hostDetailsById,
+            hostsById: hostsById,
+            insightsSubagents: insights?.subagents ?? [],
+            archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
+            backgroundTasks: insights?.backgroundTasks ?? []
+        )
+        let activeGoal = OrbitMacStageOverviewLogic.activeGoal(for: agentId, in: hostDetail)
+        let armedTimers = OrbitMacStageOverviewLogic.armedTimers(for: agentId, in: hostDetail)
+        let artifacts = OrbitMacStageOverviewLogic.collectArtifacts(
+            hostArtifacts: hostDetail?.artifacts ?? store.activeArtifacts,
+            workspaceId: store.activeAgent?.workspaceId,
+            agentId: agentId
+        )
+
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 if let agent = store.activeAgent {
@@ -671,6 +758,12 @@ struct OrbitMacInspectorView: View {
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(palette.fgPrimary)
                                     .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if agent.isRunningOrAsync {
+                                    Circle()
+                                        .fill(palette.direct)
+                                        .frame(width: 6, height: 6)
+                                }
                             }
                             metadataRow(
                                 OrbitL10n.tr("Host"),
@@ -695,23 +788,152 @@ struct OrbitMacInspectorView: View {
                         .padding(12)
                     }
                 } else {
-                    Text(OrbitL10n.tr("Select a session to inspect details"))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(16)
+                    OrbitMacSurfaceCard(cornerRadius: 10, fill: palette.elevated) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(OrbitL10n.tr("New Draft Workspace"))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                            Text(OrbitPathLogic.shortPath(store.activeCwd))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
 
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                     quickCard(title: "Review", icon: "arrow.left.arrow.right", kind: .review, palette: palette)
                     quickCard(title: "Files", icon: "folder", kind: .files, palette: palette)
                     quickCard(title: "Terminal", icon: "terminal", kind: .terminal, palette: palette)
-                    quickCard(title: "/btw", icon: "bubble.left.and.text.bubble.right", kind: .sideQuestion, palette: palette)
+                    quickCard(title: "Side Question", icon: "bubble.left.and.text.bubble.right", kind: .sideQuestion, palette: palette)
                     quickCard(title: "Board", icon: "rectangle.3.group", kind: .board, palette: palette)
                     quickCard(title: "Artifacts", icon: "sparkles.rectangle.stack", kind: .artifacts, palette: palette)
                 }
 
-                if let diffs = store.activeStageStore?.sessionTurnDiffs, !diffs.isEmpty {
-                    Text(OrbitL10n.tr("Modified Files"))
+                if !subagents.isEmpty {
+                    Text(OrbitL10n.fmt("Subagents (%d)", subagents.count))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+                    VStack(spacing: 4) {
+                        ForEach(subagents.prefix(8)) { item in
+                            Button {
+                                if let childId = item.childAgentId {
+                                    store.openInspectorTab(
+                                        .subagent,
+                                        title: item.title,
+                                        targetId: "\(item.hostId)::\(childId)",
+                                        parentAgentId: agentId
+                                    )
+                                } else {
+                                    store.openInspectorTab(
+                                        .subagent,
+                                        title: item.title,
+                                        targetId: item.id,
+                                        providerSubagentId: item.providerSubagentId,
+                                        parentAgentId: agentId
+                                    )
+                                }
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Circle()
+                                        .fill(
+                                            item.status == .awaitingPermission
+                                                ? palette.warning
+                                                : (item.status == .running ? palette.direct : palette.fgFaint)
+                                        )
+                                        .frame(width: 6, height: 6)
+                                    Text(item.title)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(palette.fgPrimary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(item.role.isEmpty ? subagentStatusText(item.status) : item.role)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(palette.fgMuted)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if activeGoal != nil || !armedTimers.isEmpty {
+                    Text(OrbitL10n.tr("Goal & Timers"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+                    OrbitMacSurfaceCard(cornerRadius: 8, fill: palette.elevated) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let goal = activeGoal {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "target")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(palette.accentSky)
+                                    Text(goal.objective)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(palette.fgPrimary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            ForEach(armedTimers.prefix(4), id: \.timerId) { timer in
+                                HStack(spacing: 6) {
+                                    Image(systemName: "timer")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(palette.fgMuted)
+                                    Text(timer.conditionLabel.isEmpty ? timer.prompt : timer.conditionLabel)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.fgSecondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Button(OrbitL10n.tr("Run")) {
+                                        Task { @MainActor in
+                                            await store.fireConditionalTimerNow(hostId: hostId, timerId: timer.timerId)
+                                        }
+                                    }
+                                    .controlSize(.mini)
+                                }
+                            }
+                        }
+                        .padding(10)
+                    }
+                }
+
+                if !artifacts.isEmpty {
+                    Text(OrbitL10n.fmt("Artifacts (%d)", artifacts.count))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+                    VStack(spacing: 4) {
+                        ForEach(artifacts.prefix(6), id: \.artifactId) { item in
+                            Button {
+                                store.openInspectorTab(.artifacts, title: item.title, targetId: item.artifactId)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles.rectangle.stack")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.fgMuted)
+                                    Text(item.title)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(palette.fgPrimary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("v\(item.version)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(palette.fgFaint)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if !diffs.isEmpty {
+                    Text(OrbitL10n.fmt("Modified Files (%d)", diffs.count))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(palette.fgMuted)
                     VStack(spacing: 4) {
@@ -721,7 +943,7 @@ struct OrbitMacInspectorView: View {
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: OrbitFileTreeModel.sfSymbolName(forFilename: OrbitPathLogic.basename(file.path)))
-                                        .font(.system(size: 10.5))
+                                        .font(.system(size: 11))
                                         .foregroundStyle(palette.fgMuted)
                                     Text(OrbitPathLogic.basename(file.path))
                                         .font(.system(size: 12, design: .monospaced))
@@ -750,14 +972,6 @@ struct OrbitMacInspectorView: View {
 
     // MARK: - Helpers
 
-    private var enabledWorkspaceUiPlugins: [FfiInstalledPlugin] {
-        store.installedPlugins.filter { plugin in
-            plugin.enabled && plugin.manifest.uiSlots.contains(where: {
-                $0.slot == .sidePanelTab || $0.slot == .stageCard
-            })
-        }
-    }
-
     private func openTabAndHideLaunchpad(_ kind: OrbitSidePanelTabKind, title: String, scopeKey: String) {
         store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
         store.openInspectorTab(kind, title: title)
@@ -777,28 +991,19 @@ struct OrbitMacInspectorView: View {
         }
     }
 
-    private func isFileTabDirty(_ tab: OrbitSidePanelTab) -> Bool {
+    private func dirtyDraftKey(for tab: OrbitSidePanelTab) -> String? {
         guard tab.kind == .fileViewer,
               let path = tab.targetId, !path.isEmpty,
-              let hostId = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId else {
-            return false
+              let hostId = tab.hostId ?? store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId else {
+            return nil
         }
-        return store.ui.dirtyFileDraftsByKey["\(hostId)::\(store.activeCwd)::\(path)"] != nil
+        let cwd = tab.cwd ?? store.activeCwd
+        return "\(hostId)::\(cwd)::\(path)"
     }
 
-    private func isTabLiveBusy(_ tab: OrbitSidePanelTab) -> Bool {
-        switch tab.kind {
-        case .sideQuestion:
-            let hostId = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId ?? ""
-            let agentId = store.activeScope?.agentId ?? ""
-            let tk = tab.threadKey ?? "default"
-            let key = store.sideQuestionStorageKey(hostId: hostId, agentId: agentId, threadKey: tk)
-            return store.ui.sideQuestionStreamingByThreadKey[key] == true
-        case .scripts:
-            return store.activeWorkspaceScripts.contains(where: { $0.status == .running })
-        default:
-            return false
-        }
+    private func isFileTabDirty(_ tab: OrbitSidePanelTab) -> Bool {
+        guard let key = dirtyDraftKey(for: tab) else { return false }
+        return store.ui.dirtyFileDraftsByKey[key] != nil
     }
 
     private func quickCard(title: String, icon: String, kind: OrbitSidePanelTabKind, palette: OrbitPalette) -> some View {
@@ -808,9 +1013,9 @@ struct OrbitMacInspectorView: View {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.accentSky)
+                    .foregroundStyle(palette.fgPrimary)
                 Text(OrbitL10n.tr(title))
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(palette.fgPrimary)
                 Spacer()
             }
@@ -821,17 +1026,143 @@ struct OrbitMacInspectorView: View {
         .buttonStyle(.plain)
     }
 
-    private func closeWorkbenchTab(_ tab: OrbitSidePanelTab) {
+    /// Guards dirty `.fileViewer` tabs with a non-blocking macOS window-attached sheet
+    /// (`Save & Close` / `Discard Changes` / `Cancel`) before tearing down the tab.
+    private func confirmAndCloseWorkbenchTab(_ tab: OrbitSidePanelTab) {
+        guard isFileTabDirty(tab),
+              let path = tab.targetId,
+              let draftKey = dirtyDraftKey(for: tab),
+              let draftContent = store.ui.dirtyFileDraftsByKey[draftKey] else {
+            closeWorkbenchTab(tab)
+            return
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = OrbitL10n.fmt("Save changes to \"%@\"?", OrbitPathLogic.basename(path))
+        alert.informativeText = OrbitL10n.tr("Your unsaved edits will be lost if you close this tab without saving.")
+        alert.addButton(withTitle: OrbitL10n.tr("Save & Close"))
+        alert.addButton(withTitle: OrbitL10n.tr("Discard Changes"))
+        alert.addButton(withTitle: OrbitL10n.tr("Cancel"))
+
+        let handleChoice: (NSApplication.ModalResponse) -> Void = { response in
+            switch response {
+            case .alertFirstButtonReturn:
+                let etag = store.ui.filePreviewsByKey[draftKey]?.etag
+                Task { @MainActor in
+                    let result = await store.saveWorkspaceFileWithEtag(
+                        path: path,
+                        content: draftContent,
+                        expectedEtag: etag
+                    )
+                    switch result {
+                    case .success:
+                        closeWorkbenchTab(tab)
+                    case let .failure(error):
+                        store.sidePanel.selectTab(id: tab.id)
+                        store.showToast(error.localizedDescription, style: .error)
+                    }
+                }
+            case .alertSecondButtonReturn:
+                store.ui.removeDirtyFileDraft(forKey: draftKey)
+                closeWorkbenchTab(tab)
+            default:
+                break
+            }
+        }
+
+        if let hostWindow = NSApp.keyWindow ?? NSApp.mainWindow {
+            alert.beginSheetModal(for: hostWindow) { response in
+                Task { @MainActor in
+                    handleChoice(response)
+                }
+            }
+        } else {
+            handleChoice(.alertThirdButtonReturn)
+        }
+    }
+
+    private func closeOtherTabsSafely(keepingId tabId: String) {
+        let openTabs = store.sidePanel.tabs
+        let removable = openTabs.filter { $0.id != tabId && !$0.isPinned }
+        let dirtyTabs = removable.filter { isFileTabDirty($0) }
+        if dirtyTabs.isEmpty {
+            for tab in removable {
+                cleanupResourcesForClosingTab(tab)
+            }
+            store.sidePanel.closeOtherTabs(keepingId: tabId)
+        } else {
+            for tab in removable where !isFileTabDirty(tab) {
+                closeWorkbenchTab(tab)
+            }
+            if let firstDirty = dirtyTabs.first {
+                store.sidePanel.selectTab(id: firstDirty.id)
+                confirmAndCloseWorkbenchTab(firstDirty)
+            }
+        }
+    }
+
+    private func closeTabsToRightSafely(ofId tabId: String) {
+        let openTabs = store.sidePanel.tabs
+        guard let pivot = openTabs.firstIndex(where: { $0.id == tabId }), pivot + 1 < openTabs.count else { return }
+        let removable = openTabs[(pivot + 1)...].filter { !$0.isPinned }
+        let dirtyTabs = removable.filter { isFileTabDirty($0) }
+        if dirtyTabs.isEmpty {
+            for tab in removable {
+                cleanupResourcesForClosingTab(tab)
+            }
+            store.sidePanel.closeTabsToRight(ofId: tabId)
+        } else {
+            for tab in removable where !isFileTabDirty(tab) {
+                closeWorkbenchTab(tab)
+            }
+            if let firstDirty = dirtyTabs.first {
+                store.sidePanel.selectTab(id: firstDirty.id)
+                confirmAndCloseWorkbenchTab(firstDirty)
+            }
+        }
+    }
+
+    private func closeAllUnpinnedTabsSafely() {
+        let removable = store.sidePanel.tabs.filter { !$0.isPinned }
+        let dirtyTabs = removable.filter { isFileTabDirty($0) }
+        if dirtyTabs.isEmpty {
+            for tab in removable {
+                cleanupResourcesForClosingTab(tab)
+            }
+            store.sidePanel.closeAllUnpinnedTabs()
+        } else {
+            for tab in removable where !isFileTabDirty(tab) {
+                closeWorkbenchTab(tab)
+            }
+            if let firstDirty = dirtyTabs.first {
+                store.sidePanel.selectTab(id: firstDirty.id)
+                confirmAndCloseWorkbenchTab(firstDirty)
+            }
+        }
+    }
+
+    private func cleanupResourcesForClosingTab(_ tab: OrbitSidePanelTab) {
         if tab.kind == .terminal,
-           let hostId = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId {
-            let hasOtherTerminalTab = store.sidePanel.tabs.contains {
+           let hostId = tab.hostId ?? store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId {
+            // Never kill terminal surfaces referenced by any other session scope on the same host!
+            let activeScope = store.activeInspectorScope
+            let otherScopesUseTerminalOnHost = store.sidePanel.model.scopes.contains { entry in
+                guard entry.key != activeScope else { return false }
+                return entry.value.tabs.contains {
+                    $0.kind == .terminal && ($0.hostId ?? entry.key.hostId) == hostId
+                }
+            }
+            guard !otherScopesUseTerminalOnHost else { return }
+
+            let hasOtherTerminalTabInScope = store.sidePanel.tabs.contains {
                 $0.id != tab.id && $0.kind == .terminal
             }
             var candidateIds = Set<String>()
             if let targetId = tab.targetId, !targetId.isEmpty {
                 candidateIds.insert(targetId)
             }
-            if !hasOtherTerminalTab {
+            if !hasOtherTerminalTabInScope {
                 if let hostTabs = store.ui.terminalTabsByHost[hostId] {
                     for slotTab in hostTabs where !slotTab.isDetached {
                         candidateIds.insert(slotTab.terminalId)
@@ -840,9 +1171,6 @@ struct OrbitMacInspectorView: View {
                 if let activeId = store.activeTerminalId, !activeId.isEmpty {
                     candidateIds.insert(activeId)
                 }
-                if candidateIds.isEmpty {
-                    candidateIds.insert("slot-1")
-                }
             }
             for termId in candidateIds {
                 if !OrbitTerminalSurfaceRegistry.shared.isDetached(hostId: hostId, terminalId: termId) {
@@ -850,13 +1178,28 @@ struct OrbitMacInspectorView: View {
                 }
             }
         } else if tab.kind == .browser {
-            let scopeOrHost = store.activeScope?.storageKey
+            let scopeOrHost = store.activeInspectorScope?.storageKey
                 ?? store.fleet.selectedHostId
                 ?? store.fleet.hosts.first?.hostId
                 ?? ""
             OrbitMacBrowserSurfaceRegistry.shared.evict(surfaceKey: "\(scopeOrHost)::browser::\(tab.id)")
         }
+    }
+
+    private func closeWorkbenchTab(_ tab: OrbitSidePanelTab) {
+        cleanupResourcesForClosingTab(tab)
         store.sidePanel.closeTab(id: tab.id)
+    }
+
+    private func subagentStatusText(_ status: OrbitOverviewSubagentItem.Status) -> String {
+        switch status {
+        case .running: return OrbitL10n.tr("Running")
+        case .awaitingPermission: return OrbitL10n.tr("Approval")
+        case .completed: return OrbitL10n.tr("Done")
+        case .failed: return OrbitL10n.tr("Failed")
+        case .denied: return OrbitL10n.tr("Denied")
+        case .idle: return OrbitL10n.tr("Idle")
+        }
     }
 
     private func iconName(for tab: OrbitSidePanelTab) -> String {
@@ -903,6 +1246,8 @@ struct OrbitMacSidePanelLaunchpadView: View {
     @Environment(\.orbitPalette) private var palette
     @State private var omniboxQuery: String = ""
     @State private var matchedFiles: [String] = []
+    @State private var selectedResultIndex: Int = 0
+    @State private var prefetchedPaths: Set<String> = []
     @FocusState private var omniboxFocused: Bool
 
     private struct LaunchpadTile: Identifiable {
@@ -939,8 +1284,44 @@ struct OrbitMacSidePanelLaunchpadView: View {
                         text: $omniboxQuery
                     )
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 13))
                     .focused($omniboxFocused)
+                    .onKeyPress(.downArrow) {
+                        let total = omniboxSelectableCount(
+                            trimmed: trimmed,
+                            detectedUrl: detectedUrl,
+                            btwQuestion: btwQuestion,
+                            filteredTiles: filteredTiles
+                        )
+                        if total > 0 {
+                            selectedResultIndex = (selectedResultIndex + 1) % total
+                            return .handled
+                        }
+                        return .ignored
+                    }
+                    .onKeyPress(.upArrow) {
+                        let total = omniboxSelectableCount(
+                            trimmed: trimmed,
+                            detectedUrl: detectedUrl,
+                            btwQuestion: btwQuestion,
+                            filteredTiles: filteredTiles
+                        )
+                        if total > 0 {
+                            selectedResultIndex = (selectedResultIndex - 1 + total) % total
+                            return .handled
+                        }
+                        return .ignored
+                    }
+                    .onKeyPress(.escape) {
+                        if !omniboxQuery.isEmpty {
+                            omniboxQuery = ""
+                            return .handled
+                        } else if !store.sidePanel.tabs.isEmpty {
+                            onDismissLaunchpad()
+                            return .handled
+                        }
+                        return .ignored
+                    }
                     .onSubmit {
                         executeOmnibox(trimmed: trimmed, detectedUrl: detectedUrl, btwQuestion: btwQuestion, filteredTiles: filteredTiles)
                     }
@@ -1071,7 +1452,9 @@ struct OrbitMacSidePanelLaunchpadView: View {
                         .textCase(.uppercase)
 
                     VStack(spacing: 3) {
-                        ForEach(matchedFiles.prefix(12), id: \.self) { path in
+                        let fileOffset = (btwQuestion != nil || detectedUrl != nil) ? 1 : 0
+                        ForEach(Array(matchedFiles.prefix(12).enumerated()), id: \.element) { idx, path in
+                            let isHighlighted = !trimmed.isEmpty && selectedResultIndex == (fileOffset + idx)
                             Button {
                                 onDismissLaunchpad()
                                 store.openFileAtLocation(path: path)
@@ -1085,16 +1468,28 @@ struct OrbitMacSidePanelLaunchpadView: View {
                                         .foregroundStyle(palette.fgPrimary)
                                         .lineLimit(1)
                                     Text(OrbitPathLogic.shortPath(path))
-                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(palette.fgFaint)
                                         .lineLimit(1)
                                     Spacer()
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .background(
+                                    isHighlighted ? palette.activeRowFill : palette.elevated,
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(isHighlighted ? palette.borderStrong : Color.clear, lineWidth: 0.75)
+                                )
                             }
                             .buttonStyle(.plain)
+                            .onHover { hovering in
+                                if hovering {
+                                    prefetchFileIfNeeded(path: path)
+                                }
+                            }
                         }
                     }
                 }
@@ -1181,6 +1576,11 @@ struct OrbitMacSidePanelLaunchpadView: View {
                                 .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .onHover { hovering in
+                                if hovering {
+                                    prefetchFileIfNeeded(path: item.path)
+                                }
+                            }
                         }
                     }
                 }
@@ -1193,6 +1593,7 @@ struct OrbitMacSidePanelLaunchpadView: View {
             omniboxFocused = true
         }
         .onChange(of: omniboxQuery) { _, newValue in
+            selectedResultIndex = 0
             let q = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if q.isEmpty {
                 matchedFiles = []
@@ -1266,14 +1667,14 @@ struct OrbitMacSidePanelLaunchpadView: View {
             },
             LaunchpadTile(
                 id: "sideQuestion",
-                title: OrbitL10n.tr("Side Q&A /btw"),
-                subtitle: OrbitL10n.tr("Read-only side thread"),
+                title: OrbitL10n.tr("Side Question"),
+                subtitle: OrbitL10n.tr("Read-only /btw thread"),
                 icon: "bubble.left.and.text.bubble.right",
                 badge: store.isSideQuestionStreaming ? OrbitL10n.tr("Live") : nil,
                 badgePositive: store.isSideQuestionStreaming
             ) {
                 onDismissLaunchpad()
-                store.openInspectorTab(.sideQuestion, title: "/btw")
+                store.openInspectorTab(.sideQuestion, title: OrbitL10n.tr("Side Question"))
             },
             LaunchpadTile(
                 id: "board",
@@ -1343,12 +1744,64 @@ struct OrbitMacSidePanelLaunchpadView: View {
         ]
     }
 
+    private func omniboxSelectableCount(
+        trimmed: String,
+        detectedUrl: String?,
+        btwQuestion: String?,
+        filteredTiles: [LaunchpadTile]
+    ) -> Int {
+        guard !trimmed.isEmpty else { return filteredTiles.count }
+        var count = 0
+        if btwQuestion != nil || detectedUrl != nil { count += 1 }
+        count += min(matchedFiles.count, 12)
+        count += filteredTiles.count
+        return count
+    }
+
+    private func prefetchFileIfNeeded(path: String) {
+        guard !path.isEmpty, prefetchedPaths.insert(path).inserted else { return }
+        if prefetchedPaths.count > 48 {
+            prefetchedPaths.removeAll(keepingCapacity: true)
+            prefetchedPaths.insert(path)
+        }
+        Task { @MainActor in
+            await store.loadFilePreview(path: path)
+        }
+    }
+
     private func executeOmnibox(
         trimmed: String,
         detectedUrl: String?,
         btwQuestion: String?,
         filteredTiles: [LaunchpadTile]
     ) {
+        if !trimmed.isEmpty {
+            var cursor = selectedResultIndex
+            if let btwQuestion, !btwQuestion.isEmpty {
+                if cursor == 0 {
+                    dispatchBtw(btwQuestion)
+                    return
+                }
+                cursor -= 1
+            } else if let detectedUrl {
+                if cursor == 0 {
+                    openBrowser(url: detectedUrl)
+                    return
+                }
+                cursor -= 1
+            }
+            let visibleFiles = Array(matchedFiles.prefix(12))
+            if cursor >= 0 && cursor < visibleFiles.count {
+                onDismissLaunchpad()
+                store.openFileAtLocation(path: visibleFiles[cursor])
+                return
+            }
+            cursor -= visibleFiles.count
+            if cursor >= 0 && cursor < filteredTiles.count {
+                filteredTiles[cursor].action()
+                return
+            }
+        }
         if let btwQuestion, !btwQuestion.isEmpty {
             dispatchBtw(btwQuestion)
         } else if let detectedUrl {
@@ -1363,14 +1816,19 @@ struct OrbitMacSidePanelLaunchpadView: View {
 
     private func dispatchBtw(_ question: String) {
         onDismissLaunchpad()
-        store.openInspectorTab(.sideQuestion, title: "/btw")
+        let freshThreadKey = "btw-\(UUID().uuidString.prefix(8).lowercased())"
+        store.openInspectorTab(
+            .sideQuestion,
+            title: OrbitL10n.tr("Side Question"),
+            threadKey: freshThreadKey
+        )
         guard let hostId = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId else { return }
         let agentId = store.activeScope?.agentId ?? ""
         Task { @MainActor in
             await store.askSideQuestionScoped(
                 hostId: hostId,
                 agentId: agentId,
-                threadKey: "default",
+                threadKey: freshThreadKey,
                 question: question
             )
         }
@@ -1391,16 +1849,37 @@ struct OrbitMacSidePanelLaunchpadView: View {
         return nil
     }
 
-    private static func detectBrowserURL(from raw: String) -> String? {
+    static func detectBrowserURL(from raw: String) -> String? {
         guard !raw.isEmpty, !raw.contains(where: \.isWhitespace) else { return nil }
-        if raw.hasPrefix("https://") || raw.hasPrefix("http://") {
+        let lower = raw.lowercased()
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") {
             return raw
         }
         if raw.hasPrefix(":"), let port = UInt16(raw.dropFirst()), port > 0 {
             return "http://127.0.0.1:\(port)"
         }
-        if raw.lowercased().hasPrefix("localhost:") || raw.hasPrefix("127.0.0.1:") {
+        if lower.hasPrefix("localhost:") || lower == "localhost" || raw.hasPrefix("127.0.0.1:") || raw == "127.0.0.1" {
             return "http://\(raw)"
+        }
+        // IPv4 address with optional port/path (e.g. 192.168.1.10:3000)
+        let hostSegment = raw.split(separator: "/", maxSplits: 1).first.map(String.init) ?? raw
+        let hostOnly = hostSegment.split(separator: ":", maxSplits: 1).first.map(String.init) ?? hostSegment
+        let ipv4Parts = hostOnly.split(separator: ".")
+        if ipv4Parts.count == 4, ipv4Parts.allSatisfy({ UInt8($0) != nil }) {
+            return "http://\(raw)"
+        }
+        // Bare domain with a known TLD (avoid treating source files like App.swift / main.rs as URLs)
+        let domainParts = hostOnly.lowercased().split(separator: ".")
+        let knownTlds: Set<String> = [
+            "com", "org", "net", "io", "dev", "app", "ai", "co", "gov", "edu",
+            "local", "localhost", "xyz", "me", "gg", "tv", "so", "sh", "cloud",
+        ]
+        if domainParts.count >= 2,
+           let tld = domainParts.last.map(String.init),
+           knownTlds.contains(tld),
+           !raw.hasPrefix("."),
+           !raw.hasPrefix("/") {
+            return "https://\(raw)"
         }
         return nil
     }
@@ -1504,6 +1983,140 @@ private struct OrbitMiddleClickCatcher: NSViewRepresentable {
             } else {
                 super.otherMouseUp(with: event)
             }
+        }
+    }
+}
+
+// MARK: - Isolated Header Subviews (Eliminate Root `@Observable` Over-Invalidation)
+
+private struct OrbitInspectorServicesHeaderButton: View {
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var preferences: OrbitMacWindowPreferences
+    @Environment(\.orbitPalette) private var palette
+    @State private var showServicesPopover: Bool = false
+
+    var body: some View {
+        let scripts = store.activeWorkspaceScripts
+        if !scripts.isEmpty || store.activeWorkspaceId != nil {
+            let runningCount = scripts.filter { $0.status == .running }.count
+            Button {
+                showServicesPopover.toggle()
+                if showServicesPopover {
+                    Task { @MainActor in await store.refreshWorkspaceScripts() }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(runningCount > 0 ? palette.direct : palette.fgFaint.opacity(0.6))
+                        .frame(width: 6, height: 6)
+                    if runningCount > 0 {
+                        Text("\(runningCount)/\(scripts.count)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.fgSecondary)
+                    } else {
+                        Image(systemName: "play.square.stack")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 22)
+                .background(
+                    showServicesPopover ? palette.activeRowFill : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+            .help(OrbitL10n.tr("Workspace Services & Scripts"))
+            .popover(isPresented: $showServicesPopover, arrowEdge: .bottom) {
+                OrbitMacInspectorServicesPopover(store: store, preferences: preferences) {
+                    showServicesPopover = false
+                }
+            }
+        }
+    }
+}
+
+private struct OrbitInspectorPluginsHeaderButton: View {
+    @Bindable var store: OrbitMacAppStore
+    @Environment(\.orbitPalette) private var palette
+    @State private var showPluginsPopover: Bool = false
+
+    var body: some View {
+        let hasUiPlugins = store.installedPlugins.contains { plugin in
+            plugin.enabled && plugin.manifest.uiSlots.contains(where: {
+                $0.slot == .sidePanelTab || $0.slot == .stageCard
+            })
+        }
+        if hasUiPlugins {
+            Button {
+                showPluginsPopover.toggle()
+            } label: {
+                Image(systemName: "puzzlepiece.extension")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(showPluginsPopover ? palette.fgPrimary : palette.fgMuted)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        showPluginsPopover ? palette.activeRowFill : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(OrbitL10n.tr("Workspace Plugins"))
+            .popover(isPresented: $showPluginsPopover, arrowEdge: .bottom) {
+                OrbitMacWorkspacePluginsPopover(store: store)
+            }
+        }
+    }
+}
+
+private struct OrbitInspectorArtifactCountPill: View {
+    @Bindable var store: OrbitMacAppStore
+    let palette: OrbitPalette
+
+    var body: some View {
+        let count = store.activeArtifacts.count
+        if count > 0 {
+            Text("\(count)")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(palette.fgMuted)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 0.5)
+                .background(palette.subtleFill, in: Capsule())
+        }
+    }
+}
+
+private struct OrbitInspectorTabLiveDot: View {
+    @Bindable var store: OrbitMacAppStore
+    let tab: OrbitSidePanelTab
+    let isUnseen: Bool
+    let palette: OrbitPalette
+
+    var body: some View {
+        let isStreaming: Bool = {
+            switch tab.kind {
+            case .sideQuestion:
+                let hostId = tab.hostId ?? store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId ?? ""
+                let agentId = store.activeScope?.agentId ?? ""
+                let tk = tab.threadKey ?? "default"
+                let key = store.sideQuestionStorageKey(hostId: hostId, agentId: agentId, threadKey: tk)
+                return store.ui.sideQuestionStreamingByThreadKey[key] == true
+            case .scripts:
+                return store.activeWorkspaceScripts.contains(where: { $0.status == .running })
+            default:
+                return false
+            }
+        }()
+
+        if isStreaming {
+            Circle()
+                .fill(palette.direct)
+                .frame(width: 6, height: 6)
+        } else if isUnseen {
+            Circle()
+                .fill(palette.accentSky)
+                .frame(width: 6, height: 6)
         }
     }
 }

@@ -334,4 +334,84 @@ final class OrbitSidePanelScopeTests: XCTestCase {
         // Dead entries were pruned; stack is now empty.
         XCTAssertNil(store.reopenLastClosedTab())
     }
+
+    @MainActor
+    func testGlobalPanelWidthPinningBatchCloseMruAndZeroFlashScopeSwitch() {
+        let suiteName = "dev.orbit.tests.sidePanelScope.v2.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)
+        defer { defaults?.removePersistentDomain(forName: suiteName) }
+
+        let store = OrbitSidePanelScopeStore(defaults: defaults, persistenceKey: "test.scopes.v2")
+        store.setActiveScope(hostId: "h1", agentId: "ag-1")
+
+        // Global width up to 1400pt persists across sessions and reloads cleanly.
+        XCTAssertEqual(OrbitSidePanelScopeModel.maxWidth, 1400)
+        store.setWidth(1120, persistImmediately: true)
+        XCTAssertEqual(store.panelWidth, 1120, accuracy: 0.01)
+
+        // Open 4 tabs with explicit hostId/cwd and transient focusLine.
+        store.openTab(OrbitSidePanelTab(id: "t1", kind: .review, title: "Review", hostId: "h1", cwd: "/repo"))
+        store.openTab(OrbitSidePanelTab(id: "t2", kind: .files, title: "Files", hostId: "h1", cwd: "/repo"))
+        store.openTab(OrbitSidePanelTab(
+            id: "t3",
+            kind: .fileViewer,
+            title: "App.swift",
+            targetId: "App.swift",
+            focusLine: 88,
+            focusEndLine: 92,
+            focusColumn: 4,
+            focusNonce: 9,
+            hostId: "h1",
+            cwd: "/repo"
+        ))
+        store.openTab(OrbitSidePanelTab(id: "t4", kind: .terminal, title: "Terminal", hostId: "h1", cwd: "/repo"))
+        XCTAssertFalse(store.lastOpenTransitionWasScopeSwitch)
+
+        // Pin `t3` -> moves to leading pinned prefix and stays protected during batch closes.
+        store.togglePinTab(id: "t3")
+        XCTAssertEqual(store.tabs.first?.id, "t3")
+        XCTAssertTrue(store.tabs.first?.isPinned == true)
+
+        // MRU fallback: select t2, then t4 -> closing t4 returns to t2 (MRU).
+        store.selectTab(id: "t2")
+        store.selectTab(id: "t4")
+        store.closeTab(id: "t4")
+        XCTAssertEqual(store.activeTab?.id, "t2")
+
+        // Step active tab wraps cleanly forward & backward.
+        let steppedNext = store.stepActiveTab(delta: 1)
+        XCTAssertNotNil(steppedNext)
+        let steppedPrev = store.stepActiveTab(delta: -1)
+        XCTAssertEqual(steppedPrev?.id, "t2")
+
+        // Close tabs to right / close others / close all unpinned preserve pinned tabs.
+        store.openTab(OrbitSidePanelTab(id: "t5", kind: .browser, title: "Browser"))
+        store.closeTabsToRight(ofId: "t2")
+        XCTAssertFalse(store.tabs.contains(where: { $0.id == "t5" }))
+        store.closeAllUnpinnedTabs()
+        XCTAssertEqual(store.tabs.map(\.id), ["t3"])
+        XCTAssertTrue(store.isOpen)
+
+        // Zero-flash scope switch: switching to closed scope marks `lastOpenTransitionWasScopeSwitch == true`.
+        let nonceBefore = store.scopeSwitchNonce
+        store.setActiveScope(hostId: "h1", agentId: "ag-2")
+        XCTAssertEqual(store.scopeSwitchNonce, nonceBefore + 1)
+        XCTAssertFalse(store.isActiveScopeOpen)
+        XCTAssertTrue(store.lastOpenTransitionWasScopeSwitch)
+        // Global panelWidth remains consistent in the new scope!
+        XCTAssertEqual(store.panelWidth, 1120, accuracy: 0.01)
+
+        // Persistence strips transient focusLine/focusNonce so cold restart never replays stale jumps.
+        store.persist()
+        let reloaded = OrbitSidePanelScopeStore(defaults: defaults, persistenceKey: "test.scopes.v2")
+        XCTAssertEqual(reloaded.panelWidth, 1120, accuracy: 0.01)
+        reloaded.setActiveScope(hostId: "h1", agentId: "ag-1")
+        XCTAssertEqual(reloaded.tabs.first?.id, "t3")
+        XCTAssertEqual(reloaded.tabs.first?.hostId, "h1")
+        XCTAssertEqual(reloaded.tabs.first?.cwd, "/repo")
+        XCTAssertNil(reloaded.tabs.first?.focusLine)
+        XCTAssertNil(reloaded.tabs.first?.focusEndLine)
+        XCTAssertNil(reloaded.tabs.first?.focusColumn)
+        XCTAssertEqual(reloaded.tabs.first?.focusNonce, 0)
+    }
 }

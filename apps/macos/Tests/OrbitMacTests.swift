@@ -4895,4 +4895,188 @@ final class OrbitMacTests: XCTestCase {
         let mathChunks = latexParts.filter(\.isMath).map(\.text)
         XCTAssertEqual(mathChunks, ["x^2 + y^2", "x"])
     }
+
+    @MainActor
+    func testRightInspectorRefactorModulesM1ThroughM10() throws {
+        // M1/M2: Draft Scope (`__draft__`), promotion, cleanup, and Launchpad enhanced URL detection
+        let store = OrbitMacAppStore()
+        store.startNewSessionDraft(hostId: "host-a", cwd: "/repo")
+        let draftScope = try XCTUnwrap(store.activeInspectorScope)
+        XCTAssertTrue(draftScope.isDraftScope)
+        XCTAssertEqual(draftScope.hostId, "host-a")
+        store.openInspectorTab(.files, title: "Files")
+        XCTAssertTrue(store.sidePanel.isActiveScopeOpen)
+        XCTAssertEqual(store.sidePanel.tabs.map(\.kind), [.files])
+
+        store.promoteDraftSidePanelScope(hostId: "host-a", toAgentId: "ag-promoted")
+        XCTAssertEqual(store.sidePanel.activeScope, OrbitSessionScopeKey(hostId: "host-a", agentId: "ag-promoted"))
+        XCTAssertEqual(store.sidePanel.tabs.map(\.kind), [.files])
+
+        let promotedScope = OrbitSessionScopeKey(hostId: "host-a", agentId: "ag-promoted")
+        store.cleanupInspectorResources(for: promotedScope)
+        XCTAssertTrue(store.sidePanel.state(for: promotedScope).tabs.isEmpty)
+
+        XCTAssertEqual(OrbitMacSidePanelLaunchpadView.detectBrowserURL(from: ":5173"), "http://127.0.0.1:5173")
+        XCTAssertEqual(OrbitMacSidePanelLaunchpadView.detectBrowserURL(from: "192.168.1.5:3000"), "http://192.168.1.5:3000")
+        XCTAssertEqual(OrbitMacSidePanelLaunchpadView.detectBrowserURL(from: "docs.dev/guide"), "https://docs.dev/guide")
+        XCTAssertNil(OrbitMacSidePanelLaunchpadView.detectBrowserURL(from: "MainWorkspaceWindowController.swift"))
+
+        // M4: Intraline diff, Shift+Click multi-line range comments & O(1) indexing
+        let pair = OrbitDiffIntralineLogic.computeChangedSpans(
+            oldLine: "let timeout = 30",
+            newLine: "let timeout = 60"
+        )
+        XCTAssertFalse(pair.removedSpans.isEmpty)
+        XCTAssertFalse(pair.addedSpans.isEmpty)
+
+        let diffLines: [FfiDiffLine] = [
+            FfiDiffLine(kind: .added, oldLine: nil, newLine: 10, content: "line 10", tokens: [], inlineChanges: []),
+            FfiDiffLine(kind: .added, oldLine: nil, newLine: 11, content: "line 11", tokens: [], inlineChanges: []),
+            FfiDiffLine(kind: .added, oldLine: nil, newLine: 12, content: "line 12", tokens: [], inlineChanges: []),
+        ]
+        let anchor1 = OrbitDiffCommentRangeLogic.selectLine(
+            existing: nil,
+            filePath: "Sources/App.swift",
+            lines: diffLines,
+            lineIndex: 0,
+            side: .new,
+            lineNumber: 10,
+            isShiftHeld: false
+        )
+        let anchorRange = OrbitDiffCommentRangeLogic.selectLine(
+            existing: anchor1,
+            filePath: "Sources/App.swift",
+            lines: diffLines,
+            lineIndex: 2,
+            side: .new,
+            lineNumber: 12,
+            isShiftHeld: true
+        )
+        XCTAssertEqual(anchorRange.startLine, 10)
+        XCTAssertEqual(anchorRange.endLine, 12)
+
+        let indexedComments = OrbitDiffInlineIndexing.indexComments([
+            OrbitReviewCommentDraft(
+                id: "c1",
+                path: "Sources/App.swift",
+                side: .new,
+                lineNumber: 12,
+                startLine: 10,
+                endLine: 12,
+                code: "line 10\nline 11\nline 12",
+                comment: "Check bounds"
+            ),
+        ])
+        let commentKey = OrbitDiffInlineIndexing.commentLineKey(path: "Sources/App.swift", side: .new, lineNumber: 12)
+        XCTAssertEqual(indexedComments[commentKey]?.count, 1)
+
+        // M5: Files Explorer hidden filter, reparent ancestor-loop guard, collision-free naming
+        XCTAssertTrue(OrbitMacFilesExplorerTreeLogic.isHiddenWorkspacePath(".git/config"))
+        XCTAssertTrue(OrbitMacFilesExplorerTreeLogic.isHiddenWorkspacePath("src/.env"))
+        XCTAssertFalse(OrbitMacFilesExplorerTreeLogic.isHiddenWorkspacePath("src/main.swift"))
+        XCTAssertNil(OrbitMacFilesExplorerTreeLogic.reparentDestination(sourcePath: "src/ui", targetFolderPath: "src/ui/nested"))
+        XCTAssertEqual(
+            OrbitMacFilesExplorerTreeLogic.reparentDestination(sourcePath: "src/a.swift", targetFolderPath: "src/ui"),
+            "src/ui/a.swift"
+        )
+        XCTAssertEqual(
+            OrbitMacFilesExplorerTreeLogic.uniqueDestinationFilename(desiredName: "note.md", existingNames: ["note.md", "note 2.md"]),
+            "note 3.md"
+        )
+
+        // M6: Code Editor O(log N) lineAndColumn, Go-to-Line, Breadcrumbs, Comment Toggle, Fallback Symbols & Selection /btw
+        let sampleCode = "func greet() {\n    let x = 1\n}\n" as NSString
+        let lineStarts = OrbitCodeEditorLogic.computeLineStartOffsets(in: sampleCode)
+        let pos = OrbitCodeEditorLogic.lineAndColumn(utf16Offset: 19, lineStarts: lineStarts, textLength: sampleCode.length)
+        XCTAssertEqual(pos.line, 2)
+        XCTAssertEqual(pos.column, 5)
+        let parsedJump = try XCTUnwrap(OrbitCodeEditorLogic.parseGoToLineSpec("L42:7", maxLine: 100))
+        XCTAssertEqual(parsedJump.line, 42)
+        XCTAssertEqual(parsedJump.column, 7)
+        let crumbs = OrbitCodeEditorLogic.breadcrumbSegments(for: "apps/macos/Sources/App.swift")
+        XCTAssertEqual(crumbs.map(\.name), ["apps", "macos", "Sources", "App.swift"])
+        let toggled = try XCTUnwrap(
+            OrbitCodeEditorEditingLogic.toggleLineComment(
+                in: "let a = 1",
+                selectedRange: NSRange(location: 0, length: 0),
+                language: "swift",
+                path: "App.swift"
+            )
+        )
+        XCTAssertEqual(toggled.text, "// let a = 1")
+        let symbols = OrbitCodeEditorSymbolOutlineLogic.extractFallbackSymbols(
+            from: "struct Foo {\n    func bar() {}\n}",
+            path: "Foo.swift",
+            language: "swift"
+        )
+        XCTAssertGreaterThanOrEqual(symbols.count, 2)
+        let quoteText = "line1\nline2\nline3"
+        let quoteLineStarts = OrbitCodeEditorLogic.computeLineStartOffsets(in: quoteText as NSString)
+        let quoteSnippet = OrbitCodeEditorLogic.sideQuestionContextSnippet(
+            path: "Sources/Foo.swift",
+            text: quoteText,
+            selectionStart: 6,
+            selectionLength: 5,
+            lineStarts: quoteLineStarts
+        )
+        XCTAssertTrue(quoteSnippet.contains("Sources/Foo.swift:L2"))
+        XCTAssertTrue(quoteSnippet.contains("line2"))
+
+        // M7: Terminal VT100 `\r` overwrite, CSI K, Alt-Screen `?1049h/l`, O(1) line index, polling & split nav
+        var screen = OrbitTerminalVt100Screen(cols: 80, rows: 24)
+        screen.feed("hello world\rHI")
+        XCTAssertEqual(screen.line(at: 0), "HIllo world")
+        screen.feed("\u{1B}[K")
+        XCTAssertEqual(screen.line(at: 0), "HI")
+        screen.feed("\nnext")
+        XCTAssertEqual(screen.trackedLineCount, 2)
+        screen.feed("\u{1B}[?1049hALT SCREEN")
+        XCTAssertTrue(screen.isAlternateScreen)
+        XCTAssertTrue(screen.text.contains("ALT SCREEN"))
+        screen.feed("\u{1B}[?1049l")
+        XCTAssertFalse(screen.isAlternateScreen)
+        XCTAssertEqual(screen.line(at: 0), "HI")
+        XCTAssertEqual(screen.line(at: 1), "next")
+        XCTAssertGreaterThan(
+            OrbitTerminalPollingPolicy.pollTimeoutMs(isVisible: false, hasBufferedOutput: false),
+            OrbitTerminalPollingPolicy.pollTimeoutMs(isVisible: true, hasBufferedOutput: false)
+        )
+        XCTAssertEqual(
+            OrbitTerminalSplitLayoutLogic.nextPaneIndex(paneCount: 2, currentIndex: 0, orientation: .horizontal, direction: .right),
+            1
+        )
+
+        // M8/M9: Side Question suggestions, Trace path extraction, Overview aggregation, Artifact diff, MCP unbound & Tunnels
+        let dirtyPrompts = OrbitSideQuestionSuggestionsLogic.prompts(
+            isRunning: false,
+            hasError: false,
+            hasDirtyGit: true,
+            activeFile: "Sources/App.swift"
+        )
+        XCTAssertFalse(dirtyPrompts.isEmpty)
+        let traceLocs = OrbitSideQuestionTracePathLogic.extractLocations(from: "Checked Sources/App.swift:42 and README.md")
+        XCTAssertEqual(traceLocs.first?.path, "Sources/App.swift")
+        XCTAssertEqual(traceLocs.first?.line, 42)
+
+        let aggregated = OrbitOverviewSideQuestionAggregationLogic.collectEntries(
+            hostId: "h1",
+            agentId: "ag1",
+            sideQuestionsByThreadKey: [
+                "h1::ag1::default": [OrbitSideQuestionMessage(isUser: true, text: "First?")],
+                "h1::ag1::btw-2": [OrbitSideQuestionMessage(isUser: true, text: "Second?")],
+            ],
+            streamingByThreadKey: ["h1::ag1::btw-2": true],
+            legacyMessages: [],
+            legacyIsStreaming: false
+        )
+        XCTAssertEqual(aggregated.entries.count, 2)
+        XCTAssertTrue(aggregated.anyStreaming)
+
+        let revDiff = OrbitArtifactRevisionDiffLogic.diff(oldText: "alpha\nbeta", newText: "alpha\ngamma")
+        XCTAssertEqual(revDiff.deletions, 1)
+        XCTAssertEqual(revDiff.additions, 1)
+        XCTAssertTrue(OrbitMcpUnboundErrorLogic.isUnboundServerError("Tool call rejected: artifact has no owning MCP server"))
+        let tunnels = OrbitActivePreviewTunnelLogic.parseTunnels(from: ["h1::5173": "http://127.0.0.1:49152"])
+        XCTAssertEqual(tunnels.first?.port, 5173)
+    }
 }

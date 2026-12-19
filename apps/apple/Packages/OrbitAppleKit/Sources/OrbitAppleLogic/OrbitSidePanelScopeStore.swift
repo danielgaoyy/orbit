@@ -18,6 +18,12 @@ public final class OrbitSidePanelScopeStore {
     /// Scalar mirror of `isOpen` for the active scope so AppKit split-view observers can track
     /// open/collapse state without re-firing on unrelated tab switches or width drags.
     public private(set) var isActiveScopeOpen: Bool = false
+    /// Monotonic counter incremented strictly on session scope switches so AppKit split views can
+    /// snap open/closed with zero transition flash (`docs/design/side-panel.md` §5).
+    public private(set) var scopeSwitchNonce: UInt64 = 0
+    /// `true` when the latest `isActiveScopeOpen` transition resulted from switching scopes rather
+    /// than an explicit user toggle or tab open/close inside the current scope.
+    public private(set) var lastOpenTransitionWasScopeSwitch: Bool = false
 
     @ObservationIgnored
     private let defaults: UserDefaults?
@@ -62,7 +68,7 @@ public final class OrbitSidePanelScopeStore {
     public var tabs: [OrbitSidePanelTab] { activeState.tabs }
     public var activeTab: OrbitSidePanelTab? { activeState.activeTab }
     public var splitSecondaryTab: OrbitSidePanelTab? { activeState.splitSecondaryTab }
-    public var panelWidth: Double { activeState.width }
+    public var panelWidth: Double { model.panelWidth }
     public var userDismissed: Bool { activeState.userDismissed }
     public var unseenTabIDs: Set<String> { activeState.unseenTabIDs }
     public var splitRatio: Double { activeState.splitRatio }
@@ -85,7 +91,8 @@ public final class OrbitSidePanelScopeStore {
         guard let hostId, let agentId else {
             if activeScope != nil {
                 activeScope = nil
-                syncActiveOpenFlag()
+                scopeSwitchNonce &+= 1
+                syncActiveOpenFlag(fromScopeSwitch: true)
             }
             return
         }
@@ -93,14 +100,16 @@ public final class OrbitSidePanelScopeStore {
         guard next.isValid else {
             if activeScope != nil {
                 activeScope = nil
-                syncActiveOpenFlag()
+                scopeSwitchNonce &+= 1
+                syncActiveOpenFlag(fromScopeSwitch: true)
             }
             return
         }
         guard activeScope != next else { return }
         activeScope = next
+        scopeSwitchNonce &+= 1
         model.touch(next, nowMs: clockMs())
-        syncActiveOpenFlag()
+        syncActiveOpenFlag(fromScopeSwitch: true)
     }
 
     public func openTab(
@@ -111,22 +120,66 @@ public final class OrbitSidePanelScopeStore {
     ) {
         guard let target = resolvedScope(scope) else { return }
         model.openTab(tab, in: target, nowMs: clockMs(), source: source, activate: activate)
-        syncActiveOpenFlag()
+        syncActiveOpenFlag(fromScopeSwitch: false)
         scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
     }
 
     public func selectTab(id tabId: String, in scope: OrbitSessionScopeKey? = nil) {
         guard let target = resolvedScope(scope) else { return }
         model.selectTab(id: tabId, in: target, nowMs: clockMs())
-        syncActiveOpenFlag()
+        syncActiveOpenFlag(fromScopeSwitch: false)
         scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
     }
 
     public func closeTab(id tabId: String, in scope: OrbitSessionScopeKey? = nil) {
         guard let target = resolvedScope(scope) else { return }
         model.closeTab(id: tabId, in: target, nowMs: clockMs())
-        syncActiveOpenFlag()
+        syncActiveOpenFlag(fromScopeSwitch: false)
         scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
+    }
+
+    public func togglePinTab(id tabId: String, in scope: OrbitSessionScopeKey? = nil) {
+        guard let target = resolvedScope(scope) else { return }
+        model.togglePinTab(id: tabId, in: target, nowMs: clockMs())
+        scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
+    }
+
+    public func setTabPinned(_ pinned: Bool, id tabId: String, in scope: OrbitSessionScopeKey? = nil) {
+        guard let target = resolvedScope(scope) else { return }
+        model.setTabPinned(pinned, id: tabId, in: target, nowMs: clockMs())
+        scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
+    }
+
+    public func closeOtherTabs(keepingId tabId: String, in scope: OrbitSessionScopeKey? = nil) {
+        guard let target = resolvedScope(scope) else { return }
+        model.closeOtherTabs(keepingId: tabId, in: target, nowMs: clockMs())
+        syncActiveOpenFlag(fromScopeSwitch: false)
+        scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
+    }
+
+    public func closeTabsToRight(ofId tabId: String, in scope: OrbitSessionScopeKey? = nil) {
+        guard let target = resolvedScope(scope) else { return }
+        model.closeTabsToRight(ofId: tabId, in: target, nowMs: clockMs())
+        syncActiveOpenFlag(fromScopeSwitch: false)
+        scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
+    }
+
+    public func closeAllUnpinnedTabs(in scope: OrbitSessionScopeKey? = nil) {
+        guard let target = resolvedScope(scope) else { return }
+        model.closeAllUnpinnedTabs(in: target, nowMs: clockMs())
+        syncActiveOpenFlag(fromScopeSwitch: false)
+        scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
+    }
+
+    @discardableResult
+    public func stepActiveTab(delta: Int, in scope: OrbitSessionScopeKey? = nil) -> OrbitSidePanelTab? {
+        guard let target = resolvedScope(scope) else { return nil }
+        let next = model.stepActiveTab(delta: delta, in: target, nowMs: clockMs())
+        if next != nil {
+            syncActiveOpenFlag(fromScopeSwitch: false)
+            scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
+        }
+        return next
     }
 
     @discardableResult
@@ -136,7 +189,7 @@ public final class OrbitSidePanelScopeStore {
     ) -> OrbitSidePanelTab? {
         guard let target = resolvedScope(scope) else { return nil }
         let restored = model.reopenLastClosedTab(in: target, nowMs: clockMs(), isTargetAlive: isTargetAlive)
-        syncActiveOpenFlag()
+        syncActiveOpenFlag(fromScopeSwitch: false)
         scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
         return restored
     }
@@ -199,7 +252,7 @@ public final class OrbitSidePanelScopeStore {
         in scope: OrbitSessionScopeKey? = nil,
         persistImmediately: Bool = false
     ) {
-        guard let target = resolvedScope(scope) else { return }
+        let target = resolvedScope(scope)
         model.setWidth(width, viewportWidth: viewportWidth, in: target, nowMs: clockMs())
         if persistImmediately {
             persist()
@@ -217,8 +270,9 @@ public final class OrbitSidePanelScopeStore {
         model.promoteDraftScope(hostId: hostId, toAgentId: toAgentId, nowMs: clockMs())
         if activeScope == draftScope {
             activeScope = targetScope
+            scopeSwitchNonce &+= 1
         }
-        syncActiveOpenFlag()
+        syncActiveOpenFlag(fromScopeSwitch: true)
         scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
     }
 
@@ -231,8 +285,9 @@ public final class OrbitSidePanelScopeStore {
         model.remapOptimisticScope(hostId: hostId, oldAgentId: oldAgentId, newAgentId: newAgentId, nowMs: clockMs())
         if activeScope == oldScope {
             activeScope = newScope
+            scopeSwitchNonce &+= 1
         }
-        syncActiveOpenFlag()
+        syncActiveOpenFlag(fromScopeSwitch: true)
         scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
     }
 
@@ -276,15 +331,19 @@ public final class OrbitSidePanelScopeStore {
         debouncedPersistTask?.cancel()
         debouncedPersistTask = nil
         guard let defaults else { return }
-        if let encoded = try? JSONEncoder().encode(model) {
+        let snapshot = model.sanitizedForPersistence()
+        if let encoded = try? JSONEncoder().encode(snapshot) {
             defaults.set(encoded, forKey: persistenceKey)
         }
     }
 
-    private func syncActiveOpenFlag() {
+    private func syncActiveOpenFlag(fromScopeSwitch: Bool = false) {
         let next = activeState.isOpen
         if isActiveScopeOpen != next {
+            lastOpenTransitionWasScopeSwitch = fromScopeSwitch
             isActiveScopeOpen = next
+        } else if !fromScopeSwitch {
+            lastOpenTransitionWasScopeSwitch = false
         }
     }
 
@@ -298,7 +357,7 @@ public final class OrbitSidePanelScopeStore {
             } catch {
                 return
             }
-            guard !Task.isCancelled, let snapshot = self?.model else { return }
+            guard !Task.isCancelled, let snapshot = self?.model.sanitizedForPersistence() else { return }
             let encoded: Data? = await Task.detached(priority: .utility) {
                 try? JSONEncoder().encode(snapshot)
             }.value

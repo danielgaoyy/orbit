@@ -1915,13 +1915,28 @@ extension OrbitMacAppStore {
         switch resolution {
         case let .btw(question):
             clearSubmittedDraft(draftKey: draftKey, core: core)
-            if activeScope != nil {
-                openInspectorTab(.sideQuestion)
+            let threadKey = question.isEmpty ? "default" : "btw-\(UUID().uuidString.prefix(8).lowercased())"
+            if activeInspectorScope != nil {
+                openInspectorTab(
+                    .sideQuestion,
+                    title: OrbitL10n.tr("Side Question"),
+                    threadKey: threadKey
+                )
             }
             if !question.isEmpty {
                 composer.recordSubmittedPrompt("/btw \(question)")
-                askSideQuestion(question)
-            } else if activeScope == nil {
+                if let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId {
+                    let aid = activeScope?.agentId ?? ""
+                    Task { @MainActor [weak self] in
+                        await self?.askSideQuestionScoped(
+                            hostId: hostId,
+                            agentId: aid,
+                            threadKey: threadKey,
+                            question: question
+                        )
+                    }
+                }
+            } else if activeInspectorScope == nil {
                 showToast(OrbitL10n.tr("Type a question after /btw"), style: .info)
             }
             return
@@ -2022,12 +2037,27 @@ extension OrbitMacAppStore {
             if composed.isBtw {
                 let q = composed.btwQuestion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 clearSubmittedDraft(draftKey: draftKey, core: core)
-                if activeScope != nil {
-                    openInspectorTab(.sideQuestion)
+                let threadKey = q.isEmpty ? "default" : "btw-\(UUID().uuidString.prefix(8).lowercased())"
+                if activeInspectorScope != nil {
+                    openInspectorTab(
+                        .sideQuestion,
+                        title: OrbitL10n.tr("Side Question"),
+                        threadKey: threadKey
+                    )
                 }
                 if !q.isEmpty {
                     composer.recordSubmittedPrompt("/btw \(q)")
-                    askSideQuestion(q)
+                    if let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId {
+                        let aid = activeScope?.agentId ?? ""
+                        Task { @MainActor [weak self] in
+                            await self?.askSideQuestionScoped(
+                                hostId: hostId,
+                                agentId: aid,
+                                threadKey: threadKey,
+                                question: q
+                            )
+                        }
+                    }
                 }
                 return
             }
@@ -2414,6 +2444,7 @@ extension OrbitMacAppStore {
         }
 
         clearSubmittedDraft(draftKey: draftKey, core: core)
+        promoteDraftSidePanelScope(hostId: hostId, toAgentId: createdAgentId)
         if composer.activeDraftKey == draftKey {
             selectSession(hostId: hostId, agentId: createdAgentId)
         }

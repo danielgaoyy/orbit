@@ -30,6 +30,9 @@ public final class OrbitMacWindowPreferences {
         static let preferredExternalEditor = "orbit.macos.preferredExternalEditor"
         static let hasCompletedOnboarding = "orbit.macos.hasCompletedOnboarding"
         static let detachedTerminalSize = "orbit.macos.detachedTerminalSize"
+        static let terminalFontSizeDelta = "orbit.macos.terminalFontSizeDelta"
+        static let editorWordWrap = "orbit.macos.editorWordWrap"
+        static let showHiddenWorkspaceFiles = "orbit.macos.showHiddenWorkspaceFiles"
     }
 
     public enum DiffLayoutMode: String, CaseIterable, Equatable, Sendable {
@@ -155,6 +158,25 @@ public final class OrbitMacWindowPreferences {
         }
     }
 
+    public var terminalFontSizeDelta: CGFloat {
+        didSet {
+            let clamped = min(max(terminalFontSizeDelta.isFinite ? terminalFontSizeDelta : 0, -4), 10)
+            if clamped != terminalFontSizeDelta {
+                terminalFontSizeDelta = clamped
+                return
+            }
+            defaults.set(Double(clamped), forKey: Keys.terminalFontSizeDelta)
+        }
+    }
+
+    public var editorWordWrap: Bool {
+        didSet { defaults.set(editorWordWrap, forKey: Keys.editorWordWrap) }
+    }
+
+    public var showHiddenWorkspaceFiles: Bool {
+        didSet { defaults.set(showHiddenWorkspaceFiles, forKey: Keys.showHiddenWorkspaceFiles) }
+    }
+
     private static func clampDetachedTerminalSize(_ size: CGSize) -> CGSize {
         let width = size.width.isFinite ? size.width : 860
         let height = size.height.isFinite ? size.height : 540
@@ -243,6 +265,10 @@ public final class OrbitMacWindowPreferences {
         } else {
             self.detachedTerminalSize = CGSize(width: 860, height: 540)
         }
+        let storedTermDelta = defaults.object(forKey: Keys.terminalFontSizeDelta) as? Double ?? 0
+        self.terminalFontSizeDelta = min(max(CGFloat(storedTermDelta.isFinite ? storedTermDelta : 0), -4), 10)
+        self.editorWordWrap = defaults.object(forKey: Keys.editorWordWrap) as? Bool ?? false
+        self.showHiddenWorkspaceFiles = defaults.object(forKey: Keys.showHiddenWorkspaceFiles) as? Bool ?? false
     }
 
     public var density: OrbitPlatformDensity {

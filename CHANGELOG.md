@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.3] - 2026-12-19
+
+### Changed
+- **Activity-Aware Subagent Orchestration & Unbounded Execution (`orbit-daemon`, `orbit-protocol`, `apps/desktop`, `apps/harmony`)**: replaced preset wall-clock subagent and workflow timeout defaults with unbounded-by-default execution backed by shared activity-aware liveness monitoring and repeated-failure loop detection ([#348](https://github.com/danielgaoyy/orbit/pull/348)):
+  - **No Preset Wall-Clock Limits in LLM MCP Schemas & Workflows**: removed `max_duration_secs` and `timeout_seconds` from LLM-facing `create_agent`, `send_agent_prompt`, and `spawn_workspace_peer` Core MCP schemas (preserving wire/RPC compatibility for programmatic callers), aligned `WorkflowEngine` (Batch CSV, DAG, Best-of-N) with `/goal` by defaulting `DEFAULT_STEP_TIMEOUT_SECS = 0` / `DagStepSpec.timeout_secs = 0`, and paused explicit programmatic `max_duration_secs` countdowns during `AwaitingPermission` and `Waiting` states.
+  - **Shared Activity-Aware Stall Watchdog & Loop Guard (`liveness.rs`)**: added `OrchestrationConfig` knobs (`subagent_stall_warn_secs = 300`, `subagent_stall_pause_secs = 1800`, `subagent_loop_warn_threshold = 5`) synced across Desktop & HarmonyOS DTO contracts; tracks live `TimelineLive` and `AgentUpdated` progress events across `FinishSubscriptionManager`, `wait_barrier`, and `WorkflowManager` while exempting `Initializing`, `AwaitingPermission`, `Waiting`, pending async work, and suspended wait-barrier slots; emits non-destructive `<orbit-system>` stall/loop advisories (`subagent_stall_warning` / `subagent_loop_warning`) without killing workers and interrupts only genuinely wedged turns cleanly (`subagent_stall_paused`) while preserving transcripts and worktree edits.
+  - **Activity-Aware `orbit_agent(action="wait")` Checkpoints & Telemetry**: defaulted `orbit_agent(action="wait")` to activity-resetting `idle_timeout_seconds = 120` (up to the `1800s` transport ceiling) when `timeout_seconds` is omitted, returning `checkpoint_reached: true`, `workers_killed: false`, and per-worker `outcome: "still_running"` enriched with `last_activity_secs_ago`, `active_tool_name`, `is_making_progress`, `stall_suspected`, and `repeated_failure_count`.
+
+---
+
 ## [0.16.2] - 2026-12-19
 
 ### Added

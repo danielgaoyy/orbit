@@ -64,6 +64,14 @@ impl SubagentScheduler {
         self.tracker.lock().map(|g| g.active.len()).unwrap_or(0)
     }
 
+    /// Return `true` while `agent_id` has temporarily yielded its slot inside `orbit_agent(action="wait")`.
+    pub fn is_suspended(&self, agent_id: &str) -> bool {
+        self.tracker
+            .lock()
+            .map(|g| g.suspended.contains(agent_id))
+            .unwrap_or(false)
+    }
+
     /// Wake queued subagents (for example after `OrchestrationConfig` increases the limit).
     pub fn notify_config_updated(&self) {
         self.notify.notify_waiters();

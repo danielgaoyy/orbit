@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::ProviderKind;
 
 fn default_dag_step_timeout_secs() -> u64 {
-    1800
+    0
 }
 
 /// Orchestration mode for a multi-step workflow run.

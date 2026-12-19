@@ -75,7 +75,10 @@
     "max_subagent_depth": 4,
     "mcp_inject_enabled": true,
     "resume_on_startup": false,
-    "resume_prompt": "Resume working."
+    "resume_prompt": "Resume working.",
+    "subagent_loop_warn_threshold": 5,
+    "subagent_stall_pause_secs": 1800,
+    "subagent_stall_warn_secs": 300
   },
   "orchestration_skills": [],
   "pending_permissions": [],

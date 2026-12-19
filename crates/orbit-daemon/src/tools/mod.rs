@@ -1197,7 +1197,7 @@ fn resolve_wait_notify(args: &Value, caller_agent_id: Option<&str>) -> (bool, Op
 
 pub(super) const PERMISSION_NEXT_STEP: &str = "Agent is awaiting tool permission. Inspect `pending_permissions` and call `orbit_control(action=\"respond_permission\", ...)` if safe and aligned with scope, or escalate to the user.";
 
-pub(super) const INLINE_WAIT_TIMEOUT_ASYNC_NEXT_STEP: &str = "Inline wait timed out while the agent is still running; async finish notification is active (`notify_on_finish=true`). Do NOT poll `orbit_agent(status/activity)` in a loop — end your turn now (call no more tools) and Orbit will automatically wake you with the result when it finishes.";
+pub(super) const INLINE_WAIT_TIMEOUT_ASYNC_NEXT_STEP: &str = "Inline wait checkpoint reached while the agent is still running (NOT killed); async finish notification is active (`notify_on_finish=true`). Do NOT kill an active worker or poll `orbit_agent(status/activity)` in a loop — end your turn now (call no more tools) and Orbit will automatically wake you with the result when it finishes.";
 
 pub(super) fn attach_next_step(result: &mut Value, next_step: &str) {
     if let Some(obj) = result.as_object_mut() {

@@ -56,7 +56,7 @@ For a terminal activity marker, the driver can request the child's latest turn w
 - Spawn schemas accept `"inherit"` while runtime target schemas (`send_agent_prompt.session_mode`, `orbit_agent.mode`) reject `"inherit"`. `ProfileModeResolution::Exact` + `orbit.mode_exact` prevent profiles from silently overriding explicit `"ask"` or downgrading `FullAccess`.
 - Agent-originated delegation and mode-change tools enforce server-side caller ownership and permission ceilings using per-agent HMAC-SHA256 MCP Bearer tokens (`orbit_ag_<agent_id>.<mac>`).
 - `SessionMode::FullAccess` maintains multi-layer parity across harnesses (explicit native plan/accept-edits exit on Antigravity & canonical ACP mode mapping, `approval_policy="never"` + `danger-full-access` on Codex, defense-in-depth daemon auto-allow strictly *after* `PreToolUse` hooks, explicit `Deny` rules, and `plan_approval`/`human_only` gates).
-- Managed subagent scheduling (`SubagentScheduler`) enforces host-wide `max_concurrent_subagents` (default `8`, max `64`, `0` = unlimited), 3-permit cold-start burst smoothing, bounded transient startup backoff (`1s`/`3s`), RAII wait-slot yielding (`SubagentWaitSlotGuard`), and generation-scoped `max_duration_secs` watchdogs.
+- Managed subagent scheduling (`SubagentScheduler`) enforces host-wide `max_concurrent_subagents` (default `8`, max `64`, `0` = unlimited), 3-permit cold-start burst smoothing, bounded transient startup backoff (`1s`/`3s`), RAII wait-slot yielding (`SubagentWaitSlotGuard`), and unbounded-by-default execution paired with activity-aware stall/loop monitoring (`subagent_stall_warn_secs`, `subagent_stall_pause_secs`, `subagent_loop_warn_threshold`) across subagents and workflow steps (`DEFAULT_STEP_TIMEOUT_SECS = 0`).
 
 ---
 

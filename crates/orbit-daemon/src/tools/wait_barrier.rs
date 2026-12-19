@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 use crate::DaemonRuntime;
 use crate::connected_hosts::RemoteHostEvent;
+use crate::finish_subscriptions::liveness::{
+    AgentLivenessSnapshot, LivenessPolicy, inspect_agent_liveness, is_progress_timeline_event,
+};
 use crate::finish_subscriptions::settlement::{
     timeline_has_prompt_after, timeline_ready_for_idle_settlement,
     timeline_ready_for_terminal_settlement,
@@ -54,10 +57,14 @@ pub(super) struct WaitTargetSpec {
     pub(super) delivery_ack: Option<oneshot::Receiver<Result<(), String>>>,
 }
 
+const DEFAULT_WAIT_IDLE_TIMEOUT_SECS: u64 = 120;
+const MAX_WAIT_CEILING_SECS: u64 = 1800;
+
 #[derive(Debug, Clone)]
 pub(super) struct WaitBarrierOptions {
     wait_mode: WaitMode,
     pub(super) timeout: Duration,
+    pub(super) idle_timeout: Option<Duration>,
     break_on_permission: bool,
     break_on_error: bool,
     suppress_finish_notifications: bool,
@@ -66,13 +73,23 @@ pub(super) struct WaitBarrierOptions {
 
 impl WaitBarrierOptions {
     pub(super) fn from_args(args: &Value, default_suppress: bool) -> anyhow::Result<Self> {
+        let explicit_timeout = opt_u64(args, "timeout_seconds")
+            .map(|v| Duration::from_secs(v.clamp(1, MAX_WAIT_CEILING_SECS)));
+        let explicit_idle = opt_u64(args, "idle_timeout_seconds")
+            .map(|v| Duration::from_secs(v.clamp(1, MAX_WAIT_CEILING_SECS)));
+        let (timeout, idle_timeout) = match (explicit_timeout, explicit_idle) {
+            (Some(t), Some(idle)) => (t, Some(idle.min(t))),
+            (Some(t), None) => (t, None),
+            (None, Some(idle)) => (Duration::from_secs(MAX_WAIT_CEILING_SECS), Some(idle)),
+            (None, None) => (
+                Duration::from_secs(MAX_WAIT_CEILING_SECS),
+                Some(Duration::from_secs(DEFAULT_WAIT_IDLE_TIMEOUT_SECS)),
+            ),
+        };
         Ok(Self {
             wait_mode: WaitMode::parse(opt_str(args, "wait_mode").as_deref())?,
-            timeout: Duration::from_secs(
-                opt_u64(args, "timeout_seconds")
-                    .unwrap_or(120)
-                    .clamp(1, 1800),
-            ),
+            timeout,
+            idle_timeout,
             break_on_permission: bool_or(args, "break_on_permission", true),
             break_on_error: bool_or(args, "break_on_error", false),
             suppress_finish_notifications: bool_or(
@@ -111,6 +128,7 @@ struct WaitSettledResult {
     last_assistant_message: Option<String>,
     truncated: bool,
     pending_permissions: Vec<PendingPermissionSummary>,
+    liveness: Option<AgentLivenessSnapshot>,
 }
 
 impl WaitSettledResult {
@@ -122,12 +140,38 @@ impl WaitSettledResult {
     }
 
     fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "agent_id": self.agent_id, "host_id": self.host_id, "title": self.title,
             "outcome": self.outcome, "status": self.status, "error": self.error,
             "last_assistant_message": self.last_assistant_message, "truncated": self.truncated,
             "pending_permissions": self.pending_permissions,
-        })
+        });
+        if let Some(ref live) = self.liveness
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert(
+                "last_activity_secs_ago".into(),
+                json!(live.last_activity_secs_ago),
+            );
+            map.insert("is_making_progress".into(), json!(live.is_making_progress));
+            map.insert("stall_suspected".into(), json!(live.stall_suspected));
+            if let Some(ref tool) = live.active_tool_name {
+                map.insert("active_tool_name".into(), json!(tool));
+            }
+            if let Some(kind) = live.last_event_kind {
+                map.insert("last_event_kind".into(), json!(kind));
+            }
+            if live.repeated_failure_count > 0 {
+                map.insert(
+                    "repeated_failure_count".into(),
+                    json!(live.repeated_failure_count),
+                );
+                if let Some(ref tool) = live.repeated_failure_tool {
+                    map.insert("repeated_failure_tool".into(), json!(tool));
+                }
+            }
+        }
+        obj
     }
 }
 
@@ -469,6 +513,21 @@ impl<'a> WaitBackend<'a> {
             Self::Remote { .. } => latest_non_streaming_assistant_text(events),
         }
     }
+
+    async fn liveness_policy(&self) -> LivenessPolicy {
+        let rt = match *self {
+            Self::Local { rt, .. } | Self::Remote { rt, .. } => rt,
+        };
+        let cfg = rt.orch_config.read().await.clone();
+        LivenessPolicy::from_orchestration_config(&cfg)
+    }
+
+    fn is_suspended_in_wait(&self, aid: &str) -> bool {
+        match *self {
+            Self::Local { rt, .. } => rt.orchestrator.subagent_scheduler.is_suspended(aid),
+            Self::Remote { .. } => false,
+        }
+    }
 }
 
 async fn evaluate_target(
@@ -496,6 +555,7 @@ async fn evaluate_target(
                 last_assistant_message: None,
                 truncated: false,
                 pending_permissions: Vec::new(),
+                liveness: None,
             });
         }
         return EvalBreak {
@@ -523,6 +583,7 @@ async fn evaluate_target(
             last_assistant_message,
             truncated,
             pending_permissions: perms,
+            liveness: None,
         }
     };
 
@@ -639,8 +700,19 @@ async fn evaluate_target(
 
     if final_snapshot && state.settled.is_none() {
         let perms = ec.backend.list_permissions(&aid).await.unwrap_or_default();
-        let raw = ec.backend.last_assistant_text(&aid).await;
-        state.settled = Some(make("pending", None, raw, perms));
+        let events = ec.backend.fetch_tail_timeline(&aid).await;
+        let raw = ec.backend.completed_assistant_text(&aid, &events);
+        let policy = ec.backend.liveness_policy().await;
+        let liveness = inspect_agent_liveness(
+            ag,
+            &events,
+            Utc::now(),
+            ec.backend.is_suspended_in_wait(&aid),
+            &policy,
+        );
+        let mut settled = make("pending", None, raw, perms);
+        settled.liveness = Some(liveness);
+        state.settled = Some(settled);
     }
     EvalBreak::default()
 }
@@ -688,7 +760,7 @@ async fn run_eval_pass(
             && let Some(ref mut res) = st.settled
             && res.outcome == "pending"
         {
-            res.outcome = "timed_out";
+            res.outcome = "still_running";
         }
     }
     broke
@@ -760,7 +832,9 @@ pub(super) async fn await_agents_barrier(
         }
     }
     let started_at = Instant::now();
-    let deadline = started_at + opts.timeout;
+    let hard_deadline = started_at + opts.timeout;
+    let mut last_activity_at = started_at;
+    let mut last_seen_seqs: HashMap<String, u64> = HashMap::new();
     let backend = match target_host {
         Some(host_id) => WaitBackend::Remote {
             rt,
@@ -771,11 +845,6 @@ pub(super) async fn await_agents_barrier(
             rt,
             caller_agent_id,
         },
-    };
-    let ec = EvalCtx {
-        backend,
-        opts,
-        deadline,
     };
 
     let mut remote_rx = target_host.map(|_| rt.connected_hosts.remote_events_tx.subscribe());
@@ -792,6 +861,15 @@ pub(super) async fn await_agents_barrier(
     let (mut timed_out, mut broken_on_permission, mut broken_on_error, mut first_eval) =
         (false, false, false, true);
     loop {
+        let effective_deadline = match opts.idle_timeout {
+            Some(idle) => (last_activity_at + idle).min(hard_deadline),
+            None => hard_deadline,
+        };
+        let ec = EvalCtx {
+            backend,
+            opts,
+            deadline: effective_deadline,
+        };
         let pass_break = run_eval_pass(ec, &mut states, first_eval, false, false).await;
         if pass_break.permission {
             broken_on_permission = true;
@@ -811,15 +889,38 @@ pub(super) async fn await_agents_barrier(
             break;
         }
         let now = Instant::now();
-        if now >= deadline {
+        let effective_deadline = match opts.idle_timeout {
+            Some(idle) => (last_activity_at + idle).min(hard_deadline),
+            None => hard_deadline,
+        };
+        if now >= effective_deadline {
             timed_out = true;
             break;
         }
 
         if let (Some(remote_host_id), Some(rx)) = (target_host, remote_rx.as_mut()) {
-            match tokio::time::timeout((deadline - now).min(Duration::from_millis(500)), rx.recv())
-                .await
+            match tokio::time::timeout(
+                (effective_deadline - now).min(Duration::from_millis(500)),
+                rx.recv(),
+            )
+            .await
             {
+                Ok(Ok(RemoteHostEvent::TimelineLive {
+                    mesh_id: ev_m,
+                    host_id,
+                    event,
+                })) if target_mesh_id.is_none_or(|m| m == ev_m)
+                    && host_id == remote_host_id
+                    && tracked.contains(&event.agent_id) =>
+                {
+                    if is_progress_timeline_event(&event.payload) {
+                        last_activity_at = Instant::now();
+                    }
+                    let entry = last_seen_seqs.entry(event.agent_id).or_insert(0);
+                    if event.seq > *entry {
+                        *entry = event.seq;
+                    }
+                }
                 Ok(Ok(RemoteHostEvent::AgentUpdated {
                     mesh_id: ev_m,
                     host_id,
@@ -828,6 +929,11 @@ pub(super) async fn await_agents_barrier(
                     && host_id == remote_host_id
                     && tracked.contains(&agent.agent_id) =>
                 {
+                    let prev_seq = last_seen_seqs.entry(agent.agent_id.clone()).or_insert(0);
+                    if agent.latest_seq > *prev_seq {
+                        *prev_seq = agent.latest_seq;
+                        last_activity_at = Instant::now();
+                    }
                     mark_active_status(&mut states, &agent.agent_id, &agent.status);
                 }
                 Ok(Ok(RemoteHostEvent::HostRemoved {
@@ -842,10 +948,27 @@ pub(super) async fn await_agents_barrier(
                 _ => {}
             }
         } else if let Some(rx) = local_rx.as_mut() {
-            match tokio::time::timeout((deadline - now).min(Duration::from_millis(200)), rx.recv())
-                .await
+            match tokio::time::timeout(
+                (effective_deadline - now).min(Duration::from_millis(200)),
+                rx.recv(),
+            )
+            .await
             {
+                Ok(Ok(DaemonBroadcast::TimelineLive(ev))) if tracked.contains(&ev.agent_id) => {
+                    if is_progress_timeline_event(&ev.payload) {
+                        last_activity_at = Instant::now();
+                    }
+                    let prev_seq = last_seen_seqs.entry(ev.agent_id).or_insert(0);
+                    if ev.seq > *prev_seq {
+                        *prev_seq = ev.seq;
+                    }
+                }
                 Ok(Ok(DaemonBroadcast::AgentUpdated(ag))) if tracked.contains(&ag.agent_id) => {
+                    let prev_seq = last_seen_seqs.entry(ag.agent_id.clone()).or_insert(0);
+                    if ag.latest_seq > *prev_seq {
+                        *prev_seq = ag.latest_seq;
+                        last_activity_at = Instant::now();
+                    }
                     mark_active_status(&mut states, &ag.agent_id, &ag.status);
                 }
                 Ok(Ok(DaemonBroadcast::AgentDeleted(id))) if tracked.contains(&id) => {
@@ -859,13 +982,18 @@ pub(super) async fn await_agents_barrier(
     }
 
     if states.iter().any(|s| s.settled.is_none()) {
-        run_eval_pass(ec, &mut states, false, true, timed_out).await;
+        let final_ec = EvalCtx {
+            backend,
+            opts,
+            deadline: Instant::now(),
+        };
+        run_eval_pass(final_ec, &mut states, false, true, timed_out).await;
     }
 
     let (mut settled_pairs, mut results_json) = (Vec::new(), Vec::with_capacity(states.len()));
     let (mut terminal_count, mut pending_count) = (0usize, 0usize);
     for res in states.iter().filter_map(|s| s.settled.as_ref()) {
-        if matches!(res.outcome, "pending" | "timed_out") {
+        if matches!(res.outcome, "pending" | "still_running") {
             pending_count += 1;
         } else {
             terminal_count += 1;
@@ -899,7 +1027,7 @@ pub(super) async fn await_agents_barrier(
             let is_pending = entry
                 .get("outcome")
                 .and_then(Value::as_str)
-                .is_some_and(|o| matches!(o, "pending" | "timed_out"));
+                .is_some_and(|o| matches!(o, "pending" | "still_running"));
             if !is_pending {
                 continue;
             }
@@ -931,7 +1059,8 @@ pub(super) async fn await_agents_barrier(
 
     let mut res = json!({
         "ok": true, "wait_mode": opts.wait_mode.as_str(), "completed": completed,
-        "timed_out": timed_out, "broken_on_permission": broken_on_permission,
+        "timed_out": timed_out, "checkpoint_reached": timed_out, "workers_killed": false,
+        "broken_on_permission": broken_on_permission,
         "broken_on_error": broken_on_error,
         "elapsed_ms": started_at.elapsed().as_millis() as u64,
         "settled_count": terminal_count, "pending_count": pending_count,
@@ -944,7 +1073,7 @@ pub(super) async fn await_agents_barrier(
             if unsubscribed_pending.is_empty() && !subscribed_pending.is_empty() {
                 attach_next_step(
                     &mut res,
-                    "Wait timed out while subscribed agent(s) are still running. Do NOT poll `orbit_agent(status/activity)` in a loop — end your turn now (call no more tools) and Orbit will automatically wake you when they finish.",
+                    "Wait checkpoint reached while subscribed agent(s) are still running (NOT killed). Inspect `is_making_progress` / `last_activity_secs_ago` before intervening. Do NOT poll `orbit_agent(status/activity)` in a loop — end your turn now (call no more tools) and Orbit will automatically wake you when they finish or stall.",
                 );
             } else if subscribed_pending.is_empty() {
                 let id_refs: Vec<&str> = unsubscribed_pending.iter().map(String::as_str).collect();
@@ -952,7 +1081,7 @@ pub(super) async fn await_agents_barrier(
                 attach_next_step(
                     &mut res,
                     &format!(
-                        "Wait timed out while agent(s) are still running without an active finish notification subscription. Do NOT poll `orbit_agent(status/activity)` in a loop — call `{wait_call}` once if you still need to wait."
+                        "Wait checkpoint reached while agent(s) are still running (NOT killed) without an active finish notification subscription. Check `is_making_progress` / `last_activity_secs_ago`, and do NOT poll `orbit_agent(status/activity)` in a loop — call `{wait_call}` once if you still need to wait."
                     ),
                 );
             } else {
@@ -963,7 +1092,7 @@ pub(super) async fn await_agents_barrier(
                 attach_next_step(
                     &mut res,
                     &format!(
-                        "Wait timed out with partial finish notification coverage: [{sub_list}] will wake you automatically when finished, but [{}] have no active finish subscription. Do NOT poll status in a loop — call `{wait_call}` once to wait on the uncovered agent(s).",
+                        "Wait checkpoint reached while workers are still running (NOT killed) with partial finish notification coverage: [{sub_list}] will wake you automatically when finished, but [{}] have no active finish subscription. Do NOT poll status in a loop — call `{wait_call}` once to wait on the uncovered agent(s).",
                         unsubscribed_pending.join(", ")
                     ),
                 );

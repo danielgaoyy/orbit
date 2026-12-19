@@ -11815,5 +11815,49 @@ async fn subagent_max_duration_watchdog_disarms_after_initial_turn_settles() {
         w2_now.status
     );
 
+    // Worker 3 pauses in AwaitingPermission past its 80ms budget: countdown MUST pause and NOT kill it!
+    let mut w3 = make_settlement_test_agent(
+        "ag_md_perm_pause",
+        "ws_md",
+        &cwd,
+        AgentStatus::AwaitingPermission {
+            turn_id: "t_perm".into(),
+            request_id: "req_perm".into(),
+        },
+        None,
+    );
+    store.upsert_agent(&w3, None).expect("upsert w3");
+    let g3 = orch.bump_generation("ag_md_perm_pause").await;
+    let orch_wd3 = Arc::clone(&orch);
+    let mut rx3 = orch.broadcast_tx.subscribe();
+    let wd3 = tokio::spawn(async move {
+        orch_wd3
+            .run_subagent_max_duration_watchdog(
+                "ag_md_perm_pause",
+                g3,
+                Duration::from_millis(80),
+                80,
+                &mut rx3,
+            )
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let w3_during = store
+        .get_agent("ag_md_perm_pause")
+        .expect("get w3")
+        .expect("some");
+    assert!(
+        matches!(w3_during.status, AgentStatus::AwaitingPermission { .. }),
+        "AwaitingPermission must pause max_duration_secs countdown instead of killing worker: {:?}",
+        w3_during.status
+    );
+    w3.status = AgentStatus::Idle;
+    store.upsert_agent(&w3, None).expect("settle w3");
+    let _ = orch.broadcast_tx.send(DaemonBroadcast::AgentUpdated(w3));
+    tokio::time::timeout(Duration::from_secs(1), wd3)
+        .await
+        .expect("wd3 must disarm cleanly once permission resolves and worker finishes")
+        .expect("wd3 join");
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

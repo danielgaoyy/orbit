@@ -1222,3 +1222,229 @@ async fn remote_finish_keeps_baseline_and_status_only_fallbacks() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn liveness_stall_warning_resets_on_progress_and_never_kills_child() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let (dir, store, orch, finish_subs, delivered, _) =
+        setup_test_finish_subs("liveness_stall_warn", fail).await;
+    finish_subs.set_liveness_policy_override(Some(liveness::LivenessPolicy {
+        stall_warn_after: Some(Duration::from_millis(120)),
+        stall_pause_after: None,
+        loop_warn_threshold: 0,
+    }));
+
+    let cwd = dir.to_string_lossy().to_string();
+    seed_ws_and_agent(&store, "ws_1", &cwd, "parent", AgentStatus::Idle, None);
+    let mut child = seed_ws_and_agent(
+        &store,
+        "ws_1",
+        &cwd,
+        "child_live",
+        AgentStatus::Running {
+            turn_id: "t1".into(),
+        },
+        Some("parent"),
+    );
+
+    finish_subs
+        .register("parent".into(), "child_live".into(), None, true)
+        .await
+        .expect("register watch");
+
+    // Emit live tool progress every 50ms for 200ms: stall timer keeps resetting -> ZERO warnings.
+    for i in 1..=4u64 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ev = store
+            .append_timeline_event(
+                "child_live",
+                0,
+                Some("t1"),
+                TimelinePayload::ToolCall {
+                    call_id: format!("c_{i}"),
+                    status: orbit_protocol::ToolCallStatus::Running,
+                    detail: orbit_protocol::ToolCallDetail::Shell {
+                        command: "cargo test --workspace".into(),
+                        cwd: None,
+                        exit_code: None,
+                        output_preview: None,
+                    },
+                    background_task: None,
+                },
+            )
+            .expect("append progress");
+        let _ = orch.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+    }
+    assert!(
+        delivered.lock().await.is_empty(),
+        "actively progressing child must never emit stall warning"
+    );
+
+    // Go silent past 120ms -> soft stall advisory fires WITHOUT killing the child.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    {
+        let msgs = delivered.lock().await;
+        assert_eq!(
+            msgs.len(),
+            1,
+            "expected exactly one soft stall advisory: {msgs:?}"
+        );
+        assert_eq!(msgs[0].0, "parent");
+        assert!(msgs[0].1.contains("event=\"subagent_stall_warning\""));
+        assert!(msgs[0].1.contains("subagent-stall-advisory"));
+        assert!(msgs[0].1.contains("NOT killed"));
+        assert!(msgs[0].1.contains("cargo test --workspace"));
+    }
+    let child_after = store.get_agent("child_live").expect("get").expect("some");
+    assert!(
+        matches!(child_after.status, AgentStatus::Running { .. }),
+        "soft stall advisory must not kill or alter child status: {:?}",
+        child_after.status
+    );
+
+    // Child eventually finishes cleanly -> parent still receives final completion notification!
+    seed_completed_turn(&store, "child_live", "all tests passed");
+    child.status = AgentStatus::Idle;
+    child.latest_seq = 100;
+    store.upsert_agent(&child, None).expect("settle child");
+    let _ = orch.broadcast_tx.send(DaemonBroadcast::AgentUpdated(child));
+
+    for _ in 0..40 {
+        if delivered.lock().await.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let msgs = delivered.lock().await;
+    assert_eq!(
+        msgs.len(),
+        2,
+        "expected final finish notification after stall warning: {msgs:?}"
+    );
+    assert!(msgs[1].1.contains("all tests passed"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn liveness_exempt_states_never_trigger_stall_or_pause() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let (dir, store, orch, finish_subs, delivered, _) =
+        setup_test_finish_subs("liveness_exempt", fail).await;
+    finish_subs.set_liveness_policy_override(Some(liveness::LivenessPolicy {
+        stall_warn_after: Some(Duration::from_millis(60)),
+        stall_pause_after: Some(Duration::from_millis(120)),
+        loop_warn_threshold: 0,
+    }));
+
+    let cwd = dir.to_string_lossy().to_string();
+    seed_ws_and_agent(&store, "ws_1", &cwd, "parent", AgentStatus::Idle, None);
+    let mut child = seed_ws_and_agent(
+        &store,
+        "ws_1",
+        &cwd,
+        "child_perm",
+        AgentStatus::AwaitingPermission {
+            turn_id: "t1".into(),
+            request_id: "perm_1".into(),
+        },
+        Some("parent"),
+    );
+
+    finish_subs
+        .register("parent".into(), "child_perm".into(), None, true)
+        .await
+        .expect("register watch");
+
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert!(
+        delivered.lock().await.is_empty(),
+        "AwaitingPermission must never trigger stall warning or pause: {:?}",
+        delivered.lock().await
+    );
+
+    // Transition to Waiting (e.g., waiting on grandchild/timer): still exempt!
+    child.status = AgentStatus::Waiting {
+        turn_id: Some("t1".into()),
+        waiting_on: orbit_protocol::AgentWaitingSummary::default(),
+    };
+    store.upsert_agent(&child, None).expect("waiting");
+    let _ = orch.broadcast_tx.send(DaemonBroadcast::AgentUpdated(child));
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert!(
+        delivered.lock().await.is_empty(),
+        "Waiting state must never trigger stall warning or pause: {:?}",
+        delivered.lock().await
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn liveness_repeated_tool_failure_loop_emits_soft_advisory() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let (dir, store, orch, finish_subs, delivered, _) =
+        setup_test_finish_subs("liveness_loop", fail).await;
+    finish_subs.set_liveness_policy_override(Some(liveness::LivenessPolicy {
+        stall_warn_after: None,
+        stall_pause_after: None,
+        loop_warn_threshold: 3,
+    }));
+
+    let cwd = dir.to_string_lossy().to_string();
+    seed_ws_and_agent(&store, "ws_1", &cwd, "parent", AgentStatus::Idle, None);
+    seed_ws_and_agent(
+        &store,
+        "ws_1",
+        &cwd,
+        "child_loop",
+        AgentStatus::Running {
+            turn_id: "t1".into(),
+        },
+        Some("parent"),
+    );
+
+    finish_subs
+        .register("parent".into(), "child_loop".into(), None, true)
+        .await
+        .expect("register watch");
+
+    for i in 1..=3u64 {
+        let ev = store
+            .append_timeline_event(
+                "child_loop",
+                0,
+                Some("t1"),
+                TimelinePayload::ToolCall {
+                    call_id: format!("fail_{i}"),
+                    status: orbit_protocol::ToolCallStatus::Failed,
+                    detail: orbit_protocol::ToolCallDetail::Shell {
+                        command: "cargo check".into(),
+                        cwd: None,
+                        exit_code: Some(101),
+                        output_preview: Some("error[E0433]".into()),
+                    },
+                    background_task: None,
+                },
+            )
+            .expect("append failed tool");
+        let _ = orch.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+    }
+
+    for _ in 0..40 {
+        if !delivered.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let msgs = delivered.lock().await;
+    assert_eq!(msgs.len(), 1, "expected loop advisory: {msgs:?}");
+    assert_eq!(msgs[0].0, "parent");
+    assert!(msgs[0].1.contains("event=\"subagent_loop_warning\""));
+    assert!(msgs[0].1.contains("subagent-loop-advisory"));
+    assert!(msgs[0].1.contains("3 consecutive identical tool failures"));
+    assert!(msgs[0].1.contains("cargo check"));
+
+    let child_after = store.get_agent("child_loop").expect("get").expect("some");
+    assert!(matches!(child_after.status, AgentStatus::Running { .. }));
+    let _ = std::fs::remove_dir_all(dir);
+}

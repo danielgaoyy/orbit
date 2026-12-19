@@ -42,6 +42,9 @@ use tokio::task::AbortHandle;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::finish_subscriptions::liveness::{
+    LivenessPolicy, is_progress_timeline_event, is_status_exempt_from_stall,
+};
 use crate::goals::is_dangerous_env_var;
 use crate::keep_awake::KeepAwakeManager;
 use crate::manager::{AgentOrchestrator, CreateAgentSpec, DaemonBroadcast};
@@ -69,9 +72,9 @@ pub const MIN_CONCURRENCY: u32 = 1;
 pub const MAX_CONCURRENCY: u32 = 8;
 /// Maximum per-step retry attempts.
 pub const MAX_STEP_RETRIES: u32 = 3;
-/// Step timeout bounds in seconds.
+/// Step timeout bounds in seconds (`0` = unbounded wall-clock; protected by activity-aware stall watchdog).
 pub const MIN_STEP_TIMEOUT_SECS: u64 = 30;
-pub const DEFAULT_STEP_TIMEOUT_SECS: u64 = 1800;
+pub const DEFAULT_STEP_TIMEOUT_SECS: u64 = 0;
 pub const MAX_STEP_TIMEOUT_SECS: u64 = 14_400;
 /// Hard timeout for optional Best-of-N verification command.
 pub const VERIFY_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
@@ -709,7 +712,7 @@ pub struct StepExecutionRequest {
     pub effort: Option<ReasoningEffort>,
     pub mode: SessionMode,
     pub isolated_worktree: bool,
-    pub timeout: Duration,
+    pub timeout: Option<Duration>,
     pub verify_command: Option<String>,
 }
 
@@ -855,16 +858,28 @@ impl WorkflowStepExecutor for OrchestratorStepExecutor {
             });
 
             // Wait for the spawned agent's initial turn to settle (Idle / Error / Closed)
-            // via broadcast wakeup (+ 5s safety fallback offloaded via `spawn_blocking`)
-            // or timeout / cancel.
-            let deadline = tokio::time::Instant::now() + req.timeout;
+            // via broadcast wakeup (+ 5s safety fallback offloaded via `spawn_blocking`),
+            // enforcing an optional explicit wall-clock cap OR activity-aware stall protection
+            // (never killing actively progressing steps or exempt wait/permission states).
+            let hard_deadline = req.timeout.map(|d| tokio::time::Instant::now() + d);
+            let liveness_policy = {
+                let cfg = orch.orch_config().read().await.clone();
+                LivenessPolicy::from_orchestration_config(&cfg)
+            };
+            let mut last_progress_at = tokio::time::Instant::now();
+            let mut last_seen_seq = agent.latest_seq;
+            let mut is_exempt = is_status_exempt_from_stall(
+                &agent.status,
+                agent.has_pending_async_work,
+                orch.subagent_scheduler.is_suspended(&agent_id),
+            );
             let mut safety_tick = tokio::time::interval_at(
                 tokio::time::Instant::now() + Duration::from_secs(5),
                 Duration::from_secs(5),
             );
             safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            let check_agent_settled = |store: &Arc<OrbitStore>, aid: &str| {
+            let check_agent_snapshot = |store: &Arc<OrbitStore>, aid: &str| {
                 let store = Arc::clone(store);
                 let aid = aid.to_string();
                 async move {
@@ -873,17 +888,24 @@ impl WorkflowStepExecutor for OrchestratorStepExecutor {
                         .ok()
                         .and_then(|r| r.ok())
                         .flatten()
-                        .filter(|cur| is_agent_step_settled(&cur.status))
-                        .map(|cur| cur.status)
                 }
             };
 
-            let mut final_status: Option<AgentStatus> =
-                check_agent_settled(&store, &agent_id).await;
+            let mut final_status: Option<AgentStatus> = check_agent_snapshot(&store, &agent_id)
+                .await
+                .filter(|cur| is_agent_step_settled(&cur.status))
+                .map(|cur| cur.status);
             let mut timed_out = false;
+            let mut stalled_secs: Option<u64> = None;
             let mut was_canceled = false;
 
             while final_status.is_none() {
+                let hard_sleep = async {
+                    match hard_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     _ = cancel_rx.changed() => {
                         if *cancel_rx.borrow() {
@@ -892,21 +914,55 @@ impl WorkflowStepExecutor for OrchestratorStepExecutor {
                             break;
                         }
                     }
-                    _ = tokio::time::sleep_until(deadline) => {
+                    _ = hard_sleep => {
                         timed_out = true;
                         let _ = orch.interrupt_agent(&agent_id).await;
                         break;
                     }
                     ev = bcast_rx.recv() => {
                         match ev {
+                            Ok(DaemonBroadcast::TimelineLive(tl)) if tl.agent_id == agent_id => {
+                                if tl.seq > last_seen_seq {
+                                    last_seen_seq = tl.seq;
+                                }
+                                if is_progress_timeline_event(&tl.payload) {
+                                    last_progress_at = tokio::time::Instant::now();
+                                }
+                            }
                             Ok(DaemonBroadcast::AgentUpdated(updated)) if updated.agent_id == agent_id => {
+                                if updated.latest_seq > last_seen_seq {
+                                    last_seen_seq = updated.latest_seq;
+                                    last_progress_at = tokio::time::Instant::now();
+                                }
+                                is_exempt = is_status_exempt_from_stall(
+                                    &updated.status,
+                                    updated.has_pending_async_work,
+                                    orch.subagent_scheduler.is_suspended(&agent_id),
+                                );
+                                if is_exempt {
+                                    last_progress_at = tokio::time::Instant::now();
+                                }
                                 if is_agent_step_settled(&updated.status) {
                                     final_status = Some(updated.status);
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
-                                if let Some(status) = check_agent_settled(&store, &agent_id).await {
-                                    final_status = Some(status);
+                                if let Some(cur) = check_agent_snapshot(&store, &agent_id).await {
+                                    if cur.latest_seq > last_seen_seq {
+                                        last_seen_seq = cur.latest_seq;
+                                        last_progress_at = tokio::time::Instant::now();
+                                    }
+                                    is_exempt = is_status_exempt_from_stall(
+                                        &cur.status,
+                                        cur.has_pending_async_work,
+                                        orch.subagent_scheduler.is_suspended(&agent_id),
+                                    );
+                                    if is_exempt {
+                                        last_progress_at = tokio::time::Instant::now();
+                                    }
+                                    if is_agent_step_settled(&cur.status) {
+                                        final_status = Some(cur.status);
+                                    }
                                 }
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
@@ -914,8 +970,31 @@ impl WorkflowStepExecutor for OrchestratorStepExecutor {
                         }
                     }
                     _ = safety_tick.tick() => {
-                        if let Some(status) = check_agent_settled(&store, &agent_id).await {
-                            final_status = Some(status);
+                        if let Some(cur) = check_agent_snapshot(&store, &agent_id).await {
+                            if cur.latest_seq > last_seen_seq {
+                                last_seen_seq = cur.latest_seq;
+                                last_progress_at = tokio::time::Instant::now();
+                            }
+                            is_exempt = is_status_exempt_from_stall(
+                                &cur.status,
+                                cur.has_pending_async_work,
+                                orch.subagent_scheduler.is_suspended(&agent_id),
+                            );
+                            if is_exempt {
+                                last_progress_at = tokio::time::Instant::now();
+                            }
+                            if is_agent_step_settled(&cur.status) {
+                                final_status = Some(cur.status);
+                                continue;
+                            }
+                        }
+                        if !is_exempt
+                            && let Some(pause_after) = liveness_policy.stall_pause_after
+                            && last_progress_at.elapsed() >= pause_after
+                        {
+                            stalled_secs = Some(last_progress_at.elapsed().as_secs());
+                            let _ = orch.interrupt_agent(&agent_id).await;
+                            break;
                         }
                     }
                 }
@@ -957,7 +1036,24 @@ impl WorkflowStepExecutor for OrchestratorStepExecutor {
                     diff_additions,
                     diff_deletions,
                     diff_files,
-                    error: Some(format!("Step timed out after {}s", req.timeout.as_secs())),
+                    error: Some(format!(
+                        "Step timed out after {}s",
+                        req.timeout.map_or(0, |d| d.as_secs())
+                    )),
+                    ..Default::default()
+                };
+            }
+
+            if let Some(silent_s) = stalled_secs {
+                return StepExecutionOutcome {
+                    succeeded: false,
+                    agent_id: Some(agent_id),
+                    worktree_cwd,
+                    output_preview,
+                    diff_additions,
+                    diff_deletions,
+                    diff_files,
+                    error: Some(format!("Step paused after {silent_s}s without progress")),
                     ..Default::default()
                 };
             }
@@ -1103,7 +1199,7 @@ struct ExecutableStepSpec {
     mode: SessionMode,
     isolated_worktree: bool,
     retry_count: u32,
-    timeout: Duration,
+    timeout: Option<Duration>,
 }
 
 struct ActiveRunHandle {
@@ -1346,7 +1442,7 @@ impl WorkflowEngine {
                 mode: spec.mode.clone(),
                 isolated_worktree: spec.isolated_worktree,
                 retry_count: 0,
-                timeout: Duration::from_secs(DEFAULT_STEP_TIMEOUT_SECS),
+                timeout: None,
             });
         }
 
@@ -1406,9 +1502,12 @@ impl WorkflowEngine {
                 .map(|d| d.trim().to_string())
                 .filter(|d| !d.is_empty())
                 .collect();
-            let timeout_secs = st
-                .timeout_secs
-                .clamp(MIN_STEP_TIMEOUT_SECS, MAX_STEP_TIMEOUT_SECS);
+            let timeout = (st.timeout_secs > 0).then(|| {
+                Duration::from_secs(
+                    st.timeout_secs
+                        .clamp(MIN_STEP_TIMEOUT_SECS, MAX_STEP_TIMEOUT_SECS),
+                )
+            });
 
             step_records.push(WorkflowStepRecord {
                 run_id: run_id.clone(),
@@ -1443,7 +1542,7 @@ impl WorkflowEngine {
                 mode: spec.default_mode.clone(),
                 isolated_worktree: st.isolated_worktree,
                 retry_count: st.retry_count.min(MAX_STEP_RETRIES),
-                timeout: Duration::from_secs(timeout_secs),
+                timeout,
             });
         }
 
@@ -1534,7 +1633,7 @@ impl WorkflowEngine {
                 mode: spec.mode.clone(),
                 isolated_worktree: true,
                 retry_count: 0,
-                timeout: Duration::from_secs(DEFAULT_STEP_TIMEOUT_SECS),
+                timeout: None,
             });
         }
 
@@ -3610,6 +3709,21 @@ mod tests {
         assert_eq!(stored.status, WorkflowRunStatus::Canceled);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workflow_steps_default_to_unbounded_wall_clock_zero() {
+        assert_eq!(DEFAULT_STEP_TIMEOUT_SECS, 0);
+        let step: DagStepSpec = serde_json::from_value(serde_json::json!({
+            "step_id": "s1",
+            "name": "Refactor",
+            "prompt_template": "do work"
+        }))
+        .expect("deserialize default DagStepSpec");
+        assert_eq!(
+            step.timeout_secs, 0,
+            "DAG steps without explicit timeout_secs must default to unbounded wall-clock (0)"
+        );
     }
 
     async fn wait_for_run_terminal(engine: &WorkflowEngine, run_id: &str) -> WorkflowRunRecord {

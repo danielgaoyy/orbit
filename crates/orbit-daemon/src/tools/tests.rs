@@ -2836,7 +2836,11 @@ fn personal_router_authority_ceiling_allows_account_baseline_without_full_access
 fn wait_barrier_options_clamps_up_to_1800s_and_parses_break_on_error() {
     let default_opts =
         wait_barrier::WaitBarrierOptions::from_args(&serde_json::json!({}), true).expect("default");
-    assert_eq!(default_opts.timeout, std::time::Duration::from_secs(120));
+    assert_eq!(default_opts.timeout, std::time::Duration::from_secs(1800));
+    assert_eq!(
+        default_opts.idle_timeout,
+        Some(std::time::Duration::from_secs(120))
+    );
 
     let max_opts = wait_barrier::WaitBarrierOptions::from_args(
         &serde_json::json!({
@@ -2847,6 +2851,7 @@ fn wait_barrier_options_clamps_up_to_1800s_and_parses_break_on_error() {
     )
     .expect("clamped");
     assert_eq!(max_opts.timeout, std::time::Duration::from_secs(1800));
+    assert_eq!(max_opts.idle_timeout, None);
 
     let custom_opts = wait_barrier::WaitBarrierOptions::from_args(
         &serde_json::json!({
@@ -2856,6 +2861,62 @@ fn wait_barrier_options_clamps_up_to_1800s_and_parses_break_on_error() {
     )
     .expect("900s");
     assert_eq!(custom_opts.timeout, std::time::Duration::from_secs(900));
+    assert_eq!(custom_opts.idle_timeout, None);
+
+    let idle_only = wait_barrier::WaitBarrierOptions::from_args(
+        &serde_json::json!({
+            "idle_timeout_seconds": 45
+        }),
+        true,
+    )
+    .expect("idle_only");
+    assert_eq!(idle_only.timeout, std::time::Duration::from_secs(1800));
+    assert_eq!(
+        idle_only.idle_timeout,
+        Some(std::time::Duration::from_secs(45))
+    );
+
+    let both = wait_barrier::WaitBarrierOptions::from_args(
+        &serde_json::json!({
+            "timeout_seconds": 300,
+            "idle_timeout_seconds": 900
+        }),
+        true,
+    )
+    .expect("both");
+    assert_eq!(both.timeout, std::time::Duration::from_secs(300));
+    assert_eq!(both.idle_timeout, Some(std::time::Duration::from_secs(300)));
+}
+
+#[test]
+fn create_agent_mcp_schema_hides_preset_wall_clock_max_duration_secs() {
+    let defs = list_tool_definitions(&McpToolPolicy::default());
+    let create_agent = defs
+        .iter()
+        .find(|d| d.name == "create_agent")
+        .expect("create_agent tool");
+    let props = create_agent.input_schema["properties"]
+        .as_object()
+        .expect("properties object");
+    assert!(
+        !props.contains_key("max_duration_secs"),
+        "LLM-facing create_agent schema must not invite preset wall-clock max_duration_secs"
+    );
+    assert!(
+        !props.contains_key("timeout_seconds"),
+        "LLM-facing create_agent schema must not invite preset timeout_seconds"
+    );
+    let orbit_agent = defs
+        .iter()
+        .find(|d| d.name == "orbit_agent")
+        .expect("orbit_agent tool");
+    let wait_props = orbit_agent.input_schema["properties"]
+        .as_object()
+        .expect("orbit_agent properties");
+    assert!(
+        wait_props.contains_key("idle_timeout_seconds"),
+        "orbit_agent wait must expose activity-aware idle_timeout_seconds"
+    );
 }
 
 #[tokio::test]
@@ -4060,6 +4121,215 @@ async fn interactive_parent_create_agent_never_hides_child_as_background_worker(
     assert!(
         stored_top.background,
         "external top-level caller must still honor explicit background=true"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_home);
+}
+
+#[tokio::test]
+async fn wait_barrier_reports_still_running_telemetry_and_extends_on_live_activity() {
+    let tmp_home = std::env::temp_dir().join(format!(
+        "orbit-tools-wait-liveness-{}",
+        Uuid::new_v4().simple()
+    ));
+    let ws_dir = tmp_home.join("repo");
+    std::fs::create_dir_all(&ws_dir).expect("mkdir repo");
+    let rt = DaemonRuntime::bootstrap(&tmp_home)
+        .await
+        .expect("bootstrap runtime");
+    let now = Utc::now();
+    let ws_id = "ws_wait_live";
+    rt.store
+        .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+            workspace_id: ws_id.into(),
+            title: "Wait Live".into(),
+            cwd: ws_dir.to_string_lossy().to_string(),
+            git_branch: Some("main".into()),
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("upsert ws");
+    let mk_agent = |id: &str, parent: Option<&str>, status: AgentStatus| {
+        rt.store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: id.into(),
+                    workspace_id: ws_id.into(),
+                    cwd: ws_dir.to_string_lossy().to_string(),
+                    title: id.into(),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::FullAccess,
+                    status,
+                    parent_agent_id: parent.map(ToOwned::to_owned),
+                    parent_host_id: None,
+                    latest_seq: 1,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: None,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    labels: HashMap::new(),
+                    attention: orbit_protocol::AttentionState::None,
+                    queued_prompts: Vec::new(),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    profile_id: None,
+                    has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
+                    foreground_phase: None,
+                },
+                None,
+            )
+            .expect("upsert agent");
+    };
+    mk_agent("ag_p", None, AgentStatus::Idle);
+    mk_agent(
+        "ag_c",
+        Some("ag_p"),
+        AgentStatus::Running {
+            turn_id: "t1".into(),
+        },
+    );
+    rt.store
+        .append_timeline_event(
+            "ag_c",
+            0,
+            Some("t1"),
+            TimelinePayload::ToolCall {
+                call_id: "tool_1".into(),
+                status: orbit_protocol::ToolCallStatus::Running,
+                detail: ToolCallDetail::Shell {
+                    command: "cargo test -p orbit-daemon".into(),
+                    cwd: None,
+                    exit_code: None,
+                    output_preview: None,
+                },
+                background_task: None,
+            },
+        )
+        .expect("append running tool");
+
+    // 1. Fixed 1s checkpoint returns `outcome: "still_running"` + liveness telemetry (never "timed_out").
+    let ckpt = execute_tool(
+        &rt,
+        Some("ag_p"),
+        "orbit_agent",
+        json!({ "action": "wait", "agent_ids": ["ag_c"], "timeout_seconds": 1 }),
+    )
+    .await;
+    assert!(!ckpt.is_error);
+    assert_eq!(ckpt.structured["timed_out"], json!(true));
+    assert_eq!(ckpt.structured["checkpoint_reached"], json!(true));
+    assert_eq!(ckpt.structured["workers_killed"], json!(false));
+    let entry = &ckpt.structured["results"][0];
+    assert_eq!(entry["outcome"], json!("still_running"));
+    assert_eq!(entry["is_making_progress"], json!(true));
+    assert_eq!(entry["stall_suspected"], json!(false));
+    assert_eq!(
+        entry["active_tool_name"],
+        json!("shell: cargo test -p orbit-daemon")
+    );
+    assert!(entry["last_activity_secs_ago"].is_u64());
+
+    // 2. Activity-aware `idle_timeout_seconds: 1` extends past 1s when TimelineLive progress arrives,
+    //    allowing a 1.3s worker to settle cleanly in a single wait call!
+    let rt_bg = Arc::clone(&rt);
+    tokio::spawn(async move {
+        for step in 1..=2u64 {
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            let ev = rt_bg
+                .store
+                .append_timeline_event(
+                    "ag_c",
+                    0,
+                    Some("t1"),
+                    TimelinePayload::AssistantMessage {
+                        item_id: format!("m_{step}"),
+                        text: format!("step {step}"),
+                        streaming: true,
+                    },
+                )
+                .expect("append delta");
+            let _ = rt_bg
+                .orchestrator
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let done_ev = rt_bg
+            .store
+            .append_timeline_event(
+                "ag_c",
+                0,
+                Some("t1"),
+                TimelinePayload::AssistantMessage {
+                    item_id: "m_final".into(),
+                    text: "FINISHED_WITH_PROGRESS".into(),
+                    streaming: false,
+                },
+            )
+            .expect("append final");
+        let _ = rt_bg
+            .orchestrator
+            .broadcast_tx
+            .send(DaemonBroadcast::TimelineLive(done_ev));
+        if let Ok(Some(mut ag)) = rt_bg.store.get_agent("ag_c") {
+            ag.status = AgentStatus::Idle;
+            let _ = rt_bg.store.upsert_agent(&ag, None);
+            let _ = rt_bg
+                .orchestrator
+                .broadcast_tx
+                .send(DaemonBroadcast::AgentUpdated(ag));
+        }
+    });
+
+    let extended = execute_tool(
+        &rt,
+        Some("ag_p"),
+        "orbit_agent",
+        json!({
+            "action": "wait",
+            "agent_ids": ["ag_c"],
+            "idle_timeout_seconds": 1
+        }),
+    )
+    .await;
+    assert!(!extended.is_error);
+    assert_eq!(extended.structured["completed"], json!(true));
+    assert_eq!(extended.structured["timed_out"], json!(false));
+    assert_eq!(
+        extended.structured["results"][0]["outcome"],
+        json!("completed")
+    );
+    assert_eq!(
+        extended.structured["results"][0]["last_assistant_message"],
+        json!("FINISHED_WITH_PROGRESS")
     );
 
     let _ = std::fs::remove_dir_all(&tmp_home);

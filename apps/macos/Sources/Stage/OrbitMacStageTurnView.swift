@@ -257,13 +257,17 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                                 subagentEntries: subagentEntries,
                                 onAskSideQuestion: onAskSideQuestion
                             )
-                            segmentView(trailingSeg, isLastSegment: true)
+                            segmentView(trailingSeg, isLastSegment: true, needsTrailingActivity: needsTrailingActivity)
                         } else {
                             let keyedSegments = segments.enumerated().map { idx, seg in
                                 (id: segmentKey(seg, fallbackIndex: idx), isLast: idx == segments.count - 1, segment: seg)
                             }
                             ForEach(keyedSegments, id: \.id) { entry in
-                                segmentView(entry.segment, isLastSegment: entry.isLast)
+                                segmentView(
+                                    entry.segment,
+                                    isLastSegment: entry.isLast,
+                                    needsTrailingActivity: needsTrailingActivity
+                                )
                             }
                         }
 
@@ -379,7 +383,11 @@ struct OrbitMacStageTurnCardView: View, Equatable {
     }
 
     @ViewBuilder
-    private func segmentView(_ segment: FfiTurnLiveSegment, isLastSegment: Bool) -> some View {
+    private func segmentView(
+        _ segment: FfiTurnLiveSegment,
+        isLastSegment: Bool,
+        needsTrailingActivity: Bool
+    ) -> some View {
         switch segment {
         case let .assistantMessage(_, item):
             if case let .assistantMessage(_, _, text, streaming, blocks, _) = item {
@@ -402,15 +410,18 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                 }
             }
 
-        case let .stepGroup(_, _, items, summary, _, _, startedAtMs, _, hasFollowingContent, hasRunningStep, workOrdinal, foldHint):
+        case let .stepGroup(_, _, items, summary, thoughtDurationMs, _, startedAtMs, _, hasFollowingContent, hasRunningStep, workOrdinal, foldHint):
             let hasFailures = summary.counts.unrecoveredFailureCount > 0
             let isWorkActive = isTurnActive
                 && !hasFollowingContent
                 && (hasRunningStep || (isLastSegment && !hasFailures))
+            let isTrailingLatest = isLastTurn && isLastSegment && !hasFollowingContent && !needsTrailingActivity
             OrbitMacStepGroupDisclosure(
                 items: items,
                 summary: summary,
                 isWorkActive: isWorkActive,
+                isTrailingLatest: isTrailingLatest,
+                thoughtDurationMs: thoughtDurationMs,
                 autoOpenForError: !isWorkActive && !hasFollowingContent && hasFailures,
                 liveStartedAtMs: startedAtMs ?? turn.startedAtMs,
                 foldHint: foldHint,
@@ -495,6 +506,7 @@ struct OrbitMacUserPromptBubble: View, Equatable {
     let allowRewind: Bool
     let router: OrbitMacStageActionRouter
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isExpanded: Bool = false
     @State private var hoverState = OrbitTurnHoverState()
 
@@ -689,7 +701,7 @@ struct OrbitMacUserPromptBubble: View, Equatable {
 
             if presentation.shouldAllowCollapse {
                 Button(isExpanded ? OrbitL10n.tr("Show less") : OrbitL10n.tr("Show more")) {
-                    withAnimation(.easeOut(duration: 0.16)) {
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                         isExpanded.toggle()
                     }
                 }
@@ -708,6 +720,7 @@ struct OrbitMacUserPromptBubble: View, Equatable {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.5)
         )
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     @ViewBuilder

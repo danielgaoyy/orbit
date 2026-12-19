@@ -258,10 +258,9 @@ public final class OrbitFleetStore {
         let shouldRefreshOverview = batch.fleetRevision != nil
         let shouldRefreshSidebar = shouldRefreshOverview || !batch.hosts.isEmpty
         let activeHostId = selectedHostId
-        let hostIdsToRefresh = batch.hosts.keys.filter { hostId in
-            hostId == activeHostId || hostDetailsById[hostId] != nil
-        }
+        let hostIdsToRefresh = batch.hosts.keys.filter { !$0.isEmpty }
 
+        let hostIdRefreshSet = Set(hostIdsToRefresh)
         await withTaskGroup(of: Void.self) { group in
             if shouldRefreshOverview {
                 group.addTask { @MainActor in
@@ -277,6 +276,28 @@ public final class OrbitFleetStore {
                 let lane: OrbitCoreLane = (hostId == activeHostId) ? .userInitiated : .utility
                 group.addTask { @MainActor in
                     await self.refreshHostDetail(hostId: hostId, core: core, executor: executor, lane: lane)
+                }
+            }
+        }
+        if shouldRefreshOverview {
+            let missingOnlineHostIds = hosts.compactMap { host -> String? in
+                let isOnline = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
+                guard isOnline,
+                      !host.hostId.isEmpty,
+                      hostDetailsById[host.hostId] == nil,
+                      !hostIdRefreshSet.contains(host.hostId) else {
+                    return nil
+                }
+                return host.hostId
+            }
+            if !missingOnlineHostIds.isEmpty {
+                await withTaskGroup(of: Void.self) { group in
+                    for hostId in missingOnlineHostIds {
+                        let lane: OrbitCoreLane = (hostId == activeHostId) ? .userInitiated : .utility
+                        group.addTask { @MainActor in
+                            await self.refreshHostDetail(hostId: hostId, core: core, executor: executor, lane: lane)
+                        }
+                    }
                 }
             }
         }

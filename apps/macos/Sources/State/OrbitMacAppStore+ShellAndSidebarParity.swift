@@ -596,8 +596,14 @@ extension OrbitMacAppStore {
         for project in sidebar.projects {
             guard seenProjectIds.insert(project.id).inserted else { continue }
             let projectScopeKey = project.scopeKey.isEmpty ? project.id : project.scopeKey
-            if !hiddenKeys.isEmpty,
-               hiddenKeys.contains(projectScopeKey) || hiddenKeys.contains(project.id) {
+            let allVisible = OrbitMacSidebarPresentation.allVisibleConversations(for: project)
+            if OrbitMacSidebarPresentation.isProjectHiddenByOverlay(
+                project: project,
+                allVisibleConversations: allVisible,
+                hiddenProjectKeys: hiddenKeys,
+                selectedHostId: fleet.selectedHostId,
+                activeCwd: activeCwd
+            ) {
                 continue
             }
 
@@ -1142,7 +1148,10 @@ extension OrbitMacAppStore {
                     }
                 }
                 guard let self, self.session != nil else { return }
-                let hiddenKey = project.scopeKey.isEmpty ? project.id : project.scopeKey
+                let hiddenKey = OrbitMacSidebarPresentation.projectHiddenLookupKey(
+                    hostId: project.hostId,
+                    primaryCwd: project.primaryCwd
+                )
                 self.sidebarPrefs.hiddenProjectKeys.insert(hiddenKey)
                 self.enqueueUiPreferencesWrite(
                     patch: FfiClientUiPreferencesPatch(hiddenProjectKeys: [hiddenKey: true]),

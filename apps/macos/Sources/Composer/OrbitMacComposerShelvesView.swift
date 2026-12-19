@@ -1029,11 +1029,14 @@ public struct OrbitMacComposerHeroHeaderView: View {
 
         for (idx, proj) in sidebarHostProjects.enumerated() {
             let norm = OrbitProjectMatcher.normalizeProjectPath(proj.primaryCwd)
-            let hiddenKey = "\(proj.hostId)::\(norm)"
-            let hasContent = !proj.conversations.isEmpty
-                || proj.workspaces.contains(where: \.isCurated)
-                || proj.pinnedProjectId != nil
-            if !hasContent && hidden.contains(hiddenKey) { continue }
+            let allVisible = OrbitMacSidebarPresentation.allVisibleConversations(for: proj)
+            if OrbitMacSidebarPresentation.isProjectHiddenByOverlay(
+                project: proj,
+                allVisibleConversations: allVisible,
+                hiddenProjectKeys: hidden,
+                selectedHostId: hostId.isEmpty ? nil : hostId,
+                activeCwd: cleanSelectedCwd
+            ) { continue }
             appendIfUnique(
                 HeroProjectOption(
                     id: proj.id,

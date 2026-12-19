@@ -352,6 +352,88 @@ public enum OrbitMacSidebarPresentation {
         "\(hostId)::\(workspaceId)"
     }
 
+    /// Canonical hidden-project lookup key matching Rust `project_hidden_lookup_key` (`sidebar.rs`)
+    /// and Tauri `projectPathScopeKey` (`sidebar-model.ts`).
+    public static func projectHiddenLookupKey(hostId: String, primaryCwd: String) -> String {
+        "\(hostId)::\(OrbitProjectMatcher.normalizeProjectPath(primaryCwd))"
+    }
+
+    /// All hidden-project key candidates (`hostId::normPath`, legacy `proj:hostId::normPath`,
+    /// raw `hostId::primaryCwd`, `projectId`, and `scopeKey`) so hiding/unhiding stays consistent
+    /// across Tauri, Rust Core, and native macOS.
+    public static func projectHiddenKeyCandidates(
+        hostId: String,
+        primaryCwd: String,
+        projectId: String? = nil,
+        scopeKey: String? = nil
+    ) -> Set<String> {
+        var keys: Set<String> = []
+        let norm = OrbitProjectMatcher.normalizeProjectPath(primaryCwd)
+        if !hostId.isEmpty {
+            keys.insert("\(hostId)::\(norm)")
+            keys.insert("proj:\(hostId)::\(norm)")
+            if !primaryCwd.isEmpty && primaryCwd != norm {
+                keys.insert("\(hostId)::\(primaryCwd)")
+            }
+        }
+        if let projectId, !projectId.isEmpty {
+            keys.insert(projectId)
+        }
+        if let scopeKey, !scopeKey.isEmpty {
+            keys.insert(scopeKey)
+        }
+        return keys
+    }
+
+    /// Mirrors Tauri `buildSidebarDisplayModel` (`sidebar-model.ts`) and Rust
+    /// `build_fleet_sidebar_with_ui_prefs` (`sidebar.rs`):
+    /// - `hiddenProjectKeys` ONLY hides an empty, unpinned, non-curated, non-active project.
+    /// - Non-pinned, non-curated, non-active projects whose conversations are all archived are hidden.
+    public static func isProjectHiddenByOverlay(
+        project: FfiSidebarProjectGroup,
+        allVisibleConversations: [FfiSidebarConversation],
+        hiddenProjectKeys: Set<String>,
+        selectedHostId: String?,
+        activeCwd: String?
+    ) -> Bool {
+        let isActiveTarget: Bool = {
+            guard selectedHostId == project.hostId,
+                  let activeCwd,
+                  !activeCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return false
+            }
+            let dirs = project.directories.isEmpty ? [project.primaryCwd] : project.directories
+            return dirs.contains { dir in
+                OrbitPathLogic.areCanonicalPathsEqual(dir, activeCwd)
+            }
+        }()
+        let hasCuratedWorkspaces = project.workspaces.contains(where: \.isCurated)
+        let isPinned = !(project.pinnedProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+
+        if project.conversations.isEmpty
+            && !hasCuratedWorkspaces
+            && !isPinned
+            && !isActiveTarget
+            && !hiddenProjectKeys.isEmpty {
+            let candidates = projectHiddenKeyCandidates(
+                hostId: project.hostId,
+                primaryCwd: project.primaryCwd,
+                projectId: project.id,
+                scopeKey: project.scopeKey
+            )
+            if !hiddenProjectKeys.isDisjoint(with: candidates) {
+                return true
+            }
+        }
+
+        let allArchived = !project.conversations.isEmpty && allVisibleConversations.isEmpty
+        if !isPinned && !hasCuratedWorkspaces && allArchived && !isActiveTarget {
+            return true
+        }
+
+        return false
+    }
+
     /// Canonical provider slug for `@provider:` sidebar filter queries.
     public static func providerSlug(for provider: FfiProviderKind) -> String {
         switch provider {
@@ -1220,6 +1302,7 @@ public final class OrbitMacSidebarStructuralIndex {
     public func buildFlatRows(
         selectedHostId: String?,
         selectedAgentId: String?,
+        activeCwd: String? = nil,
         isConversationMode: Bool,
         isDraftNewSession: Bool,
         hasFilterActive: Bool,
@@ -1242,12 +1325,13 @@ public final class OrbitMacSidebarStructuralIndex {
         let isTextFiltering = !trimmedFilter.isEmpty
 
         let visibleProjects: [ParsedProject] = projects.filter { parsed in
-            guard !hiddenProjectKeys.isEmpty else { return true }
-            let scopeKey = parsed.project.scopeKey.isEmpty ? parsed.project.id : parsed.project.scopeKey
-            if hiddenProjectKeys.contains(scopeKey) || hiddenProjectKeys.contains(parsed.project.id) {
-                return false
-            }
-            return true
+            !OrbitMacSidebarPresentation.isProjectHiddenByOverlay(
+                project: parsed.project,
+                allVisibleConversations: parsed.allVisible,
+                hiddenProjectKeys: hiddenProjectKeys,
+                selectedHostId: selectedHostId,
+                activeCwd: activeCwd
+            )
         }
 
         var rows: [OrbitSidebarFlatRow] = []

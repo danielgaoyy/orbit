@@ -277,44 +277,71 @@ public enum OrbitMacStageLogic {
         return total
     }
 
-    // MARK: - Completed Turn Work Folding
+    // MARK: - Completed Turn Work Folding & Thought Summary Helpers
 
-    /// Mirrors Tauri's `resolveCompletedTurnWorkFold`: when a completed turn has leading
-    /// step groups (and optional interim commentary) before a terminal assistant message,
-    /// folds all pre-reply work into a single calm `Worked for Xs` disclosure.
+    /// Mirrors Tauri's `TurnActivityDisclosure` thought-only detection (`stage-step-group.tsx`):
+    /// true when a step group has zero tool action steps and consists strictly of thinking items.
+    public static func isThoughtOnlyStepGroup(
+        items: [FfiTimelineItem],
+        summary: FfiWorkSummaryResult
+    ) -> Bool {
+        guard summary.counts.actionSteps == 0 else { return false }
+        if summary.counts.thoughtCount > 0 {
+            return true
+        }
+        return !items.isEmpty && items.allSatisfy { item in
+            if case .assistantThinking = item { return true }
+            return false
+        }
+    }
+
+    /// Mirrors Tauri's `formatThoughtSummaryLabel` (`timeline-coalesce.ts`):
+    /// - `Thought for 6s` when duration >= 1s
+    /// - `Thought process` (multiple blocks) or `Thought about it` (single block) otherwise.
+    public static func formatThoughtSummaryLabel(durationMs: Int64?, thoughtCount: Int) -> String {
+        if let durationMs, durationMs >= 1_000 {
+            return OrbitL10n.fmt("Thought for %@", formatCompactDuration(ms: durationMs))
+        }
+        return thoughtCount > 1 ? OrbitL10n.tr("Thought process") : OrbitL10n.tr("Thought about it")
+    }
+
+    /// Mirrors Tauri's `resolveCompletedTurnWorkFold`: when a completed turn has pure pre-final
+    /// tool-bearing step groups before a settled terminal assistant message, folds all pre-reply
+    /// work into a single calm `Worked for Xs` disclosure. Interim assistant replies, milestones,
+    /// notices, inter-agent reports, and pure thinking-only groups stay unwrapped so they keep
+    /// their chronological visibility or dedicated `[Brain] Thought` disclosure.
     public static func resolveCompletedTurnWorkFold(
         turn: FfiStageTurn,
         segments: [FfiTurnLiveSegment],
         isTurnActive: Bool
     ) -> OrbitStageCompletedWorkFold {
+        let noFold = OrbitStageCompletedWorkFold(
+            shouldWrap: false,
+            items: [],
+            durationMs: nil,
+            fallbackLabel: "",
+            unrecoveredFailureCount: 0,
+            autoOpenForError: false,
+            foldHint: nil,
+            trailingSegment: nil
+        )
         guard !isTurnActive, segments.count >= 2, let lastSeg = segments.last else {
-            return OrbitStageCompletedWorkFold(
-                shouldWrap: false,
-                items: [],
-                durationMs: nil,
-                fallbackLabel: "",
-                unrecoveredFailureCount: 0,
-                autoOpenForError: false,
-                foldHint: nil,
-                trailingSegment: nil
-            )
+            return noFold
         }
-        guard case .assistantMessage = lastSeg else {
-            return OrbitStageCompletedWorkFold(
-                shouldWrap: false,
-                items: [],
-                durationMs: nil,
-                fallbackLabel: "",
-                unrecoveredFailureCount: 0,
-                autoOpenForError: false,
-                foldHint: nil,
-                trailingSegment: nil
-            )
+        if let hint = turn.foldHint, !hint.isWorkedOnlyFoldable {
+            return noFold
+        }
+        guard case let .assistantMessage(_, lastItem) = lastSeg,
+              case let .assistantMessage(_, _, replyText, isStreaming, replyBlocks, _) = lastItem,
+              !isStreaming,
+              (!replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !replyBlocks.isEmpty) else {
+            return noFold
         }
 
         let leading = segments.dropLast()
         var mergedItems: [FfiTimelineItem] = []
         var stepGroupCount = 0
+        var totalActionSteps: UInt32 = 0
         var unrecoveredFailures: UInt32 = 0
         var sumWorkMs: Int64 = 0
         var firstSummaryLabel = ""
@@ -324,41 +351,28 @@ public enum OrbitMacStageLogic {
             case let .stepGroup(_, _, items, summary, _, workDurationMs, _, _, _, _, _, _):
                 stepGroupCount += 1
                 mergedItems.append(contentsOf: items)
-                unrecoveredFailures += summary.counts.unrecoveredFailureCount
+                totalActionSteps &+= summary.counts.actionSteps
+                if turn.hasUnrecoveredError {
+                    unrecoveredFailures &+= summary.counts.unrecoveredFailureCount
+                }
                 if let workDurationMs, workDurationMs > 0 {
                     sumWorkMs += workDurationMs
                 }
                 if firstSummaryLabel.isEmpty && !summary.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     firstSummaryLabel = summary.label
                 }
-            case let .assistantMessage(_, item):
-                mergedItems.append(item)
-            case .compaction, .wakeup, .notice, .agentMessage:
-                // Keep milestones, notices, and inter-agent reports directly visible in chronology.
-                return OrbitStageCompletedWorkFold(
-                    shouldWrap: false,
-                    items: [],
-                    durationMs: nil,
-                    fallbackLabel: "",
-                    unrecoveredFailureCount: 0,
-                    autoOpenForError: false,
-                    foldHint: nil,
-                    trailingSegment: nil
-                )
+            case .assistantMessage, .compaction, .wakeup, .notice, .agentMessage:
+                // Keep interim replies, milestones, notices, and inter-agent reports visible at top level.
+                return noFold
             }
         }
 
-        guard stepGroupCount >= 1, !mergedItems.isEmpty else {
-            return OrbitStageCompletedWorkFold(
-                shouldWrap: false,
-                items: [],
-                durationMs: nil,
-                fallbackLabel: "",
-                unrecoveredFailureCount: 0,
-                autoOpenForError: false,
-                foldHint: nil,
-                trailingSegment: nil
-            )
+        let hasToolAction = totalActionSteps > 0 || mergedItems.contains { item in
+            if case .toolCall = item { return true }
+            return false
+        }
+        guard stepGroupCount >= 1, !mergedItems.isEmpty, hasToolAction else {
+            return noFold
         }
 
         let durationMs = turn.effectiveWorkDurationMs
@@ -372,9 +386,7 @@ public enum OrbitMacStageLogic {
             if !firstSummaryLabel.isEmpty {
                 return firstSummaryLabel
             }
-            return mergedItems.count == 1
-                ? OrbitL10n.tr("1 step")
-                : OrbitL10n.fmt("%d steps", mergedItems.count)
+            return OrbitL10n.tr("Worked")
         }()
 
         return OrbitStageCompletedWorkFold(

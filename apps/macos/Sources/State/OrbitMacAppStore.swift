@@ -769,6 +769,16 @@ public final class OrbitMacAppStore {
                 }
                 guard let self, self.session != nil else { return }
                 self.localDaemonSyncResult = result
+                if let result, result.status != "skipped_dev" {
+                    let shouldPairLocal = self.fleet.hosts.isEmpty
+                    await OrbitCoreExecutor.shared.run(lane: .utility) {
+                        if shouldPairLocal {
+                            _ = try? desktop.pairLocalHost()
+                        }
+                        core.connectAllHosts()
+                    }
+                    guard self.session != nil else { return }
+                }
                 await self.refreshFleetAndActiveStage()
                 if self.hasCompletedInitialBootstrap
                     && self.activeScope == nil
@@ -1018,7 +1028,27 @@ public final class OrbitMacAppStore {
             await composer.switchScope(to: draftKey, core: core)
             hydrateComposerScopeStateAfterSwitch(forDraftKey: draftKey)
         }
+        let remainingOnlineHostIds: [String] = {
+            var seen = Set<String>()
+            var ids: [String] = []
+            for host in fleet.hosts {
+                let isOnline = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
+                guard isOnline,
+                      !host.hostId.isEmpty,
+                      host.hostId != selectedHostId,
+                      seen.insert(host.hostId).inserted else {
+                    continue
+                }
+                ids.append(host.hostId)
+            }
+            return ids
+        }()
         await withTaskGroup(of: Void.self) { group in
+            for hostId in remainingOnlineHostIds {
+                group.addTask { @MainActor in
+                    await self.fleet.refreshHostDetail(hostId: hostId, core: core, lane: .utility)
+                }
+            }
             group.addTask { @MainActor in
                 await self.reconcileOnlineDraftSyncHosts(core: core)
             }

@@ -110,8 +110,8 @@ public enum OrbitComposerFastModePolicy {
 // MARK: - Local Scoped SQLite Draft Envelope (H-24)
 
 /// Compact JSON envelope persisted to Rust SQLite via `get_composer_draft` / `set_composer_draft` / `delete_composer_draft`.
-/// Scoped strictly by `${hostId}::${agentId}` (active sessions) or `draft::${hostId}` (new session drafts)
-/// with 30-day TTL pruning on load and 64 KB UTF-8 text budget.
+/// Scoped strictly by `${hostId}::${agentId}` (active sessions), `workspace::${hostId}::${workspaceId}`,
+/// or `draft::${hostId}::${canonicalCwd}` (new session drafts) with 30-day TTL pruning on load and 64 KB UTF-8 text budget.
 public struct OrbitPersistedSqliteDraftEnvelope: Codable, Equatable, Sendable {
     public static let currentVersion: Int = 1
     public static let debounceNanoseconds: UInt64 = 350_000_000
@@ -152,14 +152,23 @@ public struct OrbitPersistedSqliteDraftEnvelope: Codable, Equatable, Sendable {
         Int64(Date().timeIntervalSince1970 * 1000)
     }
 
-    public static func scopeKey(hostId: String?, agentId: String?) -> String? {
+    public static func scopeKey(
+        hostId: String?,
+        agentId: String?,
+        draftWorkspaceId: String? = nil,
+        draftCwd: String? = nil
+    ) -> String? {
         let cleanHost = (hostId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty else { return nil }
         let cleanAgent = (agentId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanAgent.isEmpty {
             return "\(cleanHost)::\(cleanAgent)"
         }
-        return "draft::\(cleanHost)"
+        if let wid = draftWorkspaceId?.trimmingCharacters(in: .whitespacesAndNewlines), !wid.isEmpty {
+            return "workspace::\(cleanHost)::\(wid)"
+        }
+        let canonicalCwd = OrbitPathLogic.normalizePath(draftCwd ?? "")
+        return "draft::\(cleanHost)::\(canonicalCwd)"
     }
 
     public static func truncateUtf8(_ string: String, maxBytes: Int) -> String {
@@ -370,6 +379,27 @@ public final class OrbitComposerState: ObservableObject {
         }
     }
 
+    public func effectiveDeliveryBehavior(isAwaitingDecision: Bool) -> OrbitComposerDeliveryBehavior {
+        OrbitComposerDeliveryBehavior.resolveEffective(
+            requested: deliveryBehavior,
+            isAwaitingDecision: isAwaitingDecision
+        )
+    }
+
+    public func canSafelyFlushActiveQueuedPrompts(
+        isAwaitingDecision: Bool,
+        supportsServerQueue: Bool = false,
+        supportsSafeQueueFlush: Bool = true
+    ) -> Bool {
+        if isAwaitingDecision {
+            return false
+        }
+        if supportsServerQueue && !supportsSafeQueueFlush {
+            return false
+        }
+        return true
+    }
+
     public func setEnterToSend(_ enabled: Bool) {
         if enterToSend != enabled {
             enterToSend = enabled
@@ -413,16 +443,26 @@ public final class OrbitComposerState: ObservableObject {
         self.sqliteStore = store
     }
 
-    /// Activates the SQLite draft scope for `(hostId, agentId)`, flushing any unsaved debounced
+    /// Activates the SQLite draft scope for `(hostId, agentId, draftWorkspaceId, draftCwd)`, flushing any unsaved debounced
     /// snapshot for the previous scope and hydrating from SQLite ONLY when the in-memory/remote
     /// draft is still empty (coexisting cleanly with PR #136 real-time cross-device draft sync).
     public func activateSqliteDraftScope(
         hostId: String?,
         agentId: String?,
+        draftWorkspaceId: String? = nil,
+        draftCwd: String? = nil,
         store: OrbitIosStore
     ) {
         self.sqliteStore = store
-        let nextKey = OrbitPersistedSqliteDraftEnvelope.scopeKey(hostId: hostId, agentId: agentId)
+        let isActiveSelectedHost = hostId == store.selectedHostId
+        let resolvedWorkspaceId = draftWorkspaceId ?? (isActiveSelectedHost ? store.draftWorkspaceId : nil)
+        let resolvedCwd = draftCwd ?? (isActiveSelectedHost ? store.activeCwd : nil)
+        let nextKey = OrbitPersistedSqliteDraftEnvelope.scopeKey(
+            hostId: hostId,
+            agentId: agentId,
+            draftWorkspaceId: resolvedWorkspaceId,
+            draftCwd: resolvedCwd
+        )
         let scopeChanged = activeSqliteScopeKey != nextKey
 
         if scopeChanged {
@@ -446,11 +486,12 @@ public final class OrbitComposerState: ObservableObject {
         }
 
         guard let targetKey = nextKey, store.isCoreReady else { return }
+        if !scopeChanged && sqliteHydrationTask != nil {
+            return
+        }
 
         // If in-memory state or PR #136 remote sync already populated text/directive, never clobber it.
         guard text.isEmpty && slashDirective == nil else {
-            // Seed last-persisted signature on scope switch if already populated in memory,
-            // or schedule save if it hasn't been written to SQLite yet.
             return
         }
 
@@ -476,9 +517,16 @@ public final class OrbitComposerState: ObservableObject {
                 return
             }
 
+            let liveStoreKey = OrbitPersistedSqliteDraftEnvelope.scopeKey(
+                hostId: store.selectedHostId,
+                agentId: store.selectedAgentId,
+                draftWorkspaceId: store.draftWorkspaceId,
+                draftCwd: store.activeCwd
+            )
             guard !Task.isCancelled,
                   self.sqliteHydrationEpoch == capturedEpoch,
                   self.activeSqliteScopeKey == targetKey,
+                  liveStoreKey == targetKey,
                   store.selectedHostId == capturedHostId,
                   store.selectedAgentId == capturedAgentId else {
                 return
@@ -544,7 +592,9 @@ public final class OrbitComposerState: ObservableObject {
         guard let key = activeSqliteScopeKey,
               key == OrbitPersistedSqliteDraftEnvelope.scopeKey(
                 hostId: resolvedStore.selectedHostId,
-                agentId: resolvedStore.selectedAgentId
+                agentId: resolvedStore.selectedAgentId,
+                draftWorkspaceId: resolvedStore.draftWorkspaceId,
+                draftCwd: resolvedStore.activeCwd
               ) else {
             return
         }
@@ -558,27 +608,55 @@ public final class OrbitComposerState: ObservableObject {
     }
 
     /// Immediately cancels any pending debounced write and deletes the active scope's SQLite draft.
-    public func clearSqliteDraftNow(store: OrbitIosStore? = nil, hostId: String? = nil, agentId: String? = nil) {
+    public func clearSqliteDraftNow(
+        store: OrbitIosStore? = nil,
+        hostId: String? = nil,
+        agentId: String? = nil,
+        draftWorkspaceId: String? = nil,
+        draftCwd: String? = nil,
+        explicitScopeKeys: [String] = []
+    ) {
         let resolvedStore = store ?? sqliteStore
         guard let resolvedStore, resolvedStore.isCoreReady else { return }
-        let targetKey = OrbitPersistedSqliteDraftEnvelope.scopeKey(
-            hostId: hostId ?? resolvedStore.selectedHostId,
-            agentId: hostId == nil ? (agentId ?? resolvedStore.selectedAgentId) : agentId
-        ) ?? activeSqliteScopeKey
-        guard let targetKey else { return }
-        if targetKey == activeSqliteScopeKey {
-            if isAutocompleteActive { isAutocompleteActive = false }
-            sqliteHydrationEpoch &+= 1
-            sqliteHydrationTask?.cancel()
-            sqliteHydrationTask = nil
+        let resolvedHost = hostId ?? resolvedStore.selectedHostId
+        let targetsActiveHost = resolvedHost == resolvedStore.selectedHostId
+        let resolvedAgent = hostId == nil ? (agentId ?? resolvedStore.selectedAgentId) : agentId
+        let resolvedWs = draftWorkspaceId ?? (targetsActiveHost && resolvedAgent == nil ? resolvedStore.draftWorkspaceId : nil)
+        let resolvedCwd = draftCwd ?? (targetsActiveHost && resolvedAgent == nil ? resolvedStore.activeCwd : nil)
+        var keysToClear: [String] = []
+        if let primary = OrbitPersistedSqliteDraftEnvelope.scopeKey(
+            hostId: resolvedHost,
+            agentId: resolvedAgent,
+            draftWorkspaceId: resolvedWs,
+            draftCwd: resolvedCwd
+        ) ?? activeSqliteScopeKey {
+            keysToClear.append(primary)
         }
-        if pendingSqliteSnapshot?.scopeKey == targetKey {
-            sqliteDebounceTask?.cancel()
-            sqliteDebounceTask = nil
-            pendingSqliteSnapshot = nil
+        if resolvedAgent == nil, let cleanHost = resolvedHost?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanHost.isEmpty {
+            let legacyKey = "draft::\(cleanHost)"
+            if !keysToClear.contains(legacyKey) {
+                keysToClear.append(legacyKey)
+            }
         }
-        lastPersistedSignatureByScope.removeValue(forKey: targetKey)
-        enqueueSqliteMutation(store: resolvedStore, key: targetKey, json: nil)
+        for extra in explicitScopeKeys where !extra.isEmpty && !keysToClear.contains(extra) {
+            keysToClear.append(extra)
+        }
+        guard !keysToClear.isEmpty else { return }
+        for targetKey in keysToClear {
+            if targetKey == activeSqliteScopeKey {
+                if isAutocompleteActive { isAutocompleteActive = false }
+                sqliteHydrationEpoch &+= 1
+                sqliteHydrationTask?.cancel()
+                sqliteHydrationTask = nil
+            }
+            if pendingSqliteSnapshot?.scopeKey == targetKey {
+                sqliteDebounceTask?.cancel()
+                sqliteDebounceTask = nil
+                pendingSqliteSnapshot = nil
+            }
+            lastPersistedSignatureByScope.removeValue(forKey: targetKey)
+            enqueueSqliteMutation(store: resolvedStore, key: targetKey, json: nil)
+        }
     }
 
     private func handleLocalSqliteDraftMutation() {
@@ -586,7 +664,9 @@ public final class OrbitComposerState: ObservableObject {
         guard let store = sqliteStore, store.isCoreReady else { return }
         guard let currentKey = OrbitPersistedSqliteDraftEnvelope.scopeKey(
             hostId: store.selectedHostId,
-            agentId: store.selectedAgentId
+            agentId: store.selectedAgentId,
+            draftWorkspaceId: store.draftWorkspaceId,
+            draftCwd: store.activeCwd
         ) else {
             return
         }
@@ -693,13 +773,12 @@ extension OrbitIosStore {
     /// True when queued prompts for the active session may safely be flushed/steered immediately.
     /// Strictly disabled while awaiting permission/question or on daemons lacking `supportsSafeQueueFlush`.
     public var canSafelyFlushActiveQueuedPrompts: Bool {
-        if isActiveAgentAwaitingDecision {
-            return false
-        }
-        if let host = activeHost, host.supportsServerQueue {
-            return host.supportsSafeQueueFlush
-        }
-        return true
+        let host = currentHostDetail?.host ?? activeHost
+        return composerState.canSafelyFlushActiveQueuedPrompts(
+            isAwaitingDecision: isActiveAgentAwaitingDecision,
+            supportsServerQueue: host?.supportsServerQueue == true,
+            supportsSafeQueueFlush: host?.supportsSafeQueueFlush ?? false
+        )
     }
 
     /// Strict Desktop/HarmonyOS parity gate for Fast Mode visibility on the active composer model.
@@ -726,21 +805,24 @@ extension OrbitIosStore {
             return
         }
 
-        // New session draft, idle session, or Personal Agent chat -> standard submit flow.
-        guard !isActiveAgentPersonalAgent,
-              isActiveAgentTurnBusy,
+        // New session draft or idle session -> standard submit flow.
+        guard isActiveAgentTurnBusy,
               let aid = selectedAgentId,
               !aid.isEmpty else {
             submitComposer(skipGoalReplaceConfirm: skipGoalReplaceConfirm)
             return
         }
 
-        let effectiveBehavior = OrbitComposerDeliveryBehavior.resolveEffective(
+        let effectiveBehavior = composerState.effectiveDeliveryBehavior(
+            isAwaitingDecision: isActiveAgentAwaitingDecision
+        )
+        let effectiveRequested = OrbitComposerDeliveryBehavior.resolveEffective(
             requested: requested,
             isAwaitingDecision: isActiveAgentAwaitingDecision
         )
+        let resolvedBehavior = (requested == composerState.deliveryBehavior) ? effectiveBehavior : effectiveRequested
 
-        if effectiveBehavior == .queue {
+        if resolvedBehavior == .queue {
             enqueueComposerPrompt(skipGoalReplaceConfirm: skipGoalReplaceConfirm)
             return
         }
@@ -816,9 +898,8 @@ extension OrbitIosStore {
                     && self.stageSelectionGeneration == selectionGeneration
             }
 
-            let composeTask = Task.detached(priority: .userInitiated) { () -> FfiComposedPrompt? in
-                guard !Task.isCancelled else { return nil }
-                return core.composePrompt(
+            let composed: FfiComposedPrompt = await self.runOnCoreRpcQueue {
+                core.composePrompt(
                     req: FfiComposePromptRequest(
                         provider: providerSnap,
                         rawText: draftText,
@@ -830,13 +911,6 @@ extension OrbitIosStore {
                         pastes: ffiInputs.pastes
                     )
                 )
-            }
-            guard let composed = await withTaskCancellationHandler(operation: {
-                await composeTask.value
-            }, onCancel: {
-                composeTask.cancel()
-            }) else {
-                return
             }
 
             guard isSameActiveSession() else { return }
@@ -893,9 +967,9 @@ extension OrbitIosStore {
                         replaceExisting: skipGoalReplaceConfirm,
                         dispatchInitialPrompt: false
                     )
-                    if let record = try? await Task.detached(priority: .userInitiated, operation: {
+                    if let record: FfiGoalRunRecord = try? await self.runOnCoreRpcQueue({
                         try core.startGoal(req: goalReq)
-                    }).value {
+                    }) {
                         self.upsertGoalRecord(record)
                         self.reloadHostDetail(hid)
                     }
@@ -908,7 +982,7 @@ extension OrbitIosStore {
                 prompt: composed.wirePrompt,
                 displayPrompt: composed.displayPrompt.isEmpty ? nil : composed.displayPrompt,
                 badges: composed.badges,
-                behavior: effectiveBehavior.ffiBehavior,
+                behavior: resolvedBehavior.ffiBehavior,
                 messageId: stableMessageId
             )
 
@@ -989,9 +1063,8 @@ extension OrbitIosStore {
                 self.queuedPromptsByAgent[queueKey] = queue
             }
 
-            let composeTask = Task.detached(priority: .userInitiated) { () -> FfiComposedPrompt? in
-                guard !Task.isCancelled else { return nil }
-                return core.composePrompt(
+            let composed: FfiComposedPrompt = await self.runOnCoreRpcQueue {
+                core.composePrompt(
                     req: FfiComposePromptRequest(
                         provider: providerSnap,
                         rawText: item.text,
@@ -1004,11 +1077,7 @@ extension OrbitIosStore {
                     )
                 )
             }
-            guard let composed = await withTaskCancellationHandler(operation: {
-                await composeTask.value
-            }, onCancel: {
-                composeTask.cancel()
-            }), isSameActiveSession(), !composed.isEmpty else {
+            guard isSameActiveSession(), !composed.isEmpty else {
                 restoreQueuedItem()
                 return
             }
@@ -1027,9 +1096,9 @@ extension OrbitIosStore {
                         replaceExisting: false,
                         dispatchInitialPrompt: false
                     )
-                    if let record = try? await Task.detached(priority: .userInitiated, operation: {
+                    if let record: FfiGoalRunRecord = try? await self.runOnCoreRpcQueue({
                         try core.startGoal(req: goalReq)
-                    }).value {
+                    }) {
                         self.upsertGoalRecord(record)
                         self.reloadHostDetail(hid)
                     }

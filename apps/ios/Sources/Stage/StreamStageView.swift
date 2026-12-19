@@ -1415,6 +1415,9 @@ struct StreamStageView: View {
     @State private var projectSearchQuery: String = ""
     @State private var cachedFilteredLaunchpadProjects: [FfiLaunchpadProject] = []
     @State private var cachedFindMatchingTurnKeys: [String] = []
+    @State private var findScanLastQuery: String = ""
+    @State private var findScanTurnOrder: [String] = []
+    @State private var findScanMatchesSet: Set<String> = []
     @State private var activeFindMatchIdx: Int = 0
     @FocusState private var isFindFieldFocused: Bool
     @State private var pendingScrollTargetTurnKey: String? = nil
@@ -1568,34 +1571,146 @@ struct StreamStageView: View {
         palette.canvas
     }
 
-    private func recomputeFindMatchingTurnKeys() {
+    private static func turnMatchesFindQuery(_ turn: FfiStageTurn, query: String) -> Bool {
+        if case let .userPrompt(_, _, text, displayText, slashDirective, _, _, _, _)? = turn.userPrompt {
+            let promptText = OrbitAgentLogic.resolvedUserPromptText(
+                displayText: displayText,
+                slashDirective: slashDirective,
+                rawText: text
+            )
+            if promptText.range(of: query, options: .caseInsensitive) != nil {
+                return true
+            }
+        }
+        if case let .assistantMessage(_, _, text, _, _, _)? = (turn.terminalReply ?? turn.lastAssistantReply) {
+            if text.range(of: query, options: .caseInsensitive) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func resetCachedFindScanState() {
+        if !cachedFindMatchingTurnKeys.isEmpty { cachedFindMatchingTurnKeys = [] }
+        if !findScanLastQuery.isEmpty { findScanLastQuery = "" }
+        if !findScanTurnOrder.isEmpty { findScanTurnOrder = [] }
+        if !findScanMatchesSet.isEmpty { findScanMatchesSet = [] }
+        activeFindMatchIdx = 0
+    }
+
+    private func recomputeFindMatchingTurnKeys(incrementalOnly: Bool = false) {
         guard store.isStageFindBarVisible else {
-            if !cachedFindMatchingTurnKeys.isEmpty { cachedFindMatchingTurnKeys = [] }
-            activeFindMatchIdx = 0
+            resetCachedFindScanState()
             return
         }
-        let q = store.stageFindQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = store.stageFindQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
+            resetCachedFindScanState()
+            return
+        }
+        let normalizedQuery = q.lowercased()
+        let currentTurns = turns
+        guard !currentTurns.isEmpty else {
+            findScanLastQuery = normalizedQuery
+            findScanTurnOrder = []
+            findScanMatchesSet = []
             if !cachedFindMatchingTurnKeys.isEmpty { cachedFindMatchingTurnKeys = [] }
             activeFindMatchIdx = 0
             return
         }
-        let next = turns.compactMap { turn -> String? in
-            var haystack = ""
-            if case let .userPrompt(_, _, text, displayText, slashDirective, _, _, _, _)? = turn.userPrompt {
-                haystack.append(
-                    OrbitAgentLogic.resolvedUserPromptText(
-                        displayText: displayText,
-                        slashDirective: slashDirective,
-                        rawText: text
-                    )
-                )
+
+        if incrementalOnly,
+           normalizedQuery == findScanLastQuery,
+           !findScanTurnOrder.isEmpty {
+            let oldCount = findScanTurnOrder.count
+            // Fast path 1: 32ms tail streaming tick — historical prefix is unchanged, so only re-scan
+            // the active turn, trailing turn, and any newly appended tail turns.
+            if currentTurns.count >= oldCount,
+               currentTurns.first?.key == findScanTurnOrder.first {
+                var dirtyIndices = IndexSet()
+                for idx in max(0, oldCount - 1)..<currentTurns.count {
+                    dirtyIndices.insert(idx)
+                }
+                if let activeKey = stageState.activeTurnKey,
+                   !activeKey.isEmpty,
+                   let activeIdx = currentTurns.lastIndex(where: { $0.key == activeKey }) {
+                    dirtyIndices.insert(activeIdx)
+                }
+                var updatedSet = findScanMatchesSet
+                var setMutated = currentTurns.count != oldCount
+                for idx in dirtyIndices {
+                    let turn = currentTurns[idx]
+                    let matches = Self.turnMatchesFindQuery(turn, query: q)
+                    if matches {
+                        if updatedSet.insert(turn.key).inserted { setMutated = true }
+                    } else if updatedSet.remove(turn.key) != nil {
+                        setMutated = true
+                    }
+                }
+                if currentTurns.count > oldCount {
+                    for idx in oldCount..<currentTurns.count {
+                        findScanTurnOrder.append(currentTurns[idx].key)
+                    }
+                } else if let lastIdx = currentTurns.indices.last,
+                          findScanTurnOrder[lastIdx] != currentTurns[lastIdx].key {
+                    updatedSet.remove(findScanTurnOrder[lastIdx])
+                    findScanTurnOrder[lastIdx] = currentTurns[lastIdx].key
+                    setMutated = true
+                }
+                if setMutated {
+                    findScanMatchesSet = updatedSet
+                    let next = currentTurns.compactMap { updatedSet.contains($0.key) ? $0.key : nil }
+                    if cachedFindMatchingTurnKeys != next {
+                        cachedFindMatchingTurnKeys = next
+                    }
+                    if next.isEmpty {
+                        activeFindMatchIdx = 0
+                    } else if activeFindMatchIdx >= next.count {
+                        activeFindMatchIdx = next.count - 1
+                    }
+                }
+                return
             }
-            if case let .assistantMessage(_, _, text, _, _, _)? = (turn.terminalReply ?? turn.lastAssistantReply) {
-                haystack.append("\n" + text)
+
+            // Fast path 2: upward history prepend while Find is open — only scan prepended head turns.
+            if currentTurns.count > oldCount,
+               let alignedOldHead = currentTurns.firstIndex(where: { $0.key == findScanTurnOrder[0] }),
+               alignedOldHead > 0,
+               alignedOldHead + oldCount == currentTurns.count {
+                var updatedSet = findScanMatchesSet
+                for idx in 0...alignedOldHead {
+                    let turn = currentTurns[idx]
+                    if Self.turnMatchesFindQuery(turn, query: q) {
+                        updatedSet.insert(turn.key)
+                    } else {
+                        updatedSet.remove(turn.key)
+                    }
+                }
+                findScanTurnOrder = currentTurns.map(\.key)
+                findScanMatchesSet = updatedSet
+                let next = currentTurns.compactMap { updatedSet.contains($0.key) ? $0.key : nil }
+                if cachedFindMatchingTurnKeys != next {
+                    cachedFindMatchingTurnKeys = next
+                }
+                if next.isEmpty {
+                    activeFindMatchIdx = 0
+                } else if activeFindMatchIdx >= next.count {
+                    activeFindMatchIdx = next.count - 1
+                }
+                return
             }
-            return haystack.lowercased().contains(q) ? turn.key : nil
         }
+
+        // Full scan when opening Find, editing the query, switching sessions, or full stage resets.
+        var matchedSet = Set<String>()
+        var next: [String] = []
+        for turn in currentTurns where Self.turnMatchesFindQuery(turn, query: q) {
+            matchedSet.insert(turn.key)
+            next.append(turn.key)
+        }
+        findScanLastQuery = normalizedQuery
+        findScanTurnOrder = currentTurns.map(\.key)
+        findScanMatchesSet = matchedSet
         if cachedFindMatchingTurnKeys != next {
             cachedFindMatchingTurnKeys = next
         }
@@ -1901,7 +2016,7 @@ struct StreamStageView: View {
         }
     }
 
-    var body: some View {
+    private var stageWithNavigationObservers: some View {
         stageWithCoreObservers
         .onChange(of: sessionKey) { _ in
             cancelOlderPrefetch()
@@ -1918,7 +2033,12 @@ struct StreamStageView: View {
         }
         .onChange(of: stageState.agentStage?.revision) { _ in
             if store.isStageFindBarVisible {
-                recomputeFindMatchingTurnKeys()
+                recomputeFindMatchingTurnKeys(incrementalOnly: true)
+            }
+        }
+        .onChange(of: stageState.prependCommitVersion) { _ in
+            if store.isStageFindBarVisible {
+                recomputeFindMatchingTurnKeys(incrementalOnly: true)
             }
         }
         .onChange(of: hasTopPinnedChromeContainer) { visible in
@@ -1952,6 +2072,10 @@ struct StreamStageView: View {
             }
             onScrolledFromTopChanged?(false)
         }
+    }
+
+    var body: some View {
+        stageWithNavigationObservers
         .onChange(of: store.isShowingPersonalAgentSetup) { showing in
             if showing {
                 if store.isStageFindBarVisible { store.isStageFindBarVisible = false }

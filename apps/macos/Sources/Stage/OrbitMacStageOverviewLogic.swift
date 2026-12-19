@@ -132,6 +132,49 @@ public struct OrbitOverviewSubagentItem: Identifiable, Equatable, Hashable, Send
         !isActive
     }
 
+    /// Excludes volatile `updatedAtMs` so subagent streaming ticks never invalidate settled historical turns.
+    public static func == (lhs: OrbitOverviewSubagentItem, rhs: OrbitOverviewSubagentItem) -> Bool {
+        lhs.id == rhs.id
+            && lhs.hostId == rhs.hostId
+            && lhs.hostName == rhs.hostName
+            && lhs.childAgentId == rhs.childAgentId
+            && lhs.title == rhs.title
+            && lhs.role == rhs.role
+            && lhs.provider == rhs.provider
+            && lhs.model == rhs.model
+            && lhs.status == rhs.status
+            && lhs.isManaged == rhs.isManaged
+            && lhs.parentAgentId == rhs.parentAgentId
+            && lhs.parentHostId == rhs.parentHostId
+            && lhs.depth == rhs.depth
+            && lhs.lineage == rhs.lineage
+            && lhs.avatarSlug == rhs.avatarSlug
+            && lhs.providerSubagentId == rhs.providerSubagentId
+            && lhs.rawEntryId == rhs.rawEntryId
+            && lhs.logPath == rhs.logPath
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(hostId)
+        hasher.combine(hostName)
+        hasher.combine(childAgentId)
+        hasher.combine(title)
+        hasher.combine(role)
+        hasher.combine(provider)
+        hasher.combine(model)
+        hasher.combine(status)
+        hasher.combine(isManaged)
+        hasher.combine(parentAgentId)
+        hasher.combine(parentHostId)
+        hasher.combine(depth)
+        hasher.combine(lineage)
+        hasher.combine(avatarSlug)
+        hasher.combine(providerSubagentId)
+        hasher.combine(rawEntryId)
+        hasher.combine(logPath)
+    }
+
     /// Canonical seed matching Tauri Desktop `session-selectors.ts` (`childAgentId || providerSubagentId || callId || key`).
     public var avatarSeed: String {
         if let child = childAgentId, !child.isEmpty { return child }

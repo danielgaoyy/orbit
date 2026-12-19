@@ -1307,7 +1307,8 @@ enum StageDisplayRowKind: Equatable {
         showInlineDiffStat: Bool,
         isFirstStepBearingTurn: Bool,
         isFirstTurn: Bool,
-        foldHint: FfiTurnFoldHint?
+        foldHint: FfiTurnFoldHint?,
+        itemsDigest: UInt64
     )
     case thinking(
         item: FfiTimelineItem,
@@ -1329,7 +1330,8 @@ enum StageDisplayRowKind: Equatable {
         language: String,
         rawCode: String,
         lines: [FfiHighlightedLine],
-        isStreaming: Bool
+        isStreaming: Bool,
+        contentHash: String
     )
     case agentMessage(
         item: FfiTimelineItem,
@@ -1391,30 +1393,38 @@ enum StageDisplayRowKind: Equatable {
                 && lBlocks == rBlocks
 
         case let (
-            .stepGroup(lId, lItems, lSummary, lLabel, lDur, lIncDur, lFail, lFbLabel, lFbDetail, lStart, lLatest, lMode, lKeepOpen, lAutoCand, lLive, lDiff, lFirstStep, lFirstTurn, lHint),
-            .stepGroup(rId, rItems, rSummary, rLabel, rDur, rIncDur, rFail, rFbLabel, rFbDetail, rStart, rLatest, rMode, rKeepOpen, rAutoCand, rLive, rDiff, rFirstStep, rFirstTurn, rHint)
+            .stepGroup(lId, lItems, lSummary, lLabel, lDur, lIncDur, lFail, lFbLabel, lFbDetail, lStart, lLatest, lMode, lKeepOpen, lAutoCand, lLive, lDiff, lFirstStep, lFirstTurn, lHint, lDigest),
+            .stepGroup(rId, rItems, rSummary, rLabel, rDur, rIncDur, rFail, rFbLabel, rFbDetail, rStart, rLatest, rMode, rKeepOpen, rAutoCand, rLive, rDiff, rFirstStep, rFirstTurn, rHint, rDigest)
         ):
-            return lId == rId
-                && lLive == rLive
-                && lMode == rMode
-                && lKeepOpen == rKeepOpen
-                && lAutoCand == rAutoCand
-                && lIncDur == rIncDur
-                && lFail == rFail
-                && lDur == rDur
-                && lItems.count == rItems.count
-                && lDiff == rDiff
-                && lFirstStep == rFirstStep
-                && lFirstTurn == rFirstTurn
-                && lStart == rStart
-                && lLatest == rLatest
-                && lLabel == rLabel
-                && lFbLabel == rFbLabel
-                && lFbDetail == rFbDetail
-                && lHint == rHint
-                && lSummary == rSummary
-                && lItems.last == rItems.last
-                && lItems == rItems
+            guard lId == rId,
+                  lItems.count == rItems.count,
+                  lLive == rLive,
+                  lDigest == rDigest,
+                  lMode == rMode,
+                  lKeepOpen == rKeepOpen,
+                  lAutoCand == rAutoCand,
+                  lIncDur == rIncDur,
+                  lFail == rFail,
+                  lDur == rDur,
+                  lDiff == rDiff,
+                  lFirstStep == rFirstStep,
+                  lFirstTurn == rFirstTurn,
+                  lStart == rStart,
+                  lLatest == rLatest,
+                  lLabel == rLabel,
+                  lFbLabel == rFbLabel,
+                  lFbDetail == rFbDetail,
+                  lHint == rHint,
+                  lSummary == rSummary else {
+                return false
+            }
+            if !lLive && lDigest != 0 {
+                return true
+            }
+            if lDigest != 0 {
+                return lItems.last == rItems.last
+            }
+            return lItems.last == rItems.last && lItems == rItems
 
         case let (.thinking(lItem, lActive), .thinking(rItem, rActive)):
             return lActive == rActive && lItem == rItem
@@ -1432,20 +1442,30 @@ enum StageDisplayRowKind: Equatable {
                   lFallback == rFallback else {
                 return false
             }
-            // Fast-path single Rust-hashed code/math blocks to avoid deep token-span diffs during streaming.
-            if lVer.hasPrefix("cb:") || lVer.hasPrefix("mb:") {
+            // Trust deterministic FNV-1a / Rust block content hashes in O(1) without O(blocks + spans) deep traversal.
+            if (!lStreaming && !lVer.isEmpty)
+                || lVer.hasPrefix("fnv:")
+                || lVer.hasPrefix("cb:")
+                || lVer.hasPrefix("mb:")
+                || lVer.hasPrefix("md:") {
                 return true
             }
             return lBlocks == rBlocks
 
         case let (
-            .diagram(lKind, lLang, lRaw, lLines, lStreaming),
-            .diagram(rKind, rLang, rRaw, rLines, rStreaming)
+            .diagram(lKind, lLang, lRaw, lLines, lStreaming, lHash),
+            .diagram(rKind, rLang, rRaw, rLines, rStreaming, rHash)
         ):
-            return lStreaming == rStreaming
-                && lKind == rKind
-                && lLang == rLang
-                && lLines.count == rLines.count
+            guard lStreaming == rStreaming,
+                  lKind == rKind,
+                  lLang == rLang,
+                  lHash == rHash else {
+                return false
+            }
+            if !lHash.isEmpty {
+                return true
+            }
+            return lLines.count == rLines.count
                 && lRaw == rRaw
                 && lLines == rLines
 
@@ -1799,7 +1819,8 @@ enum OrbitStageRowBuilder {
                         showInlineDiffStat: false,
                         isFirstStepBearingTurn: isFirstStepBearingTurn,
                         isFirstTurn: isFirstTurn,
-                        foldHint: turn.foldHint
+                        foldHint: turn.foldHint,
+                        itemsDigest: stepGroupItemsDigest(combinedWorkedSteps)
                     )
                 )
 
@@ -1897,7 +1918,8 @@ enum OrbitStageRowBuilder {
                                 showInlineDiffStat: isTurnActive,
                                 isFirstStepBearingTurn: isFirstStepBearingTurn,
                                 isFirstTurn: isFirstTurn,
-                                foldHint: effectiveFoldHint
+                                foldHint: effectiveFoldHint,
+                                itemsDigest: stepGroupItemsDigest(items)
                             )
                         )
 
@@ -2180,7 +2202,8 @@ enum OrbitStageRowBuilder {
                             language: language,
                             rawCode: rawCode,
                             lines: lines,
-                            isStreaming: isMsgStreaming
+                            isStreaming: isMsgStreaming,
+                            contentHash: contentHash
                         )
                     )
                 } else {
@@ -2369,6 +2392,139 @@ enum OrbitStageRowBuilder {
         return parts.joined(separator: "\n\n")
     }
 
+    private static let fnv64OffsetBasis: UInt64 = 0xcbf29ce484222325
+    private static let fnv64Prime: UInt64 = 0x00000100000001b3
+
+    @inline(__always)
+    private static func fnvMixByte(_ hash: inout UInt64, _ byte: UInt8) {
+        hash ^= UInt64(byte)
+        hash &*= fnv64Prime
+    }
+
+    @inline(__always)
+    private static func fnvMixUInt64(_ hash: inout UInt64, _ value: UInt64) {
+        var v = value
+        for _ in 0..<8 {
+            fnvMixByte(&hash, UInt8(truncatingIfNeeded: v))
+            v >>= 8
+        }
+    }
+
+    private static func fnvMixString(_ hash: inout UInt64, _ text: String) {
+        fnvMixUInt64(&hash, UInt64(text.utf8.count))
+        for b in text.utf8 {
+            fnvMixByte(&hash, b)
+        }
+    }
+
+    private static func fnvMixSpans(_ hash: inout UInt64, _ spans: [FfiInlineSpan], totalBytes: inout Int) {
+        fnvMixUInt64(&hash, UInt64(spans.count))
+        for span in spans {
+            totalBytes &+= span.text.utf8.count
+            var flags: UInt8 = 0
+            if span.bold { flags |= 1 << 0 }
+            if span.italic { flags |= 1 << 1 }
+            if span.strikethrough { flags |= 1 << 2 }
+            if span.inlineCode { flags |= 1 << 3 }
+            if span.mathComplex { flags |= 1 << 4 }
+            fnvMixByte(&hash, flags)
+            fnvMixString(&hash, span.text)
+            if let url = span.linkUrl {
+                fnvMixByte(&hash, 1)
+                fnvMixString(&hash, url)
+            } else {
+                fnvMixByte(&hash, 0)
+            }
+            if let mathMl = span.mathMl {
+                fnvMixByte(&hash, 1)
+                fnvMixString(&hash, mathMl)
+            } else {
+                fnvMixByte(&hash, 0)
+            }
+        }
+    }
+
+    private static func stepGroupItemsDigest(_ items: [FfiTimelineItem]) -> UInt64 {
+        guard !items.isEmpty else { return 1 }
+        var h = fnv64OffsetBasis
+        fnvMixUInt64(&h, UInt64(items.count))
+        for item in items {
+            switch item {
+            case let .assistantThinking(seq, id, text, headline, ts):
+                fnvMixByte(&h, 1)
+                fnvMixUInt64(&h, seq)
+                fnvMixString(&h, id)
+                fnvMixString(&h, headline)
+                fnvMixUInt64(&h, UInt64(bitPattern: ts ?? -1))
+                fnvMixString(&h, text)
+            case let .toolCall(seq, callId, status, summaryTitle, previewBody, _, stepDescriptor, diffs, ts):
+                fnvMixByte(&h, 2)
+                fnvMixUInt64(&h, seq)
+                fnvMixString(&h, callId)
+                switch status {
+                case .running: fnvMixByte(&h, 1)
+                case .completed: fnvMixByte(&h, 2)
+                case .failed: fnvMixByte(&h, 3)
+                case .denied: fnvMixByte(&h, 4)
+                }
+                fnvMixString(&h, summaryTitle)
+                fnvMixString(&h, previewBody ?? "")
+                fnvMixString(&h, stepDescriptor?.verb ?? "")
+                fnvMixString(&h, stepDescriptor?.target ?? "")
+                fnvMixUInt64(&h, UInt64(diffs.count))
+                for diff in diffs {
+                    fnvMixString(&h, diff.path)
+                    fnvMixUInt64(&h, UInt64(diff.additions))
+                    fnvMixUInt64(&h, UInt64(diff.deletions))
+                }
+                fnvMixUInt64(&h, UInt64(bitPattern: ts ?? -1))
+            case let .notice(seq, level, msg, _, ts):
+                fnvMixByte(&h, 3)
+                fnvMixUInt64(&h, seq)
+                fnvMixString(&h, level)
+                fnvMixString(&h, msg)
+                fnvMixUInt64(&h, UInt64(bitPattern: ts ?? -1))
+            case let .permissionRequest(seq, id, title, cmdOrPath, _, _, resolvedDecision, _, _, _, ts):
+                fnvMixByte(&h, 4)
+                fnvMixUInt64(&h, seq)
+                fnvMixString(&h, id)
+                fnvMixString(&h, title)
+                fnvMixString(&h, cmdOrPath)
+                fnvMixByte(&h, resolvedDecision != nil ? 1 : 0)
+                fnvMixString(&h, resolvedDecision ?? "")
+                fnvMixUInt64(&h, UInt64(bitPattern: ts ?? -1))
+            case let .questionRequest(seq, id, _, resolvedAnswers, ts):
+                fnvMixByte(&h, 5)
+                fnvMixUInt64(&h, seq)
+                fnvMixString(&h, id)
+                fnvMixByte(&h, resolvedAnswers != nil ? 1 : 0)
+                fnvMixUInt64(&h, UInt64(bitPattern: ts ?? -1))
+            case let .assistantMessage(seq, id, text, isStreaming, blocks, ts):
+                fnvMixByte(&h, 6)
+                fnvMixUInt64(&h, seq)
+                fnvMixString(&h, id)
+                fnvMixByte(&h, isStreaming ? 1 : 0)
+                fnvMixUInt64(&h, UInt64(blocks.count))
+                fnvMixString(&h, text)
+                fnvMixUInt64(&h, UInt64(bitPattern: ts ?? -1))
+            case let .agentMessage(seq, id, _, _, _, _, _, _, _, _, _, text, _, status, _, _, _, _, _, _, cleanText, _, ts):
+                fnvMixByte(&h, 7)
+                fnvMixUInt64(&h, seq)
+                fnvMixString(&h, id)
+                fnvMixString(&h, cleanText ?? text)
+                fnvMixString(&h, "\(String(describing: status))")
+                fnvMixUInt64(&h, UInt64(bitPattern: ts ?? -1))
+            case let .userPrompt(seq, id, text, displayText, _, _, _, _, ts):
+                fnvMixByte(&h, 8)
+                fnvMixUInt64(&h, seq)
+                fnvMixString(&h, id)
+                fnvMixString(&h, displayText.isEmpty ? text : displayText)
+                fnvMixUInt64(&h, UInt64(bitPattern: ts ?? -1))
+            }
+        }
+        return h == 0 ? 1 : h
+    }
+
     private static func blockChunkVersion(_ blocks: [FfiRichBlock]) -> String {
         if blocks.count == 1, let sole = blocks.first {
             switch sole {
@@ -2382,27 +2538,87 @@ enum OrbitStageRowBuilder {
                 break
             }
         }
-        var hasher = Hasher()
-        hasher.combine(blocks.count)
+        var h = fnv64OffsetBasis
+        var totalBytes = 0
+        fnvMixUInt64(&h, UInt64(blocks.count))
         for block in blocks {
             switch block {
-            case let .codeBlock(language, _, _, diagramKind, contentHash) where !contentHash.isEmpty:
-                hasher.combine(UInt8(3))
-                hasher.combine(language)
-                hasher.combine(diagramKind)
-                hasher.combine(contentHash)
-            case let .mathBlock(_, _, _, contentHash) where !contentHash.isEmpty:
-                hasher.combine(UInt8(8))
-                hasher.combine(contentHash)
-            case let .media(_, _, mediaKind, contentHash) where !contentHash.isEmpty:
-                hasher.combine(UInt8(9))
-                hasher.combine(mediaKind)
-                hasher.combine(contentHash)
-            default:
-                hasher.combine(block)
+            case let .heading(level, spans):
+                fnvMixByte(&h, 1)
+                fnvMixByte(&h, level)
+                fnvMixSpans(&h, spans, totalBytes: &totalBytes)
+            case let .paragraph(spans):
+                fnvMixByte(&h, 2)
+                fnvMixSpans(&h, spans, totalBytes: &totalBytes)
+            case let .codeBlock(language, rawCode, lines, diagramKind, contentHash):
+                fnvMixByte(&h, 3)
+                fnvMixString(&h, language)
+                fnvMixString(&h, diagramKind ?? "")
+                if !contentHash.isEmpty {
+                    totalBytes &+= rawCode.utf8.count
+                    fnvMixString(&h, contentHash)
+                } else {
+                    totalBytes &+= rawCode.utf8.count
+                    fnvMixString(&h, rawCode)
+                    fnvMixUInt64(&h, UInt64(lines.count))
+                }
+            case let .blockQuote(spans):
+                fnvMixByte(&h, 4)
+                fnvMixSpans(&h, spans, totalBytes: &totalBytes)
+            case let .listItem(ordered, index, checked, depth, spans):
+                fnvMixByte(&h, 5)
+                fnvMixByte(&h, ordered ? 1 : 0)
+                fnvMixUInt64(&h, UInt64(index))
+                fnvMixByte(&h, checked == nil ? 0 : (checked == true ? 2 : 1))
+                fnvMixByte(&h, depth)
+                fnvMixSpans(&h, spans, totalBytes: &totalBytes)
+            case .horizontalRule:
+                fnvMixByte(&h, 6)
+            case let .table(alignments, headers, rows):
+                fnvMixByte(&h, 7)
+                fnvMixUInt64(&h, UInt64(alignments.count))
+                for align in alignments {
+                    switch align {
+                    case .none: fnvMixByte(&h, 0)
+                    case .left: fnvMixByte(&h, 1)
+                    case .center: fnvMixByte(&h, 2)
+                    case .right: fnvMixByte(&h, 3)
+                    }
+                }
+                fnvMixUInt64(&h, UInt64(headers.count))
+                for cell in headers {
+                    fnvMixSpans(&h, cell.spans, totalBytes: &totalBytes)
+                }
+                fnvMixUInt64(&h, UInt64(rows.count))
+                for row in rows {
+                    fnvMixUInt64(&h, UInt64(row.cells.count))
+                    for cell in row.cells {
+                        fnvMixSpans(&h, cell.spans, totalBytes: &totalBytes)
+                    }
+                }
+            case let .mathBlock(tex, mathMl, unicodeFallback, contentHash):
+                fnvMixByte(&h, 8)
+                totalBytes &+= tex.utf8.count
+                if !contentHash.isEmpty {
+                    fnvMixString(&h, contentHash)
+                } else {
+                    fnvMixString(&h, tex)
+                    fnvMixString(&h, mathMl)
+                    fnvMixString(&h, unicodeFallback ?? "")
+                }
+            case let .media(url, alt, mediaKind, contentHash):
+                fnvMixByte(&h, 9)
+                totalBytes &+= url.utf8.count
+                fnvMixString(&h, mediaKind)
+                if !contentHash.isEmpty {
+                    fnvMixString(&h, contentHash)
+                } else {
+                    fnvMixString(&h, url)
+                    fnvMixString(&h, alt)
+                }
             }
         }
-        return "v\(blocks.count)-\(hasher.finalize())"
+        return "fnv:\(blocks.count):\(totalBytes):\(String(h, radix: 16))"
     }
 }
 
@@ -2608,7 +2824,8 @@ struct StageDisplayRowView: View, Equatable {
             showInlineDiffStat,
             isFirstStepBearingTurn,
             isFirstTurn,
-            foldHint
+            foldHint,
+            _
         ):
             StageRowStepGroupHostView(
                 groupId: groupId,
@@ -2685,13 +2902,14 @@ struct StageDisplayRowView: View, Equatable {
             )
             .equatable()
 
-        case let .diagram(kind, language, rawCode, lines, isStreaming):
+        case let .diagram(kind, language, rawCode, lines, isStreaming, contentHash):
             DiagramBlockView(
                 kind: kind,
                 language: language,
                 rawCode: rawCode,
                 lines: lines,
-                isStreaming: isStreaming
+                isStreaming: isStreaming,
+                contentHash: contentHash
             )
 
         case let .agentMessage(item, isPersonalAgentReport):

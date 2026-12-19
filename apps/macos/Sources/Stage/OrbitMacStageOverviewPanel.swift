@@ -320,15 +320,60 @@ struct OrbitMacStageOverviewPanel: View {
                                 ) {
                                     VStack(spacing: 2) {
                                         ForEach(visibleSubagents) { item in
+                                            let managedTargetId: String? = item.childAgentId.flatMap { childId in
+                                                guard !childId.isEmpty else { return nil }
+                                                return (!item.hostId.isEmpty && item.hostId != hostId)
+                                                    ? "\(item.hostId)::\(childId)"
+                                                    : childId
+                                            }
+                                            let providerSubId: String? = {
+                                                guard let pid = item.providerSubagentId, !pid.isEmpty else { return nil }
+                                                return pid
+                                            }()
+                                            let providerTargetId: String? = providerSubId.map { pid in
+                                                (!item.hostId.isEmpty && item.hostId != hostId)
+                                                    ? "\(item.hostId)::\(pid)"
+                                                    : pid
+                                            }
+                                            let isRowSelected: Bool = {
+                                                guard activeSideTab?.kind == .subagent else { return false }
+                                                if let childId = item.childAgentId, !childId.isEmpty {
+                                                    return activeSideTab?.targetId == managedTargetId
+                                                        || activeSideTab?.targetId == childId
+                                                        || activeSideTab?.targetId == "\(item.hostId)::\(childId)"
+                                                }
+                                                if let pid = providerSubId {
+                                                    return activeSideTab?.providerSubagentId == pid
+                                                        || activeSideTab?.targetId == providerTargetId
+                                                        || activeSideTab?.targetId == pid
+                                                        || activeSideTab?.targetId == item.id
+                                                }
+                                                return false
+                                            }()
+
                                             OrbitOverviewSubagentRow(
                                                 item: item,
                                                 avatarAsset: subagentAvatarsById[item.id],
-                                                isSelected: activeSideTab?.kind == .subagent
-                                                    && activeSideTab?.targetId == item.childAgentId,
+                                                isSelected: isRowSelected,
                                                 palette: palette,
                                                 onSelect: {
-                                                    if let childId = item.childAgentId {
-                                                        store.openInspectorTab(.subagent, title: item.title, targetId: childId)
+                                                    if let targetId = managedTargetId {
+                                                        store.openInspectorTab(
+                                                            .subagent,
+                                                            title: item.title,
+                                                            targetId: targetId,
+                                                            parentAgentId: item.parentAgentId ?? agentId,
+                                                            explicitHostId: item.hostId.isEmpty ? nil : item.hostId
+                                                        )
+                                                    } else if let pid = providerSubId, let targetId = providerTargetId {
+                                                        store.openInspectorTab(
+                                                            .subagent,
+                                                            title: item.title,
+                                                            targetId: targetId,
+                                                            providerSubagentId: pid,
+                                                            parentAgentId: item.parentAgentId ?? agentId,
+                                                            explicitHostId: item.hostId.isEmpty ? nil : item.hostId
+                                                        )
                                                     }
                                                 },
                                                 onOpenLog: item.logPath.map { logPath in
@@ -336,7 +381,8 @@ struct OrbitMacStageOverviewPanel: View {
                                                         store.openInspectorTab(
                                                             .fileViewer,
                                                             title: OrbitPathLogic.basename(logPath),
-                                                            targetId: logPath
+                                                            targetId: logPath,
+                                                            explicitHostId: item.hostId.isEmpty ? nil : item.hostId
                                                         )
                                                     }
                                                 }
@@ -1106,6 +1152,16 @@ private struct OrbitOverviewSubagentRow: View {
 
     @State private var isHovered: Bool = false
 
+    private var isClickable: Bool {
+        if item.isManaged, let childId = item.childAgentId, !childId.isEmpty {
+            return true
+        }
+        if let providerSub = item.providerSubagentId, !providerSub.isEmpty {
+            return true
+        }
+        return false
+    }
+
     private var indentLevel: Int {
         min(max(0, item.depth - 1), 5)
     }
@@ -1176,7 +1232,7 @@ private struct OrbitOverviewSubagentRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!item.isManaged)
+            .disabled(!isClickable)
         }
         .overlay(alignment: .trailing) {
             if isHovered, let onOpenLog {
@@ -1218,7 +1274,7 @@ private struct OrbitOverviewSubagentRow: View {
 
     private var rowFill: Color {
         if isSelected { return Color(nsColor: .selectedContentBackgroundColor).opacity(0.18) }
-        if isHovered && item.isManaged { return Color(nsColor: .quaternarySystemFill) }
+        if isHovered && isClickable { return Color(nsColor: .quaternarySystemFill) }
         return Color.clear
     }
 }
@@ -1271,8 +1327,18 @@ private struct OrbitOverviewGoalRow: View {
                                 .monospacedDigit()
                         }
                         if isLive {
-                            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                                let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
+                            if OrbitMacAppVisibilityState.shared.isVisible {
+                                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                                    let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
+                                    let elapsedSecs = OrbitMacStageOverviewLogic.computeGoalElapsedSeconds(goal: goal, nowMs: nowMs)
+                                    if elapsedSecs > 0 {
+                                        Text("· \(OrbitMacStageOverviewLogic.formatGoalDuration(seconds: elapsedSecs))")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .monospacedDigit()
+                                    }
+                                }
+                            } else {
+                                let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
                                 let elapsedSecs = OrbitMacStageOverviewLogic.computeGoalElapsedSeconds(goal: goal, nowMs: nowMs)
                                 if elapsedSecs > 0 {
                                     Text("· \(OrbitMacStageOverviewLogic.formatGoalDuration(seconds: elapsedSecs))")
@@ -1382,8 +1448,17 @@ private struct OrbitOverviewTimerRow: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                        let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
+                    if OrbitMacAppVisibilityState.shared.isVisible {
+                        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                            let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
+                            let countdown = OrbitMacStageOverviewLogic.formatTimerCountdown(fireAtMs: timer.fireAtMs, nowMs: nowMs)
+                            Text(countdown)
+                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(Color(nsColor: .labelColor))
+                        }
+                    } else {
+                        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
                         let countdown = OrbitMacStageOverviewLogic.formatTimerCountdown(fireAtMs: timer.fireAtMs, nowMs: nowMs)
                         Text(countdown)
                             .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
@@ -1499,8 +1574,19 @@ private struct OrbitOverviewBackgroundTaskRow: View {
                         Spacer(minLength: 4)
 
                         if isRunning, let startedAtMs = task.startedAtMs {
-                            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                                let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
+                            if OrbitMacAppVisibilityState.shared.isVisible {
+                                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                                    let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
+                                    let elapsed = max(0, nowMs - startedAtMs)
+                                    if elapsed >= 1_000 {
+                                        Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .monospacedDigit()
+                                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                    }
+                                }
+                            } else {
+                                let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
                                 let elapsed = max(0, nowMs - startedAtMs)
                                 if elapsed >= 1_000 {
                                     Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))

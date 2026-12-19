@@ -247,6 +247,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                                 subagentEntries: subagentEntries,
                                 onAskSideQuestion: onAskSideQuestion
                             )
+                            .equatable()
                             segmentView(trailingSeg, isLastSegment: true, needsTrailingActivity: needsTrailingActivity)
                         } else {
                             let keyedSegments = segments.enumerated().map { idx, seg in
@@ -1327,64 +1328,6 @@ struct OrbitMacStageOverviewActivityWaveView: View {
     }
 }
 
-struct OrbitMacStageActivityWaveView: View {
-    let model: OrbitStageActivityWaveModel
-    let onOpenOverview: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Button {
-            onOpenOverview()
-        } label: {
-            HStack(spacing: 8) {
-                if model.hasRunningWork {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.75)
-                        .frame(width: 12, height: 12)
-                } else {
-                    OrbitLucideIcon(.timer, size: 13)
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                }
-                Text(model.headline)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(
-                        isHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor)
-                    )
-                if let detail = model.detail {
-                    Text("· \(detail)")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        isHovered
-                            ? Color(nsColor: .quaternarySystemFill)
-                            : Color(nsColor: .controlBackgroundColor).opacity(0.6)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 0.5)
-            )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .padding(.horizontal, 4)
-    }
-}
-
 struct OrbitMacForkedFromBanner: View {
     let parentTitle: String
     let canJump: Bool
@@ -1414,120 +1357,5 @@ struct OrbitMacForkedFromBanner: View {
         }
         .padding(.horizontal, 4)
         .padding(.bottom, 4)
-    }
-}
-
-// MARK: - Native macOS Rewind Turn Confirmation Sheet
-
-struct OrbitMacRewindConfirmSheet: View {
-    let seq: UInt64
-    let promptPreview: String
-    let preview: FfiRewindPreview?
-    let isLoadingPreview: Bool
-    let isSubmitting: Bool
-    let cwd: String
-    let onCancel: () -> Void
-    let onConfirm: (Bool) -> Void
-
-    @State private var restoreFiles: Bool = true
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: "arrow.uturn.backward.circle.fill")
-                    .font(.system(size: 22))
-                    .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(OrbitL10n.tr("Undo to this turn?"))
-                        .font(.system(size: 15, weight: .semibold))
-                    Text(OrbitL10n.tr("Conversation history after this turn will be removed and the prompt returned to the composer."))
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                }
-            }
-
-            if !promptPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(promptPreview)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    .lineLimit(3)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .quaternarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-
-            if isLoadingPreview {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(OrbitL10n.tr("Checking modified files…"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                }
-            } else if let preview, !preview.files.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle(
-                        OrbitL10n.fmt("Also restore %d modified file(s)", preview.files.count),
-                        isOn: $restoreFiles
-                    )
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 12.5, weight: .medium))
-
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(preview.files, id: \.path) { file in
-                                HStack(spacing: 6) {
-                                    Text(OrbitMacStageLogic.stripWorkspacePrefix(file.path, cwd: cwd))
-                                        .font(.system(size: 11.5, design: .monospaced))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer()
-                                    if file.hasExternalConflict {
-                                        Text(OrbitL10n.tr("Modified externally"))
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(Color(nsColor: .systemOrange))
-                                    }
-                                    if file.additions > 0 || file.deletions > 0 {
-                                        Text("+\(file.additions) -\(file.deletions)")
-                                            .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                                    }
-                                }
-                            }
-                        }
-                        .padding(8)
-                    }
-                    .frame(maxHeight: 130)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
-                    )
-                }
-            }
-
-            HStack {
-                Spacer()
-                Button(OrbitL10n.tr("Cancel"), role: .cancel) {
-                    onCancel()
-                }
-                .keyboardShortcut(.cancelAction)
-                .disabled(isSubmitting)
-
-                Button {
-                    onConfirm((preview?.files.isEmpty ?? true) ? false : restoreFiles)
-                } label: {
-                    if isSubmitting {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text(OrbitL10n.tr("Undo Turn"))
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(isSubmitting)
-            }
-        }
-        .padding(20)
-        .frame(width: 440)
     }
 }

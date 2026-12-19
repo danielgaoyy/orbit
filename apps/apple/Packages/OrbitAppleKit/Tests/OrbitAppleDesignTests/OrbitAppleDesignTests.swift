@@ -1,6 +1,10 @@
-import OrbitAppleDesign
+@testable import OrbitAppleDesign
 import OrbitAppleLogic
+import SwiftUI
 import XCTest
+#if canImport(AppKit) && !canImport(UIKit)
+import AppKit
+#endif
 
 final class OrbitAppleDesignTests: XCTestCase {
     func testPureCoreGraphicsAvatarRasterizerCoversAll24Animals() {
@@ -448,4 +452,205 @@ final class OrbitAppleDesignTests: XCTestCase {
         XCTAssertGreaterThan(questionBox.width, 18.0)
         XCTAssertGreaterThan(questionBox.height, 18.0)
     }
+
+    func testTableColumnWidthSolverProportionalWaterFillingAndOverflowModes() {
+        XCTAssertTrue(
+            OrbitTableColumnWidthSolver.resolveColumnWidths(naturalWidths: [], viewportWidth: 600).isEmpty
+        )
+
+        // 1. All columns fit on one line -> proportional expansion filling 100% of floor(viewportWidth).
+        let fitted = OrbitTableColumnWidthSolver.resolveColumnWidths(
+            naturalWidths: [60, 140],
+            viewportWidth: 400
+        )
+        XCTAssertEqual(fitted.count, 2)
+        XCTAssertEqual(fitted.reduce(0, +), 400, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(fitted[0], 60)
+        XCTAssertGreaterThan(fitted[1], fitted[0])
+
+        // 2. Needs wrapping but comfortable floors fit -> sqrt-dampened water-filling keeps narrow ID
+        //    column tight at its natural width (50pt) while giving the long prose column the rest!
+        let wrapped = OrbitTableColumnWidthSolver.resolveColumnWidths(
+            naturalWidths: [50, 90, 620],
+            viewportWidth: 500
+        )
+        XCTAssertEqual(wrapped.count, 3)
+        XCTAssertEqual(wrapped.reduce(0, +), 500, accuracy: 0.01)
+        XCTAssertEqual(wrapped[0], 50, accuracy: 0.01)
+        XCTAssertEqual(wrapped[1], 90, accuracy: 0.01)
+        XCTAssertEqual(wrapped[2], 360, accuracy: 0.01)
+
+        // 3. Wide multi-column table exceeding comfortable floor sum -> caps each column for horizontal scroll.
+        let scrolling = OrbitTableColumnWidthSolver.resolveColumnWidths(
+            naturalWidths: [200, 500, 600, 480],
+            viewportWidth: 320
+        )
+        XCTAssertEqual(scrolling.count, 4)
+        XCTAssertEqual(scrolling[0], 200, accuracy: 0.01)
+        XCTAssertEqual(scrolling[1], OrbitTableColumnWidthSolver.maxHorizontalScrollColumnWidth, accuracy: 0.01)
+        XCTAssertEqual(scrolling[2], OrbitTableColumnWidthSolver.maxHorizontalScrollColumnWidth, accuracy: 0.01)
+        XCTAssertEqual(scrolling[3], OrbitTableColumnWidthSolver.maxHorizontalScrollColumnWidth, accuracy: 0.01)
+
+        // 4. Non-finite inputs clamp safely without NaN/Inf propagation.
+        let sanitized = OrbitTableColumnWidthSolver.resolveColumnWidths(
+            naturalWidths: [.nan, -12, 800],
+            viewportWidth: .nan
+        )
+        XCTAssertEqual(sanitized[0], OrbitTableColumnWidthSolver.minCellFloor, accuracy: 0.01)
+        XCTAssertEqual(sanitized[1], OrbitTableColumnWidthSolver.minCellFloor, accuracy: 0.01)
+        XCTAssertEqual(sanitized[2], OrbitTableColumnWidthSolver.maxHorizontalScrollColumnWidth, accuracy: 0.01)
+
+        let layout = OrbitTableGridLayout(
+            columnCount: 3,
+            rowCount: 2,
+            hasHeader: true,
+            alignments: [.left, .center, .right],
+            viewportWidth: 500
+        )
+        XCTAssertEqual(layout.columnCount, 3)
+        XCTAssertEqual(layout.rowCount, 2)
+        XCTAssertTrue(layout.hasHeader)
+        XCTAssertEqual(layout.alignments, [.left, .center, .right])
+    }
+
+    func testSvgPathCompilerSupportsFullSvg11CommandsCompactFlagsAndScientificNotation() {
+        // Move + implicit line + H/h + V/v + Z
+        let rectPath = OrbitSvgPathCompiler.compile("M2 3 12 3V13h-10v-10Z")
+        let rectBox = rectPath.boundingBoxOfPath
+        XCTAssertEqual(rectBox.minX, 2, accuracy: 0.01)
+        XCTAssertEqual(rectBox.minY, 3, accuracy: 0.01)
+        XCTAssertEqual(rectBox.maxX, 12, accuracy: 0.01)
+        XCTAssertEqual(rectBox.maxY, 13, accuracy: 0.01)
+
+        // Cubic + smooth cubic (`C/S/c/s`) and Quadratic + smooth quadratic (`Q/T/q/t`)
+        let curvesPath = OrbitSvgPathCompiler.compile(
+            "M0 10C0 0 10 0 10 10S20 20 20 10c0-5 5-5 5 0s5 5 5 0Q35 0 40 10T50 10q5-5 10 0t10 0"
+        )
+        let curvesBox = curvesPath.boundingBoxOfPath
+        XCTAssertEqual(curvesBox.minX, 0, accuracy: 0.01)
+        XCTAssertEqual(curvesBox.maxX, 70, accuracy: 0.01)
+        XCTAssertGreaterThan(curvesBox.height, 8)
+
+        // Compact arc flags (`1012` => largeArc=1, sweep=0, x=12), leading-dot decimals (`.5.5`),
+        // concatenated negative signs (`0-4.5`), and scientific notation (`1e-4`).
+        let arcPath = OrbitSvgPathCompiler.compile("M6 5A3 3 0 1012 5a.5.5 0 110-1l1e-4 0z")
+        let arcBox = arcPath.boundingBoxOfPath
+        XCTAssertFalse(arcBox.isNull || arcBox.isEmpty)
+        XCTAssertGreaterThan(arcBox.width, 5.5)
+        XCTAssertGreaterThan(arcBox.height, 2.5)
+
+        // Malformed / empty strings return an empty path without crashing or infinite looping.
+        XCTAssertTrue(OrbitSvgPathCompiler.compile("").isEmpty)
+        XCTAssertTrue(OrbitSvgPathCompiler.compile("   @@@   ").isEmpty)
+    }
+
+    func testLocalizationO1MemoizationAndUnrelatedUserDefaultsWriteImmunity() {
+        let langKey = OrbitL10n.languageDefaultsKey
+        let unrelatedKey = "orbit.tests.unrelatedSliderValue.\(UUID().uuidString)"
+        let previousLang = UserDefaults.standard.object(forKey: langKey)
+        defer {
+            UserDefaults.standard.removeObject(forKey: unrelatedKey)
+            if let previousLang {
+                UserDefaults.standard.set(previousLang, forKey: langKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: langKey)
+            }
+            OrbitL10n.invalidateCache()
+        }
+
+        UserDefaults.standard.set("en", forKey: langKey)
+        OrbitL10n.invalidateCache()
+
+        // First lookup populates the per-language memo table (1 miss).
+        XCTAssertEqual(OrbitL10n.tr("System"), "System")
+        XCTAssertEqual(OrbitL10n.tr("composer.effortHigh"), "High")
+        XCTAssertEqual(OrbitL10n.tr("Stop Tasks"), "Stop")
+        XCTAssertEqual(OrbitL10n.tr("orbit.tests.missingSyntheticKey", defaultValue: "Fallback Label"), "Fallback Label")
+        XCTAssertEqual(OrbitL10n.tr("orbit.tests.missingSyntheticKey"), "orbit.tests.missingSyntheticKey")
+
+        let statsAfterWarmup = OrbitL10n._debugCacheStats
+        for _ in 0..<500 {
+            XCTAssertEqual(OrbitL10n.tr("System"), "System")
+            XCTAssertEqual(OrbitL10n.tr("composer.effortHigh"), "High")
+            XCTAssertEqual(OrbitL10n.tr("orbit.tests.missingSyntheticKey", defaultValue: "Fallback Label"), "Fallback Label")
+        }
+        let statsAfterRepeatedHits = OrbitL10n._debugCacheStats
+        XCTAssertEqual(
+            statsAfterRepeatedHits.missCount,
+            statsAfterWarmup.missCount,
+            "Steady-state OrbitL10n.tr calls must hit the O(1) memo dictionary with zero misses"
+        )
+
+        // Writing unrelated UserDefaults keys must NOT invalidate OrbitL10n's cache generation or memo!
+        UserDefaults.standard.set(0.85, forKey: unrelatedKey)
+        UserDefaults.standard.set(1.15, forKey: unrelatedKey)
+        let statsAfterUnrelatedWrites = OrbitL10n._debugCacheStats
+        XCTAssertEqual(
+            statsAfterUnrelatedWrites.generation,
+            statsAfterWarmup.generation,
+            "Unrelated UserDefaults writes must not invalidate OrbitL10n cache"
+        )
+        XCTAssertEqual(OrbitL10n.tr("System"), "System")
+        XCTAssertEqual(OrbitL10n._debugCacheStats.missCount, statsAfterWarmup.missCount)
+
+        // Updating `OrbitL10n.languageDefaultsKey` directly triggers refresh to the new language.
+        UserDefaults.standard.set("zh-Hans", forKey: langKey)
+        let zhSystem = OrbitL10n.tr("System")
+        XCTAssertNotEqual(zhSystem, "System")
+        XCTAssertFalse(zhSystem.isEmpty)
+    }
+
+    #if canImport(AppKit) && !canImport(UIKit)
+    @MainActor
+    func testResolveNSFontHonorsMultiWordFamilyNamesWeightsItalicAndFallbacks() {
+        let regular = OrbitPlatformDensity.resolveNSFont(family: "Avenir Next", size: 15, weight: .regular)
+        let medium = OrbitPlatformDensity.resolveNSFont(family: "Avenir Next", size: 15, weight: .medium)
+        let semibold = OrbitPlatformDensity.resolveNSFont(family: "Avenir Next", size: 15, weight: .semibold)
+        let bold = OrbitPlatformDensity.resolveNSFont(family: "Avenir Next", size: 15, weight: .bold)
+        let semiboldItalic = OrbitPlatformDensity.resolveNSFont(
+            family: "Avenir Next",
+            size: 15,
+            weight: .semibold,
+            italic: true
+        )
+
+        XCTAssertEqual(regular.familyName, "Avenir Next")
+        XCTAssertEqual(medium.familyName, "Avenir Next")
+        XCTAssertEqual(semibold.familyName, "Avenir Next")
+        XCTAssertEqual(bold.familyName, "Avenir Next")
+        XCTAssertNotEqual(regular.fontName, medium.fontName)
+        XCTAssertNotEqual(medium.fontName, semibold.fontName)
+        XCTAssertNotEqual(semibold.fontName, bold.fontName)
+        XCTAssertTrue(semiboldItalic.fontDescriptor.symbolicTraits.contains(.italic))
+
+        // Explicit PostScript face name fallback works cleanly.
+        let postScript = OrbitPlatformDensity.resolveNSFont(
+            family: "Menlo-Regular",
+            size: 13,
+            weight: .bold,
+            monospaced: true
+        )
+        XCTAssertEqual(postScript.familyName, "Menlo")
+        XCTAssertTrue(postScript.fontDescriptor.symbolicTraits.contains(.bold))
+
+        // Unknown font family falls back cleanly to system monospaced font.
+        let missing = OrbitPlatformDensity.resolveNSFont(
+            family: "NonExistentOrbitFontFamily999",
+            size: 13,
+            weight: .medium,
+            monospaced: true
+        )
+        XCTAssertEqual(missing.pointSize, 13, accuracy: 0.01)
+
+        // Animated avatar NSView teardown stops animations without rasterizing 1x1px sprites.
+        let avatarView = OrbitAnimatedAvatarNSView(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
+        avatarView.teardown()
+        XCTAssertFalse(avatarView.hasActiveRigAnimations)
+
+        let decorativeAvatar = OrbitSubagentAvatarRendererView(seed: "worker-1")
+        XCTAssertNil(decorativeAvatar.accessibilityLabelText)
+        let labeledAvatar = OrbitSubagentAvatarRendererView(seed: "worker-1", accessibilityLabelText: "Code Reviewer")
+        XCTAssertEqual(labeledAvatar.accessibilityLabelText, "Code Reviewer")
+    }
+    #endif
 }

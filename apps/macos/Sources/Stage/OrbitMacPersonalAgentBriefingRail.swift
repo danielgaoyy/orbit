@@ -1399,7 +1399,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                             accent: palette.accentSky,
                             palette: palette
                         ) {
-                            if hasLiveWaitingCountdown,
+                            if hasLiveWaitingCountdown && OrbitMacAppVisibilityState.shared.isVisible,
                                let maxDueAtMs = waitingItems.compactMap(\.dueAtMs).filter({ $0 > nowSnapshotMs }).max() {
                                 let endDate = Date(timeIntervalSince1970: Double(maxDueAtMs) / 1_000.0).addingTimeInterval(1.0)
                                 TimelineView(OrbitBoundedCountdownSchedule(endDate: endDate)) { context in

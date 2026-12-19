@@ -752,10 +752,10 @@ struct SubagentInspectorSheet: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(OrbitL10n.tr("Refresh"))
-                    if let onClose {
+                    if onClose != nil {
                         Button {
                             store.hapticLight()
-                            onClose()
+                            closeInspector()
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 15, weight: .medium))
@@ -879,17 +879,21 @@ struct SubagentInspectorSheet: View {
                         }
                         ToolbarItem(placement: .topBarTrailing) {
                             Button(OrbitL10n.tr("Done")) {
-                                if let onClose {
-                                    onClose()
-                                } else {
-                                    dismiss()
-                                }
+                                closeInspector()
                             }
                             .font(OrbitTypography.subhead(.semibold))
                             .foregroundStyle(palette.primary)
                         }
                     }
             }
+        }
+    }
+
+    private func closeInspector() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
         }
     }
 
@@ -924,16 +928,18 @@ struct SubagentInspectorSheet: View {
                         Button {
                             store.hapticLight()
                             if idx == 0 {
-                                dismiss()
+                                closeInspector()
                                 store.selectAgent(hostId: step.hostId, agentId: step.agentId)
                             } else {
                                 let prev = lineage[idx - 1]
-                                store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
-                                    hostId: step.hostId,
-                                    parentHostId: prev.hostId,
-                                    parentAgentId: prev.agentId,
-                                    childAgentId: step.agentId,
-                                    title: step.title
+                                store.openSubagentInspector(
+                                    OrbitSubagentInspectorTarget(
+                                        hostId: step.hostId,
+                                        parentHostId: prev.hostId,
+                                        parentAgentId: prev.agentId,
+                                        childAgentId: step.agentId,
+                                        title: step.title
+                                    )
                                 )
                             }
                         } label: {
@@ -1054,7 +1060,7 @@ struct SubagentInspectorSheet: View {
                 if showOpenThread, let child {
                     Button {
                         store.hapticLight()
-                        dismiss()
+                        closeInspector()
                         store.selectAgent(hostId: target.hostId, agentId: child.agentId)
                     } label: {
                         Image(systemName: "arrow.up.right")
@@ -1108,7 +1114,7 @@ struct SubagentInspectorSheet: View {
                             onOpenSource: emptyPromptNavTarget.map { nav in
                                 {
                                     store.hapticLight()
-                                    dismiss()
+                                    closeInspector()
                                     store.selectAgent(hostId: nav.hostId, agentId: nav.agentId)
                                 }
                             },
@@ -1158,24 +1164,28 @@ struct SubagentInspectorSheet: View {
                     store.hapticLight()
                     switch nextActive {
                     case let .managed(childHostId, childAgentId, title, fallbackPrompt):
-                        store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
-                            hostId: childHostId,
-                            parentHostId: effectiveHostId,
-                            parentAgentId: effectiveAgentId,
-                            childAgentId: childAgentId,
-                            providerSubagentId: nil,
-                            title: title.isEmpty ? OrbitL10n.tr("Subagent") : title,
-                            fallbackPrompt: fallbackPrompt
+                        store.openSubagentInspector(
+                            OrbitSubagentInspectorTarget(
+                                hostId: childHostId,
+                                parentHostId: effectiveHostId,
+                                parentAgentId: effectiveAgentId,
+                                childAgentId: childAgentId,
+                                providerSubagentId: nil,
+                                title: title.isEmpty ? OrbitL10n.tr("Subagent") : title,
+                                fallbackPrompt: fallbackPrompt
+                            )
                         )
                     case let .provider(subagentId, title, fallbackPrompt):
-                        store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
-                            hostId: effectiveHostId,
-                            parentHostId: effectiveHostId,
-                            parentAgentId: effectiveAgentId,
-                            childAgentId: nil,
-                            providerSubagentId: subagentId,
-                            title: title.isEmpty ? OrbitL10n.tr("Subagent") : title,
-                            fallbackPrompt: fallbackPrompt
+                        store.openSubagentInspector(
+                            OrbitSubagentInspectorTarget(
+                                hostId: effectiveHostId,
+                                parentHostId: effectiveHostId,
+                                parentAgentId: effectiveAgentId,
+                                childAgentId: nil,
+                                providerSubagentId: subagentId,
+                                title: title.isEmpty ? OrbitL10n.tr("Subagent") : title,
+                                fallbackPrompt: fallbackPrompt
+                            )
                         )
                     }
                 }
@@ -1202,7 +1212,7 @@ struct SubagentInspectorSheet: View {
                     pendingQuoteToInsert = excerpt
                 } : nil,
                 onNavigateAgent: { hId, aId in
-                    dismiss()
+                    closeInspector()
                     store.selectAgent(hostId: hId, agentId: aId)
                 }
             )
@@ -1908,7 +1918,11 @@ struct SubagentsListSheet: View {
 
                 Button {
                     store.hapticLight()
-                    store.archiveManagedSubagent(child.agentId)
+                    store.archiveManagedSubagent(
+                        child.agentId,
+                        childHostId: childHostId,
+                        parentHostId: store.selectedHostId
+                    )
                 } label: {
                     Label(OrbitL10n.tr("Archive"), systemImage: "archivebox")
                         .font(OrbitTypography.meta(.medium))

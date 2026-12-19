@@ -8,8 +8,48 @@ private func orbitDisclosureTransition(reduceMotion: Bool) -> AnyTransition {
     .orbitDisclosure(reduceMotion: reduceMotion)
 }
 
+private final class StageTurnRenderCacheEvictor {
+    static let shared = StageTurnRenderCacheEvictor()
+
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Self.evictAll()
+        }
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    static func install() {
+        _ = shared
+    }
+
+    static func evictAll() {
+        ThinkingRenderCache.attributedStrings.removeAllObjects()
+        UserPromptRenderCache.presentations.removeAllObjects()
+        UserPromptRenderCache.attributedStrings.removeAllObjects()
+        AgentMessageMarkdownCache.blocks.removeAllObjects()
+        TurnNoticeRenderCache.attributedStrings.removeAllObjects()
+        PersonalAgentReportRenderCache.details.removeAllObjects()
+    }
+}
+
+func evictStageTurnRenderCaches() {
+    StageTurnRenderCacheEvictor.evictAll()
+}
+
 private enum ThinkingRenderCache {
     static let attributedStrings: NSCache<NSString, NSAttributedString> = {
+        StageTurnRenderCacheEvictor.install()
         let cache = NSCache<NSString, NSAttributedString>()
         cache.countLimit = 256
         cache.totalCostLimit = 4 * 1024 * 1024
@@ -2146,12 +2186,14 @@ private final class PromptPresentationBox: NSObject {
 
 private enum UserPromptRenderCache {
     static let presentations: NSCache<NSString, PromptPresentationBox> = {
+        StageTurnRenderCacheEvictor.install()
         let c = NSCache<NSString, PromptPresentationBox>()
         c.countLimit = 512
         c.totalCostLimit = 4 * 1024 * 1024
         return c
     }()
     static let attributedStrings: NSCache<NSString, NSAttributedString> = {
+        StageTurnRenderCacheEvictor.install()
         let c = NSCache<NSString, NSAttributedString>()
         c.countLimit = 512
         c.totalCostLimit = 4 * 1024 * 1024
@@ -2166,6 +2208,7 @@ private final class ParsedMarkdownBlocksBox: NSObject {
 
 private enum AgentMessageMarkdownCache {
     static let blocks: NSCache<NSString, ParsedMarkdownBlocksBox> = {
+        StageTurnRenderCacheEvictor.install()
         let c = NSCache<NSString, ParsedMarkdownBlocksBox>()
         c.countLimit = 128
         c.totalCostLimit = 4 * 1024 * 1024
@@ -2179,6 +2222,7 @@ private enum AgentMessageMarkdownCache {
 
 private enum TurnNoticeRenderCache {
     static let attributedStrings: NSCache<NSString, NSAttributedString> = {
+        StageTurnRenderCacheEvictor.install()
         let c = NSCache<NSString, NSAttributedString>()
         c.countLimit = 256
         c.totalCostLimit = 2 * 1024 * 1024
@@ -2197,6 +2241,7 @@ private final class ReportMarkdownBox: NSObject {
 
 private enum PersonalAgentReportRenderCache {
     static let details: NSCache<NSString, ReportMarkdownBox> = {
+        StageTurnRenderCacheEvictor.install()
         let c = NSCache<NSString, ReportMarkdownBox>()
         c.countLimit = 128
         c.totalCostLimit = 2 * 1024 * 1024
@@ -5626,8 +5671,8 @@ struct AgentMessageCardView: View {
     }
 
     private var canJumpToSource: Bool {
-        guard let aid = sourceAgentId, !aid.isEmpty else { return false }
-        if let shid = sourceHostId, !shid.isEmpty, shid != selectedHostId {
+        guard let aid = sourceAgentId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !aid.isEmpty else {
             return false
         }
         return true
@@ -5724,10 +5769,24 @@ struct AgentMessageCardView: View {
 
                     Spacer(minLength: 4)
 
-                    if canJumpToSource, let aid = sourceAgentId {
+                    if canJumpToSource,
+                       let rawAid = sourceAgentId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !rawAid.isEmpty {
+                        let resolvedSourceHostId: String = {
+                            if let shid = sourceHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !shid.isEmpty {
+                                return shid
+                            }
+                            return (actions.currentHostId ?? selectedHostId ?? "")
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                        }()
                         Button {
                             actions.hapticLight()
-                            actions.selectAgent(aid)
+                            if !resolvedSourceHostId.isEmpty {
+                                actions.openSourceAgent(resolvedSourceHostId, rawAid)
+                            } else {
+                                actions.selectAgent(rawAid)
+                            }
                         } label: {
                             Text(OrbitL10n.tr("Open"))
                                 .font(OrbitTypography.meta(.semibold))

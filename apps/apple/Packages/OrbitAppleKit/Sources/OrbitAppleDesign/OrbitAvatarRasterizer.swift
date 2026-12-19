@@ -68,7 +68,7 @@ public final class OrbitAvatarRasterizer: @unchecked Sendable {
         pathLock.lock()
         defer { pathLock.unlock() }
         if let cached = pathsByAssetId[asset.id] { return cached }
-        let parsed = asset.layers.map { OrbitSvgPathBuilder.cgPath(from: $0.pathData).cgPath }
+        let parsed = asset.layers.map { OrbitSvgPathCompiler.compile($0.pathData) }
         pathsByAssetId[asset.id] = parsed
         return parsed
     }
@@ -268,22 +268,14 @@ public struct CachedSubagentAvatarView: View {
     }
 
     public var body: some View {
-        let avatar = OrbitSubagentAvatarRendererView(
+        OrbitSubagentAvatarRendererView(
             seed: seed,
             size: size,
             assetOverride: assetOverride,
             status: status,
             showStatusBadge: showStatusBadge,
-            statusDotColor: statusDotColor
+            statusDotColor: statusDotColor,
+            accessibilityLabelText: accessibilityLabelText
         )
-
-        if let label = accessibilityLabelText?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-            avatar
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(label)
-        } else {
-            avatar
-                .accessibilityHidden(true)
-        }
     }
 }

@@ -78,11 +78,44 @@ final class OrbitMacModelEffortMenuActionPayload: NSObject {
 /// optional draft Profiles, and installed ACP/Hermes submenus).
 @MainActor
 final class OrbitMacModelEffortMenuController: NSObject {
-    static let shared = OrbitMacModelEffortMenuController()
-
     private weak var activeStore: OrbitMacAppStore?
     private var activeProfileSelectionHandler: ((OrbitMacAgentProfileOption) -> Void)?
     private var activeOpenAcpPopoverHandler: (() -> Void)?
+
+    /// Resolves host ACP/Hermes availability by reading `store.activeHostAcpAgents` and merging
+    /// live `composerParity.acpAgentsByHost[hostId]` entries so refreshed model lists are never dropped.
+    static func resolvedHostAcpAgents(for store: OrbitMacAppStore) -> [FfiAcpAgentAvailability] {
+        let base = store.activeHostAcpAgents
+        guard let hostId = store.activeComposerHostId,
+              let parity = store.composerParity.acpAgentsByHost[hostId],
+              !parity.isEmpty else {
+            return base
+        }
+        if base.isEmpty {
+            return parity
+        }
+        var parityById: [String: FfiAcpAgentAvailability] = [:]
+        parityById.reserveCapacity(parity.count)
+        for item in parity {
+            parityById[item.spec.id] = item
+        }
+        var merged: [FfiAcpAgentAvailability] = []
+        merged.reserveCapacity(max(base.count, parity.count))
+        var seen: Set<String> = []
+        for entry in base {
+            seen.insert(entry.spec.id)
+            if let fresh = parityById[entry.spec.id],
+               fresh.availableModels.count >= entry.availableModels.count {
+                merged.append(fresh)
+            } else {
+                merged.append(entry)
+            }
+        }
+        for item in parity where seen.insert(item.spec.id).inserted {
+            merged.append(item)
+        }
+        return merged
+    }
 
     /// Builds a pure native AppKit `NSMenu` tree for the active Composer context.
     func buildMenu(
@@ -102,10 +135,11 @@ final class OrbitMacModelEffortMenuController: NSObject {
         rootMenu.autoenablesItems = false
 
         let activeAgent = store.activeAgent
+        let catalogs = store.providerCatalogs(forHostId: store.activeComposerHostId)
         let activeProvider = activeAgent?.provider ?? store.draftProvider
-        let hostAcpAgents = Self.hostAcpAgents(for: store)
+        let hostAcpAgents = Self.resolvedHostAcpAgents(for: store)
         let installedAcpAgents = OrbitMacComposerLogic.installedAcpAgents(from: hostAcpAgents)
-        let activeCatalog = store.activeProviderCatalogs.first(where: { $0.provider == activeProvider })
+        let activeCatalog = catalogs.first(where: { $0.provider == activeProvider })
         let presentation = OrbitMacComposerLogic.resolveModelPresentation(
             provider: activeProvider,
             rawModel: activeAgent?.model ?? store.draftModel,
@@ -179,7 +213,7 @@ final class OrbitMacModelEffortMenuController: NSObject {
         // 2. Draft new sessions with multiple providers (including installed ACP/Hermes!): native cascading provider submenus
         if activeAgent == nil {
             let otherProviders = OrbitMacComposerLogic.selectableProviders(
-                from: store.activeProviderCatalogs,
+                from: catalogs,
                 currentProvider: activeProvider,
                 acpAgents: hostAcpAgents
             ).filter { $0 != activeProvider }
@@ -232,43 +266,7 @@ final class OrbitMacModelEffortMenuController: NSObject {
         return rootMenu
     }
 
-    func present(
-        from anchorView: NSView,
-        store: OrbitMacAppStore,
-        preferences: OrbitMacWindowPreferences,
-        profiles: [OrbitMacAgentProfileOption] = [],
-        selectedProfileId: String? = nil,
-        onSelectProfile: ((OrbitMacAgentProfileOption) -> Void)? = nil,
-        onOpenAcpHermesPopover: (() -> Void)? = nil
-    ) {
-        if store.activeProviderCatalogs.isEmpty {
-            store.refreshComposerModels(forceRefresh: false)
-        }
-
-        let displayScale = anchorView.window?.backingScaleFactor
-            ?? NSScreen.main?.backingScaleFactor
-            ?? 2.0
-        let rootMenu = buildMenu(
-            store: store,
-            preferences: preferences,
-            displayScale: displayScale,
-            profiles: profiles,
-            selectedProfileId: selectedProfileId,
-            onSelectProfile: onSelectProfile,
-            onOpenAcpHermesPopover: onOpenAcpHermesPopover
-        )
-
-        let menuHeight = rootMenu.size.height
-        let popupOrigin = NSPoint(x: 0, y: anchorView.bounds.maxY + menuHeight + 6)
-        rootMenu.popUp(positioning: nil, at: popupOrigin, in: anchorView)
-    }
-
     // MARK: - Private Native Menu Builders
-
-    private static func hostAcpAgents(for store: OrbitMacAppStore) -> [FfiAcpAgentAvailability] {
-        guard let hostId = store.activeComposerHostId else { return [] }
-        return store.fleet.hostDetailsById[hostId]?.acpAgents ?? []
-    }
 
     private func appendModelItems(
         for provider: FfiProviderKind,
@@ -559,8 +557,13 @@ final class OrbitMacModelEffortMenuController: NSObject {
               let payload = sender.representedObject as? OrbitMacModelEffortMenuActionPayload else { return }
         switch payload.kind {
         case let .selectModelAndEffort(provider, modelId, effort, fastMode):
-            if store.activeAgent == nil && provider != .acp {
-                store.draftAcpAgentId = nil
+            if store.activeAgent == nil {
+                if provider != .acp {
+                    store.draftAcpAgentId = nil
+                }
+                if provider != store.draftProvider {
+                    store.composerParity.draftProfileId = nil
+                }
             }
             store.selectComposerModelAndEffort(
                 provider: provider,
@@ -572,8 +575,13 @@ final class OrbitMacModelEffortMenuController: NSObject {
             if isModelActive {
                 store.setComposerFastMode(nextEnabled)
             } else {
-                if store.activeAgent == nil && provider != .acp {
-                    store.draftAcpAgentId = nil
+                if store.activeAgent == nil {
+                    if provider != .acp {
+                        store.draftAcpAgentId = nil
+                    }
+                    if provider != store.draftProvider {
+                        store.composerParity.draftProfileId = nil
+                    }
                 }
                 store.selectComposerModelAndEffort(
                     provider: provider,
@@ -589,6 +597,7 @@ final class OrbitMacModelEffortMenuController: NSObject {
         case .openAcpHermesPopover:
             activeOpenAcpPopoverHandler?()
         case .openHermesCredentialsSettings:
+            store.ui.settingsHostId = store.activeComposerHostId
             store.onOpenSettingsRequested?(.quotas)
         }
     }
@@ -604,6 +613,7 @@ final class OrbitMacModelEffortMenuController: NSObject {
             let providerChanged = store.draftProvider != .acp || store.draftAcpAgentId != acpAgentId
             store.draftProvider = .acp
             store.draftAcpAgentId = acpAgentId
+            store.composerParity.draftProfileId = nil
             store.draftModel = normalizedModel
             if let normalizedModel {
                 store.draftModelsByProvider[.acp] = normalizedModel
@@ -614,18 +624,24 @@ final class OrbitMacModelEffortMenuController: NSObject {
             store.draftEffortsByProvider.removeValue(forKey: .acp)
             store.draftFastMode = false
             store.draftFastModeByProvider[.acp] = false
+            store.hasHydratedLiveDraftConfig = true
             store.syncDraftConfigToPeersAndPreferences(
                 providerChanged: providerChanged,
                 modelChanged: true,
                 fastModeChanged: true
             )
-        } else if let normalizedModel {
-            store.selectComposerModelAndEffort(
-                provider: .acp,
-                modelId: normalizedModel,
-                effort: nil,
-                fastMode: false
-            )
+        } else {
+            if store.activeAgent?.provider != .acp || store.activeAgent?.acpAgentId != acpAgentId {
+                store.selectComposerAcpAgent(acpAgentId)
+            }
+            if let normalizedModel {
+                store.selectComposerModelAndEffort(
+                    provider: .acp,
+                    modelId: normalizedModel,
+                    effort: nil,
+                    fastMode: false
+                )
+            }
         }
     }
 
@@ -650,6 +666,7 @@ final class OrbitMacModelEffortMenuController: NSObject {
                 fastMode: profile.fastMode
             )
         }
+        store.composerParity.draftProfileId = profile.id
         store.selectComposerMode(profile.mode)
     }
 
@@ -687,7 +704,7 @@ struct OrbitMacModelEffortPopoverView: View {
     @State private var browsedProvider: FfiProviderKind = .claudeCode
     @State private var browsedAcpAgentId: String? = nil
     @State private var expandedModelId: String? = nil
-    @State private var isOrchestratorExpanded: Bool = false
+    @State private var manualOrchestratorOpen: Bool? = nil
     @State private var isRefreshingModels: Bool = false
     @State private var hermesSourceFilter: String = ""
     @State private var acpModelQuery: String = ""
@@ -696,9 +713,12 @@ struct OrbitMacModelEffortPopoverView: View {
     private var canSwitchProvider: Bool { activeAgent == nil }
     private var activeProvider: FfiProviderKind { activeAgent?.provider ?? store.draftProvider }
 
+    private var hostProviderCatalogs: [FfiProviderModelCatalog] {
+        store.providerCatalogs(forHostId: store.activeComposerHostId)
+    }
+
     private var hostAcpAgents: [FfiAcpAgentAvailability] {
-        guard let hostId = store.activeComposerHostId else { return [] }
-        return store.fleet.hostDetailsById[hostId]?.acpAgents ?? []
+        OrbitMacModelEffortMenuController.resolvedHostAcpAgents(for: store)
     }
 
     private var installedAcpAgents: [FfiAcpAgentAvailability] {
@@ -707,14 +727,14 @@ struct OrbitMacModelEffortPopoverView: View {
 
     private var selectableProviders: [FfiProviderKind] {
         OrbitMacComposerLogic.selectableProviders(
-            from: store.activeProviderCatalogs,
+            from: hostProviderCatalogs,
             currentProvider: activeProvider,
             acpAgents: hostAcpAgents
         )
     }
 
     private var activeCatalog: FfiProviderModelCatalog? {
-        store.activeProviderCatalogs.first(where: { $0.provider == activeProvider })
+        hostProviderCatalogs.first(where: { $0.provider == activeProvider })
     }
 
     private var activePresentation: OrbitMacComposerLogic.ComposerModelPresentation {
@@ -788,7 +808,8 @@ struct OrbitMacModelEffortPopoverView: View {
             browsedProvider = activeProvider
             browsedAcpAgentId = activeAgent?.acpAgentId ?? store.draftAcpAgentId ?? installedAcpAgents.first?.spec.id
             expandedModelId = activePresentation.modelId
-            if store.activeProviderCatalogs.isEmpty {
+            manualOrchestratorOpen = nil
+            if hostProviderCatalogs.isEmpty || (activeProvider == .acp && hostAcpAgents.isEmpty) {
                 triggerManualRefresh(forceRefresh: false)
             }
         }
@@ -872,6 +893,7 @@ struct OrbitMacModelEffortPopoverView: View {
                     Button {
                         withAnimation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion)) {
                             browsedProvider = provider
+                            manualOrchestratorOpen = nil
                             acpModelQuery = ""
                             hermesSourceFilter = ""
                         }
@@ -977,7 +999,7 @@ struct OrbitMacModelEffortPopoverView: View {
 
     private var standardModelsSection: some View {
         let provider = effectiveBrowsedProvider
-        let catalog = store.activeProviderCatalogs.first(where: { $0.provider == provider })
+        let catalog = hostProviderCatalogs.first(where: { $0.provider == provider })
         let entries = OrbitMacComposerLogic.buildGroupedModelPickerEntries(
             for: provider,
             catalog: catalog,
@@ -996,12 +1018,12 @@ struct OrbitMacModelEffortPopoverView: View {
                         let anyChildActive = provider == activeProvider && children.contains(where: {
                             activePresentation.modelId?.caseInsensitiveCompare($0.id) == .orderedSame
                         })
-                        let expanded = isOrchestratorExpanded || anyChildActive
+                        let expanded = manualOrchestratorOpen ?? anyChildActive
 
                         VStack(alignment: .leading, spacing: 2) {
                             Button {
                                 withAnimation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion)) {
-                                    isOrchestratorExpanded.toggle()
+                                    manualOrchestratorOpen = !expanded
                                 }
                             } label: {
                                 HStack(spacing: 7) {
@@ -1075,8 +1097,13 @@ struct OrbitMacModelEffortPopoverView: View {
             HStack(spacing: 6) {
                 // Direct-click commits `(provider, model, defaultEffort)` immediately (1:1 Tauri parity)
                 Button {
-                    if store.activeAgent == nil && provider != .acp {
-                        store.draftAcpAgentId = nil
+                    if store.activeAgent == nil {
+                        if provider != .acp {
+                            store.draftAcpAgentId = nil
+                        }
+                        if provider != store.draftProvider {
+                            store.composerParity.draftProfileId = nil
+                        }
                     }
                     store.selectComposerModelAndEffort(
                         provider: provider,
@@ -1157,8 +1184,13 @@ struct OrbitMacModelEffortPopoverView: View {
                             ForEach(row.thinkingOptions, id: \.effort) { option in
                                 let isEffortSelected = isModelActive && activePresentation.effort == option.effort
                                 Button {
-                                    if store.activeAgent == nil && provider != .acp {
-                                        store.draftAcpAgentId = nil
+                                    if store.activeAgent == nil {
+                                        if provider != .acp {
+                                            store.draftAcpAgentId = nil
+                                        }
+                                        if provider != store.draftProvider {
+                                            store.composerParity.draftProfileId = nil
+                                        }
                                     }
                                     store.selectComposerModelAndEffort(
                                         provider: provider,
@@ -1202,8 +1234,13 @@ struct OrbitMacModelEffortPopoverView: View {
                             if isModelActive {
                                 store.setComposerFastMode(!fastChecked)
                             } else {
-                                if store.activeAgent == nil && provider != .acp {
-                                    store.draftAcpAgentId = nil
+                                if store.activeAgent == nil {
+                                    if provider != .acp {
+                                        store.draftAcpAgentId = nil
+                                    }
+                                    if provider != store.draftProvider {
+                                        store.composerParity.draftProfileId = nil
+                                    }
                                 }
                                 store.selectComposerModelAndEffort(
                                     provider: provider,
@@ -1545,6 +1582,7 @@ struct OrbitMacModelEffortPopoverView: View {
             // 5. Credentials / ACP Settings Shortcut
             if isHermes {
                 Button {
+                    store.ui.settingsHostId = store.activeComposerHostId
                     onDismiss()
                     store.onOpenSettingsRequested?(.quotas)
                 } label: {
@@ -1567,6 +1605,7 @@ struct OrbitMacModelEffortPopoverView: View {
                 .buttonStyle(.plain)
             } else {
                 Button {
+                    store.ui.settingsHostId = store.activeComposerHostId
                     onDismiss()
                     store.onOpenSettingsRequested?(.providers)
                 } label: {
@@ -1633,23 +1672,21 @@ struct OrbitMacModelEffortPopoverView: View {
 
     private func triggerManualRefresh(forceRefresh: Bool) {
         guard !isRefreshingModels else { return }
+        guard let hostId = store.activeComposerHostId,
+              !hostId.isEmpty,
+              let core = store.session?.core else {
+            return
+        }
         isRefreshingModels = true
-        store.refreshComposerModels(forceRefresh: forceRefresh)
-        let hostId = store.activeComposerHostId
-        let core = store.session?.core
         Task { @MainActor in
             defer { isRefreshingModels = false }
-            if let hostId, let core {
-                await OrbitCoreExecutor.shared.run(lane: .utility) {
-                    core.refreshAcpAgents(hostId: hostId)
-                }
-                await store.fleet.refreshHostDetail(hostId: hostId, core: core)
+            async let providerModelsRefresh: Void = OrbitCoreExecutor.shared.run(lane: .utility) {
+                core.refreshProviderModels(hostId: hostId, forceRefresh: forceRefresh)
             }
-            do {
-                try await Task.sleep(nanoseconds: 250_000_000)
-            } catch {
-                return
-            }
+            async let acpAgentsRefresh: Void = store.refreshHostAcpAgents(hostId: hostId)
+            _ = await (providerModelsRefresh, acpAgentsRefresh)
+            guard store.session != nil else { return }
+            await store.fleet.refreshHostDetail(hostId: hostId, core: core)
         }
     }
 }
@@ -1668,8 +1705,9 @@ struct OrbitMacUnifiedModelEffortButton: View {
     var body: some View {
         let activeAgent = store.activeAgent
         let provider = activeAgent?.provider ?? store.draftProvider
-        let hostAcpAgents = store.activeComposerHostId.flatMap { store.fleet.hostDetailsById[$0]?.acpAgents } ?? []
-        let catalog = store.activeProviderCatalogs.first(where: { $0.provider == provider })
+        let hostAcpAgents = OrbitMacModelEffortMenuController.resolvedHostAcpAgents(for: store)
+        let catalog = store.providerCatalogs(forHostId: store.activeComposerHostId)
+            .first(where: { $0.provider == provider })
         let presentation = OrbitMacComposerLogic.resolveModelPresentation(
             provider: provider,
             rawModel: activeAgent?.model ?? store.draftModel,
@@ -1720,203 +1758,6 @@ struct OrbitMacUnifiedModelEffortButton: View {
                 onSelectProfile: onSelectProfile,
                 onDismiss: { isPopoverPresented = false }
             )
-        }
-    }
-}
-
-// MARK: - Upgraded Native AppKit Permission Mode Picker (macOS 14.4+ Subtitles, `⇧Tab` Badge, Pi Hint)
-
-private final class OrbitMacPermissionModeActionPayload: NSObject {
-    let mode: FfiSessionMode
-
-    init(mode: FfiSessionMode) {
-        self.mode = mode
-    }
-}
-
-/// Pure native AppKit `NSMenu` controller for Access Permissions featuring macOS 14.4+ `NSMenuItem.subtitle`
-/// safety descriptions, `⇧Tab` `NSMenuItemBadge`, leading SF Symbols, checkmarks, and Pi limited-mode hint.
-@MainActor
-final class OrbitMacPermissionModeMenuController: NSObject {
-    static let shared = OrbitMacPermissionModeMenuController()
-
-    private var onSelectMode: ((FfiSessionMode) -> Void)?
-
-    func buildMenu(
-        activeMode: FfiSessionMode,
-        provider: FfiProviderKind? = nil,
-        cycleShortcutLabel: String = "⇧Tab",
-        onSelectMode: @escaping (FfiSessionMode) -> Void
-    ) -> NSMenu {
-        self.onSelectMode = onSelectMode
-
-        let normalizedActive = OrbitMacComposerLogic.normalizePermissionMode(activeMode)
-        let menu = NSMenu(title: OrbitL10n.tr("Access Permissions"))
-        menu.autoenablesItems = false
-
-        menu.addItem(.sectionHeader(title: OrbitL10n.tr("Access Permissions")))
-
-        if case let .custom(customName) = normalizedActive {
-            let customItem = NSMenuItem(
-                title: customName,
-                action: #selector(handleModeAction(_:)),
-                keyEquivalent: ""
-            )
-            customItem.target = self
-            customItem.state = .on
-            customItem.image = NSImage(
-                systemSymbolName: OrbitMacComposerLogic.permissionModeSymbol(normalizedActive),
-                accessibilityDescription: customName
-            )
-            let desc = OrbitMacComposerLogic.permissionModeDescription(normalizedActive)
-            if #available(macOS 14.4, *) {
-                customItem.subtitle = desc
-            }
-            customItem.toolTip = desc
-            if !cycleShortcutLabel.isEmpty {
-                customItem.badge = NSMenuItemBadge(string: cycleShortcutLabel)
-            }
-            customItem.representedObject = OrbitMacPermissionModeActionPayload(mode: .custom(name: customName))
-            menu.addItem(customItem)
-        }
-
-        for mode in OrbitMacComposerLogic.standardPermissionModes {
-            let isSelected = normalizedActive == mode
-            let label = OrbitMacComposerLogic.permissionModeLabel(mode)
-            let desc = OrbitMacComposerLogic.permissionModeDescription(mode)
-            let item = NSMenuItem(
-                title: label,
-                action: #selector(handleModeAction(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.state = isSelected ? .on : .off
-            item.image = NSImage(
-                systemSymbolName: OrbitMacComposerLogic.permissionModeSymbol(mode),
-                accessibilityDescription: label
-            )
-            if #available(macOS 14.4, *) {
-                item.subtitle = desc
-            }
-            item.toolTip = desc
-            if isSelected && !cycleShortcutLabel.isEmpty {
-                item.badge = NSMenuItemBadge(string: cycleShortcutLabel)
-            }
-            item.representedObject = OrbitMacPermissionModeActionPayload(mode: mode)
-            menu.addItem(item)
-        }
-
-        if provider == .pi {
-            menu.addItem(.separator())
-            let hintItem = NSMenuItem(
-                title: OrbitMacComposerLogic.piModeLimitedHint,
-                action: nil,
-                keyEquivalent: ""
-            )
-            hintItem.isEnabled = false
-            menu.addItem(hintItem)
-        }
-
-        return menu
-    }
-
-    func present(
-        from anchorView: NSView,
-        activeMode: FfiSessionMode,
-        provider: FfiProviderKind? = nil,
-        cycleShortcutLabel: String = "⇧Tab",
-        onSelectMode: @escaping (FfiSessionMode) -> Void
-    ) {
-        let menu = buildMenu(
-            activeMode: activeMode,
-            provider: provider,
-            cycleShortcutLabel: cycleShortcutLabel,
-            onSelectMode: onSelectMode
-        )
-        let menuHeight = menu.size.height
-        let popupOrigin = NSPoint(x: 0, y: anchorView.bounds.maxY + menuHeight + 6)
-        menu.popUp(positioning: nil, at: popupOrigin, in: anchorView)
-    }
-
-    @objc private func handleModeAction(_ sender: NSMenuItem) {
-        guard let payload = sender.representedObject as? OrbitMacPermissionModeActionPayload else { return }
-        onSelectMode?(payload.mode)
-    }
-}
-
-/// Native macOS Permission Mode trigger pill backed by `OrbitMacPermissionModeMenuController`
-/// (with macOS 14.4+ mode descriptions, `⇧Tab` keyboard badge, compact `<440pt` icon-only mode, and Pi hint).
-struct OrbitMacPermissionModeButton: View {
-    let activeMode: FfiSessionMode
-    var provider: FfiProviderKind? = nil
-    var iconOnly: Bool = false
-    var disabled: Bool = false
-    var cycleShortcutLabel: String = "⇧Tab"
-    let onSelectMode: (FfiSessionMode) -> Void
-
-    @State private var anchorView: NSView?
-
-    var body: some View {
-        let normalized = OrbitMacComposerLogic.normalizePermissionMode(activeMode)
-        let label = OrbitMacComposerLogic.permissionModeLabel(normalized)
-        let tooltip = cycleShortcutLabel.isEmpty
-            ? OrbitL10n.fmt("Access Permissions: %@", label)
-            : "\(OrbitL10n.fmt("Access Permissions: %@", label)) (\(cycleShortcutLabel))"
-
-        Button {
-            guard !disabled, let anchorView else { return }
-            OrbitMacPermissionModeMenuController.shared.present(
-                from: anchorView,
-                activeMode: normalized,
-                provider: provider,
-                cycleShortcutLabel: cycleShortcutLabel,
-                onSelectMode: onSelectMode
-            )
-        } label: {
-            HStack(spacing: iconOnly ? 3 : 5) {
-                Image(systemName: OrbitMacComposerLogic.permissionModeSymbol(normalized))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-
-                if !iconOnly {
-                    Text(label)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                        .lineLimit(1)
-                }
-
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-            }
-            .padding(.horizontal, 6)
-            .frame(height: 26)
-            .opacity(disabled ? 0.55 : 1.0)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .background(OrbitMacMenuAnchorCapture(capturedView: $anchorView))
-        .help(tooltip)
-    }
-}
-
-private struct OrbitMacMenuAnchorCapture: NSViewRepresentable {
-    @Binding var capturedView: NSView?
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        DispatchQueue.main.async {
-            capturedView = view
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        if capturedView !== nsView {
-            DispatchQueue.main.async {
-                capturedView = nsView
-            }
         }
     }
 }

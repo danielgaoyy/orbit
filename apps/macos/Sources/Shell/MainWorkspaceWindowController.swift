@@ -71,6 +71,41 @@ private final class OrbitEventMonitorHolder: @unchecked Sendable {
 }
 
 @MainActor
+private final class OrbitMainWorkspaceWindow: NSWindow {
+    override func performClose(_ sender: Any?) {
+        if attachedSheet == nil,
+           let controller = windowController as? MainWorkspaceWindowController {
+            if controller.isMediaLightboxPresented {
+                controller.dismissMediaLightbox()
+                return
+            }
+            if controller.shouldCloseActiveInspectorTabOnPerformClose {
+                controller.closeActiveInspectorTabFromWindowClose()
+                return
+            }
+        }
+        super.performClose(sender)
+    }
+
+    override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(NSWindow.performClose(_:)),
+           attachedSheet == nil,
+           let controller = windowController as? MainWorkspaceWindowController {
+            if controller.isMediaLightboxPresented {
+                menuItem.title = OrbitL10n.tr("Close Preview")
+                return true
+            }
+            if controller.shouldCloseActiveInspectorTabOnPerformClose {
+                menuItem.title = OrbitL10n.tr("Close Tab")
+                return true
+            }
+            menuItem.title = OrbitL10n.tr("Close Window")
+        }
+        return super.validateMenuItem(menuItem)
+    }
+}
+
+@MainActor
 final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuDelegate {
     enum ToolbarID {
         static let toolbar = NSToolbar.Identifier("OrbitMacMainToolbar")
@@ -199,18 +234,63 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     private var sheetBridgeHost: OrbitNonInteractiveOverlayHostingView<OrbitMacWindowSheetsBridgeView>?
     private let mediaLightboxController: OrbitMacInWindowMediaLightboxController
     private var mediaLightboxHost: OrbitAutoPassThroughHostingView<OrbitMacInWindowMediaLightboxOverlayView>?
+    private weak var savedResponderBeforeLightbox: NSResponder?
 
     var isMediaLightboxPresented: Bool {
         mediaLightboxController.isPresented
     }
 
+    var shouldCloseActiveInspectorTabOnPerformClose: Bool {
+        guard store.sidePanel.isActiveScopeOpen, !inspectorSplitItem.isCollapsed else {
+            return false
+        }
+        let isFocused = store.workbench.isInspectorFocused || isResponderInsideInspector(window?.firstResponder)
+        guard isFocused else { return false }
+        if !store.sidePanel.tabs.isEmpty {
+            return true
+        }
+        if let scope = store.activeInspectorScope {
+            return store.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] ?? false
+        }
+        return false
+    }
+
+    func closeActiveInspectorTabFromWindowClose() {
+        guard store.sidePanel.isActiveScopeOpen else { return }
+        if let scope = store.activeInspectorScope,
+           (store.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] ?? false),
+           !store.sidePanel.tabs.isEmpty {
+            store.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = false
+            return
+        }
+        store.workbench.inspectorCloseActiveTabNonce &+= 1
+    }
+
     func presentMediaLightbox(item: OrbitMacMediaPreviewItem) {
+        if !mediaLightboxController.isPresented {
+            if let currentResponder = window?.firstResponder, currentResponder !== window {
+                savedResponderBeforeLightbox = currentResponder
+            } else {
+                savedResponderBeforeLightbox = nil
+            }
+            window?.makeFirstResponder(nil)
+        }
         mediaLightboxController.hostWindow = window
         mediaLightboxController.present(item: item)
     }
 
     func dismissMediaLightbox() {
         mediaLightboxController.dismiss()
+        restoreResponderAfterLightboxIfNeeded()
+    }
+
+    private func restoreResponderAfterLightboxIfNeeded() {
+        guard let window, let saved = savedResponderBeforeLightbox else { return }
+        savedResponderBeforeLightbox = nil
+        guard window.firstResponder === window || window.firstResponder == nil else { return }
+        if let view = saved as? NSView, view.window === window, !view.isHiddenOrHasHiddenAncestor {
+            window.makeFirstResponder(view)
+        }
     }
 
     private lazy var conversationActionsMenu: NSMenu = {
@@ -265,6 +345,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
             rootView: OrbitMacSidebarView(
                 store: store,
                 preferences: preferences,
+                sheetHostState: self.sheetHostState,
                 onNewSession: { hostId, cwd in box.onNewSession?(hostId, cwd) },
                 onOpenSettings: onOpenSettings
             )
@@ -309,7 +390,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         inspectorItem.isCollapsed = !initialInspectorOpen
         self.inspectorSplitItem = inspectorItem
 
-        let window = NSWindow(
+        let window = OrbitMainWorkspaceWindow(
             contentRect: NSRect(origin: .zero, size: initialWindowSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -326,6 +407,9 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
 
         super.init(window: window)
         mediaLightboxController.hostWindow = window
+        mediaLightboxController.onDismissed = { [weak self] in
+            self?.restoreResponderAfterLightboxIfNeeded()
+        }
         window.delegate = self
         Self.liveControllers.add(self)
 
@@ -489,12 +573,6 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         let stageView = stageController.view
         let splitView = splitViewController.view
 
-        // Hide legacy passive Stage toast pill so interactive bottom-center `OrbitMacToastBannerView`
-        // (with clickable Undo Archive action) cleanly replaces it without duplicate toasts.
-        for subview in stageView.subviews where String(describing: type(of: subview)).contains("OrbitPassThroughHostingView") {
-            subview.isHidden = true
-        }
-
         // 1. Top 6-Priority Connection Status Banner (pinned cleanly below unified toolbar over Stage).
         let bannerHost = OrbitAutoPassThroughHostingView(
             rootView: OrbitMacShellConnectionBannerHost(store: store, preferences: preferences)
@@ -603,7 +681,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     // MARK: - Titlebar Double-Click Maximize & Split Divider Double-Click Reset / Equalize
 
     private func installWindowDoubleClickMonitor() {
-        let monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .leftMouseUp]) { [weak self] event in
             guard let self,
                   event.window === self.window else {
                 return event
@@ -613,6 +691,10 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
                     self.suppressNextTitlebarDoubleClickUp = false
                     return nil
                 }
+                return event
+            }
+            self.updateInspectorFocusStateForMouseDown(event)
+            guard event.type == .leftMouseDown else {
                 return event
             }
             self.suppressNextTitlebarDoubleClickUp = false
@@ -630,6 +712,47 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
             return event
         }
         windowDoubleClickMonitor.store(monitor)
+    }
+
+    private func updateInspectorFocusStateForMouseDown(_ event: NSEvent) {
+        guard let window,
+              window.attachedSheet == nil,
+              !isMediaLightboxPresented else {
+            return
+        }
+        let loc = event.locationInWindow
+        // Ignore clicks inside the unified toolbar / titlebar band.
+        guard loc.y <= window.contentLayoutRect.maxY else { return }
+
+        if !inspectorSplitItem.isCollapsed {
+            let inspectorView = inspectorHostController.view
+            if inspectorView.window === window {
+                let ptInInspector = inspectorView.convert(loc, from: nil)
+                if inspectorView.bounds.contains(ptInInspector) {
+                    if !store.workbench.isInspectorFocused {
+                        store.workbench.isInspectorFocused = true
+                    }
+                    // Resign non-Inspector firstResponder (e.g., Composer text view) so clicking a
+                    // SwiftUI tab/button in Inspector doesn't leave Composer swallowing shortcuts/typing.
+                    if let fr = window.firstResponder,
+                       fr !== window,
+                       !isResponderInsideInspector(fr) {
+                        window.makeFirstResponder(nil)
+                    }
+                    return
+                }
+            }
+        }
+
+        let stageView = stageController.view
+        let sidebarView = sidebarHostController.view
+        let hitStage = stageView.window === window && stageView.bounds.contains(stageView.convert(loc, from: nil))
+        let hitSidebar = !sidebarSplitItem.isCollapsed
+            && sidebarView.window === window
+            && sidebarView.bounds.contains(sidebarView.convert(loc, from: nil))
+        if (hitStage || hitSidebar) && store.workbench.isInspectorFocused {
+            store.workbench.isInspectorFocused = false
+        }
     }
 
     func performTitlebarMaximizeToggle() {
@@ -848,15 +971,32 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
 
     // MARK: - Responsive Narrow-Window Sidebar & Inspector Auto-Collapse (`docs/design/side-panel.md` §4-5)
 
+    private var isWindowInLiveResize: Bool {
+        (window?.inLiveResize == true) || splitViewController.splitView.inLiveResize
+    }
+
+    private func setSidebarItemCollapsed(_ collapsed: Bool, animated: Bool) {
+        let shouldAnimate = animated
+            && !isWindowInLiveResize
+            && (window?.isVisible == true)
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if shouldAnimate {
+            sidebarSplitItem.animator().isCollapsed = collapsed
+        } else {
+            sidebarSplitItem.isCollapsed = collapsed
+        }
+    }
+
     private func updateResponsiveSidebarCollapseIfNeeded() {
         guard !isUpdatingResponsiveSidebar, let width = window?.frame.width else { return }
         isUpdatingResponsiveSidebar = true
         defer { isUpdatingResponsiveSidebar = false }
+        let animateSidebar = !isWindowInLiveResize
 
         if width < Self.sidebarAutoCollapseWidth {
             if !sidebarSplitItem.isCollapsed {
                 sidebarAutoCollapsedForNarrowWidth = true
-                sidebarSplitItem.animator().isCollapsed = true
+                setSidebarItemCollapsed(true, animated: animateSidebar)
             }
             if !inspectorSplitItem.isCollapsed && !inspectorAutoCollapsedForNarrowWidth {
                 inspectorAutoCollapsedForNarrowWidth = true
@@ -874,7 +1014,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
                 let canRestoreSidebar = (width - inspectorWidth - Self.minSidebarWidth) >= Self.minStageWidth
                 if canRestoreSidebar {
                     sidebarAutoCollapsedForNarrowWidth = false
-                    sidebarSplitItem.animator().isCollapsed = false
+                    setSidebarItemCollapsed(false, animated: animateSidebar)
                 }
             }
         }
@@ -908,22 +1048,55 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
-    private func applyStoredInspectorWidth(animated: Bool) {
+    private func computeTargetInspectorWidth() -> CGFloat? {
         let splitView = splitViewController.splitView
-        splitView.layoutSubtreeIfNeeded()
         let panes = splitView.arrangedSubviews
-        guard panes.count >= 3, !inspectorSplitItem.isCollapsed else { return }
-
+        guard panes.count >= 3, splitView.bounds.width > 0 else { return nil }
         let sidebarWidth: CGFloat = sidebarSplitItem.isCollapsed ? 0 : panes[0].frame.width
-        let available = max(0, splitView.bounds.width - sidebarWidth - splitView.dividerThickness * 2)
-        guard available > CGFloat(OrbitSidePanelScopeModel.minWidth) else { return }
-
-        let targetWidth = CGFloat(
+        let dividerBudget = splitView.dividerThickness * (sidebarSplitItem.isCollapsed ? 1 : 2)
+        let available = max(0, splitView.bounds.width - sidebarWidth - dividerBudget)
+        guard available > CGFloat(OrbitSidePanelScopeModel.minWidth) else { return nil }
+        let maxAllowed = max(CGFloat(OrbitSidePanelScopeModel.minWidth), available - Self.minStageWidth)
+        let clamped = CGFloat(
             OrbitSidePanelScopeModel.clampWidth(
                 store.sidePanel.panelWidth,
                 viewportWidth: Double(available)
             )
         )
+        return min(clamped, maxAllowed)
+    }
+
+    /// Pre-sizes the collapsed Inspector pane to the stored target width BEFORE AppKit starts its
+    /// uncollapse animation so Divider 1 slides smoothly straight to `targetWidth` with zero post-animation snap!
+    private func preApplyStoredInspectorWidthBeforeExpand() {
+        let splitView = splitViewController.splitView
+        splitView.layoutSubtreeIfNeeded()
+        let panes = splitView.arrangedSubviews
+        guard panes.count >= 3, let targetWidth = computeTargetInspectorWidth() else { return }
+        let targetHeight = max(1, splitView.bounds.height)
+        isApplyingStoredInspectorWidth = true
+        defer { isApplyingStoredInspectorWidth = false }
+        if abs(panes[2].frame.width - targetWidth) >= 1 {
+            panes[2].setFrameSize(NSSize(width: targetWidth, height: targetHeight))
+        }
+        if abs(inspectorHostController.view.frame.width - targetWidth) >= 1 {
+            inspectorHostController.view.setFrameSize(NSSize(width: targetWidth, height: targetHeight))
+        }
+    }
+
+    private func applyStoredInspectorWidth(animated: Bool) {
+        let splitView = splitViewController.splitView
+        splitView.layoutSubtreeIfNeeded()
+        let panes = splitView.arrangedSubviews
+        guard panes.count >= 3,
+              !inspectorSplitItem.isCollapsed,
+              let targetWidth = computeTargetInspectorWidth() else {
+            return
+        }
+        if abs(panes[2].frame.width - targetWidth) < 2 {
+            return
+        }
+        let sidebarWidth: CGFloat = sidebarSplitItem.isCollapsed ? 0 : panes[0].frame.width
         let targetDividerX = max(
             sidebarWidth + Self.minStageWidth,
             splitView.bounds.width - targetWidth - splitView.dividerThickness
@@ -933,7 +1106,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         setSplitDividerPosition(targetDividerX, ofDividerAt: 1, animated: animated, duration: 0.18)
     }
 
-    private func yieldLeadingSidebarForInspectorIfNeeded() {
+    private func yieldLeadingSidebarForInspectorIfNeeded(animated: Bool = true) {
         guard !sidebarSplitItem.isCollapsed else { return }
         let splitView = splitViewController.splitView
         let totalWidth = splitView.bounds.width
@@ -944,7 +1117,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         if remainingStage < Self.minStageWidth {
             sidebarAutoCollapsedForNarrowWidth = true
             isUpdatingResponsiveSidebar = true
-            sidebarSplitItem.animator().isCollapsed = true
+            setSidebarItemCollapsed(true, animated: animated)
             isUpdatingResponsiveSidebar = false
         }
     }
@@ -985,20 +1158,31 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
 
     func toggleInspector() {
         if let scope = store.activeInspectorScope {
+            // Inspect actual visual collapse state so if `inspectorAutoCollapsedForNarrowWidth`
+            // collapsed the pane while `store.sidePanel.isOpen` stayed true, `⌘\` opens on the FIRST press!
+            let isVisuallyCollapsed = inspectorSplitItem.isCollapsed
             inspectorAutoCollapsedForNarrowWidth = false
-            if !store.sidePanel.isOpen && store.sidePanel.tabs.isEmpty {
-                store.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = true
-                store.sidePanel.setOpen(true, in: scope)
+            if isVisuallyCollapsed {
+                if store.sidePanel.tabs.isEmpty {
+                    store.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = true
+                }
+                if !store.sidePanel.isOpen {
+                    store.sidePanel.setOpen(true, in: scope)
+                }
+                setInspectorCollapsed(false)
             } else {
-                store.sidePanel.toggleOpen(in: scope)
+                store.sidePanel.setOpen(false, in: scope)
+                setInspectorCollapsed(true)
             }
-            setInspectorCollapsed(!store.sidePanel.isOpen)
         } else {
             setInspectorCollapsed(!inspectorSplitItem.isCollapsed)
         }
     }
 
     func focusComposer() {
+        if store.workbench.isInspectorFocused {
+            store.workbench.isInspectorFocused = false
+        }
         stageController.focusComposer()
     }
 
@@ -1039,16 +1223,28 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     /// fires immediately after `animator().isCollapsed = true` flips the property synchronously).
     private func applyInspectorCollapsed(_ collapsed: Bool, animated: Bool, persistModelState: Bool = true) {
         let wasHidden = !inspectorHostState.isVisible || inspectorSplitItem.isCollapsed
+        let shouldAnimate = animated
+            && !isWindowInLiveResize
+            && (window?.isVisible == true)
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        if collapsed && store.workbench.isInspectorFocused {
+            store.workbench.isInspectorFocused = false
+        }
+
         if !collapsed {
-            yieldLeadingSidebarForInspectorIfNeeded()
+            yieldLeadingSidebarForInspectorIfNeeded(animated: shouldAnimate)
             isInspectorCollapseAnimating = false
             if !inspectorHostState.isVisible {
                 inspectorHostState.isVisible = true
             }
+            if inspectorSplitItem.isCollapsed {
+                preApplyStoredInspectorWidthBeforeExpand()
+            }
         }
         if inspectorSplitItem.isCollapsed != collapsed {
             isSyncingInspectorCollapse = true
-            if animated {
+            if shouldAnimate {
                 isInspectorCollapseAnimating = collapsed
                 NSAnimationContext.runAnimationGroup({ context in
                     context.allowsImplicitAnimation = true
@@ -1059,8 +1255,6 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
                         self.isInspectorCollapseAnimating = false
                         if self.inspectorSplitItem.isCollapsed && self.inspectorHostState.isVisible {
                             self.inspectorHostState.isVisible = false
-                        } else if !self.inspectorSplitItem.isCollapsed && wasHidden {
-                            self.applyStoredInspectorWidth(animated: false)
                         }
                     }
                 })
@@ -1088,6 +1282,9 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     /// expands the Inspector directly (e.g. user dragging the split divider or narrow-window auto-collapse).
     private func handleInspectorSplitCollapsedChanged(_ collapsed: Bool) {
         guard isObservingWindowState, !isSyncingInspectorCollapse else { return }
+        if collapsed && store.workbench.isInspectorFocused {
+            store.workbench.isInspectorFocused = false
+        }
         if inspectorHostState.isVisible == collapsed {
             inspectorHostState.isVisible = !collapsed
         }
@@ -1650,7 +1847,7 @@ struct OrbitMacToolbarBreadcrumbView: View {
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .layoutPriority(1)
+                    .layoutPriority(2)
                     .onTapGesture(count: 2) {
                         if canInlineRename {
                             beginInlineRename(initialTitle: title)
@@ -1670,12 +1867,14 @@ struct OrbitMacToolbarBreadcrumbView: View {
                     Text(branch)
                         .font(.system(size: 11, design: .monospaced))
                         .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 140)
                 }
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 7)
                 .frame(height: 20)
                 .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
-                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(0.5)
                 .onTapGesture(count: 2) {
                     if !isEditingTitle {
                         onRequestTitlebarZoom()
@@ -1858,9 +2057,23 @@ private struct OrbitMacToolbarWorkspaceSwitcherStrip: View {
                 .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1.5)
             .help("\(OrbitL10n.tr("Workspace Directory")) (⌘E)")
 
-            ForEach(Array(peers.prefix(3)), id: \.id) { peer in
+            ViewThatFits(in: .horizontal) {
+                inlinePeerRow(maxPeers: 3, maxPillWidth: 84)
+                inlinePeerRow(maxPeers: 1, maxPillWidth: 72)
+                EmptyView()
+            }
+            .layoutPriority(0)
+        }
+    }
+
+    @ViewBuilder
+    private func inlinePeerRow(maxPeers: Int, maxPillWidth: CGFloat) -> some View {
+        HStack(spacing: 4) {
+            ForEach(Array(peers.prefix(maxPeers)), id: \.id) { peer in
                 let isSelected = store.activeScope?.hostId == peer.hostId
                     && store.activeScope?.agentId == peer.agent.agentId
                 let label = OrbitMacSidebarPresentation.effectiveTitle(for: peer.agent)
@@ -1886,7 +2099,7 @@ private struct OrbitMacToolbarWorkspaceSwitcherStrip: View {
                             .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                            .frame(maxWidth: 84)
+                            .frame(maxWidth: maxPillWidth)
                     }
                     .padding(.horizontal, 7)
                     .frame(height: 20)

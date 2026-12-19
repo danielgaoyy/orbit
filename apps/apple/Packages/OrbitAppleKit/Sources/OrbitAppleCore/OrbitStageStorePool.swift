@@ -69,6 +69,10 @@ public final class OrbitStageStore {
     @ObservationIgnored
     public private(set) var subagentBearingTurnKeys: Set<String> = []
     @ObservationIgnored
+    private var turnSearchIndexByKey: [String: String] = [:]
+    @ObservationIgnored
+    public private(set) var dirtySearchTurnKeys: Set<String> = []
+    @ObservationIgnored
     private var deltaGeneration: UInt64 = 0
     @ObservationIgnored
     private var prependGeneration: UInt64 = 0
@@ -101,6 +105,143 @@ public final class OrbitStageStore {
     /// Precomputed O(1) check whether a turn references live subagent wait/peer tools.
     public func turnNeedsLiveSubagents(for turnKey: String) -> Bool {
         subagentBearingTurnKeys.contains(turnKey)
+    }
+
+    /// Lazily computes and memoizes the flattened searchable text for `turn` on demand
+    /// (e.g. when Stage Find `⌘F` is open), avoiding synchronous string concatenation on
+    /// `@MainActor` during 32ms streaming `refreshDelta` ticks.
+    public func searchText(for turn: FfiStageTurn) -> String {
+        if !dirtySearchTurnKeys.contains(turn.key),
+           let cached = turnSearchIndexByKey[turn.key] {
+            return cached
+        }
+        let built = Self.buildTurnSearchText(for: turn)
+        if !turn.key.isEmpty {
+            turnSearchIndexByKey[turn.key] = built
+            dirtySearchTurnKeys.remove(turn.key)
+        }
+        return built
+    }
+
+    /// Alias for `searchText(for:)` matching Stage Find query call sites.
+    public func turnSearchText(for turn: FfiStageTurn) -> String {
+        searchText(for: turn)
+    }
+
+    /// Lazily resolves and caches searchable text by `turnKey` when the turn is currently loaded.
+    public func turnSearchText(for turnKey: String) -> String {
+        if !dirtySearchTurnKeys.contains(turnKey),
+           let cached = turnSearchIndexByKey[turnKey] {
+            return cached
+        }
+        guard let turn = turns.first(where: { $0.key == turnKey }) else {
+            return ""
+        }
+        return searchText(for: turn)
+    }
+
+    /// Builds a flattened searchable string across a turn's prompt, replies, thinking blocks,
+    /// step summaries, tool parameters/outputs/diffs, notices, compactions, and wakeups.
+    public static func buildTurnSearchText(for turn: FfiStageTurn) -> String {
+        var chunks: [String] = []
+        chunks.reserveCapacity(16)
+
+        func appendChunk(_ raw: String?) {
+            guard let raw, !raw.isEmpty else { return }
+            chunks.append(raw)
+        }
+
+        func appendTimelineItem(_ item: FfiTimelineItem) {
+            switch item {
+            case let .userPrompt(_, _, text, displayText, _, _, _, _, _):
+                let primary = displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : displayText
+                appendChunk(OrbitStageParityLogic.stripLeadingOrbitProtocolBlocks(primary).text)
+            case let .assistantThinking(_, _, text, _, _):
+                appendChunk(text)
+            case let .assistantMessage(_, _, text, _, _, _):
+                appendChunk(text)
+            case let .toolCall(_, _, _, summaryTitle, previewBody, detail, _, _, _):
+                appendChunk(summaryTitle)
+                appendChunk(previewBody)
+                switch detail {
+                case let .shell(command, _, _, outputPreview):
+                    appendChunk(command)
+                    appendChunk(outputPreview)
+                case let .fileRead(path, _, _):
+                    appendChunk(path)
+                case let .fileEdit(path, unifiedDiff):
+                    appendChunk(path)
+                    appendChunk(unifiedDiff)
+                case let .search(query, scope):
+                    appendChunk(query)
+                    appendChunk(scope)
+                case let .subagent(_, role, promptPreview):
+                    appendChunk(role)
+                    appendChunk(promptPreview)
+                case let .generic(toolName, argumentsJson):
+                    appendChunk(toolName)
+                    appendChunk(argumentsJson)
+                }
+            case let .notice(_, _, message, retry, _):
+                appendChunk(message)
+                appendChunk(retry?.summary)
+                appendChunk(retry?.detail)
+            case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, visibility, cleanText, _, _):
+                if visibility != .hidden {
+                    appendChunk(cleanText ?? OrbitStageParityLogic.extractCleanAgentMessageBody(text))
+                }
+            case .permissionRequest, .questionRequest:
+                break
+            }
+        }
+
+        if let prompt = turn.userPrompt {
+            appendTimelineItem(prompt)
+        }
+        if let agentMsg = turn.agentMessage {
+            appendTimelineItem(agentMsg)
+        }
+
+        let segments: [FfiTurnLiveSegment] = {
+            if let display = turn.displaySegments, !display.isEmpty {
+                return display
+            }
+            return turn.liveSegments
+        }()
+
+        if !segments.isEmpty {
+            for seg in segments {
+                switch seg {
+                case let .assistantMessage(_, item),
+                     let .agentMessage(_, item),
+                     let .notice(_, item):
+                    appendTimelineItem(item)
+                case let .stepGroup(_, _, items, summary, _, _, _, _, _, _, _, _):
+                    appendChunk(summary.label)
+                    for item in items {
+                        appendTimelineItem(item)
+                    }
+                case let .compaction(_, label),
+                     let .wakeup(_, label):
+                    appendChunk(label)
+                }
+            }
+        } else {
+            for item in turn.foldedSteps {
+                appendTimelineItem(item)
+            }
+            if let reply = turn.terminalReply ?? turn.lastAssistantReply {
+                appendTimelineItem(reply)
+            }
+            for notice in turn.notices {
+                appendTimelineItem(notice)
+            }
+            for compaction in turn.compactions {
+                appendChunk(compaction.label)
+            }
+        }
+
+        return chunks.joined(separator: "\n")
     }
 
     private static func computeTurnNeedsLiveSubagents(_ turn: FfiStageTurn) -> Bool {
@@ -172,11 +313,19 @@ public final class OrbitStageStore {
     private func rebuildTurnIndices(for currentTurns: [FfiStageTurn], bumpAllVersions: Bool) {
         if bumpAllVersions {
             turnVersionByKey.removeAll(keepingCapacity: true)
+            turnSearchIndexByKey.removeAll(keepingCapacity: true)
+            dirtySearchTurnKeys.removeAll(keepingCapacity: true)
             for turn in currentTurns {
                 turnVersionCounter &+= 1
                 turnVersionByKey[turn.key] = turnVersionCounter
+                if !turn.key.isEmpty {
+                    dirtySearchTurnKeys.insert(turn.key)
+                }
             }
         } else {
+            let liveKeys = Set(currentTurns.map(\.key))
+            turnSearchIndexByKey = turnSearchIndexByKey.filter { liveKeys.contains($0.key) }
+            dirtySearchTurnKeys = dirtySearchTurnKeys.filter { liveKeys.contains($0) }
             var nextVersions: [String: UInt64] = Dictionary(minimumCapacity: currentTurns.count)
             for turn in currentTurns {
                 if let existing = turnVersionByKey[turn.key] {
@@ -184,6 +333,10 @@ public final class OrbitStageStore {
                 } else {
                     turnVersionCounter &+= 1
                     nextVersions[turn.key] = turnVersionCounter
+                    turnSearchIndexByKey.removeValue(forKey: turn.key)
+                    if !turn.key.isEmpty {
+                        dirtySearchTurnKeys.insert(turn.key)
+                    }
                 }
             }
             turnVersionByKey = nextVersions
@@ -232,6 +385,8 @@ public final class OrbitStageStore {
             turnVersionByKey = turnVersionByKey.filter { liveKeys.contains($0.key) }
             subagentBearingTurnKeys = subagentBearingTurnKeys.filter { liveKeys.contains($0) }
             outlineSignatureByTurnKey = outlineSignatureByTurnKey.filter { liveKeys.contains($0.key) }
+            turnSearchIndexByKey = turnSearchIndexByKey.filter { liveKeys.contains($0.key) }
+            dirtySearchTurnKeys = dirtySearchTurnKeys.filter { liveKeys.contains($0) }
             cachedOrderedTurnKeys = mergedTurns.map(\.key)
         }
 
@@ -242,6 +397,10 @@ public final class OrbitStageStore {
             if prevTurn == nil || prevTurn != turn {
                 turnVersionCounter &+= 1
                 turnVersionByKey[turn.key] = turnVersionCounter
+                turnSearchIndexByKey.removeValue(forKey: turn.key)
+                if !turn.key.isEmpty {
+                    dirtySearchTurnKeys.insert(turn.key)
+                }
                 if Self.computeTurnNeedsLiveSubagents(turn) {
                     subagentBearingTurnKeys.insert(turn.key)
                 } else {
@@ -273,6 +432,10 @@ public final class OrbitStageStore {
         for turn in prependedTurns {
             turnVersionCounter &+= 1
             turnVersionByKey[turn.key] = turnVersionCounter
+            turnSearchIndexByKey.removeValue(forKey: turn.key)
+            if !turn.key.isEmpty {
+                dirtySearchTurnKeys.insert(turn.key)
+            }
             if Self.computeTurnNeedsLiveSubagents(turn) {
                 subagentBearingTurnKeys.insert(turn.key)
             } else {
@@ -512,6 +675,10 @@ public final class OrbitStageStore {
                     } else {
                         turnVersionCounter &+= 1
                         nextVersions[turn.key] = turnVersionCounter
+                        turnSearchIndexByKey.removeValue(forKey: turn.key)
+                        if !turn.key.isEmpty {
+                            dirtySearchTurnKeys.insert(turn.key)
+                        }
                     }
                 }
                 turnVersionByKey = nextVersions

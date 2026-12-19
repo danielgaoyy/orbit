@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
 import SwiftUI
 
 // MARK: - `/` Slash Command & Rich 10-Kind `@` Mentions Autocomplete Engine
@@ -332,16 +333,68 @@ public struct OrbitComposerInlineMentionRecord: Codable, Identifiable, Equatable
         )
     }
 
+    public struct DecodedBundle: Sendable {
+        public static let empty = DecodedBundle(records: [], targets: [])
+
+        public let records: [OrbitComposerInlineMentionRecord]
+        public let targets: [OrbitInlineMentionTarget]
+
+        public init(records: [OrbitComposerInlineMentionRecord], targets: [OrbitInlineMentionTarget]) {
+            self.records = records
+            self.targets = targets
+        }
+    }
+
+    private static let decodeMemoMaxEntries = 8
+    private static let decodeMemoLock = OSAllocatedUnfairLock<[(json: String, bundle: DecodedBundle)]>(
+        initialState: []
+    )
+
+    /// Memoized decode returning both `[OrbitComposerInlineMentionRecord]` and pre-mapped
+    /// `[OrbitInlineMentionTarget]` in O(1) without re-running `JSONDecoder` on every keystroke.
+    public static func decodeCached(from json: String?) -> DecodedBundle {
+        guard let json, !OrbitComposerDraftRecord.isEmptyJsonPayload(json) else {
+            return .empty
+        }
+        if let hit = decodeMemoLock.withLock({ entries -> DecodedBundle? in
+            if let idx = entries.firstIndex(where: { $0.json == json }) {
+                let matched = entries[idx]
+                if idx > 0 {
+                    entries.remove(at: idx)
+                    entries.insert(matched, at: 0)
+                }
+                return matched.bundle
+            }
+            return nil
+        }) {
+            return hit
+        }
+
+        guard let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([OrbitComposerInlineMentionRecord].self, from: data),
+              !decoded.isEmpty else {
+            return .empty
+        }
+        let bundle = DecodedBundle(
+            records: decoded,
+            targets: decoded.map(\.mentionTarget)
+        )
+        decodeMemoLock.withLock { entries in
+            entries.removeAll { $0.json == json }
+            entries.insert((json: json, bundle: bundle), at: 0)
+            if entries.count > decodeMemoMaxEntries {
+                entries.removeLast(entries.count - decodeMemoMaxEntries)
+            }
+        }
+        return bundle
+    }
+
     public static func decodeArray(from json: String?) -> [OrbitComposerInlineMentionRecord] {
-        guard let json, !OrbitComposerDraftRecord.isEmptyJsonPayload(json),
-              let data = json.data(using: .utf8) else {
-            return []
-        }
-        do {
-            return try JSONDecoder().decode([OrbitComposerInlineMentionRecord].self, from: data)
-        } catch {
-            return []
-        }
+        decodeCached(from: json).records
+    }
+
+    public static func decodeTargets(from json: String?) -> [OrbitInlineMentionTarget] {
+        decodeCached(from: json).targets
     }
 
     public static func encodeArray(_ records: [OrbitComposerInlineMentionRecord]) -> String? {
@@ -512,6 +565,8 @@ public struct OrbitComposerRichMentionContext: Sendable {
     public let activeBranch: String?
     public let gitReview: FfiGitReview?
     public let terminals: [FfiTerminalSummary]
+    public let activeTerminalId: String?
+    public let activeTerminalSlot: UInt8
     public let managedSkills: [FfiManagedSkillRecord]
     public let existingInlineMentions: [OrbitInlineMentionTarget]
     public let currentDraftText: String
@@ -522,6 +577,8 @@ public struct OrbitComposerRichMentionContext: Sendable {
         activeBranch: String? = nil,
         gitReview: FfiGitReview? = nil,
         terminals: [FfiTerminalSummary] = [],
+        activeTerminalId: String? = nil,
+        activeTerminalSlot: UInt8 = 0,
         managedSkills: [FfiManagedSkillRecord] = [],
         existingInlineMentions: [OrbitInlineMentionTarget] = [],
         currentDraftText: String = ""
@@ -531,6 +588,8 @@ public struct OrbitComposerRichMentionContext: Sendable {
         self.activeBranch = activeBranch
         self.gitReview = gitReview
         self.terminals = terminals
+        self.activeTerminalId = activeTerminalId
+        self.activeTerminalSlot = activeTerminalSlot
         self.managedSkills = managedSkills
         self.existingInlineMentions = existingInlineMentions
         self.currentDraftText = currentDraftText
@@ -560,6 +619,8 @@ final class OrbitMacComposerAutocompleteState {
     @ObservationIgnored var cachedAgentIndex: [OrbitComposerIndexedItem] = []
     @ObservationIgnored var cachedAgentSidebarVersion: UInt64 = .max
     @ObservationIgnored var loadedManagedSkillsScopeKey: String? = nil
+    @ObservationIgnored private var inFlightManagedSkillsScopeKey: String? = nil
+    @ObservationIgnored private var emptyManagedSkillsLoadedUptime: TimeInterval = 0
     @ObservationIgnored private var managedSkillsTask: Task<Void, Never>? = nil
     @ObservationIgnored private var rustRankTask: Task<Void, Never>? = nil
     @ObservationIgnored private var symbolSearchTask: Task<Void, Never>? = nil
@@ -700,6 +761,8 @@ final class OrbitMacComposerAutocompleteState {
     }
 
     /// Lazily hydrates live managed skills/custom commands off `@MainActor` via `OrbitCoreExecutor`.
+    /// Caches `loadedManagedSkillsScopeKey` strictly AFTER a non-cancelled successful FFI response,
+    /// and permits automatic retries when empty or offline at boot.
     func ensureManagedSkillsLoaded(store: OrbitMacAppStore) {
         guard let hostId = store.activeComposerHostId,
               !hostId.isEmpty,
@@ -708,20 +771,59 @@ final class OrbitMacComposerAutocompleteState {
         }
         let cwd = store.activeCwd
         let scopeKey = "\(hostId)::\(cwd)"
-        guard loadedManagedSkillsScopeKey != scopeKey else { return }
-        loadedManagedSkillsScopeKey = scopeKey
+        let isHostOnline: Bool = store.fleet.hosts
+            .first(where: { $0.hostId == hostId })
+            .map { $0.connectionState == .onlineDirect || $0.connectionState == .onlineRelay }
+            ?? false
+
+        if loadedManagedSkillsScopeKey == scopeKey {
+            if !managedSkills.isEmpty {
+                return
+            }
+            // Allow retry if empty at boot / offline, with a light 5s cooldown while online.
+            if isHostOnline,
+               emptyManagedSkillsLoadedUptime > 0,
+               (ProcessInfo.processInfo.systemUptime - emptyManagedSkillsLoadedUptime) < 5.0 {
+                return
+            }
+        }
+        guard inFlightManagedSkillsScopeKey != scopeKey else { return }
 
         managedSkillsTask?.cancel()
-        managedSkillsTask = Task { @MainActor [weak self] in
-            let fetched: [FfiManagedSkillRecord]? = await OrbitCoreExecutor.shared.run(lane: .utility) {
-                do {
-                    return try core.listManagedSkills(hostId: hostId, cwd: cwd.isEmpty ? nil : cwd)
-                } catch {
-                    return nil
-                }
+        inFlightManagedSkillsScopeKey = scopeKey
+        managedSkillsTask = Task { @MainActor [weak self, weak store] in
+            let fetchedOpt: [FfiManagedSkillRecord]?? = await OrbitCoreExecutor.shared.runCancellable(lane: .utility) {
+                try? core.listManagedSkills(hostId: hostId, cwd: cwd.isEmpty ? nil : cwd)
             }
-            guard let self, !Task.isCancelled, self.loadedManagedSkillsScopeKey == scopeKey else { return }
-            guard let fetched else { return }
+            guard let self else { return }
+            if self.inFlightManagedSkillsScopeKey == scopeKey {
+                self.inFlightManagedSkillsScopeKey = nil
+            }
+            guard !Task.isCancelled,
+                  let store,
+                  let fetched = fetchedOpt ?? nil else {
+                return
+            }
+            let currentScopeKey = "\(store.activeComposerHostId ?? "")::\(store.activeCwd)"
+            guard currentScopeKey == scopeKey else { return }
+
+            let onlineNow: Bool = store.fleet.hosts
+                .first(where: { $0.hostId == hostId })
+                .map { $0.connectionState == .onlineDirect || $0.connectionState == .onlineRelay }
+                ?? false
+
+            if !fetched.isEmpty {
+                self.loadedManagedSkillsScopeKey = scopeKey
+                self.emptyManagedSkillsLoadedUptime = 0
+            } else if onlineNow {
+                self.loadedManagedSkillsScopeKey = scopeKey
+                self.emptyManagedSkillsLoadedUptime = ProcessInfo.processInfo.systemUptime
+            } else {
+                // Host is still offline/connecting: leave `loadedManagedSkillsScopeKey` unset so
+                // the next `/` or `@` trigger after connecting hydrates live skills immediately.
+                self.loadedManagedSkillsScopeKey = nil
+            }
+
             if self.managedSkills != fetched {
                 self.managedSkills = fetched
                 self.cachedSlashSkillsCount = -1
@@ -759,6 +861,8 @@ final class OrbitMacComposerAutocompleteState {
 
         let cwd = store.activeCwd
         let workspaceId = store.activeAgent?.workspaceId
+            ?? store.composerParity.draftWorkspaceId
+            ?? store.activeWorkspaceId
         let activeAgentId = store.activeAgent?.agentId
         let rawQuery = token.query
         let parsedSym = OrbitSymbolMentionsLogic.parseSymbolMentionQuery(rawQuery)
@@ -774,7 +878,7 @@ final class OrbitMacComposerAutocompleteState {
                     return
                 }
                 guard let self, !Task.isCancelled, self.asyncMentionGeneration == gen else { return }
-                let rustCandidates: [FfiMentionCandidate] = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                guard let rustCandidates = await OrbitCoreExecutor.shared.runCancellable(lane: .userInitiated, {
                     core.rankMentionCandidatesWithWorkspace(
                         hostId: hostId,
                         cwd: cwd,
@@ -783,9 +887,16 @@ final class OrbitMacComposerAutocompleteState {
                         workspaceId: workspaceId,
                         activeAgentId: activeAgentId
                     )
+                }) else {
+                    return
                 }
                 guard !Task.isCancelled, self.asyncMentionGeneration == gen else { return }
-                let converted = rustCandidates.map(OrbitComposerCompletionRanker.completionItem(from:))
+                let converted = rustCandidates.map { candidate in
+                    OrbitComposerCompletionRanker.enrichCompletionItem(
+                        OrbitComposerCompletionRanker.completionItem(from: candidate),
+                        with: richCtx
+                    )
+                }
                 let extraLocal = OrbitComposerCompletionRanker.rankRichExtrasOnly(
                     query: rawQuery,
                     context: richCtx,
@@ -832,7 +943,9 @@ final class OrbitMacComposerAutocompleteState {
                     self.isSearchingSymbols = false
                     return
                 }
-                let decoded: OrbitWorkspaceSymbolSearchResponse? = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                let decodedOpt: OrbitWorkspaceSymbolSearchResponse?? = await OrbitCoreExecutor.shared.runCancellable(
+                    lane: .userInitiated
+                ) {
                     do {
                         let json = try desktop.searchWorkspaceSymbolsJson(reqJson: reqJson)
                         guard let data = json.data(using: .utf8) else { return nil }
@@ -842,12 +955,14 @@ final class OrbitMacComposerAutocompleteState {
                     }
                 }
                 guard !Task.isCancelled, self.asyncMentionGeneration == gen else { return }
+                guard let decoded = decodedOpt else {
+                    self.isSearchingSymbols = false
+                    return
+                }
                 self.isSearchingSymbols = false
 
                 let liveInlineMentions = store.map {
-                    OrbitComposerInlineMentionRecord
-                        .decodeArray(from: $0.composer.inlineMentionsJson)
-                        .map(\.mentionTarget)
+                    OrbitComposerInlineMentionRecord.decodeTargets(from: $0.composer.inlineMentionsJson)
                 } ?? richCtx.existingInlineMentions
                 let liveDraftText = store?.composer.text ?? richCtx.currentDraftText
 
@@ -876,7 +991,8 @@ final class OrbitMacComposerAutocompleteState {
         store: OrbitMacAppStore,
         managedSkills: [FfiManagedSkillRecord]
     ) -> OrbitComposerRichMentionContext {
-        let hostDetail = store.activeComposerHostId.flatMap { store.fleet.hostDetailsById[$0] }
+        let hostId = store.activeComposerHostId
+        let hostDetail = hostId.flatMap { store.fleet.hostDetailsById[$0] }
         let subagents: [FfiProviderSubagentDescriptor] = {
             guard let detail = hostDetail else { return [] }
             if let agentId = store.activeAgent?.agentId,
@@ -889,10 +1005,13 @@ final class OrbitMacComposerAutocompleteState {
             ? store.activeArtifacts
             : (hostDetail?.artifacts ?? [])
         let terminals = hostDetail?.terminals ?? []
+        let activeTerminalId = hostId.flatMap { store.ui.activeTerminalIdByHost[$0] }
+            ?? hostDetail?.activeTerminalId
+        let activeTerminalSlot = hostDetail?.activeTerminalSlot ?? 0
 
-        let existingInlineMentions = OrbitComposerInlineMentionRecord
-            .decodeArray(from: store.composer.inlineMentionsJson)
-            .map(\.mentionTarget)
+        let existingInlineMentions = OrbitComposerInlineMentionRecord.decodeTargets(
+            from: store.composer.inlineMentionsJson
+        )
 
         return OrbitComposerRichMentionContext(
             subagents: subagents,
@@ -900,6 +1019,8 @@ final class OrbitMacComposerAutocompleteState {
             activeBranch: store.activeBranch,
             gitReview: store.activeGitReview,
             terminals: terminals,
+            activeTerminalId: activeTerminalId,
+            activeTerminalSlot: activeTerminalSlot,
             managedSkills: managedSkills,
             existingInlineMentions: existingInlineMentions,
             currentDraftText: store.composer.text
@@ -1670,42 +1791,8 @@ public enum OrbitComposerCompletionRanker {
             )
         )
 
-        // 5. Terminal Output
-        if let firstTerminal = context.terminals.first {
-            entries.append(
-                OrbitComposerIndexedItem(
-                    item: OrbitComposerCompletionItem(
-                        id: "builtin:terminal",
-                        trigger: .at,
-                        title: "@terminal",
-                        subtitle: firstTerminal.title.isEmpty
-                            ? OrbitL10n.tr("composer.mentionTerminalDesc", defaultValue: "Recent active terminal output")
-                            : "\(firstTerminal.title) · \(firstTerminal.cwd)",
-                        badge: "Terminal",
-                        iconName: "apple.terminal",
-                        insertionText: "@terminal",
-                        kind: .terminalOutput,
-                        searchKeywords: ["terminal", "shell", "output", firstTerminal.title]
-                    )
-                )
-            )
-        } else {
-            entries.append(
-                OrbitComposerIndexedItem(
-                    item: OrbitComposerCompletionItem(
-                        id: "builtin:terminal",
-                        trigger: .at,
-                        title: "@terminal",
-                        subtitle: OrbitL10n.tr("composer.mentionTerminalDesc", defaultValue: "Recent active terminal output"),
-                        badge: "Terminal",
-                        iconName: "apple.terminal",
-                        insertionText: "@terminal",
-                        kind: .terminalOutput,
-                        searchKeywords: ["terminal", "shell", "output"]
-                    )
-                )
-            )
-        }
+        // 5. Terminal Output (preferring active terminal tab & slot metadata)
+        entries.append(OrbitComposerIndexedItem(item: makeTerminalCompletionItem(from: context)))
 
         // 6. Folder Hint + Workspace Folders
         entries.append(
@@ -1750,6 +1837,83 @@ public enum OrbitComposerCompletionRanker {
         }
 
         return entries
+    }
+
+    static func makeTerminalCompletionItem(
+        from context: OrbitComposerRichMentionContext
+    ) -> OrbitComposerCompletionItem {
+        let matchedTerminal: FfiTerminalSummary? = {
+            if let activeId = context.activeTerminalId, !activeId.isEmpty,
+               let exact = context.terminals.first(where: { $0.terminalId == activeId }) {
+                return exact
+            }
+            return context.terminals.first
+        }()
+        let cleanTabTitle = matchedTerminal?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let slotNum: Int? = {
+            if context.activeTerminalSlot > 0 { return Int(context.activeTerminalSlot) }
+            if let tid = matchedTerminal?.terminalId ?? context.activeTerminalId,
+               tid.hasPrefix("slot-"),
+               let parsed = Int(tid.dropFirst(5)),
+               parsed > 0 {
+                return parsed
+            }
+            return nil
+        }()
+        let terminalRefPath: String? = matchedTerminal?.terminalId
+            ?? context.activeTerminalId
+            ?? slotNum.map { "slot-\($0)" }
+        let subtitle: String = {
+            if !cleanTabTitle.isEmpty {
+                let cwd = matchedTerminal?.cwd ?? ""
+                return cwd.isEmpty ? cleanTabTitle : "\(cleanTabTitle) · \(cwd)"
+            }
+            if let slotNum {
+                return "Terminal \(slotNum)"
+            }
+            return OrbitL10n.tr("composer.mentionTerminalDesc", defaultValue: "Recent active terminal output")
+        }()
+        let badge = slotNum.map { "Slot \($0)" } ?? "Terminal"
+        return OrbitComposerCompletionItem(
+            id: "builtin:terminal",
+            trigger: .at,
+            title: "@terminal",
+            subtitle: subtitle,
+            badge: badge,
+            iconName: "apple.terminal",
+            insertionText: "@terminal",
+            kind: .terminalOutput,
+            filePath: terminalRefPath,
+            symbolContainer: cleanTabTitle.isEmpty ? nil : cleanTabTitle,
+            startLine: slotNum,
+            searchKeywords: cleanTabTitle.isEmpty
+                ? ["terminal", "shell", "output"]
+                : ["terminal", "shell", "output", cleanTabTitle]
+        )
+    }
+
+    /// Preserves live active terminal tab title & slot metadata when Rust returns a generic `@terminal` row.
+    static func enrichCompletionItem(
+        _ item: OrbitComposerCompletionItem,
+        with context: OrbitComposerRichMentionContext
+    ) -> OrbitComposerCompletionItem {
+        guard item.kind == .terminalOutput else { return item }
+        let rich = makeTerminalCompletionItem(from: context)
+        guard rich.symbolContainer != nil || rich.filePath != nil else { return item }
+        return OrbitComposerCompletionItem(
+            id: item.id,
+            trigger: item.trigger,
+            title: item.title,
+            subtitle: rich.subtitle,
+            badge: rich.badge,
+            iconName: item.iconName,
+            insertionText: item.insertionText,
+            kind: .terminalOutput,
+            filePath: rich.filePath,
+            symbolContainer: rich.symbolContainer,
+            startLine: rich.startLine,
+            searchKeywords: rich.searchKeywords
+        )
     }
 
     static func rankRichExtrasOnly(
@@ -2100,399 +2264,5 @@ public enum OrbitMacContextCaptureService {
             }
         }
         return summaries
-    }
-}
-
-// MARK: - Raycast-Style Floating Liquid Glass Autocomplete Strip (Grouped `/` + Rich 10-Kind `@`)
-
-struct OrbitMacComposerAutocompleteStrip: View {
-    @Bindable var store: OrbitMacAppStore
-    @Bindable var state: OrbitMacComposerAutocompleteState
-    @Bindable var preferences: OrbitMacWindowPreferences
-    let onSelect: (OrbitComposerCompletionItem, OrbitComposerActiveToken) -> Void
-
-    var body: some View {
-        // Only mount the source observer & list when a `/` or `@` trigger is actually active,
-        // so normal typing subscribes to ZERO workspaceFiles / slashCommands / sidebar observables.
-        if let token = state.activeToken {
-            OrbitMacComposerAutocompleteActiveContent(
-                store: store,
-                state: state,
-                token: token,
-                preferences: preferences,
-                onSelect: onSelect
-            )
-        }
-    }
-}
-
-private struct OrbitMacComposerAutocompleteActiveContent: View {
-    @Bindable var store: OrbitMacAppStore
-    @Bindable var state: OrbitMacComposerAutocompleteState
-    let token: OrbitComposerActiveToken
-    @Bindable var preferences: OrbitMacWindowPreferences
-    let onSelect: (OrbitComposerCompletionItem, OrbitComposerActiveToken) -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let items = state.items
-        let selectedIdx = state.clampedSelectedIndex
-        let selectedId = items.indices.contains(selectedIdx) ? items[selectedIdx].id : nil
-        let palette = preferences.resolvedPalette(for: colorScheme)
-        let isUnfilteredSlash = token.trigger == .slash && token.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let activeMode = store.effectiveComposerMode
-        let isFastActive = store.effectiveComposerFastMode
-        let firstSymbolIndex = token.trigger == .at ? items.firstIndex(where: { $0.kind == .codeSymbol }) : nil
-
-        Group {
-            if !items.isEmpty || state.isSearchingSymbols || state.showEmptySymbolState {
-                VStack(alignment: .leading, spacing: 0) {
-                    if items.isEmpty {
-                        HStack(spacing: 8) {
-                            if state.isSearchingSymbols {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .scaleEffect(0.75)
-                                Text(OrbitL10n.tr("composer.searchingSymbols", defaultValue: "Searching symbols…"))
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                            } else {
-                                Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                                Text(OrbitL10n.tr("composer.noMentionMatches", defaultValue: "No matching files or symbols"))
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                    } else {
-                        ScrollViewReader { proxy in
-                            ScrollView(.vertical, showsIndicators: true) {
-                                LazyVStack(alignment: .leading, spacing: 2) {
-                                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                                        let showSlashGroupHeader: OrbitSlashCommandGroupId? = {
-                                            guard isUnfilteredSlash, let group = item.slashGroup else { return nil }
-                                            if idx == 0 { return group }
-                                            let prevGroup = items[idx - 1].slashGroup
-                                            return prevGroup == group ? nil : group
-                                        }()
-                                        let showSymbolsHeader = (firstSymbolIndex == idx)
-
-                                        if let group = showSlashGroupHeader {
-                                            OrbitAutocompleteSectionHeader(
-                                                title: OrbitComposerCompletionRanker.slashGroupTitle(for: group),
-                                                showTopDivider: idx > 0
-                                            )
-                                        }
-
-                                        if showSymbolsHeader {
-                                            OrbitAutocompleteSectionHeader(
-                                                title: OrbitL10n.tr("composer.mentionSectionSymbols", defaultValue: "Symbols"),
-                                                showTopDivider: idx > 0
-                                            )
-                                        }
-
-                                        let isSelected = item.id == selectedId
-                                        let isModeActive = item.trigger == .slash
-                                            && OrbitComposerCompletionRanker.isSlashModeActive(
-                                                commandId: item.slashCommandId,
-                                                activeMode: activeMode
-                                            )
-                                        let isFastOnRow = item.trigger == .slash
-                                            && item.slashCommandId == "fast"
-                                            && isFastActive
-
-                                        OrbitAutocompleteRowView(
-                                            item: item,
-                                            isSelected: isSelected,
-                                            isModeActive: isModeActive,
-                                            isFastOnRow: isFastOnRow,
-                                            onSelect: { onSelect(item, token) }
-                                        )
-                                        .id(item.id)
-                                    }
-
-                                    if state.isSearchingSymbols {
-                                        HStack(spacing: 6) {
-                                            ProgressView()
-                                                .controlSize(.small)
-                                                .scaleEffect(0.7)
-                                            Text(OrbitL10n.tr("composer.searchingSymbols", defaultValue: "Searching symbols…"))
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                                            Spacer(minLength: 0)
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                    }
-                                }
-                                .padding(6)
-                            }
-                            .frame(maxHeight: 280)
-                            .onChange(of: selectedId) { _, nextId in
-                                guard let nextId else { return }
-                                let anim = OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion)
-                                withAnimation(anim) {
-                                    proxy.scrollTo(nextId)
-                                }
-                            }
-                        }
-                    }
-                }
-                .orbitLiquidGlassSurface(cornerRadius: 14)
-                .environment(\.orbitPalette, palette)
-            }
-        }
-        .onAppear {
-            state.ensureManagedSkillsLoaded(store: store)
-            refreshRankedItems(token: token)
-            if token.trigger == .at {
-                state.scheduleAsyncAtEnrichment(for: token, store: store)
-            }
-        }
-        .onChange(of: token) { _, nextToken in
-            state.ensureManagedSkillsLoaded(store: store)
-            refreshRankedItems(token: nextToken)
-            if nextToken.trigger == .at {
-                state.scheduleAsyncAtEnrichment(for: nextToken, store: store)
-            }
-        }
-        // Async source observers ONLY (synchronous token changes already recompute immediately inside
-        // `onActiveTokenChanged` before the next keystroke can fire). O(1) version counters avoid
-        // element-by-element equality scans over 10,000+ workspace file paths.
-        .onChange(of: store.workspaceFilesVersion) { _, _ in
-            if token.trigger == .at {
-                refreshRankedItems()
-                state.scheduleAsyncAtEnrichment(for: token, store: store)
-            }
-        }
-        .onChange(of: store.slashCommandsVersion) { _, _ in
-            if token.trigger == .slash {
-                refreshRankedItems()
-            }
-        }
-        .onChange(of: store.fleet.sidebarSnapshotVersion) { _, _ in
-            if token.trigger == .at {
-                refreshRankedItems()
-            }
-        }
-    }
-
-    private func refreshRankedItems(token explicitToken: OrbitComposerActiveToken? = nil) {
-        let activeTok = explicitToken ?? token
-        state.recomputeItems(
-            for: activeTok,
-            slashCommands: store.slashCommands,
-            slashCommandsVersion: store.slashCommandsVersion,
-            workspaceFiles: store.activeWorkspaceFiles,
-            workspaceFilesVersion: store.workspaceFilesVersion,
-            sidebarSnapshotVersion: store.fleet.sidebarSnapshotVersion,
-            agentHandlesProvider: { store.autocompleteAgentHandles },
-            isDraftSession: store.isDraftNewSession,
-            richContext: OrbitMacComposerAutocompleteState.buildStoreRichContext(
-                store: store,
-                managedSkills: state.managedSkills
-            )
-        )
-    }
-}
-
-private struct OrbitAutocompleteSectionHeader: View, Equatable {
-    let title: String
-    let showTopDivider: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if showTopDivider {
-                Divider()
-                    .opacity(0.45)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-            }
-            Text(title.uppercased())
-                .font(.system(size: 10, weight: .semibold))
-                .tracking(0.5)
-                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                .padding(.horizontal, 10)
-                .padding(.top, showTopDivider ? 3 : 4)
-                .padding(.bottom, 2)
-        }
-    }
-}
-
-private struct OrbitAutocompleteRowView: View, Equatable {
-    let item: OrbitComposerCompletionItem
-    let isSelected: Bool
-    let isModeActive: Bool
-    let isFastOnRow: Bool
-    let onSelect: () -> Void
-
-    static func == (lhs: OrbitAutocompleteRowView, rhs: OrbitAutocompleteRowView) -> Bool {
-        lhs.item == rhs.item
-            && lhs.isSelected == rhs.isSelected
-            && lhs.isModeActive == rhs.isModeActive
-            && lhs.isFastOnRow == rhs.isFastOnRow
-    }
-
-    var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 8) {
-                leadingIcon
-
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(item.title)
-                            .font(
-                                .system(
-                                    size: 12.5,
-                                    weight: .semibold,
-                                    design: (item.trigger == .slash || item.kind == .codeSymbol) ? .monospaced : .default
-                                )
-                            )
-                            .foregroundStyle(Color(nsColor: .labelColor))
-                            .lineLimit(1)
-
-                        if let argHint = item.argumentHint, !argHint.isEmpty {
-                            Text(argHint)
-                                .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                                .lineLimit(1)
-                        }
-
-                        if item.kind == .codeSymbol, let container = item.symbolContainer, !container.isEmpty {
-                            Text(container)
-                                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                                .lineLimit(1)
-                        }
-                    }
-
-                    if !item.subtitle.isEmpty {
-                        Text(item.subtitle)
-                            .font(
-                                .system(
-                                    size: 10.5,
-                                    design: (item.kind == .file || item.kind == .codeSymbol) ? .monospaced : .default
-                                )
-                            )
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                            .lineLimit(1)
-                            .truncationMode(item.kind == .file ? .head : .tail)
-                    }
-                }
-
-                Spacer(minLength: 6)
-
-                HStack(spacing: 5) {
-                    if isModeActive {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: .controlAccentColor))
-                    }
-
-                    if isFastOnRow {
-                        Text(OrbitL10n.tr("composer.slashStateOn", defaultValue: "On"))
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: .controlAccentColor))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                Color(nsColor: .controlAccentColor).opacity(0.16),
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule().strokeBorder(
-                                    Color(nsColor: .controlAccentColor).opacity(0.35),
-                                    lineWidth: 0.5
-                                )
-                            )
-                    }
-
-                    if let badge = item.badge, !badge.isEmpty {
-                        Text(badge)
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(badgeForegroundColor(badge))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? Color(nsColor: .systemFill) : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(item.symbolSignature ?? (item.subtitle.isEmpty ? item.title : "\(item.title) — \(item.subtitle)"))
-    }
-
-    @ViewBuilder
-    private var leadingIcon: some View {
-        if item.kind == .codeSymbol {
-            let meta = OrbitSymbolMentionsLogic.symbolKindGlyph(item.symbolKind ?? "symbol")
-            Text(meta.glyph)
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(
-                    isSelected ? Color(nsColor: .controlAccentColor) : Color(nsColor: .secondaryLabelColor)
-                )
-                .frame(width: 18, height: 18)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(
-                            isSelected
-                                ? Color(nsColor: .controlAccentColor).opacity(0.14)
-                                : Color(nsColor: .quaternarySystemFill)
-                        )
-                )
-        } else {
-            Image(systemName: item.iconName)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(iconTintColor)
-                .frame(width: 18, height: 18)
-        }
-    }
-
-    private var iconTintColor: Color {
-        if isSelected || isModeActive || isFastOnRow {
-            return Color(nsColor: .controlAccentColor)
-        }
-        if item.trigger == .slash, let group = item.slashGroup {
-            switch group {
-            case .session:
-                return Color(nsColor: .systemIndigo).opacity(0.85)
-            case .workflows:
-                return Color(nsColor: .systemBlue).opacity(0.85)
-            case .orchestration:
-                return Color(nsColor: .systemPurple).opacity(0.85)
-            case .tools:
-                return Color(nsColor: .systemTeal).opacity(0.85)
-            case .skills:
-                return Color(nsColor: .systemOrange).opacity(0.85)
-            case .commands:
-                return Color(nsColor: .secondaryLabelColor)
-            }
-        }
-        return Color(nsColor: .secondaryLabelColor)
-    }
-
-    private func badgeForegroundColor(_ badge: String) -> Color {
-        if item.kind == .file, let git = item.gitStatus, !git.isEmpty {
-            switch git.uppercased() {
-            case "M": return Color(nsColor: .systemOrange)
-            case "A", "?": return Color(nsColor: .systemGreen)
-            case "D": return Color(nsColor: .systemRed)
-            default: break
-            }
-        }
-        return Color(nsColor: .secondaryLabelColor)
     }
 }

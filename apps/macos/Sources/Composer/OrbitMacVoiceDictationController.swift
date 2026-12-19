@@ -146,10 +146,31 @@ public struct OrbitMacVoiceSpeechResult: Decodable, Equatable, Sendable {
 
 public struct OrbitMacVoiceCapturedAudio: Equatable, Sendable {
     public let pcm16LeData: Data
-    public let wavData: Data
+    private let explicitWavData: Data?
     public let sampleRateHz: UInt32
     public let durationMs: Int64
     public let localTranscript: String
+
+    public var wavData: Data {
+        explicitWavData
+            ?? OrbitMacVoiceDictationController.encodeWav16kMono(
+                pcm16LeData: pcm16LeData,
+                sampleRate: sampleRateHz
+            )
+    }
+
+    public init(
+        pcm16LeData: Data,
+        sampleRateHz: UInt32,
+        durationMs: Int64,
+        localTranscript: String
+    ) {
+        self.pcm16LeData = pcm16LeData
+        self.explicitWavData = nil
+        self.sampleRateHz = sampleRateHz
+        self.durationMs = durationMs
+        self.localTranscript = localTranscript
+    }
 
     public init(
         pcm16LeData: Data,
@@ -159,10 +180,17 @@ public struct OrbitMacVoiceCapturedAudio: Equatable, Sendable {
         localTranscript: String
     ) {
         self.pcm16LeData = pcm16LeData
-        self.wavData = wavData
+        self.explicitWavData = wavData
         self.sampleRateHz = sampleRateHz
         self.durationMs = durationMs
         self.localTranscript = localTranscript
+    }
+
+    public static func == (lhs: OrbitMacVoiceCapturedAudio, rhs: OrbitMacVoiceCapturedAudio) -> Bool {
+        lhs.pcm16LeData == rhs.pcm16LeData
+            && lhs.sampleRateHz == rhs.sampleRateHz
+            && lhs.durationMs == rhs.durationMs
+            && lhs.localTranscript == rhs.localTranscript
     }
 }
 
@@ -276,34 +304,41 @@ private final class OrbitMacVoiceAudioCaptureBuffer: @unchecked Sendable {
 // MARK: - Playback Delegate Proxy (`AVSpeechSynthesizerDelegate` + `AVAudioPlayerDelegate`)
 
 private final class OrbitMacVoicePlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate, @unchecked Sendable {
-    private let onFinishedLock = OSAllocatedUnfairLock<(@MainActor () -> Void)?>(initialState: nil)
+    struct Callbacks: Sendable {
+        var onSynthesizerEnded: (@Sendable (AVSpeechSynthesizer, AVSpeechUtterance) -> Void)?
+        var onAudioPlayerEnded: (@Sendable (AVAudioPlayer) -> Void)?
+    }
 
-    func setOnFinished(_ callback: (@MainActor () -> Void)?) {
-        onFinishedLock.withLock { $0 = callback }
+    private let callbacksLock = OSAllocatedUnfairLock<Callbacks>(initialState: Callbacks())
+
+    func setCallbacks(
+        onSynthesizerEnded: (@Sendable (AVSpeechSynthesizer, AVSpeechUtterance) -> Void)?,
+        onAudioPlayerEnded: (@Sendable (AVAudioPlayer) -> Void)?
+    ) {
+        callbacksLock.withLock { state in
+            state.onSynthesizerEnded = onSynthesizerEnded
+            state.onAudioPlayerEnded = onAudioPlayerEnded
+        }
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        notifyFinished()
+        let handler = callbacksLock.withLock { $0.onSynthesizerEnded }
+        handler?(synthesizer, utterance)
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        notifyFinished()
+        let handler = callbacksLock.withLock { $0.onSynthesizerEnded }
+        handler?(synthesizer, utterance)
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        notifyFinished()
+        let handler = callbacksLock.withLock { $0.onAudioPlayerEnded }
+        handler?(player)
     }
 
     func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
-        notifyFinished()
-    }
-
-    private func notifyFinished() {
-        let callback = onFinishedLock.withLock { $0 }
-        guard let callback else { return }
-        Task { @MainActor in
-            callback()
-        }
+        let handler = callbacksLock.withLock { $0.onAudioPlayerEnded }
+        handler?(player)
     }
 }
 
@@ -316,16 +351,52 @@ private final class OrbitMacVoiceResourcesBox: @unchecked Sendable {
         var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
         var recognitionTask: SFSpeechRecognitionTask?
         var elapsedTimerTask: Task<Void, Never>?
+        var activePlaybackGeneration: UInt64 = 0
+        var activeUtterance: AVSpeechUtterance?
+        var utteranceGeneration: UInt64 = 0
         var audioPlayer: AVAudioPlayer?
+        var playerGeneration: UInt64 = 0
         let speechSynthesizer = AVSpeechSynthesizer()
         let playbackDelegate = OrbitMacVoicePlaybackDelegate()
     }
 
     private let lock = OSAllocatedUnfairLock<Storage>(initialState: Storage())
 
-    func configurePlayback(onFinished: @escaping @MainActor () -> Void) {
+    func configurePlayback(onGenerationFinished: @escaping @MainActor @Sendable (UInt64) -> Void) {
         lock.withLock { state in
-            state.playbackDelegate.setOnFinished(onFinished)
+            state.playbackDelegate.setCallbacks(
+                onSynthesizerEnded: { [weak self] synthesizer, utterance in
+                    guard let self else { return }
+                    let matchedGen: UInt64? = self.lock.withLock { inner in
+                        guard synthesizer === inner.speechSynthesizer,
+                              inner.activeUtterance === utterance,
+                              inner.utteranceGeneration == inner.activePlaybackGeneration else {
+                            return nil
+                        }
+                        inner.activeUtterance = nil
+                        return inner.utteranceGeneration
+                    }
+                    guard let matchedGen else { return }
+                    Task { @MainActor in
+                        onGenerationFinished(matchedGen)
+                    }
+                },
+                onAudioPlayerEnded: { [weak self] player in
+                    guard let self else { return }
+                    let matchedGen: UInt64? = self.lock.withLock { inner in
+                        guard inner.audioPlayer === player,
+                              inner.playerGeneration == inner.activePlaybackGeneration else {
+                            return nil
+                        }
+                        inner.audioPlayer = nil
+                        return inner.playerGeneration
+                    }
+                    guard let matchedGen else { return }
+                    Task { @MainActor in
+                        onGenerationFinished(matchedGen)
+                    }
+                }
+            )
             state.speechSynthesizer.delegate = state.playbackDelegate
         }
     }
@@ -335,16 +406,28 @@ private final class OrbitMacVoiceResourcesBox: @unchecked Sendable {
         request: SFSpeechAudioBufferRecognitionRequest?,
         task: SFSpeechRecognitionTask?
     ) {
-        lock.withLock { state in
+        let previous: (request: SFSpeechAudioBufferRecognitionRequest?, task: SFSpeechRecognitionTask?) = lock.withLock { state in
+            let oldReq = state.recognitionRequest
+            let oldTask = state.recognitionTask
             state.speechRecognizer = recognizer
             state.recognitionRequest = request
             state.recognitionTask = task
+            return (oldReq !== request ? oldReq : nil, oldTask !== task ? oldTask : nil)
         }
+        previous.request?.endAudio()
+        previous.task?.cancel()
     }
 
     func setAudioEngine(_ engine: AVAudioEngine?) {
-        lock.withLock { state in
+        let previousEngine: AVAudioEngine? = lock.withLock { state in
+            let old = state.audioEngine
             state.audioEngine = engine
+            return (old !== engine) ? old : nil
+        }
+        if let previousEngine {
+            previousEngine.inputNode.removeTap(onBus: 0)
+            previousEngine.stop()
+            previousEngine.reset()
         }
     }
 
@@ -357,28 +440,41 @@ private final class OrbitMacVoiceResourcesBox: @unchecked Sendable {
         previous?.cancel()
     }
 
-    func clearAudioPlayerAndCheckSpeaking() -> Bool {
-        lock.withLock { state in
+    func speakUtterance(_ utterance: AVSpeechUtterance, generation: UInt64) {
+        let extracted: (oldPlayer: AVAudioPlayer?, synth: AVSpeechSynthesizer) = lock.withLock { state in
+            let oldPlayer = state.audioPlayer
             state.audioPlayer = nil
-            return state.speechSynthesizer.isSpeaking
+            state.playerGeneration = 0
+            state.activePlaybackGeneration = generation
+            state.activeUtterance = utterance
+            state.utteranceGeneration = generation
+            return (oldPlayer, state.speechSynthesizer)
         }
+        if let oldPlayer = extracted.oldPlayer {
+            oldPlayer.delegate = nil
+            oldPlayer.stop()
+        }
+        extracted.synth.speak(utterance)
     }
 
-    func speakUtterance(_ utterance: AVSpeechUtterance) {
-        let synth = lock.withLock { state in
-            state.speechSynthesizer
-        }
-        synth.speak(utterance)
-    }
-
-    func startAudioPlayer(_ player: AVAudioPlayer) -> Bool {
+    func startAudioPlayer(_ player: AVAudioPlayer, generation: UInt64) -> Bool {
         let delegate = lock.withLock { state in
             state.playbackDelegate
         }
         player.delegate = delegate
         player.prepareToPlay()
-        lock.withLock { state in
+        let oldPlayer: AVAudioPlayer? = lock.withLock { state in
+            let prev = (state.audioPlayer !== player) ? state.audioPlayer : nil
+            state.activePlaybackGeneration = generation
+            state.activeUtterance = nil
+            state.utteranceGeneration = 0
             state.audioPlayer = player
+            state.playerGeneration = generation
+            return prev
+        }
+        if let oldPlayer {
+            oldPlayer.delegate = nil
+            oldPlayer.stop()
         }
         if player.play() {
             return true
@@ -386,6 +482,7 @@ private final class OrbitMacVoiceResourcesBox: @unchecked Sendable {
         lock.withLock { state in
             if state.audioPlayer === player {
                 state.audioPlayer = nil
+                state.playerGeneration = 0
             }
         }
         player.delegate = nil
@@ -423,15 +520,19 @@ private final class OrbitMacVoiceResourcesBox: @unchecked Sendable {
         extracted.task?.cancel()
     }
 
-    func stopPlayback() {
+    func stopPlayback(generation: UInt64) {
         let extracted: (player: AVAudioPlayer?, synth: AVSpeechSynthesizer) = lock.withLock { state in
+            state.activePlaybackGeneration = generation
+            state.activeUtterance = nil
+            state.utteranceGeneration = 0
             let player = state.audioPlayer
             state.audioPlayer = nil
+            state.playerGeneration = 0
             return (player, state.speechSynthesizer)
         }
         if let player = extracted.player {
-            player.stop()
             player.delegate = nil
+            player.stop()
         }
         if extracted.synth.isSpeaking {
             extracted.synth.stopSpeaking(at: .immediate)
@@ -462,8 +563,12 @@ private final class OrbitMacVoiceResourcesBox: @unchecked Sendable {
             state.recognitionRequest = nil
             state.recognitionTask = nil
             state.speechRecognizer = nil
+            state.activePlaybackGeneration &+= 1
+            state.activeUtterance = nil
+            state.utteranceGeneration = 0
             state.audioPlayer = nil
-            state.playbackDelegate.setOnFinished(nil)
+            state.playerGeneration = 0
+            state.playbackDelegate.setCallbacks(onSynthesizerEnded: nil, onAudioPlayerEnded: nil)
             return tuple
         }
 
@@ -476,8 +581,8 @@ private final class OrbitMacVoiceResourcesBox: @unchecked Sendable {
         extracted.request?.endAudio()
         extracted.task?.cancel()
         if let player = extracted.player {
-            player.stop()
             player.delegate = nil
+            player.stop()
         }
         extracted.synth.delegate = nil
         extracted.synth.stopSpeaking(at: .immediate)
@@ -489,8 +594,35 @@ private final class OrbitMacVoiceResourcesBox: @unchecked Sendable {
 @MainActor
 @Observable
 public final class OrbitMacVoiceDictationController {
-    public static let targetSampleRateHz: UInt32 = 16_000
+    nonisolated public static let targetSampleRateHz: UInt32 = 16_000
 
+    /// Bound `(hostId, agentId, draftKey)` target captured at `startRecording()` so async STT
+    /// responses never inject text, submit prompts, or approve/deny permissions into a different tab.
+    public struct RecordingScope: Equatable, Sendable {
+        public let hostId: String?
+        public let agentId: String?
+        public let draftKey: String
+
+        public init(hostId: String?, agentId: String?, draftKey: String) {
+            self.hostId = hostId
+            self.agentId = agentId
+            self.draftKey = draftKey
+        }
+    }
+
+    public static func currentScope(for store: OrbitMacAppStore) -> RecordingScope {
+        let hostId = store.activeScope?.hostId
+            ?? store.activeComposerHostId
+            ?? store.fleet.selectedHostId
+            ?? store.fleet.hosts.first?.hostId
+        return RecordingScope(
+            hostId: hostId,
+            agentId: store.activeScope?.agentId,
+            draftKey: store.composer.activeDraftKey
+        )
+    }
+
+    public private(set) var isStartingRecording: Bool = false
     public private(set) var isRecording: Bool = false
     public private(set) var isTranscribing: Bool = false
     public private(set) var isSpeaking: Bool = false
@@ -504,21 +636,24 @@ public final class OrbitMacVoiceDictationController {
     public private(set) var preferredVoiceId: String? = nil
 
     @ObservationIgnored
+    public private(set) var capturedRecordingScope: RecordingScope? = nil
+    @ObservationIgnored
+    private var lastTranscribedScope: RecordingScope? = nil
+    @ObservationIgnored
     private var recordingStartedUptime: TimeInterval = 0
     @ObservationIgnored
     private var recordingSessionId: UInt64 = 0
+    @ObservationIgnored
+    private(set) var playbackGeneration: UInt64 = 0
     @ObservationIgnored
     private let captureBuffer = OrbitMacVoiceAudioCaptureBuffer()
     @ObservationIgnored
     private let resources = OrbitMacVoiceResourcesBox()
 
     public init() {
-        resources.configurePlayback { [weak self] in
-            guard let self else { return }
-            let stillSpeaking = self.resources.clearAudioPlayerAndCheckSpeaking()
-            if !stillSpeaking {
-                self.isSpeaking = false
-            }
+        resources.configurePlayback { [weak self] finishedGeneration in
+            guard let self, self.playbackGeneration == finishedGeneration else { return }
+            self.isSpeaking = false
         }
     }
 
@@ -530,7 +665,7 @@ public final class OrbitMacVoiceDictationController {
 
     public func refreshHostVoiceConfig(store: OrbitMacAppStore) async {
         guard let desktop = store.session?.desktop,
-              let hostId = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId else {
+              let hostId = store.activeComposerHostId ?? store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId else {
             isVoiceEnabledForHost = false
             return
         }
@@ -538,7 +673,8 @@ public final class OrbitMacVoiceDictationController {
             let json = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
                 try desktop.getVoiceConfigJson(hostId: hostId)
             }
-            guard let data = json.data(using: .utf8) else { return }
+            let currentHost = store.activeComposerHostId ?? store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId
+            guard currentHost == hostId, let data = json.data(using: .utf8) else { return }
             let decoded = try JSONDecoder().decode(OrbitMacVoiceConfigSnapshot.self, from: data)
             isVoiceEnabledForHost = decoded.config.enabled
             preferredLanguage = decoded.config.language
@@ -546,7 +682,10 @@ public final class OrbitMacVoiceDictationController {
         } catch {
             // Host may be offline or on an older daemon without voice RPCs; keep native macOS
             // on-device dictation usable without noisy boot toasts.
-            isVoiceEnabledForHost = false
+            let currentHost = store.activeComposerHostId ?? store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId
+            if currentHost == hostId {
+                isVoiceEnabledForHost = false
+            }
         }
     }
 
@@ -554,43 +693,80 @@ public final class OrbitMacVoiceDictationController {
 
     @discardableResult
     public func startRecording(
+        store: OrbitMacAppStore? = nil,
+        scope: RecordingScope? = nil,
         language: String? = nil,
         onError: ((String) -> Void)? = nil
     ) async -> Bool {
         if isRecording {
             return true
         }
+        // Synchronously claim `isStartingRecording` BEFORE the first `await` so rapid double-clicks
+        // can never race past TCC awaits and install a duplicate unstopped `AVAudioEngine` mic tap.
+        guard !isStartingRecording else {
+            return false
+        }
+        let boundScope = scope ?? store.map(Self.currentScope(for:))
+        isStartingRecording = true
+        recordingSessionId &+= 1
+        let sessionId = recordingSessionId
+        capturedRecordingScope = boundScope
+        lastTranscribedScope = nil
+
         stopSpeaking()
         lastError = nil
+
+        func abortStartAttempt(message: String? = nil) -> Bool {
+            if self.recordingSessionId == sessionId {
+                self.isStartingRecording = false
+                self.capturedRecordingScope = nil
+            }
+            if let message {
+                self.reportError(message, onError: onError)
+            }
+            return false
+        }
 
         // Guard Info.plist TCC usage descriptions before invoking AVCaptureDevice/AVAudioEngine so
         // an incomplete bundle never triggers a macOS TCC SIGABRT crash.
         guard Self.hasInfoPlistString("NSMicrophoneUsageDescription") else {
-            let msg = OrbitL10n.tr(
-                "Microphone access requires NSMicrophoneUsageDescription in Orbit's Info.plist."
+            return abortStartAttempt(
+                message: OrbitL10n.tr(
+                    "Microphone access requires NSMicrophoneUsageDescription in Orbit's Info.plist."
+                )
             )
-            reportError(msg, onError: onError)
-            return false
         }
 
         let micGranted = await requestMicrophonePermission()
-        guard micGranted else {
-            let msg = OrbitL10n.tr(
-                "Microphone permission denied. Enable Microphone access for Orbit in System Settings → Privacy & Security."
-            )
-            reportError(msg, onError: onError)
+        guard isStartingRecording, recordingSessionId == sessionId else {
             return false
+        }
+        if let store, let boundScope, !matchesActiveScope(boundScope, in: store) {
+            return abortStartAttempt()
+        }
+        guard micGranted else {
+            return abortStartAttempt(
+                message: OrbitL10n.tr(
+                    "Microphone permission denied. Enable Microphone access for Orbit in System Settings → Privacy & Security."
+                )
+            )
         }
 
         var speechAuthorized = false
         if Self.hasInfoPlistString("NSSpeechRecognitionUsageDescription") {
             speechAuthorized = await requestSpeechPermission()
-            if !speechAuthorized && !isVoiceEnabledForHost {
-                let msg = OrbitL10n.tr(
-                    "Speech Recognition permission denied. Enable Speech Recognition in System Settings → Privacy & Security or enable Host Whisper STT."
-                )
-                reportError(msg, onError: onError)
+            guard isStartingRecording, recordingSessionId == sessionId else {
                 return false
+            }
+            if let store, let boundScope, !matchesActiveScope(boundScope, in: store) {
+                return abortStartAttempt()
+            }
+            if !speechAuthorized && !isVoiceEnabledForHost {
+                return abortStartAttempt(
+                    message: OrbitL10n.tr(
+                        "Speech Recognition permission denied. Enable Speech Recognition in System Settings → Privacy & Security or enable Host Whisper STT."
+                    )
+                )
             }
         }
 
@@ -598,13 +774,11 @@ public final class OrbitMacVoiceDictationController {
         let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            let msg = OrbitL10n.tr("No active microphone input device detected.")
-            reportError(msg, onError: onError)
-            return false
+            return abortStartAttempt(
+                message: OrbitL10n.tr("No active microphone input device detected.")
+            )
         }
 
-        recordingSessionId &+= 1
-        let sessionId = recordingSessionId
         captureBuffer.reset()
         partialTranscript = ""
         elapsedMs = 0
@@ -658,36 +832,38 @@ public final class OrbitMacVoiceDictationController {
         } catch {
             inputNode.removeTap(onBus: 0)
             resources.teardownCapture()
-            let msg = OrbitL10n.fmt("Unable to start audio capture: %@", error.localizedDescription)
-            reportError(msg, onError: onError)
-            return false
+            return abortStartAttempt(
+                message: OrbitL10n.fmt("Unable to start audio capture: %@", error.localizedDescription)
+            )
         }
 
         resources.setAudioEngine(engine)
         self.recordingStartedUptime = ProcessInfo.processInfo.systemUptime
+        self.isStartingRecording = false
         self.isRecording = true
         startElapsedTimer(for: sessionId)
         return true
     }
 
     /// Cleanly tears down the audio tap, `AVAudioEngine`, timer, and `SFSpeechRecognizer` task
-    /// with zero leaks, returning captured 16kHz mono PCM16LE + WAV buffers and live transcript.
+    /// with zero leaks, returning captured 16kHz mono PCM16LE buffer (with lazy zero-copy WAV view)
+    /// and live transcript.
     @discardableResult
     public func stopRecording() -> OrbitMacVoiceCapturedAudio {
         let finalLocalTranscript = partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         let capturedDurationMs: Int64 = recordingStartedUptime > 0
             ? max(0, Int64((ProcessInfo.processInfo.systemUptime - recordingStartedUptime) * 1000))
             : elapsedMs
+        let preservedScope = capturedRecordingScope
 
         teardownCapturePipeline()
+        lastTranscribedScope = preservedScope
 
         let pcmData = captureBuffer.drainPcm16LeData()
-        let wavData = Self.encodeWav16kMono(pcm16LeData: pcmData, sampleRate: Self.targetSampleRateHz)
         let audioDurationMs = Int64((Double(pcmData.count / 2) / Double(Self.targetSampleRateHz)) * 1000)
 
         return OrbitMacVoiceCapturedAudio(
             pcm16LeData: pcmData,
-            wavData: wavData,
             sampleRateHz: Self.targetSampleRateHz,
             durationMs: max(capturedDurationMs, audioDurationMs),
             localTranscript: finalLocalTranscript
@@ -696,6 +872,7 @@ public final class OrbitMacVoiceDictationController {
 
     public func cancelRecording() {
         teardownCapturePipeline()
+        lastTranscribedScope = nil
         captureBuffer.reset()
         lastError = nil
     }
@@ -706,7 +883,13 @@ public final class OrbitMacVoiceDictationController {
         store: OrbitMacAppStore,
         language: String? = nil
     ) async -> OrbitMacVoiceTranscriptionResult? {
+        let boundScope = capturedRecordingScope ?? Self.currentScope(for: store)
         let captured = stopRecording()
+        lastTranscribedScope = boundScope
+        guard matchesActiveScope(boundScope, in: store) else {
+            return nil
+        }
+
         let effectiveLanguage = language ?? preferredLanguage
         let hasAudio = !captured.pcm16LeData.isEmpty
         let hasLocalTranscript = !captured.localTranscript.isEmpty
@@ -721,8 +904,8 @@ public final class OrbitMacVoiceDictationController {
         isTranscribing = true
         defer { isTranscribing = false }
 
-        let hostId = store.activeScope?.hostId ?? store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId
-        let agentId = store.activeScope?.agentId
+        let hostId = boundScope.hostId
+        let agentId = boundScope.agentId
 
         // Path 1: Host Whisper / SenseVoice / OpenAI-compatible STT RPC strictly when host voice is enabled.
         if isVoiceEnabledForHost,
@@ -742,6 +925,9 @@ public final class OrbitMacVoiceDictationController {
                         agentId: agentId
                     )
                 }
+                guard matchesActiveScope(boundScope, in: store) else {
+                    return nil
+                }
                 if let data = rawJson.data(using: .utf8) {
                     let result = try JSONDecoder().decode(OrbitMacVoiceTranscriptionResult.self, from: data)
                     let trimmedHostText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -750,7 +936,7 @@ public final class OrbitMacVoiceDictationController {
                     }
                     // Host returned `system_client_fallback` with empty text -> parse local transcript on host.
                     if hasLocalTranscript {
-                        return await parseTranscriptWithHostOrLocalFallback(
+                        let parsed = await parseTranscriptWithHostOrLocalFallback(
                             desktop: desktop,
                             hostId: hostId,
                             agentId: agentId,
@@ -758,13 +944,18 @@ public final class OrbitMacVoiceDictationController {
                             language: effectiveLanguage,
                             durationMs: captured.durationMs
                         )
+                        guard matchesActiveScope(boundScope, in: store) else { return nil }
+                        return parsed
                     }
                 }
             } catch {
+                guard matchesActiveScope(boundScope, in: store) else {
+                    return nil
+                }
                 // If host STT failed, seamlessly degrade to on-device SFSpeechRecognizer
                 // transcript when captured; otherwise surface the real host error to the user!
                 if hasLocalTranscript {
-                    return await parseTranscriptWithHostOrLocalFallback(
+                    let parsed = await parseTranscriptWithHostOrLocalFallback(
                         desktop: desktop,
                         hostId: hostId,
                         agentId: agentId,
@@ -772,6 +963,8 @@ public final class OrbitMacVoiceDictationController {
                         language: effectiveLanguage,
                         durationMs: captured.durationMs
                     )
+                    guard matchesActiveScope(boundScope, in: store) else { return nil }
+                    return parsed
                 }
                 let msg = error.localizedDescription
                 lastError = msg
@@ -783,7 +976,7 @@ public final class OrbitMacVoiceDictationController {
         // Path 2: On-device Apple SFSpeechRecognizer transcript (host STT disabled or disconnected).
         if hasLocalTranscript {
             if let desktop = store.session?.desktop, let hostId {
-                return await parseTranscriptWithHostOrLocalFallback(
+                let parsed = await parseTranscriptWithHostOrLocalFallback(
                     desktop: desktop,
                     hostId: hostId,
                     agentId: agentId,
@@ -791,7 +984,10 @@ public final class OrbitMacVoiceDictationController {
                     language: effectiveLanguage,
                     durationMs: captured.durationMs
                 )
+                guard matchesActiveScope(boundScope, in: store) else { return nil }
+                return parsed
             }
+            guard matchesActiveScope(boundScope, in: store) else { return nil }
             return OrbitMacVoiceTranscriptionResult(
                 text: captured.localTranscript,
                 language: effectiveLanguage,
@@ -802,6 +998,7 @@ public final class OrbitMacVoiceDictationController {
             )
         }
 
+        guard matchesActiveScope(boundScope, in: store) else { return nil }
         let msg = OrbitL10n.tr("No speech detected")
         lastError = msg
         store.showToast(msg, style: .info)
@@ -809,16 +1006,31 @@ public final class OrbitMacVoiceDictationController {
     }
 
     /// Executes a daemon-parsed voice intent or appends transcribed text cleanly into the Composer.
+    /// Verifies that the active `(hostId, agentId, draftKey)` still matches the bound recording scope
+    /// before injecting/submitting text or executing `approvePermission` / `denyPermission`.
     public func executeTranscriptionResult(
         _ result: OrbitMacVoiceTranscriptionResult,
         store: OrbitMacAppStore,
+        expectedScope: RecordingScope? = nil,
         onAppendText: (String) -> Void,
         onSubmitPrompt: (_ steerOverride: Bool?) -> Void
     ) async {
-        let hostId = store.activeScope?.hostId ?? store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId
-        let agentId = store.activeScope?.agentId
+        let boundScope = expectedScope ?? lastTranscribedScope
+        if let boundScope, !matchesActiveScope(boundScope, in: store) {
+            return
+        }
+
+        let hostId = boundScope?.hostId
+            ?? store.activeScope?.hostId
+            ?? store.activeComposerHostId
+            ?? store.fleet.selectedHostId
+            ?? store.fleet.hosts.first?.hostId
+        let agentId = boundScope?.agentId ?? store.activeScope?.agentId
 
         guard let intent = result.parsedIntent else {
+            if let boundScope, !matchesActiveScope(boundScope, in: store) {
+                return
+            }
             let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 store.showToast(OrbitL10n.tr("No speech detected"), style: .info)
@@ -830,12 +1042,15 @@ public final class OrbitMacVoiceDictationController {
 
         switch intent {
         case let .sendPrompt(text):
+            if let boundScope, !matchesActiveScope(boundScope, in: store) {
+                return
+            }
             let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !spoken.isEmpty else {
                 store.showToast(OrbitL10n.tr("No speech detected"), style: .info)
                 return
             }
-            let currentBlank = store.composer.text.allSatisfy(\.isWhitespace)
+            let currentBlank = !store.composer.hasNonWhitespaceText
             let explicitSend = currentBlank
                 && spoken.lowercased() != result.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             onAppendText(spoken)
@@ -844,6 +1059,9 @@ public final class OrbitMacVoiceDictationController {
             }
 
         case let .switchAgent(query):
+            if let boundScope, !matchesActiveScope(boundScope, in: store) {
+                return
+            }
             if let modeAlias = Self.resolveVoiceModeAlias(query) {
                 if modeAlias == .fullAccess {
                     store.showToast(
@@ -875,6 +1093,9 @@ public final class OrbitMacVoiceDictationController {
             }
 
         case .readLastReply:
+            if let boundScope, !matchesActiveScope(boundScope, in: store) {
+                return
+            }
             guard let replyText = Self.extractLastAssistantReply(from: store.activeStageStore?.turns ?? []),
                   !replyText.isEmpty else {
                 store.showToast(OrbitL10n.tr("No assistant reply to read"), style: .info)
@@ -896,6 +1117,9 @@ public final class OrbitMacVoiceDictationController {
             }
 
         case let .approvePermission(requestId, confirmed):
+            if let boundScope, !matchesActiveScope(boundScope, in: store) {
+                return
+            }
             let trimmedRequestId = requestId.trimmingCharacters(in: .whitespacesAndNewlines)
             let safety = result.approvalSafety ?? "requires_visual_confirmation"
             guard !trimmedRequestId.isEmpty,
@@ -940,15 +1164,19 @@ public final class OrbitMacVoiceDictationController {
             }
 
         case let .denyPermission(requestId):
+            if let boundScope, !matchesActiveScope(boundScope, in: store) {
+                return
+            }
             let trimmedRequestId = requestId.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedRequestId.isEmpty, let agentId else { return }
-            let scopedStageStore: OrbitStageStore? = {
-                if let hostId {
-                    return store.stagePool.existingStore(for: OrbitSessionScopeKey(hostId: hostId, agentId: agentId))
-                        ?? store.activeStageStore
-                }
-                return store.activeStageStore
-            }()
+            guard !trimmedRequestId.isEmpty,
+                  let hostId,
+                  let agentId,
+                  store.activeScope == OrbitSessionScopeKey(hostId: hostId, agentId: agentId) else {
+                return
+            }
+            let scopedStageStore = store.stagePool.existingStore(
+                for: OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+            )
             let pendingAllowedDecisions: [String] = {
                 guard let pending = scopedStageStore?.pendingPermissions else { return [] }
                 for item in pending {
@@ -959,11 +1187,22 @@ public final class OrbitMacVoiceDictationController {
                 }
                 return []
             }()
+            guard !pendingAllowedDecisions.isEmpty || (scopedStageStore?.pendingPermissions.contains {
+                if case let .permissionRequest(_, reqId, _, _, _, _, _, _, _, _, _) = $0 {
+                    return reqId == trimmedRequestId
+                }
+                return false
+            } == true) else {
+                return
+            }
             let denyToken = OrbitMacAppStore.resolveWireDenyDecision(from: pendingAllowedDecisions) ?? "deny"
             store.resolvePermission(requestId: trimmedRequestId, decision: denyToken)
             store.showToast(OrbitL10n.tr("Permission denied by voice"), style: .info)
 
         case .cancel:
+            if let boundScope, !matchesActiveScope(boundScope, in: store) {
+                return
+            }
             if store.activeAgentBusy {
                 store.stopActiveAgent()
                 store.showToast(OrbitL10n.tr("Stopped active agent"), style: .info)
@@ -979,14 +1218,9 @@ public final class OrbitMacVoiceDictationController {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         stopSpeaking()
-
-        let bounded = String(trimmed.prefix(2_500))
-        let utterance = AVSpeechUtterance(string: bounded)
-        let localeId = Self.resolveSpeechLocale(language: language ?? preferredLanguage).identifier
-        utterance.voice = AVSpeechSynthesisVoice(language: localeId)
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-        isSpeaking = true
-        resources.speakUtterance(utterance)
+        playbackGeneration &+= 1
+        let gen = playbackGeneration
+        startNativeSpeech(trimmed, language: language, generation: gen)
     }
 
     public func speakWithHostFallback(
@@ -998,13 +1232,18 @@ public final class OrbitMacVoiceDictationController {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         stopSpeaking()
+        playbackGeneration &+= 1
+        let gen = playbackGeneration
 
         let effectiveLanguage = language ?? preferredLanguage
         let effectiveVoiceId = voiceId ?? preferredVoiceId
         let boundedText = String(trimmed.prefix(2_500))
 
         if let desktop = store.session?.desktop,
-           let hostId = store.activeScope?.hostId ?? store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId {
+           let hostId = store.activeScope?.hostId
+               ?? store.activeComposerHostId
+               ?? store.fleet.selectedHostId
+               ?? store.fleet.hosts.first?.hostId {
             do {
                 let wavBytes: Data? = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     let rawJson = try desktop.synthesizeVoiceSpeechJson(
@@ -1017,30 +1256,46 @@ public final class OrbitMacVoiceDictationController {
                     let speech = try JSONDecoder().decode(OrbitMacVoiceSpeechResult.self, from: data)
                     return Data(base64Encoded: speech.audioWavBase64)
                 }
+                guard self.playbackGeneration == gen, !Task.isCancelled else { return }
                 if let wavBytes, !wavBytes.isEmpty {
                     let player = try AVAudioPlayer(data: wavBytes)
                     self.isSpeaking = true
-                    if resources.startAudioPlayer(player) {
+                    if resources.startAudioPlayer(player, generation: gen) {
                         return
                     }
-                    self.isSpeaking = false
+                    if self.playbackGeneration == gen {
+                        self.isSpeaking = false
+                    }
                 }
             } catch {
+                guard self.playbackGeneration == gen, !Task.isCancelled else { return }
                 let desc = error.localizedDescription.lowercased()
                 if desc.contains("voice_tts_disabled") {
                     store.showToast(OrbitL10n.tr("Voice TTS is disabled on this host"), style: .info)
                     return
                 }
-                // Fall back to native macOS AVSpeechSynthesizer cleanly.
+                // Fall back to native macOS AVSpeechSynthesizer cleanly within the same generation.
             }
         }
 
-        speak(trimmed, language: language)
+        guard self.playbackGeneration == gen, !Task.isCancelled else { return }
+        startNativeSpeech(trimmed, language: language, generation: gen)
     }
 
     public func stopSpeaking() {
-        resources.stopPlayback()
+        playbackGeneration &+= 1
+        resources.stopPlayback(generation: playbackGeneration)
         isSpeaking = false
+    }
+
+    private func startNativeSpeech(_ trimmedText: String, language: String?, generation: UInt64) {
+        let bounded = String(trimmedText.prefix(2_500))
+        let utterance = AVSpeechUtterance(string: bounded)
+        let localeId = Self.resolveSpeechLocale(language: language ?? preferredLanguage).identifier
+        utterance.voice = AVSpeechSynthesisVoice(language: localeId)
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        isSpeaking = true
+        resources.speakUtterance(utterance, generation: generation)
     }
 
     // MARK: - Formatting & Static Helpers
@@ -1053,7 +1308,7 @@ public final class OrbitMacVoiceDictationController {
     }
 
     /// Encodes raw 16kHz mono signed 16-bit little-endian PCM bytes into a standard 44-byte RIFF/WAVE container.
-    public static func encodeWav16kMono(pcm16LeData: Data, sampleRate: UInt32 = targetSampleRateHz) -> Data {
+    nonisolated public static func encodeWav16kMono(pcm16LeData: Data, sampleRate: UInt32 = targetSampleRateHz) -> Data {
         let numChannels: UInt16 = 1
         let bitsPerSample: UInt16 = 16
         let byteRate = sampleRate * UInt32(numChannels) * UInt32(bitsPerSample / 8)
@@ -1081,11 +1336,20 @@ public final class OrbitMacVoiceDictationController {
 
     // MARK: - Private Helpers
 
+    private func matchesActiveScope(_ expected: RecordingScope, in store: OrbitMacAppStore) -> Bool {
+        let live = Self.currentScope(for: store)
+        return live.draftKey == expected.draftKey
+            && live.hostId == expected.hostId
+            && live.agentId == expected.agentId
+    }
+
     private func teardownCapturePipeline() {
         recordingSessionId &+= 1
         resources.teardownCapture()
 
+        capturedRecordingScope = nil
         recordingStartedUptime = 0
+        isStartingRecording = false
         isRecording = false
         audioLevel = 0
         elapsedMs = 0
@@ -1096,13 +1360,17 @@ public final class OrbitMacVoiceDictationController {
         let timerTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(nanoseconds: 100_000_000)
+                    try await Task.sleep(nanoseconds: 250_000_000)
                 } catch {
                     return
                 }
                 guard let self, self.recordingSessionId == sessionId, self.isRecording else { return }
                 let delta = ProcessInfo.processInfo.systemUptime - self.recordingStartedUptime
-                self.elapsedMs = max(0, Int64(delta * 1000))
+                let nextMs = max(0, Int64(delta * 1000))
+                let nextWholeSecond = nextMs / 1_000
+                if nextWholeSecond != (self.elapsedMs / 1_000) {
+                    self.elapsedMs = nextWholeSecond * 1_000
+                }
             }
         }
         resources.replaceElapsedTimerTask(timerTask)
@@ -1253,12 +1521,12 @@ public final class OrbitMacVoiceDictationController {
         return nil
     }
 
-    private static func appendUInt16LE(_ value: UInt16, to data: inout Data) {
+    nonisolated private static func appendUInt16LE(_ value: UInt16, to data: inout Data) {
         data.append(UInt8(value & 0x00FF))
         data.append(UInt8((value >> 8) & 0x00FF))
     }
 
-    private static func appendUInt32LE(_ value: UInt32, to data: inout Data) {
+    nonisolated private static func appendUInt32LE(_ value: UInt32, to data: inout Data) {
         data.append(UInt8(value & 0x0000_00FF))
         data.append(UInt8((value >> 8) & 0x0000_00FF))
         data.append(UInt8((value >> 16) & 0x0000_00FF))

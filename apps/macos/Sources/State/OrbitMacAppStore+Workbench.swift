@@ -6,13 +6,26 @@ import os
 
 public struct OrbitSideQuestionMessage: Identifiable, Equatable, Sendable {
     public let id: String
+    public let entryId: String?
     public let isUser: Bool
     public var text: String
+    public var steps: [OrbitSideQuestionTraceStep]
+    public var writeBlockedReason: String?
 
-    public init(id: String = UUID().uuidString, isUser: Bool, text: String) {
+    public init(
+        id: String = UUID().uuidString,
+        isUser: Bool,
+        text: String,
+        entryId: String? = nil,
+        steps: [OrbitSideQuestionTraceStep] = [],
+        writeBlockedReason: String? = nil
+    ) {
         self.id = id
+        self.entryId = entryId
         self.isUser = isUser
         self.text = text
+        self.steps = steps
+        self.writeBlockedReason = writeBlockedReason
     }
 }
 
@@ -40,47 +53,6 @@ public enum OrbitWorkbenchFileError: Error, LocalizedError, Equatable, Sendable 
         case let .operationFailed(message):
             return message
         }
-    }
-}
-
-public struct OrbitPatrolRunMetadata: Equatable, Hashable, Sendable {
-    public let filesReviewed: Int
-    public let candidatesFound: Int
-    public let droppedFalsePositives: Int
-
-    public init(filesReviewed: Int, candidatesFound: Int, droppedFalsePositives: Int) {
-        self.filesReviewed = filesReviewed
-        self.candidatesFound = candidatesFound
-        self.droppedFalsePositives = droppedFalsePositives
-    }
-}
-
-public struct OrbitSideQuestionThreadMeta: Equatable, Hashable, Sendable {
-    public let strategy: String
-    public let syncedParentSeq: UInt64
-    public let parentLatestSeq: UInt64
-    public let warm: Bool
-    public let effectiveProvider: String?
-    public let effectiveModel: String?
-
-    public var behindEvents: UInt64 {
-        parentLatestSeq > syncedParentSeq ? (parentLatestSeq - syncedParentSeq) : 0
-    }
-
-    public init(
-        strategy: String = "context_snapshot",
-        syncedParentSeq: UInt64 = 0,
-        parentLatestSeq: UInt64 = 0,
-        warm: Bool = false,
-        effectiveProvider: String? = nil,
-        effectiveModel: String? = nil
-    ) {
-        self.strategy = strategy
-        self.syncedParentSeq = syncedParentSeq
-        self.parentLatestSeq = parentLatestSeq
-        self.warm = warm
-        self.effectiveProvider = effectiveProvider
-        self.effectiveModel = effectiveModel
     }
 }
 
@@ -292,172 +264,6 @@ public enum OrbitFimProtocol {
     }
 }
 
-public struct OrbitReviewScopeViewState: Equatable, Sendable {
-    public var reviewScopeRaw: String = "workingTree"
-    public var showStaged: Bool = false
-    public var wrapLines: Bool = false
-    public var showAllFiles: Bool = false
-    public var fileFilterQuery: String = ""
-    public var selectedFilePath: String? = nil
-    public var collapsedFilePaths: Set<String> = []
-    public var commitDrawerExpanded: Bool = false
-    public var commitMessageDraft: String = ""
-    public var amendCommit: Bool = false
-
-    public init() {}
-}
-
-public struct OrbitSideQuestionAttachmentDraft: Identifiable, Equatable, Hashable, Sendable {
-    public let id: String
-    public let displayName: String
-    public let path: String?
-    public let mimeType: String?
-    public let isWorkspaceFile: Bool
-
-    public init(
-        id: String = UUID().uuidString,
-        displayName: String,
-        path: String? = nil,
-        mimeType: String? = nil,
-        isWorkspaceFile: Bool = false
-    ) {
-        self.id = id
-        self.displayName = displayName
-        self.path = path
-        self.mimeType = mimeType
-        self.isWorkspaceFile = isWorkspaceFile
-    }
-}
-
-public struct OrbitSideQuestionModelOverride: Equatable, Hashable, Sendable {
-    public var provider: String?
-    public var model: String?
-
-    public init(provider: String? = nil, model: String? = nil) {
-        self.provider = provider
-        self.model = model
-    }
-
-    public var isInherit: Bool {
-        (provider?.isEmpty ?? true) && (model?.isEmpty ?? true)
-    }
-}
-
-// MARK: - Per-Store Isolated Workbench Observable State
-
-@MainActor
-@Observable
-public final class OrbitMacWorkbenchState {
-    public static let maxCachedScopeEntries = 64
-
-    public var activeGitRebaseStatus: GitRebaseStatus?
-    public var activeGitPrStatus: GitPrStatus?
-    public var isGitPrStatusLoading: Bool = false
-    public var activeGitBranches: [OrbitGitBranchRecord] = []
-    public var patrolMetadataByWorkspaceKey: [String: OrbitPatrolRunMetadata] = [:]
-    public var isPatrolRunningByWorkspaceKey: [String: Bool] = [:]
-    public var commitHistoryByWorkspaceKey: [String: [String]] = [:]
-    public var reviewCommentsByScopeKey: [String: [OrbitReviewCommentDraft]] = [:]
-    public var viewedDiffPathsByScopeKey: [String: Set<String>] = [:]
-    public var reviewViewStateByScopeKey: [String: OrbitReviewScopeViewState] = [:]
-    public var expandedDirsByWorkspaceKey: [String: Set<String>] = [:]
-    public var artifactDetailByCacheKey: [String: FfiArtifactDetail] = [:]
-    public var sideQuestionMetaByThreadKey: [String: OrbitSideQuestionThreadMeta] = [:]
-    public var pendingSideQuestionContextByThreadKey: [String: String] = [:]
-    public var sideQuestionPendingQuotesByThreadKey: [String: [String]] = [:]
-    public var sideQuestionPendingAttachmentsByThreadKey: [String: [OrbitSideQuestionAttachmentDraft]] = [:]
-    public var sideQuestionModelOverrideByThreadKey: [String: OrbitSideQuestionModelOverride] = [:]
-    public var activePreviewTunnelsByKey: [String: String] = [:]
-    public var gitUnstagedCountByWorkspaceKey: [String: Int] = [:]
-    public var gitStagedCountByWorkspaceKey: [String: Int] = [:]
-    public var untrackedFileDiffsByKey: [String: FfiDiffFile] = [:]
-    public var isLaunchpadActiveByScopeKey: [String: Bool] = [:]
-    public var lastFimLatencyMs: Int?
-    public var lastFimSource: String?
-    public var inspectorFindFocusNonce: UInt64 = 0
-    public var inspectorCloseActiveTabNonce: UInt64 = 0
-    public var browserReloadNonce: UInt64 = 0
-    public var editorToggleEditNonce: UInt64 = 0
-    public var editorSaveFileNonce: UInt64 = 0
-    public var filesRevealDirectoryPath: String? = nil
-
-    @ObservationIgnored
-    var reviewViewStateOrder: [String] = []
-    @ObservationIgnored
-    var artifactDetailOrder: [String] = []
-    @ObservationIgnored
-    var pendingUntrackedDiffPathsByWorkspaceKey: [String: Set<String>] = [:]
-    @ObservationIgnored
-    var sideQuestionDeltaPendingByThreadKey: [String: [String: String]] = [:]
-    @ObservationIgnored
-    var sideQuestionFlushTaskByThreadKey: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored
-    var sideQuestionFlushTokenByThreadKey: [String: UInt64] = [:]
-    @ObservationIgnored
-    var sideQuestionGenerationByThreadKey: [String: UInt64] = [:]
-
-    public init() {}
-
-    public func storeReviewViewState(_ state: OrbitReviewScopeViewState, forScopeKey scopeKey: String) {
-        reviewViewStateByScopeKey[scopeKey] = state
-        if let idx = reviewViewStateOrder.firstIndex(of: scopeKey) {
-            reviewViewStateOrder.remove(at: idx)
-        }
-        reviewViewStateOrder.append(scopeKey)
-        while reviewViewStateOrder.count > Self.maxCachedScopeEntries {
-            let evicted = reviewViewStateOrder.removeFirst()
-            reviewViewStateByScopeKey.removeValue(forKey: evicted)
-        }
-    }
-
-    public func storeArtifactDetail(_ detail: FfiArtifactDetail, cacheKey: String) {
-        artifactDetailByCacheKey[cacheKey] = detail
-        if let idx = artifactDetailOrder.firstIndex(of: cacheKey) {
-            artifactDetailOrder.remove(at: idx)
-        }
-        artifactDetailOrder.append(cacheKey)
-        while artifactDetailOrder.count > Self.maxCachedScopeEntries {
-            let evicted = artifactDetailOrder.removeFirst()
-            artifactDetailByCacheKey.removeValue(forKey: evicted)
-        }
-    }
-
-    public func cleanupScopeState(scopeKey: String) {
-        isLaunchpadActiveByScopeKey.removeValue(forKey: scopeKey)
-        reviewCommentsByScopeKey.removeValue(forKey: scopeKey)
-        viewedDiffPathsByScopeKey.removeValue(forKey: scopeKey)
-        reviewViewStateByScopeKey.removeValue(forKey: scopeKey)
-        reviewViewStateOrder.removeAll(where: { $0 == scopeKey })
-        let threadPrefix = "\(scopeKey)::"
-        for key in Array(sideQuestionMetaByThreadKey.keys) where key.hasPrefix(threadPrefix) {
-            sideQuestionMetaByThreadKey.removeValue(forKey: key)
-            pendingSideQuestionContextByThreadKey.removeValue(forKey: key)
-            sideQuestionPendingQuotesByThreadKey.removeValue(forKey: key)
-            sideQuestionPendingAttachmentsByThreadKey.removeValue(forKey: key)
-            sideQuestionModelOverrideByThreadKey.removeValue(forKey: key)
-            sideQuestionFlushTaskByThreadKey.removeValue(forKey: key)?.cancel()
-            sideQuestionDeltaPendingByThreadKey.removeValue(forKey: key)
-        }
-    }
-}
-
-@MainActor
-private enum OrbitMacWorkbenchStateRegistry {
-    private static let table = NSMapTable<OrbitMacAppStore, OrbitMacWorkbenchState>(
-        keyOptions: [.weakMemory, .objectPointerPersonality],
-        valueOptions: [.strongMemory]
-    )
-
-    static func state(for store: OrbitMacAppStore) -> OrbitMacWorkbenchState {
-        if let existing = table.object(forKey: store) {
-            return existing
-        }
-        let created = OrbitMacWorkbenchState()
-        table.setObject(created, forKey: store)
-        return created
-    }
-}
-
 // MARK: - Private Wire Decoders
 
 private struct DecodedPatrolEnvelope: Decodable {
@@ -541,25 +347,662 @@ private struct DecodedInlineEditResultMeta: Decodable {
 // MARK: - OrbitMacAppStore Workbench Actions
 
 extension OrbitMacAppStore {
-    public var workbench: OrbitMacWorkbenchState {
-        OrbitMacWorkbenchStateRegistry.state(for: self)
-    }
-
     public var desktopBridge: OrbitDesktopCore? {
         session?.desktop
     }
 
+    public static func validNonHomeCwd(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty, raw != "~" else { return nil }
+        let norm = OrbitMacWorkbenchDomainStore.normalizeCwd(raw)
+        guard !norm.isEmpty, norm != "~" else { return nil }
+        return norm
+    }
+
+    /// Canonical workspace ID resolver across live sessions AND Draft mode:
+    /// 1. Guards `cwd != nil && cwd != "~" && !cwd.isEmpty`.
+    /// 2. Checks the agent's non-empty `workspaceId` on `hostId` first.
+    /// 3. Falls back to matching normalized `cwd` against `fleet.hostDetailsById[hostId]?.workspaces`
+    ///    (`ws.cwd` or `ws.sourceCwd`) and `fleet.sidebar` workspaces.
+    public func resolveWorkspaceId(
+        hostId: String?,
+        agentId: String? = nil,
+        cwd: String?
+    ) -> String? {
+        guard let hid = hostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !hid.isEmpty else {
+            return nil
+        }
+        let cleanAgentId = Self.normalizedSideQuestionWireAgentId(agentId)
+        guard let normCwd = Self.validNonHomeCwd(cwd) else {
+            return nil
+        }
+
+        if let aid = cleanAgentId {
+            let scope = OrbitSessionScopeKey(hostId: hid, agentId: aid)
+            if let stageWs = stagePool.existingStoreUntracked(for: scope)?.agentCard?.workspaceId,
+               !stageWs.isEmpty {
+                return stageWs
+            }
+            if let convWs = resolvedConversationWorkspaceId(hostId: hid, agentId: aid),
+               !convWs.isEmpty {
+                return convWs
+            }
+        }
+
+        if let workspaces = fleet.hostDetailsById[hid]?.workspaces {
+            let activeWorkspaces = workspaces.filter { $0.archivedAtRfc3339 == nil }
+            if let exactCwd = activeWorkspaces.first(where: {
+                !$0.workspaceId.isEmpty && OrbitMacWorkbenchDomainStore.normalizeCwd($0.cwd) == normCwd
+            }) {
+                return exactCwd.workspaceId
+            }
+            if let sourceMatch = activeWorkspaces.first(where: {
+                !$0.workspaceId.isEmpty
+                    && $0.sourceCwd.map({ OrbitMacWorkbenchDomainStore.normalizeCwd($0) == normCwd }) == true
+            }) {
+                return sourceMatch.workspaceId
+            }
+        }
+
+        if let sidebar = fleet.sidebar {
+            for project in sidebar.projects where project.hostId == hid {
+                if let matched = project.workspaces.first(where: {
+                    !$0.workspaceId.isEmpty && OrbitMacWorkbenchDomainStore.normalizeCwd($0.cwd) == normCwd
+                }) {
+                    return matched.workspaceId
+                }
+            }
+        }
+        return nil
+    }
+
     public var activeWorkspaceId: String? {
-        activeAgent?.workspaceId
+        if let wsId = activeAgent?.workspaceId, !wsId.isEmpty {
+            return wsId
+        }
+        if isDraftNewSession,
+           let draftWs = composerParity.draftWorkspaceId,
+           !draftWs.isEmpty {
+            return draftWs
+        }
+        let hostId = activeScope?.hostId ?? activeComposerHostId
+        return resolveWorkspaceId(hostId: hostId, agentId: activeScope?.agentId, cwd: activeCwd)
     }
 
     public func workspaceStorageKey(hostId: String? = nil, cwd: String? = nil) -> String {
         let hid = hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId ?? ""
-        let resolvedCwd = cwd ?? activeCwd
+        let resolvedCwd = OrbitMacWorkbenchDomainStore.normalizeCwd(cwd ?? activeCwd)
         return "\(hid)::\(resolvedCwd)"
     }
 
-    private func resolvedWorkbenchHostId(_ explicitHostId: String? = nil) -> String? {
+    // MARK: - Scoped Reactive Keyed Workbench Queries & Loaders (Split-Safe & Multi-Host)
+
+    public func workspaceFiles(hostId: String?, cwd: String?) -> [String] {
+        guard let hid = resolvedWorkbenchHostId(hostId),
+              let normCwd = Self.validNonHomeCwd(cwd) else {
+            return []
+        }
+        let key = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hid, cwd: normCwd)
+        if let cached = workbench.workspaceFilesByKey[key] {
+            return cached
+        }
+        if hid == (fleet.selectedHostId ?? fleet.hosts.first?.hostId),
+           OrbitPathLogic.areCanonicalPathsEqual(activeCwd, normCwd) {
+            return activeWorkspaceFiles
+        }
+        return []
+    }
+
+    public func workspaceFilesPhase(hostId: String?, cwd: String?) -> OrbitLoadPhase {
+        guard let hid = resolvedWorkbenchHostId(hostId),
+              let normCwd = Self.validNonHomeCwd(cwd) else {
+            return .idle
+        }
+        let key = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hid, cwd: normCwd)
+        return workbench.workspaceFilesPhaseByKey[key] ?? .idle
+    }
+
+    public func requestWorkspaceFiles(hostId: String?, cwd: String?, force: Bool = false) {
+        guard let hid = resolvedWorkbenchHostId(hostId),
+              let normCwd = Self.validNonHomeCwd(cwd) else {
+            return
+        }
+        let key = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hid, cwd: normCwd)
+        if !force,
+           workbench.workspaceFilesPhaseByKey[key] == .loaded,
+           !(workbench.workspaceFilesByKey[key] ?? []).isEmpty {
+            return
+        }
+        if !force && workbench.inFlightWorkspaceFilesKeys.contains(key) {
+            return
+        }
+        Task { @MainActor [weak self] in
+            await self?.refreshWorkspaceFilesScoped(hostId: hid, cwd: normCwd, force: force)
+        }
+    }
+
+    func refreshWorkspaceFilesScoped(hostId: String, cwd: String, force: Bool) async {
+        guard let core = session?.core,
+              let normCwd = Self.validNonHomeCwd(cwd) else {
+            return
+        }
+        let key = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hostId, cwd: normCwd)
+        if !force && workbench.inFlightWorkspaceFilesKeys.contains(key) {
+            return
+        }
+        workbench.inFlightWorkspaceFilesKeys.insert(key)
+        workspaceFilesLoadingKey = key
+        let startGen = sessionGeneration
+        if (workbench.workspaceFilesByKey[key] ?? []).isEmpty {
+            workbench.workspaceFilesPhaseByKey[key] = .loading
+        }
+        defer {
+            workbench.inFlightWorkspaceFilesKeys.remove(key)
+            if workspaceFilesLoadingKey == key {
+                workspaceFilesLoadingKey = nil
+            }
+        }
+
+        let files: [String]? = await OrbitCoreExecutor.shared.runCancellable(lane: .utility) {
+            let cached = core.workspaceFiles(hostId: hostId, cwd: normCwd)
+            if force || cached.isEmpty {
+                core.fetchWorkspaceFiles(hostId: hostId, cwd: normCwd)
+            }
+            return cached
+        }
+        guard let files, !Task.isCancelled, session != nil, sessionGeneration == startGen else { return }
+
+        if workbench.workspaceFilesByKey[key] != files {
+            workbench.workspaceFilesByKey[key] = files
+        }
+        let hostOnline: Bool = {
+            guard let card = fleet.hostDetailsById[hostId]?.host ?? fleet.hosts.first(where: { $0.hostId == hostId }) else {
+                return false
+            }
+            return card.connectionState == .onlineDirect || card.connectionState == .onlineRelay
+        }()
+        if !files.isEmpty || !hostOnline {
+            workbench.workspaceFilesPhaseByKey[key] = .loaded
+        } else {
+            // Settle `.loading -> .loaded` if `GitChanged` does not fire for a genuinely empty directory.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard let self,
+                      self.session != nil,
+                      self.sessionGeneration == startGen,
+                      self.workbench.workspaceFilesPhaseByKey[key] == .loading,
+                      let latestCore = self.session?.core else { return }
+                let rechecked = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                    latestCore.workspaceFiles(hostId: hostId, cwd: normCwd)
+                }
+                guard self.sessionGeneration == startGen else { return }
+                if self.workbench.workspaceFilesByKey[key] != rechecked {
+                    self.workbench.workspaceFilesByKey[key] = rechecked
+                }
+                self.workbench.workspaceFilesPhaseByKey[key] = .loaded
+                self.syncActiveWorkspaceFilesIfMatching(hostId: hostId, normCwd: normCwd, files: rechecked)
+            }
+        }
+        syncActiveWorkspaceFilesIfMatching(hostId: hostId, normCwd: normCwd, files: files)
+    }
+
+    private func syncActiveWorkspaceFilesIfMatching(hostId: String, normCwd: String, files: [String]) {
+        let currentHost = fleet.selectedHostId ?? fleet.hosts.first?.hostId
+        guard currentHost == hostId, OrbitPathLogic.areCanonicalPathsEqual(activeCwd, normCwd) else {
+            return
+        }
+        workspaceFilesLoadedKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hostId, cwd: normCwd)
+        if activeWorkspaceFiles != files {
+            activeWorkspaceFiles = files
+            workspaceFilesVersion &+= 1
+        }
+    }
+
+    public func gitReview(hostId: String?, cwd: String?, staged: Bool = false) -> FfiGitReviewSnapshot? {
+        guard let hid = resolvedWorkbenchHostId(hostId),
+              let normCwd = Self.validNonHomeCwd(cwd) else {
+            return nil
+        }
+        let modeKey = OrbitMacWorkbenchDomainStore.gitReviewModeCacheKey(hostId: hid, cwd: normCwd, staged: staged)
+        if let cached = workbench.gitReviewByModeKey[modeKey] {
+            return cached
+        }
+        if hid == (fleet.selectedHostId ?? fleet.hosts.first?.hostId),
+           OrbitPathLogic.areCanonicalPathsEqual(activeCwd, normCwd),
+           let active = activeGitReview,
+           active.staged == staged {
+            return active
+        }
+        return nil
+    }
+
+    public func gitReviewPhase(hostId: String?, cwd: String?, staged: Bool = false) -> OrbitLoadPhase {
+        guard let hid = resolvedWorkbenchHostId(hostId),
+              let normCwd = Self.validNonHomeCwd(cwd) else {
+            return .idle
+        }
+        let modeKey = OrbitMacWorkbenchDomainStore.gitReviewModeCacheKey(hostId: hid, cwd: normCwd, staged: staged)
+        return workbench.gitReviewPhaseByKey[modeKey] ?? .idle
+    }
+
+    public func requestGitReview(hostId: String?, cwd: String?, staged: Bool = false) {
+        guard let hid = resolvedWorkbenchHostId(hostId),
+              let normCwd = Self.validNonHomeCwd(cwd) else {
+            return
+        }
+        let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hid, cwd: normCwd)
+        workbench.activeGitReviewStagedByWorkspaceKey[wsKey] = staged
+        Task { @MainActor [weak self] in
+            await self?.refreshGitReviewScoped(hostId: hid, cwd: normCwd, staged: staged)
+        }
+    }
+
+    public func workspaceBoard(hostId: String?, workspaceId: String?) -> FfiWorkspaceBoard? {
+        guard let hid = resolvedWorkbenchHostId(hostId),
+              let wsId = workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !wsId.isEmpty else {
+            return nil
+        }
+        let key = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hid, workspaceId: wsId)
+        return workbench.workspaceBoardByKey[key] ?? fleet.hostDetailsById[hid]?.workspaceBoards[wsId]
+    }
+
+    public func workspaceBoardPhase(hostId: String?, workspaceId: String?) -> OrbitLoadPhase {
+        guard let hid = resolvedWorkbenchHostId(hostId),
+              let wsId = workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !wsId.isEmpty else {
+            return .idle
+        }
+        let key = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hid, workspaceId: wsId)
+        if let phase = workbench.workspaceBoardPhaseByKey[key] {
+            return phase
+        }
+        return fleet.hostDetailsById[hid]?.workspaceBoards[wsId] != nil ? .loaded : .idle
+    }
+
+    public func requestWorkspaceBoard(hostId: String?, workspaceId: String?) {
+        guard let hid = resolvedWorkbenchHostId(hostId),
+              let wsId = workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !wsId.isEmpty else {
+            return
+        }
+        let key = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hid, workspaceId: wsId)
+        guard !workbench.inFlightWorkspaceBoardKeys.contains(key) else { return }
+        Task { @MainActor [weak self] in
+            await self?.refreshWorkspaceBoardScoped(hostId: hid, workspaceId: wsId)
+        }
+    }
+
+    public static func filterWorkspacePreferredArtifacts(
+        _ allArtifacts: [FfiArtifactSummary],
+        workspaceId: String?
+    ) -> [FfiArtifactSummary] {
+        guard !allArtifacts.isEmpty else { return [] }
+        if let wsId = workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines), !wsId.isEmpty {
+            let matching = allArtifacts.filter { $0.workspaceId == wsId }
+            if !matching.isEmpty {
+                return matching
+            }
+        }
+        return allArtifacts
+    }
+
+    public func artifacts(hostId: String?, workspaceId: String? = nil) -> [FfiArtifactSummary] {
+        guard let hid = resolvedWorkbenchHostId(hostId) else { return [] }
+        let source = workbench.artifactsByHost[hid] ?? fleet.hostDetailsById[hid]?.artifacts ?? []
+        return Self.filterWorkspacePreferredArtifacts(source, workspaceId: workspaceId)
+    }
+
+    public func requestArtifacts(hostId: String?, workspaceId: String? = nil) {
+        guard let hid = resolvedWorkbenchHostId(hostId) else { return }
+        guard !workbench.inFlightArtifactHosts.contains(hid) else { return }
+        Task { @MainActor [weak self] in
+            await self?.refreshArtifactsScoped(hostId: hid, workspaceId: workspaceId)
+        }
+    }
+
+    public func workspaceScripts(hostId: String?, workspaceId: String?) -> [FfiWorkspaceScriptInfo] {
+        guard let hid = resolvedWorkbenchHostId(hostId),
+              let wsId = workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !wsId.isEmpty else {
+            return []
+        }
+        let key = "\(hid)::\(wsId)"
+        return workbench.workspaceScriptsByKey[key] ?? fleet.hostDetailsById[hid]?.workspaceScripts?[wsId] ?? []
+    }
+
+    public func requestWorkspaceScripts(hostId: String?, workspaceId: String?) {
+        guard let hid = resolvedWorkbenchHostId(hostId),
+              let wsId = workspaceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !wsId.isEmpty else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            await self?.refreshWorkspaceScriptsScoped(hostId: hid, workspaceId: wsId)
+        }
+    }
+
+    // MARK: - Reactive Event Drain Projection Helpers (`GitChanged` & `HostChanged`)
+
+    func drainGitWorkspaceInvalidations(
+        _ gitWorkspaces: [OrbitCoreInvalidationBatch.GitKey: UInt64],
+        core: OrbitMobileCore
+    ) async {
+        struct GitFetchReq: Sendable {
+            let hostId: String
+            let normCwd: String
+            let wsKey: String
+            let includeStaged: Bool
+        }
+        struct GitFetchOut: Sendable {
+            let req: GitFetchReq
+            let files: [String]
+            let unstaged: FfiGitReview
+            let staged: FfiGitReview?
+        }
+
+        var seenKeys = Set<String>()
+        var requests: [GitFetchReq] = []
+        let activeHost = fleet.selectedHostId ?? fleet.hosts.first?.hostId
+        for gitKey in gitWorkspaces.keys {
+            guard !gitKey.hostId.isEmpty,
+                  let normCwd = Self.validNonHomeCwd(gitKey.cwd) else {
+                continue
+            }
+            let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: gitKey.hostId, cwd: normCwd)
+            guard seenKeys.insert(wsKey).inserted else { continue }
+            let stagedModeKey = OrbitMacWorkbenchDomainStore.gitReviewModeCacheKey(
+                hostId: gitKey.hostId,
+                cwd: normCwd,
+                staged: true
+            )
+            let isActiveMatch = (activeHost == gitKey.hostId)
+                && OrbitPathLogic.areCanonicalPathsEqual(activeCwd, normCwd)
+            let userSelectedStaged = workbench.activeGitReviewStagedByWorkspaceKey[wsKey]
+                ?? (isActiveMatch ? (activeGitReview?.staged ?? false) : false)
+            let includeStaged = userSelectedStaged
+                || workbench.gitReviewByModeKey[stagedModeKey] != nil
+                || workbench.gitReviewPhaseByKey[stagedModeKey] == .loading
+            requests.append(
+                GitFetchReq(
+                    hostId: gitKey.hostId,
+                    normCwd: normCwd,
+                    wsKey: wsKey,
+                    includeStaged: includeStaged
+                )
+            )
+        }
+        guard !requests.isEmpty else { return }
+
+        let startGen = sessionGeneration
+        let outputs: [GitFetchOut] = await OrbitCoreExecutor.shared.run(lane: .utility) {
+            requests.map { req in
+                let files = core.workspaceFiles(hostId: req.hostId, cwd: req.normCwd)
+                let unstaged = core.gitReviewForMode(hostId: req.hostId, cwd: req.normCwd, path: nil, staged: false)
+                let staged = req.includeStaged
+                    ? core.gitReviewForMode(hostId: req.hostId, cwd: req.normCwd, path: nil, staged: true)
+                    : nil
+                return GitFetchOut(req: req, files: files, unstaged: unstaged, staged: staged)
+            }
+        }
+        guard !Task.isCancelled, session != nil, sessionGeneration == startGen else { return }
+
+        let currentActiveHost = fleet.selectedHostId ?? fleet.hosts.first?.hostId
+        for out in outputs {
+            let wsKey = out.req.wsKey
+            if workbench.workspaceFilesByKey[wsKey] != out.files {
+                workbench.workspaceFilesByKey[wsKey] = out.files
+            }
+            if workbench.workspaceFilesPhaseByKey[wsKey] != .loaded {
+                workbench.workspaceFilesPhaseByKey[wsKey] = .loaded
+            }
+            syncActiveWorkspaceFilesIfMatching(hostId: out.req.hostId, normCwd: out.req.normCwd, files: out.files)
+
+            let unstagedKey = OrbitMacWorkbenchDomainStore.gitReviewModeCacheKey(
+                hostId: out.req.hostId,
+                cwd: out.req.normCwd,
+                staged: false
+            )
+            if workbench.gitReviewByModeKey[unstagedKey] != out.unstaged {
+                workbench.gitReviewByModeKey[unstagedKey] = out.unstaged
+            }
+            if workbench.gitReviewPhaseByKey[unstagedKey] != .loaded {
+                workbench.gitReviewPhaseByKey[unstagedKey] = .loaded
+            }
+
+            if let stagedReview = out.staged {
+                let stagedKey = OrbitMacWorkbenchDomainStore.gitReviewModeCacheKey(
+                    hostId: out.req.hostId,
+                    cwd: out.req.normCwd,
+                    staged: true
+                )
+                if workbench.gitReviewByModeKey[stagedKey] != stagedReview {
+                    workbench.gitReviewByModeKey[stagedKey] = stagedReview
+                }
+                if workbench.gitReviewPhaseByKey[stagedKey] != .loaded {
+                    workbench.gitReviewPhaseByKey[stagedKey] = .loaded
+                }
+            }
+
+            let stagedCount = out.unstaged.changedFiles.filter(\.staged).count
+            let unstagedCount = out.unstaged.changedFiles.filter { !$0.staged || $0.untracked }.count
+            if workbench.gitStagedCountByWorkspaceKey[wsKey] != stagedCount {
+                workbench.gitStagedCountByWorkspaceKey[wsKey] = stagedCount
+            }
+            if workbench.gitUnstagedCountByWorkspaceKey[wsKey] != unstagedCount {
+                workbench.gitUnstagedCountByWorkspaceKey[wsKey] = unstagedCount
+            }
+            pruneStaleUntrackedDiffs(wsKey: wsKey, review: out.unstaged)
+
+            if currentActiveHost == out.req.hostId,
+               OrbitPathLogic.areCanonicalPathsEqual(activeCwd, out.req.normCwd) {
+                let selectedStaged = workbench.activeGitReviewStagedByWorkspaceKey[wsKey]
+                    ?? activeGitReview?.staged
+                    ?? false
+                let preferred = selectedStaged ? (out.staged ?? out.unstaged) : out.unstaged
+                if activeGitReview != preferred {
+                    activeGitReview = preferred
+                }
+                syncDerivedActiveState()
+                if !selectedStaged {
+                    await refreshPendingUntrackedDiffsIfNeeded(hostId: out.req.hostId, cwd: out.req.normCwd)
+                }
+            }
+        }
+    }
+
+    func syncHostWorkbenchProjections(forHostId hostId: String, core: OrbitMobileCore) async {
+        guard !hostId.isEmpty else { return }
+        let startGen = sessionGeneration
+        let hostDetail = fleet.hostDetailsById[hostId]
+
+        // 1. Keep ACP agents synced from `hostDetail.acpAgents` & initialize profile registry slot if unset.
+        if let detail = hostDetail {
+            if composerParity.acpAgentsByHost[hostId] != detail.acpAgents {
+                composerParity.acpAgentsByHost[hostId] = detail.acpAgents
+            }
+            if composerParity.profilesByHost[hostId] == nil {
+                composerParity.profilesByHost[hostId] = []
+            }
+        }
+
+        // 2. Reconcile `"slot-N"` terminal placeholders on `hostId`.
+        await reconcileTerminalPlaceholders(forHostId: hostId)
+        guard !Task.isCancelled, session != nil, sessionGeneration == startGen else { return }
+
+        // 3. Collect workspace IDs whose boards were loaded/requested or present on `hostDetail`.
+        let hostPrefix = "\(hostId)::"
+        var boardWorkspaceIds = Set<String>()
+        for key in workbench.workspaceBoardByKey.keys where key.hasPrefix(hostPrefix) {
+            boardWorkspaceIds.insert(String(key.dropFirst(hostPrefix.count)))
+        }
+        for key in workbench.workspaceBoardPhaseByKey.keys where key.hasPrefix(hostPrefix) {
+            boardWorkspaceIds.insert(String(key.dropFirst(hostPrefix.count)))
+        }
+        if let detailBoards = hostDetail?.workspaceBoards {
+            for (wsId, snap) in detailBoards where !wsId.isEmpty {
+                let bKey = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hostId, workspaceId: wsId)
+                if workbench.workspaceBoardByKey[bKey] != snap {
+                    workbench.workspaceBoardByKey[bKey] = snap
+                }
+                if workbench.workspaceBoardPhaseByKey[bKey] != .loaded {
+                    workbench.workspaceBoardPhaseByKey[bKey] = .loaded
+                }
+                boardWorkspaceIds.insert(wsId)
+            }
+        }
+        let activeHost = activeScope?.hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId
+        if activeHost == hostId, let activeWs = activeWorkspaceId, !activeWs.isEmpty {
+            boardWorkspaceIds.insert(activeWs)
+        }
+        boardWorkspaceIds.remove("")
+
+        // 4. Sync `workspaceScriptsByKey` from `hostDetail.workspaceScripts`.
+        if let scriptsMap = hostDetail?.workspaceScripts {
+            for (wsId, scripts) in scriptsMap where !wsId.isEmpty {
+                let sKey = "\(hostId)::\(wsId)"
+                if workbench.workspaceScriptsByKey[sKey] != scripts {
+                    workbench.workspaceScriptsByKey[sKey] = scripts
+                }
+            }
+        }
+
+        // 5. Pull boards & host-wide artifacts off `@MainActor`.
+        let boardIdsToRead = Array(boardWorkspaceIds)
+        let fallbackArtifacts = hostDetail?.artifacts ?? []
+        let fetched: (boards: [String: FfiWorkspaceBoardSnapshot], artifacts: [FfiArtifactSummary]) =
+            await OrbitCoreExecutor.shared.run(lane: .utility) {
+                var boardsOut: [String: FfiWorkspaceBoardSnapshot] = [:]
+                for wsId in boardIdsToRead {
+                    if let snap = core.workspaceBoard(hostId: hostId, workspaceId: wsId) {
+                        boardsOut[wsId] = snap
+                    }
+                }
+                let arts = (try? core.listArtifacts(hostId: hostId, workspaceId: nil, agentId: nil)) ?? fallbackArtifacts
+                return (boardsOut, arts)
+            }
+        guard !Task.isCancelled, session != nil, sessionGeneration == startGen else { return }
+
+        for (wsId, snap) in fetched.boards {
+            let bKey = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hostId, workspaceId: wsId)
+            if workbench.workspaceBoardByKey[bKey] != snap {
+                workbench.workspaceBoardByKey[bKey] = snap
+            }
+            if workbench.workspaceBoardPhaseByKey[bKey] != .loaded {
+                workbench.workspaceBoardPhaseByKey[bKey] = .loaded
+            }
+        }
+
+        applyHostArtifactsAndInvalidateStaleDetails(hostId: hostId, allArtifacts: fetched.artifacts)
+        syncActiveWorkbenchSingletonsFromCaches()
+    }
+
+    private func applyHostArtifactsAndInvalidateStaleDetails(
+        hostId: String,
+        allArtifacts: [FfiArtifactSummary]
+    ) {
+        if workbench.artifactsByHost[hostId] != allArtifacts {
+            workbench.artifactsByHost[hostId] = allArtifacts
+        }
+        var staleOpenArtifactIds: [String] = []
+        for art in allArtifacts {
+            let latestKey = "\(hostId)::\(art.artifactId)::latest"
+            if let cachedDetail = workbench.artifactDetailByCacheKey[latestKey],
+               cachedDetail.summary.version != art.version {
+                workbench.removeArtifactDetail(cacheKey: latestKey)
+                if activeArtifactDetail?.summary.artifactId == art.artifactId,
+                   activeArtifactDetail?.summary.version != art.version {
+                    activeArtifactDetail = nil
+                }
+                if sidePanel.isOpen,
+                   (sidePanel.activeTab?.kind == .artifacts || sidePanel.splitSecondaryTab?.kind == .artifacts) {
+                    staleOpenArtifactIds.append(art.artifactId)
+                }
+            }
+        }
+        if !staleOpenArtifactIds.isEmpty {
+            for artId in staleOpenArtifactIds {
+                Task { @MainActor [weak self] in
+                    _ = await self?.loadArtifactDetailForTab(artifactId: artId, version: nil, hostId: hostId)
+                }
+            }
+        }
+    }
+
+    func syncActiveWorkbenchSingletonsFromCaches() {
+        let hostId = activeScope?.hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId
+        guard let hostId, !hostId.isEmpty else { return }
+
+        if let normCwd = Self.validNonHomeCwd(activeCwd) {
+            let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hostId, cwd: normCwd)
+            if let cachedFiles = workbench.workspaceFilesByKey[wsKey] {
+                workspaceFilesLoadedKey = wsKey
+                if activeWorkspaceFiles != cachedFiles {
+                    activeWorkspaceFiles = cachedFiles
+                    workspaceFilesVersion &+= 1
+                }
+            }
+            let preferStaged = workbench.activeGitReviewStagedByWorkspaceKey[wsKey] ?? false
+            let modeKey = OrbitMacWorkbenchDomainStore.gitReviewModeCacheKey(
+                hostId: hostId,
+                cwd: normCwd,
+                staged: preferStaged
+            )
+            if let cachedReview = workbench.gitReviewByModeKey[modeKey],
+               activeGitReview != cachedReview {
+                activeGitReview = cachedReview
+            }
+        } else {
+            if activeGitReview != nil { activeGitReview = nil }
+            if !activeWorkspaceFiles.isEmpty {
+                activeWorkspaceFiles = []
+                workspaceFilesVersion &+= 1
+            }
+        }
+
+        let wsId = activeWorkspaceId
+        if let wsId, !wsId.isEmpty {
+            let bKey = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hostId, workspaceId: wsId)
+            let nextBoard = workbench.workspaceBoardByKey[bKey] ?? fleet.hostDetailsById[hostId]?.workspaceBoards[wsId]
+            if activeWorkspaceBoard != nextBoard {
+                activeWorkspaceBoard = nextBoard
+            }
+            let nextScripts = workbench.workspaceScriptsByKey["\(hostId)::\(wsId)"]
+                ?? fleet.hostDetailsById[hostId]?.workspaceScripts?[wsId]
+                ?? []
+            if activeWorkspaceScripts != nextScripts {
+                activeWorkspaceScripts = nextScripts
+            }
+        } else {
+            if activeWorkspaceBoard != nil { activeWorkspaceBoard = nil }
+            if !activeWorkspaceScripts.isEmpty { activeWorkspaceScripts = [] }
+        }
+
+        let hostArtifacts = workbench.artifactsByHost[hostId] ?? fleet.hostDetailsById[hostId]?.artifacts ?? []
+        let nextArtifacts = Self.filterWorkspacePreferredArtifacts(hostArtifacts, workspaceId: wsId)
+        if activeArtifacts != nextArtifacts {
+            activeArtifacts = nextArtifacts
+        }
+    }
+
+    private func pruneStaleUntrackedDiffs(wsKey: String, review: FfiGitReview) {
+        let liveUntrackedPaths = Set(
+            review.changedFiles
+                .filter { $0.untracked || $0.status == "??" || $0.status.lowercased() == "untracked" }
+                .map(\.path)
+        )
+        let wsPrefix = "\(wsKey)::"
+        let staleCacheKeys = workbench.untrackedFileDiffsByKey.keys.filter { key in
+            guard key.hasPrefix(wsPrefix) else { return false }
+            let relPath = String(key.dropFirst(wsPrefix.count))
+            return !liveUntrackedPaths.contains(relPath)
+        }
+        for key in staleCacheKeys {
+            workbench.untrackedFileDiffsByKey.removeValue(forKey: key)
+        }
+    }
+
+    func resolvedWorkbenchHostId(_ explicitHostId: String? = nil) -> String? {
         if let explicitHostId, !explicitHostId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return explicitHostId.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -745,41 +1188,64 @@ extension OrbitMacAppStore {
     // MARK: - 3. Full Git Review Suite (Stage, Unstage, Untracked Discard, Hunk, Commit, Push, Stash, Rebase, PR, Conflicts)
 
     public func refreshGitReview(staged: Bool) async {
-        guard let core = session?.core, let hostId = resolvedWorkbenchHostId() else { return }
-        let cwd = activeCwd
+        guard let hostId = resolvedWorkbenchHostId(),
+              let normCwd = Self.validNonHomeCwd(activeCwd) else {
+            return
+        }
+        let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hostId, cwd: normCwd)
+        workbench.activeGitReviewStagedByWorkspaceKey[wsKey] = staged
+        await refreshGitReviewScoped(hostId: hostId, cwd: normCwd, staged: staged)
+    }
+
+    func refreshGitReviewScoped(hostId: String, cwd: String, staged: Bool) async {
+        guard let core = session?.core,
+              let normCwd = Self.validNonHomeCwd(cwd) else {
+            return
+        }
+        let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hostId, cwd: normCwd)
+        let modeKey = OrbitMacWorkbenchDomainStore.gitReviewModeCacheKey(
+            hostId: hostId,
+            cwd: normCwd,
+            staged: staged
+        )
+        let startGen = sessionGeneration
+        if workbench.gitReviewByModeKey[modeKey] == nil {
+            workbench.gitReviewPhaseByKey[modeKey] = .loading
+        }
+        workbench.inFlightGitReviewModeKeys.insert(modeKey)
+        defer {
+            workbench.inFlightGitReviewModeKeys.remove(modeKey)
+        }
+
         await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            core.fetchGitStatus(hostId: hostId, cwd: cwd)
-            core.fetchGitDiff(hostId: hostId, cwd: cwd, path: nil, staged: staged)
+            core.fetchGitStatus(hostId: hostId, cwd: normCwd)
+            core.fetchGitDiff(hostId: hostId, cwd: normCwd, path: nil, staged: staged)
         }
         let review = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            core.gitReviewForMode(hostId: hostId, cwd: cwd, path: nil, staged: staged)
+            core.gitReviewForMode(hostId: hostId, cwd: normCwd, path: nil, staged: staged)
         }
-        if resolvedWorkbenchHostId() == hostId {
-            let wsKey = "\(hostId)::\(cwd)"
-            let stagedCount = review.changedFiles.filter(\.staged).count
-            let unstagedCount = review.changedFiles.filter { !$0.staged || $0.untracked }.count
-            workbench.gitStagedCountByWorkspaceKey[wsKey] = stagedCount
-            workbench.gitUnstagedCountByWorkspaceKey[wsKey] = unstagedCount
-            let liveUntrackedPaths = Set(
-                review.changedFiles
-                    .filter { $0.untracked || $0.status == "??" || $0.status.lowercased() == "untracked" }
-                    .map(\.path)
-            )
-            let wsPrefix = "\(wsKey)::"
-            let staleCacheKeys = workbench.untrackedFileDiffsByKey.keys.filter { key in
-                guard key.hasPrefix(wsPrefix) else { return false }
-                let relPath = String(key.dropFirst(wsPrefix.count))
-                return !liveUntrackedPaths.contains(relPath)
-            }
-            for key in staleCacheKeys {
-                workbench.untrackedFileDiffsByKey.removeValue(forKey: key)
-            }
-            if activeGitReview != review {
+        guard !Task.isCancelled, session != nil, sessionGeneration == startGen else { return }
+
+        if workbench.gitReviewByModeKey[modeKey] != review {
+            workbench.gitReviewByModeKey[modeKey] = review
+        }
+        workbench.gitReviewPhaseByKey[modeKey] = .loaded
+
+        let stagedCount = review.changedFiles.filter(\.staged).count
+        let unstagedCount = review.changedFiles.filter { !$0.staged || $0.untracked }.count
+        workbench.gitStagedCountByWorkspaceKey[wsKey] = stagedCount
+        workbench.gitUnstagedCountByWorkspaceKey[wsKey] = unstagedCount
+        pruneStaleUntrackedDiffs(wsKey: wsKey, review: review)
+
+        if resolvedWorkbenchHostId() == hostId,
+           OrbitPathLogic.areCanonicalPathsEqual(activeCwd, normCwd) {
+            let selectedStaged = workbench.activeGitReviewStagedByWorkspaceKey[wsKey] ?? staged
+            if selectedStaged == staged, activeGitReview != review {
                 activeGitReview = review
             }
             syncDerivedActiveState()
             if !staged {
-                await refreshPendingUntrackedDiffsIfNeeded(hostId: hostId, cwd: cwd)
+                await refreshPendingUntrackedDiffsIfNeeded(hostId: hostId, cwd: normCwd)
             }
         }
     }
@@ -1621,6 +2087,7 @@ extension OrbitMacAppStore {
                 oldRelPath: cleanOld,
                 newRelPath: cleanNew
             )
+            workbench.remapFilePreviewErrors(fromPrefix: oldKey, toPrefix: newKey)
             remapActiveFilePreviewAfterRename(hostId: hostId, cwd: cwd, oldPath: cleanOld, newPath: cleanNew)
             remapOpenFileViewerTabs(hostId: hostId, cwd: cwd, oldPath: cleanOld, newPath: cleanNew)
             ensureWorkspaceFilesLoaded(force: true)
@@ -1677,7 +2144,10 @@ extension OrbitMacAppStore {
                     focusNonce: tab.focusNonce,
                     providerSubagentId: tab.providerSubagentId,
                     parentAgentId: tab.parentAgentId,
-                    threadKey: tab.threadKey
+                    threadKey: tab.threadKey,
+                    hostId: tab.hostId ?? hostId,
+                    cwd: tab.cwd ?? cwd,
+                    parentHostId: tab.parentHostId
                 )
                 sidePanel.openTab(replacement, in: scope, source: .auto, activate: false)
                 sidePanel.reorderTabs(sourceId: replacement.id, targetId: tab.id, insertAfter: true, in: scope)
@@ -1727,6 +2197,7 @@ extension OrbitMacAppStore {
             ui.removeDirtyFileDrafts(matchingPrefix: key)
             ui.removeStaleFileKeys(matchingPrefix: key)
             ui.removeFilePreviews(matchingPrefix: key)
+            workbench.removeFilePreviewErrors(matchingPrefix: key)
             ensureWorkspaceFilesLoaded(force: true)
             showToast(OrbitL10n.fmt("Deleted %@", OrbitPathLogic.basename(trimmed)), style: .success)
             return true
@@ -2368,6 +2839,159 @@ extension OrbitMacAppStore {
         syncLegacySideQuestionMirrorForActiveScope()
     }
 
+    public func sideQuestionSteps(
+        forEntryId entryId: String,
+        threadStorageKey: String? = nil
+    ) -> [OrbitSideQuestionTraceStep] {
+        if let steps = ui.sideQuestionStepsByEntryId[entryId] {
+            return steps
+        }
+        if let threadStorageKey,
+           let msg = ui.sideQuestionsByThreadKey[threadStorageKey]?.first(where: { $0.id == entryId || $0.entryId == entryId }),
+           !msg.steps.isEmpty {
+            return msg.steps
+        }
+        return []
+    }
+
+    private func updateSideQuestionEntrySteps(
+        _ steps: [OrbitSideQuestionTraceStep],
+        entryId: String,
+        storageKey: String
+    ) {
+        ui.sideQuestionStepsByEntryId[entryId] = steps
+        ui.sideQuestionStepsByThreadKey[storageKey] = steps
+        if var list = ui.sideQuestionsByThreadKey[storageKey],
+           let idx = list.firstIndex(where: { $0.id == entryId }) {
+            if list[idx].steps != steps {
+                list[idx].steps = steps
+                ui.sideQuestionsByThreadKey[storageKey] = list
+            }
+        }
+    }
+
+    private func resolveStagedSideQuestionAttachments(
+        _ items: [OrbitSideQuestionAttachmentDraft],
+        hostId: String,
+        desktop: OrbitDesktopCore
+    ) async throws -> [[String: Any]] {
+        guard !items.isEmpty else { return [] }
+        let isRemoteHost = !isHostLocal(hostId)
+        var attachmentObjects: [[String: Any]] = []
+        attachmentObjects.reserveCapacity(items.count)
+
+        for item in items {
+            if item.isWorkspaceFile {
+                var obj: [String: Any] = [
+                    "display_name": item.displayName,
+                    "kind": "workspace_file",
+                ]
+                if let p = item.path, !p.isEmpty {
+                    obj["path"] = p
+                }
+                if let mime = item.mimeType, !mime.isEmpty {
+                    obj["mime_type"] = mime
+                }
+                attachmentObjects.append(obj)
+                continue
+            }
+
+            if let inlineBytes = item.inlineBytes, !inlineBytes.isEmpty {
+                guard inlineBytes.count <= OrbitMacComposerParityLogic.maxAttachmentUploadBytes else {
+                    throw OrbitWorkbenchFileError.operationFailed("Attachment exceeds 50 MB upload limit")
+                }
+                let fallbackName = item.displayName.isEmpty ? "attachment.bin" : item.displayName
+                let staged: FfiStagedAttachmentInfo = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                    try desktop.stageHostAttachmentBytes(
+                        hostId: hostId,
+                        filename: fallbackName,
+                        bytes: inlineBytes
+                    )
+                }
+                var obj: [String: Any] = [
+                    "display_name": fallbackName,
+                    "kind": "file",
+                    "path": staged.path,
+                ]
+                if let mime = item.mimeType, !mime.isEmpty {
+                    obj["mime_type"] = mime
+                }
+                attachmentObjects.append(obj)
+                continue
+            }
+
+            if let rawPath = item.path, !rawPath.isEmpty {
+                let isAlreadyStaged = rawPath.contains("/.orbit/attachments/")
+                    || rawPath.contains("/orbit-attachments/")
+                let fileURL = URL(fileURLWithPath: rawPath)
+                let isImage = OrbitMacComposerParityLogic.isImageURL(fileURL)
+                    || (item.mimeType?.lowercased().hasPrefix("image/") == true)
+                let needsHostStaging = (isRemoteHost || isImage) && !isAlreadyStaged
+
+                if needsHostStaging {
+                    let filename = item.displayName.isEmpty
+                        ? (fileURL.lastPathComponent.isEmpty ? OrbitPathLogic.basename(rawPath) : fileURL.lastPathComponent)
+                        : item.displayName
+                    let localBytes: Data? = try await Task.detached(priority: .userInitiated) {
+                        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                            return nil
+                        }
+                        let values = try fileURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                        if values.isDirectory == true {
+                            throw OrbitWorkbenchFileError.operationFailed("Folders cannot be uploaded as binary attachments")
+                        }
+                        if let fileSize = values.fileSize,
+                           fileSize > OrbitMacComposerParityLogic.maxAttachmentUploadBytes {
+                            throw OrbitWorkbenchFileError.operationFailed("Attachment exceeds 50 MB upload limit")
+                        }
+                        let data = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
+                        if data.count > OrbitMacComposerParityLogic.maxAttachmentUploadBytes {
+                            throw OrbitWorkbenchFileError.operationFailed("Attachment exceeds 50 MB upload limit")
+                        }
+                        return data
+                    }.value
+
+                    if let localBytes {
+                        let staged: FfiStagedAttachmentInfo = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                            try desktop.stageHostAttachmentBytes(
+                                hostId: hostId,
+                                filename: filename,
+                                bytes: localBytes
+                            )
+                        }
+                        var obj: [String: Any] = [
+                            "display_name": filename,
+                            "kind": "file",
+                            "path": staged.path,
+                        ]
+                        if let mime = item.mimeType, !mime.isEmpty {
+                            obj["mime_type"] = mime
+                        }
+                        attachmentObjects.append(obj)
+                        continue
+                    } else if isRemoteHost {
+                        throw OrbitWorkbenchFileError.operationFailed(
+                            "Local file not found on Mac for remote staging: \(rawPath)"
+                        )
+                    }
+                }
+            }
+
+            var obj: [String: Any] = [
+                "display_name": item.displayName,
+                "kind": "file",
+            ]
+            if let p = item.path, !p.isEmpty {
+                obj["path"] = p
+            }
+            if let mime = item.mimeType, !mime.isEmpty {
+                obj["mime_type"] = mime
+            }
+            attachmentObjects.append(obj)
+        }
+        return attachmentObjects
+    }
+
     public func askSideQuestionScoped(
         hostId: String,
         agentId: String,
@@ -2452,11 +3076,27 @@ extension OrbitMacAppStore {
         workbench.sideQuestionGenerationByThreadKey[storageKey] = nextGen
 
         var messages = ui.sideQuestionsByThreadKey[storageKey] ?? []
-        messages.append(OrbitSideQuestionMessage(isUser: true, text: trimmedQuestion))
-        messages.append(OrbitSideQuestionMessage(id: assistantId, isUser: false, text: ""))
+        messages.append(
+            OrbitSideQuestionMessage(
+                id: "\(assistantId)-q",
+                isUser: true,
+                text: trimmedQuestion,
+                entryId: assistantId
+            )
+        )
+        messages.append(
+            OrbitSideQuestionMessage(
+                id: assistantId,
+                isUser: false,
+                text: "",
+                entryId: assistantId
+            )
+        )
         ui.sideQuestionsByThreadKey[storageKey] = messages
         ui.sideQuestionStreamingByThreadKey[storageKey] = true
         ui.sideQuestionWriteBlockedByThreadKey.removeValue(forKey: storageKey)
+        ui.sideQuestionWriteBlockedByEntryId.removeValue(forKey: assistantId)
+        ui.sideQuestionStepsByEntryId[assistantId] = []
         ui.sideQuestionStepsByThreadKey[storageKey] = []
         mirrorActiveLegacySideQuestionIfNeeded(storageKey: storageKey)
 
@@ -2473,54 +3113,47 @@ extension OrbitMacAppStore {
             }
         }
 
-        var payload: [String: Any] = [
-            "host_id": hostId,
-            "cwd": cwd,
-            "provider": resolvedProviderSlug,
-            "question": trimmedQuestion,
-            "force_fresh_fork": forceFreshFork,
-            "entry_id": assistantId,
-        ]
-        if let wireAgentId {
-            payload["agent_id"] = wireAgentId
-        }
-        if let resolvedModel, !resolvedModel.isEmpty {
-            payload["model"] = resolvedModel
-        }
-        if let effort {
-            payload["effort"] = Self.wireEffortKey(effort)
-        }
-        payload["fast_mode"] = fastMode
-        if normalizedThreadKey != "default" {
-            payload["thread_key"] = normalizedThreadKey
-        }
-        if !collectedQuotes.isEmpty {
-            payload["quotes"] = collectedQuotes.enumerated().map { idx, snippet in
-                [
-                    "label": collectedQuotes.count == 1 ? "Context" : "Quote \(idx + 1)",
-                    "content": snippet,
-                ]
-            }
-        }
-        if !stagedAttachments.isEmpty {
-            var attachmentObjects: [[String: Any]] = []
-            for item in stagedAttachments {
-                var obj: [String: Any] = [
-                    "display_name": item.displayName,
-                    "kind": item.isWorkspaceFile ? "workspace_file" : "file",
-                ]
-                if let p = item.path, !p.isEmpty {
-                    obj["path"] = p
-                }
-                if let mime = item.mimeType, !mime.isEmpty {
-                    obj["mime_type"] = mime
-                }
-                attachmentObjects.append(obj)
-            }
-            payload["attachments"] = attachmentObjects
-        }
-
         do {
+            let resolvedAttachmentObjects = try await resolveStagedSideQuestionAttachments(
+                stagedAttachments,
+                hostId: hostId,
+                desktop: desktop
+            )
+            guard workbench.sideQuestionGenerationByThreadKey[storageKey] == nextGen else { return }
+
+            var payload: [String: Any] = [
+                "host_id": hostId,
+                "cwd": cwd,
+                "provider": resolvedProviderSlug,
+                "question": trimmedQuestion,
+                "force_fresh_fork": forceFreshFork,
+                "entry_id": assistantId,
+            ]
+            if let wireAgentId {
+                payload["agent_id"] = wireAgentId
+            }
+            if let resolvedModel, !resolvedModel.isEmpty {
+                payload["model"] = resolvedModel
+            }
+            if let effort {
+                payload["effort"] = Self.wireEffortKey(effort)
+            }
+            payload["fast_mode"] = fastMode
+            if normalizedThreadKey != "default" {
+                payload["thread_key"] = normalizedThreadKey
+            }
+            if !collectedQuotes.isEmpty {
+                payload["quotes"] = collectedQuotes.enumerated().map { idx, snippet in
+                    [
+                        "label": collectedQuotes.count == 1 ? "Context" : "Quote \(idx + 1)",
+                        "content": snippet,
+                    ]
+                }
+            }
+            if !resolvedAttachmentObjects.isEmpty {
+                payload["attachments"] = resolvedAttachmentObjects
+            }
+
             let jsonData = try JSONSerialization.data(withJSONObject: payload)
             guard let reqJson = String(data: jsonData, encoding: .utf8) else {
                 throw OrbitWorkbenchFileError.operationFailed("Failed to serialize /btw request")
@@ -2583,24 +3216,22 @@ extension OrbitMacAppStore {
             }
 
         case let .rich(_, eventJson):
-            applySideQuestionRichEvent(eventJson: eventJson, storageKey: storageKey)
+            applySideQuestionRichEvent(
+                eventJson: eventJson,
+                storageKey: storageKey,
+                defaultEntryId: assistantId
+            )
 
         case let .done(_, fullText, error, _):
             let nextToken = (workbench.sideQuestionFlushTokenByThreadKey[storageKey] ?? 0) &+ 1
             workbench.sideQuestionFlushTokenByThreadKey[storageKey] = nextToken
             workbench.sideQuestionFlushTaskByThreadKey.removeValue(forKey: storageKey)?.cancel()
             flushPendingScopedSideQuestionDeltas(storageKey: storageKey)
-            if var list = ui.sideQuestionsByThreadKey[storageKey],
-               let idx = list.firstIndex(where: { $0.id == assistantId }) {
-                if let error, !error.isEmpty {
-                    list[idx].text = error
-                } else if !fullText.isEmpty {
-                    list[idx].text = fullText
-                }
-                ui.sideQuestionsByThreadKey[storageKey] = list
-            }
-            if var steps = ui.sideQuestionStepsByThreadKey[storageKey], !steps.isEmpty {
-                steps = steps.map {
+            let settledSteps: [OrbitSideQuestionTraceStep] = {
+                let existing = ui.sideQuestionStepsByEntryId[assistantId]
+                    ?? ui.sideQuestionStepsByThreadKey[storageKey]
+                    ?? []
+                return existing.map {
                     OrbitSideQuestionTraceStep(
                         id: $0.id,
                         kind: $0.kind,
@@ -2610,7 +3241,22 @@ extension OrbitMacAppStore {
                         isError: $0.isError
                     )
                 }
-                ui.sideQuestionStepsByThreadKey[storageKey] = steps
+            }()
+            if !settledSteps.isEmpty {
+                ui.sideQuestionStepsByEntryId[assistantId] = settledSteps
+                ui.sideQuestionStepsByThreadKey[storageKey] = settledSteps
+            }
+            if var list = ui.sideQuestionsByThreadKey[storageKey],
+               let idx = list.firstIndex(where: { $0.id == assistantId }) {
+                if let error, !error.isEmpty {
+                    list[idx].text = error
+                } else if !fullText.isEmpty {
+                    list[idx].text = fullText
+                }
+                if !settledSteps.isEmpty {
+                    list[idx].steps = settledSteps
+                }
+                ui.sideQuestionsByThreadKey[storageKey] = list
             }
             ui.sideQuestionStreamingByThreadKey[storageKey] = false
             ui.sideQuestionRequestIdByThreadKey.removeValue(forKey: storageKey)
@@ -2620,12 +3266,23 @@ extension OrbitMacAppStore {
         }
     }
 
-    private func applySideQuestionRichEvent(eventJson: String, storageKey: String) {
+    private func applySideQuestionRichEvent(
+        eventJson: String,
+        storageKey: String,
+        defaultEntryId: String
+    ) {
         guard let data = eventJson.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let kind = obj["kind"] as? String else {
             return
         }
+        let entryId: String = {
+            if let raw = (obj["entry_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty {
+                return raw
+            }
+            return defaultEntryId
+        }()
         switch kind {
         case "session_meta":
             let strategy = (obj["strategy"] as? String) ?? "context_snapshot"
@@ -2645,8 +3302,9 @@ extension OrbitMacAppStore {
 
         case "thinking_delta":
             guard let delta = obj["text_delta"] as? String, !delta.isEmpty else { return }
-            var steps = ui.sideQuestionStepsByThreadKey[storageKey] ?? []
-            if let idx = steps.firstIndex(where: { $0.id == "thinking" }) {
+            var steps = ui.sideQuestionStepsByEntryId[entryId] ?? []
+            let thinkingStepId = "\(entryId)::thinking"
+            if let idx = steps.firstIndex(where: { $0.id == thinkingStepId || $0.id == "thinking" }) {
                 let prev = steps[idx]
                 steps[idx] = OrbitSideQuestionTraceStep(
                     id: prev.id,
@@ -2659,7 +3317,7 @@ extension OrbitMacAppStore {
             } else {
                 steps.append(
                     OrbitSideQuestionTraceStep(
-                        id: "thinking",
+                        id: thinkingStepId,
                         kind: "thinking",
                         label: OrbitL10n.tr("Thinking"),
                         detail: delta,
@@ -2668,7 +3326,7 @@ extension OrbitMacAppStore {
                     )
                 )
             }
-            ui.sideQuestionStepsByThreadKey[storageKey] = steps
+            updateSideQuestionEntrySteps(steps, entryId: entryId, storageKey: storageKey)
 
         case "step_started", "step_updated":
             guard let stepDict = obj["step"] as? [String: Any],
@@ -2687,19 +3345,26 @@ extension OrbitMacAppStore {
                 isRunning: status == "running",
                 isError: status == "failed" || status == "blocked"
             )
-            var steps = ui.sideQuestionStepsByThreadKey[storageKey] ?? []
+            var steps = ui.sideQuestionStepsByEntryId[entryId] ?? []
             if let idx = steps.firstIndex(where: { $0.id == stepId }) {
                 steps[idx] = updated
             } else {
                 steps.append(updated)
             }
-            ui.sideQuestionStepsByThreadKey[storageKey] = steps
+            updateSideQuestionEntrySteps(steps, entryId: entryId, storageKey: storageKey)
 
         case "write_blocked":
             if let notice = obj["notice"] as? [String: Any] {
                 let tool = (notice["tool_name"] as? String) ?? "write"
                 let reason = (notice["reason"] as? String) ?? OrbitL10n.tr("Write action blocked in read-only /btw mode.")
-                ui.sideQuestionWriteBlockedByThreadKey[storageKey] = "\(tool): \(reason)"
+                let formatted = "\(tool): \(reason)"
+                ui.sideQuestionWriteBlockedByThreadKey[storageKey] = formatted
+                ui.sideQuestionWriteBlockedByEntryId[entryId] = formatted
+                if var list = ui.sideQuestionsByThreadKey[storageKey],
+                   let idx = list.firstIndex(where: { $0.id == entryId }) {
+                    list[idx].writeBlockedReason = formatted
+                    ui.sideQuestionsByThreadKey[storageKey] = list
+                }
             }
 
         default:
@@ -2774,11 +3439,32 @@ extension OrbitMacAppStore {
             var latestSteps: [OrbitSideQuestionTraceStep] = []
             var latestWriteBlock: String?
             for entry in decoded.entries ?? [] {
+                let mappedEntrySteps: [OrbitSideQuestionTraceStep] = (entry.steps ?? []).map { step in
+                    let status = (step.status ?? "completed").lowercased()
+                    return OrbitSideQuestionTraceStep(
+                        id: step.step_id,
+                        kind: step.kind ?? "tool",
+                        label: step.label,
+                        detail: step.path ?? step.command ?? step.detail,
+                        isRunning: status == "running",
+                        isError: status == "failed" || status == "blocked"
+                    )
+                }
+                let entryWriteBlock = entry.write_blocks?.last.map { "\($0.tool_name): \($0.reason)" }
+                if !mappedEntrySteps.isEmpty {
+                    ui.sideQuestionStepsByEntryId[entry.entry_id] = mappedEntrySteps
+                    latestSteps = mappedEntrySteps
+                }
+                if let entryWriteBlock {
+                    ui.sideQuestionWriteBlockedByEntryId[entry.entry_id] = entryWriteBlock
+                    latestWriteBlock = entryWriteBlock
+                }
                 hydrated.append(
                     OrbitSideQuestionMessage(
                         id: "\(entry.entry_id)-q",
                         isUser: true,
-                        text: entry.question
+                        text: entry.question,
+                        entryId: entry.entry_id
                     )
                 )
                 let answerText = (entry.error?.isEmpty == false ? entry.error : nil) ?? (entry.answer ?? "")
@@ -2786,25 +3472,12 @@ extension OrbitMacAppStore {
                     OrbitSideQuestionMessage(
                         id: entry.entry_id,
                         isUser: false,
-                        text: answerText
+                        text: answerText,
+                        entryId: entry.entry_id,
+                        steps: mappedEntrySteps,
+                        writeBlockedReason: entryWriteBlock
                     )
                 )
-                if let entrySteps = entry.steps, !entrySteps.isEmpty {
-                    latestSteps = entrySteps.map { step in
-                        let status = (step.status ?? "completed").lowercased()
-                        return OrbitSideQuestionTraceStep(
-                            id: step.step_id,
-                            kind: step.kind ?? "tool",
-                            label: step.label,
-                            detail: step.path ?? step.command ?? step.detail,
-                            isRunning: status == "running",
-                            isError: status == "failed" || status == "blocked"
-                        )
-                    }
-                }
-                if let lastBlock = entry.write_blocks?.last {
-                    latestWriteBlock = "\(lastBlock.tool_name): \(lastBlock.reason)"
-                }
             }
             ui.sideQuestionsByThreadKey[storageKey] = hydrated
             if !latestSteps.isEmpty {
@@ -2827,6 +3500,13 @@ extension OrbitMacAppStore {
         let cleanThread = threadKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedThread = cleanThread.isEmpty ? "default" : cleanThread
         let storageKey = sideQuestionStorageKey(hostId: hostId, agentId: wireAgentId ?? "", threadKey: normalizedThread)
+        if let existingMessages = ui.sideQuestionsByThreadKey[storageKey] {
+            for msg in existingMessages {
+                let eid = msg.entryId ?? msg.id
+                ui.sideQuestionStepsByEntryId.removeValue(forKey: eid)
+                ui.sideQuestionWriteBlockedByEntryId.removeValue(forKey: eid)
+            }
+        }
         ui.sideQuestionsByThreadKey[storageKey] = []
         ui.sideQuestionStepsByThreadKey.removeValue(forKey: storageKey)
         ui.sideQuestionWriteBlockedByThreadKey.removeValue(forKey: storageKey)
@@ -2999,10 +3679,188 @@ extension OrbitMacAppStore {
             return
         }
         let cwd = activeCwd
-        activeTerminalId = "slot-\(slot)"
+        ui.activeTerminalIdByHost[hostId] = "slot-\(slot)"
         Task { @MainActor [weak self] in
             _ = await self?.ensureTerminalForSlot(hostId: hostId, cwd: cwd, slot: slot)
         }
+    }
+
+    /// Resolves any `"slot-N"` placeholder entries in `ui.terminalTabsByHost[hostId]` and
+    /// `ui.activeTerminalIdByHost[hostId]` against `fleet.hostDetailsById[hostId]?.terminals`
+    /// (and `desktop.ensureTerminalSlot` when available).
+    public func reconcileTerminalPlaceholders(forHostId hostId: String) async {
+        guard !hostId.isEmpty,
+              let hostDetail = fleet.hostDetailsById[hostId],
+              !hostDetail.terminals.isEmpty else {
+            return
+        }
+
+        let currentTabs = ui.terminalTabsByHost[hostId] ?? []
+        let activeForHost = ui.activeTerminalIdByHost[hostId]
+        let hasPlaceholderTab = currentTabs.contains(where: { $0.terminalId.hasPrefix("slot-") })
+        let hasPlaceholderActive = activeForHost?.hasPrefix("slot-") == true
+        guard hasPlaceholderTab || hasPlaceholderActive else { return }
+
+        var slotToTerminalId: [UInt8: FfiTerminalSummary] = [:]
+        if let desktop = session?.desktop {
+            let candidateTerminals = hostDetail.terminals
+            let boundSlots: [(FfiTerminalSummary, UInt8)] = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                var out: [(FfiTerminalSummary, UInt8)] = []
+                for summary in candidateTerminals where !summary.terminalId.isEmpty {
+                    if let s = try? desktop.ensureTerminalSlot(hostId: hostId, terminalId: summary.terminalId), s > 0 {
+                        out.append((summary, s))
+                    }
+                }
+                return out
+            }
+            for (summary, slot) in boundSlots where slotToTerminalId[slot] == nil {
+                slotToTerminalId[slot] = summary
+            }
+        }
+
+        reconcileTerminalPlaceholdersFromCachedHostDetail(
+            forHostId: hostId,
+            precomputedSlotBindings: slotToTerminalId
+        )
+    }
+
+    /// Synchronous placeholder reconciliation against `fleet.hostDetailsById[hostId]`
+    /// (also directly usable in deterministic unit tests without a live daemon).
+    @discardableResult
+    public func reconcileTerminalPlaceholdersFromCachedHostDetail(
+        forHostId hostId: String,
+        precomputedSlotBindings: [UInt8: FfiTerminalSummary] = [:]
+    ) -> [UInt8: String] {
+        guard !hostId.isEmpty,
+              let hostDetail = fleet.hostDetailsById[hostId],
+              !hostDetail.terminals.isEmpty else {
+            return [:]
+        }
+
+        var slotBindings = precomputedSlotBindings
+        var claimedIds = Set(
+            (ui.terminalTabsByHost[hostId] ?? [])
+                .map(\.terminalId)
+                .filter { !$0.isEmpty && !$0.hasPrefix("slot-") }
+        )
+        for (_, summary) in slotBindings {
+            claimedIds.insert(summary.terminalId)
+        }
+
+        // 1. Honor `hostDetail.activeTerminalSlot` + `hostDetail.activeTerminalId`.
+        if hostDetail.activeTerminalSlot > 0,
+           slotBindings[hostDetail.activeTerminalSlot] == nil,
+           let activeId = hostDetail.activeTerminalId,
+           !activeId.isEmpty,
+           !activeId.hasPrefix("slot-"),
+           let summary = hostDetail.terminals.first(where: { $0.terminalId == activeId }) {
+            slotBindings[hostDetail.activeTerminalSlot] = summary
+            claimedIds.insert(activeId)
+        }
+
+        // 2. Collect slots needing resolution from tabs and `activeTerminalIdByHost`.
+        var placeholderSlots: [UInt8] = []
+        for tab in ui.terminalTabsByHost[hostId] ?? [] where tab.terminalId.hasPrefix("slot-") {
+            let slot = UInt8(tab.terminalId.dropFirst("slot-".count)) ?? tab.slot
+            if !placeholderSlots.contains(slot) {
+                placeholderSlots.append(slot)
+            }
+        }
+        if let activeId = ui.activeTerminalIdByHost[hostId],
+           activeId.hasPrefix("slot-"),
+           let slot = UInt8(activeId.dropFirst("slot-".count)),
+           !placeholderSlots.contains(slot) {
+            placeholderSlots.append(slot)
+        }
+
+        for slot in placeholderSlots where slotBindings[slot] == nil {
+            let slotKey = "\(hostId)::\(slot)"
+            let beforeIds = workbench.pendingTerminalBeforeIdsByHostSlot[slotKey]
+            let expectedCwd = workbench.pendingTerminalCwdByHostSlot[slotKey]
+                ?? ui.terminalTabsByHost[hostId]?.first(where: { $0.slot == slot })?.cwd
+
+            let unclaimed = hostDetail.terminals.filter {
+                !$0.terminalId.isEmpty && !claimedIds.contains($0.terminalId)
+            }
+            let newlySpawned = beforeIds.map { before in
+                unclaimed.filter { !before.contains($0.terminalId) }
+            } ?? unclaimed
+
+            let candidate: FfiTerminalSummary? = {
+                if let expectedCwd, !expectedCwd.isEmpty,
+                   let cwdMatch = newlySpawned.first(where: {
+                       OrbitPathLogic.areCanonicalPathsEqual($0.cwd, expectedCwd)
+                   }) {
+                    return cwdMatch
+                }
+                if let firstNew = newlySpawned.first {
+                    return firstNew
+                }
+                let oneBasedIdx = Int(slot) - 1
+                if oneBasedIdx >= 0 && oneBasedIdx < hostDetail.terminals.count {
+                    let positional = hostDetail.terminals[oneBasedIdx]
+                    if !claimedIds.contains(positional.terminalId) {
+                        return positional
+                    }
+                }
+                return unclaimed.first
+            }()
+
+            if let candidate {
+                slotBindings[slot] = candidate
+                claimedIds.insert(candidate.terminalId)
+            }
+        }
+
+        guard !slotBindings.isEmpty else { return [:] }
+
+        var resolvedMap: [UInt8: String] = [:]
+        if var tabs = ui.terminalTabsByHost[hostId] {
+            var tabsChanged = false
+            for idx in tabs.indices where tabs[idx].terminalId.hasPrefix("slot-") {
+                let slot = UInt8(tabs[idx].terminalId.dropFirst("slot-".count)) ?? tabs[idx].slot
+                guard let summary = slotBindings[slot] else { continue }
+                resolvedMap[slot] = summary.terminalId
+                workbench.clearPendingTerminalStart(hostId: hostId, slot: slot)
+
+                // If another tab already owns `summary.terminalId`, deduplicate cleanly.
+                if tabs.enumerated().contains(where: { $0.offset != idx && $0.element.terminalId == summary.terminalId }) {
+                    continue
+                }
+                tabs[idx].terminalId = summary.terminalId
+                if !summary.title.isEmpty && tabs[idx].title == "Shell \(slot)" {
+                    tabs[idx].title = summary.title
+                }
+                if !summary.cwd.isEmpty {
+                    tabs[idx].cwd = summary.cwd
+                }
+                tabsChanged = true
+            }
+            // Deduplicate any placeholder tabs whose resolved ID was already present.
+            var seenTermIds = Set<String>()
+            let deduped = tabs.filter { tab in
+                guard !tab.terminalId.hasPrefix("slot-") else { return true }
+                return seenTermIds.insert(tab.terminalId).inserted
+            }
+            if deduped.count != tabs.count {
+                tabs = deduped
+                tabsChanged = true
+            }
+            if tabsChanged {
+                ui.terminalTabsByHost[hostId] = tabs
+            }
+        }
+
+        for (slot, summary) in slotBindings {
+            resolvedMap[slot] = summary.terminalId
+            let placeholder = "slot-\(slot)"
+            if ui.activeTerminalIdByHost[hostId] == placeholder {
+                ui.activeTerminalIdByHost[hostId] = summary.terminalId
+            }
+            workbench.clearPendingTerminalStart(hostId: hostId, slot: slot)
+        }
+
+        return resolvedMap
     }
 
     @discardableResult
@@ -3013,7 +3871,7 @@ extension OrbitMacAppStore {
         }
         let clampedSlot = min(max(1, slot), 250)
         if let existing = ui.terminalTabsByHost[hostId]?.first(where: { $0.slot == clampedSlot }) {
-            activeTerminalId = existing.terminalId
+            ui.activeTerminalIdByHost[hostId] = existing.terminalId
             if let desktop = session?.desktop, !existing.terminalId.hasPrefix("slot-") {
                 do {
                     _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
@@ -3027,6 +3885,7 @@ extension OrbitMacAppStore {
         }
 
         let beforeIds = Set((fleet.hostDetailsById[hostId]?.terminals ?? []).map(\.terminalId))
+        workbench.recordPendingTerminalStart(hostId: hostId, slot: clampedSlot, beforeIds: beforeIds, cwd: cwd)
         await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             core.startTerminalSlot(hostId: hostId, cwd: cwd, cols: 110, rows: 32, slot: clampedSlot)
         }
@@ -3035,13 +3894,16 @@ extension OrbitMacAppStore {
         let hostTerminals = fleet.hostDetailsById[hostId]?.terminals ?? []
         let resolvedTerm = hostTerminals.first(where: { !beforeIds.contains($0.terminalId) })
         let resolvedId = resolvedTerm?.terminalId ?? "slot-\(clampedSlot)"
-        if let desktop = session?.desktop, !resolvedId.hasPrefix("slot-") {
-            do {
-                _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                    try desktop.ensureTerminalSlot(hostId: hostId, terminalId: resolvedId)
+        if !resolvedId.hasPrefix("slot-") {
+            workbench.clearPendingTerminalStart(hostId: hostId, slot: clampedSlot)
+            if let desktop = session?.desktop {
+                do {
+                    _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                        try desktop.ensureTerminalSlot(hostId: hostId, terminalId: resolvedId)
+                    }
+                } catch {
+                    lastActionError = error.localizedDescription
                 }
-            } catch {
-                lastActionError = error.localizedDescription
             }
         }
         var tabs = ui.terminalTabsByHost[hostId] ?? []
@@ -3058,7 +3920,7 @@ extension OrbitMacAppStore {
             )
             ui.terminalTabsByHost[hostId] = tabs
         }
-        activeTerminalId = resolvedId
+        ui.activeTerminalIdByHost[hostId] = resolvedId
         return resolvedId
     }
 
@@ -3112,16 +3974,60 @@ extension OrbitMacAppStore {
 
     public func killTerminalSession(hostId: String, terminalId: String) async {
         OrbitTerminalSurfaceRegistry.shared.closeSurface(hostId: hostId, terminalId: terminalId)
+
+        var resolvedKillId = terminalId
+        if terminalId.hasPrefix("slot-") {
+            let matchingTab = ui.terminalTabsByHost[hostId]?.first(where: { $0.terminalId == terminalId })
+            let slotNum = matchingTab?.slot ?? UInt8(terminalId.dropFirst("slot-".count))
+            if let slotNum {
+                await reconcileTerminalPlaceholders(forHostId: hostId)
+                if let reconciledTab = ui.terminalTabsByHost[hostId]?.first(where: { $0.slot == slotNum }),
+                   !reconciledTab.terminalId.hasPrefix("slot-") {
+                    resolvedKillId = reconciledTab.terminalId
+                } else if let core = session?.core {
+                    await fleet.refreshHostDetail(hostId: hostId, core: core)
+                    let resolvedMap = reconcileTerminalPlaceholdersFromCachedHostDetail(forHostId: hostId)
+                    if let mapped = resolvedMap[slotNum], !mapped.hasPrefix("slot-") {
+                        resolvedKillId = mapped
+                    } else if let detail = fleet.hostDetailsById[hostId] {
+                        if detail.activeTerminalSlot == slotNum,
+                           let activeId = detail.activeTerminalId,
+                           !activeId.isEmpty,
+                           !activeId.hasPrefix("slot-") {
+                            resolvedKillId = activeId
+                        } else {
+                            let idx = Int(slotNum) - 1
+                            if idx >= 0 && idx < detail.terminals.count {
+                                resolvedKillId = detail.terminals[idx].terminalId
+                            }
+                        }
+                    }
+                }
+                workbench.clearPendingTerminalStart(hostId: hostId, slot: slotNum)
+            }
+        }
+
+        if resolvedKillId != terminalId, !resolvedKillId.isEmpty {
+            OrbitTerminalSurfaceRegistry.shared.closeSurface(hostId: hostId, terminalId: resolvedKillId)
+        }
         if var tabs = ui.terminalTabsByHost[hostId] {
-            tabs.removeAll { $0.terminalId == terminalId }
+            tabs.removeAll { $0.terminalId == terminalId || $0.terminalId == resolvedKillId }
             ui.terminalTabsByHost[hostId] = tabs
         }
-        if activeTerminalId == terminalId {
-            activeTerminalId = ui.terminalTabsByHost[hostId]?.first?.terminalId
+        if ui.activeTerminalIdByHost[hostId] == terminalId || ui.activeTerminalIdByHost[hostId] == resolvedKillId {
+            if let nextId = ui.terminalTabsByHost[hostId]?.first?.terminalId {
+                ui.activeTerminalIdByHost[hostId] = nextId
+            } else {
+                ui.activeTerminalIdByHost.removeValue(forKey: hostId)
+            }
         }
-        guard let core = session?.core, !terminalId.isEmpty, !terminalId.hasPrefix("slot-") else { return }
+
+        let finalKillId = resolvedKillId
+        guard let core = session?.core,
+              !finalKillId.isEmpty,
+              !finalKillId.hasPrefix("slot-") else { return }
         await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            core.killTerminal(hostId: hostId, terminalId: terminalId)
+            core.killTerminal(hostId: hostId, terminalId: finalKillId)
         }
         await fleet.refreshHostDetail(hostId: hostId, core: core)
         showToast(OrbitL10n.tr("Killed terminal shell"), style: .info)
@@ -3161,16 +4067,41 @@ extension OrbitMacAppStore {
     // MARK: - Workspace Board, Scripts, Artifacts & Preview Tunnels
 
     public func refreshWorkspaceBoard() async {
-        guard let core = session?.core,
-              let hostId = resolvedWorkbenchHostId(),
+        guard let hostId = resolvedWorkbenchHostId(),
               let workspaceId = activeWorkspaceId, !workspaceId.isEmpty else { return }
+        await refreshWorkspaceBoardScoped(hostId: hostId, workspaceId: workspaceId)
+    }
+
+    func refreshWorkspaceBoardScoped(hostId: String, workspaceId: String) async {
+        guard let core = session?.core,
+              !hostId.isEmpty,
+              !workspaceId.isEmpty else { return }
+        let key = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hostId, workspaceId: workspaceId)
+        let startGen = sessionGeneration
+        if workbench.workspaceBoardByKey[key] == nil {
+            workbench.workspaceBoardPhaseByKey[key] = .loading
+        }
+        workbench.inFlightWorkspaceBoardKeys.insert(key)
+        defer {
+            workbench.inFlightWorkspaceBoardKeys.remove(key)
+        }
+
         await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             core.fetchWorkspaceBoard(hostId: hostId, workspaceId: workspaceId)
         }
         let snapshot = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             core.workspaceBoard(hostId: hostId, workspaceId: workspaceId)
         }
-        if resolvedWorkbenchHostId() == hostId, activeWorkspaceBoard != snapshot {
+        guard !Task.isCancelled, session != nil, sessionGeneration == startGen else { return }
+        if let snapshot {
+            if workbench.workspaceBoardByKey[key] != snapshot {
+                workbench.workspaceBoardByKey[key] = snapshot
+            }
+        }
+        workbench.workspaceBoardPhaseByKey[key] = .loaded
+        if resolvedWorkbenchHostId() == hostId,
+           activeWorkspaceId == workspaceId,
+           activeWorkspaceBoard != snapshot {
             activeWorkspaceBoard = snapshot
         }
     }
@@ -3180,7 +4111,8 @@ extension OrbitMacAppStore {
         guard let core = session?.core,
               let hostId = resolvedWorkbenchHostId(),
               let workspaceId = activeWorkspaceId, !workspaceId.isEmpty else { return false }
-        let expectedRev = activeWorkspaceBoard?.revision
+        let boardKey = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hostId, workspaceId: workspaceId)
+        let expectedRev = (workbench.workspaceBoardByKey[boardKey] ?? activeWorkspaceBoard)?.revision
         do {
             let outcome = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.updateWorkspaceBoardCas(
@@ -3194,6 +4126,8 @@ extension OrbitMacAppStore {
                     )
                 )
             }
+            workbench.workspaceBoardByKey[boardKey] = outcome.board
+            workbench.workspaceBoardPhaseByKey[boardKey] = .loaded
             if activeWorkspaceBoard != outcome.board {
                 activeWorkspaceBoard = outcome.board
             }
@@ -3235,21 +4169,38 @@ extension OrbitMacAppStore {
         let snapshot = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             core.workspaceBoard(hostId: hostId, workspaceId: workspaceId)
         }
-        if resolvedWorkbenchHostId() == hostId, activeWorkspaceBoard != snapshot {
+        let boardKey = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hostId, workspaceId: workspaceId)
+        if let snapshot {
+            workbench.workspaceBoardByKey[boardKey] = snapshot
+        }
+        workbench.workspaceBoardPhaseByKey[boardKey] = .loaded
+        if resolvedWorkbenchHostId() == hostId, activeWorkspaceId == workspaceId, activeWorkspaceBoard != snapshot {
             activeWorkspaceBoard = snapshot
         }
         showToast(OrbitL10n.tr("Reset workspace BOARD.md"), style: .success)
     }
 
     public func refreshWorkspaceScripts() async {
-        guard let core = session?.core,
-              let hostId = resolvedWorkbenchHostId(),
+        guard let hostId = resolvedWorkbenchHostId(),
               let workspaceId = activeWorkspaceId, !workspaceId.isEmpty else { return }
+        await refreshWorkspaceScriptsScoped(hostId: hostId, workspaceId: workspaceId)
+    }
+
+    func refreshWorkspaceScriptsScoped(hostId: String, workspaceId: String) async {
+        guard let core = session?.core, !hostId.isEmpty, !workspaceId.isEmpty else { return }
+        let startGen = sessionGeneration
         do {
             let scripts: [FfiWorkspaceScriptInfo] = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.fetchWorkspaceScriptsConfirmed(hostId: hostId, workspaceId: workspaceId)
             }
-            if resolvedWorkbenchHostId() == hostId, activeWorkspaceScripts != scripts {
+            guard !Task.isCancelled, session != nil, sessionGeneration == startGen else { return }
+            let key = "\(hostId)::\(workspaceId)"
+            if workbench.workspaceScriptsByKey[key] != scripts {
+                workbench.workspaceScriptsByKey[key] = scripts
+            }
+            if resolvedWorkbenchHostId() == hostId,
+               activeWorkspaceId == workspaceId,
+               activeWorkspaceScripts != scripts {
                 activeWorkspaceScripts = scripts
             }
         } catch {
@@ -3298,15 +4249,31 @@ extension OrbitMacAppStore {
     }
 
     public func refreshArtifacts() async {
-        guard let core = session?.core, let hostId = resolvedWorkbenchHostId() else { return }
-        let wsId = activeWorkspaceId
-        let agId = activeScope?.agentId
+        guard let hostId = resolvedWorkbenchHostId() else { return }
+        await refreshArtifactsScoped(hostId: hostId, workspaceId: activeWorkspaceId)
+    }
+
+    func refreshArtifactsScoped(hostId: String, workspaceId: String?) async {
+        guard let core = session?.core, !hostId.isEmpty else { return }
+        let startGen = sessionGeneration
+        workbench.inFlightArtifactHosts.insert(hostId)
+        defer {
+            workbench.inFlightArtifactHosts.remove(hostId)
+        }
         do {
-            let items: [FfiArtifactSummary] = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.listArtifacts(hostId: hostId, workspaceId: wsId, agentId: agId)
+            // Query host-wide (`workspaceId: nil, agentId: nil`) so child subagent and workspace
+            // peer artifacts are never hidden by an `agentId` filter, then prefer matching workspace.
+            let allHostItems: [FfiArtifactSummary] = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.listArtifacts(hostId: hostId, workspaceId: nil, agentId: nil)
             }
-            if resolvedWorkbenchHostId() == hostId, activeArtifacts != items {
-                activeArtifacts = items
+            guard !Task.isCancelled, session != nil, sessionGeneration == startGen else { return }
+            applyHostArtifactsAndInvalidateStaleDetails(hostId: hostId, allArtifacts: allHostItems)
+            if resolvedWorkbenchHostId() == hostId {
+                let effectiveWs = workspaceId ?? activeWorkspaceId
+                let filtered = Self.filterWorkspacePreferredArtifacts(allHostItems, workspaceId: effectiveWs)
+                if activeArtifacts != filtered {
+                    activeArtifacts = filtered
+                }
             }
         } catch {
             lastActionError = error.localizedDescription
@@ -3318,8 +4285,12 @@ extension OrbitMacAppStore {
     }
 
     @discardableResult
-    public func loadArtifactDetailForTab(artifactId: String, version: UInt32? = nil) async -> FfiArtifactDetail? {
-        guard let core = session?.core, let hostId = resolvedWorkbenchHostId() else { return nil }
+    public func loadArtifactDetailForTab(
+        artifactId: String,
+        version: UInt32? = nil,
+        hostId explicitHostId: String? = nil
+    ) async -> FfiArtifactDetail? {
+        guard let core = session?.core, let hostId = resolvedWorkbenchHostId(explicitHostId) else { return nil }
         do {
             let detail: FfiArtifactDetail = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.getArtifact(hostId: hostId, artifactId: artifactId, version: version)
@@ -3430,8 +4401,8 @@ extension OrbitMacAppStore {
             let plugins = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
                 try core.listPlugins(hostId: hostId)
             }
-            if resolvedWorkbenchHostId() == hostId, installedPlugins != plugins {
-                installedPlugins = plugins
+            if installedPluginsByHost[hostId] != plugins {
+                installedPluginsByHost[hostId] = plugins
             }
         } catch {
             lastActionError = error.localizedDescription
@@ -3541,27 +4512,19 @@ extension OrbitMacAppStore {
         endLine: Int? = nil,
         column: Int? = nil
     ) {
-        guard let scope = activeInspectorScope else { return }
-        let normalized = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return }
-        let fileName = OrbitPathLogic.basename(normalized)
-        let tab = OrbitSidePanelTab(
-            id: "\(OrbitSidePanelTabKind.fileViewer.rawValue):\(normalized)",
-            kind: .fileViewer,
-            title: fileName.isEmpty ? normalized : fileName,
-            targetId: normalized,
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let normalized = Self.normalizeWorkspaceFilePath(trimmed, cwd: activeCwd)
+        let effectivePath = normalized.isEmpty ? trimmed : normalized
+        let fileName = OrbitPathLogic.basename(effectivePath)
+        openInspectorTab(
+            .fileViewer,
+            title: fileName.isEmpty ? effectivePath : fileName,
+            targetId: effectivePath,
             focusLine: line,
             focusEndLine: endLine,
-            focusColumn: column,
-            focusNonce: UInt64(Date().timeIntervalSince1970 * 1000),
-            hostId: scope.hostId,
-            cwd: activeCwd
+            focusColumn: column
         )
-        workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = false
-        sidePanel.openTab(tab, in: scope)
-        Task { @MainActor [weak self] in
-            await self?.loadFilePreview(path: normalized)
-        }
     }
 
     public func openSideQuestionWithContext(

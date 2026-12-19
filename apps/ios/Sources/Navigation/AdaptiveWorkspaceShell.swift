@@ -2027,7 +2027,11 @@ private func workspaceHeaderMoreMenuItems(
                         OrbitHaptics.trigger(.warning)
                         if let pid = ctx.parentAgentId, !pid.isEmpty {
                             let phid = ctx.parentHostId
-                            store.archiveManagedSubagent(agent.agentId)
+                            store.archiveManagedSubagent(
+                                agent.agentId,
+                                childHostId: scopedHostId,
+                                parentHostId: phid
+                            )
                             ctx.navigateBackToParent(hostId: phid, agentId: pid)
                         } else {
                             store.archiveSession(agent.agentId, hostId: scopedHostId)

@@ -40,18 +40,22 @@ public enum OrbitGlobalHotkeyPreset: String, CaseIterable, Identifiable, Sendabl
     }
 
     public var menuKeyEquivalent: String {
-        self == .disabled ? "" : " "
+        switch self {
+        case .disabled, .optionSpace:
+            // Never bind plain `⌥Space` as an NSMenu keyEquivalent where it hijacks non-breaking space typing.
+            return ""
+        case .controlOptionSpace, .controlShiftSpace:
+            return " "
+        }
     }
 
     public var menuModifierMask: NSEvent.ModifierFlags {
         switch self {
         case .controlOptionSpace:
             return [.control, .option]
-        case .optionSpace:
-            return [.option]
         case .controlShiftSpace:
             return [.control, .shift]
-        case .disabled:
+        case .optionSpace, .disabled:
             return []
         }
     }

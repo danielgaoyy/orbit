@@ -1013,6 +1013,70 @@ public struct OrbitSidebarConversationRowModel: Equatable, Sendable {
     public let isGroupedChild: Bool
     public let matchedTitleIndices: [Int]?
     public let tooltip: String
+
+    public init(
+        threadKey: String,
+        hostId: String,
+        agentId: String,
+        title: String,
+        contextLabel: String?,
+        isPinned: Bool,
+        isSelected: Bool,
+        isUnread: Bool,
+        isRunning: Bool,
+        isAlertOrActive: Bool,
+        canQuickArchive: Bool,
+        leftGlyph: OrbitMacSidebarLeftGlyph,
+        worktreeBranch: String?,
+        updatedEpochSec: TimeInterval?,
+        leadingIndent: CGFloat,
+        projectId: String?,
+        workspaceId: String?,
+        scopeKey: String,
+        sectionKind: SectionKind,
+        cwd: String,
+        isWorktree: Bool,
+        isProjectGitRepo: Bool,
+        isSubagent: Bool,
+        isRoutedConversation: Bool,
+        isForegroundRunning: Bool,
+        hasUnsentDraft: Bool,
+        isKeyboardFocused: Bool,
+        isGroupedChild: Bool,
+        matchedTitleIndices: [Int]?,
+        tooltip: String = ""
+    ) {
+        self.threadKey = threadKey
+        self.hostId = hostId
+        self.agentId = agentId
+        self.title = title
+        self.contextLabel = contextLabel
+        self.isPinned = isPinned
+        self.isSelected = isSelected
+        self.isUnread = isUnread
+        self.isRunning = isRunning
+        self.isAlertOrActive = isAlertOrActive
+        self.canQuickArchive = canQuickArchive
+        self.leftGlyph = leftGlyph
+        self.worktreeBranch = worktreeBranch
+        self.updatedEpochSec = updatedEpochSec
+        self.leadingIndent = leadingIndent
+        self.projectId = projectId
+        self.workspaceId = workspaceId
+        self.scopeKey = scopeKey
+        self.sectionKind = sectionKind
+        self.cwd = cwd
+        self.isWorktree = isWorktree
+        self.isProjectGitRepo = isProjectGitRepo
+        self.isSubagent = isSubagent
+        self.isRoutedConversation = isRoutedConversation
+        self.isForegroundRunning = isForegroundRunning
+        self.hasUnsentDraft = hasUnsentDraft
+        self.isKeyboardFocused = isKeyboardFocused
+        self.isGroupedChild = isGroupedChild
+        self.matchedTitleIndices = matchedTitleIndices
+        self.tooltip = tooltip
+    }
 }
 
 public struct OrbitSidebarProjectHeaderModel: Equatable, Sendable {
@@ -1132,6 +1196,7 @@ public final class OrbitMacSidebarStructuralIndex {
     public struct ParsedWorkspace {
         public let workspace: FfiSidebarWorkspaceGroup
         public let visibleMembers: [ParsedConversation]
+        public let allMembers: [ParsedConversation]
     }
 
     public struct ParsedProject {
@@ -1151,6 +1216,7 @@ public final class OrbitMacSidebarStructuralIndex {
     public let promotedKeys: Set<String>
     public let projectNameByThreadKey: [String: String]
     public let projectIdByThreadKey: [String: String]
+    public let workspaceTitleByThreadKey: [String: String]
     public let projectById: [String: FfiSidebarProjectGroup]
     public let workspaceByKey: [String: FfiSidebarWorkspaceGroup]
     public let conversationByKey: [String: FfiSidebarConversation]
@@ -1170,6 +1236,7 @@ public final class OrbitMacSidebarStructuralIndex {
         let rawProjects = sidebar?.projects ?? []
         var nameByThread: [String: String] = [:]
         var projIdByThread: [String: String] = [:]
+        var wsTitleByThread: [String: String] = [:]
         var projById: [String: FfiSidebarProjectGroup] = Dictionary(minimumCapacity: rawProjects.count)
         var wsByKey: [String: FfiSidebarWorkspaceGroup] = [:]
         var convByKey: [String: FfiSidebarConversation] = [:]
@@ -1183,6 +1250,9 @@ public final class OrbitMacSidebarStructuralIndex {
                     convByKey[key] = conv
                     if nameByThread[key] == nil { nameByThread[key] = project.name }
                     if projIdByThread[key] == nil { projIdByThread[key] = project.id }
+                    if ws.isCurated && wsTitleByThread[key] == nil && !ws.title.isEmpty {
+                        wsTitleByThread[key] = ws.title
+                    }
                 }
             }
             for conv in project.conversations {
@@ -1205,6 +1275,7 @@ public final class OrbitMacSidebarStructuralIndex {
 
         self.projectNameByThreadKey = nameByThread
         self.projectIdByThreadKey = projIdByThread
+        self.workspaceTitleByThreadKey = wsTitleByThread
         self.projectById = projById
         self.workspaceByKey = wsByKey
         self.conversationByKey = convByKey
@@ -1253,13 +1324,23 @@ public final class OrbitMacSidebarStructuralIndex {
             var seenWorkspaceIds: Set<String> = []
             let curated: [ParsedWorkspace] = project.workspaces.compactMap { ws in
                 guard ws.isCurated, seenWorkspaceIds.insert(ws.workspaceId).inserted else { return nil }
-                let members: [ParsedConversation] = ws.conversations.compactMap { conv in
-                    guard OrbitMacSidebarPresentation.isVisibleSidebarCard(conv.agent) else { return nil }
+                var seenInWs: Set<String> = []
+                var allWsMembers: [ParsedConversation] = []
+                var unpromotedMembers: [ParsedConversation] = []
+                for conv in ws.conversations where OrbitMacSidebarPresentation.isVisibleSidebarCard(conv.agent) {
                     let parsed = parse(conv)
-                    guard seenThreadKeys.insert(parsed.threadKey).inserted else { return nil }
-                    return parsed
+                    if seenInWs.insert(parsed.threadKey).inserted {
+                        allWsMembers.append(parsed)
+                    }
+                    if seenThreadKeys.insert(parsed.threadKey).inserted {
+                        unpromotedMembers.append(parsed)
+                    }
                 }
-                return ParsedWorkspace(workspace: ws, visibleMembers: members)
+                return ParsedWorkspace(
+                    workspace: ws,
+                    visibleMembers: unpromotedMembers,
+                    allMembers: allWsMembers
+                )
             }
 
             let unclassifiedRaw = OrbitMacSidebarPresentation.visibleUnclassifiedConversations(
@@ -1392,15 +1473,6 @@ public final class OrbitMacSidebarStructuralIndex {
             )
             let resolvedProjectId = projectId ?? projectIdByThreadKey[parsed.threadKey]
             let project = resolvedProjectId.flatMap { projectById[$0] }
-            let projectName = project?.name ?? projectNameByThreadKey[parsed.threadKey]
-            let hostName = hostsById[item.hostId]?.displayName
-            let tooltip = OrbitMacSidebarPresentation.buildConversationTooltip(
-                conversation: item,
-                title: parsed.title,
-                projectName: projectName,
-                hostDisplayName: hostName,
-                hasUnsentDraft: hasUnsentDraft
-            )
             let isProjectGitRepo = (project?.isGitRepo ?? false)
                 || item.isWorktree
                 || (item.agent.worktreeBranch?.isEmpty == false)
@@ -1435,7 +1507,7 @@ public final class OrbitMacSidebarStructuralIndex {
                 isKeyboardFocused: keyboardFocusedKey == parsed.threadKey,
                 isGroupedChild: isGroupedChild,
                 matchedTitleIndices: matchedTitleIndices,
-                tooltip: tooltip
+                tooltip: ""
             )
         }
 
@@ -1448,7 +1520,7 @@ public final class OrbitMacSidebarStructuralIndex {
                 title: parsed.title,
                 projectName: projName,
                 hostDisplayName: resolveHostName(for: parsed.item.hostId),
-                groupTitle: nil,
+                groupTitle: workspaceTitleByThreadKey[parsed.threadKey],
                 filterQuery: trimmedFilter
             )
             return res.matched ? (parsed, res.titleIndices) : nil
@@ -1485,7 +1557,7 @@ public final class OrbitMacSidebarStructuralIndex {
                 title: parsed.title,
                 projectName: projName,
                 hostDisplayName: resolveHostName(for: parsed.item.hostId),
-                groupTitle: nil,
+                groupTitle: workspaceTitleByThreadKey[parsed.threadKey],
                 filterQuery: trimmedFilter
             )
             return res.matched ? (parsed, res.titleIndices) : nil
@@ -1578,7 +1650,20 @@ public final class OrbitMacSidebarStructuralIndex {
                 guard isTextFiltering else {
                     return FilteredWorkspace(parsed: parsedWs, members: orderedMembers.map { ($0, nil) })
                 }
-                let matchedMembers: [(ParsedConversation, [Int]?)] = orderedMembers.compactMap { member in
+                let wsTitleMatched = OrbitSidebarFilterLogic.matchSidebarThread(
+                    trimmedFilter: trimmedFilter,
+                    effectiveTitle: ws.title,
+                    projectName: project.name,
+                    hostDisplayName: hostName,
+                    hostId: project.hostId,
+                    provider: nil,
+                    providerLabel: nil,
+                    branch: ws.gitBranch,
+                    handle: nil,
+                    groupTitle: ws.title
+                ).matched
+
+                let matchedUnpromotedMembers: [(ParsedConversation, [Int]?)] = orderedMembers.compactMap { member in
                     let res = OrbitMacSidebarPresentation.matchConversation(
                         member.item,
                         title: member.title,
@@ -1589,8 +1674,37 @@ public final class OrbitMacSidebarStructuralIndex {
                     )
                     return res.matched ? (member, res.titleIndices) : nil
                 }
-                guard !matchedMembers.isEmpty else { return nil }
-                return FilteredWorkspace(parsed: parsedWs, members: matchedMembers)
+
+                // Also evaluate pinned / needs-attention members of this workspace so promoted-only
+                // workspaces remain visible during search (`⌘⇧F`).
+                let hasMatchedPromotedMember: Bool = {
+                    guard matchedUnpromotedMembers.isEmpty && !wsTitleMatched else { return false }
+                    return parsedWs.allMembers.contains { member in
+                        guard promotedKeys.contains(member.threadKey) else { return false }
+                        return OrbitMacSidebarPresentation.matchConversation(
+                            member.item,
+                            title: member.title,
+                            projectName: project.name,
+                            hostDisplayName: hostName,
+                            groupTitle: ws.title,
+                            filterQuery: trimmedFilter
+                        ).matched
+                    }
+                }()
+
+                guard wsTitleMatched || !matchedUnpromotedMembers.isEmpty || hasMatchedPromotedMember else {
+                    return nil
+                }
+                let effectiveMembers: [(ParsedConversation, [Int]?)] = {
+                    if !matchedUnpromotedMembers.isEmpty {
+                        return matchedUnpromotedMembers
+                    }
+                    if wsTitleMatched {
+                        return orderedMembers.map { ($0, nil) }
+                    }
+                    return []
+                }()
+                return FilteredWorkspace(parsed: parsedWs, members: effectiveMembers)
             }
 
             let filteredUnclassified: [(ParsedConversation, [Int]?)] = orderedUnclassified.compactMap { parsed in
@@ -1607,7 +1721,8 @@ public final class OrbitMacSidebarStructuralIndex {
             }
 
             if isTextFiltering {
-                let projectMatchCount = filteredUnclassified.count + filteredWorkspaces.reduce(0) { $0 + $1.members.count }
+                let projectMatchCount = filteredUnclassified.count
+                    + filteredWorkspaces.reduce(0) { $0 + max(1, $1.members.count) }
                 guard projectMatchCount > 0 else { continue }
                 totalFilteredConversationMatches += projectMatchCount
             }

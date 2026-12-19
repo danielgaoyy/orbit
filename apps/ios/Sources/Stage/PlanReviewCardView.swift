@@ -852,7 +852,7 @@ struct OrbitBoundedDockScroll<Content: View>: View {
 
 /// Calm collapsible Session Plan Shelf docked above the composer (matching Desktop `ComposerPlanShelf`).
 struct SessionPlanShelfView: View {
-    let store: OrbitIosStore
+    @ObservedObject var store: OrbitIosStore
     let viewportCap: CGFloat
     @ObservedObject private var stageState: OrbitStageStreamState
     @Environment(\.orbitPalette) private var palette
@@ -861,7 +861,7 @@ struct SessionPlanShelfView: View {
     @State private var shelfHeaderHeight: CGFloat = OrbitSpacing.hitTarget
 
     init(store: OrbitIosStore, viewportCap: CGFloat) {
-        self.store = store
+        self._store = ObservedObject(wrappedValue: store)
         self.viewportCap = viewportCap
         self._stageState = ObservedObject(wrappedValue: store.stageState)
     }

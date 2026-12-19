@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 // MARK: - Phase 4 Store Extensions (MenuBar Approvals, 16-Section Settings & Automations)
@@ -7,41 +8,97 @@ extension OrbitMacAppStore {
         Int(fleet.totalPendingApprovals)
     }
 
+    public var effectiveSettingsHostId: String? {
+        if let hid = ui.settingsHostId?.trimmingCharacters(in: .whitespacesAndNewlines), !hid.isEmpty {
+            return hid
+        }
+        return fleet.selectedHostId ?? fleet.hosts.first?.hostId
+    }
+
+    private static func nonEmptyHostId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public func installedPlugins(forHostId hostId: String?) -> [FfiInstalledPlugin] {
+        guard let hid = Self.nonEmptyHostId(hostId) ?? effectiveSettingsHostId else { return [] }
+        return installedPluginsByHost[hid] ?? []
+    }
+
+    public func sandboxPolicy(forHostId hostId: String?) -> FfiSandboxPolicy? {
+        guard let hid = Self.nonEmptyHostId(hostId) ?? effectiveSettingsHostId else { return nil }
+        return sandboxPolicyByHost[hid]
+    }
+
+    public func taskRoutingPolicyJson(forHostId hostId: String?) -> String {
+        guard let hid = Self.nonEmptyHostId(hostId) ?? effectiveSettingsHostId else { return "" }
+        return taskRoutingPolicyJsonByHost[hid] ?? ""
+    }
+
+    public func voiceConfigJson(forHostId hostId: String?) -> String {
+        guard let hid = Self.nonEmptyHostId(hostId) ?? effectiveSettingsHostId else { return "" }
+        return voiceConfigJsonByHost[hid] ?? ""
+    }
+
+    public func cliHarnessesJson(forHostId hostId: String?) -> String {
+        guard let hid = Self.nonEmptyHostId(hostId) ?? effectiveSettingsHostId else { return "" }
+        return cliHarnessesJsonByHost[hid] ?? ""
+    }
+
     /// Dispatches a prompt directly from the global Quick Dispatch floating panel WITHOUT reading,
-    /// overwriting, or clearing `store.composer` or its staged attachments.
+    /// overwriting, or clearing `store.composer` or its staged attachments, and without stealing
+    /// main-window draft Inspector tabs.
     public func dispatchQuickPrompt(_ rawPrompt: String, startNewSession: Bool) async {
         let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let core = session?.core else { return }
 
         if startNewSession || activeScope == nil {
-            guard let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else {
+            guard let hostId = activeComposerHostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId else {
                 showToast(OrbitL10n.tr("Connect or pair a host first"))
                 return
             }
             let cwd = draftCwd.isEmpty ? "~" : draftCwd
             let provider = draftProvider
-            let mode = draftMode
+            let acpAgentId: String? = provider == .acp ? draftAcpAgentId : nil
+            let model = draftModel
+            let effort = effectiveComposerEffort
+            let fastMode: Bool? = effectiveComposerSupportsFastMode ? effectiveComposerFastMode : nil
+            let mode = OrbitMacComposerLogic.normalizePermissionMode(draftMode)
+            let workspaceId = composerParity.draftWorkspaceId
+            let profileId = composerParity.draftProfileId
+            let desktop = session?.desktop
+
+            let req = FfiCreateSessionRequest(
+                hostId: hostId,
+                cwd: cwd,
+                extraDirs: [],
+                provider: provider,
+                acpAgentId: acpAgentId,
+                model: model,
+                effort: effort,
+                fastMode: fastMode,
+                mode: mode,
+                initialPrompt: trimmed,
+                initialDisplayPrompt: trimmed,
+                initialBadges: [],
+                worktreeBranch: nil,
+                workspaceId: workspaceId,
+                handle: nil,
+                autoCluster: nil,
+                accountSlotId: nil
+            )
             let createdAgentId: String = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.createAgentFull(
-                    hostId: hostId,
-                    cwd: cwd,
-                    extraDirs: [],
-                    provider: provider,
-                    acpAgentId: nil,
-                    model: nil,
-                    effort: nil,
-                    mode: mode,
-                    initialPrompt: trimmed,
-                    initialDisplayPrompt: trimmed,
-                    initialBadges: [],
-                    worktreeBranch: nil
-                )
+                if let desktop {
+                    return desktop.createSessionWithProfile(req: req, profileId: profileId)
+                }
+                return core.createSession(req: req)
             }
             guard !createdAgentId.isEmpty else {
                 showToast(OrbitL10n.tr("Failed to start new session"))
                 return
             }
-            promoteDraftSidePanelScope(hostId: hostId, toAgentId: createdAgentId)
             selectSession(hostId: hostId, agentId: createdAgentId)
             await fleet.refreshSidebar(core: core)
             return
@@ -259,11 +316,14 @@ extension OrbitMacAppStore {
 
     // MARK: - 16-Section Settings & Automations Hydration
 
-    public func refreshSettingsAndAutomations(for section: OrbitMacSettingsSection? = nil) async {
+    public func refreshSettingsAndAutomations(
+        for section: OrbitMacSettingsSection? = nil,
+        hostId explicitHostId: String? = nil
+    ) async {
         guard let core = session?.core, let desktop = session?.desktop else { return }
         settingsRefreshGeneration &+= 1
         let gen = settingsRefreshGeneration
-        let targetHostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId
+        let targetHostId = Self.nonEmptyHostId(explicitHostId) ?? effectiveSettingsHostId
 
         let wantAll = section == nil
         let wantSshHosts = wantAll || section == .hosts || section == .relay
@@ -306,7 +366,9 @@ extension OrbitMacAppStore {
                             (try? core.listPlugins(hostId: hostId)) ?? []
                         }
                         guard self.settingsRefreshGeneration == gen else { return }
-                        if self.installedPlugins != plugins { self.installedPlugins = plugins }
+                        if self.installedPluginsByHost[hostId] != plugins {
+                            self.installedPluginsByHost[hostId] = plugins
+                        }
                     }
                 }
                 if wantSandbox {
@@ -315,7 +377,9 @@ extension OrbitMacAppStore {
                             (try? core.getSandboxConfig(hostId: hostId)) ?? nil
                         }
                         guard self.settingsRefreshGeneration == gen else { return }
-                        if self.activeSandboxPolicy != sandbox { self.activeSandboxPolicy = sandbox }
+                        if self.sandboxPolicyByHost[hostId] != sandbox {
+                            self.sandboxPolicyByHost[hostId] = sandbox
+                        }
                     }
                 }
                 if wantRouting {
@@ -324,7 +388,9 @@ extension OrbitMacAppStore {
                             (try? core.getTaskRoutingPolicyJson(hostId: hostId)) ?? ""
                         }
                         guard self.settingsRefreshGeneration == gen else { return }
-                        if self.taskRoutingPolicyJson != routing { self.taskRoutingPolicyJson = routing }
+                        if self.taskRoutingPolicyJsonByHost[hostId] != routing {
+                            self.taskRoutingPolicyJsonByHost[hostId] = routing
+                        }
                     }
                 }
                 if wantVoice {
@@ -333,7 +399,9 @@ extension OrbitMacAppStore {
                             (try? desktop.getVoiceConfigJson(hostId: hostId)) ?? ""
                         }
                         guard self.settingsRefreshGeneration == gen else { return }
-                        if self.voiceConfigJson != voice { self.voiceConfigJson = voice }
+                        if self.voiceConfigJsonByHost[hostId] != voice {
+                            self.voiceConfigJsonByHost[hostId] = voice
+                        }
                     }
                 }
                 if wantHarnesses {
@@ -342,7 +410,9 @@ extension OrbitMacAppStore {
                             (try? core.listCliHarnessesJson(hostId: hostId, includeAcp: true)) ?? ""
                         }
                         guard self.settingsRefreshGeneration == gen else { return }
-                        if self.cliHarnessesJson != harnesses { self.cliHarnessesJson = harnesses }
+                        if self.cliHarnessesJsonByHost[hostId] != harnesses {
+                            self.cliHarnessesJsonByHost[hostId] = harnesses
+                        }
                     }
                 }
             }
@@ -380,6 +450,162 @@ extension OrbitMacAppStore {
         }
     }
 
+    // MARK: - Store-Persisted Cloud Sync OAuth Device-Code Flow
+
+    public var activeCloudAuthFlow: FfiCloudAuthFlowStart? {
+        get { ui.activeCloudAuthFlow }
+        set { ui.activeCloudAuthFlow = newValue }
+    }
+
+    private static func validatedCloudAuthWebURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host,
+              !host.isEmpty,
+              url.user == nil,
+              url.password == nil else {
+            return nil
+        }
+        return url
+    }
+
+    public func startCloudSyncAuthFlow(
+        provider: FfiCloudAuthProvider,
+        serverUrlOverride: String? = nil,
+        openBrowser: Bool = true
+    ) async {
+        guard let core = session?.core else { return }
+        let trimmedOverride = serverUrlOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedOverride = (trimmedOverride?.isEmpty == false) ? trimmedOverride : nil
+        ui.isStartingCloudAuthFlow = true
+        ui.cloudAuthLastError = nil
+        defer { ui.isStartingCloudAuthFlow = false }
+
+        do {
+            let flow = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.cloudSyncStartAuthFlow(
+                    provider: provider,
+                    serverUrlOverride: resolvedOverride
+                )
+            }
+            guard session != nil else { return }
+            adoptCloudSyncAuthFlow(flow, serverUrlOverride: resolvedOverride)
+            if openBrowser {
+                if let url = Self.validatedCloudAuthWebURL(flow.authorizeUrl) {
+                    NSWorkspace.shared.open(url)
+                } else {
+                    ui.cloudAuthLastError = OrbitL10n.tr(
+                        "Blocked unsafe verification URL (only http/https URLs without credentials are allowed)."
+                    )
+                }
+            }
+        } catch {
+            ui.cloudAuthLastError = error.localizedDescription
+            showToast(error.localizedDescription, style: .error)
+        }
+    }
+
+    public func adoptCloudSyncAuthFlow(
+        _ flow: FfiCloudAuthFlowStart,
+        serverUrlOverride: String? = nil
+    ) {
+        ui.cloudAuthPollTask?.cancel()
+        ui.cloudAuthCountdownTask?.cancel()
+        let trimmedOverride = serverUrlOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedOverride = (trimmedOverride?.isEmpty == false) ? trimmedOverride : nil
+
+        ui.activeCloudAuthFlow = flow
+        ui.cloudAuthServerUrlOverride = resolvedOverride
+        ui.cloudAuthFlowExpiresAt = Date().addingTimeInterval(TimeInterval(flow.expiresInSecs))
+        ui.cloudAuthRemainingSeconds = Int(flow.expiresInSecs)
+        ui.cloudAuthLastError = nil
+
+        ui.cloudAuthCountdownTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.ui.activeCloudAuthFlow?.flowId == flow.flowId else { return }
+                if let exp = self.ui.cloudAuthFlowExpiresAt {
+                    let remaining = max(0, Int(exp.timeIntervalSinceNow.rounded(.up)))
+                    self.ui.cloudAuthRemainingSeconds = remaining
+                    if remaining == 0 {
+                        self.cancelCloudSyncAuthFlow()
+                        self.ui.cloudAuthLastError = OrbitL10n.tr("Sign-in session expired. Please try again.")
+                        return
+                    }
+                }
+                do {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                } catch {
+                    return
+                }
+            }
+        }
+
+        ui.cloudAuthPollTask = Task { @MainActor [weak self] in
+            var intervalSecs = max(UInt64(2), flow.intervalSecs)
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: intervalSecs * 1_000_000_000)
+                } catch {
+                    return
+                }
+                guard let self,
+                      !Task.isCancelled,
+                      let core = self.session?.core,
+                      self.ui.activeCloudAuthFlow?.flowId == flow.flowId else {
+                    return
+                }
+                do {
+                    let poll = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                        try core.cloudSyncPollAuthFlow(
+                            flowId: flow.flowId,
+                            pollSecret: flow.pollSecret,
+                            serverUrlOverride: resolvedOverride
+                        )
+                    }
+                    guard !Task.isCancelled,
+                          self.session != nil,
+                          self.ui.activeCloudAuthFlow?.flowId == flow.flowId else {
+                        return
+                    }
+                    switch poll.status {
+                    case .pending:
+                        if let nextInt = poll.intervalSecs, nextInt > 0 {
+                            intervalSecs = max(UInt64(2), nextInt)
+                        }
+                    case .slowDown:
+                        intervalSecs = min(UInt64(30), (poll.intervalSecs ?? intervalSecs) + 5)
+                    case .authorized:
+                        self.cancelCloudSyncAuthFlow()
+                        if let nextStatus = poll.syncStatus {
+                            self.cloudSyncStatus = nextStatus
+                        }
+                        await self.reconcileAfterCloudSyncCompletion()
+                        self.showToast(OrbitL10n.tr("Signed in to Orbit Cloud Sync"), style: .success)
+                        return
+                    case .expired:
+                        self.cancelCloudSyncAuthFlow()
+                        self.ui.cloudAuthLastError = poll.error ?? OrbitL10n.tr("Sign-in session expired.")
+                        return
+                    case .denied:
+                        self.cancelCloudSyncAuthFlow()
+                        self.ui.cloudAuthLastError = poll.error ?? OrbitL10n.tr("Sign-in was denied.")
+                        return
+                    }
+                } catch {
+                    self.cancelCloudSyncAuthFlow()
+                    self.ui.cloudAuthLastError = error.localizedDescription
+                    return
+                }
+            }
+        }
+    }
+
+    public func cancelCloudSyncAuthFlow() {
+        ui.cancelActiveCloudAuthFlow()
+    }
+
     public func triggerCloudSyncNow() async {
         guard let core = session?.core else { return }
         do {
@@ -393,23 +619,30 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func refreshActiveHostQuotas() async {
-        guard let core = session?.core, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+    public func refreshActiveHostQuotas(hostId explicitHostId: String? = nil) async {
+        guard let core = session?.core,
+              let hostId = Self.nonEmptyHostId(explicitHostId) ?? effectiveSettingsHostId else { return }
         await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             core.refreshQuotas(hostId: hostId)
         }
         await fleet.refreshHostDetail(hostId: hostId, core: core)
     }
 
-    public func setPluginEnabled(pluginId: String, enabled: Bool) async {
-        guard let core = session?.core, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+    public func setPluginEnabled(
+        pluginId: String,
+        enabled: Bool,
+        hostId explicitHostId: String? = nil
+    ) async {
+        guard let core = session?.core,
+              let hostId = Self.nonEmptyHostId(explicitHostId) ?? effectiveSettingsHostId else { return }
         do {
             try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.setPluginEnabled(hostId: hostId, pluginId: pluginId, enabled: enabled)
             }
-            installedPlugins = await OrbitCoreExecutor.shared.run(lane: .utility) {
+            let refreshed = await OrbitCoreExecutor.shared.run(lane: .utility) {
                 (try? core.listPlugins(hostId: hostId)) ?? []
             }
+            installedPluginsByHost[hostId] = refreshed
         } catch {
             showToast(error.localizedDescription)
         }
@@ -417,7 +650,7 @@ extension OrbitMacAppStore {
 
     public func controlGoalRun(hostId explicitHostId: String? = nil, goalId: String, action: FfiGoalControlAction) async {
         guard let core = session?.core,
-              let hostId = explicitHostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+              let hostId = Self.nonEmptyHostId(explicitHostId) ?? effectiveSettingsHostId else { return }
         do {
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.controlGoalRun(hostId: hostId, goalId: goalId, action: action)
@@ -430,7 +663,7 @@ extension OrbitMacAppStore {
 
     public func toggleSchedulePaused(_ schedule: FfiScheduleSpec, hostId explicitHostId: String? = nil) async {
         guard let core = session?.core,
-              let hostId = explicitHostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+              let hostId = Self.nonEmptyHostId(explicitHostId) ?? effectiveSettingsHostId else { return }
         let shouldPause = schedule.status == .active
         await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             if shouldPause {
@@ -444,42 +677,46 @@ extension OrbitMacAppStore {
 
     public func runScheduleOnce(_ schedule: FfiScheduleSpec, hostId explicitHostId: String? = nil) async {
         guard let core = session?.core,
-              let hostId = explicitHostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+              let hostId = Self.nonEmptyHostId(explicitHostId) ?? effectiveSettingsHostId else { return }
         await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             core.runScheduleOnce(hostId: hostId, scheduleId: schedule.scheduleId)
         }
         showToast("\(OrbitL10n.tr("Triggered schedule")) \(schedule.name)")
     }
 
-    public func unarchiveAgent(agentId: String) async {
-        guard let core = session?.core, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+    public func unarchiveAgent(agentId: String, hostId explicitHostId: String? = nil) async {
+        guard let core = session?.core,
+              let hostId = Self.nonEmptyHostId(explicitHostId) ?? effectiveSettingsHostId else { return }
         await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             core.unarchiveAgent(hostId: hostId, agentId: agentId)
         }
+        await fleet.refreshHostDetail(hostId: hostId, core: core)
         await refreshFleetAndActiveStage()
         showToast(OrbitL10n.tr("Restored archived session"))
     }
 
-    public func saveTaskRoutingPolicyJson(_ json: String) async {
-        guard let core = session?.core, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+    public func saveTaskRoutingPolicyJson(_ json: String, hostId explicitHostId: String? = nil) async {
+        guard let core = session?.core,
+              let hostId = Self.nonEmptyHostId(explicitHostId) ?? effectiveSettingsHostId else { return }
         do {
             let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.updateTaskRoutingPolicyJson(hostId: hostId, policyJson: json)
             }
-            taskRoutingPolicyJson = updated
+            taskRoutingPolicyJsonByHost[hostId] = updated
             showToast(OrbitL10n.tr("Updated Task Routing policy"))
         } catch {
             showToast(error.localizedDescription)
         }
     }
 
-    public func saveVoiceConfigJson(_ json: String) async {
-        guard let desktop = session?.desktop, let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else { return }
+    public func saveVoiceConfigJson(_ json: String, hostId explicitHostId: String? = nil) async {
+        guard let desktop = session?.desktop,
+              let hostId = Self.nonEmptyHostId(explicitHostId) ?? effectiveSettingsHostId else { return }
         do {
             let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.updateVoiceConfigJson(hostId: hostId, configJson: json)
             }
-            voiceConfigJson = updated
+            voiceConfigJsonByHost[hostId] = updated
             showToast(OrbitL10n.tr("Updated Voice configuration"))
         } catch {
             showToast(error.localizedDescription)
@@ -762,8 +999,9 @@ extension OrbitMacAppStore {
         let nextSibling = wasSelected ? nextSiblingSessionAfterRemoving(hostId: hostId, agentId: agentId) : nil
         let title = conversationTitle(hostId: hostId, agentId: agentId)
         let draftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: agentId)
-        let savedDraftText = (composer.activeDraftKey == draftKey) ? composer.text : ""
+        let savedDraftText = composer.cachedDraftText(forKey: draftKey)
         let savedAttachments = attachmentsByDraftKey[draftKey] ?? []
+        let savedRichAttachments = composerParity.richAttachmentsByDraftKey[draftKey] ?? []
 
         recordPendingArchiveUndo(
             OrbitMacPendingArchiveUndoRecord(
@@ -773,6 +1011,7 @@ extension OrbitMacAppStore {
                 draftKey: draftKey,
                 savedDraftText: savedDraftText,
                 savedAttachments: savedAttachments,
+                savedRichAttachments: savedRichAttachments,
                 archivedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
             )
         )
@@ -785,6 +1024,8 @@ extension OrbitMacAppStore {
             self.stagePool.evict(targetScope)
             self.cleanupInspectorResources(for: targetScope)
             self.attachmentsByDraftKey.removeValue(forKey: draftKey)
+            self.composerParity.richAttachmentsByDraftKey.removeValue(forKey: draftKey)
+            self.composerParity.dirtyRichAttachmentDraftKeys.remove(draftKey)
             self.lastCheckedApprovalSeqByScope.removeValue(forKey: "\(hostId)::\(agentId)")
             if wasSelected {
                 if let nextSibling {
@@ -793,7 +1034,9 @@ extension OrbitMacAppStore {
                     self.startNewSessionDraft(hostId: hostId)
                 }
             }
+            await self.fleet.refreshHostDetail(hostId: hostId, core: core)
             await self.fleet.refreshSidebar(core: core)
+            self.syncDerivedActiveState()
             self.showToast(
                 OrbitL10n.fmt("Archived %@", title),
                 style: .info,

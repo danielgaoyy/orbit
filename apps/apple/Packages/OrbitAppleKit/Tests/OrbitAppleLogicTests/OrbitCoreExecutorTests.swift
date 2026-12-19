@@ -139,4 +139,34 @@ final class OrbitCoreExecutorTests: XCTestCase {
         releaseBlocker.signal()
         _ = await blocker.value
     }
+
+    func testLocalStoreLaneRemainsResponsiveWhileUtilityLaneIsSaturated() async {
+        let executor = OrbitCoreExecutor(
+            interactiveWidth: 1,
+            initiatedWidth: 1,
+            utilityWidth: 1,
+            localStoreWidth: 2
+        )
+        let utilityStarted = DispatchSemaphore(value: 0)
+        let releaseUtility = DispatchSemaphore(value: 0)
+
+        let slowUtilityProbe = Task {
+            await executor.run(lane: .utility) {
+                utilityStarted.signal()
+                releaseUtility.wait()
+                return "utility-done"
+            }
+        }
+        XCTAssertEqual(utilityStarted.wait(timeout: .now() + 2), .success)
+
+        // While `.utility` is 100% blocked, `.localStore` draft reads/writes complete immediately!
+        let localRead = await executor.run(lane: .localStore) {
+            "draft-sqlite-hit"
+        }
+        XCTAssertEqual(localRead, "draft-sqlite-hit")
+
+        releaseUtility.signal()
+        let utilityResult = await slowUtilityProbe.value
+        XCTAssertEqual(utilityResult, "utility-done")
+    }
 }

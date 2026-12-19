@@ -91,6 +91,18 @@ private enum OrbitStepTracePresentationCache {
         }
     }
 
+    enum GenericToolClassification {
+        case timer(OrbitRichTimerToolCall)
+        case waitAgents(Int)
+        case peerMessage
+        case standard
+    }
+
+    private final class GenericToolClassBox: NSObject {
+        let value: GenericToolClassification
+        init(_ value: GenericToolClassification) { self.value = value }
+    }
+
     private static let stringArrayCache: NSCache<NSString, StringArrayBox> = {
         let c = NSCache<NSString, StringArrayBox>()
         c.countLimit = 256
@@ -114,6 +126,37 @@ private enum OrbitStepTracePresentationCache {
         c.countLimit = 256
         return c
     }()
+
+    private static let genericToolClassCache: NSCache<NSString, GenericToolClassBox> = {
+        let c = NSCache<NSString, GenericToolClassBox>()
+        c.countLimit = 512
+        return c
+    }()
+
+    static func classifyGenericTool(toolName: String, argumentsJson: String) -> GenericToolClassification {
+        let key = "\(toolName):\(argumentsJson.hashValue):\(argumentsJson.utf8.count)" as NSString
+        if let hit = genericToolClassCache.object(forKey: key) {
+            return hit.value
+        }
+        let resolved: GenericToolClassification
+        if let timerCall = OrbitStageParityLogic.parseDetailedTimerToolCall(
+            toolName: toolName,
+            argumentsJson: argumentsJson
+        ) {
+            resolved = .timer(timerCall)
+        } else if let waitCount = OrbitStageParityLogic.parseWaitAgentsToolCall(
+            toolName: toolName,
+            argumentsJson: argumentsJson
+        ) {
+            resolved = .waitAgents(waitCount)
+        } else if OrbitStageParityLogic.classifyGenericSubagentTool(toolName) == .message {
+            resolved = .peerMessage
+        } else {
+            resolved = .standard
+        }
+        genericToolClassCache.setObject(GenericToolClassBox(resolved), forKey: key)
+        return resolved
+    }
 
     static func stringArray(key: String, fromJson raw: String) -> [String] {
         let cacheKey = "\(key):\(raw.hashValue):\(raw.utf8.count)" as NSString
@@ -369,7 +412,7 @@ struct OrbitMacBoundedScrollBox<Content: View>: View {
 
 /// Completed-turn summary disclosure (`Worked for 12s`), honoring `stepDisplayMode`
 /// and persisted manual toggles in `OrbitMacDisclosureCoordinator` with Tauri `TurnWorkedDisclosure` parity.
-struct OrbitMacTurnWorkedDisclosure: View {
+struct OrbitMacTurnWorkedDisclosure: View, Equatable {
     let fold: OrbitStageCompletedWorkFold
     let cwd: String
     let density: OrbitPlatformDensity
@@ -382,6 +425,20 @@ struct OrbitMacTurnWorkedDisclosure: View {
     let liveSubagents: [OrbitOverviewSubagentItem]
     var subagentEntries: [FfiSessionSubagentEntry] = []
     let onAskSideQuestion: ((String) -> Void)?
+
+    static func == (lhs: OrbitMacTurnWorkedDisclosure, rhs: OrbitMacTurnWorkedDisclosure) -> Bool {
+        lhs.router === rhs.router
+            && lhs.cwd == rhs.cwd
+            && lhs.density == rhs.density
+            && lhs.highlightQuery == rhs.highlightQuery
+            && lhs.agentId == rhs.agentId
+            && lhs.turnIndex == rhs.turnIndex
+            && lhs.anchorSeq == rhs.anchorSeq
+            && lhs.stepDisplayMode == rhs.stepDisplayMode
+            && lhs.liveSubagents == rhs.liveSubagents
+            && lhs.subagentEntries == rhs.subagentEntries
+            && lhs.fold == rhs.fold
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isExpanded: Bool
@@ -1583,31 +1640,30 @@ private struct OrbitMacStepItemRow: View, Equatable {
         stepDescriptor: FfiToolStepDescriptor?,
         diffFiles: [FfiDiffFile]
     ) -> some View {
-        // Dedicated specialized tool renderers for Timer, `wait_agents`, and Peer Message calls.
+        // Dedicated specialized tool renderers for Timer, `wait_agents`, and Peer Message calls
+        // (memoized in `OrbitStepTracePresentationCache` so active turns never re-parse JSON on 30Hz ticks).
         if case let .generic(toolName, argumentsJson) = detail {
-            if let timerCall = OrbitStageParityLogic.parseDetailedTimerToolCall(
+            switch OrbitStepTracePresentationCache.classifyGenericTool(
                 toolName: toolName,
                 argumentsJson: argumentsJson
             ) {
+            case let .timer(timerCall):
                 timerToolCallRow(timerCall: timerCall, status: status, previewBody: previewBody)
-            } else if let waitCount = OrbitStageParityLogic.parseWaitAgentsToolCall(
-                toolName: toolName,
-                argumentsJson: argumentsJson
-            ) {
+            case let .waitAgents(waitCount):
                 waitAgentsToolCallCard(
                     waitCount: waitCount,
                     argumentsJson: argumentsJson,
                     status: status,
                     previewBody: previewBody
                 )
-            } else if OrbitStageParityLogic.classifyGenericSubagentTool(toolName) == .message {
+            case .peerMessage:
                 peerMessageToolCallRow(
                     toolName: toolName,
                     argumentsJson: argumentsJson,
                     status: status,
                     previewBody: previewBody
                 )
-            } else {
+            case .standard:
                 standardToolCallRow(
                     status: status,
                     summaryTitle: summaryTitle,

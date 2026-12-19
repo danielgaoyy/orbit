@@ -153,6 +153,10 @@ private struct ModelPickerRowData: Identifiable, Equatable {
     let thinkingOptions: [FfiThinkingOptionSpec]
     let isModelActive: Bool
     let resolvedEffort: FfiReasoningEffort?
+
+    var effortText: String? {
+        resolvedEffort.map(OrbitLocalEffortCatalog.label(for:))
+    }
 }
 
 private struct ModelPickerSnapshot: Equatable {
@@ -586,10 +590,18 @@ private struct ModelPickerContentView: View, Equatable {
                                         .foregroundStyle(row.isModelActive ? palette.fgPrimary : palette.fgSecondary)
                                         .lineLimit(1)
                                     Spacer(minLength: 8)
+                                    if let effortText = row.effortText, !effortText.isEmpty {
+                                        Text(effortText)
+                                            .font(.system(size: min(effortLabelSize, 16), weight: .regular))
+                                            .foregroundStyle(palette.fgMuted)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
                                     if row.isModelActive {
                                         Image(systemName: "checkmark")
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(palette.fgPrimary)
+                                            .accessibilityHidden(true)
                                     }
                                 }
                                 .padding(.horizontal, Self.innerHorizontalPadding)
@@ -601,6 +613,7 @@ private struct ModelPickerContentView: View, Equatable {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(row.isModelActive ? .isSelected : [])
                         }
                     }
                     .padding(.horizontal, Self.outerHorizontalPadding)

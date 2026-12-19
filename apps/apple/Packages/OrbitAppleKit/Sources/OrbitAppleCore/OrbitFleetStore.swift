@@ -5,6 +5,19 @@ import OrbitCoreFFI
 
 // MARK: - Shared Multi-Host Fleet & Sidebar Domain Store (iOS Strangler Fig + macOS Phase 2)
 
+/// Latest non-observable streaming activity watermark (`latestSeq` + `updatedAtRfc3339`) for a
+/// `(hostId, agentId)` session, kept up to date even when structural sidebar/host-detail equality
+/// suppresses `@Observable` view invalidations during 30Hz token streaming.
+public struct OrbitAgentActivityWatermark: Equatable, Hashable, Sendable {
+    public let latestSeq: UInt64
+    public let updatedAtRfc3339: String
+
+    public init(latestSeq: UInt64, updatedAtRfc3339: String) {
+        self.latestSeq = latestSeq
+        self.updatedAtRfc3339 = updatedAtRfc3339
+    }
+}
+
 /// `@MainActor @Observable` domain store owning the multi-host fleet overview, sidebar tree,
 /// per-host detail snapshots, and active session routing.
 ///
@@ -39,8 +52,22 @@ public final class OrbitFleetStore {
     private var sidebarGeneration: UInt64 = 0
     @ObservationIgnored
     private var hostDetailGenerationByHost: [String: UInt64] = [:]
+    @ObservationIgnored
+    private var latestActivityByScope: [OrbitSessionScopeKey: OrbitAgentActivityWatermark] = [:]
 
     public init() {}
+
+    /// Non-observing lookup of the latest `(latestSeq, updatedAtRfc3339)` seen for `(hostId, agentId)`.
+    public func latestActivityWatermark(hostId: String, agentId: String) -> OrbitAgentActivityWatermark? {
+        let scope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+        guard scope.isValid else { return nil }
+        return latestActivityByScope[scope]
+    }
+
+    public func latestActivityWatermark(for scope: OrbitSessionScopeKey) -> OrbitAgentActivityWatermark? {
+        guard scope.isValid else { return nil }
+        return latestActivityByScope[scope]
+    }
 
     public var activeHost: FfiHostCard? {
         guard let selectedHostId else { return nil }
@@ -74,6 +101,89 @@ public final class OrbitFleetStore {
         }
     }
 
+    /// Compares two `FfiAgentCard` values structurally, ignoring ONLY per-token `latestSeq` and
+    /// `updatedAtRfc3339` bumps while comparing all structural state (`agentId`, `provider`,
+    /// `statusLabel`, `isRunning`, `isForegroundRunning`, `isAwaitingPermission`, `attentionLabel`,
+    /// `title`, `cwd`, `model`, `effort`, `mode`, `workspaceId`, `parentAgentId`, `queuedPrompts`,
+    /// `isUnread`, `seenSeq`, `isPinned`, `archivedAtRfc3339`, `activityState`, `foregroundPhase`, etc.).
+    public static func agentCardEqualsStructurally(_ lhs: FfiAgentCard, _ rhs: FfiAgentCard) -> Bool {
+        var normalized = lhs
+        normalized.latestSeq = rhs.latestSeq
+        normalized.updatedAtRfc3339 = rhs.updatedAtRfc3339
+        return normalized == rhs
+    }
+
+    public static func agentCardsEqualStructurally(_ lhs: [FfiAgentCard], _ rhs: [FfiAgentCard]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for idx in lhs.indices where !agentCardEqualsStructurally(lhs[idx], rhs[idx]) {
+            return false
+        }
+        return true
+    }
+
+    private static func conversationEqualsStructurally(
+        _ lhs: FfiSidebarConversation,
+        _ rhs: FfiSidebarConversation
+    ) -> Bool {
+        lhs.hostId == rhs.hostId
+            && lhs.isWorktree == rhs.isWorktree
+            && lhs.isPinned == rhs.isPinned
+            && lhs.isUnread == rhs.isUnread
+            && lhs.seenSeq == rhs.seenSeq
+            && agentCardEqualsStructurally(lhs.agent, rhs.agent)
+    }
+
+    private static func conversationsEqualStructurally(
+        _ lhs: [FfiSidebarConversation],
+        _ rhs: [FfiSidebarConversation]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for idx in lhs.indices where !conversationEqualsStructurally(lhs[idx], rhs[idx]) {
+            return false
+        }
+        return true
+    }
+
+    private static func workspaceGroupEqualsStructurally(
+        _ lhs: FfiSidebarWorkspaceGroup,
+        _ rhs: FfiSidebarWorkspaceGroup
+    ) -> Bool {
+        guard conversationsEqualStructurally(lhs.conversations, rhs.conversations) else {
+            return false
+        }
+        var a = lhs
+        var b = rhs
+        a.conversations = []
+        b.conversations = []
+        return a == b
+    }
+
+    private static func projectGroupEqualsStructurally(
+        _ lhs: FfiSidebarProjectGroup,
+        _ rhs: FfiSidebarProjectGroup
+    ) -> Bool {
+        guard lhs.workspaces.count == rhs.workspaces.count,
+              conversationsEqualStructurally(lhs.conversations, rhs.conversations),
+              conversationsEqualStructurally(lhs.unclassifiedConversations, rhs.unclassifiedConversations) else {
+            return false
+        }
+        for idx in lhs.workspaces.indices where !workspaceGroupEqualsStructurally(lhs.workspaces[idx], rhs.workspaces[idx]) {
+            return false
+        }
+        var a = lhs
+        var b = rhs
+        // `sortWeightMs` tracks `max(conv.agent.updatedAtRfc3339)` in `orbit-client-core/src/sidebar.rs`;
+        // actual project reordering is already detected by element order across `projects[0..<count]`.
+        a.sortWeightMs = b.sortWeightMs
+        a.conversations = []
+        b.conversations = []
+        a.unclassifiedConversations = []
+        b.unclassifiedConversations = []
+        a.workspaces = []
+        b.workspaces = []
+        return a == b
+    }
+
     private static func overviewEqualsIgnoringRevision(_ lhs: FfiFleetOverview?, _ rhs: FfiFleetOverview) -> Bool {
         guard var old = lhs else { return false }
         old.revision = rhs.revision
@@ -81,15 +191,78 @@ public final class OrbitFleetStore {
     }
 
     private static func sidebarEqualsIgnoringRevision(_ lhs: FfiFleetSidebar?, _ rhs: FfiFleetSidebar) -> Bool {
-        guard var old = lhs else { return false }
-        old.revision = rhs.revision
-        return old == rhs
+        guard let old = lhs else { return false }
+        guard old.sort == rhs.sort,
+              old.filter == rhs.filter,
+              old.projects.count == rhs.projects.count,
+              old.launchpadProjects == rhs.launchpadProjects,
+              conversationsEqualStructurally(old.needsAttention, rhs.needsAttention),
+              conversationsEqualStructurally(old.pinnedConversations, rhs.pinnedConversations) else {
+            return false
+        }
+        for idx in old.projects.indices where !projectGroupEqualsStructurally(old.projects[idx], rhs.projects[idx]) {
+            return false
+        }
+        return true
     }
 
     private static func hostDetailEqualsIgnoringRevision(_ lhs: FfiHostDetail?, _ rhs: FfiHostDetail) -> Bool {
-        guard var old = lhs else { return false }
-        old.revision = rhs.revision
-        return old == rhs
+        guard let old = lhs else { return false }
+        guard agentCardsEqualStructurally(old.agents, rhs.agents),
+              agentCardsEqualStructurally(old.archivedAgents, rhs.archivedAgents) else {
+            return false
+        }
+        var a = old
+        var b = rhs
+        a.revision = b.revision
+        a.agents = []
+        b.agents = []
+        a.archivedAgents = []
+        b.archivedAgents = []
+        return a == b
+    }
+
+    private func recordAgentWatermark(hostId: String, card: FfiAgentCard) {
+        let scope = OrbitSessionScopeKey(hostId: hostId, agentId: card.agentId)
+        guard scope.isValid else { return }
+        if let existing = latestActivityByScope[scope], existing.latestSeq > card.latestSeq {
+            return
+        }
+        latestActivityByScope[scope] = OrbitAgentActivityWatermark(
+            latestSeq: card.latestSeq,
+            updatedAtRfc3339: card.updatedAtRfc3339
+        )
+    }
+
+    private func recordSidebarWatermarks(_ next: FfiFleetSidebar) {
+        for conv in next.needsAttention {
+            recordAgentWatermark(hostId: conv.hostId, card: conv.agent)
+        }
+        for conv in next.pinnedConversations {
+            recordAgentWatermark(hostId: conv.hostId, card: conv.agent)
+        }
+        for project in next.projects {
+            for conv in project.conversations {
+                recordAgentWatermark(hostId: conv.hostId, card: conv.agent)
+            }
+            for conv in project.unclassifiedConversations {
+                recordAgentWatermark(hostId: conv.hostId, card: conv.agent)
+            }
+            for ws in project.workspaces {
+                for conv in ws.conversations {
+                    recordAgentWatermark(hostId: conv.hostId, card: conv.agent)
+                }
+            }
+        }
+    }
+
+    private func recordHostDetailWatermarks(_ detail: FfiHostDetail, hostId: String) {
+        for card in detail.agents {
+            recordAgentWatermark(hostId: hostId, card: card)
+        }
+        for card in detail.archivedAgents {
+            recordAgentWatermark(hostId: hostId, card: card)
+        }
     }
 
     /// Directly applies a fleet overview snapshot (useful for facade bridging and unit tests).
@@ -111,15 +284,20 @@ public final class OrbitFleetStore {
 
         // Prune removed hosts from cached details only when a stale key is actually present,
         // preventing unconditional `@Observable` invalidation of `hostDetailsById` on every tick.
+        let liveIds = Set(next.hosts.map(\.hostId))
         if !hostDetailsById.isEmpty {
-            let liveIds = Set(next.hosts.map(\.hostId))
             if hostDetailsById.keys.contains(where: { !liveIds.contains($0) }) {
                 hostDetailsById = hostDetailsById.filter { liveIds.contains($0.key) }
             }
         }
+        if !latestActivityByScope.isEmpty,
+           latestActivityByScope.keys.contains(where: { !liveIds.contains($0.hostId) }) {
+            latestActivityByScope = latestActivityByScope.filter { liveIds.contains($0.key.hostId) }
+        }
     }
 
     public func applySidebar(_ next: FfiFleetSidebar) {
+        recordSidebarWatermarks(next)
         if !Self.sidebarEqualsIgnoringRevision(sidebar, next) {
             sidebar = next
             sidebarSnapshotVersion &+= 1
@@ -131,12 +309,13 @@ public final class OrbitFleetStore {
     }
 
     public func applyHostDetail(_ detail: FfiHostDetail, forHostId hostId: String) {
+        recordHostDetailWatermarks(detail, hostId: hostId)
         if !Self.hostDetailEqualsIgnoringRevision(hostDetailsById[hostId], detail) {
             hostDetailsById[hostId] = detail
         }
     }
 
-    /// Pulls `fleetOverview()` off the main thread with stale-response suppression.
+    /// Pulls `fleetOverview()` off the main thread with stale-response and cancellation suppression.
     public func refreshOverview(
         core: OrbitMobileCoreProtocol,
         executor: OrbitCoreExecutor = .shared,
@@ -154,14 +333,16 @@ public final class OrbitFleetStore {
             }
         }
 
-        let fetched = await executor.run(lane: lane) {
+        guard let fetched = await executor.runCancellable(lane: lane, {
             core.fleetOverview()
+        }) else {
+            return
         }
-        guard overviewGeneration == gen else { return }
+        guard !Task.isCancelled, overviewGeneration == gen else { return }
         applyOverview(fetched)
     }
 
-    /// Pulls `fleetSidebar(...)` off the main thread with stale-response suppression.
+    /// Pulls `fleetSidebar(...)` off the main thread with stale-response and cancellation suppression.
     public func refreshSidebar(
         core: OrbitMobileCoreProtocol,
         executor: OrbitCoreExecutor = .shared,
@@ -176,7 +357,7 @@ public final class OrbitFleetStore {
         let capturedAgentId = selectedAgentId
         let capturedCwd = activeCwd
 
-        let fetched = await executor.run(lane: lane) {
+        guard let fetched = await executor.runCancellable(lane: lane, {
             core.fleetSidebar(
                 sort: capturedSort,
                 filter: capturedFilter,
@@ -185,12 +366,18 @@ public final class OrbitFleetStore {
                 activeAgentId: capturedAgentId,
                 activeCwd: capturedCwd
             )
+        }) else {
+            return
         }
-        guard sidebarGeneration == gen else { return }
+        guard !Task.isCancelled, sidebarGeneration == gen else { return }
         applySidebar(fetched)
     }
 
-    /// Pulls `hostDetail(hostId:)` off the main thread with per-host stale-response suppression.
+    private enum HostDetailPullOutcome: Sendable {
+        case loaded(FfiHostDetail?)
+    }
+
+    /// Pulls `hostDetail(hostId:)` off the main thread with per-host stale-response and cancellation suppression.
     public func refreshHostDetail(
         hostId: String,
         core: OrbitMobileCoreProtocol,
@@ -201,14 +388,19 @@ public final class OrbitFleetStore {
         let nextGen = (hostDetailGenerationByHost[hostId] ?? 0) &+ 1
         hostDetailGenerationByHost[hostId] = nextGen
 
-        let fetched = await executor.run(lane: lane) {
-            core.hostDetail(hostId: hostId)
+        guard let outcome = await executor.runCancellable(lane: lane, {
+            HostDetailPullOutcome.loaded(core.hostDetail(hostId: hostId))
+        }) else {
+            return
         }
-        guard hostDetailGenerationByHost[hostId] == nextGen else { return }
-        if let fetched {
+        guard !Task.isCancelled, hostDetailGenerationByHost[hostId] == nextGen else { return }
+        switch outcome {
+        case let .loaded(.some(fetched)):
             applyHostDetail(fetched, forHostId: hostId)
-        } else if hostDetailsById[hostId] != nil {
-            hostDetailsById.removeValue(forKey: hostId)
+        case .loaded(.none):
+            if hostDetailsById[hostId] != nil {
+                hostDetailsById.removeValue(forKey: hostId)
+            }
         }
     }
 
@@ -307,6 +499,7 @@ public final class OrbitFleetStore {
         overviewGeneration &+= 1
         sidebarGeneration &+= 1
         hostDetailGenerationByHost.removeAll()
+        latestActivityByScope.removeAll()
         overview = nil
         hosts = []
         sidebar = nil

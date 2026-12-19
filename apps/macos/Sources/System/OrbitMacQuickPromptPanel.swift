@@ -14,6 +14,8 @@ private final class OrbitQuickPromptFocusBox {
 @MainActor
 final class OrbitMacQuickPromptPanel: NSPanel {
     private let focusBox = OrbitQuickPromptFocusBox()
+    private weak var previousOrbitKeyWindow: NSWindow?
+    private var previousExternalApp: NSRunningApplication?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -29,6 +31,8 @@ final class OrbitMacQuickPromptPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
+        isFloatingPanel = true
+        hidesOnDeactivate = false
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         isMovableByWindowBackground = true
@@ -48,8 +52,13 @@ final class OrbitMacQuickPromptPanel: NSPanel {
                 store: store,
                 preferences: preferences,
                 focusBox: focusBox,
-                onDismiss: { [weak self] in self?.orderOut(nil) },
+                onCancel: { [weak self] in self?.cancelAndRestoreFocus() },
+                onSubmittedDismiss: { [weak self] in
+                    self?.clearSavedFocusTargets()
+                    self?.orderOut(nil)
+                },
                 onOpenWorkspace: { [weak self] in
+                    self?.clearSavedFocusTargets()
                     self?.orderOut(nil)
                     onOpenMainWindow()
                 }
@@ -64,15 +73,20 @@ final class OrbitMacQuickPromptPanel: NSPanel {
 
     func toggleCentered() {
         if isVisible {
-            orderOut(nil)
+            cancelAndRestoreFocus()
             return
         }
         presentCentered()
     }
 
     func presentCentered() {
+        capturePreviousFocusTarget()
         focusBox.isVisible = true
-        if let screen = NSScreen.main ?? NSScreen.screens.first {
+        let pointer = NSEvent.mouseLocation
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(pointer) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        if let screen = targetScreen {
             let visible = screen.visibleFrame
             let x = visible.midX - frame.width * 0.5
             let y = visible.maxY - frame.height - 130
@@ -80,12 +94,47 @@ final class OrbitMacQuickPromptPanel: NSPanel {
         } else {
             center()
         }
+        // Keep panel strictly non-activating so Orbit's background windows never cover the user's active app.
+        orderFrontRegardless()
         makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         // Trigger focus strictly AFTER the panel becomes key so initial keyboard input never misses.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isVisible else { return }
             self.focusBox.focusNonce &+= 1
+        }
+    }
+
+    private func capturePreviousFocusTarget() {
+        if NSApp.isActive {
+            if let keyWin = NSApp.keyWindow, keyWin !== self {
+                previousOrbitKeyWindow = keyWin
+            }
+            previousExternalApp = nil
+        } else {
+            previousOrbitKeyWindow = nil
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            if frontApp?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                previousExternalApp = frontApp
+            } else {
+                previousExternalApp = nil
+            }
+        }
+    }
+
+    private func clearSavedFocusTargets() {
+        previousOrbitKeyWindow = nil
+        previousExternalApp = nil
+    }
+
+    func cancelAndRestoreFocus() {
+        let orbitWin = previousOrbitKeyWindow
+        let externalApp = previousExternalApp
+        clearSavedFocusTargets()
+        orderOut(nil)
+        if let orbitWin, orbitWin.isVisible {
+            orbitWin.makeKeyAndOrderFront(nil)
+        } else if let externalApp, !externalApp.isTerminated {
+            externalApp.activate()
         }
     }
 
@@ -96,11 +145,12 @@ final class OrbitMacQuickPromptPanel: NSPanel {
 
     override func resignKey() {
         super.resignKey()
+        clearSavedFocusTargets()
         orderOut(nil)
     }
 
     override func cancelOperation(_ sender: Any?) {
-        orderOut(nil)
+        cancelAndRestoreFocus()
     }
 }
 
@@ -108,7 +158,8 @@ private struct OrbitMacQuickPromptContentView: View {
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
     @Bindable var focusBox: OrbitQuickPromptFocusBox
-    let onDismiss: () -> Void
+    let onCancel: () -> Void
+    let onSubmittedDismiss: () -> Void
     let onOpenWorkspace: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -198,7 +249,7 @@ private struct OrbitMacQuickPromptContentView: View {
         .environment(\.orbitPalette, palette)
         .onAppear { isFieldFocused = true }
         .onChange(of: focusBox.focusNonce) { _, _ in isFieldFocused = true }
-        .onExitCommand { onDismiss() }
+        .onExitCommand { onCancel() }
     }
 
     private func dispatchNow() {
@@ -206,7 +257,7 @@ private struct OrbitMacQuickPromptContentView: View {
         guard !trimmed.isEmpty else { return }
         let startNew = targetNewSession
         promptText = ""
-        onDismiss()
+        onSubmittedDismiss()
         Task { @MainActor in
             await store.dispatchQuickPrompt(trimmed, startNewSession: startNew)
             onOpenWorkspace()

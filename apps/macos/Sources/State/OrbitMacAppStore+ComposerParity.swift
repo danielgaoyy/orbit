@@ -391,8 +391,71 @@ public final class OrbitMacComposerParityState {
     var inFlightGitInspectionKeys: Set<String> = []
     @ObservationIgnored
     var failedUploadSourceURLById: [String: URL] = [:]
+    @ObservationIgnored
+    var dirtyRichAttachmentDraftKeys: Set<String> = []
 
     public init() {}
+
+    public func trimForMemoryPressure(keepingDraftKey activeDraft: String) {
+        var trimmed: [String: [OrbitMacRichAttachment]] = [:]
+        var nonActiveRetainedCount = 0
+        for (key, list) in richAttachmentsByDraftKey {
+            if key == activeDraft || list.contains(where: \.isUploading) {
+                trimmed[key] = list
+                continue
+            }
+            var approxPayloadBytes = 0
+            let strippedList: [OrbitMacRichAttachment] = list.map { item in
+                var copy = item
+                switch copy.kind {
+                case .image(let thumb) where thumb != nil:
+                    copy.kind = .image(thumbnailData: nil)
+                case let .largePaste(content, _, _):
+                    approxPayloadBytes += content.utf8.count
+                case let .diffQuote(_, _, snippet):
+                    approxPayloadBytes += snippet.utf8.count
+                default:
+                    break
+                }
+                return copy
+            }
+            let isDirty = dirtyRichAttachmentDraftKeys.contains(key)
+            if !isDirty && (approxPayloadBytes > 16 * 1024 || nonActiveRetainedCount >= 8) {
+                continue
+            }
+            if !strippedList.isEmpty {
+                trimmed[key] = strippedList
+                nonActiveRetainedCount += 1
+            }
+        }
+        richAttachmentsByDraftKey = trimmed
+        gitReposCache.removeAll()
+        if managedSkillsByScopeKey.count > 16 {
+            managedSkillsByScopeKey.removeAll()
+        }
+    }
+
+    public func resetAll() {
+        richAttachmentsByDraftKey.removeAll()
+        draftWorkspaceId = nil
+        draftProfileId = nil
+        draftUseWorktreeOverride = nil
+        draftWorktreeBranch = ""
+        draftWorktreeRepoPath = nil
+        gitReposCache.removeAll()
+        pendingReplaceGoalRequest = nil
+        managedSkillsByScopeKey.removeAll()
+        profilesByHost.removeAll()
+        acpAgentsByHost.removeAll()
+        inFlightSubmitKeys.removeAll()
+        activeSlashDirective = nil
+        planShelfCache = OrbitPlanShelfCache()
+        goalShelfCache = OrbitGoalShelfCache()
+        draftEpochByKey.removeAll()
+        inFlightGitInspectionKeys.removeAll()
+        failedUploadSourceURLById.removeAll()
+        dirtyRichAttachmentDraftKeys.removeAll()
+    }
 }
 
 @MainActor
@@ -633,11 +696,16 @@ extension OrbitMacAppStore {
     }
 
     /// Synchronizes parity composer state immediately after `composer.switchScope(to:)` finishes:
-    /// aligns `activeSlashDirective` and hydrates any persisted rich attachments from SQLite JSON.
+    /// aligns `activeSlashDirective`, flushes any off-scope staged rich attachments into `composer`,
+    /// or hydrates persisted rich attachments from SQLite JSON.
     func hydrateComposerScopeStateAfterSwitch(forDraftKey key: String) {
         guard !key.isEmpty, composer.activeDraftKey == key else { return }
         composerParity.activeSlashDirective = OrbitSlashDirectiveKind.parse(composer.slashDirectiveRaw)
-        hydrateRichAttachmentsFromComposerDraftIfNeeded(forDraftKey: key)
+        if composerParity.dirtyRichAttachmentDraftKeys.remove(key) != nil {
+            syncRichAttachmentsToDraftStore(forDraftKey: key)
+        } else {
+            hydrateRichAttachmentsFromComposerDraftIfNeeded(forDraftKey: key)
+        }
     }
 
     /// Hydrates `composerParity.richAttachmentsByDraftKey[key]` from `composer.pastedAttachmentsJson`,
@@ -1170,7 +1238,7 @@ extension OrbitMacAppStore {
     }
 
     func syncRichAttachmentsToDraftStore(forDraftKey key: String) {
-        guard composer.activeDraftKey == key else { return }
+        guard !key.isEmpty else { return }
         let items = Self.mergeRichAttachments(
             composerParity.richAttachmentsByDraftKey[key] ?? [],
             withLegacy: attachmentsByDraftKey[key] ?? []
@@ -1197,10 +1265,54 @@ extension OrbitMacAppStore {
         let persistedAttachments: [PersistedRichAttachmentEnvelope] = items.compactMap {
             PersistedRichAttachmentEnvelope(from: $0)
         }
-        composer.pastedAttachmentsJson = pastes.isEmpty ? nil : Self.encodeCompactJson(pastes)
-        composer.diffQuotesJson = quotes.isEmpty ? nil : Self.encodeCompactJson(quotes)
-        composer.attachmentsJson = persistedAttachments.isEmpty ? nil : Self.encodeCompactJson(persistedAttachments)
-        scheduleComposerDraftPersist()
+        let pastesJson = pastes.isEmpty ? nil : Self.encodeCompactJson(pastes)
+        let quotesJson = quotes.isEmpty ? nil : Self.encodeCompactJson(quotes)
+        let attachmentsJson = persistedAttachments.isEmpty ? nil : Self.encodeCompactJson(persistedAttachments)
+
+        if composer.activeDraftKey == key {
+            composerParity.dirtyRichAttachmentDraftKeys.remove(key)
+            composer.pastedAttachmentsJson = pastesJson
+            composer.diffQuotesJson = quotesJson
+            composer.attachmentsJson = attachmentsJson
+            scheduleComposerDraftPersist()
+            return
+        }
+
+        // Non-active draft scope (e.g. background upload or clipboard paste settled after switching tabs):
+        // mark dirty so `hydrateComposerScopeStateAfterSwitch` syncs `composer`'s in-memory record on switch,
+        // AND persist directly to SQLite so restarting before switching back never drops staged attachments.
+        composerParity.dirtyRichAttachmentDraftKeys.insert(key)
+        guard let core = session?.core else { return }
+        let cachedBase = composer.cachedDraftRecord(forKey: key)
+        let fallbackMode = composer.deliveryMode
+        let expectedEpoch = composerParity.draftEpochByKey[key] ?? 0
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.session != nil,
+                  (self.composerParity.draftEpochByKey[key] ?? 0) == expectedEpoch else {
+                return
+            }
+            await OrbitCoreExecutor.shared.run(lane: .localStore) {
+                let diskBase: OrbitComposerDraftRecord? = {
+                    guard let raw = try? core.getComposerDraft(draftKey: key),
+                          let data = raw.data(using: .utf8) else {
+                        return nil
+                    }
+                    return try? JSONDecoder().decode(OrbitComposerDraftRecord.self, from: data)
+                }()
+                var record = cachedBase ?? diskBase ?? OrbitComposerDraftRecord(deliveryMode: fallbackMode)
+                record.pastedAttachmentsJson = pastesJson
+                record.diffQuotesJson = quotesJson
+                record.attachmentsJson = attachmentsJson
+                record.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                if record.isEmpty {
+                    try? core.deleteComposerDraft(draftKey: key)
+                } else if let encoded = try? JSONEncoder().encode(record),
+                          let json = String(data: encoded, encoding: .utf8) {
+                    try? core.setComposerDraft(draftKey: key, draftJson: json)
+                }
+            }
+        }
     }
 
     private func pruneRichAttachmentsCacheIfNeeded(keeping activeKey: String) {
@@ -1343,7 +1455,8 @@ extension OrbitMacAppStore {
     }
 
     /// Resolves the Goal record eligible for docking above Composer (matches Desktop `selectDockGoalForAgent`:
-    /// active/verifying/paused goal first, else most recently updated succeeded goal).
+    /// active/verifying/paused goal first, else most recently updated terminal goal — including `.failed`
+    /// and `.canceled` for the active session so failure diagnostics render in `OrbitMacComposerGoalShelfView`).
     public func dockGoalForSession(hostId: String, agentId: String) -> FfiGoalRunRecord? {
         guard let detail = fleet.hostDetailsById[hostId] else { return nil }
         if let active = detail.goalRuns.first(where: {
@@ -1351,8 +1464,20 @@ extension OrbitMacAppStore {
         }) {
             return active
         }
+        let matchesActiveSession = activeScope == nil
+            || activeScope == OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
         return detail.goalRuns
-            .filter { $0.agentId == agentId && $0.status == .succeeded }
+            .filter { run in
+                guard run.agentId == agentId else { return false }
+                switch run.status {
+                case .succeeded:
+                    return true
+                case .failed, .canceled:
+                    return matchesActiveSession
+                case .running, .verifying, .paused:
+                    return false
+                }
+            }
             .max(by: { lhs, rhs in
                 let lhsTs = lhs.finishedAtMs ?? lhs.updatedAtMs
                 let rhsTs = rhs.finishedAtMs ?? rhs.updatedAtMs
@@ -1435,10 +1560,13 @@ extension OrbitMacAppStore {
         let draftKey = OrbitComposerDomainStore.draftKey(hostId: request.hostId, agentId: request.agentId)
         if let core = session?.core {
             composer.recordSubmittedPrompt("/goal \(request.newObjective)")
+            if composer.activeDraftKey == draftKey {
+                composerParity.activeSlashDirective = nil
+            }
             composer.clearDraft(forKey: draftKey, core: core)
-            composerParity.activeSlashDirective = nil
             publishLiveComposerDraft(forDraftKey: draftKey, text: "", immediate: true)
             clearRichAttachments(forDraftKey: draftKey)
+            composerParity.dirtyRichAttachmentDraftKeys.remove(draftKey)
         }
         await startAutonomousGoal(
             hostId: request.hostId,
@@ -2068,10 +2196,27 @@ extension OrbitMacAppStore {
             let cwd = activeCwd
             let provider = effectiveComposerProvider
             let inlineMentions = OrbitComposerInlineMentionRecord.decodeArray(from: composer.inlineMentionsJson)
+            let resolvedWorkspaceFiles = await resolveWorkspaceFilesForInlineMentions(
+                inlineMentions,
+                rawText: rawText,
+                hostId: hostId,
+                cwd: cwd,
+                core: core
+            )
+            guard session != nil else { return }
+            let resolvedTerminalOutput = await resolveTerminalOutputForInlineMentions(
+                inlineMentions,
+                rawText: rawText,
+                hostId: hostId,
+                core: core
+            )
+            guard session != nil else { return }
             let mapped = buildComposeInputs(
                 from: currentAttachments,
                 inlineMentions: inlineMentions,
-                rawText: rawText
+                rawText: rawText,
+                workspaceFiles: resolvedWorkspaceFiles,
+                terminalOutput: resolvedTerminalOutput
             )
 
             let composeReq = FfiComposePromptRequest(
@@ -2593,10 +2738,160 @@ extension OrbitMacAppStore {
     }
 
     private func clearSubmittedDraft(draftKey: String, core: OrbitMobileCore) {
-        composerParity.activeSlashDirective = nil
+        if composer.activeDraftKey == draftKey {
+            composerParity.activeSlashDirective = nil
+        }
         composer.clearDraft(forKey: draftKey, core: core)
         publishLiveComposerDraft(forDraftKey: draftKey, text: "", immediate: true)
         clearRichAttachments(forDraftKey: draftKey)
+        composerParity.dirtyRichAttachmentDraftKeys.remove(draftKey)
+    }
+
+    private func resolveWorkspaceFilesForInlineMentions(
+        _ inlineMentions: [OrbitComposerInlineMentionRecord],
+        rawText: String,
+        hostId: String?,
+        cwd: String,
+        core: OrbitMobileCore
+    ) async -> [String] {
+        let cached = workspaceFiles(hostId: hostId, cwd: cwd)
+        let checkDraftPresence = !rawText.isEmpty
+        let hasFolderMention = inlineMentions.contains { mention in
+            guard mention.kind.lowercased() == "folder", !mention.token.isEmpty else { return false }
+            if checkDraftPresence,
+               !OrbitSymbolMentionsLogic.containsInlineMentionToken(draft: rawText, token: mention.token) {
+                return false
+            }
+            return true
+        }
+        guard hasFolderMention, cached.isEmpty else { return cached }
+        let normCwd = OrbitMacWorkbenchDomainStore.normalizeCwd(cwd)
+        guard let hid = hostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !hid.isEmpty,
+              !normCwd.isEmpty,
+              normCwd != "~" else {
+            return cached
+        }
+
+        var fetched: [String] = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+            let direct = core.workspaceFiles(hostId: hid, cwd: normCwd)
+            if !direct.isEmpty { return direct }
+            core.fetchWorkspaceFiles(hostId: hid, cwd: normCwd)
+            return []
+        }
+        if fetched.isEmpty {
+            for _ in 0..<10 {
+                guard !Task.isCancelled, session != nil else { break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                let polled = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                    core.workspaceFiles(hostId: hid, cwd: normCwd)
+                }
+                if !polled.isEmpty {
+                    fetched = polled
+                    break
+                }
+            }
+        }
+        if !fetched.isEmpty, session != nil {
+            let key = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hid, cwd: normCwd)
+            workbench.workspaceFilesByKey[key] = fetched
+            workbench.workspaceFilesPhaseByKey[key] = .loaded
+            let activeNorm = OrbitMacWorkbenchDomainStore.normalizeCwd(activeCwd)
+            if activeComposerHostId == hid && activeNorm == normCwd && activeWorkspaceFiles != fetched {
+                activeWorkspaceFiles = fetched
+            }
+            return fetched
+        }
+        return cached
+    }
+
+    private func resolveTerminalOutputForInlineMentions(
+        _ inlineMentions: [OrbitComposerInlineMentionRecord],
+        rawText: String,
+        hostId: String?,
+        core: OrbitMobileCore
+    ) async -> String? {
+        let checkDraftPresence = !rawText.isEmpty
+        let hasTerminalMention = inlineMentions.contains { mention in
+            let kind = mention.kind.lowercased()
+            guard (kind == "terminal" || kind == "terminal_output"), !mention.token.isEmpty else {
+                return false
+            }
+            if checkDraftPresence,
+               !OrbitSymbolMentionsLogic.containsInlineMentionToken(draft: rawText, token: mention.token) {
+                return false
+            }
+            return true
+        }
+        guard hasTerminalMention,
+              let hid = hostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !hid.isEmpty else {
+            return nil
+        }
+
+        let desktop = session?.desktop
+        let activeTermId = ui.activeTerminalIdByHost[hid]
+            ?? fleet.hostDetailsById[hid]?.activeTerminalId
+        let detailActiveSlot = fleet.hostDetailsById[hid]?.activeTerminalSlot ?? 0
+
+        return await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+            var targetSlot: UInt8 = detailActiveSlot > 0 ? detailActiveSlot : 1
+            if let termId = activeTermId, !termId.isEmpty {
+                if termId.hasPrefix("slot-"),
+                   let parsed = UInt8(termId.dropFirst(5)),
+                   parsed > 0 {
+                    targetSlot = parsed
+                } else if let desktop {
+                    if let ensured = try? desktop.ensureTerminalSlot(hostId: hid, terminalId: termId),
+                       ensured > 0 {
+                        targetSlot = ensured
+                    }
+                }
+            }
+
+            let screen = core.terminalScreenSlot(hostId: hid, slot: targetSlot)
+                ?? core.terminalScreen(hostId: hid)
+            var lines: [String] = []
+            if let screen {
+                if !screen.scrollbackLines.isEmpty {
+                    lines.append(contentsOf: screen.scrollbackLines)
+                } else {
+                    let fallbackScrollback = core.terminalScrollback(hostId: hid)
+                    if !fallbackScrollback.isEmpty {
+                        lines.append(contentsOf: fallbackScrollback)
+                    }
+                }
+                var visibleRows = screen.rowsData.map { row -> String in
+                    let joined = row.spans.map(\.text).joined()
+                    var end = joined.endIndex
+                    while end > joined.startIndex {
+                        let prev = joined.index(before: end)
+                        if joined[prev] == " " || joined[prev] == "\t" {
+                            end = prev
+                        } else {
+                            break
+                        }
+                    }
+                    return String(joined[..<end])
+                }
+                while let last = visibleRows.last, last.isEmpty {
+                    visibleRows.removeLast()
+                }
+                lines.append(contentsOf: visibleRows)
+            } else {
+                lines = core.terminalScrollback(hostId: hid)
+            }
+
+            while let first = lines.first, first.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.removeFirst()
+            }
+            while let last = lines.last, last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.removeLast()
+            }
+            guard !lines.isEmpty else { return nil }
+            let bounded = lines.suffix(200)
+            return bounded.joined(separator: "\n")
+        }
     }
 
     private struct MappedComposeInputs {
@@ -2610,7 +2905,9 @@ extension OrbitMacAppStore {
     private func buildComposeInputs(
         from attachments: [OrbitMacRichAttachment],
         inlineMentions: [OrbitComposerInlineMentionRecord] = [],
-        rawText: String = ""
+        rawText: String = "",
+        workspaceFiles: [String]? = nil,
+        terminalOutput: String? = nil
     ) -> MappedComposeInputs {
         var out = MappedComposeInputs()
         for item in attachments {
@@ -2709,6 +3006,8 @@ extension OrbitMacAppStore {
         appendInlineMentionComposeInputs(
             inlineMentions,
             rawText: rawText,
+            workspaceFiles: workspaceFiles ?? activeWorkspaceFiles,
+            terminalOutput: terminalOutput,
             into: &out
         )
         return out
@@ -2717,6 +3016,8 @@ extension OrbitMacAppStore {
     private func appendInlineMentionComposeInputs(
         _ inlineMentions: [OrbitComposerInlineMentionRecord],
         rawText: String,
+        workspaceFiles: [String],
+        terminalOutput: String?,
         into out: inout MappedComposeInputs
     ) {
         guard !inlineMentions.isEmpty else { return }
@@ -2773,7 +3074,7 @@ extension OrbitMacAppStore {
                 }
                 folderPath = folderPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                 guard !folderPath.isEmpty else { continue }
-                let matchedFiles = activeWorkspaceFiles.filter { file in
+                let matchedFiles = workspaceFiles.filter { file in
                     file == folderPath || file.hasPrefix("\(folderPath)/")
                 }
                 let treeSummary: String? = matchedFiles.isEmpty
@@ -2813,8 +3114,19 @@ extension OrbitMacAppStore {
 
             case "terminal_output", "terminal":
                 let label = (mention.label?.isEmpty == false ? mention.label : nil) ?? "Terminal Output"
-                let content = (mention.title?.isEmpty == false ? mention.title : nil)
-                    ?? "Recent active terminal output"
+                let trimmedLive = terminalOutput?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let storedTitle = mention.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallbackStored: String? = {
+                    guard let s = storedTitle,
+                          !s.isEmpty,
+                          s.caseInsensitiveCompare("Recent active terminal output") != .orderedSame else {
+                        return nil
+                    }
+                    return s
+                }()
+                let content = (trimmedLive?.isEmpty == false ? trimmedLive : nil)
+                    ?? fallbackStored
+                    ?? "(Terminal buffer is empty)"
                 let alreadyPresent = out.contexts.contains { existing in
                     if case .terminalOutput = existing { return true }
                     return false

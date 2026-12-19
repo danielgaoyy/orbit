@@ -1,5 +1,57 @@
 import AppKit
+import OrbitAppleDesign
 import SwiftUI
+
+// MARK: - Zero-Cost AppKit Live-Scroll Tracker (Suppresses Per-Glyph Hover Hit-Testing at 120Hz)
+
+@MainActor
+final class OrbitStageLiveScrollTracker {
+    static let shared = OrbitStageLiveScrollTracker()
+
+    private let activeScrollViews = NSHashTable<NSScrollView>.weakObjects()
+    private var willStartToken: NSObjectProtocol?
+    private var didEndToken: NSObjectProtocol?
+
+    private init() {
+        let center = NotificationCenter.default
+        willStartToken = center.addObserver(
+            forName: NSScrollView.willStartLiveScrollNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let sv = note.object as? NSScrollView else { return }
+            MainActor.assumeIsolated {
+                self?.activeScrollViews.add(sv)
+            }
+        }
+        didEndToken = center.addObserver(
+            forName: NSScrollView.didEndLiveScrollNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let sv = note.object as? NSScrollView else { return }
+            MainActor.assumeIsolated {
+                self?.activeScrollViews.remove(sv)
+            }
+        }
+    }
+
+    var hasActiveLiveScroll: Bool {
+        activeScrollViews.count > 0
+    }
+
+    func isLiveScrolling(enclosing view: NSView) -> Bool {
+        guard activeScrollViews.count > 0 else { return false }
+        var cursor: NSView? = view
+        while let current = cursor {
+            if let sv = current as? NSScrollView, activeScrollViews.contains(sv) {
+                return true
+            }
+            cursor = current.superview
+        }
+        return false
+    }
+}
 
 // MARK: - Reference-Typed Stage Action Router (Zero Closure Reallocation for Equatable Diffing)
 
@@ -20,6 +72,8 @@ final class OrbitMacStageActionRouter {
 
     // Stage Parity optional hooks (defaulted so all existing callers remain 100% source-compatible)
     weak var store: OrbitMacAppStore?
+    var explicitScope: OrbitSessionScopeKey?
+    var explicitCwd: String?
     var onOpenFileAtLine: ((String, Int?, Int?, Int?) -> Void)?
     var onOpenBrowser: ((String) -> Void)?
     var onOpenArtifact: ((OrbitParsedInlineArtifactDirective) -> Void)?
@@ -41,6 +95,8 @@ final class OrbitMacStageActionRouter {
         onRequestRewind: ((UInt64, String) -> Void)? = nil,
         onRequestFork: ((UInt64?, Bool) -> Void)? = nil,
         store: OrbitMacAppStore? = nil,
+        explicitScope: OrbitSessionScopeKey? = nil,
+        explicitCwd: String? = nil,
         onOpenFileAtLine: ((String, Int?, Int?, Int?) -> Void)? = nil,
         onOpenBrowser: ((String) -> Void)? = nil,
         onOpenArtifact: ((OrbitParsedInlineArtifactDirective) -> Void)? = nil,
@@ -61,6 +117,8 @@ final class OrbitMacStageActionRouter {
         self.onRequestRewind = onRequestRewind
         self.onRequestFork = onRequestFork
         self.store = store
+        self.explicitScope = explicitScope
+        self.explicitCwd = explicitCwd
         self.onOpenFileAtLine = onOpenFileAtLine
         self.onOpenBrowser = onOpenBrowser
         self.onOpenArtifact = onOpenArtifact
@@ -74,53 +132,6 @@ final class OrbitMacStageActionRouter {
 
     var resolvedStore: OrbitMacAppStore? {
         store ?? (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore
-    }
-}
-
-// MARK: - Persistent Code Block Expand/Collapse State (256-Entry LRU Surviving Recycling)
-
-@MainActor
-final class OrbitStageCodeBlockExpansionStore {
-    static let shared = OrbitStageCodeBlockExpansionStore(capacity: 256)
-
-    private let capacity: Int
-    private var values: [String: Bool] = [:]
-    private var order: [String] = []
-
-    init(capacity: Int = 256) {
-        self.capacity = max(1, capacity)
-    }
-
-    /// Side-effect-free O(1) read safe inside `View.init` / `body` (no LRU array mutation).
-    func peek(for key: String) -> Bool? {
-        values[key]
-    }
-
-    func value(for key: String) -> Bool? {
-        guard let hit = values[key] else { return nil }
-        if let idx = order.firstIndex(of: key), idx + 1 < order.count {
-            order.remove(at: idx)
-            order.append(key)
-        }
-        return hit
-    }
-
-    func set(_ expanded: Bool, for key: String) {
-        if values[key] != nil {
-            if let idx = order.firstIndex(of: key) {
-                order.remove(at: idx)
-            }
-        } else if values.count >= capacity, !order.isEmpty {
-            let oldest = order.removeFirst()
-            values.removeValue(forKey: oldest)
-        }
-        order.append(key)
-        values[key] = expanded
-    }
-
-    func clear() {
-        values.removeAll()
-        order.removeAll()
     }
 }
 
@@ -243,6 +254,25 @@ enum OrbitStageMarkdownCache {
     private static var tailCodeSlot: (key: String, entry: CodeCacheEntry)?
     private static var tailWrappedCodeSlot: (key: String, entry: WrappedCodeCacheEntry)?
 
+    // Incremental settled-prefix accumulator for streaming code blocks so streaming a 300-line
+    // code block at 30Hz only tokenizes the active tail line instead of re-highlighting lines 0..<N-1.
+    private struct StreamingCodePrefixState {
+        var fontSizeTenths: Int = 0
+        var isDark: Bool = false
+        var settledLines: [FfiHighlightedLine] = []
+        var prefixAttributed: NSMutableAttributedString = NSMutableAttributedString()
+    }
+
+    private struct StreamingWrappedCodePrefixState {
+        var fontSizeTenths: Int = 0
+        var isDark: Bool = false
+        var settledLines: [FfiHighlightedLine] = []
+        var settledRows: [AttributedString] = []
+    }
+
+    private static var streamingCodePrefix = StreamingCodePrefixState()
+    private static var streamingWrappedCodePrefix = StreamingWrappedCodePrefixState()
+
     // Multi-scope 8-entry LRU cache so Main Stage and Subagent/Peer panes never thrash each other.
     private static var subagentMatchersByKey: [Int: OrbitSubagentNameMatcher] = [:]
     private static var subagentMatcherOrder: [Int] = []
@@ -264,6 +294,8 @@ enum OrbitStageMarkdownCache {
         tailPlainSlot = nil
         tailCodeSlot = nil
         tailWrappedCodeSlot = nil
+        streamingCodePrefix = StreamingCodePrefixState()
+        streamingWrappedCodePrefix = StreamingWrappedCodePrefixState()
         subagentMatchersByKey.removeAll()
         subagentMatcherOrder.removeAll()
         OrbitMacDiagramCache.shared.clear()
@@ -489,6 +521,7 @@ enum OrbitStageMarkdownCache {
     static func cachedWrappedCode(
         contentHash: String,
         rawCode: String,
+        lines: [FfiHighlightedLine] = [],
         limit: Int,
         codeFontSize: CGFloat,
         isDark: Bool,
@@ -498,7 +531,7 @@ enum OrbitStageMarkdownCache {
     ) -> [AttributedString] {
         let hasHash = !contentHash.isEmpty
         let rawLen = rawCode.utf8.count
-        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue)"
+        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue):\(lines.hashValue)"
         let keyStr = "w:\(contentHash)\(unhashedTag):\(rawLen):\(limit):\(Int((codeFontSize * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
         if skipCacheWrite,
            let slot = tailWrappedCodeSlot,
@@ -529,6 +562,171 @@ enum OrbitStageMarkdownCache {
             wrappedCodeCache.setObject(entry, forKey: key, cost: cost)
         }
         return built
+    }
+
+    private static func appendTokens(
+        of line: FfiHighlightedLine,
+        baseFont: NSFont,
+        codeFontSize: CGFloat,
+        isDark: Bool,
+        into mutable: NSMutableAttributedString
+    ) {
+        for token in line.tokens {
+            let font = (token.bold || token.italic)
+                ? monospacedFont(size: codeFontSize, bold: token.bold, italic: token.italic)
+                : baseFont
+            let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
+            mutable.append(NSAttributedString(
+                string: token.text,
+                attributes: [.font: font, .foregroundColor: NSColor.orbitHex(hex)]
+            ))
+        }
+    }
+
+    static func buildHighlightedCodeAttributedString(
+        lines: [FfiHighlightedLine],
+        codeFontSize: CGFloat,
+        isDark: Bool,
+        highlightQuery: String,
+        useStreamingPrefixCache: Bool
+    ) -> AttributedString {
+        guard !lines.isEmpty else { return AttributedString() }
+        let baseFont = monospacedFont(size: codeFontSize, bold: false, italic: false)
+        let newlineAttr = NSAttributedString(string: "\n", attributes: [.font: baseFont])
+
+        if useStreamingPrefixCache && highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && lines.count > 1 {
+            let fontTenths = Int((codeFontSize * 10).rounded())
+            let settledCount = lines.count - 1
+            if streamingCodePrefix.fontSizeTenths != fontTenths || streamingCodePrefix.isDark != isDark {
+                streamingCodePrefix = StreamingCodePrefixState(
+                    fontSizeTenths: fontTenths,
+                    isDark: isDark,
+                    settledLines: [],
+                    prefixAttributed: NSMutableAttributedString()
+                )
+            }
+            let cachedCount = streamingCodePrefix.settledLines.count
+            let matchesPrefix = cachedCount <= settledCount
+                && (cachedCount == 0 || (
+                    streamingCodePrefix.settledLines[cachedCount - 1] == lines[cachedCount - 1]
+                        && streamingCodePrefix.settledLines[0] == lines[0]
+                        && lines.prefix(cachedCount).elementsEqual(streamingCodePrefix.settledLines)
+                ))
+            let startIdx: Int
+            if matchesPrefix {
+                startIdx = cachedCount
+            } else {
+                streamingCodePrefix.settledLines.removeAll(keepingCapacity: true)
+                streamingCodePrefix.prefixAttributed = NSMutableAttributedString()
+                startIdx = 0
+            }
+            if startIdx < settledCount {
+                streamingCodePrefix.prefixAttributed.beginEditing()
+                for idx in startIdx..<settledCount {
+                    if idx > 0 {
+                        streamingCodePrefix.prefixAttributed.append(newlineAttr)
+                    }
+                    appendTokens(
+                        of: lines[idx],
+                        baseFont: baseFont,
+                        codeFontSize: codeFontSize,
+                        isDark: isDark,
+                        into: streamingCodePrefix.prefixAttributed
+                    )
+                    streamingCodePrefix.settledLines.append(lines[idx])
+                }
+                streamingCodePrefix.prefixAttributed.endEditing()
+            }
+
+            let combined = (streamingCodePrefix.prefixAttributed.mutableCopy() as? NSMutableAttributedString)
+                ?? NSMutableAttributedString(attributedString: streamingCodePrefix.prefixAttributed)
+            combined.beginEditing()
+            if settledCount > 0 {
+                combined.append(newlineAttr)
+            }
+            appendTokens(
+                of: lines[settledCount],
+                baseFont: baseFont,
+                codeFontSize: codeFontSize,
+                isDark: isDark,
+                into: combined
+            )
+            combined.endEditing()
+            return AttributedString(combined)
+        }
+
+        let mutable = NSMutableAttributedString()
+        mutable.beginEditing()
+        for (idx, line) in lines.enumerated() {
+            if idx > 0 {
+                mutable.append(newlineAttr)
+            }
+            appendTokens(of: line, baseFont: baseFont, codeFontSize: codeFontSize, isDark: isDark, into: mutable)
+        }
+        mutable.endEditing()
+        var out = AttributedString(mutable)
+        OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &out)
+        return out
+    }
+
+    static func buildHighlightedLineRows(
+        lines: [FfiHighlightedLine],
+        codeFontSize: CGFloat,
+        isDark: Bool,
+        highlightQuery: String,
+        useStreamingPrefixCache: Bool
+    ) -> [AttributedString] {
+        guard !lines.isEmpty else { return [] }
+        let baseFont = monospacedFont(size: codeFontSize, bold: false, italic: false)
+
+        func buildSingleRow(_ line: FfiHighlightedLine) -> AttributedString {
+            let mutable = NSMutableAttributedString()
+            mutable.beginEditing()
+            appendTokens(of: line, baseFont: baseFont, codeFontSize: codeFontSize, isDark: isDark, into: mutable)
+            if mutable.length == 0 {
+                mutable.append(NSAttributedString(string: " ", attributes: [.font: baseFont]))
+            }
+            mutable.endEditing()
+            var out = AttributedString(mutable)
+            OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &out)
+            return out
+        }
+
+        if useStreamingPrefixCache && highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && lines.count > 1 {
+            let fontTenths = Int((codeFontSize * 10).rounded())
+            let settledCount = lines.count - 1
+            if streamingWrappedCodePrefix.fontSizeTenths != fontTenths || streamingWrappedCodePrefix.isDark != isDark {
+                streamingWrappedCodePrefix = StreamingWrappedCodePrefixState(
+                    fontSizeTenths: fontTenths,
+                    isDark: isDark,
+                    settledLines: [],
+                    settledRows: []
+                )
+            }
+            let cachedCount = streamingWrappedCodePrefix.settledLines.count
+            let matchesPrefix = cachedCount <= settledCount
+                && (cachedCount == 0 || (
+                    streamingWrappedCodePrefix.settledLines[cachedCount - 1] == lines[cachedCount - 1]
+                        && streamingWrappedCodePrefix.settledLines[0] == lines[0]
+                        && lines.prefix(cachedCount).elementsEqual(streamingWrappedCodePrefix.settledLines)
+                ))
+            if !matchesPrefix {
+                streamingWrappedCodePrefix.settledLines.removeAll(keepingCapacity: true)
+                streamingWrappedCodePrefix.settledRows.removeAll(keepingCapacity: true)
+            }
+            let startIdx = streamingWrappedCodePrefix.settledLines.count
+            if startIdx < settledCount {
+                for idx in startIdx..<settledCount {
+                    streamingWrappedCodePrefix.settledLines.append(lines[idx])
+                    streamingWrappedCodePrefix.settledRows.append(buildSingleRow(lines[idx]))
+                }
+            }
+            var rows = streamingWrappedCodePrefix.settledRows
+            rows.append(buildSingleRow(lines[settledCount]))
+            return rows
+        }
+
+        return lines.map(buildSingleRow)
     }
 }
 
@@ -715,6 +913,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     }
 
     private var extractedInlineDirectives: [OrbitParsedInlineArtifactDirective] {
+        guard fallbackText.contains("<") else { return [] }
         let raw = OrbitInlineArtifactDirectives.extract(from: fallbackText)
         guard !raw.isEmpty else { return [] }
         var seen = Set<String>()
@@ -796,28 +995,64 @@ struct OrbitMacStageMarkdownView: View, Equatable {
             return
         }
 
+        let explicitScope = router.explicitScope
+        let explicitCwd: String? = {
+            if let cwd = router.explicitCwd, !cwd.isEmpty {
+                return cwd
+            }
+            if let store = router.resolvedStore,
+               let sc = explicitScope,
+               !sc.isDraftScope,
+               let scCwd = store.resolvedConversationCwd(hostId: sc.hostId, agentId: sc.agentId),
+               !scCwd.isEmpty {
+                return scCwd
+            }
+            return router.resolvedStore?.activeCwd
+        }()
+
         switch parsed {
         case let .file(rawPath, startLine, endLine, column):
-            let resolvedPath = resolveWorkspaceFilePath(rawPath)
+            let resolution = resolveWorkspaceFilePath(
+                rawPath,
+                explicitScope: explicitScope,
+                explicitCwd: explicitCwd
+            )
+            let resolvedPath = resolution.path
             if let onOpenFileAtLine = router.onOpenFileAtLine {
                 onOpenFileAtLine(resolvedPath, startLine, endLine, column)
                 return
             }
-            if let store = router.resolvedStore, let scope = store.activeScope {
-                let title = OrbitPathLogic.basename(resolvedPath)
-                let tab = OrbitSidePanelTab(
-                    id: "\(OrbitSidePanelTabKind.fileViewer.rawValue):\(resolvedPath)",
-                    kind: .fileViewer,
-                    title: title.isEmpty ? resolvedPath : title,
-                    targetId: resolvedPath,
-                    focusLine: startLine,
-                    focusEndLine: endLine,
-                    focusColumn: column,
-                    focusNonce: OrbitStageMarkdownCache.nextFocusNonce()
+            if let store = router.resolvedStore {
+                let targetWithLocation = Self.appendFileLocationFragment(
+                    path: resolvedPath,
+                    startLine: startLine,
+                    endLine: endLine,
+                    column: column
                 )
-                store.sidePanel.openTab(tab, in: scope)
-                Task { @MainActor in
-                    await store.loadFilePreview(path: resolvedPath)
+                store.openStageLink(targetWithLocation, in: explicitScope, cwd: explicitCwd)
+                if resolution.needsDeferredBareFilenameLookup,
+                   let wsKey = resolution.workspaceCacheKey {
+                    Task { @MainActor [weak store] in
+                        guard let store else { return }
+                        for _ in 0..<15 {
+                            if let loadedFiles = store.workbench.workspaceFilesByKey[wsKey], !loadedFiles.isEmpty {
+                                if let unique = OrbitLinkTargetParser.resolveUniqueWorkspaceFileSuffix(
+                                    candidate: resolvedPath,
+                                    workspaceFiles: loadedFiles
+                                ), unique != resolvedPath {
+                                    let upgraded = Self.appendFileLocationFragment(
+                                        path: unique,
+                                        startLine: startLine,
+                                        endLine: endLine,
+                                        column: column
+                                    )
+                                    store.openStageLink(upgraded, in: explicitScope, cwd: explicitCwd)
+                                }
+                                break
+                            }
+                            try? await Task.sleep(nanoseconds: 100_000_000)
+                        }
+                    }
                 }
                 return
             }
@@ -828,9 +1063,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 onOpenBrowser(browserURL)
                 return
             }
-            if let store = router.resolvedStore, store.activeScope != nil {
-                let host = URL(string: browserURL)?.host ?? browserURL
-                store.openInspectorTab(.browser, title: host, targetId: browserURL)
+            if let store = router.resolvedStore {
+                store.openStageLink(browserURL, in: explicitScope, cwd: explicitCwd)
                 return
             }
             router.onOpenLink(browserURL)
@@ -843,16 +1077,63 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         }
     }
 
-    private func resolveWorkspaceFilePath(_ rawPath: String) -> String {
-        guard let store = router.resolvedStore else { return rawPath }
-        let normalized = OrbitLinkTargetParser.normalizeWorkspacePathCandidate(rawPath, cwd: store.activeCwd)
+    private static func appendFileLocationFragment(
+        path: String,
+        startLine: Int?,
+        endLine: Int?,
+        column: Int?
+    ) -> String {
+        guard let startLine, startLine > 0 else { return path }
+        var suffix = "#L\(startLine)"
+        if let endLine, endLine > 0 {
+            suffix += "-L\(endLine)"
+        }
+        if let column, column > 0 {
+            suffix += "C\(column)"
+        }
+        return path + suffix
+    }
+
+    private func resolveWorkspaceFilePath(
+        _ rawPath: String,
+        explicitScope: OrbitSessionScopeKey?,
+        explicitCwd: String?
+    ) -> (path: String, needsDeferredBareFilenameLookup: Bool, workspaceCacheKey: String?) {
+        guard let store = router.resolvedStore else { return (rawPath, false, nil) }
+        let targetHostId = explicitScope?.hostId
+            ?? store.activeInspectorScope?.hostId
+            ?? store.fleet.selectedHostId
+            ?? store.fleet.hosts.first?.hostId
+        let targetCwd = (explicitCwd?.isEmpty == false ? explicitCwd! : store.activeCwd)
+        let normalized = OrbitLinkTargetParser.normalizeWorkspacePathCandidate(rawPath, cwd: targetCwd)
+
+        var wsKey: String? = nil
+        let scopedFiles: [String] = {
+            if let hid = targetHostId, !hid.isEmpty, !targetCwd.isEmpty, targetCwd != "~" {
+                let key = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hid, cwd: targetCwd)
+                wsKey = key
+                if let cached = store.workbench.workspaceFilesByKey[key] {
+                    return cached
+                }
+            }
+            return store.activeWorkspaceFiles
+        }()
+
+        let isBareCandidate = !normalized.hasPrefix("/") && !normalized.contains("/")
+        if scopedFiles.isEmpty {
+            if let hid = targetHostId, !hid.isEmpty, !targetCwd.isEmpty {
+                store.requestWorkspaceFiles(hostId: hid, cwd: targetCwd)
+            } else {
+                store.ensureWorkspaceFilesLoaded()
+            }
+        }
         if let unique = OrbitLinkTargetParser.resolveUniqueWorkspaceFileSuffix(
             candidate: normalized,
-            workspaceFiles: store.activeWorkspaceFiles
+            workspaceFiles: scopedFiles
         ) {
-            return unique
+            return (unique, false, wsKey)
         }
-        return normalized
+        return (normalized, scopedFiles.isEmpty && isBareCandidate, wsKey)
     }
 
     @ViewBuilder
@@ -927,6 +1208,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 optionalStore: router.resolvedStore,
                 directive: directive,
                 palette: palette,
+                hostId: router.explicitScope?.hostId,
                 onOpen: router.onOpenArtifact.map { handler in { handler(directive) } }
             )
         }
@@ -1956,8 +2238,20 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     }
 
     private static func extractStandaloneDisplayMath(from spans: [FfiInlineSpan]) -> String? {
-        guard !spans.isEmpty, spans.allSatisfy({ !$0.inlineCode && $0.linkUrl == nil && $0.mathMl == nil }) else {
-            return nil
+        guard !spans.isEmpty else { return nil }
+        // Fast O(S) scan: 99%+ of prose paragraphs contain zero `$` characters — exit with zero allocations!
+        var hasDollar = false
+        for span in spans {
+            if span.inlineCode || span.linkUrl != nil || span.mathMl != nil {
+                return nil
+            }
+            if !hasDollar && span.text.contains("$") {
+                hasDollar = true
+            }
+        }
+        guard hasDollar else { return nil }
+        if spans.count == 1 {
+            return extractStandaloneDisplayMath(from: spans[0].text)
         }
         let joined = spans.map(\.text).joined()
         return extractStandaloneDisplayMath(from: joined)
@@ -1970,6 +2264,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     }
 
     private static func extractInlineAudioVideoLinks(from spans: [FfiInlineSpan]) -> [InlineAudioVideoLink] {
+        guard spans.contains(where: { $0.linkUrl != nil }) else { return [] }
         var found: [InlineAudioVideoLink] = []
         var seen = Set<String>()
         for span in spans {
@@ -2076,11 +2371,17 @@ final class OrbitInlineLinkTextView: NSTextView {
         }
     }
 
+    private struct MeasuredCacheSlot {
+        let signature: Int
+        let widthBucket: Int
+        let size: CGSize
+    }
+
+    private static let maxMeasuredCacheSlots = 4
     private var hoverTrackingArea: NSTrackingArea?
     private var hoveredLinkRange: NSRange?
     private var appliedContentSignature: Int = 0
-    private var cachedMeasuredKey: (signature: Int, widthBucket: Int)?
-    private var cachedMeasuredSize: CGSize = .zero
+    private var measuredSizeCache: [MeasuredCacheSlot] = []
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -2102,38 +2403,40 @@ final class OrbitInlineLinkTextView: NSTextView {
         }
         clearHoverLinkState()
         appliedContentSignature = signature
-        cachedMeasuredKey = nil
+        measuredSizeCache.removeAll(keepingCapacity: true)
         textStorage?.setAttributedString(attributed)
         invalidateIntrinsicContentSize()
         needsDisplay = true
     }
 
-    /// Measures tight glyph bounds for `targetWidth` without allowing AppKit's re-entrant
-    /// `setFrameSize(.zero)` inside `ensureLayout` to collapse `textContainer.containerSize` to `1pt`.
+    /// Measures tight glyph bounds for `targetWidth` with a 4-slot ring cache so SwiftUI's
+    /// alternating `width: nil` (`10_000`) and finite `width` probes hit cache in O(1) without
+    /// thrashing `NSLayoutManager.ensureLayout(for:)`.
     func measureTightSize(forWidth targetWidth: CGFloat, minHeight: CGFloat) -> CGSize {
         let widthBucket = Int((targetWidth * 2).rounded())
-        if let cached = cachedMeasuredKey,
-           cached.signature == appliedContentSignature,
-           cached.widthBucket == widthBucket {
-            return CGSize(width: cachedMeasuredSize.width, height: max(minHeight, cachedMeasuredSize.height))
+        if let cached = measuredSizeCache.first(where: {
+            $0.signature == appliedContentSignature && $0.widthBucket == widthBucket
+        }) {
+            return CGSize(width: cached.size.width, height: max(minHeight, cached.size.height))
         }
         guard let lm = layoutManager, let tc = textContainer else {
             return CGSize(width: max(1, targetWidth), height: minHeight)
         }
-        let prevSize = tc.containerSize
         isMeasuringLayout = true
         defer {
-            let restoreW = bounds.width > 1.0 ? bounds.width : prevSize.width
-            if abs(tc.containerSize.width - restoreW) > 0.5 {
-                tc.containerSize = NSSize(width: max(1, restoreW), height: CGFloat.greatestFiniteMagnitude)
-                if bounds.width > 1.0 {
-                    lm.ensureLayout(for: tc)
-                    needsDisplay = true
-                }
+            // Only restore container width and re-layout if the view already has a mounted frame
+            // (`bounds.width > 1.0`) whose width actually differs from the probe width.
+            if bounds.width > 1.0 && abs(tc.containerSize.width - bounds.width) > 0.5 {
+                tc.containerSize = NSSize(width: bounds.width, height: CGFloat.greatestFiniteMagnitude)
+                lm.ensureLayout(for: tc)
+                needsDisplay = true
             }
             isMeasuringLayout = false
         }
-        tc.containerSize = NSSize(width: max(1, targetWidth), height: CGFloat.greatestFiniteMagnitude)
+        let targetContainerWidth = max(1, targetWidth)
+        if abs(tc.containerSize.width - targetContainerWidth) > 0.5 {
+            tc.containerSize = NSSize(width: targetContainerWidth, height: CGFloat.greatestFiniteMagnitude)
+        }
         lm.ensureLayout(for: tc)
 
         let glyphCount = lm.numberOfGlyphs
@@ -2157,8 +2460,16 @@ final class OrbitInlineLinkTextView: NSTextView {
             width: max(1, min(targetWidth, ceil(maxLineX) + 4)),
             height: max(minHeight, ceil(max(maxLineY, usedFallback.maxY)))
         )
-        cachedMeasuredKey = (appliedContentSignature, widthBucket)
-        cachedMeasuredSize = measured
+        if measuredSizeCache.count >= Self.maxMeasuredCacheSlots {
+            measuredSizeCache.removeFirst()
+        }
+        measuredSizeCache.append(
+            MeasuredCacheSlot(
+                signature: appliedContentSignature,
+                widthBucket: widthBucket,
+                size: measured
+            )
+        )
         return measured
     }
 
@@ -2188,6 +2499,10 @@ final class OrbitInlineLinkTextView: NSTextView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        if OrbitStageLiveScrollTracker.shared.isLiveScrolling(enclosing: self) {
+            clearHoverLinkState()
+            return
+        }
         let pt = convert(event.locationInWindow, from: nil)
         updateHover(at: pt)
         super.mouseMoved(with: event)
@@ -2379,6 +2694,7 @@ struct OrbitMacRichInlineTextView: View, Equatable {
     let subagentMatcher: OrbitSubagentNameMatcher?
     let subagentKeyTag: Int
     var isStreamingTail: Bool = false
+    var prefersAppKitInlineCodePills: Bool = false
     var textAlignment: TextAlignment = .leading
 
     @Environment(\.openURL) private var openURL
@@ -2389,10 +2705,12 @@ struct OrbitMacRichInlineTextView: View, Equatable {
             && lhs.baseWeight == rhs.baseWeight
             && lhs.codeSize == rhs.codeSize
             && lhs.lineSpacing == rhs.lineSpacing
+            && lhs.foregroundColor == rhs.foregroundColor
             && lhs.palette.isDark == rhs.palette.isDark
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.subagentKeyTag == rhs.subagentKeyTag
             && lhs.isStreamingTail == rhs.isStreamingTail
+            && lhs.prefersAppKitInlineCodePills == rhs.prefersAppKitInlineCodePills
             && lhs.textAlignment == rhs.textAlignment
             && lhs.spans == rhs.spans
     }
@@ -2409,19 +2727,75 @@ struct OrbitMacRichInlineTextView: View, Equatable {
         }
     }
 
-    /// Activates the native AppKit TextKit path whenever settled rich spans contain hyperlinks
-    /// or inline-code capsules (giving exact per-glyph pointingHand cursors, Linear hover states,
-    /// hover URL tooltips, and rounded code pills while keeping plain prose & streaming on pure Text).
+    private static let atHandleDetectionRegex = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9._-])@([A-Za-z0-9][A-Za-z0-9._-]{1,63})"#
+    )
+
+    private static func hasMatchedAtMention(in text: String, matcher: OrbitSubagentNameMatcher) -> Bool {
+        guard text.contains("@"), let regex = atHandleDetectionRegex else { return false }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in regex.matches(in: text, options: [], range: nsRange) {
+            if match.range(at: 1).location != NSNotFound,
+               let handleRange = Range(match.range(at: 1), in: text),
+               matcher.matchExact(String(text[handleRange])) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Activates the native AppKit TextKit path ONLY when settled rich spans actually contain
+    /// clickable hyperlinks, actual matched subagent mentions, or table inline-code pills.
+    /// Plain prose paragraphs & bullets (even when the session has subagents or inline backticks)
+    /// stay on pure `SwiftUI.Text`, eliminating 500–1,000+ `NSTextView` allocations and avoiding
+    /// mid-stream `SwiftUI.Text -> NSTextView` swaps when `isStreamingTail` flips `true -> false`.
     private var shouldUseInteractiveAppKitText: Bool {
+        Self.shouldUseInteractiveAppKitText(
+            spans: spans,
+            isStreamingTail: isStreamingTail,
+            subagentMatcher: subagentMatcher,
+            prefersAppKitInlineCodePills: prefersAppKitInlineCodePills
+        )
+    }
+
+    static func shouldUseInteractiveAppKitText(
+        spans: [FfiInlineSpan],
+        isStreamingTail: Bool = false,
+        subagentMatcher: OrbitSubagentNameMatcher?,
+        prefersAppKitInlineCodePills: Bool = false
+    ) -> Bool {
         guard !isStreamingTail else { return false }
-        if subagentMatcher != nil { return true }
-        return spans.contains { span in
-            if span.inlineCode { return true }
+        for span in spans {
+            if prefersAppKitInlineCodePills && span.inlineCode {
+                return true
+            }
             if let link = span.linkUrl, !link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return true
             }
-            return span.text.contains("agent://")
+            let text = (span.mathUnicode?.isEmpty == false ? span.mathUnicode : nil) ?? span.text
+            guard !text.isEmpty else { continue }
+            if !span.inlineCode && text.contains("agent://") {
+                return true
+            }
+            if let matcher = subagentMatcher {
+                if span.inlineCode {
+                    if matcher.matchExact(text) != nil {
+                        return true
+                    }
+                } else {
+                    if Self.hasMatchedAtMention(in: text, matcher: matcher) {
+                        return true
+                    }
+                    if matcher.splitText(text).contains(where: {
+                        if case .subagent = $0 { return true }
+                        return false
+                    }) {
+                        return true
+                    }
+                }
+            }
         }
+        return false
     }
 
     var body: some View {
@@ -2695,913 +3069,6 @@ struct OrbitMacRichInlineTextView: View, Equatable {
             parts.append((String(text[cursor..<text.endIndex]), false))
         }
         return parts
-    }
-}
-
-// MARK: - Native Syntax-Highlighted Code Block (Line Numbers, >12L Collapse, Wrap, Run/Paste in Terminal)
-
-private struct OrbitMacStageCodeBlockView: View, Equatable {
-    static let collapseThreshold: Int = 12
-    static let collapsedVisibleLines: Int = 12
-    private static let codeLineSpacing: CGFloat = 5.0
-
-    let language: String
-    let rawCode: String
-    let lines: [FfiHighlightedLine]
-    let contentHash: String
-    let codeFontSize: CGFloat
-    let palette: OrbitPalette
-    let highlightQuery: String
-    let compact: Bool
-    let isStreamingTail: Bool
-    let router: OrbitMacStageActionRouter
-
-    private var isDark: Bool { palette.isDark }
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var wrapLines: Bool = false
-    @State private var userLineNumbersOverride: Bool? = nil
-    @State private var userExpandedOverride: Bool?
-    @State private var terminalFeedback: String?
-    @State private var feedbackResetTask: Task<Void, Never>?
-
-    init(
-        language: String,
-        rawCode: String,
-        lines: [FfiHighlightedLine],
-        contentHash: String,
-        codeFontSize: CGFloat,
-        palette: OrbitPalette,
-        highlightQuery: String,
-        compact: Bool = false,
-        isStreamingTail: Bool = false,
-        router: OrbitMacStageActionRouter
-    ) {
-        self.language = language
-        self.rawCode = rawCode
-        self.lines = lines
-        self.contentHash = contentHash
-        self.codeFontSize = codeFontSize
-        self.palette = palette
-        self.highlightQuery = highlightQuery
-        self.compact = compact
-        self.isStreamingTail = isStreamingTail
-        self.router = router
-
-        let key = Self.expansionStorageKey(contentHash: contentHash, language: language, rawCode: rawCode)
-        _userExpandedOverride = State(initialValue: OrbitStageCodeBlockExpansionStore.shared.peek(for: key))
-    }
-
-    static func == (lhs: OrbitMacStageCodeBlockView, rhs: OrbitMacStageCodeBlockView) -> Bool {
-        guard lhs.router === rhs.router
-            && lhs.contentHash == rhs.contentHash
-            && lhs.language == rhs.language
-            && lhs.codeFontSize == rhs.codeFontSize
-            && lhs.palette.isDark == rhs.palette.isDark
-            && lhs.highlightQuery == rhs.highlightQuery
-            && lhs.compact == rhs.compact
-            && lhs.isStreamingTail == rhs.isStreamingTail
-            && lhs.lines.count == rhs.lines.count
-            && lhs.rawCode.utf8.count == rhs.rawCode.utf8.count else {
-            return false
-        }
-        if !lhs.contentHash.isEmpty {
-            return true
-        }
-        return lhs.rawCode == rhs.rawCode && lhs.lines == rhs.lines
-    }
-
-    private var showLineNumbers: Bool {
-        userLineNumbersOverride ?? (totalLineCount > 2)
-    }
-
-    private static func computeLineCount(rawCode: String, lines: [FfiHighlightedLine]) -> Int {
-        if !lines.isEmpty {
-            return lines.count
-        }
-        guard !rawCode.isEmpty else { return 0 }
-        let trimmedTrailingNewline = rawCode.hasSuffix("\n") ? String(rawCode.dropLast()) : rawCode
-        return trimmedTrailingNewline.split(separator: "\n", omittingEmptySubsequences: false).count
-    }
-
-    private static func expansionStorageKey(contentHash: String, language: String, rawCode: String) -> String {
-        if !contentHash.isEmpty {
-            return "code::\(contentHash)"
-        }
-        return "code::\(language)::\(rawCode.hashValue)::\(rawCode.utf8.count)"
-    }
-
-    private var expansionKey: String {
-        Self.expansionStorageKey(contentHash: contentHash, language: language, rawCode: rawCode)
-    }
-
-    private var totalLineCount: Int {
-        Self.computeLineCount(rawCode: rawCode, lines: lines)
-    }
-
-    private var isCollapsible: Bool {
-        totalLineCount > Self.collapseThreshold
-    }
-
-    private var hasSearchMatchInHiddenTail: Bool {
-        let needle = highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty, isCollapsible else { return false }
-        let rawLines = rawCode.split(separator: "\n", omittingEmptySubsequences: false)
-        guard rawLines.count > Self.collapsedVisibleLines else { return false }
-        for idx in Self.collapsedVisibleLines..<rawLines.count {
-            if rawLines[idx].range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
-                return true
-            }
-        }
-        return false
-    }
-
-    private var isEffectivelyExpanded: Bool {
-        if !isCollapsible { return true }
-        if let explicit = userExpandedOverride { return explicit }
-        return hasSearchMatchInHiddenTail
-    }
-
-    private var visibleLineCount: Int {
-        isEffectivelyExpanded ? totalLineCount : min(totalLineCount, Self.collapsedVisibleLines)
-    }
-
-    private var hiddenLineCount: Int {
-        max(0, totalLineCount - visibleLineCount)
-    }
-
-    private var displayLanguage: String {
-        let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? OrbitL10n.tr("Code") : trimmed
-    }
-
-    private var runnableSnippet: OrbitRunnableShellSnippet {
-        OrbitStageParityLogic.classifyRunnableShellSnippet(language: language, rawCode: rawCode)
-    }
-
-    private var gutterDigitWidth: CGFloat {
-        let digits = max(2, String(max(1, totalLineCount)).count)
-        return CGFloat(digits) * (codeFontSize * 0.64) + 14
-    }
-
-    var body: some View {
-        let snippet = runnableSnippet
-
-        VStack(alignment: .leading, spacing: 0) {
-            codeHeaderBar(snippet: snippet)
-
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(height: 0.5)
-
-            codeBodyView
-
-            if isCollapsible && !isEffectivelyExpanded {
-                Rectangle()
-                    .fill(palette.hairline)
-                    .frame(height: 0.5)
-
-                Button {
-                    setExpanded(true)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text(
-                            hiddenLineCount == 1
-                                ? OrbitL10n.tr("Show 1 more line")
-                                : OrbitL10n.fmt("Show %d more lines", hiddenLineCount)
-                        )
-                        .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(palette.fgSecondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(palette.subtleFill.opacity(0.45))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
-            }
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(palette.code)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onDisappear {
-            feedbackResetTask?.cancel()
-            feedbackResetTask = nil
-        }
-    }
-
-    @ViewBuilder
-    private func codeHeaderBar(snippet: OrbitRunnableShellSnippet) -> some View {
-        HStack(spacing: 6) {
-            if isCollapsible {
-                Button {
-                    setExpanded(!isEffectivelyExpanded)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: isEffectivelyExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(palette.fgFaint)
-                        Text(displayLanguage)
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(palette.fgMuted)
-                        Text("· \(totalLineCount) \(OrbitL10n.tr("lines"))")
-                            .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                            .foregroundStyle(palette.fgFaint)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
-                .help(isEffectivelyExpanded ? OrbitL10n.tr("Collapse code block") : OrbitL10n.tr("Expand code block"))
-            } else {
-                Text(displayLanguage)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(palette.fgMuted)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 6)
-
-            if snippet.runnable {
-                if snippet.safeToAutoExecute {
-                    OrbitMacGhostActionButton(horizontalPadding: 6) {
-                        triggerTerminal(code: snippet.cleanedCommand, execute: true)
-                    } label: { isHovered in
-                        HStack(spacing: 3.5) {
-                            OrbitLucideIcon(terminalFeedback == "run" ? .check : .play, size: 11)
-                            if !compact {
-                                Text(terminalFeedback == "run" ? OrbitL10n.tr("Sent") : OrbitL10n.tr("Run"))
-                                    .font(.system(size: 11, weight: .medium))
-                            }
-                        }
-                        .foregroundStyle(
-                            terminalFeedback == "run"
-                                ? palette.direct
-                                : (isHovered ? palette.fgPrimary : palette.fgMuted)
-                        )
-                    }
-                    .help(OrbitL10n.tr("Run in Terminal"))
-                }
-
-                OrbitMacGhostActionButton(horizontalPadding: snippet.safeToAutoExecute ? 4 : 6) {
-                    triggerTerminal(code: snippet.cleanedCommand, execute: false)
-                } label: { isHovered in
-                    HStack(spacing: 3.5) {
-                        OrbitLucideIcon(terminalFeedback == "paste" ? .check : .terminal, size: 11.5)
-                        if !snippet.safeToAutoExecute && !compact {
-                            Text(terminalFeedback == "paste" ? OrbitL10n.tr("Pasted") : OrbitL10n.tr("Paste to Terminal"))
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                    }
-                    .foregroundStyle(
-                        terminalFeedback == "paste"
-                            ? palette.direct
-                            : (snippet.isPotentiallyDestructive
-                                ? palette.warning
-                                : (isHovered ? palette.fgPrimary : palette.fgMuted))
-                    )
-                }
-                .help(
-                    snippet.safeToAutoExecute
-                        ? OrbitL10n.tr("Paste to Terminal")
-                        : (snippet.isPotentiallyDestructive
-                            ? OrbitL10n.tr("Paste to Terminal (auto-run disabled for potentially destructive commands)")
-                            : (snippet.isMultiline
-                                ? OrbitL10n.tr("Paste to Terminal (auto-run disabled for multi-line commands)")
-                                : OrbitL10n.tr("Paste to Terminal (auto-run disabled for commands containing control characters)")))
-                )
-            }
-
-            OrbitMacGhostActionButton(isActive: showLineNumbers, activeTint: palette.link, horizontalPadding: 4) {
-                userLineNumbersOverride = !showLineNumbers
-            } label: { isHovered in
-                Image(systemName: "list.number")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(
-                        showLineNumbers ? palette.link : (isHovered ? palette.fgPrimary : palette.fgMuted)
-                    )
-            }
-            .help(showLineNumbers ? OrbitL10n.tr("Hide line numbers") : OrbitL10n.tr("Show line numbers"))
-
-            OrbitMacGhostActionButton(isActive: wrapLines, activeTint: palette.link, horizontalPadding: 4) {
-                wrapLines.toggle()
-            } label: { isHovered in
-                Image(systemName: wrapLines ? "text.alignleft" : "arrow.right.to.line")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(
-                        wrapLines ? palette.link : (isHovered ? palette.fgPrimary : palette.fgMuted)
-                    )
-            }
-            .help(wrapLines ? OrbitL10n.tr("Disable line wrap") : OrbitL10n.tr("Wrap long lines"))
-
-            OrbitMacStageCopyButton(text: rawCode, showTextLabel: true)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-    }
-
-    @ViewBuilder
-    private var codeBodyView: some View {
-        let lineLimit = visibleLineCount
-        if wrapLines {
-            if showLineNumbers && lineLimit > 0 && lineLimit <= 200 {
-                wrappedLineNumberedCodeView(limit: lineLimit)
-            } else {
-                Text(buildHighlightedAttributedCode(maxLines: isEffectivelyExpanded ? nil : lineLimit))
-                    .lineSpacing(Self.codeLineSpacing)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .textSelection(.enabled)
-            }
-        } else {
-            HStack(alignment: .top, spacing: 0) {
-                if showLineNumbers && lineLimit > 0 {
-                    lineNumberGutter(lineCount: lineLimit)
-                }
-                ScrollView(.horizontal, showsIndicators: true) {
-                    Text(buildHighlightedAttributedCode(maxLines: isEffectivelyExpanded ? nil : lineLimit))
-                        .lineSpacing(Self.codeLineSpacing)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.leading, showLineNumbers && lineLimit > 0 ? 10 : 14)
-                        .padding(.trailing, 14)
-                        .padding(.vertical, 12)
-                        .textSelection(.enabled)
-                }
-            }
-        }
-    }
-
-    private func lineNumberGutter(lineCount: Int) -> some View {
-        let numbers = OrbitStageMarkdownCache.gutterText(lineCount: lineCount)
-        return Text(numbers)
-            .font(.system(size: codeFontSize, design: .monospaced).monospacedDigit())
-            .lineSpacing(Self.codeLineSpacing)
-            .multilineTextAlignment(.trailing)
-            .foregroundStyle(palette.fgFaint)
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .padding(.vertical, 12)
-            .frame(minWidth: gutterDigitWidth, alignment: .trailing)
-            .fixedSize(horizontal: true, vertical: false)
-    }
-
-    @ViewBuilder
-    private func wrappedLineNumberedCodeView(limit: Int) -> some View {
-        let displayRows = buildPerLineAttributedRows(limit: limit)
-        VStack(alignment: .leading, spacing: Self.codeLineSpacing) {
-            ForEach(displayRows.indices, id: \.self) { idx in
-                HStack(alignment: .firstTextBaseline, spacing: 0) {
-                    Text("\(idx + 1)")
-                        .font(.system(size: codeFontSize, design: .monospaced).monospacedDigit())
-                        .foregroundStyle(palette.fgFaint)
-                        .frame(width: gutterDigitWidth - 10, alignment: .trailing)
-                        .padding(.trailing, 12)
-                    Text(displayRows[idx])
-                        .lineSpacing(Self.codeLineSpacing)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-    }
-
-    private func setExpanded(_ expanded: Bool) {
-        OrbitStageCodeBlockExpansionStore.shared.set(expanded, for: expansionKey)
-        OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
-            userExpandedOverride = expanded
-        }
-    }
-
-    private func triggerTerminal(code: String, execute: Bool) {
-        if let custom = router.onRunCodeInTerminal {
-            custom(code, execute)
-        } else {
-            router.resolvedStore?.runCodeBlockInTerminal(code: code, execute: execute)
-        }
-        terminalFeedback = execute ? "run" : "paste"
-        feedbackResetTask?.cancel()
-        feedbackResetTask = Task { @MainActor in
-            do {
-                try await Task.sleep(nanoseconds: 1_500_000_000)
-            } catch {
-                return
-            }
-            if !Task.isCancelled {
-                terminalFeedback = nil
-            }
-        }
-    }
-
-    private func buildPerLineAttributedRows(limit: Int) -> [AttributedString] {
-        OrbitStageMarkdownCache.cachedWrappedCode(
-            contentHash: contentHash,
-            rawCode: rawCode,
-            limit: limit,
-            codeFontSize: codeFontSize,
-            isDark: isDark,
-            highlightQuery: highlightQuery,
-            skipCacheWrite: isStreamingTail
-        ) {
-            let baseFont = OrbitStageMarkdownCache.monospacedFont(size: codeFontSize, bold: false, italic: false)
-            if !lines.isEmpty {
-                let sliced = lines.prefix(limit)
-                return sliced.map { line in
-                    let mutable = NSMutableAttributedString()
-                    mutable.beginEditing()
-                    for token in line.tokens {
-                        let font = (token.bold || token.italic)
-                            ? OrbitStageMarkdownCache.monospacedFont(size: codeFontSize, bold: token.bold, italic: token.italic)
-                            : baseFont
-                        let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
-                        mutable.append(NSAttributedString(
-                            string: token.text,
-                            attributes: [.font: font, .foregroundColor: NSColor.orbitHex(hex)]
-                        ))
-                    }
-                    if mutable.length == 0 {
-                        mutable.append(NSAttributedString(string: " ", attributes: [.font: baseFont]))
-                    }
-                    mutable.endEditing()
-                    var out = AttributedString(mutable)
-                    OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &out)
-                    return out
-                }
-            }
-            let rawLines = rawCode.split(separator: "\n", omittingEmptySubsequences: false).prefix(limit)
-            return rawLines.map { sub in
-                var plain = AttributedString(sub.isEmpty ? " " : String(sub))
-                plain.font = .system(size: codeFontSize, design: .monospaced)
-                plain.foregroundColor = Color(nsColor: .labelColor)
-                OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &plain)
-                return plain
-            }
-        }
-    }
-
-    private func buildHighlightedAttributedCode(maxLines: Int?) -> AttributedString {
-        let sliceLines: [FfiHighlightedLine]
-        let sliceRaw: String
-        let effectiveHash: String
-        if let maxLines, maxLines < totalLineCount {
-            sliceLines = Array(lines.prefix(maxLines))
-            let rawParts = rawCode.split(separator: "\n", omittingEmptySubsequences: false).prefix(maxLines)
-            sliceRaw = rawParts.joined(separator: "\n")
-            effectiveHash = contentHash.isEmpty ? "" : "\(contentHash)::\(maxLines)"
-        } else {
-            sliceLines = lines
-            sliceRaw = rawCode
-            effectiveHash = contentHash
-        }
-
-        return OrbitStageMarkdownCache.cachedCode(
-            contentHash: effectiveHash,
-            rawCode: sliceRaw,
-            lines: sliceLines,
-            lineCount: sliceLines.count,
-            codeFontSize: codeFontSize,
-            isDark: isDark,
-            highlightQuery: highlightQuery,
-            skipCacheWrite: isStreamingTail
-        ) {
-            if sliceLines.isEmpty {
-                var plain = AttributedString(sliceRaw)
-                plain.font = .system(size: codeFontSize, design: .monospaced)
-                plain.foregroundColor = Color(nsColor: .labelColor)
-                OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &plain)
-                return plain
-            }
-            // Build once inside `NSMutableAttributedString` using cached `NSFont` + `NSColor.orbitHex`
-            // (orders of magnitude faster than O(T) `AttributedString.append` mutations).
-            let mutable = NSMutableAttributedString()
-            let baseFont = OrbitStageMarkdownCache.monospacedFont(size: codeFontSize, bold: false, italic: false)
-            let newlineAttr = NSAttributedString(string: "\n", attributes: [.font: baseFont])
-            mutable.beginEditing()
-            for (idx, line) in sliceLines.enumerated() {
-                if idx > 0 {
-                    mutable.append(newlineAttr)
-                }
-                for token in line.tokens {
-                    let font = (token.bold || token.italic)
-                        ? OrbitStageMarkdownCache.monospacedFont(size: codeFontSize, bold: token.bold, italic: token.italic)
-                        : baseFont
-                    let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
-                    let fg = NSColor.orbitHex(hex)
-                    mutable.append(NSAttributedString(
-                        string: token.text,
-                        attributes: [.font: font, .foregroundColor: fg]
-                    ))
-                }
-            }
-            mutable.endEditing()
-            var out = AttributedString(mutable)
-            OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &out)
-            return out
-        }
-    }
-}
-
-// MARK: - Native Markdown Table View (Exact Column-Width Solver + Custom Grid Layout)
-
-/// Deterministic HTML-table-grade column width distributor for Markdown tables (`w-full` parity with Tauri).
-/// - When all columns fit on a single line within `viewportWidth`, expands proportionally to fill 100% width.
-/// - When columns need wrapping but fit with readable minimum floors (`<= viewportWidth`), distributes remaining
-///   budget via sqrt-dampened water-filling capped at each column's natural width so short ID/key columns never
-///   waste space while rich description columns get generous width.
-/// - When a table has too many wide columns to fit comfortably, caps columns at `maxHorizontalScrollColumnWidth`
-///   and lets the enclosing horizontal `ScrollView` pan smoothly inside the rounded card frame.
-enum OrbitMacTableColumnWidthSolver {
-    static let minCellFloor: CGFloat = 44
-    static let minComfortableColumnWidth: CGFloat = 116
-    static let maxHorizontalScrollColumnWidth: CGFloat = 340
-
-    static func resolveColumnWidths(
-        naturalWidths: [CGFloat],
-        viewportWidth: CGFloat
-    ) -> [CGFloat] {
-        let count = naturalWidths.count
-        guard count > 0 else { return [] }
-        let normalized = naturalWidths.map { raw in
-            max(minCellFloor, ceil(raw.isFinite ? raw : minCellFloor))
-        }
-
-        guard viewportWidth.isFinite, viewportWidth > 1 else {
-            return normalized.map { min(maxHorizontalScrollColumnWidth, $0) }
-        }
-
-        let naturalSum = normalized.reduce(0, +)
-        if naturalSum <= viewportWidth {
-            let extra = viewportWidth - naturalSum
-            var widths = normalized.map { w in
-                floor(w + extra * (w / max(1, naturalSum)))
-            }
-            let diff = floor(viewportWidth) - widths.reduce(0, +)
-            if diff > 0, let last = widths.indices.last {
-                widths[last] += diff
-            }
-            return widths
-        }
-
-        let comfortableCap = min(minComfortableColumnWidth, max(minCellFloor, floor(viewportWidth)))
-        let floors = normalized.map { min($0, comfortableCap) }
-        let floorSum = floors.reduce(0, +)
-
-        if floorSum <= viewportWidth {
-            var widths = floors
-            var remaining = viewportWidth - floorSum
-            for _ in 0..<(count + 2) {
-                guard remaining > 0.5 else { break }
-                var weights = Array(repeating: CGFloat(0), count: count)
-                var totalWeight: CGFloat = 0
-                for idx in 0..<count {
-                    let demand = normalized[idx] - widths[idx]
-                    if demand > 0.5 {
-                        let weight = sqrt(demand)
-                        weights[idx] = weight
-                        totalWeight += weight
-                    }
-                }
-                guard totalWeight > 0 else { break }
-                var distributed: CGFloat = 0
-                for idx in 0..<count where weights[idx] > 0 {
-                    let share = remaining * (weights[idx] / totalWeight)
-                    let grant = min(normalized[idx] - widths[idx], share)
-                    widths[idx] += grant
-                    distributed += grant
-                }
-                if distributed < 0.1 { break }
-                remaining -= distributed
-            }
-            widths = widths.map { floor($0) }
-            let remainder = floor(viewportWidth) - widths.reduce(0, +)
-            if remainder > 0, let widestIdx = widths.indices.max(by: { widths[$0] < widths[$1] }) {
-                widths[widestIdx] += remainder
-            }
-            return widths
-        }
-
-        return normalized.enumerated().map { idx, natural in
-            max(floors[idx], min(maxHorizontalScrollColumnWidth, natural))
-        }
-    }
-}
-
-/// Custom SwiftUI `Layout` that measures every table cell at its exact resolved finite column width,
-/// eliminating the SwiftUI `Grid` + `ScrollView(.horizontal)` + `.frame(minWidth:maxWidth:)` bug where
-/// ideal-size (`width: nil`) probes collapsed row heights to 1 line and caused multi-line cells to
-/// vertically overlap adjacent rows.
-struct OrbitMacTableGridLayout: Layout {
-    let columnCount: Int
-    let rowCount: Int
-    let hasHeader: Bool
-    let alignments: [FfiTableAlignment]
-    let viewportWidth: CGFloat
-
-    private let dividerHeight: CGFloat = 0.5
-
-    struct Cache {
-        var naturalWidths: [CGFloat] = []
-    }
-
-    func makeCache(subviews: Subviews) -> Cache {
-        Cache()
-    }
-
-    func updateCache(_ cache: inout Cache, subviews: Subviews) {
-        cache.naturalWidths.removeAll(keepingCapacity: true)
-    }
-
-    private var headerBackgroundCount: Int { hasHeader ? 1 : 0 }
-    private var dividerCount: Int { max(0, rowCount - 1) }
-    private var cellStartIndex: Int { headerBackgroundCount + dividerCount }
-
-    private func computeGeometry(
-        subviews: Subviews,
-        cache: inout Cache
-    ) -> (colWidths: [CGFloat], rowHeights: [CGFloat], totalSize: CGSize) {
-        guard columnCount > 0, rowCount > 0 else {
-            return ([], [], .zero)
-        }
-        if cache.naturalWidths.count != columnCount {
-            var natural = Array(repeating: OrbitMacTableColumnWidthSolver.minCellFloor, count: columnCount)
-            for row in 0..<rowCount {
-                for col in 0..<columnCount {
-                    let idx = cellStartIndex + row * columnCount + col
-                    guard idx < subviews.count else { continue }
-                    let measured = subviews[idx].sizeThatFits(ProposedViewSize(width: nil, height: nil))
-                    if measured.width.isFinite {
-                        natural[col] = max(natural[col], ceil(measured.width))
-                    }
-                }
-            }
-            cache.naturalWidths = natural
-        }
-
-        let colWidths = OrbitMacTableColumnWidthSolver.resolveColumnWidths(
-            naturalWidths: cache.naturalWidths,
-            viewportWidth: viewportWidth
-        )
-        var rowHeights = Array(repeating: CGFloat(0), count: rowCount)
-        for row in 0..<rowCount {
-            var maxHeight: CGFloat = 0
-            for col in 0..<columnCount {
-                let idx = cellStartIndex + row * columnCount + col
-                guard idx < subviews.count else { continue }
-                let fitted = subviews[idx].sizeThatFits(
-                    ProposedViewSize(width: colWidths[col], height: nil)
-                )
-                if fitted.height.isFinite {
-                    maxHeight = max(maxHeight, ceil(fitted.height))
-                }
-            }
-            rowHeights[row] = max(1, maxHeight)
-        }
-
-        let totalWidth = colWidths.reduce(0, +)
-        let totalHeight = rowHeights.reduce(0, +) + CGFloat(dividerCount) * dividerHeight
-        return (colWidths, rowHeights, CGSize(width: totalWidth, height: totalHeight))
-    }
-
-    func sizeThatFits(
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout Cache
-    ) -> CGSize {
-        computeGeometry(subviews: subviews, cache: &cache).totalSize
-    }
-
-    func placeSubviews(
-        in bounds: CGRect,
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout Cache
-    ) {
-        let geometry = computeGeometry(subviews: subviews, cache: &cache)
-        guard !geometry.colWidths.isEmpty, !geometry.rowHeights.isEmpty else { return }
-
-        var rowYs: [CGFloat] = []
-        rowYs.reserveCapacity(rowCount)
-        var cursorY = bounds.minY
-        for row in 0..<rowCount {
-            rowYs.append(cursorY)
-            cursorY += geometry.rowHeights[row]
-            if row < rowCount - 1 {
-                cursorY += dividerHeight
-            }
-        }
-
-        var colXs: [CGFloat] = []
-        colXs.reserveCapacity(columnCount)
-        var cursorX = bounds.minX
-        for col in 0..<columnCount {
-            colXs.append(cursorX)
-            cursorX += geometry.colWidths[col]
-        }
-
-        if hasHeader, !subviews.isEmpty {
-            subviews[0].place(
-                at: CGPoint(x: bounds.minX, y: rowYs[0]),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: geometry.totalSize.width, height: geometry.rowHeights[0])
-            )
-        }
-
-        for div in 0..<dividerCount {
-            let idx = headerBackgroundCount + div
-            guard idx < subviews.count else { continue }
-            let dividerY = rowYs[div] + geometry.rowHeights[div]
-            subviews[idx].place(
-                at: CGPoint(x: bounds.minX, y: dividerY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: geometry.totalSize.width, height: dividerHeight)
-            )
-        }
-
-        for row in 0..<rowCount {
-            for col in 0..<columnCount {
-                let idx = cellStartIndex + row * columnCount + col
-                guard idx < subviews.count else { continue }
-                let colWidth = geometry.colWidths[col]
-                let align = col < alignments.count ? alignments[col] : .none
-                let x: CGFloat
-                let anchor: UnitPoint
-                switch align {
-                case .center:
-                    x = colXs[col] + colWidth * 0.5
-                    anchor = .top
-                case .right:
-                    x = colXs[col] + colWidth
-                    anchor = .topTrailing
-                case .left, .none:
-                    x = colXs[col]
-                    anchor = .topLeading
-                }
-                subviews[idx].place(
-                    at: CGPoint(x: x, y: rowYs[row]),
-                    anchor: anchor,
-                    proposal: ProposedViewSize(width: colWidth, height: nil)
-                )
-            }
-        }
-    }
-}
-
-private struct OrbitMacStageTableView: View, Equatable {
-    let alignments: [FfiTableAlignment]
-    let headers: [FfiTableCell]
-    let rows: [FfiTableRow]
-    let fontSize: CGFloat
-    let codeSize: CGFloat
-    let palette: OrbitPalette
-    let highlightQuery: String
-    let subagentMatcher: OrbitSubagentNameMatcher?
-    let subagentKeyTag: Int
-
-    @State private var containerWidth: CGFloat = 0
-
-    static func == (lhs: OrbitMacStageTableView, rhs: OrbitMacStageTableView) -> Bool {
-        lhs.fontSize == rhs.fontSize
-            && lhs.codeSize == rhs.codeSize
-            && lhs.palette.isDark == rhs.palette.isDark
-            && lhs.highlightQuery == rhs.highlightQuery
-            && lhs.subagentKeyTag == rhs.subagentKeyTag
-            && lhs.alignments == rhs.alignments
-            && lhs.headers == rhs.headers
-            && lhs.rows == rhs.rows
-    }
-
-    private var columnCount: Int {
-        max(headers.count, rows.map(\.cells.count).max() ?? 0)
-    }
-
-    private var hasHeader: Bool { !headers.isEmpty }
-    private var totalRowCount: Int { (hasHeader ? 1 : 0) + rows.count }
-
-    var body: some View {
-        let cols = columnCount
-        let totalRows = totalRowCount
-        if cols > 0 && totalRows > 0 {
-            let dividerCount = max(0, totalRows - 1)
-            ScrollView(.horizontal, showsIndicators: true) {
-                OrbitMacTableGridLayout(
-                    columnCount: cols,
-                    rowCount: totalRows,
-                    hasHeader: hasHeader,
-                    alignments: alignments,
-                    viewportWidth: containerWidth
-                ) {
-                    if hasHeader {
-                        Rectangle()
-                            .fill(palette.code.opacity(palette.isDark ? 0.90 : 0.85))
-                    }
-
-                    ForEach(0..<dividerCount, id: \.self) { divIdx in
-                        Rectangle()
-                            .fill(hasHeader && divIdx == 0 ? palette.borderDefault : palette.hairline)
-                    }
-
-                    if hasHeader {
-                        ForEach(0..<cols, id: \.self) { col in
-                            let cell = col < headers.count ? headers[col] : FfiTableCell(spans: [])
-                            cellView(cell: cell, column: col, isHeader: true)
-                        }
-                    }
-
-                    ForEach(0..<(rows.count * cols), id: \.self) { flatIdx in
-                        let rowIdx = flatIdx / cols
-                        let col = flatIdx % cols
-                        let row = rows[rowIdx]
-                        let cell = col < row.cells.count ? row.cells[col] : FfiTableCell(spans: [])
-                        cellView(cell: cell, column: col, isHeader: false)
-                    }
-                }
-            }
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                GeometryReader { proxy in
-                    Color.clear
-                        .onAppear {
-                            updateContainerWidth(proxy.size.width)
-                        }
-                        .onChange(of: proxy.size.width) { _, next in
-                            updateContainerWidth(next)
-                        }
-                }
-            )
-            .background(palette.isDark ? palette.elevated.opacity(0.55) : palette.elevated)
-            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 0.5)
-            )
-        }
-    }
-
-    private func updateContainerWidth(_ rawWidth: CGFloat) {
-        guard rawWidth.isFinite, rawWidth > 1 else { return }
-        let quantized = floor(rawWidth)
-        if abs(quantized - containerWidth) > 0.5 {
-            containerWidth = quantized
-        }
-    }
-
-    private func cellView(cell: FfiTableCell, column: Int, isHeader: Bool) -> some View {
-        let alignment = column < alignments.count ? alignments[column] : .none
-        let textAlignment: TextAlignment = switch alignment {
-        case .center: .center
-        case .right: .trailing
-        case .left, .none: .leading
-        }
-        let topAlignment: Alignment = switch alignment {
-        case .center: .top
-        case .right: .topTrailing
-        case .left, .none: .topLeading
-        }
-        let cellSize: CGFloat = isHeader ? max(12, fontSize - 1) : fontSize
-        let ink = isHeader
-            ? palette.fgSecondary
-            : palette.fgPrimary.opacity(palette.isDark ? 0.90 : 0.92)
-        let hasVisibleText = cell.spans.contains { !$0.text.isEmpty }
-        // Wrap inside a single ZStack so empty cells ALWAYS yield exactly one Layout subview,
-        // preserving row-major index alignment in `OrbitMacTableGridLayout`.
-        return ZStack(alignment: topAlignment) {
-            if hasVisibleText {
-                OrbitMacRichInlineTextView(
-                    spans: cell.spans,
-                    baseSize: cellSize,
-                    baseWeight: isHeader ? .medium : .regular,
-                    codeSize: codeSize,
-                    lineSpacing: 4.0,
-                    foregroundColor: ink,
-                    palette: palette,
-                    highlightQuery: highlightQuery,
-                    subagentMatcher: subagentMatcher,
-                    subagentKeyTag: subagentKeyTag,
-                    textAlignment: textAlignment
-                )
-                .multilineTextAlignment(textAlignment)
-            } else {
-                Text(" ")
-                    .font(.system(size: cellSize, weight: isHeader ? .medium : .regular))
-                    .hidden()
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
     }
 }
 

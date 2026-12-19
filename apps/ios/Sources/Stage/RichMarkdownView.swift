@@ -3326,7 +3326,7 @@ struct RichMarkdownView: View, Equatable {
     }
 }
 
-// MARK: - Horizontal-Scrolling GFM Markdown Table View (H-13 + H-14 File Link Routing)
+// MARK: - Horizontal-Scrolling GFM Markdown Table View (Shared OrbitTableGridLayout)
 
 struct MarkdownTableView: View {
     let model: MarkdownTableModel
@@ -3344,11 +3344,11 @@ struct MarkdownTableView: View {
         return row[col]
     }
 
-    private func frameAlignment(for alignment: FfiTableAlignment) -> Alignment {
+    private func topFrameAlignment(for alignment: FfiTableAlignment) -> Alignment {
         switch alignment {
-        case .center: return .center
-        case .right: return .trailing
-        case .left, .none: return .leading
+        case .center: return .top
+        case .right: return .topTrailing
+        case .left, .none: return .topLeading
         }
     }
 
@@ -3360,96 +3360,142 @@ struct MarkdownTableView: View {
         }
     }
 
-    var body: some View {
-        let colCount = max(1, model.columnCount)
-        let cellBaseSize = OrbitDynamicType.scaledValue(13, textStyle: .subheadline, dynamicTypeSize: dynamicTypeSize, maximum: 22)
-        let colUsesFixedWrap: [Bool] = (0..<colCount).map { col in
-            let headerLen = cellSpans(in: model.headers, at: col).reduce(0) { $0 + $1.text.count }
-            if headerLen > 40 { return true }
-            return model.rows.contains { row in
-                cellSpans(in: row, at: col).reduce(0) { $0 + $1.text.count } > 40
+    private func updateAvailableWidth(_ rawWidth: CGFloat) {
+        guard rawWidth.isFinite, rawWidth > 1 else { return }
+        let quantized = floor(rawWidth)
+        if abs(quantized - availableWidth) > 0.5 {
+            availableWidth = quantized
+        }
+    }
+
+    private func cellView(
+        spans: [FfiInlineSpan],
+        column: Int,
+        isHeader: Bool,
+        cacheTag: String,
+        cellBaseSize: CGFloat
+    ) -> some View {
+        let colAlign = model.alignment(forColumn: column)
+        let topAlign = topFrameAlignment(for: colAlign)
+        let txtAlign = textAlignment(for: colAlign)
+        let weight: Font.Weight = isHeader ? .semibold : .regular
+        let hasVisibleText = spans.contains { !$0.text.isEmpty }
+
+        // Wrap in a single ZStack so empty cells always yield strictly 1 Layout subview,
+        // preserving exact row-major index alignment in `OrbitTableGridLayout`.
+        return ZStack(alignment: topAlign) {
+            if hasVisibleText {
+                Text(buildAttributed(spans, palette.fgPrimary, isHeader, cacheTag))
+                    .font(.system(size: cellBaseSize, weight: weight, design: .default))
+                    .foregroundStyle(palette.fgPrimary)
+                    .multilineTextAlignment(txtAlign)
+            } else {
+                Text(" ")
+                    .font(.system(size: cellBaseSize, weight: weight, design: .default))
+                    .hidden()
             }
         }
+        .padding(.horizontal, OrbitSpacing.md)
+        .padding(.vertical, OrbitSpacing.sm)
+        .accessibilityAddTraits(isHeader ? .isHeader : [])
+    }
 
-        OrbitHorizontalScrollFadeContainer(
-            showsIndicators: true,
-            fadeWidth: 18,
-            onViewportWidthChanged: { width in
-                if abs(availableWidth - width) > 0.5 {
-                    availableWidth = width
-                }
+    var body: some View {
+        let colCount = model.columnCount
+        let hasHeader = !model.headers.isEmpty
+        let totalRows = (hasHeader ? 1 : 0) + model.rows.count
+
+        if colCount > 0 && totalRows > 0 {
+            let dividerCount = max(0, totalRows - 1)
+            let mappedAlignments = (0..<colCount).map {
+                OrbitTableColumnAlignment(ffi: model.alignment(forColumn: $0))
             }
-        ) {
-            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
-                    ForEach(0..<colCount, id: \.self) { col in
-                        let colAlign = model.alignment(forColumn: col)
-                        let wraps = colUsesFixedWrap[col]
-                        Text(buildAttributed(cellSpans(in: model.headers, at: col), palette.fgPrimary, true, "h:\(col)"))
-                            .font(.system(size: cellBaseSize, weight: .semibold, design: .default))
-                            .foregroundStyle(palette.fgPrimary)
-                            .multilineTextAlignment(textAlignment(for: colAlign))
-                            .fixedSize(horizontal: !wraps, vertical: true)
-                            .frame(width: wraps ? 260 : nil, alignment: frameAlignment(for: colAlign))
-                            .padding(.horizontal, OrbitSpacing.md)
-                            .padding(.vertical, OrbitSpacing.sm)
-                            .frame(maxWidth: .infinity, alignment: frameAlignment(for: colAlign))
-                            .overlay(alignment: .leading) {
-                                if col > 0 { OrbitHairline(axis: .vertical) }
-                            }
-                            .accessibilityAddTraits(.isHeader)
-                    }
+            let cellBaseSize = OrbitDynamicType.scaledValue(
+                13,
+                textStyle: .subheadline,
+                dynamicTypeSize: dynamicTypeSize,
+                maximum: 22
+            )
+
+            OrbitHorizontalScrollFadeContainer(
+                showsIndicators: true,
+                fadeWidth: 18,
+                onViewportWidthChanged: { width in
+                    updateAvailableWidth(width)
                 }
-                .background(palette.subtleFill)
+            ) {
+                OrbitTableGridLayout(
+                    columnCount: colCount,
+                    rowCount: totalRows,
+                    hasHeader: hasHeader,
+                    alignments: mappedAlignments,
+                    viewportWidth: availableWidth
+                ) {
+                    if hasHeader {
+                        Rectangle()
+                            .fill(palette.subtleFill)
+                    }
 
-                ForEach(Array(model.rows.enumerated()), id: \.offset) { rowIdx, row in
-                    OrbitHairline()
-                        .gridCellUnsizedAxes(.horizontal)
+                    ForEach(0..<dividerCount, id: \.self) { divIdx in
+                        Rectangle()
+                            .fill(hasHeader && divIdx == 0 ? palette.borderDefault : palette.hairline)
+                    }
 
-                    GridRow {
+                    if hasHeader {
                         ForEach(0..<colCount, id: \.self) { col in
-                            let colAlign = model.alignment(forColumn: col)
-                            let wraps = colUsesFixedWrap[col]
-                            Text(buildAttributed(cellSpans(in: row, at: col), palette.fgPrimary, false, "r\(rowIdx):\(col)"))
-                                .font(.system(size: cellBaseSize, weight: .regular, design: .default))
-                                .foregroundStyle(palette.fgPrimary)
-                                .multilineTextAlignment(textAlignment(for: colAlign))
-                                .fixedSize(horizontal: !wraps, vertical: true)
-                                .frame(width: wraps ? 260 : nil, alignment: frameAlignment(for: colAlign))
-                                .padding(.horizontal, OrbitSpacing.md)
-                                .padding(.vertical, OrbitSpacing.sm)
-                                .frame(maxWidth: .infinity, alignment: frameAlignment(for: colAlign))
-                                .overlay(alignment: .leading) {
-                                    if col > 0 { OrbitHairline(axis: .vertical) }
-                                }
+                            cellView(
+                                spans: cellSpans(in: model.headers, at: col),
+                                column: col,
+                                isHeader: true,
+                                cacheTag: "h:\(col)",
+                                cellBaseSize: cellBaseSize
+                            )
                         }
                     }
-                    .background(rowIdx % 2 == 1 ? palette.subtleFill.opacity(palette.isDark ? 0.55 : 0.45) : Color.clear)
+
+                    ForEach(0..<(model.rows.count * colCount), id: \.self) { flatIdx in
+                        let rowIdx = flatIdx / colCount
+                        let col = flatIdx % colCount
+                        cellView(
+                            spans: cellSpans(in: model.rows[rowIdx], at: col),
+                            column: col,
+                            isHeader: false,
+                            cacheTag: "r\(rowIdx):\(col)",
+                            cellBaseSize: cellBaseSize
+                        )
+                    }
                 }
+                .textSelection(.enabled)
+                .environment(\.openURL, OpenURLAction { url in
+                    switch OrbitStageLinkLogic.parse(url: url, workspaceCwd: workspaceCwd) {
+                    case let .openFile(target):
+                        onOpenFileLink?(target)
+                        return .handled
+                    case let .openExternalWeb(externalUrl):
+                        OrbitExternalLinkRouter.open(externalUrl)
+                        return .handled
+                    case let .openMailto(mailtoUrl):
+                        OrbitExternalLinkRouter.open(mailtoUrl)
+                        return .handled
+                    case let .openMathLightbox(title, tex, mathMl):
+                        onOpenMathLightbox?(.math(title: title, tex: tex, mathMl: mathMl))
+                        return .handled
+                    case .blocked, .ignored:
+                        return .handled
+                    }
+                })
             }
-            .frame(minWidth: availableWidth > 1 ? availableWidth : nil, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
-            .environment(\.openURL, OpenURLAction { url in
-                switch OrbitStageLinkLogic.parse(url: url, workspaceCwd: workspaceCwd) {
-                case let .openFile(target):
-                    onOpenFileLink?(target)
-                    return .handled
-                case let .openExternalWeb(externalUrl):
-                    OrbitExternalLinkRouter.open(externalUrl)
-                    return .handled
-                case let .openMailto(mailtoUrl):
-                    OrbitExternalLinkRouter.open(mailtoUrl)
-                    return .handled
-                case let .openMathLightbox(title, tex, mathMl):
-                    onOpenMathLightbox?(.math(title: title, tex: tex, mathMl: mathMl))
-                    return .handled
-                case .blocked, .ignored:
-                    return .handled
+            .background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { updateAvailableWidth(proxy.size.width) }
+                        .onChange(of: proxy.size.width) { newWidth in
+                            updateAvailableWidth(newWidth)
+                        }
                 }
-            })
+            )
+            .orbitBlockCard(cornerRadius: 12)
         }
-        .orbitBlockCard(cornerRadius: 12)
     }
 }
 

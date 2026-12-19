@@ -162,6 +162,10 @@ public final class OrbitComposerDomainStore {
     nonisolated public static let newSessionWireScope: String = "__draft__"
 
     public private(set) var activeDraftKey: String = ""
+    /// True strictly when `text` contains at least one non-whitespace character.
+    /// Mutates ONLY on `false <-> true` transitions so Composer toolbars observing
+    /// `hasNonWhitespaceText` never invalidate on every typed character.
+    public private(set) var hasNonWhitespaceText: Bool = false
     /// Lightweight set of draft keys currently containing non-empty content.
     /// Mutates STRICTLY on empty <-> non-empty transitions so typing characters never triggers
     /// sidebar or fleet list re-renders.
@@ -172,6 +176,7 @@ public final class OrbitComposerDomainStore {
 
     public var text: String = "" {
         didSet {
+            syncHasNonWhitespaceText()
             guard !isApplyingLoadedState, oldValue != text, !activeDraftKey.isEmpty else { return }
             remoteOriginByKey[activeDraftKey] = false
             bumpEditToken(forKey: activeDraftKey)
@@ -257,11 +262,19 @@ public final class OrbitComposerDomainStore {
     }
 
     public var canSubmit: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        hasNonWhitespaceText
             || !(slashDirectiveRaw?.isEmpty ?? true)
             || !OrbitComposerDraftRecord.isEmptyJsonPayload(attachmentsJson)
             || !OrbitComposerDraftRecord.isEmptyJsonPayload(pastedAttachmentsJson)
             || !OrbitComposerDraftRecord.isEmptyJsonPayload(diffQuotesJson)
+    }
+
+    /// Monotonic per-scope local/remote mutation token so callers can CAS-guard async remote draft
+    /// pulls against concurrent local typing.
+    public func currentEditToken(forKey key: String) -> UInt64 {
+        let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return 0 }
+        return editTokenByKey[normalized] ?? 0
     }
 
     /// Records a submitted user prompt in `promptHistory` (capped at 64 entries, skipping blank
@@ -388,6 +401,9 @@ public final class OrbitComposerDomainStore {
         let draftKey = "draft::\(cleanHost)"
         var keys = Set<String>()
         for key in draftsByKey.keys where key == draftKey || key.hasPrefix(agentPrefix) {
+            keys.insert(key)
+        }
+        for key in nonEmptyDraftKeys where key == draftKey || key.hasPrefix(agentPrefix) {
             keys.insert(key)
         }
         if !activeDraftKey.isEmpty,
@@ -529,7 +545,7 @@ public final class OrbitComposerDomainStore {
             return
         }
 
-        let decoded: OrbitComposerDraftRecord? = await executor.run(lane: .utility) {
+        let decoded: OrbitComposerDraftRecord? = await executor.run(lane: .localStore) {
             guard let loadedJson = try? core.getComposerDraft(draftKey: normalized),
                   let data = loadedJson.data(using: .utf8) else {
                 return nil
@@ -629,13 +645,20 @@ public final class OrbitComposerDomainStore {
     }
 
     private var activeDraftIsNonEmpty: Bool {
-        !text.allSatisfy(\.isWhitespace)
+        hasNonWhitespaceText
             || !(slashDirectiveRaw?.isEmpty ?? true)
             || !OrbitComposerDraftRecord.isEmptyJsonPayload(inlineMentionsJson)
             || !OrbitComposerDraftRecord.isEmptyJsonPayload(pastedAttachmentsJson)
             || !OrbitComposerDraftRecord.isEmptyJsonPayload(diffQuotesJson)
             || !OrbitComposerDraftRecord.isEmptyJsonPayload(attachmentsJson)
             || !(sideQuestionDraft?.allSatisfy(\.isWhitespace) ?? true)
+    }
+
+    private func syncHasNonWhitespaceText() {
+        let next = !text.allSatisfy(\.isWhitespace)
+        if hasNonWhitespaceText != next {
+            hasNonWhitespaceText = next
+        }
     }
 
     private func syncActiveNonEmptyDraftState() {
@@ -726,7 +749,8 @@ public final class OrbitComposerDomainStore {
                 draftsByKey.removeValue(forKey: entry.key)
                 remoteOriginByKey.removeValue(forKey: entry.key)
                 editTokenByKey.removeValue(forKey: entry.key)
-                syncNonEmptyDraftKey(entry.key, isNonEmpty: false)
+                // Intentionally keep `nonEmptyDraftKeys` intact on RAM LRU eviction because the
+                // non-empty draft remains persisted in SQLite until cleared or emptied.
             }
         }
     }
@@ -746,7 +770,7 @@ public final class OrbitComposerDomainStore {
         let previous = lastPersistenceTaskByKey[key]?.task
         let next = Task { @MainActor [weak self] in
             if let previous { await previous.value }
-            await executor.run(lane: .utility) {
+            await executor.run(lane: .localStore) {
                 guard let encoded = try? JSONEncoder().encode(record),
                       let json = String(data: encoded, encoding: .utf8) else {
                     return
@@ -770,7 +794,7 @@ public final class OrbitComposerDomainStore {
         let previous = lastPersistenceTaskByKey[key]?.task
         let next = Task { @MainActor [weak self] in
             if let previous { await previous.value }
-            await executor.run(lane: .utility) {
+            await executor.run(lane: .localStore) {
                 try? core.deleteComposerDraft(draftKey: key)
             }
             if let self, self.lastPersistenceTaskByKey[key]?.token == myToken {

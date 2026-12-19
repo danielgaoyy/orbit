@@ -97,7 +97,7 @@ struct OmniComposerView: View {
     }
 
     private var isAgentBusyForRightAction: Bool {
-        !store.isActiveAgentPersonalAgent && store.isActiveAgentTurnBusy && store.selectedAgentId != nil
+        store.isActiveAgentTurnBusy && !(store.selectedAgentId ?? "").isEmpty
     }
 
     private var rightAction: OrbitComposerRightAction {
@@ -138,8 +138,7 @@ struct OmniComposerView: View {
     }
 
     private var effectiveBusyDeliveryBehavior: OrbitComposerDeliveryBehavior {
-        OrbitComposerDeliveryBehavior.resolveEffective(
-            requested: composer.deliveryBehavior,
+        composer.effectiveDeliveryBehavior(
             isAwaitingDecision: store.isActiveAgentAwaitingDecision
         )
     }
@@ -161,7 +160,7 @@ struct OmniComposerView: View {
     }
 
     private var sqliteScopeFingerprint: String {
-        "\(store.selectedHostId ?? "")::\(store.selectedAgentId ?? "")::\(store.isCoreReady ? "1" : "0")"
+        "\(store.composerDraftScopeKey)::\(store.isCoreReady ? "1" : "0")"
     }
 
     private var placeholderText: String {
@@ -618,6 +617,8 @@ struct OmniComposerView: View {
             composer.activateSqliteDraftScope(
                 hostId: store.selectedHostId,
                 agentId: store.selectedAgentId,
+                draftWorkspaceId: store.draftWorkspaceId,
+                draftCwd: store.activeCwd,
                 store: store
             )
             cursorUtf16Offset = composer.text.utf16.count
@@ -672,6 +673,8 @@ struct OmniComposerView: View {
             composer.activateSqliteDraftScope(
                 hostId: store.selectedHostId,
                 agentId: store.selectedAgentId,
+                draftWorkspaceId: store.draftWorkspaceId,
+                draftCwd: store.activeCwd,
                 store: store
             )
         }
@@ -946,7 +949,12 @@ struct OmniComposerView: View {
 
     private func queuedPromptsTray(_ queuedList: [QueuedPromptItem]) -> some View {
         let awaitingDecision = store.isActiveAgentAwaitingDecision
-        let canSafelyFlush = store.canSafelyFlushActiveQueuedPrompts
+        let host = store.currentHostDetail?.host ?? store.activeHost
+        let canSafelyFlush = composer.canSafelyFlushActiveQueuedPrompts(
+            isAwaitingDecision: awaitingDecision,
+            supportsServerQueue: host?.supportsServerQueue == true,
+            supportsSafeQueueFlush: host?.supportsSafeQueueFlush ?? false
+        )
         let isPersonalAgent = store.isActiveAgentPersonalAgent
         let maxListHeight: CGFloat = verticalSizeClass == .compact ? 96 : 156
         let fallbackHeight =
@@ -1353,40 +1361,49 @@ struct OmniComposerView: View {
         isPersonalAgent: Bool,
         isDraggingQueue: Bool
     ) -> some View {
-        HStack(spacing: 2) {
-            if !isPersonalAgent {
-                if awaitingDecision {
-                    Text(OrbitL10n.tr("Waiting"))
-                        .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 6)
-                        .fixedSize()
-                } else if !canSafelyFlush {
-                    Text(OrbitL10n.tr("Queued"))
-                        .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 6)
-                        .fixedSize()
-                } else {
-                    let isSteerAction = store.isActiveAgentTurnBusy
-                    Button {
-                        guard store.checkComposerAttachments(item.attachedContexts) else { return }
-                        if expandedQueuedPromptId == item.id {
-                            expandedQueuedPromptId = nil
-                        }
-                        store.steerOrSendQueuedPrompt(item)
-                    } label: {
-                        Text(isSteerAction ? OrbitL10n.tr("Steer") : OrbitL10n.tr("Send"))
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgSecondary)
-                            .padding(.horizontal, 6)
-                            .frame(minHeight: Self.queueRowMinHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+        let _ = isPersonalAgent
+        return HStack(spacing: 2) {
+            if awaitingDecision {
+                Text(OrbitL10n.tr("Waiting"))
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 6)
                     .fixedSize()
-                    .accessibilityLabel(isSteerAction ? OrbitL10n.tr("Steer") : OrbitL10n.tr("Send"))
+            } else if !canSafelyFlush {
+                Text(OrbitL10n.tr("Queued"))
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 6)
+                    .fixedSize()
+            } else {
+                let isSteerAction = store.isActiveAgentTurnBusy
+                Button {
+                    let host = store.currentHostDetail?.host ?? store.activeHost
+                    guard composer.canSafelyFlushActiveQueuedPrompts(
+                        isAwaitingDecision: store.isActiveAgentAwaitingDecision,
+                        supportsServerQueue: host?.supportsServerQueue == true,
+                        supportsSafeQueueFlush: host?.supportsSafeQueueFlush ?? false
+                    ),
+                    store.canSafelyFlushActiveQueuedPrompts,
+                    store.checkComposerAttachments(item.attachedContexts) else {
+                        store.hapticWarning()
+                        return
+                    }
+                    if expandedQueuedPromptId == item.id {
+                        expandedQueuedPromptId = nil
+                    }
+                    store.steerOrSendQueuedPrompt(item)
+                } label: {
+                    Text(isSteerAction ? OrbitL10n.tr("Steer") : OrbitL10n.tr("Send"))
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .padding(.horizontal, 6)
+                        .frame(minHeight: Self.queueRowMinHeight)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .accessibilityLabel(isSteerAction ? OrbitL10n.tr("Steer") : OrbitL10n.tr("Send"))
             }
 
             Button {
@@ -1836,12 +1853,15 @@ struct OmniComposerView: View {
                         handleCapturedPhoto(image)
                     },
                     onLargeTextPaste: { pastedText in
+                        let scope = currentDraftScope
                         let data = Data(pastedText.utf8)
                         store.attachFile(
                             filename: "pasted-snippet.txt",
                             mimeType: "text/plain",
                             data: data,
-                            isImageHint: false
+                            isImageHint: false,
+                            expectedHostId: scope.hostId,
+                            expectedDraftScopeKey: scope.draftScopeKey
                         )
                         store.showToast(OrbitL10n.tr("Attached large paste as snippet"))
                     },
@@ -2029,36 +2049,6 @@ struct OmniComposerView: View {
                     .accessibilityLabel(
                         OrbitL10n.fmt("Access Permissions: %@", OrbitFormatters.sessionModeLabel(normalizedPermissionMode))
                     )
-                } else if store.isActiveAgentTurnBusy {
-                    HStack(spacing: 4) {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(palette.fgMuted)
-                                .frame(width: 5, height: 5)
-                                .accessibilityHidden(true)
-                            Text(OrbitL10n.tr("Working…"))
-                                .font(OrbitTypography.meta(.medium))
-                        }
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.leading, 8)
-                        .padding(.trailing, 4)
-                        .accessibilityElement(children: .combine)
-
-                        Button {
-                            store.interruptActiveAgent()
-                        } label: {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 8.5, weight: .semibold))
-                                .foregroundStyle(palette.fgMuted)
-                                .frame(width: 24, height: 24)
-                                .background(palette.subtleFill, in: Circle())
-                                .frame(width: OrbitSpacing.hitTarget, height: Self.controlHitHeight)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(OrbitL10n.tr("Stop Generation"))
-                    }
-                    .frame(minHeight: Self.controlHitHeight)
                 }
 
                 // Single-Slot Stationary Circular Right Action (H-22):
@@ -2497,7 +2487,9 @@ struct OmniComposerView: View {
                             filename: filename,
                             mimeType: utType?.preferredMIMEType,
                             data: file.data,
-                            isImageHint: false
+                            isImageHint: false,
+                            expectedHostId: scope.hostId,
+                            expectedDraftScopeKey: scope.draftScopeKey
                         )
                     }
                 } catch is CancellationError {

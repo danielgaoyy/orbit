@@ -792,7 +792,7 @@ struct DirectoryBrowserSheet: View {
                     Button {
                         OrbitHaptics.trigger(.selection)
                         if let existing = pinnedProj {
-                            store.unpinProject(existing.projectId)
+                            store.unpinProject(existing.projectId, hostId: targetHostId)
                         } else {
                             store.pinProject(
                                 name: folderName,

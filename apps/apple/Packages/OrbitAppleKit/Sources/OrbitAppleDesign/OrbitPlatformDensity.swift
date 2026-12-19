@@ -286,31 +286,62 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
         return Self.resolveNSFont(family: family, size: resolvedSize, weight: weight, italic: italic, monospaced: true)
     }
 
-    private static func resolveNSFont(
+    public static func resolveNSFont(
         family: String?,
         size: CGFloat,
-        weight: NSFont.Weight,
-        italic: Bool,
-        monospaced: Bool
+        weight: NSFont.Weight = .regular,
+        italic: Bool = false,
+        monospaced: Bool = false
     ) -> NSFont {
         let fallback: NSFont = monospaced
             ? .monospacedSystemFont(ofSize: size, weight: weight)
             : .systemFont(ofSize: size, weight: weight)
-        let base: NSFont
-        if let family, let custom = NSFont(name: family, size: size) {
-            base = custom
-        } else {
-            base = fallback
+
+        if let cleanFamily = OrbitFontFamilySettings.normalizeFamilyName(family) {
+            let familyDescriptor = NSFontDescriptor(fontAttributes: [.family: cleanFamily])
+            if italic {
+                let italicDesc = familyDescriptor.addingAttributes([
+                    .traits: [
+                        NSFontDescriptor.TraitKey.weight: weight,
+                        NSFontDescriptor.TraitKey.symbolic: NSFontDescriptor.SymbolicTraits.italic.rawValue,
+                    ]
+                ])
+                if let matched = NSFont(descriptor: italicDesc, size: size) {
+                    return matched
+                }
+            }
+
+            let weightedDesc = familyDescriptor.addingAttributes([
+                .traits: [NSFontDescriptor.TraitKey.weight: weight]
+            ])
+            if let weighted = NSFont(descriptor: weightedDesc, size: size) {
+                if italic {
+                    var traits = weighted.fontDescriptor.symbolicTraits
+                    traits.insert(.italic)
+                    return NSFont(descriptor: weighted.fontDescriptor.withSymbolicTraits(traits), size: size) ?? weighted
+                }
+                return weighted
+            }
+
+            if let postScriptNamed = NSFont(name: cleanFamily, size: size) {
+                let wantsBold = weight.rawValue >= NSFont.Weight.semibold.rawValue
+                guard italic || wantsBold else {
+                    return postScriptNamed
+                }
+                var traits = postScriptNamed.fontDescriptor.symbolicTraits
+                if italic { traits.insert(.italic) }
+                if wantsBold { traits.insert(.bold) }
+                return NSFont(descriptor: postScriptNamed.fontDescriptor.withSymbolicTraits(traits), size: size)
+                    ?? postScriptNamed
+            }
         }
-        let wantsBold = weight.rawValue >= NSFont.Weight.semibold.rawValue
-        guard italic || (family != nil && wantsBold) else {
-            return base
+
+        if italic {
+            var traits = fallback.fontDescriptor.symbolicTraits
+            traits.insert(.italic)
+            return NSFont(descriptor: fallback.fontDescriptor.withSymbolicTraits(traits), size: size) ?? fallback
         }
-        var traits = base.fontDescriptor.symbolicTraits
-        if italic { traits.insert(.italic) }
-        if family != nil && wantsBold { traits.insert(.bold) }
-        let descriptor = base.fontDescriptor.withSymbolicTraits(traits)
-        return NSFont(descriptor: descriptor, size: size) ?? base
+        return fallback
     }
     #endif
 
@@ -326,14 +357,26 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
         let baseSize = size ?? codeFontSize
         let resolvedSize = Self.resolvedPointSize(baseSize, scale: scaled ? uiScale : 1.0)
         let family = OrbitFontFamilySettings.normalizeFamilyName((families ?? fontFamilies).codeFontFamily)
+        let fallback = UIFont.monospacedSystemFont(ofSize: resolvedSize, weight: weight)
         let base: UIFont
-        if let family, let custom = UIFont(name: family, size: resolvedSize) {
-            base = custom
+        if let family {
+            let familyDescriptor = UIFontDescriptor(fontAttributes: [.family: family])
+            let weightedDesc = familyDescriptor.addingAttributes([
+                .traits: [UIFontDescriptor.TraitKey.weight: weight]
+            ])
+            let matched = UIFont(descriptor: weightedDesc, size: resolvedSize)
+            if matched.familyName.caseInsensitiveCompare(family) == .orderedSame {
+                base = matched
+            } else if let custom = UIFont(name: family, size: resolvedSize) {
+                base = custom
+            } else {
+                base = fallback
+            }
         } else {
-            base = .monospacedSystemFont(ofSize: resolvedSize, weight: weight)
+            base = fallback
         }
         let wantsBold = weight.rawValue >= UIFont.Weight.semibold.rawValue
-        guard italic || (family != nil && wantsBold) else {
+        guard italic || (family != nil && wantsBold && !base.fontDescriptor.symbolicTraits.contains(.traitBold)) else {
             return base
         }
         var traits = base.fontDescriptor.symbolicTraits

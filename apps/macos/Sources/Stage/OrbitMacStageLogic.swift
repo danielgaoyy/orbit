@@ -1484,9 +1484,9 @@ public struct OrbitMacStageScrollGeometry: Equatable, Sendable {
         scrollableHeight <= 16 || distanceFromBottom <= OrbitMacStageLogic.jumpToLatestThresholdPx
     }
 
-    /// Tight threshold used to re-engage automatic bottom pinning after the user manually scrolled up.
+    /// Tight threshold used to re-engage automatic bottom pinning when scrolling downward back to bottom.
     public var isInPinReengageZone: Bool {
-        scrollableHeight <= 16 || distanceFromBottom <= 24
+        scrollableHeight <= 16 || distanceFromBottom <= 20
     }
 
     /// Returns the target `origin.y` to advance forward to the exact bottom during streaming or

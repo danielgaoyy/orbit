@@ -544,18 +544,40 @@ public struct OrbitMacConnectionStatusBanner: View {
                     }
                     return OrbitL10n.tr("Upgrade daemon for full feature parity")
                 }()
+                let isUpgradingThisHost = store.updater.upgradingHostIds.contains(host.hostId)
                 OrbitMacContextBanner(
                     icon: "arrow.up.circle.fill",
                     tint: pal.warning,
                     title: OrbitL10n.fmt("%@ daemon is behind this Orbit build", host.displayName),
                     subtitle: versionDetail,
-                    actionTitle: OrbitL10n.tr("Upgrade"),
+                    actionTitle: isUpgradingThisHost ? OrbitL10n.tr("Upgrading…") : OrbitL10n.tr("Upgrade"),
                     onAction: {
+                        guard !isUpgradingThisHost else { return }
                         Task { @MainActor in
                             if host.isLocal {
                                 await store.restartLocalDaemon()
+                            } else if let core = store.session?.core {
+                                let targetVer = clientBundleVersion.isEmpty ? nil : clientBundleVersion
+                                let errors = await store.updater.runRemoteFirstFleetUpgradePreflight(
+                                    core: core,
+                                    desktop: store.desktopBridge,
+                                    hosts: [host],
+                                    targetVersion: targetVer
+                                )
+                                await store.fleet.refreshOverview(core: core)
+                                await store.fleet.refreshHostDetail(hostId: host.hostId, core: core)
+                                if errors.isEmpty {
+                                    store.showToast(
+                                        OrbitL10n.fmt("Upgraded %@ daemon", host.displayName),
+                                        style: .success
+                                    )
+                                } else {
+                                    store.showToast(errors.joined(separator: " · "), style: .error)
+                                }
                             } else {
-                                await store.runRemoteFirstFleetUpgradePreflight()
+                                store.ui.settingsHostId = host.hostId
+                                store.requestedSettingsSection = .hosts
+                                store.onOpenSettingsRequested?(.hosts)
                             }
                         }
                     },
@@ -612,26 +634,7 @@ public struct OrbitMacConnectionStatusBanner: View {
             return true
         }
         if !daemonVer.isEmpty && !clientBundleVersion.isEmpty {
-            return Self.isSemverBehind(daemonVer, client: clientBundleVersion)
-        }
-        return false
-    }
-
-    private static func isSemverBehind(_ daemon: String, client: String) -> Bool {
-        func parse(_ raw: String) -> [Int] {
-            let stripped = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-            let core = stripped.split(separator: "-", maxSplits: 1).first.map(String.init) ?? stripped
-            return core.split(separator: ".").compactMap { Int($0) }
-        }
-        let d = parse(daemon)
-        let c = parse(client)
-        guard d.count >= 2, c.count >= 2 else { return false }
-        let count = max(d.count, c.count)
-        for i in 0..<count {
-            let dv = i < d.count ? d[i] : 0
-            let cv = i < c.count ? c[i] : 0
-            if dv != cv { return dv < cv }
+            return OrbitMacFleetUpgradePlanner.compareSemver(daemonVer, clientBundleVersion) < 0
         }
         return false
     }
@@ -1177,6 +1180,8 @@ public struct OrbitMacSubagentCrewMiniDock: View {
 
     public var body: some View {
         let pal = palette
+        let isAppVisible = OrbitMacAppVisibilityState.shared.isVisible
+        let shouldPulse = !reduceMotion && isAppVisible
         let all = allSubagents
         let active = all.filter(\.isActive)
         let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(all)
@@ -1206,7 +1211,7 @@ public struct OrbitMacSubagentCrewMiniDock: View {
                                     Circle()
                                         .fill(dotColor)
                                         .frame(width: 6, height: 6)
-                                        .opacity(reduceMotion ? 1.0 : (pulseActive ? 1.0 : 0.35))
+                                        .opacity(!shouldPulse ? 1.0 : (pulseActive ? 1.0 : 0.35))
                                 }
                                 .padding(.leading, 5)
                                 .padding(.trailing, 9)
@@ -1230,14 +1235,25 @@ public struct OrbitMacSubagentCrewMiniDock: View {
                 }
                 .orbitLiquidGlassSurface(cornerRadius: 18, interactive: true)
                 .frame(maxWidth: 520)
-                .onAppear {
-                    guard !reduceMotion else { return }
+                .task(id: shouldPulse) {
+                    var resetTx = Transaction()
+                    resetTx.disablesAnimations = true
+                    withTransaction(resetTx) {
+                        pulseActive = false
+                    }
+                    guard shouldPulse else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
                     withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
                         pulseActive = true
                     }
                 }
                 .onDisappear {
-                    pulseActive = false
+                    var resetTx = Transaction()
+                    resetTx.disablesAnimations = true
+                    withTransaction(resetTx) {
+                        pulseActive = false
+                    }
                 }
             }
         }

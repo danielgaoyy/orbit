@@ -307,11 +307,19 @@ public enum OrbitPlanShelfModel {
         let allSettled = done == rows.count
         let blocksDismiss = !isFromPreviousTurn && !allSettled && activityMode != .stopped
 
-        let signaturePairs = steps.map { [$0.id, $0.title] }
-        let versionTuples = steps.map { [$0.id, $0.title, $0.status.rawValue, $0.activeForm ?? ""] }
-        let encoder = JSONEncoder()
-        let signature = (try? encoder.encode(signaturePairs)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        let version = (try? encoder.encode(versionTuples)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        var signature = ""
+        var version = ""
+        signature.reserveCapacity(steps.count * 32)
+        version.reserveCapacity(steps.count * 48)
+        for step in steps {
+            appendLengthPrefixed(step.id, to: &signature)
+            appendLengthPrefixed(step.title, to: &signature)
+
+            appendLengthPrefixed(step.id, to: &version)
+            appendLengthPrefixed(step.title, to: &version)
+            appendLengthPrefixed(step.status.rawValue, to: &version)
+            appendOptionalLengthPrefixed(step.activeForm, to: &version)
+        }
         let wholeSnapshot = steps.allSatisfy { $0.updatedSeq == first.updatedSeq }
 
         return OrbitPlanDescription(
@@ -412,6 +420,21 @@ public enum OrbitPlanShelfModel {
             next.autoCollapsed = true
         }
         return next
+    }
+
+    private static func appendLengthPrefixed(_ field: String, to buffer: inout String) {
+        buffer.append(String(field.utf8.count))
+        buffer.append(":")
+        buffer.append(field)
+        buffer.append(";")
+    }
+
+    private static func appendOptionalLengthPrefixed(_ field: String?, to buffer: inout String) {
+        guard let field else {
+            buffer.append("-;")
+            return
+        }
+        appendLengthPrefixed(field, to: &buffer)
     }
 }
 
@@ -597,7 +620,7 @@ public enum OrbitGoalShelfModel {
             )
         }
 
-        if goal.status == .succeeded {
+        if goal.status == .succeeded || goal.status == .failed || goal.status == .canceled {
             if isDismissed(goal.goalId) || (sameGoal && previous?.dismissed == true) {
                 return OrbitGoalShelfPreference(
                     goalId: goal.goalId,
@@ -609,12 +632,14 @@ public enum OrbitGoalShelfModel {
                 )
             }
 
+            let isSucceeded = (goal.status == .succeeded)
             let wasObservedActive = sameGoal && (previous?.observedActive == true)
             let wasSettledLive = sameGoal && (previous?.settledLive == true)
+            let hasSettledState = wasSettledLive || (sameGoal && previous?.settledTurnAnchorSeq != nil)
             let finishedAt = goal.finishedAtMs ?? goal.updatedAtMs
             let isFreshHandoff = !sameGoal && (nowMs - finishedAt) <= succeededFreshHandoffMs
 
-            if !wasObservedActive && !wasSettledLive && !isFreshHandoff {
+            if isSucceeded && !wasObservedActive && !wasSettledLive && !isFreshHandoff {
                 return OrbitGoalShelfPreference(
                     goalId: goal.goalId,
                     open: false,
@@ -625,13 +650,17 @@ public enum OrbitGoalShelfModel {
                 )
             }
 
-            var settledAnchor = wasSettledLive ? previous?.settledTurnAnchorSeq : latestTurnAnchorSeq
-            if wasSettledLive, settledAnchor == 0, let anchor = latestTurnAnchorSeq, anchor > 0 {
+            var settledAnchor = hasSettledState ? previous?.settledTurnAnchorSeq : latestTurnAnchorSeq
+            if (settledAnchor == nil || settledAnchor == 0),
+               let anchor = latestTurnAnchorSeq,
+               anchor > 0
+            {
                 settledAnchor = anchor
             }
 
+            let hadConfirmedSettledAnchor = sameGoal && ((previous?.settledTurnAnchorSeq ?? 0) > 0)
             let startedNewTurnAfterSettlement: Bool
-            if wasSettledLive,
+            if hadConfirmedSettledAnchor,
                let settled = settledAnchor,
                settled > 0,
                let current = latestTurnAnchorSeq
@@ -646,7 +675,7 @@ public enum OrbitGoalShelfModel {
                     goalId: goal.goalId,
                     open: false,
                     dismissed: true,
-                    observedActive: true,
+                    observedActive: wasObservedActive || !isSucceeded,
                     settledLive: false,
                     settledTurnAnchorSeq: settledAnchor
                 )
@@ -657,8 +686,8 @@ public enum OrbitGoalShelfModel {
                 goalId: goal.goalId,
                 open: nextOpen,
                 dismissed: false,
-                observedActive: true,
-                settledLive: true,
+                observedActive: wasObservedActive || isSucceeded,
+                settledLive: isSucceeded,
                 settledTurnAnchorSeq: settledAnchor
             )
         }

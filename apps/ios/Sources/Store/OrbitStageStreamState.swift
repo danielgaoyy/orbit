@@ -173,7 +173,12 @@ public final class OrbitStageStreamState: ObservableObject {
         cachedSessionOrder.append(scopeKey)
 
         lastFlattenedTurns = snap.stage.turns
-        lastFlattenedOptions = nil
+        if let opts = snap.flattenedOptions, opts.languageCode == OrbitL10n.resolvedLanguageCode {
+            projectionOptions = opts
+            lastFlattenedOptions = opts
+        } else {
+            lastFlattenedOptions = nil
+        }
         cachedTurnSlices = []
         cachedFirstStepBearingTurnKey = nil
         pendingIncrementalReplaceFromTurnIndex = nil
@@ -647,10 +652,49 @@ public final class OrbitStageStreamState: ObservableObject {
         hasOlderHistory || stageHasOlderTurns || windowStartTurnIndex > 0 || outlineProvesOlder
     }
 
-    func setAgentStage(_ next: FfiAgentStage?, force: Bool = false) {
+    internal func applyAgentStageAndProjection(
+        _ next: FfiAgentStage?,
+        force: Bool = false,
+        replaceFromTurnIndex: Int? = nil,
+        isLatestTurnActive: Bool,
+        activeTurnKey nextActiveTurnKey: String?,
+        agentStatusLabel: String?,
+        hasLiveBackgroundTasks: Bool,
+        stepDisplayMode: OrbitStepDisplayMode,
+        isPersonalAgentSession: Bool
+    ) {
+        if activeTurnKey != nextActiveTurnKey {
+            activeTurnKey = nextActiveTurnKey
+        }
+        pendingIncrementalReplaceFromTurnIndex = replaceFromTurnIndex
+        let options = ProjectionOptions(
+            isLatestTurnActive: isLatestTurnActive,
+            activeTurnKey: nextActiveTurnKey,
+            agentStatusLabel: agentStatusLabel,
+            hasLiveBackgroundTasks: hasLiveBackgroundTasks,
+            stepDisplayMode: stepDisplayMode,
+            isPersonalAgentSession: isPersonalAgentSession
+        )
+        projectionOptions = options
+        let didMutateStage = setAgentStage(next, force: force)
+        if !didMutateStage && lastFlattenedOptions != options {
+            pendingIncrementalReplaceFromTurnIndex = nil
+            updateCachedFlattenedRows(
+                isLatestTurnActive: isLatestTurnActive,
+                activeTurnKey: nextActiveTurnKey,
+                agentStatusLabel: agentStatusLabel,
+                hasLiveBackgroundTasks: hasLiveBackgroundTasks,
+                stepDisplayMode: stepDisplayMode,
+                isPersonalAgentSession: isPersonalAgentSession
+            )
+        }
+    }
+
+    @discardableResult
+    func setAgentStage(_ next: FfiAgentStage?, force: Bool = false) -> Bool {
         switch (agentStage, next) {
         case (nil, nil):
-            return
+            return false
         case let (lhs?, rhs?):
             let sameSession = lhs.hostId == rhs.hostId
                 && lhs.agent?.agentId == rhs.agent?.agentId
@@ -675,22 +719,26 @@ public final class OrbitStageStreamState: ObservableObject {
                 && lhs.latestSeq == rhs.latestSeq
                 && lhs.pendingPermissions.count == rhs.pendingPermissions.count
                 && lhs.pendingQuestions.count == rhs.pendingQuestions.count
+                && lhs.pendingPlanApproval == rhs.pendingPlanApproval
                 && lhs.sessionTurnDiffs.count == rhs.sessionTurnDiffs.count
                 && lhs.insights.backgroundTasks == rhs.insights.backgroundTasks
                 && lhs.insights.subagents == rhs.insights.subagents
                 && lhs.insights.planSteps == rhs.insights.planSteps
             if unchanged {
-                return
+                return false
             }
             agentStage = rhs
             syncDerivedPaginationMetadata(from: rhs)
+            return true
         case (_, nil):
             agentStage = nil
             resetPaginationMetadata()
+            return true
         case (nil, let rhs?):
             resetPaginationMetadata()
             agentStage = rhs
             syncDerivedPaginationMetadata(from: rhs)
+            return true
         }
     }
 
@@ -821,6 +869,7 @@ public final class OrbitStageStreamState: ObservableObject {
             return delta.sessionTurnDiffs.isEmpty ? current.sessionTurnDiffs : delta.sessionTurnDiffs
         }()
         let nextInsights = mustApplyAux ? delta.insights : current.insights
+        let nextPlanApproval = mustApplyAux ? delta.pendingPlanApproval : current.pendingPlanApproval
         if mustApplyAux {
             if auxRevision != delta.auxRevision {
                 auxRevision = delta.auxRevision
@@ -839,7 +888,8 @@ public final class OrbitStageStreamState: ObservableObject {
             pendingQuestions: nextQuestions,
             sessionTurnDiffs: nextDiffs,
             insights: nextInsights,
-            latestSeq: max(delta.latestSeq, current.latestSeq)
+            latestSeq: max(delta.latestSeq, current.latestSeq),
+            pendingPlanApproval: nextPlanApproval
         )
 
         if windowStartTurnIndex != delta.windowStartTurnIndex {
@@ -924,7 +974,8 @@ public final class OrbitStageStreamState: ObservableObject {
                 pendingQuestions: current.pendingQuestions,
                 sessionTurnDiffs: current.sessionTurnDiffs,
                 insights: current.insights,
-                latestSeq: current.latestSeq
+                latestSeq: current.latestSeq,
+                pendingPlanApproval: current.pendingPlanApproval
             )
             agentStage = nextStage
         }
@@ -1195,7 +1246,7 @@ extension OrbitIosStore {
             let projectedRunning = projectionCard?.isForegroundRunning == true && projectedNonEmpty
             stageState.prepareProjectionOptions(
                 isLatestTurnActive: projectedRunning,
-                activeTurnKey: stageState.activeTurnKey,
+                activeTurnKey: delta.activeTurnKey,
                 agentStatusLabel: projectedRunning ? projectionCard?.statusLabel : nil,
                 hasLiveBackgroundTasks: projectedRunning && nextInsights.backgroundTasks.contains(where: { $0.status == .running }),
                 stepDisplayMode: stepDisplayMode,

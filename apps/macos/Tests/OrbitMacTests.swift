@@ -8122,4 +8122,131 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertFalse(textView.isSelectionOnFirstVisualLine())
         XCTAssertTrue(textView.isSelectionOnLastVisualLine())
     }
+
+    @MainActor
+    func testPass1RefactorInvariantsStreamingScrollInspectorScopeWebPolicyAndSettingsRouting() throws {
+        // 1. P1-PERF-01: Plain prose & backticks MUST NOT mount AppKit NSTextView merely because `subagentMatcher != nil`.
+        let matcher = try XCTUnwrap(
+            OrbitSubagentTreeLogic.buildSubagentNameMatcher(subagents: [
+                OrbitSubagentTreeNode(
+                    key: "host-a::sub-1",
+                    callId: "call-1",
+                    title: "Database Debugger",
+                    status: .running,
+                    childHostId: "host-a",
+                    childAgentId: "sub-1",
+                    parentHostId: "host-a",
+                    parentAgentId: "parent-1"
+                )
+            ])
+        )
+        let plainSpans = [
+            FfiInlineSpan(text: "Streaming prose with ", bold: false, italic: false, strikethrough: false, inlineCode: false, linkUrl: nil, mathMl: nil, mathUnicode: nil),
+            FfiInlineSpan(text: "inline_code()", bold: false, italic: false, strikethrough: false, inlineCode: true, linkUrl: nil, mathMl: nil, mathUnicode: nil),
+        ]
+        XCTAssertFalse(
+            OrbitMacRichInlineTextView.shouldUseInteractiveAppKitText(
+                spans: plainSpans,
+                subagentMatcher: matcher,
+                prefersAppKitInlineCodePills: false
+            ),
+            "Plain prose + inline code must stay on zero-NSTextView SwiftUI.Text even when subagentMatcher is active"
+        )
+        let matchedSubagentSpans = [
+            FfiInlineSpan(text: "Inspect @Database Debugger output", bold: false, italic: false, strikethrough: false, inlineCode: false, linkUrl: nil, mathMl: nil, mathUnicode: nil),
+        ]
+        XCTAssertTrue(
+            OrbitMacRichInlineTextView.shouldUseInteractiveAppKitText(
+                spans: matchedSubagentSpans,
+                subagentMatcher: matcher,
+                prefersAppKitInlineCodePills: false
+            ),
+            "Spans mentioning an actual subagent name must enable interactive click handling"
+        )
+
+        // 2. P1-PERF-04: OrbitOverviewSubagentItem equality ignores volatile `updatedAtMs` during 32ms streaming ticks.
+        let subTick1 = OrbitOverviewSubagentItem(
+            id: "host-a::sub-1",
+            hostId: "host-a",
+            hostName: "Mac Studio",
+            childAgentId: "sub-1",
+            title: "Worker",
+            role: "Worker",
+            provider: .claudeCode,
+            model: "claude-sonnet-4-6",
+            status: .running,
+            isManaged: true,
+            updatedAtMs: 1_000,
+            parentAgentId: "parent-1"
+        )
+        let subTick2 = OrbitOverviewSubagentItem(
+            id: "host-a::sub-1",
+            hostId: "host-a",
+            hostName: "Mac Studio",
+            childAgentId: "sub-1",
+            title: "Worker",
+            role: "Worker",
+            provider: .claudeCode,
+            model: "claude-sonnet-4-6",
+            status: .running,
+            isManaged: true,
+            updatedAtMs: 2_500,
+            parentAgentId: "parent-1"
+        )
+        XCTAssertEqual(subTick1, subTick2, "Volatile updatedAtMs bumps must not invalidate settled historical turn Equatable checks")
+
+        // 3. P1-INSP-05: Normalized workspace-relative path matching resolves absolute, relative, and `./` paths.
+        XCTAssertTrue(
+            OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
+                requestedPath: "/Users/jess/Code/orbit/crates/orbit-cli/src/main.rs",
+                candidatePath: "crates/orbit-cli/src/main.rs",
+                cwd: "/Users/jess/Code/orbit"
+            )
+        )
+        XCTAssertTrue(
+            OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
+                requestedPath: "./apps/macos/Sources/App/OrbitMacApp.swift",
+                candidatePath: "apps/macos/Sources/App/OrbitMacApp.swift",
+                cwd: "/Users/jess/Code/orbit"
+            )
+        )
+        XCTAssertFalse(
+            OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
+                requestedPath: "/Users/jess/Code/orbit/src/other_main.rs",
+                candidatePath: "src/main.rs",
+                cwd: "/Users/jess/Code/orbit"
+            )
+        )
+
+        // 4. P1-INSP-08: OrbitSandboxedWebPolicy allows `*.localhost` and `[::1]` dev proxies while blocking `javascript:` / `file:` / remote `http:`.
+        XCTAssertTrue(
+            OrbitSandboxedWebPolicy.isAllowedNavigationURL(
+                try XCTUnwrap(URL(string: "http://my-service.localhost:4321/dashboard")),
+                isInlineHtmlMode: false
+            )
+        )
+        XCTAssertTrue(
+            OrbitSandboxedWebPolicy.isAllowedNavigationURL(
+                try XCTUnwrap(URL(string: "http://[::1]:5173/")),
+                isInlineHtmlMode: false
+            )
+        )
+        XCTAssertFalse(
+            OrbitSandboxedWebPolicy.isAllowedNavigationURL(
+                try XCTUnwrap(URL(string: "http://example.com/insecure")),
+                isInlineHtmlMode: false
+            )
+        )
+        XCTAssertFalse(
+            OrbitSandboxedWebPolicy.isAllowedNavigationURL(
+                try XCTUnwrap(URL(string: "file:///etc/passwd")),
+                isInlineHtmlMode: false
+            )
+        )
+
+        // 5. P1-SET-01: Scoped `ui.settingsHostId` routes Settings reads/mutations independently of `fleet.selectedHostId`.
+        let store = OrbitMacAppStore()
+        store.ui.settingsHostId = "remote-gpu-host"
+        XCTAssertEqual(store.effectiveSettingsHostId, "remote-gpu-host")
+    }
 }

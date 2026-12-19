@@ -28,6 +28,8 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
     private var isConfigured = false
     private var activeSound: NSSound?
     private var synthesizedSoundCache: [OrbitNotificationSoundKind: Data] = [:]
+    private var deliveredApprovalIdentifiersByRequestId: [String: Set<String>] = [:]
+    private var deliveredApprovalRequestIdsByScope: [String: Set<String>] = [:]
 
     private static var isRunningUnderXCTest: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -163,15 +165,15 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
             return decision
         }
 
-        if decision.shouldPlaySound {
-            playTestChime(decision.soundKind)
-        }
-
         guard Self.canUseUserNotifications else {
             return decision
         }
 
-        let content = Self.buildNotificationContent(for: payload, forceEvenIfVisible: forceEvenIfVisible)
+        let content = Self.buildNotificationContent(
+            for: payload,
+            forceEvenIfVisible: forceEvenIfVisible,
+            shouldPlaySound: decision.shouldPlaySound
+        )
         let requestIdentifier: String = {
             if let tag = payload.tag?.trimmingCharacters(in: .whitespacesAndNewlines), !tag.isEmpty {
                 return "orbit-\(tag)"
@@ -181,6 +183,17 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
             }
             return "orbit-\(payload.trigger.rawValue)-\(UUID().uuidString)"
         }()
+
+        if payload.trigger == .approval {
+            let cleanReqId = payload.permissionRequestId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !cleanReqId.isEmpty {
+                deliveredApprovalIdentifiersByRequestId[cleanReqId, default: []].insert(requestIdentifier)
+                if let agentId = payload.agentId?.trimmingCharacters(in: .whitespacesAndNewlines), !agentId.isEmpty {
+                    let scopeKey = "\(payload.hostId)::\(agentId)"
+                    deliveredApprovalRequestIdsByScope[scopeKey, default: []].insert(cleanReqId)
+                }
+            }
+        }
 
         let request = UNNotificationRequest(
             identifier: requestIdentifier,
@@ -204,7 +217,8 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
     /// `threadIdentifier` grouping, and exact wire decision token embedding (unit-testable).
     public static func buildNotificationContent(
         for payload: OrbitMacNotificationPayload,
-        forceEvenIfVisible: Bool = false
+        forceEvenIfVisible: Bool = false,
+        shouldPlaySound: Bool = true
     ) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
 
@@ -222,8 +236,8 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
         content.title = OrbitNotificationSafetyPolicy.sanitizeNotificationText(rawTitle, maxChars: 120)
         content.body = OrbitNotificationSafetyPolicy.sanitizeNotificationText(payload.body, maxChars: 280)
         content.threadIdentifier = payload.threadIdentifier
-        // Distinct subtle chimes are played via `playTestChime(_:)` to avoid duplicate system audio.
-        content.sound = nil
+        // Delegate audio strictly to UNNotificationSound so macOS Focus / Do Not Disturb is honored.
+        content.sound = shouldPlaySound ? .default : nil
 
         var userInfo: [AnyHashable: Any] = [
             "hostId": payload.hostId,
@@ -327,8 +341,63 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
         deliver(payload, preferences: preferences)
     }
 
+    /// Removes any delivered or pending notification banners for a resolved approval request ID.
+    public func removeDeliveredApprovalNotification(requestId: String) {
+        let clean = requestId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+
+        var identifiers: Set<String> = [
+            "orbit-approval:\(clean)",
+            "orbit-approval-\(clean)",
+        ]
+        if let tracked = deliveredApprovalIdentifiersByRequestId.removeValue(forKey: clean) {
+            identifiers.formUnion(tracked)
+        }
+        for scopeKey in Array(deliveredApprovalRequestIdsByScope.keys) {
+            if var set = deliveredApprovalRequestIdsByScope[scopeKey] {
+                set.remove(clean)
+                if set.isEmpty {
+                    deliveredApprovalRequestIdsByScope.removeValue(forKey: scopeKey)
+                } else {
+                    deliveredApprovalRequestIdsByScope[scopeKey] = set
+                }
+            }
+        }
+
+        guard Self.canUseUserNotifications else { return }
+        let idList = Array(identifiers)
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: idList)
+        center.removePendingNotificationRequests(withIdentifiers: idList)
+    }
+
+    /// Reconciles delivered approval notifications against currently awaiting session scopes and
+    /// active-stage pending request IDs so approvals resolved on any device clear Notification Center immediately.
+    public func reconcileDeliveredApprovals(
+        awaitingScopes: Set<String>,
+        activeStageScope: String?,
+        activeStagePendingRequestIds: Set<String>?
+    ) {
+        var resolvedRequestIds: Set<String> = []
+        for (scopeKey, reqIds) in deliveredApprovalRequestIdsByScope {
+            if !awaitingScopes.contains(scopeKey) {
+                resolvedRequestIds.formUnion(reqIds)
+            } else if scopeKey == activeStageScope, let activePending = activeStagePendingRequestIds {
+                for reqId in reqIds where !activePending.contains(reqId) {
+                    resolvedRequestIds.insert(reqId)
+                }
+            }
+        }
+        if awaitingScopes.isEmpty && !deliveredApprovalIdentifiersByRequestId.isEmpty {
+            resolvedRequestIds.formUnion(deliveredApprovalIdentifiersByRequestId.keys)
+        }
+        for reqId in resolvedRequestIds {
+            removeDeliveredApprovalNotification(requestId: reqId)
+        }
+    }
+
     /// Plays one of the 3 distinct subtle Orbit notification chimes (`default`, `approval`, `error`)
-    /// using native macOS system sounds with a soft synthesized 2-note harmonic WAV fallback.
+    /// strictly for the explicit Settings `"Test"` preview button.
     public func playTestChime(_ kind: OrbitNotificationSoundKind) {
         guard !Self.isRunningUnderXCTest else { return }
 
@@ -384,19 +453,23 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
         let hostId = info["hostId"] as? String ?? ""
         let agentId = info["agentId"] as? String ?? ""
         let forceEvenIfVisible = (info["forceEvenIfVisible"] as? Bool) ?? false
+        let hasSound = notification.request.content.sound != nil
+        let visibleOptions: UNNotificationPresentationOptions = hasSound
+            ? [.banner, .list, .sound]
+            : [.banner, .list]
 
         return await MainActor.run { [weak self] in
             if forceEvenIfVisible {
-                return [.banner, .list]
+                return visibleOptions
             }
             guard let self else {
                 let isAppVisibleAndFocused = (NSApp?.isActive == true) && (NSApp?.keyWindow?.isVisible == true)
-                return isAppVisibleAndFocused ? [] : [.banner, .list]
+                return isAppVisibleAndFocused ? [] : visibleOptions
             }
             if self.isTargetSessionCurrentlyFocused(hostId: hostId, agentId: agentId) {
                 return []
             }
-            return [.banner, .list]
+            return visibleOptions
         }
     }
 
@@ -432,6 +505,7 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
                     }
                     return
                 }
+                self.removeDeliveredApprovalNotification(requestId: requestId)
                 let wireToken = allowDecision.isEmpty
                     ? OrbitNotificationSafetyPolicy.defaultAllowDecisionToken
                     : allowDecision
@@ -452,6 +526,7 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
                     }
                     return
                 }
+                self.removeDeliveredApprovalNotification(requestId: requestId)
                 let wireToken = denyDecision.isEmpty
                     ? OrbitNotificationSafetyPolicy.defaultDenyDecisionToken
                     : denyDecision

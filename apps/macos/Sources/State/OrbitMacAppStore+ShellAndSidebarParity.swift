@@ -647,6 +647,9 @@ extension OrbitMacAppStore {
             if !record.savedAttachments.isEmpty {
                 self.attachmentsByDraftKey[record.draftKey] = record.savedAttachments
             }
+            if !record.savedRichAttachments.isEmpty, !record.draftKey.isEmpty {
+                self.composerParity.richAttachmentsByDraftKey[record.draftKey] = record.savedRichAttachments
+            }
             if !record.savedDraftText.isEmpty,
                !record.draftKey.isEmpty,
                self.composer.cachedDraftText(forKey: record.draftKey).isEmpty {
@@ -656,6 +659,10 @@ extension OrbitMacAppStore {
                     isFromRemote: false,
                     core: nil
                 )
+            }
+            if (!record.savedAttachments.isEmpty || !record.savedRichAttachments.isEmpty),
+               !record.draftKey.isEmpty {
+                self.syncRichAttachmentsToDraftStore(forDraftKey: record.draftKey)
             }
             await self.fleet.refreshHostDetail(hostId: record.hostId, core: core)
             await self.fleet.refreshSidebar(core: core)
@@ -1039,8 +1046,9 @@ extension OrbitMacAppStore {
         let nextSibling = wasSelected ? nextSiblingSessionAfterRemoving(hostId: hostId, agentId: agentId) : nil
         let title = conversationTitle(hostId: hostId, agentId: agentId)
         let draftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: agentId)
-        let savedDraftText = (composer.activeDraftKey == draftKey) ? composer.text : ""
+        let savedDraftText = composer.cachedDraftText(forKey: draftKey)
         let savedAttachments = attachmentsByDraftKey[draftKey] ?? []
+        let savedRichAttachments = composerParity.richAttachmentsByDraftKey[draftKey] ?? []
         Task { @MainActor [weak self] in
             do {
                 try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
@@ -1060,12 +1068,15 @@ extension OrbitMacAppStore {
                         draftKey: draftKey,
                         savedDraftText: savedDraftText,
                         savedAttachments: savedAttachments,
+                        savedRichAttachments: savedRichAttachments,
                         archivedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
                     )
                 )
                 self.stagePool.evict(targetScope)
                 self.cleanupInspectorResources(for: targetScope)
                 self.attachmentsByDraftKey.removeValue(forKey: draftKey)
+                self.composerParity.richAttachmentsByDraftKey.removeValue(forKey: draftKey)
+                self.composerParity.dirtyRichAttachmentDraftKeys.remove(draftKey)
                 if wasSelected {
                     if let nextSibling {
                         self.selectSession(hostId: nextSibling.hostId, agentId: nextSibling.agentId)
@@ -1592,7 +1603,7 @@ extension OrbitMacAppStore {
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 pb.setString(exported.content, forType: .string)
-                showToast(OrbitL10n.tr("Copy Transcript"), style: .success)
+                showToast(OrbitL10n.tr("Copied transcript to clipboard"), style: .success)
             } catch {
                 showToast(error.localizedDescription, style: .error)
             }

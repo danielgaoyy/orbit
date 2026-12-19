@@ -932,15 +932,29 @@ public final class OrbitMacShortcutController {
             return event
         }
 
+        let activeTabKind: OrbitSidePanelTabKind? = {
+            if store.workbench.focusedInspectorSlot == 1,
+               let splitTab = store.sidePanel.splitSecondaryTab {
+                return splitTab.kind
+            }
+            return store.sidePanel.activeTab?.kind
+        }()
+        let isLaunchpadActive: Bool = {
+            guard let scope = store.activeInspectorScope else { return false }
+            return store.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] ?? false
+        }()
+
         guard let dispatch = Self.resolveDispatch(
             for: event,
             shortcuts: store.shortcuts,
             firstResponder: firstResponder,
             hasPendingArchiveUndo: store.ui.lastArchivedUndo != nil,
             isInspectorOpen: store.sidePanel.isActiveScopeOpen,
-            activeInspectorTabKind: store.sidePanel.activeTab?.kind,
+            activeInspectorTabKind: activeTabKind,
             openInspectorTabCount: store.sidePanel.tabs.count,
-            isResponderInInspector: Self.isResponderInsideInspector(firstResponder, window: event.window)
+            isResponderInInspector: Self.isResponderInsideInspector(firstResponder, window: event.window),
+            isInspectorFocused: store.workbench.isInspectorFocused,
+            isLaunchpadActive: isLaunchpadActive
         ) else {
             return event
         }
@@ -955,13 +969,16 @@ public final class OrbitMacShortcutController {
     // MARK: - Strict Suppression Guards (Pure & Unit-Testable)
 
     /// Returns `true` when `event` MUST pass through untouched to non-workspace windows/panels,
-    /// IME, text editing, terminal PTY, code editor, or an attached modal sheet.
+    /// tray mode (`event.window == nil`), active Media Lightbox, IME, text editing, terminal PTY,
+    /// code editor, or an attached modal sheet.
     public static func shouldSuppressShortcut(for event: NSEvent, firstResponder: NSResponder?) -> Bool {
-        // 0. Non-workspace window / floating panel guard: never intercept shortcuts (including approvals,
-        // `⌘1–⌘9`, or Double-Escape) when Command Palette, Quick Open, Quick Prompt, Open/Save panels,
-        // Browser Popout, Media Preview, Detached Terminal, or Settings windows are key.
-        if let window = event.window,
-           (window is NSPanel || !(window.windowController is MainWorkspaceWindowController)) {
+        // 0. Tray mode (`event.window == nil`), non-workspace window / floating panel, or active in-window
+        // Media Lightbox guard: never intercept shortcuts (including zoom, approvals, `⌘1–⌘9`, `⌘⇧E`,
+        // or Double-Escape) unless an unobstructed `MainWorkspaceWindowController` window owns the event.
+        guard let window = event.window,
+              !(window is NSPanel),
+              let workspaceController = window.windowController as? MainWorkspaceWindowController,
+              !workspaceController.isMediaLightboxPresented else {
             return true
         }
 
@@ -975,7 +992,7 @@ public final class OrbitMacShortcutController {
 
         // 2. Modal sheet guard (`window.attachedSheet != nil` or focused inside an active sheet):
         // return `true` so events pass untouched to AppKit and sheets dismiss cleanly on `Esc` / `⌘W`.
-        if let window = event.window, (window.attachedSheet != nil || window.sheetParent != nil) {
+        if window.attachedSheet != nil || window.sheetParent != nil {
             return true
         }
 
@@ -1095,6 +1112,10 @@ public final class OrbitMacShortcutController {
         return OrbitKeyChord(key: baseKey, modifiers: orbitMods)
     }
 
+    public static func keyChord(from event: NSEvent) -> OrbitKeyChord? {
+        chord(from: event)
+    }
+
     /// Resolves a non-suppressed `NSEvent` into its semantic `OrbitMacShortcutDispatch`.
     public static func resolveDispatch(
         for event: NSEvent,
@@ -1104,9 +1125,12 @@ public final class OrbitMacShortcutController {
         isInspectorOpen: Bool = false,
         activeInspectorTabKind: OrbitSidePanelTabKind? = nil,
         openInspectorTabCount: Int = 0,
-        isResponderInInspector: Bool = false
+        isResponderInInspector: Bool = false,
+        isInspectorFocused: Bool = false,
+        isLaunchpadActive: Bool = false
     ) -> OrbitMacShortcutDispatch? {
         let flags = relevantModifiers(from: event)
+        let inspectorActive = isResponderInInspector || isInspectorFocused
 
         // 0. Context-aware Inspector shortcuts when Inspector is open (`⌘W`, `⌘⇧[`, `⌘⇧]`, `⌘F`, `⌘R`, `⌘S`).
         if isInspectorOpen {
@@ -1118,8 +1142,10 @@ public final class OrbitMacShortcutController {
                     return .nextInspectorTab
                 }
             }
-            if isResponderInInspector {
-                if flags == [.command] && event.keyCode == UInt16(kVK_ANSI_W) && openInspectorTabCount > 0 {
+            if inspectorActive {
+                if flags == [.command]
+                    && event.keyCode == UInt16(kVK_ANSI_W)
+                    && (openInspectorTabCount > 0 || isLaunchpadActive) {
                     return .closeActiveInspectorTab
                 }
                 if flags == [.command] && event.keyCode == UInt16(kVK_ANSI_R) && activeInspectorTabKind == .browser {
@@ -1130,7 +1156,7 @@ public final class OrbitMacShortcutController {
                 }
                 if flags == [.command] && event.keyCode == UInt16(kVK_ANSI_F),
                    let kind = activeInspectorTabKind,
-                   (kind == .review || kind == .files || kind == .fileViewer) {
+                   (kind == .review || kind == .files || kind == .fileViewer || kind == .terminal) {
                     return .focusInspectorFind
                 }
             }

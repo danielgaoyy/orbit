@@ -10,6 +10,9 @@ public enum OrbitCoreLane: String, Equatable, Hashable, Sendable {
     case userInteractive
     /// Explicit user RPCs (send prompt, git review, settings mutations, search; `maxConcurrent = 4`).
     case userInitiated
+    /// Fast local SQLite persistence & reads (composer drafts, local prefs; `maxConcurrent = 2`),
+    /// isolated from slow network/CLI `.utility` probes.
+    case localStore
     /// Background prewarms, catalog refresh, telemetry, and quota polling (`maxConcurrent = 2`).
     case utility
 }
@@ -134,12 +137,14 @@ public final class OrbitCoreExecutor: @unchecked Sendable {
 
     private let interactiveQueue: OperationQueue
     private let initiatedQueue: OperationQueue
+    private let localStoreQueue: OperationQueue
     private let utilityQueue: OperationQueue
 
     public init(
         interactiveWidth: Int = 2,
         initiatedWidth: Int = 4,
-        utilityWidth: Int = 2
+        utilityWidth: Int = 2,
+        localStoreWidth: Int = 2
     ) {
         self.interactiveQueue = Self.makeQueue(
             name: "dev.orbit.core.interactive",
@@ -150,6 +155,11 @@ public final class OrbitCoreExecutor: @unchecked Sendable {
             name: "dev.orbit.core.initiated",
             qos: .userInitiated,
             maxConcurrent: max(1, initiatedWidth)
+        )
+        self.localStoreQueue = Self.makeQueue(
+            name: "dev.orbit.core.localStore",
+            qos: .userInitiated,
+            maxConcurrent: max(1, localStoreWidth)
         )
         self.utilityQueue = Self.makeQueue(
             name: "dev.orbit.core.utility",
@@ -221,6 +231,7 @@ public final class OrbitCoreExecutor: @unchecked Sendable {
         switch lane {
         case .userInteractive: return interactiveQueue
         case .userInitiated: return initiatedQueue
+        case .localStore: return localStoreQueue
         case .utility: return utilityQueue
         }
     }

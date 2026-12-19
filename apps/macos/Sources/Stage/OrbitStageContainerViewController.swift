@@ -27,6 +27,9 @@ final class OrbitStageContainerViewController: NSViewController {
     private var lastOverviewCanDock: Bool = true
     private var currentOverviewReserveWidth: CGFloat = 0
     private var lastAppliedOverviewLayout: OrbitOverviewDockLayout? = nil
+    private var lastLayoutStageSize: CGSize = .zero
+    private var lastLayoutTopInset: CGFloat = -1
+    private var lastMeasuredBottomDockHeight: CGFloat = 0
     private var lastOutlineScopeKey: String = ""
     private var lastOutlineFingerprint: String = ""
     private var isObserving = false
@@ -155,7 +158,7 @@ final class OrbitStageContainerViewController: NSViewController {
                 }
             )
         )
-        overviewHost.sizingOptions = [.intrinsicContentSize]
+        overviewHost.sizingOptions = []
         overviewHost.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         overviewHost.translatesAutoresizingMaskIntoConstraints = false
         overviewHost.isHidden = true
@@ -213,21 +216,32 @@ final class OrbitStageContainerViewController: NSViewController {
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        _ = syncOverviewLayout(deferStoreMutations: true)
-        let frameHeight = bottomDockHostingView?.frame.height ?? 0
-        // Short-circuit `fittingSize` lazily: NEVER run a synchronous SwiftUI `sizeThatFits`
-        // measurement pass when AppKit already laid out `bottomDockHostingView.frame.height`.
-        let dockHeight = frameHeight > 0 ? frameHeight : (bottomDockHostingView?.fittingSize.height ?? 0)
-        if dockHeight > 0, abs(conversationController.bottomDockInset - dockHeight) > 1.0 {
-            let needsSchedule = pendingDockInsetHeight == nil
-            pendingDockInsetHeight = dockHeight
-            if needsSchedule {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, let height = self.pendingDockInsetHeight else { return }
-                    self.pendingDockInsetHeight = nil
-                    self.paneDockMetrics.updateBottomDockHeight(height)
-                    if abs(self.conversationController.bottomDockInset - height) > 1.0 {
-                        self.conversationController.bottomDockInset = height
+        let currentSize = view.bounds.size
+        let currentTopInset = view.safeAreaInsets.top + 12
+        if abs(currentSize.width - lastLayoutStageSize.width) > 0.5
+            || abs(currentSize.height - lastLayoutStageSize.height) > 0.5
+            || abs(currentTopInset - lastLayoutTopInset) > 0.5 {
+            lastLayoutStageSize = currentSize
+            lastLayoutTopInset = currentTopInset
+            _ = syncOverviewLayout(deferStoreMutations: true)
+        }
+
+        // Gate bottom dock inset reactions strictly on visible laid-out height changes
+        // without calling synchronous `fittingSize` inside `viewDidLayout()`.
+        if let bottomHost = bottomDockHostingView, !bottomHost.isHidden {
+            let dockHeight = bottomHost.frame.height
+            if dockHeight > 1.0, abs(lastMeasuredBottomDockHeight - dockHeight) > 1.0 {
+                lastMeasuredBottomDockHeight = dockHeight
+                let needsSchedule = pendingDockInsetHeight == nil
+                pendingDockInsetHeight = dockHeight
+                if needsSchedule {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, let height = self.pendingDockInsetHeight else { return }
+                        self.pendingDockInsetHeight = nil
+                        self.paneDockMetrics.updateBottomDockHeight(height)
+                        if abs(self.conversationController.bottomDockInset - height) > 1.0 {
+                            self.conversationController.bottomDockInset = height
+                        }
                     }
                 }
             }
@@ -309,7 +323,13 @@ final class OrbitStageContainerViewController: NSViewController {
             }
         }
 
-        overviewPanelHostingView?.isHidden = !layout.isVisible
+        if let overviewHost = overviewPanelHostingView {
+            let targetHidden = !layout.isVisible
+            if overviewHost.isHidden != targetHidden {
+                overviewHost.sizingOptions = layout.isVisible ? [.intrinsicContentSize] : []
+                overviewHost.isHidden = targetHidden
+            }
+        }
         if overviewHostState.isVisible != layout.isVisible {
             overviewHostState.isVisible = layout.isVisible
         }
@@ -400,13 +420,22 @@ final class OrbitStageContainerViewController: NSViewController {
 
         _ = syncOverviewLayout(deferStoreMutations: false)
 
-        workspacePanelHostingView?.isHidden = isConversationMode
-        conversationHostingView?.isHidden = !isConversationMode
-        bottomDockHostingView?.isHidden = !isConversationMode
+        if let panelHost = workspacePanelHostingView, panelHost.isHidden != isConversationMode {
+            panelHost.isHidden = isConversationMode
+        }
+        if let convHost = conversationHostingView, convHost.isHidden != !isConversationMode {
+            convHost.isHidden = !isConversationMode
+        }
+        if let bottomHost = bottomDockHostingView, bottomHost.isHidden != !isConversationMode {
+            bottomHost.sizingOptions = isConversationMode ? [.intrinsicContentSize] : []
+            bottomHost.isHidden = !isConversationMode
+        }
         let scopeKey = store.activeScope?.storageKey ?? "__none__"
         let isRewoundToZero = store.ui.rewoundToZeroScopes.contains(scopeKey)
         let showEmpty = isConversationMode && turns.isEmpty && !isRewoundToZero
-        emptyStateHostingView?.isHidden = !showEmpty
+        if let emptyHost = emptyStateHostingView, emptyHost.isHidden != !showEmpty {
+            emptyHost.isHidden = !showEmpty
+        }
         if emptyStateHostState.isVisible != showEmpty {
             emptyStateHostState.isVisible = showEmpty
         }
@@ -557,13 +586,27 @@ private struct OrbitStageEmptyStateView: View {
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(palette.fgPrimary)
                         if !store.activeCwd.isEmpty {
-                            Text(OrbitPathLogic.shortPath(store.activeCwd))
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(palette.fgMuted)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 3.5)
-                                .background(palette.elevated, in: Capsule())
-                                .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                            HStack(spacing: 6) {
+                                Text(OrbitPathLogic.shortPath(store.activeCwd))
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(palette.fgMuted)
+                                if let branch = store.activeBranch?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   !branch.isEmpty {
+                                    Text("·")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.fgFaint)
+                                    OrbitLucideIcon(.gitBranch, size: 11)
+                                        .foregroundStyle(palette.fgMuted)
+                                    Text(branch)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(palette.fgMuted)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3.5)
+                            .background(palette.elevated, in: Capsule())
+                            .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
                         }
                         HStack(spacing: 14) {
                             HStack(spacing: 5) {

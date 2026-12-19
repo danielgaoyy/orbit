@@ -79,6 +79,8 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
     private var observationToken: UInt64 = 0
     private var lastAppliedBadgeCount: Int = -1
     private var lastAppliedTooltip: String = ""
+    private var lastRunningCountStructuralKey: (sidebarVersion: UInt64, hostsVersion: UInt64, activeBusy: Bool)?
+    private var cachedRunningSessionCount: Int = 0
 
     public init(
         store: OrbitMacAppStore,
@@ -287,7 +289,7 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
             button.imagePosition = .imageLeading
             button.target = self
             button.action = #selector(handleStatusItemClick(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.sendAction(on: [.leftMouseUp, .rightMouseDown])
             button.toolTip = Self.formatStatusTooltip(runningCount: 0, pendingApprovalCount: 0)
         }
         statusItem = item
@@ -300,6 +302,7 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
         observationToken &+= 1
         lastAppliedBadgeCount = -1
         lastAppliedTooltip = ""
+        lastRunningCountStructuralKey = nil
         observeStatusBadgeAndTooltip(token: observationToken)
     }
 
@@ -312,11 +315,9 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
         }
-        if lastAppliedBadgeCount != 0 {
-            lastAppliedBadgeCount = 0
-            NSApp.dockTile.badgeLabel = nil
-        }
+        lastAppliedBadgeCount = -1
         lastAppliedTooltip = ""
+        lastRunningCountStructuralKey = nil
     }
 
     // MARK: - Click Routing (Left-Click -> Liquid Glass Popover, Right-Click -> Native NSMenu)
@@ -324,7 +325,9 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
     @objc private func handleStatusItemClick(_ sender: Any?) {
         guard let button = statusItem?.button else { return }
         if let event = NSApp.currentEvent,
-           event.type == .rightMouseUp || (event.type == .leftMouseUp && event.modifierFlags.contains(.control)) {
+           event.type == .rightMouseDown
+            || event.type == .rightMouseUp
+            || (event.type == .leftMouseUp && event.modifierFlags.contains(.control)) {
             if popover.isShown {
                 popover.performClose(sender)
             }
@@ -590,24 +593,37 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
         guard token == observationToken else { return }
         let snapshot = withObservationTracking {
             let pending = Int(store.fleet.totalPendingApprovals)
-            _ = store.fleet.sidebarSnapshotVersion
-            _ = store.fleet.hostsVersion
-            let running = Self.collectRunningSessions(from: store).count
-            return (pending: pending, running: running)
+            let sidebarVer = store.fleet.sidebarSnapshotVersion
+            let hostsVer = store.fleet.hostsVersion
+            let activeBusy = store.activeAgentBusy
+            return (pending: pending, sidebarVer: sidebarVer, hostsVer: hostsVer, activeBusy: activeBusy)
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.observationToken == token else { return }
                 self.observeStatusBadgeAndTooltip(token: token)
             }
         }
-        updateStatusBadgeAndTooltip(runningCount: snapshot.running, pendingCount: snapshot.pending)
+        let nextKey = (
+            sidebarVersion: snapshot.sidebarVer,
+            hostsVersion: snapshot.hostsVer,
+            activeBusy: snapshot.activeBusy
+        )
+        if let prev = lastRunningCountStructuralKey,
+           prev.sidebarVersion == nextKey.sidebarVersion,
+           prev.hostsVersion == nextKey.hostsVersion,
+           prev.activeBusy == nextKey.activeBusy {
+            // Structural sidebar / host / active-busy state unchanged — skip O(N) session scan.
+        } else {
+            lastRunningCountStructuralKey = nextKey
+            cachedRunningSessionCount = Self.collectRunningSessions(from: store).count
+        }
+        updateStatusBadgeAndTooltip(runningCount: cachedRunningSessionCount, pendingCount: snapshot.pending)
     }
 
     private func updateStatusBadgeAndTooltip(runningCount: Int, pendingCount: Int) {
         if pendingCount != lastAppliedBadgeCount {
             lastAppliedBadgeCount = pendingCount
             statusItem?.button?.title = pendingCount > 0 ? " \(pendingCount)" : ""
-            NSApp.dockTile.badgeLabel = pendingCount > 0 ? "\(pendingCount)" : nil
         }
         let nextTooltip = Self.formatStatusTooltip(runningCount: runningCount, pendingApprovalCount: pendingCount)
         if nextTooltip != lastAppliedTooltip {
@@ -646,6 +662,7 @@ private struct OrbitMacMenuBarHUDView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var inspectedApprovalsByKey: [String: OrbitMacMenuBarPendingApproval] = [:]
     @State private var resolvingRequestIds: Set<String> = []
+    @State private var isHydratingApprovals = false
     @State private var isRestartingDaemon = false
 
     var body: some View {
@@ -867,27 +884,24 @@ private struct OrbitMacMenuBarHUDView: View {
 
             // P0 SAFETY GATE (TRY-04): Expose Approve/Deny ONLY when OrbitNotificationSafetyPolicy
             // explicitly permits `.inlineApproveDeny` (low/medium non-plan, non-human-only) and pass
-            // exact wire decision tokens. Otherwise expose ONLY "Open to Review".
+            // exact wire decision tokens. Keep "Open to Review" permanently pinned at the leading
+            // edge (`x = 0`) so async hydration NEVER mutates "Open to Review" into "Approve" mid-hover!
             HStack(spacing: 6) {
+                Button(OrbitL10n.tr("Open to Review")) {
+                    onSelectSession(item.hostId, item.agent.agentId)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Spacer()
+
                 if let approval,
                    case let .inlineApproveDeny(allowToken, denyToken) = approval.actionPolicy {
-                    Button(OrbitL10n.tr("Approve")) {
-                        resolvingRequestIds.insert(approval.requestId)
-                        inspectedApprovalsByKey.removeValue(forKey: key)
-                        store.resolveApproval(
-                            hostId: item.hostId,
-                            agentId: item.agent.agentId,
-                            requestId: approval.requestId,
-                            decision: allowToken
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                    .disabled(isResolving)
-
                     Button(OrbitL10n.tr("Deny")) {
                         resolvingRequestIds.insert(approval.requestId)
                         inspectedApprovalsByKey.removeValue(forKey: key)
+                        (NSApp?.delegate as? OrbitMacAppDelegate)?.notificationController
+                            .removeDeliveredApprovalNotification(requestId: approval.requestId)
                         store.resolveApproval(
                             hostId: item.hostId,
                             agentId: item.agent.agentId,
@@ -899,23 +913,27 @@ private struct OrbitMacMenuBarHUDView: View {
                     .controlSize(.mini)
                     .disabled(isResolving)
 
-                    Spacer()
-
-                    Button(OrbitL10n.tr("Inspect")) {
-                        onSelectSession(item.hostId, item.agent.agentId)
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 10.5))
-                } else {
-                    Button(OrbitL10n.tr("Open to Review")) {
-                        onSelectSession(item.hostId, item.agent.agentId)
+                    Button(OrbitL10n.tr("Approve")) {
+                        resolvingRequestIds.insert(approval.requestId)
+                        inspectedApprovalsByKey.removeValue(forKey: key)
+                        (NSApp?.delegate as? OrbitMacAppDelegate)?.notificationController
+                            .removeDeliveredApprovalNotification(requestId: approval.requestId)
+                        store.resolveApproval(
+                            hostId: item.hostId,
+                            agentId: item.agent.agentId,
+                            requestId: approval.requestId,
+                            decision: allowToken
+                        )
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
-
-                    Spacer()
+                    .disabled(isResolving)
+                } else if approval == nil && isHydratingApprovals {
+                    ProgressView()
+                        .controlSize(.mini)
                 }
             }
+            .frame(minHeight: 22)
         }
         .padding(9)
         .orbitLiquidGlassSurface(cornerRadius: 10, interactive: true)
@@ -923,6 +941,8 @@ private struct OrbitMacMenuBarHUDView: View {
 
     private func hydratePendingApprovals(for attention: [FfiSidebarConversation]) async {
         guard let core = store.session?.core else { return }
+        isHydratingApprovals = true
+        defer { isHydratingApprovals = false }
         for item in attention where item.agent.isAwaitingPermission {
             guard !Task.isCancelled else { return }
             let key = "\(item.hostId)::\(item.agent.agentId)"

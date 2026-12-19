@@ -1,0 +1,771 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+// MARK: - 1. OrbitMacSettingsUsageAndAccountsView
+
+public struct OrbitMacSettingsUsageAndAccountsView: View {
+    @Bindable var store: OrbitMacAppStore
+    let hostId: String?
+    var highlightedSettingId: String? = nil
+    var jumpNonce: UInt64 = 0
+    var requestedSubTab: OrbitSettingsSubTabTarget? = nil
+
+    private enum SubTab: String, CaseIterable, Identifiable {
+        case quotasAndSpend
+        case providerAccounts
+        case hermesCredentials
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .quotasAndSpend: return OrbitL10n.tr("Quotas & Spend")
+            case .providerAccounts: return OrbitL10n.tr("Provider Accounts")
+            case .hermesCredentials: return OrbitL10n.tr("Hermes Credentials")
+            }
+        }
+    }
+
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.orbitSettingsIsVisible) private var isSettingsVisible
+    private let l10n = OrbitLocalizationState.shared
+
+    @State private var activeTab: SubTab = .quotasAndSpend
+    @State private var selectedDays: Int = 7
+    @State private var breakdownDimension: OrbitSettingsUsageBreakdownDimension.Kind = .provider
+    @State private var showAllBreakdownRows: Bool = false
+
+    @State private var usageInsights: FfiUsageInsightsSnapshot?
+    @State private var accountsSnapshot: OrbitWireAccountSlotsSnapshotView?
+    @State private var isLoading: Bool = false
+    @State private var isRefreshingQuotas: Bool = false
+    @State private var isMutatingSlots: Bool = false
+    @State private var errorMessage: String?
+
+    @State private var renameTargetSlot: OrbitWireProviderAccountSlot?
+    @State private var deleteTargetSlot: OrbitWireProviderAccountSlot?
+    @State private var manualSlotProvider: String?
+    @State private var hermesPoolFilter: String = "all"
+    @State private var isAddHermesSheetPresented: Bool = false
+    @State private var hermesSearchQuery: String = ""
+    @State private var hermesCustomSlugDraft: String = ""
+    @State private var hermesBridgeBundle: OrbitWireHermesBridgeBundle?
+    @State private var isExportingBridge: Bool = false
+
+    public init(
+        store: OrbitMacAppStore,
+        hostId: String?,
+        highlightedSettingId: String? = nil,
+        jumpNonce: UInt64 = 0,
+        requestedSubTab: OrbitSettingsSubTabTarget? = nil
+    ) {
+        self.store = store
+        self.hostId = hostId
+        self.highlightedSettingId = highlightedSettingId
+        self.jumpNonce = jumpNonce
+        self.requestedSubTab = requestedSubTab
+    }
+
+    private var resolvedHostId: String? {
+        OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
+    }
+
+    private var hostDetail: FfiHostDetail? {
+        guard let hid = resolvedHostId else { return nil }
+        return store.fleet.detail(forHostId: hid)
+    }
+
+    private var keyedQuotas: [OrbitKeyedProviderQuota] {
+        OrbitKeyedProviderQuota.build(from: hostDetail?.quotas ?? [])
+    }
+
+    private var domainQuotas: [OrbitQuotaSnapshotRecord] {
+        OrbitKeyedProviderQuota.buildDomainQuotas(from: hostDetail?.quotas ?? [])
+    }
+
+    private var dynamicHermesLoginMethods: [OrbitHermesLoginMethod] {
+        OrbitKeyedProviderQuota.resolveHermesLoginMethods(from: accountsSnapshot)
+    }
+
+    private var hermesGroups: [OrbitHermesCredentialGroup] {
+        OrbitKeyedProviderQuota.buildHermesGroups(
+            from: accountsSnapshot,
+            dynamicMethods: dynamicHermesLoginMethods
+        )
+    }
+
+    public var body: some View {
+        let _ = l10n.revision
+
+        Group {
+            if let hid = resolvedHostId {
+                VStack(spacing: 0) {
+                    subTabBar(hostId: hid)
+                    OrbitMacHairline()
+                    if let errorMessage {
+                        OrbitSettingsFeedbackBanner(
+                            message: errorMessage,
+                            tone: .danger,
+                            onRetry: { Task { @MainActor in await loadUsageAndSlots(hostId: hid) } },
+                            onDismiss: { self.errorMessage = nil }
+                        )
+                        .padding(.horizontal, 20)
+                        .padding(.top, 12)
+                    }
+                    OrbitSettingsScrollContainer(highlightedSettingId: highlightedSettingId, jumpNonce: jumpNonce) {
+                        Form {
+                            switch activeTab {
+                            case .quotasAndSpend:
+                                OrbitQuotasAndSpendSectionContent(
+                                    items: keyedQuotas,
+                                    usageInsights: usageInsights,
+                                    selectedDays: $selectedDays,
+                                    breakdownDimension: $breakdownDimension,
+                                    showAllBreakdownRows: $showAllBreakdownRows,
+                                    highlightedSettingId: highlightedSettingId,
+                                    onRefreshQuotas: {
+                                        Task { @MainActor in await refreshQuotasNow(hostId: hid) }
+                                    }
+                                )
+                            case .providerAccounts:
+                                providerAccountsSections(hostId: hid)
+                            case .hermesCredentials:
+                                OrbitHermesCredentialsSectionContent(
+                                    groups: hermesGroups,
+                                    accountsSnapshot: accountsSnapshot,
+                                    hermesPoolFilter: $hermesPoolFilter,
+                                    isMutatingSlots: isMutatingSlots,
+                                    isExportingBridge: isExportingBridge,
+                                    highlightedSettingId: highlightedSettingId,
+                                    onOpenAddHermes: { isAddHermesSheetPresented = true },
+                                    onLaunchHermesLogin: { method in launchHermesLogin(hostId: hid, method: method) },
+                                    onSetActiveSlot: { slotId in
+                                        Task { @MainActor in
+                                            await setDefaultSlot(hostId: hid, provider: "acp", slotId: slotId, scope: nil)
+                                        }
+                                    },
+                                    onDeleteSlot: { wireSlot in deleteTargetSlot = wireSlot },
+                                    onExportBridge: {
+                                        Task { @MainActor in await exportHermesBridge(hostId: hid) }
+                                    }
+                                )
+                            }
+                        }
+                        .formStyle(.grouped)
+                    }
+                }
+                .onAppear {
+                    applyRequestedSubTabIfNeeded()
+                }
+                .onChange(of: requestedSubTab) { _, _ in
+                    applyRequestedSubTabIfNeeded()
+                }
+                .onChange(of: jumpNonce) { _, _ in
+                    applyRequestedSubTabIfNeeded()
+                }
+                .onChange(of: store.ui.accountLoginRequest == nil) { _, isNil in
+                    if isNil, isSettingsVisible {
+                        Task { @MainActor in await loadUsageAndSlots(hostId: hid) }
+                    }
+                }
+                .task(id: "\(isSettingsVisible)::\(hid)::\(selectedDays)") {
+                    guard isSettingsVisible else { return }
+                    await loadUsageAndSlots(hostId: hid)
+                }
+            } else {
+                OrbitSettingsEmptyHostPlaceholder(
+                    title: OrbitL10n.tr("No Host Selected"),
+                    subtitle: OrbitL10n.tr("Pair or connect a host to view live quotas, usage spend, and multi-account credentials.")
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(item: $renameTargetSlot) { slot in
+            if let hid = resolvedHostId {
+                RenameAccountSlotSheet(slot: slot) { newLabel in
+                    try await renameSlot(hostId: hid, slot: slot, newLabel: newLabel)
+                    renameTargetSlot = nil
+                } onCancel: {
+                    renameTargetSlot = nil
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { manualSlotProvider != nil },
+            set: { if !$0 { manualSlotProvider = nil } }
+        )) {
+            if let provider = manualSlotProvider, let hid = resolvedHostId {
+                ManualAccountSlotCreationSheet(provider: provider) { label, isolationKind in
+                    try await createManualSlot(hostId: hid, provider: provider, label: label, isolationKind: isolationKind)
+                    manualSlotProvider = nil
+                } onCancel: {
+                    manualSlotProvider = nil
+                }
+            }
+        }
+        .sheet(isPresented: $isAddHermesSheetPresented) {
+            if let hid = resolvedHostId {
+                OrbitAddHermesLoginSheet(
+                    methods: dynamicHermesLoginMethods,
+                    searchQuery: $hermesSearchQuery,
+                    customSlugDraft: $hermesCustomSlugDraft,
+                    onSelectMethod: { method in
+                        isAddHermesSheetPresented = false
+                        launchHermesLogin(hostId: hid, method: method)
+                    },
+                    onClose: {
+                        isAddHermesSheetPresented = false
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { hermesBridgeBundle != nil },
+            set: { if !$0 { hermesBridgeBundle = nil } }
+        )) {
+            if let bundle = hermesBridgeBundle {
+                OrbitHermesBridgeExportSheet(bundle: bundle) {
+                    hermesBridgeBundle = nil
+                }
+            }
+        }
+        .confirmationDialog(
+            OrbitL10n.tr("Delete Account Slot?"),
+            isPresented: Binding(
+                get: { deleteTargetSlot != nil },
+                set: { if !$0 { deleteTargetSlot = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let slot = deleteTargetSlot, let hid = resolvedHostId {
+                Button(OrbitL10n.tr("Delete Account"), role: .destructive) {
+                    Task { @MainActor in await deleteSlot(hostId: hid, slot: slot) }
+                }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                deleteTargetSlot = nil
+            }
+        } message: {
+            if let slot = deleteTargetSlot {
+                let affected = affectedSessionCount(for: slot)
+                if affected > 0 {
+                    Text(
+                        OrbitL10n.fmt(
+                            "Removing \"%@\" affects %d active conversation(s) currently using this provider.",
+                            slot.label,
+                            affected
+                        )
+                    )
+                } else {
+                    Text(OrbitL10n.fmt("Remove saved credentials for \"%@\" from this host?", slot.label))
+                }
+            }
+        }
+    }
+
+    private func applyRequestedSubTabIfNeeded() {
+        guard let requestedSubTab else { return }
+        switch requestedSubTab {
+        case .quotasAndSpend: activeTab = .quotasAndSpend
+        case .providerAccounts: activeTab = .providerAccounts
+        case .hermesCredentials: activeTab = .hermesCredentials
+        default: break
+        }
+    }
+
+    private func subTabBar(hostId: String) -> some View {
+        HStack(spacing: 12) {
+            Picker("", selection: $activeTab) {
+                ForEach(SubTab.allCases) { tab in
+                    Text(tab.title).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 440)
+
+            Spacer()
+
+            if isLoading || isRefreshingQuotas || isMutatingSlots {
+                ProgressView()
+                    .controlSize(.small)
+            }
+
+            if activeTab != .hermesCredentials {
+                Button {
+                    Task { @MainActor in await refreshQuotasNow(hostId: hostId) }
+                } label: {
+                    Label(OrbitL10n.tr("Refresh Quotas"), systemImage: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .disabled(isRefreshingQuotas)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    // MARK: Tab 2 — Multi-Account Slots CRUD & Failover
+
+    @ViewBuilder
+    private func providerAccountsSections(hostId: String) -> some View {
+        let policy = accountsSnapshot?.policy ?? OrbitWireAccountFailoverPolicy()
+
+        Section {
+            Toggle(
+                OrbitL10n.tr("Auto-Failover on Quota Exhaustion"),
+                isOn: Binding(
+                    get: { policy.mode == "auto_after_opt_in" },
+                    set: { enabled in
+                        var next = policy
+                        next.mode = enabled ? "auto_after_opt_in" : "manual"
+                        if enabled { next.opt_in_confirmed = true }
+                        Task { @MainActor in await saveFailoverPolicy(hostId: hostId, policy: next) }
+                    }
+                )
+            )
+
+            Picker(
+                OrbitL10n.tr("New Session Account Strategy"),
+                selection: Binding(
+                    get: { policy.new_session_strategy },
+                    set: { strategy in
+                        var next = policy
+                        next.new_session_strategy = strategy
+                        Task { @MainActor in await saveFailoverPolicy(hostId: hostId, policy: next) }
+                    }
+                )
+            ) {
+                Text(OrbitL10n.tr("Default Account Slot")).tag("default_slot")
+                Text(OrbitL10n.tr("Least-Used Weekly Quota")).tag("least_used_weekly")
+            }
+
+            Stepper(
+                value: Binding(
+                    get: { max(1, min(6, policy.max_burst_retries)) },
+                    set: { retries in
+                        var next = policy
+                        next.max_burst_retries = retries
+                        Task { @MainActor in await saveFailoverPolicy(hostId: hostId, policy: next) }
+                    }
+                ),
+                in: 1...6
+            ) {
+                LabeledContent(OrbitL10n.tr("Transient Burst Retries"), value: "\(policy.max_burst_retries)")
+            }
+
+            Picker(
+                OrbitL10n.tr("Spare Quota Probe Interval"),
+                selection: Binding(
+                    get: { policy.spare_probe_interval_secs },
+                    set: { secs in
+                        var next = policy
+                        next.spare_probe_interval_secs = secs
+                        Task { @MainActor in await saveFailoverPolicy(hostId: hostId, policy: next) }
+                    }
+                )
+            ) {
+                Text(OrbitL10n.tr("5 minutes")).tag(UInt64(300))
+                Text(OrbitL10n.tr("15 minutes")).tag(UInt64(900))
+                Text(OrbitL10n.tr("30 minutes")).tag(UInt64(1800))
+                Text(OrbitL10n.tr("60 minutes")).tag(UInt64(3600))
+            }
+        } header: {
+            Text(OrbitL10n.tr("Failover & Selection Policy"))
+        }
+
+        ForEach(orderedMultiAccountProviders, id: \.self) { providerSlug in
+            let cap = accountsSnapshot?.capabilities.first(where: { $0.provider == providerSlug })
+            let rawSlots = (accountsSnapshot?.slots ?? []).filter { $0.provider == providerSlug }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            let sortedDomain = OrbitAccountsQuotaLogic.sortAccountSlots(
+                rawSlots.map(\.toDomainSlotRecord),
+                quotas: domainQuotas,
+                nowMs: nowMs
+            )
+            let slotById = Dictionary(uniqueKeysWithValues: rawSlots.map { ($0.slot_id, $0) })
+            let maxSlots = max(1, cap?.max_slots ?? 3)
+            let canAddMore = (cap?.supported ?? true) && rawSlots.count < maxSlots
+            let ffiProvider = OrbitMacAppStore.parseProviderKind(providerSlug) ?? .codex
+
+            Section {
+                if let reason = cap?.reason, !(cap?.supported ?? true) {
+                    Text(reason)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+
+                if sortedDomain.isEmpty {
+                    HStack {
+                        Text(OrbitL10n.tr("No accounts signed in for this provider."))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if cap?.supported ?? true {
+                            Button(OrbitL10n.tr("Sign In…")) {
+                                presentAccountLogin(
+                                    hostId: hostId,
+                                    provider: ffiProvider,
+                                    slotId: nil,
+                                    methodId: nil,
+                                    label: nil
+                                )
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                } else {
+                    ForEach(sortedDomain) { domainSlot in
+                        if let wireSlot = slotById[domainSlot.slotId] {
+                            accountSlotRow(
+                                hostId: hostId,
+                                wireSlot: wireSlot,
+                                domainSlot: domainSlot,
+                                ffiProvider: ffiProvider,
+                                nowMs: nowMs
+                            )
+                        }
+                    }
+                }
+            } header: {
+                HStack(spacing: 8) {
+                    OrbitProviderIcon(provider: ffiProvider, size: 15)
+                    Text(OrbitSettingsProviderCatalog.providerLabel(providerSlug))
+                    OrbitSettingsStatusBadge(text: "\(rawSlots.count)/\(maxSlots)")
+                    Spacer()
+                    if let supportedKinds = cap?.supported_isolation_kinds,
+                       supportedKinds.contains("api_key") || supportedKinds.contains("gcp_adc") {
+                        Button(OrbitL10n.tr("Manual Slot…")) {
+                            manualSlotProvider = providerSlug
+                        }
+                        .controlSize(.small)
+                        .disabled(!canAddMore || isMutatingSlots)
+                    }
+                    Button {
+                        presentAccountLogin(
+                            hostId: hostId,
+                            provider: ffiProvider,
+                            slotId: nil,
+                            methodId: nil,
+                            label: nil
+                        )
+                    } label: {
+                        Label(OrbitL10n.tr("Add Account"), systemImage: "plus")
+                    }
+                    .controlSize(.small)
+                    .disabled(!canAddMore || isMutatingSlots)
+                }
+            }
+        }
+    }
+
+    private var orderedMultiAccountProviders: [String] {
+        var result: [String] = []
+        for slug in OrbitAccountsQuotaLogic.multiAccountProviders where !result.contains(slug) {
+            result.append(slug)
+        }
+        for cap in (accountsSnapshot?.capabilities ?? []) where cap.provider != "acp" && !result.contains(cap.provider) {
+            result.append(cap.provider)
+        }
+        return result
+    }
+
+    private func accountSlotRow(
+        hostId: String,
+        wireSlot: OrbitWireProviderAccountSlot,
+        domainSlot: OrbitAccountSlotRecord,
+        ffiProvider: FfiProviderKind,
+        nowMs: Int64
+    ) -> some View {
+        let displayName = OrbitAccountsQuotaLogic.formatAccountDisplayName(domainSlot)
+        let remaining = OrbitAccountsQuotaLogic.getSlotRemainingPercent(slot: domainSlot, quotas: domainQuotas)
+        let exhausted = OrbitAccountsQuotaLogic.isSlotExhausted(slot: domainSlot, quotas: domainQuotas, nowMs: nowMs)
+        let isSystemDefault = domainSlot.isSystemDefault || domainSlot.slotId == OrbitAccountsQuotaLogic.defaultSlotId
+
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(displayName)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                    if domainSlot.isDefault {
+                        OrbitSettingsStatusBadge(text: OrbitL10n.tr("Default"), tone: .info)
+                    }
+                    if isSystemDefault {
+                        OrbitSettingsStatusBadge(text: OrbitL10n.tr("System"), tone: .neutral)
+                    }
+                    OrbitSettingsStatusBadge(
+                        text: OrbitAccountSlotAuthFormatting.label(domainSlot.authState, exhausted: exhausted),
+                        tone: OrbitAccountSlotAuthFormatting.tone(domainSlot.authState, exhausted: exhausted)
+                    )
+                    if let remaining {
+                        OrbitSettingsStatusBadge(
+                            text: "\(remaining)% left",
+                            tone: remaining <= 10 ? .danger : (remaining <= 25 ? .warning : .success)
+                        )
+                    }
+                }
+                if let email = domainSlot.accountEmail, !email.isEmpty, email != displayName {
+                    Text(email)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if !domainSlot.isDefault {
+                Menu(OrbitL10n.tr("Set Default")) {
+                    Button(OrbitL10n.tr("New sessions only")) {
+                        Task { @MainActor in
+                            await setDefaultSlot(hostId: hostId, provider: wireSlot.provider, slotId: wireSlot.slot_id, scope: "new_only")
+                        }
+                    }
+                    Button(OrbitL10n.tr("Blocked & idle sessions")) {
+                        Task { @MainActor in
+                            await setDefaultSlot(hostId: hostId, provider: wireSlot.provider, slotId: wireSlot.slot_id, scope: "blocked_and_idle")
+                        }
+                    }
+                    Button(OrbitL10n.tr("All sessions")) {
+                        Task { @MainActor in
+                            await setDefaultSlot(hostId: hostId, provider: wireSlot.provider, slotId: wireSlot.slot_id, scope: "all")
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(isMutatingSlots)
+            }
+
+            Button(OrbitL10n.tr("Rename")) {
+                renameTargetSlot = wireSlot
+            }
+            .controlSize(.small)
+            .disabled(isMutatingSlots)
+
+            Button(OrbitL10n.tr("Refresh Auth")) {
+                presentAccountLogin(
+                    hostId: hostId,
+                    provider: ffiProvider,
+                    slotId: wireSlot.slot_id,
+                    methodId: nil,
+                    label: wireSlot.label
+                )
+            }
+            .controlSize(.small)
+            .disabled(isMutatingSlots)
+
+            if !isSystemDefault {
+                Button(role: .destructive) {
+                    deleteTargetSlot = wireSlot
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .controlSize(.small)
+                .disabled(isMutatingSlots)
+                .help(OrbitL10n.tr("Delete Account Slot"))
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: Helpers
+
+    private func presentAccountLogin(
+        hostId: String,
+        provider: FfiProviderKind,
+        slotId: String?,
+        methodId: String?,
+        label: String?
+    ) {
+        store.ui.accountLoginRequest = OrbitMacAccountLoginRequest(
+            hostId: hostId,
+            provider: provider,
+            slotId: slotId,
+            methodId: methodId,
+            label: label,
+            switchAgentId: nil
+        )
+    }
+
+    private func launchHermesLogin(hostId: String, method: OrbitHermesLoginMethod) {
+        presentAccountLogin(
+            hostId: hostId,
+            provider: .acp,
+            slotId: "hermes:\(method.id)",
+            methodId: method.isApiKey ? "api_key:\(method.id)" : method.id,
+            label: method.name
+        )
+    }
+
+    private func affectedSessionCount(for slot: OrbitWireProviderAccountSlot) -> Int {
+        guard let agents = hostDetail?.agents else { return 0 }
+        return agents.filter { agent in
+            agent.archivedAtRfc3339 == nil
+                && OrbitSettingsProviderCatalog.providerSlug(agent.provider) == slot.provider
+        }.count
+    }
+
+    // MARK: Async RPCs (Deduplicated — Root Hydrates HostDetail)
+
+    private func loadUsageAndSlots(hostId: String) async {
+        guard let core = store.session?.core else { return }
+        isLoading = true
+        errorMessage = nil
+        let days = UInt32(selectedDays)
+
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in
+                do {
+                    let insights = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                        try core.getUsageInsights(hostId: hostId, days: days)
+                    }
+                    guard self.resolvedHostId == hostId else { return }
+                    self.usageInsights = insights
+                } catch {
+                    guard self.resolvedHostId == hostId else { return }
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+            group.addTask { @MainActor in
+                do {
+                    let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                        try core.listAccountSlotsJson(hostId: hostId)
+                    }
+                    guard self.resolvedHostId == hostId, let data = raw.data(using: .utf8) else { return }
+                    let decoded = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
+                    self.accountsSnapshot = decoded
+                } catch {
+                    guard self.resolvedHostId == hostId else { return }
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+        isLoading = false
+    }
+
+    private func refreshQuotasNow(hostId: String) async {
+        isRefreshingQuotas = true
+        defer { isRefreshingQuotas = false }
+        await store.refreshActiveHostQuotas(hostId: hostId)
+        await loadUsageAndSlots(hostId: hostId)
+        store.showToast(OrbitL10n.tr("Quotas refreshed"), style: .success)
+    }
+
+    private func saveFailoverPolicy(hostId: String, policy: OrbitWireAccountFailoverPolicy) async {
+        guard let core = store.session?.core else { return }
+        isMutatingSlots = true
+        defer { isMutatingSlots = false }
+        do {
+            let encoded = try JSONEncoder().encode(policy)
+            guard let json = String(data: encoded, encoding: .utf8) else { return }
+            let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.setAccountFailoverPolicyJson(hostId: hostId, policyJson: json)
+            }
+            if let data = raw.data(using: .utf8) {
+                accountsSnapshot = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
+            }
+            store.showToast(OrbitL10n.tr("Updated failover policy"), style: .success)
+        } catch {
+            errorMessage = error.localizedDescription
+            store.showToast(error.localizedDescription, style: .error)
+        }
+    }
+
+    private func setDefaultSlot(hostId: String, provider: String, slotId: String, scope: String?) async {
+        guard let core = store.session?.core else { return }
+        isMutatingSlots = true
+        defer { isMutatingSlots = false }
+        do {
+            let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                if let scope {
+                    return try core.setDefaultAccountSlotWithScopeJson(
+                        hostId: hostId,
+                        provider: provider,
+                        slotId: slotId,
+                        migrationScope: scope
+                    )
+                }
+                return try core.setDefaultAccountSlotJson(hostId: hostId, provider: provider, slotId: slotId)
+            }
+            if let data = raw.data(using: .utf8) {
+                accountsSnapshot = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
+            }
+            store.showToast(OrbitL10n.tr("Updated default account"), style: .success)
+        } catch {
+            errorMessage = error.localizedDescription
+            store.showToast(error.localizedDescription, style: .error)
+        }
+    }
+
+    private func renameSlot(hostId: String, slot: OrbitWireProviderAccountSlot, newLabel: String) async throws {
+        guard let core = store.session?.core else { return }
+        isMutatingSlots = true
+        defer { isMutatingSlots = false }
+        let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+            try core.renameAccountSlotJson(
+                hostId: hostId,
+                provider: slot.provider,
+                slotId: slot.slot_id,
+                label: newLabel
+            )
+        }
+        if let data = raw.data(using: .utf8) {
+            accountsSnapshot = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
+        }
+        store.showToast(OrbitL10n.tr("Renamed account slot"), style: .success)
+    }
+
+    private func deleteSlot(hostId: String, slot: OrbitWireProviderAccountSlot) async {
+        guard let core = store.session?.core else { return }
+        isMutatingSlots = true
+        defer {
+            isMutatingSlots = false
+            deleteTargetSlot = nil
+        }
+        do {
+            let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.deleteAccountSlotJson(hostId: hostId, provider: slot.provider, slotId: slot.slot_id)
+            }
+            if let data = raw.data(using: .utf8) {
+                accountsSnapshot = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
+            }
+            store.showToast(OrbitL10n.tr("Deleted account slot"), style: .info)
+        } catch {
+            errorMessage = error.localizedDescription
+            store.showToast(error.localizedDescription, style: .error)
+        }
+    }
+
+    private func createManualSlot(hostId: String, provider: String, label: String, isolationKind: String) async throws {
+        guard let core = store.session?.core else { return }
+        isMutatingSlots = true
+        defer { isMutatingSlots = false }
+        _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+            try core.createAccountSlotJson(
+                hostId: hostId,
+                provider: provider,
+                label: label,
+                isolationKind: isolationKind
+            )
+        }
+        await loadUsageAndSlots(hostId: hostId)
+        store.showToast(OrbitL10n.tr("Created account slot"), style: .success)
+    }
+
+    private func exportHermesBridge(hostId: String) async {
+        guard let desktop = store.session?.desktop else { return }
+        isExportingBridge = true
+        defer { isExportingBridge = false }
+        do {
+            let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try desktop.exportHermesBridgeConfigJson(hostId: hostId)
+            }
+            guard let data = raw.data(using: .utf8) else { return }
+            hermesBridgeBundle = try JSONDecoder().decode(OrbitWireHermesBridgeBundle.self, from: data)
+        } catch {
+            errorMessage = error.localizedDescription
+            store.showToast(error.localizedDescription, style: .error)
+        }
+    }
+}

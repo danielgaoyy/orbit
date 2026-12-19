@@ -756,36 +756,81 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
 
     /// Promotes a draft composer's side-panel state (`hostId::__draft__`) directly onto a newly
     /// created session (`hostId::toAgentId`) and removes the temporary draft scope.
+    /// When `newCwd` is provided (e.g. isolated git worktree session creation), workspace-scoped
+    /// tabs (`.files`, `.review`, `.terminal`, and relative `.fileViewer` tabs) retarget their
+    /// `cwd` to `newCwd` while preserving trailing whitespace on non-blank POSIX paths.
     public mutating func promoteDraftScope(
         hostId: String,
         toAgentId: String,
-        nowMs: Int64
+        nowMs: Int64,
+        newCwd: String? = nil
     ) {
         let draftScope = OrbitSessionScopeKey.draft(hostId: hostId)
         let targetScope = OrbitSessionScopeKey(hostId: hostId, agentId: toAgentId)
         guard draftScope.isValid, targetScope.isValid, draftScope != targetScope else { return }
 
+        let resolvedNewCwd: String? = {
+            guard let newCwd, !newCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            return newCwd
+        }()
+
         if var draftState = scopes.removeValue(forKey: draftScope) {
             draftState.tabs = draftState.tabs.map { tab in
-                var updated = tab
-                if updated.parentAgentId == OrbitSessionScopeKey.draftAgentId {
-                    updated.parentAgentId = targetScope.agentId
-                }
-                return updated
+                Self.promoteDraftTab(tab, toAgentId: targetScope.agentId, newCwd: resolvedNewCwd)
             }
             draftState.lastAccessedMs = nowMs
             scopes[targetScope] = draftState
         }
         if let draftClosed = closedTabsByScope.removeValue(forKey: draftScope) {
             closedTabsByScope[targetScope] = draftClosed.map { tab in
-                var updated = tab
-                if updated.parentAgentId == OrbitSessionScopeKey.draftAgentId {
-                    updated.parentAgentId = targetScope.agentId
-                }
-                return updated
+                Self.promoteDraftTab(tab, toAgentId: targetScope.agentId, newCwd: resolvedNewCwd)
             }
         }
         evictIfNeeded(protecting: targetScope)
+    }
+
+    private static func promoteDraftTab(
+        _ tab: OrbitSidePanelTab,
+        toAgentId: String,
+        newCwd: String?
+    ) -> OrbitSidePanelTab {
+        var updated = tab
+        if updated.parentAgentId == OrbitSessionScopeKey.draftAgentId {
+            updated.parentAgentId = toAgentId
+        }
+        if let newCwd {
+            switch updated.kind {
+            case .files, .review, .terminal:
+                updated.cwd = newCwd
+            case .fileViewer:
+                if let target = updated.targetId, !target.isEmpty {
+                    if !isAbsoluteFilePath(target) {
+                        updated.cwd = newCwd
+                    }
+                } else {
+                    updated.cwd = newCwd
+                }
+            default:
+                break
+            }
+        }
+        return updated
+    }
+
+    private static func isAbsoluteFilePath(_ path: String) -> Bool {
+        if path.hasPrefix("/") || path.hasPrefix("~/") || path == "~" || path.hasPrefix("\\\\") {
+            return true
+        }
+        let utf8 = Array(path.utf8.prefix(3))
+        if utf8.count == 3,
+           ((utf8[0] >= 0x41 && utf8[0] <= 0x5A) || (utf8[0] >= 0x61 && utf8[0] <= 0x7A)),
+           utf8[1] == 0x3A,
+           (utf8[2] == 0x2F || utf8[2] == 0x5C) {
+            return true
+        }
+        return false
     }
 
     /// Remaps an optimistic session key (`opt_*`) to its authoritative daemon agent ID across

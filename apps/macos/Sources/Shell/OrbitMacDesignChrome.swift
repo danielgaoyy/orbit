@@ -206,7 +206,8 @@ final class OrbitMacAppVisibilityState {
             window.alphaValue > 0.05 && (window.canBecomeKey || window.isMiniaturized)
         }
         if interactiveWindows.isEmpty {
-            update(true)
+            // All interactive windows closed (tray-only mode): pause all visibility-gated timers & animations.
+            update(false)
             return
         }
         let anyVisible = interactiveWindows.contains { window in
@@ -780,6 +781,49 @@ final class OrbitMacKbdTooltipController {
     private var panel: NSPanel?
     private var showTask: Task<Void, Never>?
     private var activeToken: UUID?
+    private var observerTokens: [NSObjectProtocol] = []
+    private var activeEventMonitor: Any?
+
+    private init() {
+        installDismissalObservers()
+    }
+
+    private func installDismissalObservers() {
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSScrollView.willStartLiveScrollNotification,
+            NSWindow.willMoveNotification,
+            NSWindow.didResizeNotification,
+            NSWindow.didResignKeyNotification,
+            NSWindow.willCloseNotification,
+            NSApplication.didResignActiveNotification,
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.hide()
+                }
+            }
+            observerTokens.append(token)
+        }
+    }
+
+    private func installTransientInputMonitorIfNeeded() {
+        guard activeEventMonitor == nil else { return }
+        activeEventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .scrollWheel, .leftMouseDown, .rightMouseDown]
+        ) { [weak self] event in
+            self?.hide()
+            return event
+        }
+    }
+
+    private func removeTransientInputMonitor() {
+        if let monitor = activeEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            activeEventMonitor = nil
+        }
+    }
 
     private struct TooltipContentView: View {
         let title: String
@@ -821,6 +865,7 @@ final class OrbitMacKbdTooltipController {
     ) {
         showTask?.cancel()
         activeToken = token
+        installTransientInputMonitorIfNeeded()
         showTask = Task { @MainActor in
             do {
                 try await Task.sleep(nanoseconds: 420_000_000)
@@ -839,6 +884,7 @@ final class OrbitMacKbdTooltipController {
         showTask?.cancel()
         showTask = nil
         activeToken = nil
+        removeTransientInputMonitor()
         panel?.orderOut(nil)
     }
 

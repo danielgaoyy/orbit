@@ -10,6 +10,19 @@ import AppKit
 
 // MARK: - FFI Bridges for OrbitAppleDesign (Keeps OrbitAppleDesign Free of Rust FFI Dependencies)
 
+public extension OrbitTableColumnAlignment {
+    init(ffi alignment: FfiTableAlignment) {
+        switch alignment {
+        case .center:
+            self = .center
+        case .right:
+            self = .right
+        case .left, .none:
+            self = .left
+        }
+    }
+}
+
 public extension OrbitProviderBrand {
     init(ffi provider: FfiProviderKind) {
         switch provider {

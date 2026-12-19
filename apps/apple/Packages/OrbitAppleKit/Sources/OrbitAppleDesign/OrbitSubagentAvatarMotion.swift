@@ -378,6 +378,19 @@ final class OrbitAvatarRigLayerController {
         attachedAnimationSize = 0
     }
 
+    func teardown() {
+        stopAnimations()
+        guard renderedSignature != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backLayer.contents = nil
+        headLayer.contents = nil
+        faceLayer.contents = nil
+        eyesLayer.contents = nil
+        renderedSignature = nil
+        CATransaction.commit()
+    }
+
     private func attachAnimations(mode: OrbitSubagentAvatarMotionMode, size: CGFloat) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -544,6 +557,12 @@ public final class OrbitAnimatedAvatarNSView: NSView {
         syncAnimationVisibility()
     }
 
+    public func teardown() {
+        desiredMotionMode = nil
+        teardownObservers()
+        rig.teardown()
+    }
+
     private var isEffectivelyVisible: Bool {
         guard desiredMotionMode != nil, !isHiddenOrHasHiddenAncestor else { return false }
         guard let window else { return false }
@@ -631,13 +650,7 @@ private struct OrbitAnimatedAvatarRepresentable: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: OrbitAnimatedAvatarNSView, coordinator: ()) {
-        nsView.configure(
-            asset: OrbitSubagentAvatarRoster.all[0],
-            size: 1,
-            displayScale: 1,
-            isDark: false,
-            motionMode: nil
-        )
+        nsView.teardown()
     }
 }
 
@@ -699,6 +712,12 @@ private final class OrbitAnimatedAvatarUIView: UIView {
         desiredMotionMode = motionMode
         rig.updateContent(asset: asset, size: configuredSize, displayScale: displayScale, isDark: isDark)
         syncAnimationVisibility()
+    }
+
+    func teardown() {
+        desiredMotionMode = nil
+        teardownObservers()
+        rig.teardown()
     }
 
     private func syncAnimationVisibility() {
@@ -763,13 +782,7 @@ private struct OrbitAnimatedAvatarRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: OrbitAnimatedAvatarUIView, coordinator: ()) {
-        uiView.configure(
-            asset: OrbitSubagentAvatarRoster.all[0],
-            size: 1,
-            displayScale: 1,
-            isDark: false,
-            motionMode: nil
-        )
+        uiView.teardown()
     }
 }
 
@@ -793,6 +806,7 @@ public struct OrbitSubagentAvatarRendererView: View {
     public var showStatusBadge: Bool
     public var statusDotColor: Color?
     public var reduceMotionOverride: Bool?
+    public var accessibilityLabelText: String?
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.displayScale) private var displayScale
@@ -805,7 +819,8 @@ public struct OrbitSubagentAvatarRendererView: View {
         status: OrbitSubagentAvatarStatus? = nil,
         showStatusBadge: Bool = false,
         statusDotColor: Color? = nil,
-        reduceMotionOverride: Bool? = nil
+        reduceMotionOverride: Bool? = nil,
+        accessibilityLabelText: String? = nil
     ) {
         self.seed = seed
         self.size = size
@@ -814,6 +829,7 @@ public struct OrbitSubagentAvatarRendererView: View {
         self.showStatusBadge = showStatusBadge
         self.statusDotColor = statusDotColor
         self.reduceMotionOverride = reduceMotionOverride
+        self.accessibilityLabelText = accessibilityLabelText
     }
 
     private var resolvedAsset: OrbitSubagentAvatarAsset {
@@ -834,7 +850,7 @@ public struct OrbitSubagentAvatarRendererView: View {
         // Inset optical rim matching Tauri CSS (`#00000017` light / `#ffffff21` dark, 1px inset).
         let rimColor = palette.isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.09)
 
-        ZStack(alignment: .bottomTrailing) {
+        let content = ZStack(alignment: .bottomTrailing) {
             portraitContent(
                 asset: current,
                 safeScale: safeScale,
@@ -874,7 +890,16 @@ public struct OrbitSubagentAvatarRendererView: View {
             }
         }
         .frame(width: size, height: size)
-        .accessibilityLabel(current.name)
+
+        if let label = accessibilityLabelText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !label.isEmpty {
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label)
+        } else {
+            content
+                .accessibilityHidden(true)
+        }
     }
 
     @ViewBuilder

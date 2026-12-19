@@ -414,4 +414,60 @@ final class OrbitSidePanelScopeTests: XCTestCase {
         XCTAssertNil(reloaded.tabs.first?.focusColumn)
         XCTAssertEqual(reloaded.tabs.first?.focusNonce, 0)
     }
+
+    @MainActor
+    func testPromoteDraftScopeUpdatesWorkspaceScopedTabCwdsWhilePreservingAbsolutePathsAndTrailingSpaces() {
+        let store = OrbitSidePanelScopeStore(defaults: nil)
+        let draftScope = store.draftScopeKey(hostId: "h1")
+        store.setActiveScope(hostId: draftScope.hostId, agentId: draftScope.agentId)
+
+        let baseCwd = "/Users/jess/Code/orbit"
+        let worktreeCwd = "/Users/jess/Code/orbit-wt-trailing "
+
+        store.openTab(OrbitSidePanelTab(id: "files", kind: .files, title: "Files", cwd: baseCwd))
+        store.openTab(OrbitSidePanelTab(id: "review", kind: .review, title: "Review", cwd: baseCwd))
+        store.openTab(OrbitSidePanelTab(id: "term:1", kind: .terminal, title: "Terminal", cwd: baseCwd))
+        store.openTab(
+            OrbitSidePanelTab(
+                id: "fileViewer:Sources/App.swift",
+                kind: .fileViewer,
+                title: "App.swift",
+                targetId: "Sources/App.swift",
+                cwd: baseCwd
+            )
+        )
+        store.openTab(
+            OrbitSidePanelTab(
+                id: "fileViewer:/etc/hosts",
+                kind: .fileViewer,
+                title: "hosts",
+                targetId: "/etc/hosts",
+                cwd: baseCwd
+            )
+        )
+        store.openTab(
+            OrbitSidePanelTab(
+                id: "browser:docs",
+                kind: .browser,
+                title: "Docs",
+                targetId: "https://example.com",
+                cwd: baseCwd
+            )
+        )
+
+        // Close `term:1` before promotion to verify closed-tab history (`⌘⇧T`) also retargets its cwd.
+        store.closeTab(id: "term:1")
+
+        store.promoteDraftScope(hostId: "h1", toAgentId: "opt_wt_1", newCwd: worktreeCwd)
+        let promotedTabs = Dictionary(uniqueKeysWithValues: store.tabs.map { ($0.id, $0) })
+        XCTAssertEqual(promotedTabs["files"]?.cwd, worktreeCwd)
+        XCTAssertEqual(promotedTabs["review"]?.cwd, worktreeCwd)
+        XCTAssertEqual(promotedTabs["fileViewer:Sources/App.swift"]?.cwd, worktreeCwd)
+        XCTAssertEqual(promotedTabs["fileViewer:/etc/hosts"]?.cwd, baseCwd)
+        XCTAssertEqual(promotedTabs["browser:docs"]?.cwd, baseCwd)
+
+        let reopenedTerminal = store.reopenLastClosedTab()
+        XCTAssertEqual(reopenedTerminal?.id, "term:1")
+        XCTAssertEqual(reopenedTerminal?.cwd, worktreeCwd)
+    }
 }

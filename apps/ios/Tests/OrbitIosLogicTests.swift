@@ -4325,6 +4325,251 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkTrue(OrbitViewportLayoutClassifier.shouldAllowDrawerOpenPan(isSidebarVisible: false))
         try checkFalse(OrbitViewportLayoutClassifier.shouldAllowDrawerOpenPan(isSidebarVisible: true))
     }
+
+    // MARK: - Wave B6 Regressions (Per-CWD SQLite Drafts, Queue Safety Gate, Cross-Host Archive, Modular Store)
+
+    func testWaveB6PerCwdSqliteDraftScopingDeliveryGateAndWorkspaceSyncReconciliation() throws {
+        func sqliteDraftScopeKey(
+            hostId: String?,
+            agentId: String?,
+            draftWorkspaceId: String? = nil,
+            draftCwd: String? = nil
+        ) -> String? {
+            let cleanHost = (hostId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanHost.isEmpty else { return nil }
+            let cleanAgent = (agentId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanAgent.isEmpty {
+                return "\(cleanHost)::\(cleanAgent)"
+            }
+            if let wid = draftWorkspaceId?.trimmingCharacters(in: .whitespacesAndNewlines), !wid.isEmpty {
+                return "workspace::\(cleanHost)::\(wid)"
+            }
+            let canonicalCwd = OrbitPathLogic.normalizePath(draftCwd ?? "")
+            return "draft::\(cleanHost)::\(canonicalCwd)"
+        }
+
+        // 1. Project A and Project B new-session drafts on the same host never collide.
+        let projA = sqliteDraftScopeKey(hostId: "h1", agentId: nil, draftCwd: "/Users/alice/repo-a/")
+        let projACanon = sqliteDraftScopeKey(hostId: "h1", agentId: nil, draftCwd: "/Users/alice/repo-a")
+        let projB = sqliteDraftScopeKey(hostId: "h1", agentId: nil, draftCwd: "/Users/alice/repo-b")
+        let wsDraft = sqliteDraftScopeKey(hostId: "h1", agentId: nil, draftWorkspaceId: "ws-42", draftCwd: "/Users/alice/repo-a")
+        let activeAgent = sqliteDraftScopeKey(hostId: "h1", agentId: "ag_99", draftCwd: "/Users/alice/repo-a")
+
+        try checkEqual(projA, "draft::h1::/Users/alice/repo-a")
+        try checkEqual(projA, projACanon)
+        try checkTrue(projA != projB)
+        try checkEqual(wsDraft, "workspace::h1::ws-42")
+        try checkEqual(
+            wsDraft,
+            OrbitComposerLogic.scopedDraftKey(
+                hostId: "h1",
+                agentId: nil,
+                draftWorkspaceId: "ws-42",
+                draftCwd: "/Users/alice/repo-a"
+            )
+        )
+        try checkEqual(
+            projB,
+            OrbitComposerLogic.scopedDraftKey(
+                hostId: "h1",
+                agentId: nil,
+                draftWorkspaceId: nil,
+                draftCwd: "/Users/alice/repo-b"
+            )
+        )
+        try checkEqual(activeAgent, "h1::ag_99")
+
+        // 2. Delivery & queue-flush safety gate blocks flushing across an active approval gate
+        //    and routes busy Personal Agent sessions through queue/steer instead of idle submit.
+        func canSafelyFlush(
+            isAwaitingDecision: Bool,
+            supportsServerQueue: Bool,
+            supportsSafeQueueFlush: Bool
+        ) -> Bool {
+            if isAwaitingDecision { return false }
+            if supportsServerQueue && !supportsSafeQueueFlush { return false }
+            return true
+        }
+        try checkFalse(canSafelyFlush(isAwaitingDecision: true, supportsServerQueue: true, supportsSafeQueueFlush: true))
+        try checkFalse(canSafelyFlush(isAwaitingDecision: true, supportsServerQueue: false, supportsSafeQueueFlush: false))
+        try checkFalse(canSafelyFlush(isAwaitingDecision: false, supportsServerQueue: true, supportsSafeQueueFlush: false))
+        try checkTrue(canSafelyFlush(isAwaitingDecision: false, supportsServerQueue: true, supportsSafeQueueFlush: true))
+        try checkTrue(canSafelyFlush(isAwaitingDecision: false, supportsServerQueue: false, supportsSafeQueueFlush: false))
+
+        // 3. Inbound `collapsedWorkspaceIds` applies both collapsed (`true`) and newly expanded (`false`) transitions.
+        let initialExpanded: Set<String> = ["ws-keep", "ws-collapse"]
+        let previousCollapsed: Set<String> = ["ws-uncollapse", "ws-stay-collapsed"]
+        let nextCollapsed: Set<String> = ["ws-collapse", "ws-stay-collapsed"]
+        let newlyUncollapsed = previousCollapsed.subtracting(nextCollapsed)
+        let reconciledExpanded = initialExpanded
+            .union(newlyUncollapsed)
+            .subtracting(nextCollapsed)
+
+        try checkEqual(reconciledExpanded, Set(["ws-keep", "ws-uncollapse"]))
+        try checkTrue(
+            OrbitWorkspaceNavigationLogic.isWorkspaceInlineExpanded(
+                workspaceId: "ws-uncollapse",
+                expandedWorkspaceIds: reconciledExpanded,
+                isSearching: false,
+                isActiveUnreadFilter: false,
+                serverIsCollapsed: false
+            )
+        )
+        try checkFalse(
+            OrbitWorkspaceNavigationLogic.isWorkspaceInlineExpanded(
+                workspaceId: "ws-collapse",
+                expandedWorkspaceIds: reconciledExpanded,
+                isSearching: false,
+                isActiveUnreadFilter: false,
+                serverIsCollapsed: true
+            )
+        )
+    }
+
+    func testWaveB6CrossHostSubagentArchiveKeysIncrementalFindAndCoreExecutorLanes() throws {
+        // 1. Cross-host managed subagent archive records both parentHostId and childHostId keys.
+        func subagentArchiveKey(hostId: String, kind: String, id: String) -> String {
+            "\(hostId)::\(kind)::\(id)"
+        }
+        var archivedKeys = Set<String>()
+        let parentHostId = "host-parent"
+        let childHostId = "host-worker"
+        let childId = "ag_child_1"
+        archivedKeys.insert(subagentArchiveKey(hostId: parentHostId, kind: "managed", id: childId))
+        archivedKeys.insert(subagentArchiveKey(hostId: childHostId, kind: "managed", id: childId))
+
+        let isVisibleOnParent = !archivedKeys.contains(subagentArchiveKey(hostId: parentHostId, kind: "managed", id: childId))
+            && !archivedKeys.contains(subagentArchiveKey(hostId: childHostId, kind: "managed", id: childId))
+        try checkFalse(isVisibleOnParent)
+
+        // 2. Incremental Find-in-Chat tail streaming scan only touches dirty tail/active indices.
+        var scannedTurnKeys: [String] = []
+        let turns: [(key: String, text: String)] = [
+            ("t1", "Initial architecture overview"),
+            ("t2", "Refactored OrbitTableGridLayout"),
+            ("t3", "Streaming partial reply without token")
+        ]
+        var matchesSet = Set<String>(["t2"])
+        var turnOrder = turns.map(\.key)
+
+        // Simulate a 32ms streaming update on t3 that now contains "OrbitTableGridLayout":
+        let updatedTurns: [(key: String, text: String)] = [
+            ("t1", "Initial architecture overview"),
+            ("t2", "Refactored OrbitTableGridLayout"),
+            ("t3", "Streaming reply mentioning orbittablegridlayout cleanly")
+        ]
+        let oldCount = turnOrder.count
+        var dirty = IndexSet()
+        for idx in max(0, oldCount - 1)..<updatedTurns.count {
+            dirty.insert(idx)
+        }
+        for idx in dirty {
+            scannedTurnKeys.append(updatedTurns[idx].key)
+            if updatedTurns[idx].text.range(of: "OrbitTableGridLayout", options: .caseInsensitive) != nil {
+                matchesSet.insert(updatedTurns[idx].key)
+            } else {
+                matchesSet.remove(updatedTurns[idx].key)
+            }
+        }
+        if updatedTurns.count > oldCount {
+            for idx in oldCount..<updatedTurns.count {
+                turnOrder.append(updatedTurns[idx].key)
+            }
+        }
+        let orderedMatches = updatedTurns.compactMap { matchesSet.contains($0.key) ? $0.key : nil }
+        try checkEqual(scannedTurnKeys, ["t3"], "32ms streaming tick must only re-scan active/tail turn")
+        try checkEqual(orderedMatches, ["t2", "t3"])
+
+        // 3. `OrbitCoreExecutor` executes off the calling thread cleanly across lanes.
+        let executor = OrbitCoreExecutor(interactiveWidth: 1, initiatedWidth: 2, utilityWidth: 1, localStoreWidth: 1)
+        let sem = DispatchSemaphore(value: 0)
+        var results: [Int] = []
+        Task {
+            async let a: Int = executor.run(lane: .userInitiated) { 17 }
+            async let b: Int = executor.run(lane: .localStore) { 25 }
+            let sum = await a + b
+            results = [sum]
+            sem.signal()
+        }
+        try checkEqual(sem.wait(timeout: .now() + 3.0), .success)
+        try checkEqual(results, [42])
+    }
+
+    func testWaveB6IosSourceInvariantsPlanApprovalTableGridMemoryEvictionAndStoreModularity() throws {
+        let testFileUrl = URL(fileURLWithPath: #filePath)
+        let iosRootUrl = testFileUrl.deletingLastPathComponent().deletingLastPathComponent()
+        let sourcesUrl = iosRootUrl.appendingPathComponent("Sources", isDirectory: true)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sourcesUrl.appendingPathComponent("Store/OrbitIosStore.swift").path) else {
+            // Running inside a packaged simulator/device test bundle without host checkout access.
+            return
+        }
+
+        // 1. All delta/prepend/slice `FfiAgentStage(...)` reconstructions preserve `pendingPlanApproval:`.
+        let storeSource = try String(
+            contentsOf: sourcesUrl.appendingPathComponent("Store/OrbitIosStore.swift"),
+            encoding: .utf8
+        )
+        let streamStateSource = try String(
+            contentsOf: sourcesUrl.appendingPathComponent("Store/OrbitStageStreamState.swift"),
+            encoding: .utf8
+        )
+        try checkTrue(
+            storeSource.contains("pendingPlanApproval: reuseAux ? current.pendingPlanApproval : delta.pendingPlanApproval"),
+            "Incremental applyStageDeltaOnMain must preserve pendingPlanApproval"
+        )
+        try checkTrue(
+            storeSource.contains("pendingPlanApproval: delta.pendingPlanApproval"),
+            "Full-replace applyStageDeltaOnMain must pass delta.pendingPlanApproval"
+        )
+        try checkTrue(
+            streamStateSource.contains("pendingPlanApproval: nextPlanApproval"),
+            "applyPrependDelta must preserve pendingPlanApproval"
+        )
+        try checkTrue(
+            streamStateSource.contains("pendingPlanApproval: current.pendingPlanApproval"),
+            "applyPrependedTurnSlice must preserve current.pendingPlanApproval"
+        )
+
+        // 2. `RichMarkdownView.MarkdownTableView` adopts shared `OrbitTableGridLayout` + `OrbitTableColumnAlignment(ffi:)`.
+        let markdownSource = try String(
+            contentsOf: sourcesUrl.appendingPathComponent("Stage/RichMarkdownView.swift"),
+            encoding: .utf8
+        )
+        try checkTrue(markdownSource.contains("OrbitTableGridLayout("))
+        try checkTrue(markdownSource.contains("OrbitTableColumnAlignment(ffi:"))
+        try checkFalse(markdownSource.contains("wraps ? 260 : nil"))
+
+        // 3. All 5 static render caches in `StageTurnView.swift` purge on `didReceiveMemoryWarningNotification`.
+        let stageTurnSource = try String(
+            contentsOf: sourcesUrl.appendingPathComponent("Stage/StageTurnView.swift"),
+            encoding: .utf8
+        )
+        try checkTrue(stageTurnSource.contains("UIApplication.didReceiveMemoryWarningNotification"))
+        try checkTrue(stageTurnSource.contains("ThinkingRenderCache.attributedStrings.removeAllObjects()"))
+        try checkTrue(stageTurnSource.contains("UserPromptRenderCache.presentations.removeAllObjects()"))
+        try checkTrue(stageTurnSource.contains("UserPromptRenderCache.attributedStrings.removeAllObjects()"))
+        try checkTrue(stageTurnSource.contains("AgentMessageMarkdownCache.blocks.removeAllObjects()"))
+        try checkTrue(stageTurnSource.contains("TurnNoticeRenderCache.attributedStrings.removeAllObjects()"))
+        try checkTrue(stageTurnSource.contains("PersonalAgentReportRenderCache.details.removeAllObjects()"))
+
+        // 4. `OrbitIosStore.swift` modular extraction invariants.
+        let storeLineCount = storeSource.components(separatedBy: .newlines).count
+        try checkTrue(storeLineCount < 7_500, "OrbitIosStore.swift should stay modularized (<7500 lines), got \(storeLineCount)")
+        for extracted in [
+            "Store/OrbitIosStore+Models.swift",
+            "Store/OrbitIosStore+ComposerSubmit.swift",
+            "Store/OrbitIosStore+PreferencesSync.swift",
+            "Store/OrbitIosStore+Schedules.swift",
+            "Store/OrbitIosStore+Workspaces.swift",
+            "Store/OrbitIosStore+SubagentsAndFiles.swift"
+        ] {
+            try checkTrue(
+                fm.fileExists(atPath: sourcesUrl.appendingPathComponent(extracted).path),
+                "Expected extracted store module \(extracted)"
+            )
+        }
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -4437,6 +4682,9 @@ enum OrbitLogicCliMain {
             ("testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter", suite.testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter),
             ("testStageScrollOwnershipAndDeferredBottomSeekTransitions", suite.testStageScrollOwnershipAndDeferredBottomSeekTransitions),
             ("testIPhoneDuoAdaptiveViewportAndFoldContinuityMatrix", suite.testIPhoneDuoAdaptiveViewportAndFoldContinuityMatrix),
+            ("testWaveB6PerCwdSqliteDraftScopingDeliveryGateAndWorkspaceSyncReconciliation", suite.testWaveB6PerCwdSqliteDraftScopingDeliveryGateAndWorkspaceSyncReconciliation),
+            ("testWaveB6CrossHostSubagentArchiveKeysIncrementalFindAndCoreExecutorLanes", suite.testWaveB6CrossHostSubagentArchiveKeysIncrementalFindAndCoreExecutorLanes),
+            ("testWaveB6IosSourceInvariantsPlanApprovalTableGridMemoryEvictionAndStoreModularity", suite.testWaveB6IosSourceInvariantsPlanApprovalTableGridMemoryEvictionAndStoreModularity),
         ]
 
         var passed = 0

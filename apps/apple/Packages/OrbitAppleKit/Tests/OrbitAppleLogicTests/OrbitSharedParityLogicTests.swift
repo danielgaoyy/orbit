@@ -425,6 +425,93 @@ final class OrbitSharedParityLogicTests: XCTestCase {
         )
         XCTAssertEqual(afterNextTurn?.dismissed, true)
 
+        // `.failed` & `.canceled` goals surface without 4s auto-dismiss, patch nil/0 settledTurnAnchorSeq
+        // once turns hydrate, and retire cleanly when a subsequent turn starts or when dismissed.
+        let failedGoal = OrbitGoalShelfRecord(
+            goalId: "g-failed",
+            status: .failed,
+            startedAtMs: 1_000,
+            updatedAtMs: 5_000,
+            finishedAtMs: 5_000
+        )
+        let failedBeforeHydration = OrbitGoalShelfModel.reconcile(
+            previous: nil,
+            goal: failedGoal,
+            latestTurnAnchorSeq: nil,
+            isDismissed: { _ in false },
+            nowMs: 25_000
+        )
+        XCTAssertEqual(failedBeforeHydration?.dismissed, false)
+        XCTAssertEqual(failedBeforeHydration?.settledLive, false)
+        XCTAssertNil(failedBeforeHydration?.settledTurnAnchorSeq)
+        XCTAssertFalse(
+            OrbitGoalShelfModel.shouldScheduleAutoDismiss(preference: failedBeforeHydration, isHovered: false),
+            "Failed goals must stay visible without 4s auto-dismiss"
+        )
+
+        let failedHydrated = OrbitGoalShelfModel.reconcile(
+            previous: failedBeforeHydration,
+            goal: failedGoal,
+            latestTurnAnchorSeq: 20,
+            isDismissed: { _ in false },
+            nowMs: 25_100
+        )
+        XCTAssertEqual(failedHydrated?.dismissed, false)
+        XCTAssertEqual(failedHydrated?.settledTurnAnchorSeq, 20)
+
+        let failedRetiredByNextTurn = OrbitGoalShelfModel.reconcile(
+            previous: failedHydrated,
+            goal: failedGoal,
+            latestTurnAnchorSeq: 21,
+            isDismissed: { _ in false },
+            nowMs: 26_000
+        )
+        XCTAssertEqual(failedRetiredByNextTurn?.dismissed, true)
+
+        let canceledGoal = OrbitGoalShelfRecord(
+            goalId: "g-canceled",
+            status: .canceled,
+            startedAtMs: 1_000,
+            updatedAtMs: 6_000,
+            finishedAtMs: 6_000
+        )
+        let canceledOptimistic = OrbitGoalShelfModel.reconcile(
+            previous: nil,
+            goal: canceledGoal,
+            latestTurnAnchorSeq: 0,
+            isDismissed: { _ in false },
+            nowMs: 8_000
+        )
+        XCTAssertEqual(canceledOptimistic?.dismissed, false)
+        XCTAssertEqual(canceledOptimistic?.settledTurnAnchorSeq, 0)
+
+        let canceledPatched = OrbitGoalShelfModel.reconcile(
+            previous: canceledOptimistic,
+            goal: canceledGoal,
+            latestTurnAnchorSeq: 30,
+            isDismissed: { _ in false },
+            nowMs: 8_200
+        )
+        XCTAssertEqual(canceledPatched?.dismissed, false)
+        XCTAssertEqual(canceledPatched?.settledTurnAnchorSeq, 30)
+
+        // Length-prefixed Plan Shelf `signature` & `version` resist delimiter collisions and distinguish nil vs "".
+        let collideA = OrbitPlanShelfModel.describePlan(
+            steps: [OrbitPlanStepItem(id: "a;3:b", title: "c", status: .pending, activeForm: nil, updatedSeq: 1)],
+            activityMode: .foreground
+        )
+        let collideB = OrbitPlanShelfModel.describePlan(
+            steps: [OrbitPlanStepItem(id: "a", title: "b;1:c", status: .pending, activeForm: "", updatedSeq: 1)],
+            activityMode: .foreground
+        )
+        let emptyActiveForm = OrbitPlanShelfModel.describePlan(
+            steps: [OrbitPlanStepItem(id: "a;3:b", title: "c", status: .pending, activeForm: "", updatedSeq: 1)],
+            activityMode: .foreground
+        )
+        XCTAssertNotEqual(collideA?.signature, collideB?.signature)
+        XCTAssertEqual(collideA?.signature, emptyActiveForm?.signature)
+        XCTAssertNotEqual(collideA?.version, emptyActiveForm?.version)
+
         var dismissedStore = OrbitDismissedGoalStore()
         dismissedStore.mergeSynced(["g-1", "g-2"])
         XCTAssertTrue(dismissedStore.contains("g-1"))

@@ -964,25 +964,65 @@ extension OrbitMacAppStore {
         let desktop = session?.desktop
         let cwd = activeCwd
 
-        // Open Terminal tab in Right Side Panel when a session is active.
-        if activeScope != nil {
+        // Open Terminal tab in Right Side Panel whenever an active or draft Inspector scope exists.
+        if activeInspectorScope != nil {
             openInspectorTab(.terminal, title: OrbitL10n.tr("Terminal"))
         }
 
         let hostDetail = fleet.hostDetailsById[hostId]
         let existingTerminals = hostDetail?.terminals ?? []
-        let targetTerminalId = activeTerminalId
+        let existingIds = Set(existingTerminals.map(\.terminalId))
+        let rawCandidateId = ui.activeTerminalIdByHost[hostId]
+            ?? activeTerminalId
             ?? hostDetail?.activeTerminalId
             ?? existingTerminals.first?.terminalId
+        let validExistingTerminalId: String? = {
+            guard let id = rawCandidateId, !id.isEmpty, !id.hasPrefix("slot-") else {
+                return existingTerminals.first?.terminalId
+            }
+            if existingIds.isEmpty || existingIds.contains(id) {
+                return id
+            }
+            return existingTerminals.first?.terminalId
+        }()
         let preferredSlot: UInt8 = {
+            if let raw = rawCandidateId,
+               raw.hasPrefix("slot-"),
+               let parsed = UInt8(raw.dropFirst(5)),
+               parsed > 0 {
+                return parsed
+            }
             if let s = hostDetail?.activeTerminalSlot, s > 0 {
                 return s
             }
             return 1
         }()
-        let needsStart = targetTerminalId == nil && existingTerminals.isEmpty
+        let needsStart = validExistingTerminalId == nil && existingTerminals.isEmpty
         if needsStart {
-            activeTerminalId = "slot-\(preferredSlot)"
+            let placeholderId = "slot-\(preferredSlot)"
+            workbench.recordPendingTerminalStart(
+                hostId: hostId,
+                slot: preferredSlot,
+                beforeIds: existingIds,
+                cwd: cwd
+            )
+            ui.activeTerminalIdByHost[hostId] = placeholderId
+            activeTerminalId = placeholderId
+            var tabs = ui.terminalTabsByHost[hostId] ?? []
+            if !tabs.contains(where: { $0.slot == preferredSlot || $0.terminalId == placeholderId }) {
+                let baseName = OrbitPathLogic.basename(cwd)
+                let label = (baseName.isEmpty || cwd == "~") ? "zsh" : baseName
+                tabs.append(
+                    OrbitMacTerminalTabItem(
+                        hostId: hostId,
+                        terminalId: placeholderId,
+                        slot: preferredSlot,
+                        title: label,
+                        cwd: cwd
+                    )
+                )
+                ui.terminalTabsByHost[hostId] = tabs
+            }
         }
 
         let payloadString = execute ? "\(normalized)\n" : normalized
@@ -990,18 +1030,71 @@ extension OrbitMacAppStore {
 
         Task { @MainActor [weak self] in
             do {
+                var resolvedTerminalId = validExistingTerminalId
                 if needsStart {
                     await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                         core.startTerminalSlot(hostId: hostId, cwd: cwd, cols: 110, rows: 32, slot: preferredSlot)
                     }
-                    // Allow PTY shell initialization to bind before delivering command bytes.
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    // Bounded readiness poll (every 60ms up to 3.0s) until the daemon binds a real `terminalId`.
+                    for _ in 0..<50 {
+                        guard let self, !Task.isCancelled, self.session != nil else { return }
+                        if let currentActive = self.ui.activeTerminalIdByHost[hostId],
+                           !currentActive.isEmpty,
+                           !currentActive.hasPrefix("slot-") {
+                            resolvedTerminalId = currentActive
+                            break
+                        }
+                        if let tabMatch = self.ui.terminalTabsByHost[hostId]?.first(where: {
+                            $0.slot == preferredSlot && !$0.terminalId.isEmpty && !$0.terminalId.hasPrefix("slot-")
+                        }) {
+                            resolvedTerminalId = tabMatch.terminalId
+                            break
+                        }
+
+                        let polled: (detail: FfiHostDetail?, matchedId: String?) =
+                            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                                guard let detail = core.hostDetail(hostId: hostId) else {
+                                    return (nil, nil)
+                                }
+                                if detail.activeTerminalSlot == preferredSlot,
+                                   let activeId = detail.activeTerminalId,
+                                   !activeId.isEmpty,
+                                   !activeId.hasPrefix("slot-") {
+                                    return (detail, activeId)
+                                }
+                                if let newlySpawned = detail.terminals.first(where: { !existingIds.contains($0.terminalId) }) {
+                                    return (detail, newlySpawned.terminalId)
+                                }
+                                if let desktop {
+                                    for term in detail.terminals {
+                                        if (try? desktop.ensureTerminalSlot(hostId: hostId, terminalId: term.terminalId)) == preferredSlot {
+                                            return (detail, term.terminalId)
+                                        }
+                                    }
+                                }
+                                return (detail, detail.terminals.first?.terminalId)
+                            }
+                        guard !Task.isCancelled, self.session != nil else { return }
+                        if let detail = polled.detail {
+                            self.fleet.applyHostDetail(detail, forHostId: hostId)
+                            await self.reconcileTerminalPlaceholders(forHostId: hostId)
+                        }
+                        if let matchedId = polled.matchedId, !matchedId.isEmpty, !matchedId.hasPrefix("slot-") {
+                            resolvedTerminalId = matchedId
+                            break
+                        }
+                        do {
+                            try await Task.sleep(nanoseconds: 60_000_000)
+                        } catch {
+                            return
+                        }
+                    }
                 }
 
                 guard let self, self.session != nil else { return }
                 try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     if let desktop {
-                        if let termId = targetTerminalId, !termId.isEmpty, !termId.hasPrefix("slot-") {
+                        if let termId = resolvedTerminalId, !termId.isEmpty, !termId.hasPrefix("slot-") {
                             try desktop.writeTerminalInputByIdBytes(
                                 hostId: hostId,
                                 terminalId: termId,

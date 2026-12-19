@@ -188,8 +188,8 @@ struct StickyDecisionDock: View {
         )
         let queueIds = queue.map(\.id)
         let hasDecisionQueue = !queue.isEmpty
-        let hostId = store.selectedHostId
-        let agentId = store.selectedAgentId
+        let hostId = stageState.agentStage?.hostId ?? store.selectedHostId
+        let agentId = stageState.agentStage?.agent?.agentId ?? store.selectedAgentId
         let scopeKey = "\(hostId ?? "")::\(agentId ?? "")"
         let heightBudget = availableHeight
 
@@ -380,11 +380,20 @@ struct StickyDecisionDock: View {
                                                 onResolve: { decision in
                                                     guard !isTransitionGuarded else { return }
                                                     guard !submittingRequestIds.contains(requestId) else { return }
+                                                    let capturedHostId = hostId
+                                                    let capturedAgentId = agentId
                                                     beginSubmission(requestId: requestId)
                                                     activateTransitionGuard()
-                                                    store.resolvePermission(requestId: requestId, decision: decision) { _, errMsg in
+                                                    store.resolvePermission(
+                                                        hostId: capturedHostId,
+                                                        agentId: capturedAgentId,
+                                                        requestId: requestId,
+                                                        decision: decision
+                                                    ) { _, errMsg in
                                                         clearSubmission(requestId: requestId)
-                                                        if let errMsg, !errMsg.isEmpty {
+                                                        if let errMsg, !errMsg.isEmpty,
+                                                           store.selectedHostId == capturedHostId,
+                                                           store.selectedAgentId == capturedAgentId {
                                                             store.showToast(OrbitErrorFormatter.humanize(errMsg), isWarning: true)
                                                         }
                                                     }
@@ -400,6 +409,8 @@ struct StickyDecisionDock: View {
                                     if case let .questionRequest(_, requestId, questions, _, _) = item {
                                         QuestionDecisionCard(
                                             store: store,
+                                            hostId: hostId,
+                                            agentId: agentId,
                                             requestId: requestId,
                                             questions: questions,
                                             viewportBudget: cardViewportBudget,
@@ -1034,6 +1045,8 @@ struct PermissionApprovalCard: View {
 
 struct QuestionDecisionCard: View {
     let store: OrbitIosStore
+    var hostId: String? = nil
+    var agentId: String? = nil
     let requestId: String
     let questions: [FfiQuestionItem]
     let viewportBudget: CGFloat
@@ -1330,9 +1343,17 @@ struct QuestionDecisionCard: View {
         if let onSubmitAnswers {
             onSubmitAnswers(payload)
         } else {
-            store.answerQuestion(requestId: requestId, answers: payload) { _, errMsg in
+            let capturedHostId = hostId
+            let capturedAgentId = agentId
+            store.answerQuestion(
+                hostId: capturedHostId,
+                agentId: capturedAgentId,
+                requestId: requestId,
+                answers: payload
+            ) { _, errMsg in
                 clearSubmitState()
-                if let errMsg, !errMsg.isEmpty {
+                if let errMsg, !errMsg.isEmpty,
+                   capturedHostId == nil || (store.selectedHostId == capturedHostId && (capturedAgentId == nil || store.selectedAgentId == capturedAgentId)) {
                     store.showToast(OrbitErrorFormatter.humanize(errMsg), isWarning: true)
                 }
             }

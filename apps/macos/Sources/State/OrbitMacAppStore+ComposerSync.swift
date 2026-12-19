@@ -24,6 +24,43 @@ extension OrbitMacAppStore {
         publishLiveComposerDraft(forDraftKey: draftKey, text: textSnapshot, immediate: immediate)
     }
 
+    static let maxLocallyEditedComposerWireScopes: Int = 128
+
+    /// Records `wireKey` as locally edited with true LRU eviction (protecting the currently active
+    /// scope) so active scopes are never blanket-wiped when exceeding 128 entries.
+    public func markComposerWireScopeLocallyEdited(_ wireKey: String) {
+        guard !wireKey.isEmpty else { return }
+        if locallyEditedComposerWireScopes.contains(wireKey) {
+            if let idx = locallyEditedComposerWireScopeOrder.firstIndex(of: wireKey) {
+                locallyEditedComposerWireScopeOrder.remove(at: idx)
+            }
+            locallyEditedComposerWireScopeOrder.append(wireKey)
+            return
+        }
+        locallyEditedComposerWireScopes.insert(wireKey)
+        locallyEditedComposerWireScopeOrder.append(wireKey)
+
+        let activeWireKey: String? = {
+            guard let target = OrbitComposerDomainStore.wireTarget(forLocalDraftKey: composer.activeDraftKey) else {
+                return nil
+            }
+            return "\(target.hostId)::\(target.scopeKey)"
+        }()
+        while locallyEditedComposerWireScopeOrder.count > Self.maxLocallyEditedComposerWireScopes {
+            let evictIndex = locallyEditedComposerWireScopeOrder.firstIndex(where: { $0 != activeWireKey }) ?? 0
+            let evicted = locallyEditedComposerWireScopeOrder.remove(at: evictIndex)
+            locallyEditedComposerWireScopes.remove(evicted)
+        }
+    }
+
+    public func unmarkComposerWireScopeLocallyEdited(_ wireKey: String) {
+        guard !wireKey.isEmpty else { return }
+        locallyEditedComposerWireScopes.remove(wireKey)
+        if let idx = locallyEditedComposerWireScopeOrder.firstIndex(of: wireKey) {
+            locallyEditedComposerWireScopeOrder.remove(at: idx)
+        }
+    }
+
     /// Publishes an explicit `(draftKey, text)` update to `orbit-daemon` for live peer sync.
     /// Serialized and coalesced per `(hostId, scopeKey)` (80ms trailing debounce on normal typing,
     /// immediate on clear/submit/config) off `.userInteractive` to guarantee FIFO ordering and zero
@@ -40,13 +77,9 @@ extension OrbitMacAppStore {
         }
         let wireKey = "\(target.hostId)::\(target.scopeKey)"
         if !text.isEmpty {
-            locallyEditedComposerWireScopes.insert(wireKey)
-            if locallyEditedComposerWireScopes.count > 128 {
-                locallyEditedComposerWireScopes.removeAll()
-                locallyEditedComposerWireScopes.insert(wireKey)
-            }
+            markComposerWireScopeLocallyEdited(wireKey)
         } else {
-            locallyEditedComposerWireScopes.remove(wireKey)
+            unmarkComposerWireScopeLocallyEdited(wireKey)
         }
         let config: FfiComposerDraftConfig? = target.isNewSession ? currentLiveComposerDraftConfig() : nil
         let hadPendingImmediate = composerDraftSyncPendingImmediateByWireKey[wireKey] ?? false
@@ -83,6 +116,12 @@ extension OrbitMacAppStore {
                     config: config,
                     immediate: shouldFlushNow
                 )
+            }
+            guard self.session != nil else { return }
+            if !text.isEmpty {
+                var known = self.remoteSyncedComposerScopesByHost[target.hostId] ?? Set<String>()
+                known.insert(target.scopeKey)
+                self.remoteSyncedComposerScopesByHost[target.hostId] = known
             }
             if self.composerDraftSyncGenerationByWireKey[wireKey] == gen {
                 self.composerDraftSyncTaskByWireKey.removeValue(forKey: wireKey)
@@ -182,7 +221,12 @@ extension OrbitMacAppStore {
         }
 
         for key in singleKeys where !snapshotHosts.contains(key.hostId) {
-            await pullAndApplySingleSyncedComposerDraft(hostId: key.hostId, scopeKey: key.scopeKey, core: core)
+            await pullAndApplySingleSyncedComposerDraft(
+                hostId: key.hostId,
+                scopeKey: key.scopeKey,
+                core: core,
+                isAuthoritativeRemoteEvent: true
+            )
         }
     }
 
@@ -224,15 +268,36 @@ extension OrbitMacAppStore {
     }
 
     /// Pulls a single scope's live synced draft on `composerDraftChanged` invalidation or session focus.
+    /// Captures local edit state BEFORE the async `.utility` FFI hop and aborts applying stale `nil`/remote
+    /// snapshots whenever the scope has unsynced local edits or the user typed while the pull was in flight.
     func pullAndApplySingleSyncedComposerDraft(
         hostId: String,
         scopeKey: String,
-        core: OrbitMobileCore
+        core: OrbitMobileCore,
+        isAuthoritativeRemoteEvent: Bool = false
     ) async {
         let cleanHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanScope = scopeKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty, !cleanScope.isEmpty else { return }
         let wireKey = "\(cleanHost)::\(cleanScope)"
+        let localKey = OrbitComposerDomainStore.localDraftKey(hostId: cleanHost, wireScope: cleanScope)
+        guard !localKey.isEmpty else { return }
+
+        // On non-event session-focus pulls, never clobber a scope already edited locally in this session
+        // or currently awaiting an outbound 80ms debounce flush.
+        if !isAuthoritativeRemoteEvent,
+           (locallyEditedComposerWireScopes.contains(wireKey) || composerDraftSyncTaskByWireKey[wireKey] != nil) {
+            return
+        }
+
+        let wasLocallyEditedBeforePull = locallyEditedComposerWireScopes.contains(wireKey)
+        let localTextBeforePull = composer.cachedDraftText(forKey: localKey)
+        let localRecordBeforePull = composer.cachedDraftRecord(forKey: localKey)
+        let richAttachmentsBeforePull = composerParity.richAttachmentsByDraftKey[localKey]
+        let legacyAttachmentsBeforePull = attachmentsByDraftKey[localKey]
+        let syncGenBeforePull = composerDraftSyncGenerationByWireKey[wireKey] ?? 0
+        let hadOutboundTaskBeforePull = composerDraftSyncTaskByWireKey[wireKey] != nil
+
         remoteDraftSequence &+= 1
         let seq = remoteDraftSequence
         remoteDraftScopeSeqByKey[wireKey] = seq
@@ -250,12 +315,39 @@ extension OrbitMacAppStore {
             return
         }
 
+        // Abort if the user edited `composer` while `core.syncedComposerDraft` was in flight, or if an
+        // outbound local debounce task is still pending.
+        let editedDuringPull = (!wasLocallyEditedBeforePull && locallyEditedComposerWireScopes.contains(wireKey))
+            || composer.cachedDraftText(forKey: localKey) != localTextBeforePull
+            || composer.cachedDraftRecord(forKey: localKey) != localRecordBeforePull
+            || composerParity.richAttachmentsByDraftKey[localKey] != richAttachmentsBeforePull
+            || attachmentsByDraftKey[localKey] != legacyAttachmentsBeforePull
+            || (composerDraftSyncGenerationByWireKey[wireKey] ?? 0) != syncGenBeforePull
+            || composerDraftSyncTaskByWireKey[wireKey] != nil
+            || hadOutboundTaskBeforePull
+        if editedDuringPull {
+            return
+        }
+
+        if !isAuthoritativeRemoteEvent && locallyEditedComposerWireScopes.contains(wireKey) {
+            return
+        }
+
         if let fetched {
             var known = remoteSyncedComposerScopesByHost[cleanHost] ?? Set<String>()
             known.insert(cleanScope)
             remoteSyncedComposerScopesByHost[cleanHost] = known
             applyRemoteSyncedComposerDraft(hostId: cleanHost, scopeKey: cleanScope, draft: fetched, core: core)
         } else {
+            let wasKnownRemote = (remoteSyncedComposerScopesByHost[cleanHost]?.contains(cleanScope) == true)
+                || composer.isDraftFromRemote(forKey: localKey)
+            if !isAuthoritativeRemoteEvent && !wasKnownRemote {
+                // Daemon's ephemeral draft table has no entry; preserve any local SQLite draft.
+                return
+            }
+            if locallyEditedComposerWireScopes.contains(wireKey) && !wasKnownRemote {
+                return
+            }
             remoteSyncedComposerScopesByHost[cleanHost]?.remove(cleanScope)
             applyRemoteSyncedComposerDraft(hostId: cleanHost, scopeKey: cleanScope, draft: nil, core: core)
         }
@@ -327,19 +419,37 @@ extension OrbitMacAppStore {
         guard !localKey.isEmpty else { return }
 
         let wireKey = "\(cleanHost)::\(cleanScope)"
-        locallyEditedComposerWireScopes.remove(wireKey)
+        unmarkComposerWireScopeLocallyEdited(wireKey)
 
         let prevApplying = isApplyingRemoteComposerDraft
         isApplyingRemoteComposerDraft = true
         defer { isApplyingRemoteComposerDraft = prevApplying }
 
         let nextText = draft?.text ?? ""
-        composer.applyRemoteDraft(
-            forKey: localKey,
-            text: nextText,
-            isFromRemote: draft != nil && !nextText.isEmpty,
-            core: core
-        )
+        let isRemoteClear = draft == nil || nextText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if isRemoteClear {
+            composerParity.draftEpochByKey[localKey] = (composerParity.draftEpochByKey[localKey] ?? 0) &+ 1
+            composerParity.dirtyRichAttachmentDraftKeys.remove(localKey)
+            if let removedRich = composerParity.richAttachmentsByDraftKey.removeValue(forKey: localKey) {
+                for item in removedRich {
+                    composerParity.failedUploadSourceURLById.removeValue(forKey: item.id)
+                }
+            }
+            attachmentsByDraftKey.removeValue(forKey: localKey)
+            composer.clearDraft(forKey: localKey, core: core)
+            if localKey == composer.activeDraftKey {
+                composerParity.activeSlashDirective = nil
+                composer.slashDirectiveRaw = nil
+                composer.inlineMentionsJson = "[]"
+            }
+        } else {
+            composer.applyRemoteDraft(
+                forKey: localKey,
+                text: nextText,
+                isFromRemote: true,
+                core: core
+            )
+        }
 
         if cleanScope == OrbitComposerDomainStore.newSessionWireScope,
            let cfg = draft?.config,

@@ -1598,12 +1598,14 @@ struct OrbitSettingsCloudSyncPage: View {
 
         HStack(spacing: OrbitSpacing.xs) {
             Button {
-                if let uri = store.exportCloudSyncDeviceLinkUri() {
-                    UIPasteboard.general.string = uri
-                    OrbitHaptics.trigger(.selection)
-                    store.showToast(OrbitL10n.tr("Device Link URI copied — keep secret"))
-                } else {
-                    store.showToast(OrbitL10n.tr("Unlock Cloud Sync first"), isWarning: true)
+                Task { @MainActor in
+                    if let uri = await store.exportCloudSyncDeviceLinkUri() {
+                        UIPasteboard.general.string = uri
+                        OrbitHaptics.trigger(.selection)
+                        store.showToast(OrbitL10n.tr("Device Link URI copied — keep secret"))
+                    } else {
+                        store.showToast(OrbitL10n.tr("Unlock Cloud Sync first"), isWarning: true)
+                    }
                 }
             } label: {
                 Text(OrbitL10n.tr("Copy Link URI"))
@@ -1759,33 +1761,44 @@ struct OrbitSettingsAgentsModelsPage: View {
         Scope(hostId: hostId, rootEpoch: rootEpoch, hostEpoch: store.hostSelectionEpoch)
     }
 
+    private var targetHostId: String {
+        let clean = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? (store.selectedHostId ?? "") : clean
+    }
+
     private var hostDetail: FfiHostDetail? {
-        guard !hostId.isEmpty else { return store.currentHostDetail }
-        return store.hostDetailsByHostId[hostId] ?? (hostId == store.selectedHostId ? store.currentHostDetail : nil)
+        let hid = targetHostId
+        guard !hid.isEmpty else { return store.currentHostDetail }
+        return store.hostDetailsByHostId[hid] ?? (hid == store.selectedHostId ? store.currentHostDetail : nil)
     }
 
     private var hostCard: FfiHostCard? {
-        store.hosts.first(where: { $0.hostId == hostId }) ?? store.activeHost
+        let hid = targetHostId
+        return store.hosts.first(where: { $0.hostId == hid }) ?? store.activeHost
     }
 
     var body: some View {
         let effectiveFallback = fallbackCatalogs.isEmpty ? (OrbitFallbackCatalogCache.cached ?? []) : fallbackCatalogs
+        let hostDefault = store.hostDefaultComposerSelection(
+            forHostId: targetHostId,
+            fallbackCatalogs: effectiveFallback
+        )
         let snapshot = CatalogSnapshot.build(
             hostDetail: hostDetail,
             hostCard: hostCard,
             fallbackCatalogs: effectiveFallback,
-            selectedProvider: store.selectedProvider,
-            selectedModel: store.selectedModel,
+            selectedProvider: hostDefault.provider,
+            selectedModel: hostDefault.modelId,
             showAllProviders: showAllProviders
         )
         let scope = currentScope
 
         List {
             // 1. Default Composer Provider / Model / Effort (ALL 3 interactive — H-56)
-            defaultsSection(snapshot)
+            defaultsSection(snapshot, hostDefault: hostDefault)
 
             // 2. Installed Providers Catalog (version + one-click update + model refresh)
-            providersCatalogSection(snapshot)
+            providersCatalogSection(snapshot, hostDefault: hostDefault)
 
             // 3. Recommended Sub-Agent Routing (one-click pull latest recommended config)
             taskRoutingSection
@@ -1866,8 +1879,11 @@ struct OrbitSettingsAgentsModelsPage: View {
         routingMutationTask = nil
     }
 
-    private func defaultsSection(_ snapshot: CatalogSnapshot) -> some View {
-        let effortLabel = store.selectedEffort.map { OrbitFormatters.compactEffortLabel($0) } ?? OrbitL10n.tr("Default")
+    private func defaultsSection(
+        _ snapshot: CatalogSnapshot,
+        hostDefault: (provider: FfiProviderKind, modelId: String?, effort: FfiReasoningEffort?)
+    ) -> some View {
+        let effortLabel = hostDefault.effort.map { OrbitFormatters.compactEffortLabel($0) } ?? OrbitL10n.tr("Default")
         return Section {
             // Row 1: Provider (native Menu)
             Menu {
@@ -1875,7 +1891,7 @@ struct OrbitSettingsAgentsModelsPage: View {
                     Button {
                         selectDefaultProvider(cat)
                     } label: {
-                        if cat.provider == store.selectedProvider {
+                        if cat.provider == hostDefault.provider {
                             Label(OrbitFormatters.providerLabel(cat.provider), systemImage: "checkmark")
                         } else {
                             Text(OrbitFormatters.providerLabel(cat.provider))
@@ -1888,9 +1904,9 @@ struct OrbitSettingsAgentsModelsPage: View {
                         .font(OrbitTypography.subhead(.regular))
                         .foregroundStyle(palette.fgPrimary)
                     Spacer(minLength: OrbitSpacing.sm)
-                    OrbitProviderIcon(provider: store.selectedProvider, size: 15)
+                    OrbitProviderIcon(provider: hostDefault.provider, size: 15)
                         .accessibilityHidden(true)
-                    Text(OrbitFormatters.providerLabel(store.selectedProvider))
+                    Text(OrbitFormatters.providerLabel(hostDefault.provider))
                         .font(OrbitTypography.code(.medium))
                         .foregroundStyle(palette.primary)
                         .lineLimit(1)
@@ -1914,9 +1930,9 @@ struct OrbitSettingsAgentsModelsPage: View {
                     ForEach(snapshot.activeModels, id: \.id) { spec in
                         let title = spec.label.isEmpty ? spec.id : spec.label
                         Button {
-                            selectDefaultModel(spec.id)
+                            selectDefaultModel(spec.id, currentDefault: hostDefault)
                         } label: {
-                            if store.selectedModel == spec.id {
+                            if hostDefault.modelId?.caseInsensitiveCompare(spec.id) == .orderedSame {
                                 Label(title, systemImage: "checkmark")
                             } else {
                                 Text(title)
@@ -1950,9 +1966,9 @@ struct OrbitSettingsAgentsModelsPage: View {
             Menu {
                 ForEach(snapshot.availableEfforts, id: \.self) { effort in
                     Button {
-                        selectDefaultEffort(effort)
+                        selectDefaultEffort(effort, currentDefault: hostDefault)
                     } label: {
-                        if store.selectedEffort == effort {
+                        if hostDefault.effort == effort {
                             Label(OrbitFormatters.compactEffortLabel(effort), systemImage: "checkmark")
                         } else {
                             Text(OrbitFormatters.compactEffortLabel(effort))
@@ -1984,7 +2000,10 @@ struct OrbitSettingsAgentsModelsPage: View {
         }
     }
 
-    private func providersCatalogSection(_ snapshot: CatalogSnapshot) -> some View {
+    private func providersCatalogSection(
+        _ snapshot: CatalogSnapshot,
+        hostDefault: (provider: FfiProviderKind, modelId: String?, effort: FfiReasoningEffort?)
+    ) -> some View {
         let harnessByProvider = Dictionary(
             uniqueKeysWithValues: cliHarnesses.compactMap { h -> (String, OrbitIosStore.OrbitCliHarnessStatus)? in
                 guard let prov = h.provider else { return nil }
@@ -2054,7 +2073,7 @@ struct OrbitSettingsAgentsModelsPage: View {
                 .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
             } else {
                 ForEach(snapshot.displayedCatalogs, id: \.provider) { cat in
-                    let selected = cat.provider == store.selectedProvider
+                    let selected = cat.provider == hostDefault.provider
                     let slug = OrbitIosStore.wireProviderSlug(cat.provider)
                     let harness = harnessByProvider[slug]
                     let modelText = cat.models.count == 1
@@ -2376,35 +2395,51 @@ struct OrbitSettingsAgentsModelsPage: View {
 
     private func selectDefaultProvider(_ catalog: FfiProviderModelCatalog) {
         OrbitHaptics.trigger(.selection)
-        let resolved = catalog.models.isEmpty ? store.catalog(for: catalog.provider) : catalog
+        let effectiveFallback = fallbackCatalogs.isEmpty ? (OrbitFallbackCatalogCache.cached ?? []) : fallbackCatalogs
+        let resolved: FfiProviderModelCatalog = {
+            if !catalog.models.isEmpty { return catalog }
+            if let live = hostDetail?.providerCatalogs.first(where: { $0.provider == catalog.provider && !$0.models.isEmpty }) {
+                return live
+            }
+            if let fb = effectiveFallback.first(where: { $0.provider == catalog.provider && !$0.models.isEmpty }) {
+                return fb
+            }
+            return store.catalog(for: catalog.provider)
+        }()
         let defaultModel = resolved.configuredDefaultModel
             ?? resolved.models.first(where: { $0.isDefault })?.id
             ?? resolved.models.first?.id
         let defaultEffort = resolved.configuredDefaultEffort
         store.setHostDefaultComposerSelection(
-            hostId: hostId,
+            hostId: targetHostId,
             provider: catalog.provider,
             modelId: defaultModel,
             effort: defaultEffort
         )
     }
 
-    private func selectDefaultModel(_ modelId: String) {
+    private func selectDefaultModel(
+        _ modelId: String,
+        currentDefault: (provider: FfiProviderKind, modelId: String?, effort: FfiReasoningEffort?)
+    ) {
         OrbitHaptics.trigger(.selection)
         store.setHostDefaultComposerSelection(
-            hostId: hostId,
-            provider: store.selectedProvider,
+            hostId: targetHostId,
+            provider: currentDefault.provider,
             modelId: modelId,
-            effort: store.selectedEffort
+            effort: currentDefault.effort
         )
     }
 
-    private func selectDefaultEffort(_ effort: FfiReasoningEffort) {
+    private func selectDefaultEffort(
+        _ effort: FfiReasoningEffort,
+        currentDefault: (provider: FfiProviderKind, modelId: String?, effort: FfiReasoningEffort?)
+    ) {
         OrbitHaptics.trigger(.selection)
         store.setHostDefaultComposerSelection(
-            hostId: hostId,
-            provider: store.selectedProvider,
-            modelId: store.selectedModel,
+            hostId: targetHostId,
+            provider: currentDefault.provider,
+            modelId: currentDefault.modelId,
             effort: effort
         )
     }

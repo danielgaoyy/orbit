@@ -263,11 +263,11 @@ public final class OrbitSidePanelScopeStore {
 
     /// Promotes a draft scope (`hostId::__draft__`) onto a newly created session (`hostId::toAgentId`)
     /// and retargets `activeScope` seamlessly if the user is currently viewing the draft scope.
-    public func promoteDraftScope(hostId: String, toAgentId: String) {
+    public func promoteDraftScope(hostId: String, toAgentId: String, newCwd: String? = nil) {
         let draftScope = draftScopeKey(hostId: hostId)
         let targetScope = OrbitSessionScopeKey(hostId: hostId, agentId: toAgentId)
         guard draftScope.isValid, targetScope.isValid, draftScope != targetScope else { return }
-        model.promoteDraftScope(hostId: hostId, toAgentId: toAgentId, nowMs: clockMs())
+        model.promoteDraftScope(hostId: hostId, toAgentId: toAgentId, nowMs: clockMs(), newCwd: newCwd)
         if activeScope == draftScope {
             activeScope = targetScope
             scopeSwitchNonce &+= 1

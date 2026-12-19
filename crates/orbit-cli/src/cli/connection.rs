@@ -3,7 +3,7 @@
 //! identity inspection, and shared session-mode authority resolution.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -449,7 +449,8 @@ pub struct CliCallerContext {
     pub recovered_from_ancestor: bool,
 }
 
-fn normalized_home_key(path: &Path) -> PathBuf {
+#[cfg(any(target_os = "linux", test))]
+fn normalized_home_key(path: &Path) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 

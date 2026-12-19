@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.1] - 2026-12-19
+
+### Fixed
+- **Session Sovereignty Hardening for Detached & Headless CLI Spawns (`orbit-daemon`, `orbit-cli`, `orbit-client-core`, `apps/desktop`)**: prevented detached runners (`systemd-run --user`, `nohup`, `cron`) and child processes stripping `$ORBIT_AGENT_ID` from leaking sidebar-visible `SessionTier::Conversation` threads and leaf project directories ([#339](https://github.com/danielgaoyy/orbit/pull/339)):
+  - **CLI Caller Lineage & Headless Automation Default**: added home/server-scoped Linux `/proc/<ppid>/environ` ancestor recovery (`resolve_cli_caller_context`) across `orbit run`, `send`, `fork`, `agent fork`, `schedule`, `heartbeat`, `profile`, and `mcp`; added `--parent <agent_id>` and `--conversation` flags to `orbit run`/`fork`; defaulted non-interactive headless `orbit run` without `$ORBIT_AGENT_ID`/`--parent`/`--conversation` to hidden `background = true` (`SessionTier::Automation`) and headless `orbit fork` to bind under `source_agent_id`; blocked `--conversation`, `--auto-approve`, and mismatched `--parent` spoofing for active non-router agents.
+  - **Server-Side Wire Enforcement & Sidebar Filtering**: sanitized untrusted `orbit.role`, `orbit.session_tier`, and `orbit.routed_by_*` labels on wire `CreateAgent`; shared server-side `max_subagent_depth` and parent `SessionMode` authority ceiling checks onto wire `CreateAgent`/`ForkAgent`; prevented background/automation runs from stamping `last_human_prompt_at`; excluded `SessionTier::Automation` uniformly across Rust `sidebar.rs` and Desktop `sidebar-model.ts`.
+  - **MCP-First Orchestration Guidance**: updated bundled `orbit` skill (`SKILL.md`), MCP `initialize.instructions`, and `<orbit_mcp_orchestration>` to require Orbit MCP `create_agent` inside active sessions and `--parent "$ORBIT_AGENT_ID"` when detached scripts must invoke `orbit run`.
+
+---
+
 ## [0.16.0] - 2026-12-19
 
 ### Added

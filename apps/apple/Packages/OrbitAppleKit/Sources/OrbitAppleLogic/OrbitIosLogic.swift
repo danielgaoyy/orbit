@@ -5569,9 +5569,9 @@ public enum OrbitStageParityLogic {
             || lower.hasSuffix("_orbit_agent")
             || lower.hasSuffix("/orbit_agent")
 
+        guard isWaitTool || isOrbitAgent else { return nil }
         let args = parseJsonObject(argumentsJson)
         if !isWaitTool {
-            guard isOrbitAgent else { return nil }
             let action = (args?["action"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased() ?? ""

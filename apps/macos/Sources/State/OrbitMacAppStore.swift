@@ -161,6 +161,8 @@ public final class OrbitMacAppStore {
     @ObservationIgnored
     private var invalidationDrainToken: UInt64 = 0
     @ObservationIgnored
+    private var timelineDrainToken: UInt64 = 0
+    @ObservationIgnored
     private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     public var draftProvider: FfiProviderKind = .claudeCode
@@ -199,6 +201,12 @@ public final class OrbitMacAppStore {
     private var pendingInvalidationBatch = OrbitCoreInvalidationBatch()
     @ObservationIgnored
     private var invalidationDrainTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var pendingTimelineInvalidations: [OrbitCoreInvalidationBatch.TimelineKey: UInt64] = [:]
+    @ObservationIgnored
+    private var timelineDrainTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var lastObservedActiveStagePermissionCount: Int = 0
     @ObservationIgnored
     private var selectSessionTask: Task<Void, Never>?
     @ObservationIgnored
@@ -243,6 +251,38 @@ public final class OrbitMacAppStore {
     public var activeScope: OrbitSessionScopeKey? {
         guard workspacePanel == .conversation, !isDraftNewSession else { return nil }
         return fleet.activeScope
+    }
+
+    /// Effective scope for the Right Inspector (`docs/design/side-panel.md` §2):
+    /// returns the active conversation scope, OR `draft::hostId` while composing a new draft session
+    /// so Launchpad, Files, Terminal, Review, and Browser work seamlessly before the first prompt.
+    public var activeInspectorScope: OrbitSessionScopeKey? {
+        if let scope = activeScope {
+            return scope
+        }
+        guard workspacePanel == .conversation, isDraftNewSession else { return nil }
+        guard let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId, !hostId.isEmpty else {
+            return nil
+        }
+        return sidePanel.draftScopeKey(hostId: hostId)
+    }
+
+    /// Lightweight O(1) active-stage scalar sync used on the 32ms streaming timeline fast path
+    /// (zero fleet-wide host/agent iterations, zero dictionary allocations).
+    private func syncActiveStageScalarsOnly() {
+        let nextBusy = isActiveAgentBusy
+        if activeAgentBusy != nextBusy {
+            activeAgentBusy = nextBusy
+        }
+        let nextAwaiting = isActiveAgentAwaitingDecision
+        if composer.isAwaitingDecision != nextAwaiting {
+            composer.isAwaitingDecision = nextAwaiting
+        }
+        let permCount = activeStageStore?.pendingPermissions.count ?? 0
+        if permCount > lastObservedActiveStagePermissionCount {
+            dispatchNewApprovalNotificationsIfNeeded()
+        }
+        lastObservedActiveStagePermissionCount = permCount
     }
 
     /// Synchronizes narrow derived scalar observables (`activeStageStore`, `activeRepoIsGit`,
@@ -863,6 +903,11 @@ public final class OrbitMacAppStore {
         invalidationDrainTask?.cancel()
         invalidationDrainTask = nil
         pendingInvalidationBatch = OrbitCoreInvalidationBatch()
+        timelineDrainToken &+= 1
+        timelineDrainTask?.cancel()
+        timelineDrainTask = nil
+        pendingTimelineInvalidations.removeAll()
+        lastObservedActiveStagePermissionCount = 0
         selectSessionTask?.cancel()
         selectSessionTask = nil
         sidebarSearchTask?.cancel()
@@ -1167,12 +1212,16 @@ public final class OrbitMacAppStore {
         fleet.selectSession(hostId: hostId, agentId: agentId, cwd: nextKnownCwd)
         if let prevScope, prevScope != nextScope {
             stagePool.unpin(prevScope)
+            if !stagePool.isPinned(prevScope) {
+                stagePool.existingStoreUntracked(for: prevScope)?.invalidateScopeGeneration()
+            }
         }
         let stageStore = stagePool.store(for: nextScope)
         stagePool.pin(nextScope)
         if activeStageStore !== stageStore {
             activeStageStore = stageStore
         }
+        lastObservedActiveStagePermissionCount = stageStore.pendingPermissions.count
         sidePanel.setActiveScope(hostId: hostId, agentId: agentId)
         revealSessionInSidebar(hostId: hostId, agentId: agentId)
 
@@ -1207,25 +1256,34 @@ public final class OrbitMacAppStore {
         let shouldConnectHost = fleet.hosts.first(where: { $0.hostId == hostId })?.connectionState == .disconnected
         selectSessionTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // Switch composer scope FIRST so `activeDraftKey` and draft text match the selected
-            // session immediately before any network/timeline awaits.
-            await self.composer.switchScope(to: targetDraftKey, core: core)
-            guard !Task.isCancelled, self.activeScope == nextScope else { return }
-            self.hydrateComposerScopeStateAfterSwitch(forDraftKey: targetDraftKey)
-
-            // Prioritize opening/subscribing the agent timeline so local SQLite prehydrates
-            // and the daemon immediately streams catchup turns + live deltas for the Stage.
-            guard await OrbitCoreExecutor.shared.runCancellable(lane: .userInteractive, {
-                if shouldConnectHost {
-                    core.connectHost(hostId: hostId)
+            // Run composer scope switch and `.userInteractive` timeline hydration concurrently so
+            // slow `.utility` RPCs never head-of-line block Stage conversation switching.
+            var timelineReady = false
+            await withTaskGroup(of: Bool.self) { group in
+                group.addTask { @MainActor in
+                    await self.composer.switchScope(to: targetDraftKey, core: core)
+                    guard !Task.isCancelled, self.activeScope == nextScope else { return false }
+                    self.hydrateComposerScopeStateAfterSwitch(forDraftKey: targetDraftKey)
+                    return false
                 }
-                core.openAgentTimeline(hostId: hostId, agentId: agentId)
-                return true
-            }) != nil else { return }
-            guard !Task.isCancelled, self.activeScope == nextScope else { return }
-            let targetStageStore = self.stagePool.store(for: nextScope)
-            await targetStageStore.refreshDelta(core: core)
-            guard !Task.isCancelled, self.activeScope == nextScope else { return }
+                group.addTask { @MainActor in
+                    guard await OrbitCoreExecutor.shared.runCancellable(lane: .userInteractive, {
+                        if shouldConnectHost {
+                            core.connectHost(hostId: hostId)
+                        }
+                        core.openAgentTimeline(hostId: hostId, agentId: agentId)
+                        return true
+                    }) != nil else { return false }
+                    guard !Task.isCancelled, self.activeScope == nextScope else { return false }
+                    let targetStageStore = self.stagePool.store(for: nextScope)
+                    await targetStageStore.refreshDelta(core: core)
+                    return !Task.isCancelled && self.activeScope == nextScope
+                }
+                for await result in group {
+                    if result { timelineReady = true }
+                }
+            }
+            guard timelineReady, !Task.isCancelled, self.activeScope == nextScope else { return }
             self.syncDerivedActiveState()
 
             // Run secondary metadata pulls concurrently off `.userInteractive`.
@@ -1359,7 +1417,12 @@ public final class OrbitMacAppStore {
         }
         fleet.selectSession(hostId: resolvedHost, agentId: nil, cwd: draftCwd)
         activeStageStore = nil
-        sidePanel.setActiveScope(hostId: nil, agentId: nil)
+        if let resolvedHost, !resolvedHost.isEmpty {
+            let draftScope = sidePanel.draftScopeKey(hostId: resolvedHost)
+            sidePanel.setActiveScope(hostId: draftScope.hostId, agentId: draftScope.agentId)
+        } else {
+            sidePanel.setActiveScope(hostId: nil, agentId: nil)
+        }
         syncLegacySideQuestionMirrorForActiveScope()
         syncDerivedActiveState()
 
@@ -1670,6 +1733,7 @@ public final class OrbitMacAppStore {
             composer.clearDraft(forKey: draftKey, core: core)
             publishLiveComposerDraft(forDraftKey: draftKey, text: "", immediate: true)
             attachmentsByDraftKey.removeValue(forKey: draftKey)
+            promoteDraftSidePanelScope(hostId: hostId, toAgentId: createdAgentId)
             if composer.activeDraftKey == draftKey {
                 selectSession(hostId: hostId, agentId: createdAgentId)
             }
@@ -1958,8 +2022,10 @@ public final class OrbitMacAppStore {
         title: String? = nil,
         targetId: String? = nil
     ) {
-        guard let scope = activeScope else { return }
+        guard let scope = activeInspectorScope else { return }
+        let isLaunchpadVisible = workbench.isLaunchpadActiveByScopeKey[scope.storageKey] ?? false
         if sidePanel.isOpen,
+           !isLaunchpadVisible,
            let active = sidePanel.activeTab,
            active.kind == kind,
            targetId == nil || active.targetId == targetId {
@@ -1967,6 +2033,87 @@ public final class OrbitMacAppStore {
             return
         }
         openInspectorTab(kind, title: title, targetId: targetId)
+    }
+
+    public func openNewSideTabLaunchpad() {
+        guard let scope = activeInspectorScope else { return }
+        if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+        workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = true
+        sidePanel.setOpen(true, in: scope)
+    }
+
+    public func isSidePanelTabTargetAlive(_ tab: OrbitSidePanelTab) -> Bool {
+        let hostId = tab.hostId ?? activeInspectorScope?.hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId ?? ""
+        switch tab.kind {
+        case .subagent, .peerSplit:
+            if let rawTarget = tab.targetId, !rawTarget.isEmpty {
+                let parts = rawTarget.split(separator: "::", maxSplits: 1).map(String.init)
+                let targetHost = parts.count == 2 ? parts[0] : hostId
+                let targetAgent = parts.count == 2 ? parts[1] : rawTarget
+                if let agents = fleet.hostDetailsById[targetHost]?.agents {
+                    if let agent = agents.first(where: { $0.agentId == targetAgent }) {
+                        return agent.archivedAtRfc3339 == nil
+                    }
+                    // Allow provider-native subagents if providerSubagentId is present
+                    if tab.providerSubagentId != nil {
+                        return true
+                    }
+                    return false
+                }
+            }
+            return true
+        case .artifacts:
+            if let artifactId = tab.targetId, !artifactId.isEmpty,
+               let hostDetail = fleet.hostDetailsById[hostId],
+               !hostDetail.artifacts.isEmpty {
+                return hostDetail.artifacts.contains(where: { $0.artifactId == artifactId })
+            }
+            return true
+        default:
+            return true
+        }
+    }
+
+    @discardableResult
+    public func reopenLastClosedSideTab() -> OrbitSidePanelTab? {
+        guard let scope = activeInspectorScope else { return nil }
+        guard let restored = sidePanel.reopenLastClosedTab(
+            in: scope,
+            isTargetAlive: { [weak self] tab in
+                self?.isSidePanelTabTargetAlive(tab) ?? true
+            }
+        ) else {
+            return nil
+        }
+        workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = false
+        Task { @MainActor [weak self] in
+            await self?.refreshActiveInspectorContent(targetKind: restored.kind)
+        }
+        return restored
+    }
+
+    public func promoteDraftSidePanelScope(hostId: String, toAgentId: String) {
+        let draftScope = sidePanel.draftScopeKey(hostId: hostId)
+        let targetScope = OrbitSessionScopeKey(hostId: hostId, agentId: toAgentId)
+        if let wasLaunchpad = workbench.isLaunchpadActiveByScopeKey.removeValue(forKey: draftScope.storageKey) {
+            workbench.isLaunchpadActiveByScopeKey[targetScope.storageKey] = wasLaunchpad
+        }
+        if let comments = workbench.reviewCommentsByScopeKey.removeValue(forKey: draftScope.storageKey) {
+            workbench.reviewCommentsByScopeKey[targetScope.storageKey] = comments
+        }
+        if let viewed = workbench.viewedDiffPathsByScopeKey.removeValue(forKey: draftScope.storageKey) {
+            workbench.viewedDiffPathsByScopeKey[targetScope.storageKey] = viewed
+        }
+        if let reviewState = workbench.reviewViewStateByScopeKey.removeValue(forKey: draftScope.storageKey) {
+            workbench.storeReviewViewState(reviewState, forScopeKey: targetScope.storageKey)
+        }
+        sidePanel.promoteDraftScope(hostId: hostId, toAgentId: toAgentId)
+    }
+
+    public func cleanupInspectorResources(for scope: OrbitSessionScopeKey) {
+        sidePanel.dropScope(scope)
+        workbench.cleanupScopeState(scopeKey: scope.storageKey)
+        OrbitMacBrowserSurfaceRegistry.shared.evictScope(prefix: "\(scope.storageKey)::browser::")
     }
 
     public func openOverviewLink(_ item: OrbitOverviewLinkItem) {
@@ -2013,7 +2160,9 @@ public final class OrbitMacAppStore {
             }
         }
         for agentId in agentIds {
-            stagePool.evict(OrbitSessionScopeKey(hostId: hostId, agentId: agentId))
+            let childScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+            stagePool.evict(childScope)
+            cleanupInspectorResources(for: childScope)
         }
         await fleet.refreshHostDetail(hostId: hostId, core: core)
         await fleet.refreshSidebar(core: core)
@@ -2025,14 +2174,52 @@ public final class OrbitMacAppStore {
         }
     }
 
-    public func openInspectorTab(_ kind: OrbitSidePanelTabKind, title: String? = nil, targetId: String? = nil) {
-        guard let scope = activeScope else { return }
-        if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+    public func openInspectorTab(
+        _ kind: OrbitSidePanelTabKind,
+        title: String? = nil,
+        targetId: String? = nil,
+        source: OrbitSidePanelOpenSource = .user,
+        focusLine: Int? = nil,
+        focusEndLine: Int? = nil,
+        focusColumn: Int? = nil,
+        providerSubagentId: String? = nil,
+        parentAgentId: String? = nil,
+        threadKey: String? = nil
+    ) {
+        guard let scope = activeInspectorScope else { return }
+        if source == .user {
+            if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
+            workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = false
+        }
         let resolvedTitle = title ?? Self.defaultTitle(for: kind)
-        let tabId = targetId.map { "\(kind.rawValue):\($0)" } ?? kind.rawValue
+        let tabId: String = {
+            if kind == .sideQuestion, let threadKey, !threadKey.isEmpty, threadKey != "default" {
+                return "\(kind.rawValue):\(threadKey)"
+            }
+            return targetId.map { "\(kind.rawValue):\($0)" } ?? kind.rawValue
+        }()
+        let existingNonce = sidePanel.state(for: scope).tabs.first(where: { $0.id == tabId })?.focusNonce ?? 0
+        let nextNonce: UInt64 = (focusLine != nil || focusEndLine != nil || focusColumn != nil)
+            ? (existingNonce &+ 1)
+            : existingNonce
         sidePanel.openTab(
-            OrbitSidePanelTab(id: tabId, kind: kind, title: resolvedTitle, targetId: targetId),
-            in: scope
+            OrbitSidePanelTab(
+                id: tabId,
+                kind: kind,
+                title: resolvedTitle,
+                targetId: targetId,
+                focusLine: focusLine,
+                focusEndLine: focusEndLine,
+                focusColumn: focusColumn,
+                focusNonce: nextNonce,
+                providerSubagentId: providerSubagentId,
+                parentAgentId: parentAgentId,
+                threadKey: threadKey,
+                hostId: scope.hostId,
+                cwd: activeCwd
+            ),
+            in: scope,
+            source: source
         )
         Task { @MainActor [weak self] in
             await self?.refreshActiveInspectorContent(targetKind: kind)
@@ -2440,37 +2627,77 @@ public final class OrbitMacAppStore {
         }
     }
 
-    // MARK: - Serialized Coalescing Event Drain (Zero 32ms Task Storm!)
+    // MARK: - Decoupled Coalescing Event Drains (Dedicated `.userInteractive` Streaming Lane + Metadata Lane)
 
     private func enqueueInvalidationBatch(_ batch: OrbitCoreInvalidationBatch) {
         guard session != nil else { return }
+
+        // 1. Route timeline deltas to an isolated fast-path drain loop so slow `.utility` RPCs
+        //    (git status, draft sync, account slots, remote file reads) can NEVER head-of-line
+        //    block 30Hz Stage streaming.
+        if !batch.timelines.isEmpty {
+            for (k, v) in batch.timelines {
+                pendingTimelineInvalidations[k] = max(pendingTimelineInvalidations[k] ?? 0, v)
+            }
+            if timelineDrainTask == nil {
+                timelineDrainToken &+= 1
+                let token = timelineDrainToken
+                timelineDrainTask = Task { @MainActor [weak self] in
+                    await self?.drainPendingTimelineInvalidationsLoop(token: token)
+                }
+            }
+        }
+
+        // 2. Route Fleet / Host / UI Prefs / Git / Terminal / Draft invalidations to metadata drain.
+        var hasMetadataWork = false
         if let fleetRev = batch.fleetRevision {
             pendingInvalidationBatch.fleetRevision = max(pendingInvalidationBatch.fleetRevision ?? 0, fleetRev)
+            hasMetadataWork = true
         }
         if let prefsRev = batch.uiPreferencesRevision {
             pendingInvalidationBatch.uiPreferencesRevision = max(pendingInvalidationBatch.uiPreferencesRevision ?? 0, prefsRev)
+            hasMetadataWork = true
         }
         for (k, v) in batch.hosts {
             pendingInvalidationBatch.hosts[k] = max(pendingInvalidationBatch.hosts[k] ?? 0, v)
-        }
-        for (k, v) in batch.timelines {
-            pendingInvalidationBatch.timelines[k] = max(pendingInvalidationBatch.timelines[k] ?? 0, v)
+            hasMetadataWork = true
         }
         for (k, v) in batch.gitWorkspaces {
             pendingInvalidationBatch.gitWorkspaces[k] = max(pendingInvalidationBatch.gitWorkspaces[k] ?? 0, v)
+            hasMetadataWork = true
         }
         for (k, v) in batch.terminals {
             pendingInvalidationBatch.terminals[k] = max(pendingInvalidationBatch.terminals[k] ?? 0, v)
+            hasMetadataWork = true
         }
         for (k, v) in batch.composerDrafts {
             pendingInvalidationBatch.composerDrafts[k] = max(pendingInvalidationBatch.composerDrafts[k] ?? 0, v)
+            hasMetadataWork = true
         }
 
-        guard invalidationDrainTask == nil else { return }
+        guard hasMetadataWork, invalidationDrainTask == nil else { return }
         invalidationDrainToken &+= 1
         let token = invalidationDrainToken
         invalidationDrainTask = Task { @MainActor [weak self] in
             await self?.drainPendingInvalidationsLoop(token: token)
+        }
+    }
+
+    private func drainPendingTimelineInvalidationsLoop(token: UInt64) async {
+        defer {
+            if timelineDrainToken == token {
+                timelineDrainTask = nil
+            }
+        }
+        while !Task.isCancelled, let core = session?.core, !pendingTimelineInvalidations.isEmpty {
+            let timelines = pendingTimelineInvalidations
+            pendingTimelineInvalidations.removeAll(keepingCapacity: true)
+
+            var timelineBatch = OrbitCoreInvalidationBatch()
+            timelineBatch.timelines = timelines
+            await stagePool.applyInvalidation(timelineBatch, core: core, primaryScope: activeScope)
+            guard !Task.isCancelled, session != nil else { return }
+            syncActiveStageScalarsOnly()
         }
     }
 
@@ -2484,16 +2711,9 @@ public final class OrbitMacAppStore {
             let batch = pendingInvalidationBatch
             pendingInvalidationBatch = OrbitCoreInvalidationBatch()
 
-            let currentScope = activeScope
             let fleetTouched = batch.fleetRevision != nil || !batch.hosts.isEmpty
 
-            // 1. Prioritize pinned visible Stages FIRST (zero waterfall behind fleet/sidebar pulls!).
-            if !batch.timelines.isEmpty {
-                await stagePool.applyInvalidation(batch, core: core, primaryScope: currentScope)
-                guard !Task.isCancelled, session != nil else { return }
-            }
-
-            // 2. Hydrate UI preferences BEFORE `fleet.applyInvalidation` so `fleet.refreshSidebar`
+            // 1. Hydrate UI preferences BEFORE `fleet.applyInvalidation` so `fleet.refreshSidebar`
             //    always snapshots the newly synced `sort` / `filter` instead of stale values.
             var sidebarQueryParamsChanged = false
             if batch.uiPreferencesRevision != nil {
@@ -2501,7 +2721,7 @@ public final class OrbitMacAppStore {
                 guard !Task.isCancelled, session != nil else { return }
             }
 
-            // 3. Run fleet overview/sidebar/hostDetail refreshes concurrently with draft sync.
+            // 2. Run fleet overview/sidebar/hostDetail refreshes concurrently with draft sync.
             await withTaskGroup(of: Void.self) { group in
                 if fleetTouched {
                     group.addTask { @MainActor in
@@ -2549,13 +2769,13 @@ public final class OrbitMacAppStore {
             }
 
             // When `HostChanged` arrives for the active host, only refresh the active stage store
-            // if the embedded `agentCard` actually differs (never trigger no-op stage pulls!).
+            // if structural agent fields actually changed (ignore pure per-token `latestSeq` echoes).
             if let scope = activeScope,
                batch.hosts[scope.hostId] != nil,
-               batch.timelines[OrbitCoreInvalidationBatch.TimelineKey(hostId: scope.hostId, agentId: scope.agentId)] == nil,
-               let activeStage = stagePool.existingStore(for: scope) {
+               pendingTimelineInvalidations[OrbitCoreInvalidationBatch.TimelineKey(hostId: scope.hostId, agentId: scope.agentId)] == nil,
+               let activeStage = stagePool.existingStoreUntracked(for: scope) {
                 let latestHostAgent = fleet.hostDetailsById[scope.hostId]?.agents.first(where: { $0.agentId == scope.agentId })
-                if let latestHostAgent, latestHostAgent != activeStage.agentCard {
+                if let latestHostAgent, !OrbitStageStore.agentCardEqualsStructurally(latestHostAgent, activeStage.agentCard) {
                     await activeStage.refreshDelta(core: core)
                     guard !Task.isCancelled, session != nil else { return }
                 }
@@ -2563,13 +2783,11 @@ public final class OrbitMacAppStore {
 
             syncDerivedActiveState()
 
-            // Gate approval notifications strictly to batches that can introduce new approvals,
-            // and scan turn-complete / error / goal transitions on fleet/timeline updates.
-            if (fleetTouched || !batch.timelines.isEmpty)
-                && (fleet.totalPendingApprovals > 0 || activeStageStore?.pendingPermissions.isEmpty == false) {
+            // Gate approval & non-approval notification scans strictly to fleet/host metadata batches.
+            if fleetTouched && (fleet.totalPendingApprovals > 0 || activeStageStore?.pendingPermissions.isEmpty == false) {
                 dispatchNewApprovalNotificationsIfNeeded()
             }
-            if fleetTouched || !batch.timelines.isEmpty {
+            if fleetTouched {
                 scanNonApprovalNotificationTransitions()
             }
 
@@ -2709,7 +2927,7 @@ public final class OrbitMacAppStore {
         case .terminal: return OrbitL10n.tr("Terminal")
         case .subagent: return OrbitL10n.tr("Subagent")
         case .peerSplit: return OrbitL10n.tr("Peer")
-        case .sideQuestion: return OrbitL10n.tr("Side Q&A")
+        case .sideQuestion: return OrbitL10n.tr("Side Question")
         case .board: return OrbitL10n.tr("Board")
         case .scripts: return OrbitL10n.tr("Scripts")
         case .artifacts: return OrbitL10n.tr("Artifacts")

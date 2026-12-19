@@ -49,18 +49,62 @@ pub(super) fn contains_ascii_case_insensitive_str(haystack: &str, needle: &str) 
         .any(|w| w.eq_ignore_ascii_case(nb))
 }
 
+pub(super) fn text_contains_localhost_preview_hint(text: &str) -> bool {
+    (contains_ascii_case_insensitive_str(text, "http://")
+        || contains_ascii_case_insensitive_str(text, "https://"))
+        && (contains_ascii_case_insensitive_str(text, "localhost")
+            || contains_ascii_case_insensitive_str(text, "127.0.0.1")
+            || contains_ascii_case_insensitive_str(text, "0.0.0.0")
+            || contains_ascii_case_insensitive_str(text, "[::1]"))
+}
+
 pub(super) fn payload_affects_auxiliary_state(payload: &TimelinePayload) -> bool {
     match payload {
         TimelinePayload::AssistantThinking { .. } => false,
-        TimelinePayload::AssistantMessage { text, .. } => {
-            (contains_ascii_case_insensitive_str(text, "http://")
-                || contains_ascii_case_insensitive_str(text, "https://"))
-                && (contains_ascii_case_insensitive_str(text, "localhost")
-                    || contains_ascii_case_insensitive_str(text, "127.0.0.1")
-                    || contains_ascii_case_insensitive_str(text, "0.0.0.0")
-                    || contains_ascii_case_insensitive_str(text, "[::1]"))
+        TimelinePayload::AssistantMessage {
+            text, streaming, ..
+        } => {
+            if !*streaming {
+                // Settled assistant messages may contain PRs, external links, or localhost URLs.
+                contains_ascii_case_insensitive_str(text, "http://")
+                    || contains_ascii_case_insensitive_str(text, "https://")
+            } else {
+                text_contains_localhost_preview_hint(text)
+            }
         }
         _ => true,
+    }
+}
+
+/// Delta-aware variant used during live streaming coalescing so an earlier `http://localhost:...`
+/// mention in a long streaming reply does NOT trigger full-fleet `aux_dirty` rebuilds on every
+/// subsequent 32ms token chunk.
+pub(super) fn payload_delta_affects_auxiliary_state(
+    prev_streaming_text_len: Option<usize>,
+    payload: &TimelinePayload,
+) -> bool {
+    match payload {
+        TimelinePayload::AssistantMessage {
+            text,
+            streaming: true,
+            ..
+        } => {
+            let Some(prev_len) = prev_streaming_text_len else {
+                return text_contains_localhost_preview_hint(text);
+            };
+            if text.len() <= prev_len {
+                // Replacement or shrink: fall back to full check.
+                return text_contains_localhost_preview_hint(text);
+            }
+            // Scan only the newly appended tail plus a 64-byte overlap window so a URL split
+            // across adjacent streaming chunks is still caught immediately.
+            let mut start = prev_len.saturating_sub(64);
+            while start > 0 && !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            text_contains_localhost_preview_hint(&text[start..])
+        }
+        _ => payload_affects_auxiliary_state(payload),
     }
 }
 
@@ -904,5 +948,199 @@ impl OrbitAppCore {
             Some((latest_card, stage)) => reader(latest_card.as_ref(), Some(stage.as_ref())),
             None => reader(None, None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbit_protocol::{
+        AccountFailoverPolicy, AccountIsolationKind, AccountSlotAuthState, ProviderAccountSlot,
+    };
+
+    fn make_event(seq: u64, item_id: &str, text: &str, streaming: bool) -> TimelineEvent {
+        TimelineEvent {
+            seq,
+            epoch: 0,
+            agent_id: "ag_test".to_string(),
+            turn_id: None,
+            timestamp: chrono::Utc::now(),
+            payload: TimelinePayload::AssistantMessage {
+                item_id: item_id.to_string(),
+                text: text.to_string(),
+                streaming,
+            },
+        }
+    }
+
+    #[test]
+    fn payload_delta_aux_avoids_localhost_storm_while_catching_split_urls() {
+        // 1. Chunk introducing http://localhost:3000 MUST mark aux dirty.
+        let text_with_url = "Server running at http://localhost:3000 now.\n";
+        let payload_intro = TimelinePayload::AssistantMessage {
+            item_id: "m1".to_string(),
+            text: text_with_url.to_string(),
+            streaming: true,
+        };
+        assert!(payload_delta_affects_auxiliary_state(None, &payload_intro));
+
+        // 2. Subsequent long prose tokens past the 64-byte overlap window MUST NOT mark aux dirty.
+        let mut extended = text_with_url.to_string();
+        extended.push_str(&"a".repeat(128));
+        let prev_len = extended.len();
+        extended.push_str(" more regular prose tokens streaming");
+        let payload_prose = TimelinePayload::AssistantMessage {
+            item_id: "m1".to_string(),
+            text: extended,
+            streaming: true,
+        };
+        assert!(!payload_delta_affects_auxiliary_state(
+            Some(prev_len),
+            &payload_prose
+        ));
+
+        // 3. A URL split across adjacent chunks (`http://local` + `host:5173`) MUST be caught.
+        let first_half = format!("{}Check http://local", "x".repeat(96));
+        let split_prev_len = first_half.len();
+        let second_half = format!("{first_half}host:5173 for preview");
+        let payload_split = TimelinePayload::AssistantMessage {
+            item_id: "m1".to_string(),
+            text: second_half,
+            streaming: true,
+        };
+        assert!(payload_delta_affects_auxiliary_state(
+            Some(split_prev_len),
+            &payload_split
+        ));
+
+        // 4. Settled (`streaming: false`) assistant reply with external URL MUST still mark aux dirty once.
+        let payload_settled = TimelinePayload::AssistantMessage {
+            item_id: "m1".to_string(),
+            text: "See https://example.com/pr/42 for details.".to_string(),
+            streaming: false,
+        };
+        assert!(payload_delta_affects_auxiliary_state(
+            Some(10),
+            &payload_settled
+        ));
+    }
+
+    #[test]
+    fn cached_timeline_min_seq_stays_exact_across_push_coalesce_prepend_and_remove() {
+        let mut tl = CachedTimeline::default();
+        assert_eq!(tl.min_seq, 0);
+        assert_eq!(tl.max_seq, 0);
+
+        tl.push(make_event(10, "msg_a", "first", false));
+        tl.push(make_event(12, "msg_b", "second", true));
+        assert_eq!(tl.min_seq, 10);
+        assert_eq!(tl.max_seq, 12);
+
+        // Tail coalesce on matching item_id keeps min_seq O(1) at 10 while advancing max_seq to 13.
+        tl.coalesce(make_event(13, "msg_b", "second updated", true));
+        assert_eq!(tl.min_seq, 10);
+        assert_eq!(tl.max_seq, 13);
+
+        // Prepend older events lowers min_seq immediately.
+        tl.prepend_older(vec![
+            make_event(4, "msg_old_a", "older-a", false),
+            make_event(7, "msg_old_b", "older-b", false),
+        ]);
+        assert_eq!(tl.min_seq, 4);
+        assert_eq!(tl.max_seq, 13);
+
+        // Removing slot 0 recomputes min_seq to 7 while preserving max_seq = 13.
+        tl.remove(0);
+        assert_eq!(tl.min_seq, 7);
+        assert_eq!(tl.max_seq, 13);
+
+        // Removing the tail slot recomputes max_seq to 10 while preserving min_seq = 7.
+        let last_idx = tl.len() - 1;
+        tl.remove(last_idx);
+        assert_eq!(tl.min_seq, 7);
+        assert_eq!(tl.max_seq, 10);
+
+        // Removing remaining slots resets both min_seq and max_seq to 0.
+        while !tl.is_empty() {
+            tl.remove(0);
+        }
+        assert_eq!(tl.min_seq, 0);
+        assert_eq!(tl.max_seq, 0);
+    }
+
+    #[test]
+    fn account_slots_snapshot_noop_does_not_bump_core_revision() {
+        let core = OrbitAppCore::open_in_memory().expect("in-memory core");
+        let host_id = "host_slot_noop";
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            guard.insert(
+                host_id.to_string(),
+                HostMemoryState::new(SavedHostProfile {
+                    host_id: host_id.into(),
+                    hostname: host_id.into(),
+                    custom_name: None,
+                    ssh_alias: None,
+                    route_mode: HostRouteMode::Auto,
+                    remote_daemon_port: 7474,
+                    custom_direct_endpoint: None,
+                    daemon_pubkey_b64: "pk".into(),
+                    direct_endpoints: vec![],
+                    relay_url: None,
+                    pairing_secret: String::new(),
+                    pairing_secret_updated_at_ms: 0,
+                    mesh_participate: true,
+                    state: HostConnectionState::OnlineDirect,
+                }),
+            );
+        }
+
+        let created_at = Utc::now();
+        let make_msg = |slot_count: usize| WireMessage::AccountSlotsSnapshot {
+            request_id: None,
+            slots: (0..slot_count)
+                .map(|i| ProviderAccountSlot {
+                    slot_id: format!("slot_{i}"),
+                    provider: ProviderKind::Codex,
+                    label: format!("Slot {i}"),
+                    isolation_kind: AccountIsolationKind::default(),
+                    account_email: Some(format!("user{i}@example.com")),
+                    is_system_default: i == 0,
+                    principal_hash: None,
+                    is_default: i == 0,
+                    auth_state: AccountSlotAuthState::Ready,
+                    cooldown_until: None,
+                    created_at,
+                    last_used_at: None,
+                })
+                .collect(),
+            capabilities: Vec::new(),
+            policy: AccountFailoverPolicy::default(),
+            active_failovers: Vec::new(),
+        };
+
+        // First snapshot populates state and bumps revision.
+        let rev0 = core.revision.load(Ordering::SeqCst);
+        core.handle_inbound_wire(host_id, make_msg(1));
+        let rev1 = core.revision.load(Ordering::SeqCst);
+        assert!(
+            rev1 > rev0,
+            "initial AccountSlotsSnapshot should bump revision"
+        );
+
+        // Identical snapshot MUST be a strict no-op (no HostChanged revision storm).
+        core.handle_inbound_wire(host_id, make_msg(1));
+        assert_eq!(
+            core.revision.load(Ordering::SeqCst),
+            rev1,
+            "identical AccountSlotsSnapshot must not bump core revision"
+        );
+
+        // Mutated snapshot MUST bump revision again.
+        core.handle_inbound_wire(host_id, make_msg(2));
+        assert!(
+            core.revision.load(Ordering::SeqCst) > rev1,
+            "changed AccountSlotsSnapshot should bump core revision"
+        );
     }
 }

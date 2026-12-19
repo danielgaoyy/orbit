@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Hierarchical Workspace Files Explorer Logic (Pure, 120Hz, Equatable)
 
@@ -18,31 +19,17 @@ public enum OrbitFileIconTone: String, Equatable, Hashable, Sendable {
     case config
     case generic
 
+    /// *Orbital Quiet Precision* monochrome semantic ink hierarchy — reserves chromatic
+    /// accents strictly for semantic git status signals and dirty indicators.
     public func color(in palette: OrbitPalette) -> Color {
         switch self {
         case .folder:
-            return palette.accentSky
-        case .swift:
-            return Color(hex: "#F05138")
-        case .rust:
-            return Color(hex: "#E57342")
-        case .typescript:
-            return palette.accentSky
-        case .json:
-            return palette.warning
-        case .markdown:
-            return palette.accentViolet
-        case .image:
-            return palette.added
-        case .pdf:
-            return palette.danger
-        case .media:
-            return palette.accentViolet
-        case .terminal:
-            return palette.added
-        case .config:
+            return palette.fgSecondary
+        case .swift, .rust, .typescript, .markdown:
+            return palette.fgSecondary
+        case .json, .image, .pdf, .media, .terminal:
             return palette.fgMuted
-        case .generic:
+        case .config, .generic:
             return palette.fgMuted
         }
     }
@@ -374,6 +361,197 @@ public enum OrbitMacFilesExplorerTreeLogic {
         }
         return segments.joined(separator: "/")
     }
+
+    // MARK: - Hidden Files, Ancestor Reveal, Rename Remap, Drag-and-Drop & Keyboard Navigation
+
+    public static let dragPayloadPrefix = "orbit-file-drag::"
+
+    /// Returns `true` if any path segment is a dotfile/dot-directory (e.g., `.env`, `.github/ci.yml`).
+    public static func isHiddenWorkspacePath(_ path: String) -> Bool {
+        let clean = path.replacingOccurrences(of: "\\", with: "/")
+        for segment in clean.split(separator: "/", omittingEmptySubsequences: true) {
+            if segment.hasPrefix(".") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Filters dotfiles/hidden workspace paths unless `showHidden` is enabled.
+    public static func filterHiddenPaths(_ paths: [String], showHidden: Bool) -> [String] {
+        guard !showHidden else { return paths }
+        return paths.filter { !isHiddenWorkspacePath($0) }
+    }
+
+    /// Returns all ancestor directory paths of `path` from outermost to immediate parent.
+    public static func ancestorDirectories(of path: String) -> [String] {
+        var clean = path
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        while clean.hasPrefix("/") { clean.removeFirst() }
+        while clean.hasSuffix("/") { clean.removeLast() }
+        let parts = clean.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard parts.count > 1 else { return [] }
+        var out: [String] = []
+        out.reserveCapacity(parts.count - 1)
+        var acc = ""
+        for idx in 0..<(parts.count - 1) {
+            acc = acc.isEmpty ? parts[idx] : "\(acc)/\(parts[idx])"
+            out.append(acc)
+        }
+        return out
+    }
+
+    /// Normalizes a relative directory path for breadcrumb reveal (strips leading/trailing slashes).
+    public static func normalizeRelativeDirectoryPath(_ raw: String) -> String {
+        var clean = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        while clean.hasPrefix("/") { clean.removeFirst() }
+        while clean.hasSuffix("/") { clean.removeLast() }
+        return clean
+    }
+
+    /// Remaps a local tree path (selection, expanded directory, empty dir) after renaming `oldPath` -> `newPath`.
+    public static func remapPathAfterRename(
+        _ candidate: String,
+        oldPath: String,
+        newPath: String,
+        isDirectory: Bool
+    ) -> String? {
+        if candidate == oldPath {
+            return newPath
+        }
+        guard isDirectory else { return nil }
+        let oldPrefix = "\(oldPath)/"
+        if candidate.hasPrefix(oldPrefix) {
+            return "\(newPath)/\(candidate.dropFirst(oldPrefix.count))"
+        }
+        return nil
+    }
+
+    public static func encodeDragPayload(path: String) -> String {
+        "\(dragPayloadPrefix)\(path)"
+    }
+
+    public static func decodeDragPayload(_ payload: String) -> String? {
+        guard payload.hasPrefix(dragPayloadPrefix) else { return nil }
+        let raw = String(payload.dropFirst(dragPayloadPrefix.count))
+        return validateRelativeEntryPath(raw)
+    }
+
+    /// Computes the validated destination path for reparenting `sourcePath` into `targetFolderPath` (`""` = root).
+    /// Returns `nil` for no-op drops (same parent, dropping onto self, or dropping folder into its own descendant).
+    public static func reparentDestination(sourcePath: String, targetFolderPath: String) -> String? {
+        guard let cleanSource = validateRelativeEntryPath(sourcePath) else { return nil }
+        let cleanTarget = normalizeRelativeDirectoryPath(targetFolderPath)
+        if cleanTarget == cleanSource || cleanTarget.hasPrefix("\(cleanSource)/") {
+            return nil
+        }
+        let base = OrbitPathLogic.basename(cleanSource)
+        guard !base.isEmpty else { return nil }
+        let candidate = cleanTarget.isEmpty ? base : "\(cleanTarget)/\(base)"
+        guard candidate != cleanSource else { return nil }
+        return validateRelativeEntryPath(candidate)
+    }
+
+    /// Generates a collision-free destination filename when importing files dropped from Finder.
+    public static func uniqueDestinationFilename(desiredName: String, existingNames: Set<String>) -> String {
+        guard existingNames.contains(desiredName) else { return desiredName }
+        let ns = desiredName as NSString
+        let ext = ns.pathExtension
+        let stem = ext.isEmpty ? desiredName : ns.deletingPathExtension
+        var index = 2
+        while index < 10_000 {
+            let candidate = ext.isEmpty ? "\(stem) \(index)" : "\(stem) \(index).\(ext)"
+            if !existingNames.contains(candidate) {
+                return candidate
+            }
+            index += 1
+        }
+        return "\(stem)-\(UUID().uuidString.prefix(6))\(ext.isEmpty ? "" : ".\(ext)")"
+    }
+
+    public enum KeyboardCommand: Equatable, Sendable {
+        case moveUp
+        case moveDown
+        case expandOrEnter
+        case collapseOrParent
+        case activate
+        case quickOpen
+    }
+
+    public enum KeyboardEffect: Equatable, Sendable {
+        case select(path: String)
+        case expandDirectory(path: String)
+        case collapseDirectory(path: String)
+        case toggleDirectory(path: String)
+        case openFile(path: String)
+        case none
+    }
+
+    /// Pure keyboard navigation state transition over flattened visible explorer rows.
+    public static func resolveKeyboardNavigation(
+        command: KeyboardCommand,
+        rows: [OrbitFileExplorerRow],
+        selectedPath: String?
+    ) -> KeyboardEffect {
+        guard !rows.isEmpty else { return .none }
+        let currentIndex = selectedPath.flatMap { sel in rows.firstIndex(where: { $0.path == sel }) }
+
+        switch command {
+        case .moveUp:
+            guard let idx = currentIndex else {
+                return .select(path: rows[rows.count - 1].path)
+            }
+            let nextIdx = max(0, idx - 1)
+            return .select(path: rows[nextIdx].path)
+
+        case .moveDown:
+            guard let idx = currentIndex else {
+                return .select(path: rows[0].path)
+            }
+            let nextIdx = min(rows.count - 1, idx + 1)
+            return .select(path: rows[nextIdx].path)
+
+        case .expandOrEnter:
+            guard let idx = currentIndex else {
+                return .select(path: rows[0].path)
+            }
+            let row = rows[idx]
+            guard row.isDirectory else { return .none }
+            if !row.isExpanded {
+                return .expandDirectory(path: row.path)
+            }
+            if idx + 1 < rows.count && rows[idx + 1].parentPath == row.path {
+                return .select(path: rows[idx + 1].path)
+            }
+            return .none
+
+        case .collapseOrParent:
+            guard let idx = currentIndex else {
+                return .select(path: rows[0].path)
+            }
+            let row = rows[idx]
+            if row.isDirectory && row.isExpanded {
+                return .collapseDirectory(path: row.path)
+            }
+            if !row.parentPath.isEmpty, rows.contains(where: { $0.path == row.parentPath }) {
+                return .select(path: row.parentPath)
+            }
+            return .none
+
+        case .activate:
+            guard let idx = currentIndex else { return .none }
+            let row = rows[idx]
+            return row.isDirectory ? .toggleDirectory(path: row.path) : .openFile(path: row.path)
+
+        case .quickOpen:
+            guard let idx = currentIndex else { return .none }
+            let row = rows[idx]
+            return row.isDirectory ? .toggleDirectory(path: row.path) : .openFile(path: row.path)
+        }
+    }
 }
 
 // MARK: - Bounded Hover Prefetcher (70ms Dwell, Max 3 Concurrent Off-Main Reads)
@@ -435,6 +613,10 @@ private struct OrbitMacExplorerSearchField: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
     let isDark: Bool
+    let focusNonce: UInt64
+    let onMoveDownToList: () -> Void
+    let onSubmitTopMatch: () -> Void
+    let onCancelSearch: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -467,11 +649,21 @@ private struct OrbitMacExplorerSearchField: NSViewRepresentable {
         if nsView.appearance?.name != targetAppearance?.name {
             nsView.appearance = targetAppearance
         }
+        if context.coordinator.lastFocusNonce != focusNonce {
+            context.coordinator.lastFocusNonce = focusNonce
+            if focusNonce > 0 {
+                DispatchQueue.main.async {
+                    nsView.window?.makeFirstResponder(nsView)
+                    nsView.selectText(nil)
+                }
+            }
+        }
     }
 
     @MainActor
     final class Coordinator: NSObject, NSSearchFieldDelegate {
         var parent: OrbitMacExplorerSearchField
+        var lastFocusNonce: UInt64 = 0
 
         init(parent: OrbitMacExplorerSearchField) {
             self.parent = parent
@@ -483,6 +675,22 @@ private struct OrbitMacExplorerSearchField: NSViewRepresentable {
             if parent.text != next {
                 parent.text = next
             }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.moveDown(_:)) {
+                parent.onMoveDownToList()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                parent.onSubmitTopMatch()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                parent.onCancelSearch()
+                return true
+            }
+            return false
         }
     }
 }
@@ -523,8 +731,10 @@ private enum OrbitExplorerInlineAction: Equatable {
 
 private struct OrbitMacFileExplorerRowView: View, Equatable {
     let row: OrbitFileExplorerRow
+    let isKeyboardSelected: Bool
     let isSelectedDirectory: Bool
     let isActiveOpenFile: Bool
+    let isDropTarget: Bool
     let isSearchMode: Bool
     let isLocalHost: Bool
     let palette: OrbitPalette
@@ -544,8 +754,10 @@ private struct OrbitMacFileExplorerRowView: View, Equatable {
 
     static func == (lhs: OrbitMacFileExplorerRowView, rhs: OrbitMacFileExplorerRowView) -> Bool {
         lhs.row == rhs.row
+            && lhs.isKeyboardSelected == rhs.isKeyboardSelected
             && lhs.isSelectedDirectory == rhs.isSelectedDirectory
             && lhs.isActiveOpenFile == rhs.isActiveOpenFile
+            && lhs.isDropTarget == rhs.isDropTarget
             && lhs.isSearchMode == rhs.isSearchMode
             && lhs.isLocalHost == rhs.isLocalHost
             && lhs.palette.isDark == rhs.palette.isDark
@@ -558,6 +770,7 @@ private struct OrbitMacFileExplorerRowView: View, Equatable {
             isExpanded: row.isExpanded
         )
         let gitBadge = OrbitMacFilesExplorerTreeLogic.gitStatusBadge(for: row.gitStatus)
+        let iconTint = (isActiveOpenFile || isKeyboardSelected) ? palette.fgPrimary : iconInfo.tone.color(in: palette)
 
         HStack(spacing: 5) {
             if !isSearchMode && row.depth > 0 {
@@ -579,15 +792,15 @@ private struct OrbitMacFileExplorerRowView: View, Equatable {
 
             Image(systemName: iconInfo.symbol)
                 .font(.system(size: 11.5, weight: row.isDirectory ? .medium : .regular))
-                .foregroundStyle(iconInfo.tone.color(in: palette))
+                .foregroundStyle(iconTint)
                 .frame(width: 15)
 
             if isSearchMode {
                 highlightedPathLabel
             } else {
                 Text(row.name)
-                    .font(.system(size: 12, weight: row.isDirectory ? .medium : .regular))
-                    .foregroundStyle(isActiveOpenFile ? palette.fgPrimary : palette.fgSecondary)
+                    .font(.system(size: 12, weight: (row.isDirectory || isActiveOpenFile) ? .medium : .regular))
+                    .foregroundStyle((isActiveOpenFile || isKeyboardSelected) ? palette.fgPrimary : palette.fgSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -638,6 +851,15 @@ private struct OrbitMacFileExplorerRowView: View, Equatable {
         .padding(.horizontal, 8)
         .frame(height: 25)
         .background(rowBackground, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(palette.borderStrong, lineWidth: 1.25)
+            } else if isKeyboardSelected && !isActiveOpenFile {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(palette.borderDefault, lineWidth: 0.75)
+            }
+        }
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
         .onHover { hovering in
@@ -704,14 +926,20 @@ private struct OrbitMacFileExplorerRowView: View, Equatable {
     }
 
     private var rowBackground: Color {
+        if isDropTarget {
+            return palette.activeRowFill
+        }
         if isActiveOpenFile {
             return palette.activeRowFill
         }
+        if isKeyboardSelected {
+            return palette.subtleFill.opacity(0.95)
+        }
         if isSelectedDirectory {
-            return palette.subtleFill.opacity(0.85)
+            return palette.subtleFill.opacity(0.75)
         }
         if isHovered {
-            return palette.subtleFill.opacity(0.65)
+            return palette.subtleFill.opacity(0.6)
         }
         return Color.clear
     }
@@ -724,7 +952,7 @@ private struct OrbitMacFileExplorerRowView: View, Equatable {
             if seg.matched {
                 piece.swiftUI.foregroundColor = palette.fgPrimary
                 piece.swiftUI.font = .system(size: 11.5, weight: .semibold, design: .monospaced)
-                piece.swiftUI.backgroundColor = palette.accentSky.opacity(palette.isDark ? 0.22 : 0.14)
+                piece.swiftUI.backgroundColor = palette.activeRowFill
             } else {
                 piece.swiftUI.foregroundColor = palette.fgMuted
                 piece.swiftUI.font = .system(size: 11.5, design: .monospaced)
@@ -747,8 +975,14 @@ public struct OrbitMacFilesExplorerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var searchQuery: String = ""
+    @State private var searchFocusNonce: UInt64 = 0
     @State private var expandedDirs: Set<String> = []
     @State private var selectedDirectoryPath: String? = nil
+    @State private var selectedRowPath: String? = nil
+    @State private var scrollTargetPath: String? = nil
+    @State private var scrollToNonce: UInt64 = 0
+    @State private var dropTargetedFolderPath: String? = nil
+    @State private var isRootDropTargeted: Bool = false
     @State private var createdEmptyDirs: Set<String> = []
     @State private var cachedTreeNodes: [OrbitFileTreeNode] = []
     @State private var visibleRows: [OrbitFileExplorerRow] = []
@@ -759,6 +993,7 @@ public struct OrbitMacFilesExplorerView: View {
     @State private var isRefreshing: Bool = false
     @State private var prefetcher = OrbitMacFilePrefetcher()
     @FocusState private var inlineFieldFocused: Bool
+    @FocusState private var treeFocused: Bool
 
     public init(store: OrbitMacAppStore, preferences: OrbitMacWindowPreferences) {
         self.store = store
@@ -769,8 +1004,19 @@ public struct OrbitMacFilesExplorerView: View {
         store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId ?? ""
     }
 
+    private var activeWorkspaceKey: String {
+        store.workspaceStorageKey(hostId: activeHostId, cwd: store.activeCwd)
+    }
+
     private var isLocalHost: Bool {
         store.fleet.activeHost?.isLocal ?? true
+    }
+
+    private var filteredWorkspaceFiles: [String] {
+        OrbitMacFilesExplorerTreeLogic.filterHiddenPaths(
+            store.activeWorkspaceFiles,
+            showHidden: preferences.showHiddenWorkspaceFiles
+        )
     }
 
     private var dirtyDraftPaths: Set<String> {
@@ -806,54 +1052,52 @@ public struct OrbitMacFilesExplorerView: View {
 
             if visibleRows.isEmpty {
                 emptyStateView(isSearchMode: isSearchMode, palette: palette)
+                    .onDrop(of: [UTType.fileURL, UTType.plainText], isTargeted: $isRootDropTargeted) { providers in
+                        handleDrop(providers: providers, ontoFolder: "")
+                    }
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(visibleRows) { row in
-                            OrbitMacFileExplorerRowView(
-                                row: row,
-                                isSelectedDirectory: row.isDirectory && selectedDirectoryPath == row.path,
-                                isActiveOpenFile: !row.isDirectory && activeOpenFilePath == row.path,
-                                isSearchMode: isSearchMode,
-                                isLocalHost: isLocalHost,
-                                palette: palette,
-                                onTap: { handleRowTap(row) },
-                                onHoverChanged: { hovering in
-                                    if hovering && !row.isDirectory {
-                                        prefetcher.scheduleHover(
-                                            path: row.path,
-                                            hostId: store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId,
-                                            cwd: store.activeCwd,
-                                            core: store.session?.core
-                                        )
-                                    } else if !hovering {
-                                        prefetcher.cancelPendingDwell()
-                                    }
-                                },
-                                onOpenInEditor: { openFileInEditor(row.path) },
-                                onInsertMention: { insertMentionInComposer(row.path) },
-                                onStartRename: { beginInlineAction(.rename(oldPath: row.path, isDirectory: row.isDirectory)) },
-                                onStartCreateChild: { isDir in
-                                    beginInlineAction(isDir ? .createFolder(parentDir: row.path) : .createFile(parentDir: row.path))
-                                },
-                                onCopyRelativePath: { copyToPasteboard(row.path, label: OrbitL10n.tr("Copied relative path")) },
-                                onCopyAbsolutePath: {
-                                    let abs = OrbitMacFilesExplorerTreeLogic.absolutePath(
-                                        for: row.path,
-                                        cwd: store.activeCwd,
-                                        expandTilde: isLocalHost
-                                    )
-                                    copyToPasteboard(abs, label: OrbitL10n.tr("Copied absolute path"))
-                                },
-                                onOpenExternal: { openInExternalEditor(relativePath: row.path) },
-                                onRevealInFinder: { revealInFinder(relativePath: row.path) },
-                                onRequestDelete: { confirmAndDelete(row) }
-                            )
-                            .equatable()
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(visibleRows) { row in
+                                rowContainer(row: row, isSearchMode: isSearchMode, palette: palette)
+                                    .id(row.path)
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, minHeight: 120, alignment: .topLeading)
+                    }
+                    .focusable()
+                    .focused($treeFocused)
+                    .focusEffectDisabled()
+                    .onKeyPress(.upArrow) { handleTreeKey(.moveUp) }
+                    .onKeyPress(.downArrow) { handleTreeKey(.moveDown) }
+                    .onKeyPress(.rightArrow) { handleTreeKey(.expandOrEnter) }
+                    .onKeyPress(.leftArrow) { handleTreeKey(.collapseOrParent) }
+                    .onKeyPress(.return) { handleTreeKey(.activate) }
+                    .onKeyPress(.space) { handleTreeKey(.quickOpen) }
+                    .onChange(of: scrollToNonce) { _, _ in
+                        guard let target = scrollTargetPath else { return }
+                        if reduceMotion {
+                            scrollProxy.scrollTo(target, anchor: .center)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                scrollProxy.scrollTo(target, anchor: .center)
+                            }
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 6)
+                    .overlay {
+                        if isRootDropTargeted && dropTargetedFolderPath == nil {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(palette.borderStrong, lineWidth: 1.5)
+                                .padding(4)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .onDrop(of: [UTType.fileURL, UTType.plainText], isTargeted: $isRootDropTargeted) { providers in
+                        handleDrop(providers: providers, ontoFolder: "")
+                    }
                 }
             }
 
@@ -863,13 +1107,20 @@ public struct OrbitMacFilesExplorerView: View {
         .background(palette.drawer)
         .onAppear {
             store.ensureWorkspaceFilesLoaded()
-            rebuildTreeAndRows(autoExpandTopLevel: expandedDirs.isEmpty)
+            restoreExpandedDirsAndRebuild()
+            applyPendingDirectoryRevealIfNeeded()
         }
         .onDisappear {
+            persistExpandedDirs()
             prefetcher.cancelPendingDwell()
         }
         .onChange(of: store.workspaceFilesVersion) { _, _ in
-            rebuildTreeAndRows(autoExpandTopLevel: expandedDirs.isEmpty)
+            let hasPersisted = store.workbench.expandedDirsByWorkspaceKey[activeWorkspaceKey] != nil
+            rebuildTreeAndRows(autoExpandTopLevel: !hasPersisted && expandedDirs.isEmpty)
+            applyPendingDirectoryRevealIfNeeded()
+            if let target = scrollTargetPath, visibleRows.contains(where: { $0.path == target }) {
+                scrollToNonce &+= 1
+            }
         }
         .onChange(of: store.activeGitReview?.revision) { _, _ in
             rebuildTreeAndRows(autoExpandTopLevel: false)
@@ -877,22 +1128,103 @@ public struct OrbitMacFilesExplorerView: View {
         .onChange(of: store.ui.dirtyFileDraftsVersion) { _, _ in
             recomputeVisibleRowsOnly()
         }
+        .onChange(of: preferences.showHiddenWorkspaceFiles) { _, _ in
+            rebuildTreeAndRows(autoExpandTopLevel: false)
+        }
         .onChange(of: searchQuery) { _, _ in
             recomputeVisibleRowsOnly()
         }
+        .onChange(of: store.workbench.filesRevealDirectoryPath) { _, _ in
+            applyPendingDirectoryRevealIfNeeded()
+        }
+        .onChange(of: store.workbench.inspectorFindFocusNonce) { _, _ in
+            guard store.sidePanel.activeTab?.kind == .files else { return }
+            searchFocusNonce &+= 1
+        }
         .onChange(of: store.activeCwd) { _, _ in
-            expandedDirs.removeAll()
             selectedDirectoryPath = nil
+            selectedRowPath = nil
             createdEmptyDirs.removeAll()
             store.ensureWorkspaceFilesLoaded()
-            rebuildTreeAndRows(autoExpandTopLevel: true)
+            restoreExpandedDirsAndRebuild()
+            applyPendingDirectoryRevealIfNeeded()
         }
         .onChange(of: store.fleet.selectedHostId) { _, _ in
-            expandedDirs.removeAll()
             selectedDirectoryPath = nil
+            selectedRowPath = nil
             createdEmptyDirs.removeAll()
             store.ensureWorkspaceFilesLoaded()
-            rebuildTreeAndRows(autoExpandTopLevel: true)
+            restoreExpandedDirsAndRebuild()
+            applyPendingDirectoryRevealIfNeeded()
+        }
+    }
+
+    @ViewBuilder
+    private func rowContainer(row: OrbitFileExplorerRow, isSearchMode: Bool, palette: OrbitPalette) -> some View {
+        let rowView = OrbitMacFileExplorerRowView(
+            row: row,
+            isKeyboardSelected: selectedRowPath == row.path,
+            isSelectedDirectory: row.isDirectory && selectedDirectoryPath == row.path,
+            isActiveOpenFile: !row.isDirectory && activeOpenFilePath == row.path,
+            isDropTarget: row.isDirectory && dropTargetedFolderPath == row.path,
+            isSearchMode: isSearchMode,
+            isLocalHost: isLocalHost,
+            palette: palette,
+            onTap: { handleRowTap(row) },
+            onHoverChanged: { hovering in
+                if hovering && !row.isDirectory {
+                    prefetcher.scheduleHover(
+                        path: row.path,
+                        hostId: store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId,
+                        cwd: store.activeCwd,
+                        core: store.session?.core
+                    )
+                } else if !hovering {
+                    prefetcher.cancelPendingDwell()
+                }
+            },
+            onOpenInEditor: { openFileInEditor(row.path) },
+            onInsertMention: { insertMentionInComposer(row.path) },
+            onStartRename: { beginInlineAction(.rename(oldPath: row.path, isDirectory: row.isDirectory)) },
+            onStartCreateChild: { isDir in
+                beginInlineAction(isDir ? .createFolder(parentDir: row.path) : .createFile(parentDir: row.path))
+            },
+            onCopyRelativePath: { copyToPasteboard(row.path, label: OrbitL10n.tr("Copied relative path")) },
+            onCopyAbsolutePath: {
+                let abs = OrbitMacFilesExplorerTreeLogic.absolutePath(
+                    for: row.path,
+                    cwd: store.activeCwd,
+                    expandTilde: isLocalHost
+                )
+                copyToPasteboard(abs, label: OrbitL10n.tr("Copied absolute path"))
+            },
+            onOpenExternal: { openInExternalEditor(relativePath: row.path) },
+            onRevealInFinder: { revealInFinder(relativePath: row.path) },
+            onRequestDelete: { confirmAndDelete(row) }
+        )
+        .equatable()
+        .onDrag {
+            NSItemProvider(object: OrbitMacFilesExplorerTreeLogic.encodeDragPayload(path: row.path) as NSString)
+        }
+
+        if row.isDirectory {
+            rowView.onDrop(
+                of: [UTType.fileURL, UTType.plainText],
+                isTargeted: Binding(
+                    get: { dropTargetedFolderPath == row.path },
+                    set: { targeted in
+                        if targeted {
+                            dropTargetedFolderPath = row.path
+                        } else if dropTargetedFolderPath == row.path {
+                            dropTargetedFolderPath = nil
+                        }
+                    }
+                )
+            ) { providers in
+                handleDrop(providers: providers, ontoFolder: row.path)
+            }
+        } else {
+            rowView
         }
     }
 
@@ -904,7 +1236,25 @@ public struct OrbitMacFilesExplorerView: View {
             OrbitMacExplorerSearchField(
                 text: $searchQuery,
                 placeholder: OrbitL10n.tr("Filter files…"),
-                isDark: palette.isDark
+                isDark: palette.isDark,
+                focusNonce: searchFocusNonce,
+                onMoveDownToList: {
+                    if selectedRowPath == nil, let first = visibleRows.first {
+                        selectedRowPath = first.path
+                    }
+                    treeFocused = true
+                },
+                onSubmitTopMatch: {
+                    if let target = visibleRows.first(where: { $0.path == selectedRowPath }) ?? visibleRows.first {
+                        handleRowTap(target)
+                    }
+                },
+                onCancelSearch: {
+                    if !searchQuery.isEmpty {
+                        searchQuery = ""
+                    }
+                    treeFocused = true
+                }
             )
             .frame(maxWidth: .infinity)
 
@@ -926,12 +1276,24 @@ public struct OrbitMacFilesExplorerView: View {
                 }
 
                 toolbarIconButton(
+                    systemImage: preferences.showHiddenWorkspaceFiles ? "eye" : "eye.slash",
+                    help: preferences.showHiddenWorkspaceFiles
+                        ? OrbitL10n.tr("Hide Hidden Files")
+                        : OrbitL10n.tr("Show Hidden Files"),
+                    isActive: preferences.showHiddenWorkspaceFiles,
+                    palette: palette
+                ) {
+                    preferences.showHiddenWorkspaceFiles.toggle()
+                }
+
+                toolbarIconButton(
                     systemImage: "rectangle.compress.vertical",
                     help: OrbitL10n.tr("Collapse All"),
                     palette: palette
                 ) {
                     OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
                         expandedDirs.removeAll()
+                        persistExpandedDirs()
                         recomputeVisibleRowsOnly()
                     }
                 }
@@ -954,14 +1316,19 @@ public struct OrbitMacFilesExplorerView: View {
     private func toolbarIconButton(
         systemImage: String,
         help: String,
+        isActive: Bool = false,
         palette: OrbitPalette,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(palette.fgMuted)
+                .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                .foregroundStyle(isActive ? palette.fgPrimary : palette.fgMuted)
                 .frame(width: 24, height: 24)
+                .background(
+                    isActive ? palette.subtleFill : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -974,7 +1341,7 @@ public struct OrbitMacFilesExplorerView: View {
             HStack(spacing: 6) {
                 Image(systemName: action.systemImage)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.accentSky)
+                    .foregroundStyle(palette.fgPrimary)
                 Text(action.title)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.fgPrimary)
@@ -1045,13 +1412,14 @@ public struct OrbitMacFilesExplorerView: View {
     @ViewBuilder
     private func footerStatusBar(isSearchMode: Bool, palette: OrbitPalette) -> some View {
         let modifiedCount = gitStatusByPath.count
+        let visibleTotalFiles = filteredWorkspaceFiles.count
         HStack(spacing: 8) {
             if isSearchMode {
                 Text("\(visibleRows.count) \(OrbitL10n.tr("matches"))")
                     .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
                     .foregroundStyle(palette.fgMuted)
             } else {
-                Text("\(store.activeWorkspaceFiles.count) \(OrbitL10n.tr("files"))")
+                Text("\(visibleTotalFiles) \(OrbitL10n.tr("files"))")
                     .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
                     .foregroundStyle(palette.fgMuted)
             }
@@ -1072,12 +1440,319 @@ public struct OrbitMacFilesExplorerView: View {
         .background(palette.drawer)
     }
 
+    // MARK: - Persistence, Keyboard Navigation & Directory Reveal
+
+    private func restoreExpandedDirsAndRebuild() {
+        let wsKey = activeWorkspaceKey
+        if let persisted = store.workbench.expandedDirsByWorkspaceKey[wsKey] {
+            expandedDirs = persisted
+            rebuildTreeAndRows(autoExpandTopLevel: false)
+        } else {
+            expandedDirs.removeAll()
+            rebuildTreeAndRows(autoExpandTopLevel: true)
+        }
+    }
+
+    private func persistExpandedDirs() {
+        let wsKey = activeWorkspaceKey
+        guard !wsKey.isEmpty else { return }
+        if store.workbench.expandedDirsByWorkspaceKey[wsKey] != expandedDirs {
+            store.workbench.expandedDirsByWorkspaceKey[wsKey] = expandedDirs
+        }
+    }
+
+    private func applyPendingDirectoryRevealIfNeeded() {
+        guard let rawTarget = store.workbench.filesRevealDirectoryPath else { return }
+        let normalized = OrbitMacFilesExplorerTreeLogic.normalizeRelativeDirectoryPath(rawTarget)
+        store.workbench.filesRevealDirectoryPath = nil
+
+        if !searchQuery.isEmpty {
+            searchQuery = ""
+        }
+        guard !normalized.isEmpty else {
+            selectedDirectoryPath = nil
+            selectedRowPath = visibleRows.first?.path
+            recomputeVisibleRowsOnly()
+            return
+        }
+
+        if OrbitMacFilesExplorerTreeLogic.isHiddenWorkspacePath(normalized) && !preferences.showHiddenWorkspaceFiles {
+            preferences.showHiddenWorkspaceFiles = true
+        }
+        expandAncestors(of: normalized)
+        expandedDirs.insert(normalized)
+        persistExpandedDirs()
+        selectedDirectoryPath = normalized
+        selectedRowPath = normalized
+        rebuildTreeAndRows(autoExpandTopLevel: false)
+        scrollTargetPath = normalized
+        scrollToNonce &+= 1
+        treeFocused = true
+    }
+
+    private func handleTreeKey(_ command: OrbitMacFilesExplorerTreeLogic.KeyboardCommand) -> KeyPress.Result {
+        guard inlineAction == nil, !visibleRows.isEmpty else { return .ignored }
+        let effect = OrbitMacFilesExplorerTreeLogic.resolveKeyboardNavigation(
+            command: command,
+            rows: visibleRows,
+            selectedPath: selectedRowPath ?? activeOpenFilePath
+        )
+
+        switch effect {
+        case .none:
+            return .ignored
+
+        case let .select(path):
+            selectedRowPath = path
+            if let row = visibleRows.first(where: { $0.path == path }) {
+                if row.isDirectory {
+                    selectedDirectoryPath = row.path
+                } else {
+                    let parent = OrbitMacFilesExplorerTreeLogic.parentDirectory(of: row.path)
+                    selectedDirectoryPath = parent.isEmpty ? nil : parent
+                }
+            }
+            scrollTargetPath = path
+            scrollToNonce &+= 1
+            return .handled
+
+        case let .expandDirectory(path):
+            OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
+                expandedDirs.insert(path)
+                persistExpandedDirs()
+                recomputeVisibleRowsOnly()
+            }
+            selectedRowPath = path
+            selectedDirectoryPath = path
+            return .handled
+
+        case let .collapseDirectory(path):
+            OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
+                expandedDirs.remove(path)
+                persistExpandedDirs()
+                recomputeVisibleRowsOnly()
+            }
+            selectedRowPath = path
+            selectedDirectoryPath = path
+            return .handled
+
+        case let .toggleDirectory(path):
+            OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
+                if expandedDirs.contains(path) {
+                    expandedDirs.remove(path)
+                } else {
+                    expandedDirs.insert(path)
+                }
+                persistExpandedDirs()
+                recomputeVisibleRowsOnly()
+            }
+            selectedRowPath = path
+            selectedDirectoryPath = path
+            return .handled
+
+        case let .openFile(path):
+            selectedRowPath = path
+            let parent = OrbitMacFilesExplorerTreeLogic.parentDirectory(of: path)
+            selectedDirectoryPath = parent.isEmpty ? nil : parent
+            openFileInEditor(path)
+            return .handled
+        }
+    }
+
+    // MARK: - Drag-and-Drop Reparent & External Finder Drop
+
+    private func handleDrop(providers: [NSItemProvider], ontoFolder targetFolderPath: String) -> Bool {
+        let fileURLProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        if !fileURLProviders.isEmpty {
+            importDroppedFinderFiles(providers: fileURLProviders, ontoFolder: targetFolderPath)
+            return true
+        }
+
+        let textProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) }
+        guard !textProviders.isEmpty else { return false }
+        reparentDroppedTreeItems(providers: textProviders, ontoFolder: targetFolderPath)
+        return true
+    }
+
+    private func reparentDroppedTreeItems(providers: [NSItemProvider], ontoFolder targetFolderPath: String) {
+        Task { @MainActor in
+            var sourcePaths: [String] = []
+            for provider in providers {
+                let rawString: String? = await withCheckedContinuation { continuation in
+                    provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+                        if let str = item as? String {
+                            continuation.resume(returning: str)
+                        } else if let nsStr = item as? NSString {
+                            continuation.resume(returning: nsStr as String)
+                        } else if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
+                            continuation.resume(returning: str)
+                        } else {
+                            continuation.resume(returning: nil)
+                        }
+                    }
+                }
+                if let rawString, let decoded = OrbitMacFilesExplorerTreeLogic.decodeDragPayload(rawString) {
+                    sourcePaths.append(decoded)
+                }
+            }
+            guard !sourcePaths.isEmpty else { return }
+            let cleanTarget = OrbitMacFilesExplorerTreeLogic.normalizeRelativeDirectoryPath(targetFolderPath)
+            var movedAny = false
+            for sourcePath in sourcePaths {
+                guard let destinationPath = OrbitMacFilesExplorerTreeLogic.reparentDestination(
+                    sourcePath: sourcePath,
+                    targetFolderPath: cleanTarget
+                ) else {
+                    continue
+                }
+                let isDir = isPathKnownDirectory(sourcePath)
+                let ok = await store.renameWorkspaceEntry(oldPath: sourcePath, newPath: destinationPath)
+                if ok {
+                    remapLocalTreeStateAfterRename(oldPath: sourcePath, newPath: destinationPath, isDirectory: isDir)
+                    movedAny = true
+                }
+            }
+            if movedAny {
+                if !cleanTarget.isEmpty {
+                    expandAncestors(of: cleanTarget)
+                    expandedDirs.insert(cleanTarget)
+                    persistExpandedDirs()
+                }
+                await store.refreshGitReview(staged: false)
+                rebuildTreeAndRows(autoExpandTopLevel: false)
+            }
+        }
+    }
+
+    private func importDroppedFinderFiles(providers: [NSItemProvider], ontoFolder targetFolderPath: String) {
+        guard isLocalHost else {
+            store.showToast(OrbitL10n.tr("Finder file drop is only supported on local workspaces"), style: .warning)
+            return
+        }
+        let workspaceRootAbs = OrbitMacFilesExplorerTreeLogic.absolutePath(
+            for: "",
+            cwd: store.activeCwd,
+            expandTilde: true
+        )
+        let targetDirAbs = OrbitMacFilesExplorerTreeLogic.absolutePath(
+            for: targetFolderPath,
+            cwd: store.activeCwd,
+            expandTilde: true
+        )
+        guard !workspaceRootAbs.isEmpty, !targetDirAbs.isEmpty else { return }
+
+        let cleanTarget = OrbitMacFilesExplorerTreeLogic.normalizeRelativeDirectoryPath(targetFolderPath)
+        Task { @MainActor in
+            var droppedURLs: [URL] = []
+            for provider in providers {
+                let resolved: URL? = await withCheckedContinuation { continuation in
+                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                        if let data = item as? Data,
+                           let url = URL(dataRepresentation: data, relativeTo: nil) {
+                            continuation.resume(returning: url)
+                        } else if let url = item as? URL {
+                            continuation.resume(returning: url)
+                        } else if let nsurl = item as? NSURL {
+                            continuation.resume(returning: nsurl as URL)
+                        } else {
+                            continuation.resume(returning: nil)
+                        }
+                    }
+                }
+                if let resolved, resolved.isFileURL {
+                    droppedURLs.append(resolved)
+                }
+            }
+            guard !droppedURLs.isEmpty else { return }
+
+            let rootURL = URL(fileURLWithPath: workspaceRootAbs).standardizedFileURL
+            let destDirURL = URL(fileURLWithPath: targetDirAbs, isDirectory: true).standardizedFileURL
+            let outcome: (copiedCount: Int, errorMessage: String?) = await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+                guard destDirURL.path == rootURL.path || destDirURL.path.hasPrefix(rootURL.path + "/") else {
+                    return (0, "Target folder is outside the active workspace")
+                }
+                do {
+                    try fm.createDirectory(at: destDirURL, withIntermediateDirectories: true)
+                } catch {
+                    return (0, error.localizedDescription)
+                }
+
+                var existingNames = Set((try? fm.contentsOfDirectory(atPath: destDirURL.path)) ?? [])
+                var copied = 0
+                var lastError: String?
+
+                for sourceURL in droppedURLs {
+                    let stdSource = sourceURL.standardizedFileURL
+                    guard fm.fileExists(atPath: stdSource.path) else { continue }
+                    // Prevent copying a directory into itself or a descendant.
+                    if destDirURL.path == stdSource.path || destDirURL.path.hasPrefix(stdSource.path + "/") {
+                        lastError = "Cannot copy a folder into itself"
+                        continue
+                    }
+                    let baseName = stdSource.lastPathComponent
+                    guard !baseName.isEmpty, baseName != ".git" else { continue }
+                    // Skip if file is already directly inside target folder.
+                    if stdSource.deletingLastPathComponent().path == destDirURL.path {
+                        continue
+                    }
+                    let uniqueName = OrbitMacFilesExplorerTreeLogic.uniqueDestinationFilename(
+                        desiredName: baseName,
+                        existingNames: existingNames
+                    )
+                    let destURL = destDirURL.appendingPathComponent(uniqueName)
+                    do {
+                        try fm.copyItem(at: stdSource, to: destURL)
+                        existingNames.insert(uniqueName)
+                        copied += 1
+                    } catch {
+                        lastError = error.localizedDescription
+                    }
+                }
+                return (copied, lastError)
+            }.value
+
+            if outcome.copiedCount > 0 {
+                if !cleanTarget.isEmpty {
+                    expandAncestors(of: cleanTarget)
+                    expandedDirs.insert(cleanTarget)
+                    persistExpandedDirs()
+                }
+                refreshWorkspaceFiles()
+                store.showToast(
+                    outcome.copiedCount == 1
+                        ? OrbitL10n.tr("Copied 1 item into workspace")
+                        : OrbitL10n.fmt("Copied %d items into workspace", outcome.copiedCount),
+                    style: .success
+                )
+            } else if let err = outcome.errorMessage {
+                store.showToast(err, style: .error)
+            }
+        }
+    }
+
+    private func isPathKnownDirectory(_ path: String) -> Bool {
+        if let row = visibleRows.first(where: { $0.path == path }) {
+            return row.isDirectory
+        }
+        if createdEmptyDirs.contains(path) || expandedDirs.contains(path) {
+            return true
+        }
+        let prefix = "\(path)/"
+        return store.activeWorkspaceFiles.contains(where: { $0.hasPrefix(prefix) })
+    }
+
     // MARK: - Actions & Tree Mutations
 
     private func rebuildTreeAndRows(autoExpandTopLevel: Bool) {
+        let filteredFiles = filteredWorkspaceFiles
+        let filteredEmptyDirs = OrbitMacFilesExplorerTreeLogic.filterHiddenPaths(
+            Array(createdEmptyDirs),
+            showHidden: preferences.showHiddenWorkspaceFiles
+        )
         let nodes = OrbitFileTreeModel.buildFileTree(
-            paths: store.activeWorkspaceFiles,
-            emptyDirs: Array(createdEmptyDirs),
+            paths: filteredFiles,
+            emptyDirs: filteredEmptyDirs,
             gitStatusByPath: gitStatusByPath
         )
         cachedTreeNodes = nodes
@@ -1085,6 +1760,7 @@ public struct OrbitMacFilesExplorerView: View {
             for node in nodes where node.isDirectory {
                 expandedDirs.insert(node.path)
             }
+            persistExpandedDirs()
         }
         recomputeVisibleRowsOnly()
     }
@@ -1100,7 +1776,7 @@ public struct OrbitMacFilesExplorerView: View {
             )
         } else {
             next = OrbitMacFilesExplorerTreeLogic.fuzzyFilterFiles(
-                store.activeWorkspaceFiles,
+                filteredWorkspaceFiles,
                 query: trimmed,
                 gitStatusByPath: gitStatusByPath,
                 dirtyDraftPaths: dirtyDraftPaths,
@@ -1113,6 +1789,8 @@ public struct OrbitMacFilesExplorerView: View {
     }
 
     private func handleRowTap(_ row: OrbitFileExplorerRow) {
+        selectedRowPath = row.path
+        treeFocused = true
         if row.isDirectory {
             selectedDirectoryPath = row.path
             OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
@@ -1121,6 +1799,7 @@ public struct OrbitMacFilesExplorerView: View {
                 } else {
                     expandedDirs.insert(row.path)
                 }
+                persistExpandedDirs()
                 recomputeVisibleRowsOnly()
             }
         } else {
@@ -1251,6 +1930,8 @@ public struct OrbitMacFilesExplorerView: View {
                 let ok = await store.createWorkspaceFileOrFolder(relativePath: validated, isDirectory: false)
                 if ok {
                     expandAncestors(of: validated)
+                    persistExpandedDirs()
+                    selectedRowPath = validated
                     cancelInlineAction()
                     openFileInEditor(validated)
                 } else {
@@ -1263,7 +1944,9 @@ public struct OrbitMacFilesExplorerView: View {
                     createdEmptyDirs.insert(validated)
                     expandAncestors(of: validated)
                     expandedDirs.insert(validated)
+                    persistExpandedDirs()
                     selectedDirectoryPath = validated
+                    selectedRowPath = validated
                     rebuildTreeAndRows(autoExpandTopLevel: false)
                     cancelInlineAction()
                 } else {
@@ -1277,7 +1960,9 @@ public struct OrbitMacFilesExplorerView: View {
                 }
                 let ok = await store.renameWorkspaceEntry(oldPath: oldPath, newPath: validated)
                 if ok {
-                    remapStateAfterRename(oldPath: oldPath, newPath: validated, isDirectory: isDirectory)
+                    // `store.renameWorkspaceEntry` already remaps dirty drafts, stale keys,
+                    // file previews, and open file viewer tabs across scopes; update local tree state only.
+                    remapLocalTreeStateAfterRename(oldPath: oldPath, newPath: validated, isDirectory: isDirectory)
                     rebuildTreeAndRows(autoExpandTopLevel: false)
                     cancelInlineAction()
                 } else {
@@ -1288,96 +1973,29 @@ public struct OrbitMacFilesExplorerView: View {
     }
 
     private func expandAncestors(of path: String) {
-        let parts = path.split(separator: "/").map(String.init)
-        guard parts.count > 1 else { return }
-        var acc = ""
-        for idx in 0..<(parts.count - 1) {
-            acc = acc.isEmpty ? parts[idx] : "\(acc)/\(parts[idx])"
-            expandedDirs.insert(acc)
+        for ancestor in OrbitMacFilesExplorerTreeLogic.ancestorDirectories(of: path) {
+            expandedDirs.insert(ancestor)
         }
     }
 
-    private func remapStateAfterRename(oldPath: String, newPath: String, isDirectory: Bool) {
-        let keyPrefix = "\(activeHostId)::\(store.activeCwd)::"
+    private func remapLocalTreeStateAfterRename(oldPath: String, newPath: String, isDirectory: Bool) {
         if isDirectory {
-            let oldDirPrefix = "\(oldPath)/"
-            let newDirPrefix = "\(newPath)/"
-
-            func remapDescendantPath(_ candidate: String) -> String? {
-                if candidate == oldPath {
-                    return newPath
-                }
-                if candidate.hasPrefix(oldDirPrefix) {
-                    return "\(newDirPrefix)\(candidate.dropFirst(oldDirPrefix.count))"
-                }
-                return nil
-            }
-
-            createdEmptyDirs = Set(createdEmptyDirs.map { remapDescendantPath($0) ?? $0 })
-            expandedDirs = Set(expandedDirs.map { remapDescendantPath($0) ?? $0 })
-            expandAncestors(of: newPath)
-            if let sel = selectedDirectoryPath, let mappedSel = remapDescendantPath(sel) {
-                selectedDirectoryPath = mappedSel
-            }
-
-            let oldDraftPrefix = "\(keyPrefix)\(oldDirPrefix)"
-            let newDraftPrefix = "\(keyPrefix)\(newDirPrefix)"
-            for key in Array(store.ui.dirtyFileDraftsByKey.keys) where key.hasPrefix(oldDraftPrefix) {
-                if let draft = store.ui.dirtyFileDraftsByKey.removeValue(forKey: key) {
-                    let remappedKey = "\(newDraftPrefix)\(key.dropFirst(oldDraftPrefix.count))"
-                    store.ui.dirtyFileDraftsByKey[remappedKey] = draft
-                }
-            }
-            for key in Array(store.ui.staleFileKeys) where key.hasPrefix(oldDraftPrefix) {
-                store.ui.staleFileKeys.remove(key)
-                store.ui.staleFileKeys.insert("\(newDraftPrefix)\(key.dropFirst(oldDraftPrefix.count))")
-            }
-
-            let previousActiveTabId = store.sidePanel.activeTab?.id
-            let affectedTabs = store.sidePanel.tabs.filter { tab in
-                tab.kind == .fileViewer && (tab.targetId?.hasPrefix(oldDirPrefix) == true)
-            }
-            for tab in affectedTabs {
-                guard let oldTarget = tab.targetId else { continue }
-                let newTarget = "\(newDirPrefix)\(oldTarget.dropFirst(oldDirPrefix.count))"
-                let wasActive = tab.id == previousActiveTabId
-                store.sidePanel.closeTab(id: tab.id)
-                let title = OrbitPathLogic.basename(newTarget)
-                let remappedTab = OrbitSidePanelTab(
-                    id: "\(OrbitSidePanelTabKind.fileViewer.rawValue):\(newTarget)",
-                    kind: .fileViewer,
-                    title: title.isEmpty ? newTarget : title,
-                    targetId: newTarget,
-                    focusLine: tab.focusLine,
-                    focusEndLine: tab.focusEndLine,
-                    focusColumn: tab.focusColumn,
-                    focusNonce: tab.focusNonce
-                )
-                store.sidePanel.openTab(remappedTab, activate: wasActive)
-            }
-        } else {
-            let oldKey = "\(keyPrefix)\(oldPath)"
-            let newKey = "\(keyPrefix)\(newPath)"
-            if let draft = store.ui.dirtyFileDraftsByKey.removeValue(forKey: oldKey) {
-                store.ui.dirtyFileDraftsByKey[newKey] = draft
-            }
-            let oldTabId = "\(OrbitSidePanelTabKind.fileViewer.rawValue):\(oldPath)"
-            if let existing = store.sidePanel.tabs.first(where: { $0.id == oldTabId }) {
-                let wasActive = store.sidePanel.activeTab?.id == oldTabId
-                store.sidePanel.closeTab(id: oldTabId)
-                let title = OrbitPathLogic.basename(newPath)
-                let remappedTab = OrbitSidePanelTab(
-                    id: "\(OrbitSidePanelTabKind.fileViewer.rawValue):\(newPath)",
-                    kind: .fileViewer,
-                    title: title.isEmpty ? newPath : title,
-                    targetId: newPath,
-                    focusLine: existing.focusLine,
-                    focusEndLine: existing.focusEndLine,
-                    focusColumn: existing.focusColumn,
-                    focusNonce: existing.focusNonce
-                )
-                store.sidePanel.openTab(remappedTab, activate: wasActive)
-            }
+            createdEmptyDirs = Set(createdEmptyDirs.map {
+                OrbitMacFilesExplorerTreeLogic.remapPathAfterRename($0, oldPath: oldPath, newPath: newPath, isDirectory: true) ?? $0
+            })
+            expandedDirs = Set(expandedDirs.map {
+                OrbitMacFilesExplorerTreeLogic.remapPathAfterRename($0, oldPath: oldPath, newPath: newPath, isDirectory: true) ?? $0
+            })
+        }
+        expandAncestors(of: newPath)
+        persistExpandedDirs()
+        if let sel = selectedDirectoryPath,
+           let mappedSel = OrbitMacFilesExplorerTreeLogic.remapPathAfterRename(sel, oldPath: oldPath, newPath: newPath, isDirectory: isDirectory) {
+            selectedDirectoryPath = mappedSel
+        }
+        if let rowSel = selectedRowPath,
+           let mappedRow = OrbitMacFilesExplorerTreeLogic.remapPathAfterRename(rowSel, oldPath: oldPath, newPath: newPath, isDirectory: isDirectory) {
+            selectedRowPath = mappedRow
         }
     }
 
@@ -1400,38 +2018,44 @@ public struct OrbitMacFilesExplorerView: View {
             destructive.hasDestructiveAction = true
         }
 
-        let response = alert.runModal()
-        guard response == .alertFirstButtonReturn else { return }
-
-        Task { @MainActor in
-            let ok = await store.deleteWorkspaceEntry(relativePath: row.path)
-            guard ok else { return }
-
-            let keyPrefix = "\(activeHostId)::\(store.activeCwd)::"
-            if row.isDirectory {
-                let deletedDirPrefix = "\(row.path)/"
-                createdEmptyDirs = createdEmptyDirs.filter { $0 != row.path && !$0.hasPrefix(deletedDirPrefix) }
-                expandedDirs = expandedDirs.filter { $0 != row.path && !$0.hasPrefix(deletedDirPrefix) }
-                if let sel = selectedDirectoryPath, sel == row.path || sel.hasPrefix(deletedDirPrefix) {
-                    selectedDirectoryPath = nil
-                }
-                let dirPrefix = "\(keyPrefix)\(deletedDirPrefix)"
-                for key in Array(store.ui.dirtyFileDraftsByKey.keys) where key.hasPrefix(dirPrefix) {
-                    store.ui.dirtyFileDraftsByKey.removeValue(forKey: key)
-                }
-                for tab in store.sidePanel.tabs where tab.kind == .fileViewer && (tab.targetId?.hasPrefix(deletedDirPrefix) == true) {
-                    store.sidePanel.closeTab(id: tab.id)
-                }
-            } else {
-                store.ui.dirtyFileDraftsByKey.removeValue(forKey: "\(keyPrefix)\(row.path)")
-                let tabId = "\(OrbitSidePanelTabKind.fileViewer.rawValue):\(row.path)"
-                if store.sidePanel.tabs.contains(where: { $0.id == tabId }) {
-                    store.sidePanel.closeTab(id: tabId)
-                }
+        guard let hostWindow = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: \.isVisible) else { return }
+        alert.beginSheetModal(for: hostWindow) { response in
+            guard response == .alertFirstButtonReturn else { return }
+            Task { @MainActor in
+                await performDelete(row)
             }
-
-            await store.refreshGitReview(staged: false)
-            rebuildTreeAndRows(autoExpandTopLevel: false)
         }
+    }
+
+    private func performDelete(_ row: OrbitFileExplorerRow) async {
+        let ok = await store.deleteWorkspaceEntry(relativePath: row.path)
+        guard ok else { return }
+
+        if row.isDirectory {
+            let deletedDirPrefix = "\(row.path)/"
+            createdEmptyDirs = createdEmptyDirs.filter { $0 != row.path && !$0.hasPrefix(deletedDirPrefix) }
+            expandedDirs = expandedDirs.filter { $0 != row.path && !$0.hasPrefix(deletedDirPrefix) }
+            persistExpandedDirs()
+            if let sel = selectedDirectoryPath, sel == row.path || sel.hasPrefix(deletedDirPrefix) {
+                selectedDirectoryPath = nil
+            }
+            if let rowSel = selectedRowPath, rowSel == row.path || rowSel.hasPrefix(deletedDirPrefix) {
+                selectedRowPath = nil
+            }
+            for tab in store.sidePanel.tabs where tab.kind == .fileViewer && (tab.targetId?.hasPrefix(deletedDirPrefix) == true) {
+                store.sidePanel.closeTab(id: tab.id)
+            }
+        } else {
+            if selectedRowPath == row.path {
+                selectedRowPath = nil
+            }
+            let tabId = "\(OrbitSidePanelTabKind.fileViewer.rawValue):\(row.path)"
+            if store.sidePanel.tabs.contains(where: { $0.id == tabId }) {
+                store.sidePanel.closeTab(id: tabId)
+            }
+        }
+
+        await store.refreshGitReview(staged: false)
+        rebuildTreeAndRows(autoExpandTopLevel: false)
     }
 }

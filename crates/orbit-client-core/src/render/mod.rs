@@ -744,13 +744,16 @@ fn populate_rich_block_hashes(blocks: &mut [RichBlockView]) {
     }
 }
 
-pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
+pub(crate) fn fnv1a_64_continue(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_continue(0xcbf29ce484222325, bytes)
 }
 
 fn code_highlight_cache() -> &'static Mutex<CodeHighlightLruCache> {

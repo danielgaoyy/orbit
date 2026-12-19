@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import ImageIO
 import QuartzCore
 import SwiftUI
 import WebKit
@@ -88,37 +89,207 @@ public enum OrbitMacDiagramLanguage: String, Equatable, Hashable, Sendable {
     }
 }
 
+// MARK: - Bounded ImageIO-Downsampled Stage Image Cache (48MB Cap, Zero AsyncImage Flicker)
+
+/// Decodes and caches Stage inline images and prompt thumbnails off `@MainActor` using `ImageIO`
+/// (`CGImageSourceCreateThumbnailAtIndex`) so 4K screenshots never allocate 32MB RGBA bitmaps
+/// for a 280pt inline preview or 56pt prompt thumbnail, and scrolling back hits memory in O(1).
+@MainActor
+final class OrbitStageImageCache {
+    static let shared = OrbitStageImageCache()
+
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 96
+        c.totalCostLimit = 48 * 1024 * 1024
+        return c
+    }()
+
+    private var inFlight: [String: Task<NSImage?, Never>] = [:]
+    private var inFlightWaiters: [String: Int] = [:]
+
+    private init() {}
+
+    func cachedImage(for url: URL, maxPixelDimension: Int) -> NSImage? {
+        let key = Self.cacheKey(url: url, maxPixelDimension: maxPixelDimension)
+        return cache.object(forKey: key as NSString)
+    }
+
+    func loadImage(url: URL, maxPixelDimension: Int) async -> NSImage? {
+        let key = Self.cacheKey(url: url, maxPixelDimension: maxPixelDimension)
+        if let hit = cache.object(forKey: key as NSString) {
+            return hit
+        }
+
+        let task: Task<NSImage?, Never>
+        if let existing = inFlight[key] {
+            task = existing
+        } else {
+            let maxPx = max(64, maxPixelDimension)
+            let created = Task.detached(priority: .userInitiated) { () -> (CGImage, Int)? in
+                guard !Task.isCancelled else { return nil }
+                let data: Data
+                if url.isFileURL {
+                    guard let fileData = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
+                        return nil
+                    }
+                    data = fileData
+                } else {
+                    var req = URLRequest(url: url)
+                    req.cachePolicy = .returnCacheDataElseLoad
+                    req.timeoutInterval = 20
+                    guard let (fetched, response) = try? await URLSession.shared.data(for: req) else {
+                        return nil
+                    }
+                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        return nil
+                    }
+                    data = fetched
+                }
+                guard !Task.isCancelled, !data.isEmpty else { return nil }
+                return Self.downsampleImage(data: data, maxPixelDimension: maxPx)
+            }
+            let wrapped = Task<NSImage?, Never> { @MainActor [weak self] in
+                let decoded = await created.value
+                let image: NSImage? = decoded.map { cgImage, _ in
+                    let logicalSize = NSSize(
+                        width: Double(cgImage.width) / 2.0,
+                        height: Double(cgImage.height) / 2.0
+                    )
+                    return NSImage(cgImage: cgImage, size: logicalSize)
+                }
+                guard let self else { return image }
+                if let image, let cost = decoded?.1 {
+                    self.cache.setObject(image, forKey: key as NSString, cost: max(1, cost))
+                }
+                self.inFlight.removeValue(forKey: key)
+                self.inFlightWaiters.removeValue(forKey: key)
+                return image
+            }
+            inFlight[key] = wrapped
+            task = wrapped
+        }
+
+        inFlightWaiters[key, default: 0] += 1
+        return await withTaskCancellationHandler {
+            let result = await task.value
+            if let waiters = inFlightWaiters[key] {
+                if waiters <= 1 {
+                    inFlightWaiters.removeValue(forKey: key)
+                } else {
+                    inFlightWaiters[key] = waiters - 1
+                }
+            }
+            return result
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let remaining = (self.inFlightWaiters[key] ?? 1) - 1
+                if remaining <= 0 {
+                    self.inFlightWaiters.removeValue(forKey: key)
+                    self.inFlight.removeValue(forKey: key)?.cancel()
+                } else {
+                    self.inFlightWaiters[key] = remaining
+                }
+            }
+        }
+    }
+
+    func clear() {
+        cache.removeAllObjects()
+        for task in inFlight.values {
+            task.cancel()
+        }
+        inFlight.removeAll()
+        inFlightWaiters.removeAll()
+    }
+
+    private static func cacheKey(url: URL, maxPixelDimension: Int) -> String {
+        "\(url.absoluteString)#px\(maxPixelDimension)"
+    }
+
+    private nonisolated static func downsampleImage(data: Data, maxPixelDimension: Int) -> (CGImage, Int)? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) else {
+            return nil
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelDimension,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+            return nil
+        }
+        let cost = max(1, cgImage.width * cgImage.height * 4)
+        return (cgImage, cost)
+    }
+}
+
 // MARK: - Pooled Sandboxed Offscreen WebKit Snapshotter (Zero Live WebViews in Scroll Views)
 
 /// Serialized, strictly sandboxed offscreen `WKWebView` snapshotter used to rasterize
 /// vector SVGs (Mermaid/Graphviz/SVG) and native WebKit MathML into crisp Retina `NSImage`s
 /// cached in LRU memory. Scrolling runs at a pure 120Hz with zero live WebViews mounted in cells.
+/// Supports task cancellation for queued jobs, fixed backing-store dimensions (zero WindowServer
+/// resize thrash), and automatic 45s idle reclamation of the WebContent process.
 @MainActor
 final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
     static let shared = OrbitOffscreenWebKitSnapshotter()
+
+    private static let fixedBackingWidth: CGFloat = 1600
+    private static let fixedBackingHeight: CGFloat = 1200
+    private static let idleReclaimDelayNs: UInt64 = 45_000_000_000
 
     struct SnapshotResult {
         let image: NSImage
         let logicalSize: CGSize
     }
 
-    private struct Job {
+    private final class Job {
+        let id: UUID
         let html: String
         let maxWidth: CGFloat
         let maxHeight: CGFloat
         let scaleBoost: CGFloat
-        let continuation: CheckedContinuation<SnapshotResult?, Never>
+        var isCancelled: Bool = false
+        var continuation: CheckedContinuation<SnapshotResult?, Never>?
+
+        init(
+            id: UUID,
+            html: String,
+            maxWidth: CGFloat,
+            maxHeight: CGFloat,
+            scaleBoost: CGFloat,
+            continuation: CheckedContinuation<SnapshotResult?, Never>
+        ) {
+            self.id = id
+            self.html = html
+            self.maxWidth = maxWidth
+            self.maxHeight = maxHeight
+            self.scaleBoost = scaleBoost
+            self.continuation = continuation
+        }
+
+        func finish(_ result: SnapshotResult?) {
+            guard let cont = continuation else { return }
+            continuation = nil
+            cont.resume(returning: result)
+        }
     }
 
     private var hostWindow: NSWindow?
     private var webView: WKWebView?
     private var queue: [Job] = []
+    private var activeJob: Job?
     private var isProcessing: Bool = false
     private var activeLoadContinuation: CheckedContinuation<Bool, Never>?
     private var isInitialLoadInFlight: Bool = false
     private var loadGeneration: UInt64 = 0
     private var activeNavigation: WKNavigation?
     private var activeTimeoutTask: Task<Void, Never>?
+    private var idleReclaimTask: Task<Void, Never>?
 
     private override init() {
         super.init()
@@ -131,10 +302,16 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         isDark: Bool,
         scaleBoost: CGFloat = 1.0
     ) async -> SnapshotResult? {
-        guard let safeSVG = Self.sanitizeSVG(rawSVG) else {
+        // Run XMLParser allowlist sanitization off @MainActor so large 100KB–4MB SVGs never drop frames.
+        let safeSVG: String? = await Task.detached(priority: .userInitiated) {
+            Self.sanitizeSVG(rawSVG)
+        }.value
+        guard !Task.isCancelled, let safeSVG else {
             return nil
         }
         let fg = isDark ? "#F1F2F7" : "#14161D"
+        let clampedW = min(Self.fixedBackingWidth, max(160, maxWidth))
+        let clampedH = min(Self.fixedBackingHeight, max(120, maxHeight))
         let html = """
         <!doctype html>
         <html>
@@ -154,10 +331,12 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
             display: inline-block;
             padding: 8px;
             line-height: 0;
+            max-width: \(Int(clampedW))px;
+            max-height: \(Int(clampedH))px;
           }
           #orbit-measure > svg {
             display: block;
-            max-width: \(Int(maxWidth - 16))px;
+            max-width: \(Int(clampedW - 16))px;
             height: auto;
           }
         </style>
@@ -167,8 +346,8 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         """
         return await enqueue(
             html: html,
-            maxWidth: maxWidth,
-            maxHeight: maxHeight,
+            maxWidth: clampedW,
+            maxHeight: clampedH,
             scaleBoost: scaleBoost
         )
     }
@@ -179,10 +358,13 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         fontSize: CGFloat,
         isDark: Bool
     ) async -> SnapshotResult? {
+        guard !Task.isCancelled else { return nil }
         let fg = isDark ? "#F1F2F7" : "#14161D"
         let padV = isDisplay ? 8 : 2
         let padH = isDisplay ? 10 : 3
         let clampedFont = max(10, min(32, fontSize))
+        let maxW: CGFloat = isDisplay ? 1200 : 720
+        let maxH: CGFloat = isDisplay ? 480 : 120
         let html = """
         <!doctype html>
         <html>
@@ -203,6 +385,8 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
             align-items: center;
             justify-content: center;
             padding: \(padV)px \(padH)px;
+            max-width: \(Int(maxW))px;
+            max-height: \(Int(maxH))px;
             font-size: \(String(format: "%.1f", clampedFont))px;
             line-height: 1.35;
             font-family: "STIX Two Math", "Cambria Math", "Times New Roman", serif;
@@ -220,10 +404,43 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         """
         return await enqueue(
             html: html,
-            maxWidth: isDisplay ? 1200 : 720,
-            maxHeight: isDisplay ? 480 : 120,
+            maxWidth: maxW,
+            maxHeight: maxH,
             scaleBoost: 1.0
         )
+    }
+
+    /// Reclaims the offscreen `WKWebView` and its backing `com.apple.WebKit.WebContent` process
+    /// (60–150MB) when idle or under system memory pressure. Safe to call at any time.
+    func reclaimResources() {
+        idleReclaimTask?.cancel()
+        idleReclaimTask = nil
+        guard !isProcessing && queue.isEmpty && activeJob == nil else { return }
+        activeTimeoutTask?.cancel()
+        activeTimeoutTask = nil
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        hostWindow?.contentView = nil
+        hostWindow?.orderOut(nil)
+        hostWindow?.close()
+        webView = nil
+        hostWindow = nil
+    }
+
+    private func cancelJob(id: UUID) {
+        if let idx = queue.firstIndex(where: { $0.id == id }) {
+            let removed = queue.remove(at: idx)
+            removed.isCancelled = true
+            removed.finish(nil)
+            return
+        }
+        if let active = activeJob, active.id == id {
+            active.isCancelled = true
+            if activeLoadContinuation != nil {
+                webView?.stopLoading()
+                finishActiveLoad(navigation: activeNavigation, succeeded: false)
+            }
+        }
     }
 
     private func enqueue(
@@ -232,21 +449,35 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         maxHeight: CGFloat,
         scaleBoost: CGFloat
     ) async -> SnapshotResult? {
-        await withCheckedContinuation { continuation in
-            queue.append(
-                Job(
+        guard !Task.isCancelled else { return nil }
+        let jobId = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                idleReclaimTask?.cancel()
+                idleReclaimTask = nil
+                let job = Job(
+                    id: jobId,
                     html: html,
                     maxWidth: maxWidth,
                     maxHeight: maxHeight,
                     scaleBoost: scaleBoost,
                     continuation: continuation
                 )
-            )
-            if !isProcessing {
-                isProcessing = true
-                Task { @MainActor [weak self] in
-                    await self?.drainQueue()
+                queue.append(job)
+                if !isProcessing {
+                    isProcessing = true
+                    Task { @MainActor [weak self] in
+                        await self?.drainQueue()
+                    }
                 }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelJob(id: jobId)
             }
         }
     }
@@ -254,19 +485,34 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
     private func drainQueue() async {
         while !queue.isEmpty {
             let job = queue.removeFirst()
+            if job.isCancelled {
+                job.finish(nil)
+                continue
+            }
+            activeJob = job
             let result = await execute(job: job)
-            job.continuation.resume(returning: result)
+            activeJob = nil
+            job.finish(job.isCancelled ? nil : result)
         }
         isProcessing = false
+        scheduleIdleReclaim()
     }
 
-    private func ensureWebView(width: CGFloat, height: CGFloat) -> WKWebView {
-        if let existing = webView {
-            let targetFrame = NSRect(x: 0, y: 0, width: max(320, width), height: max(200, height))
-            if existing.frame.size != targetFrame.size {
-                existing.frame = targetFrame
-                hostWindow?.setContentSize(targetFrame.size)
+    private func scheduleIdleReclaim() {
+        idleReclaimTask?.cancel()
+        idleReclaimTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: Self.idleReclaimDelayNs)
+            } catch {
+                return
             }
+            guard let self, !Task.isCancelled else { return }
+            self.reclaimResources()
+        }
+    }
+
+    private func ensureWebView() -> WKWebView {
+        if let existing = webView {
             return existing
         }
 
@@ -276,7 +522,9 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         config.defaultWebpagePreferences.allowsContentJavaScript = false
         config.suppressesIncrementalRendering = true
 
-        let frame = NSRect(x: 0, y: 0, width: max(320, width), height: max(200, height))
+        // Allocate ONCE at fixed maximum backing dimensions so alternating small math formulas
+        // and large diagrams never reallocate WindowServer backing stores.
+        let frame = NSRect(x: 0, y: 0, width: Self.fixedBackingWidth, height: Self.fixedBackingHeight)
         let wv = WKWebView(frame: frame, configuration: config)
         wv.navigationDelegate = self
         wv.allowsBackForwardNavigationGestures = false
@@ -307,10 +555,11 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
     }
 
     private func execute(job: Job) async -> SnapshotResult? {
-        let wv = ensureWebView(width: job.maxWidth, height: job.maxHeight)
+        guard !job.isCancelled else { return nil }
+        let wv = ensureWebView()
 
         let loaded = await loadHTMLWithTimeout(webView: wv, html: job.html, timeoutSeconds: 4.5)
-        guard loaded else { return nil }
+        guard loaded, !job.isCancelled else { return nil }
 
         // Allow one layout frame for WebKit MathML/SVG metrics to settle.
         do {
@@ -318,8 +567,10 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         } catch {
             return nil
         }
+        guard !job.isCancelled else { return nil }
 
         let measuredSize = await measureBoundingBox(webView: wv)
+        guard !job.isCancelled else { return nil }
         let width = min(job.maxWidth, max(8, ceil(measuredSize.width)))
         let height = min(job.maxHeight, max(8, ceil(measuredSize.height)))
         guard width >= 8, height >= 8 else { return nil }
@@ -1160,6 +1411,11 @@ public final class OrbitMacDiagramCache {
 
     public var count: Int { entries.count }
 
+    /// Side-effect-free O(1) cache lookup safe inside SwiftUI `body` / computed properties.
+    public func peek(_ key: Key) -> Entry? {
+        entries[key]
+    }
+
     public func get(_ key: Key) -> Entry? {
         guard let hit = entries[key] else { return nil }
         if let idx = order.firstIndex(of: key), idx + 1 < order.count {
@@ -1199,6 +1455,7 @@ struct OrbitMacDiagramBlockView: View {
     let contentHash: String
     let codeFontSize: CGFloat
     let highlightQuery: String
+    let isStreaming: Bool
     let onRenderDiagram: ((FfiRenderDiagramRequest) async -> FfiRenderDiagramView?)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1229,6 +1486,7 @@ struct OrbitMacDiagramBlockView: View {
         self.contentHash = ""
         self.codeFontSize = 12.5
         self.highlightQuery = ""
+        self.isStreaming = false
         self.onRenderDiagram = nil
     }
 
@@ -1241,6 +1499,7 @@ struct OrbitMacDiagramBlockView: View {
         contentHash: String = "",
         codeFontSize: CGFloat = 12.5,
         highlightQuery: String = "",
+        isStreaming: Bool = false,
         onRenderDiagram: ((FfiRenderDiagramRequest) async -> FfiRenderDiagramView?)? = nil
     ) {
         self.store = optionalStore
@@ -1251,6 +1510,7 @@ struct OrbitMacDiagramBlockView: View {
         self.contentHash = contentHash
         self.codeFontSize = codeFontSize
         self.highlightQuery = highlightQuery
+        self.isStreaming = isStreaming
         self.onRenderDiagram = onRenderDiagram
     }
 
@@ -1263,7 +1523,7 @@ struct OrbitMacDiagramBlockView: View {
     }
 
     private var resolvedEntry: OrbitMacDiagramCache.Entry? {
-        renderedEntry ?? OrbitMacDiagramCache.shared.get(cacheKey)
+        OrbitMacDiagramCache.shared.peek(cacheKey) ?? renderedEntry
     }
 
     private var readySVG: String? {
@@ -1340,7 +1600,7 @@ struct OrbitMacDiagramBlockView: View {
             copyResetTask?.cancel()
             copyResetTask = nil
         }
-        .task(id: cacheKey) {
+        .task(id: "\(cacheKey.hashValue):\(isStreaming ? 1 : 0)") {
             await loadDiagramIfNeeded()
         }
     }
@@ -1554,7 +1814,21 @@ struct OrbitMacDiagramBlockView: View {
             return
         }
 
-        isRendering = true
+        // Debounce streaming diagram updates (350ms) while preserving the last valid rendered
+        // preview in `renderedEntry` so 30Hz streaming tokens never flash "Rendering…" or flood WebKit.
+        if isStreaming {
+            do {
+                try await Task.sleep(nanoseconds: 350_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+        }
+
+        let hadValidPreview = renderedEntry?.image != nil
+        if !hadValidPreview {
+            isRendering = true
+        }
         errorMessage = nil
         defer { isRendering = false }
 
@@ -1687,6 +1961,7 @@ public final class OrbitMacDiagramLightboxWindow: NSWindow, NSWindowDelegate {
     private let svgMarkup: String
     private let diagramLanguage: String
     private let onToast: ((String, Bool) -> Void)?
+    private var highResSnapshotTask: Task<Void, Never>?
     nonisolated(unsafe) private var eventMonitor: Any?
 
     public static func present(
@@ -1760,7 +2035,7 @@ public final class OrbitMacDiagramLightboxWindow: NSWindow, NSWindowDelegate {
         installMonitors()
 
         // Upgrade to a 2x high-resolution Retina snapshot so 400% zoom remains razor-sharp.
-        Task { @MainActor [weak self] in
+        highResSnapshotTask = Task { @MainActor [weak self] in
             guard let self else { return }
             if let snap = await OrbitOffscreenWebKitSnapshotter.shared.snapshotSVG(
                 svg,
@@ -1769,6 +2044,7 @@ public final class OrbitMacDiagramLightboxWindow: NSWindow, NSWindowDelegate {
                 isDark: palette.isDark,
                 scaleBoost: 2.0
             ) {
+                guard !Task.isCancelled else { return }
                 self.interactionState.highResImage = snap.image
                 self.interactionState.logicalSize = snap.logicalSize
             }
@@ -1789,6 +2065,8 @@ public final class OrbitMacDiagramLightboxWindow: NSWindow, NSWindowDelegate {
     }
 
     public func windowWillClose(_ notification: Notification) {
+        highResSnapshotTask?.cancel()
+        highResSnapshotTask = nil
         removeMonitors()
         contentViewController = nil
         if OrbitMacDiagramLightboxWindow.activeWindow === self {
@@ -2131,12 +2409,19 @@ public final class OrbitMathLatexRenderer {
     private var entries: [CacheKey: RenderedMath] = [:]
     private var order: [CacheKey] = []
     private var inFlight: [CacheKey: Task<RenderedMath?, Never>] = [:]
+    private var inFlightWaiters: [CacheKey: Int] = [:]
 
     public init(capacity: Int = 256) {
         self.capacity = max(1, capacity)
     }
 
     public var count: Int { entries.count }
+
+    /// Side-effect-free O(1) cache lookup safe inside SwiftUI `body` / computed properties.
+    public func peekCached(latex: String, isDisplay: Bool, isDark: Bool, fontSize: CGFloat) -> RenderedMath? {
+        let key = CacheKey(latex: latex, isDisplay: isDisplay, isDark: isDark, fontSize: fontSize)
+        return entries[key]
+    }
 
     public func cached(latex: String, isDisplay: Bool, isDark: Bool, fontSize: CGFloat) -> RenderedMath? {
         let key = CacheKey(latex: latex, isDisplay: isDisplay, isDark: isDark, fontSize: fontSize)
@@ -2155,6 +2440,7 @@ public final class OrbitMathLatexRenderer {
             task.cancel()
         }
         inFlight.removeAll()
+        inFlightWaiters.removeAll()
     }
 
     public func render(
@@ -2165,40 +2451,69 @@ public final class OrbitMathLatexRenderer {
         fontSize: CGFloat
     ) async -> RenderedMath? {
         let trimmed = latex.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty, !Task.isCancelled else { return nil }
         let key = CacheKey(latex: trimmed, isDisplay: isDisplay, isDark: isDark, fontSize: fontSize)
         if let hit = cached(latex: trimmed, isDisplay: isDisplay, isDark: isDark, fontSize: fontSize) {
             return hit
         }
+
+        let task: Task<RenderedMath?, Never>
         if let existing = inFlight[key] {
-            return await existing.value
+            task = existing
+        } else {
+            let created = Task<RenderedMath?, Never> { @MainActor [weak self] in
+                guard let self else { return nil }
+                let resolvedMathML = await Self.resolveSanitizedMathML(
+                    latex: trimmed,
+                    providedMathML: mathMl,
+                    isDisplay: isDisplay
+                )
+                guard !Task.isCancelled, let resolvedMathML else {
+                    self.inFlight.removeValue(forKey: key)
+                    self.inFlightWaiters.removeValue(forKey: key)
+                    return nil
+                }
+
+                let snap = await OrbitOffscreenWebKitSnapshotter.shared.snapshotMathML(
+                    resolvedMathML,
+                    isDisplay: isDisplay,
+                    fontSize: fontSize,
+                    isDark: isDark
+                )
+                self.inFlight.removeValue(forKey: key)
+                self.inFlightWaiters.removeValue(forKey: key)
+                guard !Task.isCancelled, let snap else { return nil }
+                let rendered = RenderedMath(image: snap.image, logicalSize: snap.logicalSize)
+                self.store(rendered, for: key)
+                return rendered
+            }
+            inFlight[key] = created
+            task = created
         }
 
-        let task = Task<RenderedMath?, Never> { @MainActor [weak self] in
-            guard let self else { return nil }
-            let resolvedMathML = await Self.resolveSanitizedMathML(
-                latex: trimmed,
-                providedMathML: mathMl,
-                isDisplay: isDisplay
-            )
-            guard !Task.isCancelled, let resolvedMathML else { return nil }
-
-            let snap = await OrbitOffscreenWebKitSnapshotter.shared.snapshotMathML(
-                resolvedMathML,
-                isDisplay: isDisplay,
-                fontSize: fontSize,
-                isDark: isDark
-            )
-            guard !Task.isCancelled, let snap else { return nil }
-            let rendered = RenderedMath(image: snap.image, logicalSize: snap.logicalSize)
-            self.store(rendered, for: key)
-            return rendered
+        inFlightWaiters[key, default: 0] += 1
+        return await withTaskCancellationHandler {
+            let result = await task.value
+            if let waiters = inFlightWaiters[key] {
+                if waiters <= 1 {
+                    inFlightWaiters.removeValue(forKey: key)
+                } else {
+                    inFlightWaiters[key] = waiters - 1
+                }
+            }
+            return result
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let remaining = (self.inFlightWaiters[key] ?? 1) - 1
+                if remaining <= 0 {
+                    self.inFlightWaiters.removeValue(forKey: key)
+                    self.inFlight.removeValue(forKey: key)?.cancel()
+                } else {
+                    self.inFlightWaiters[key] = remaining
+                }
+            }
         }
-
-        inFlight[key] = task
-        let result = await task.value
-        inFlight.removeValue(forKey: key)
-        return result
     }
 
     private func store(_ value: RenderedMath, for key: CacheKey) {
@@ -2220,10 +2535,15 @@ public final class OrbitMathLatexRenderer {
         isDisplay: Bool
     ) async -> String? {
         if let provided = providedMathML?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !provided.isEmpty,
-           let clean = sanitizeMathML(provided, isDisplay: isDisplay) {
-            return clean
+           !provided.isEmpty {
+            let clean: String? = await Task.detached(priority: .userInitiated) {
+                sanitizeMathML(provided, isDisplay: isDisplay)
+            }.value
+            if let clean {
+                return clean
+            }
         }
+        guard !Task.isCancelled else { return nil }
 
         // Try Rust's full LaTeX-to-MathML compiler off-main via OrbitCoreExecutor when available.
         let ffiMathML: String? = await OrbitCoreExecutor.shared.runCancellable(lane: .utility) {
@@ -2245,14 +2565,16 @@ public final class OrbitMathLatexRenderer {
             }
             return ""
         }
+        guard !Task.isCancelled else { return nil }
 
-        if let ffiMathML, !ffiMathML.isEmpty, let clean = sanitizeMathML(ffiMathML, isDisplay: isDisplay) {
-            return clean
-        }
-
-        // Pure-Swift LaTeX -> MathML compiler fallback (zero external dependencies; strictly fail-closed).
-        let compiled = latexToMathML(latex, isDisplay: isDisplay)
-        return sanitizeMathML(compiled, isDisplay: isDisplay)
+        return await Task.detached(priority: .userInitiated) {
+            if let ffiMathML, !ffiMathML.isEmpty, let clean = sanitizeMathML(ffiMathML, isDisplay: isDisplay) {
+                return clean
+            }
+            // Pure-Swift LaTeX -> MathML compiler fallback (zero external dependencies; strictly fail-closed).
+            let compiled = latexToMathML(latex, isDisplay: isDisplay)
+            return sanitizeMathML(compiled, isDisplay: isDisplay)
+        }.value
     }
 
     // MARK: - Strict MathML XML Sanitizer (Allowlist matching `apps/desktop/src/components/math-block.tsx`)
@@ -3115,6 +3437,7 @@ struct OrbitMacMathBlockView: View {
     let palette: OrbitPalette
     let mathMl: String?
     let unicodeFallback: String?
+    let isStreaming: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var rendered: OrbitMathLatexRenderer.RenderedMath?
@@ -3126,7 +3449,8 @@ struct OrbitMacMathBlockView: View {
         fontSize: CGFloat,
         palette: OrbitPalette,
         mathMl: String? = nil,
-        unicodeFallback: String? = nil
+        unicodeFallback: String? = nil,
+        isStreaming: Bool = false
     ) {
         self.latex = latex
         self.isDisplay = isDisplay
@@ -3134,15 +3458,16 @@ struct OrbitMacMathBlockView: View {
         self.palette = palette
         self.mathMl = mathMl
         self.unicodeFallback = unicodeFallback
+        self.isStreaming = isStreaming
     }
 
     private var cachedHit: OrbitMathLatexRenderer.RenderedMath? {
-        rendered ?? OrbitMathLatexRenderer.shared.cached(
+        OrbitMathLatexRenderer.shared.peekCached(
             latex: latex,
             isDisplay: isDisplay,
             isDark: palette.isDark,
             fontSize: isDisplay ? fontSize * 1.15 : fontSize
-        )
+        ) ?? rendered
     }
 
     private var instantFallbackText: String {
@@ -3154,7 +3479,7 @@ struct OrbitMacMathBlockView: View {
     }
 
     private var taskKey: String {
-        "\(latex.hashValue):\(latex.utf8.count):\(isDisplay ? 1 : 0):\(palette.isDark ? 1 : 0):\(Int((fontSize * 10).rounded()))"
+        "\(latex.hashValue):\(latex.utf8.count):\(isDisplay ? 1 : 0):\(palette.isDark ? 1 : 0):\(Int((fontSize * 10).rounded())):\(isStreaming ? 1 : 0)"
     }
 
     var body: some View {
@@ -3175,6 +3500,14 @@ struct OrbitMacMathBlockView: View {
             ) {
                 rendered = hit
                 return
+            }
+            if isStreaming {
+                do {
+                    try await Task.sleep(nanoseconds: 280_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
             }
             let result = await OrbitMathLatexRenderer.shared.render(
                 latex: latex,
@@ -3436,6 +3769,7 @@ struct OrbitMacInlineMediaPlayerView: View {
     @State private var timeObserverToken: Any?
     @State private var observedPlayer: AVPlayer?
     @State private var endObserver: NSObjectProtocol?
+    @State private var durationLoadTask: Task<Void, Never>?
     @State private var justCited: Bool = false
     @State private var citeResetTask: Task<Void, Never>?
     @State private var loadError: String?
@@ -3677,6 +4011,13 @@ struct OrbitMacInlineMediaPlayerView: View {
     }
 
     private func resolveMediaAsset() async {
+        teardownPlayer()
+        isPlayerActivated = false
+        currentTime = 0
+        duration = 0
+        scrubPosition = 0
+        resolvedURL = nil
+        posterURL = nil
         didResolve = false
         loadError = nil
         let url: URL?
@@ -3712,9 +4053,11 @@ struct OrbitMacInlineMediaPlayerView: View {
         isPlayerActivated = true
         observedPlayer = newPlayer
 
-        Task { @MainActor in
+        durationLoadTask?.cancel()
+        durationLoadTask = Task { @MainActor in
             do {
                 let loadedDuration = try await item.asset.load(.duration)
+                guard !Task.isCancelled, player === newPlayer else { return }
                 let secs = CMTimeGetSeconds(loadedDuration)
                 if secs.isFinite && secs > 0 {
                     duration = secs
@@ -3805,6 +4148,8 @@ struct OrbitMacInlineMediaPlayerView: View {
     }
 
     private func teardownPlayer() {
+        durationLoadTask?.cancel()
+        durationLoadTask = nil
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil

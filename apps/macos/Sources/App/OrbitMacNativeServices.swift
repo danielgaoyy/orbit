@@ -835,6 +835,12 @@ public enum OrbitMacShortcutDispatch: Equatable, Sendable {
     case zoomOut
     case resetZoom
     case doubleEscapeInterrupt
+    case closeActiveInspectorTab
+    case prevInspectorTab
+    case nextInspectorTab
+    case focusInspectorFind
+    case reloadInspectorBrowser
+    case saveActiveEditorFile
 }
 
 /// Centralized `@MainActor` AppKit `NSEvent` keyboard shortcut controller supporting all 26
@@ -930,7 +936,11 @@ public final class OrbitMacShortcutController {
             for: event,
             shortcuts: store.shortcuts,
             firstResponder: firstResponder,
-            hasPendingArchiveUndo: store.ui.lastArchivedUndo != nil
+            hasPendingArchiveUndo: store.ui.lastArchivedUndo != nil,
+            isInspectorOpen: store.sidePanel.isActiveScopeOpen,
+            activeInspectorTabKind: store.sidePanel.activeTab?.kind,
+            openInspectorTabCount: store.sidePanel.tabs.count,
+            isResponderInInspector: Self.isResponderInsideInspector(firstResponder, window: event.window)
         ) else {
             return event
         }
@@ -969,8 +979,9 @@ public final class OrbitMacShortcutController {
             return true
         }
 
-        // 3. Ghostty / PTY terminal guard: pass raw shell keys straight through to the PTY,
-        // permitting only explicit `⌘` shortcuts (excluding `⌘K` terminal clear) and `⌃\`` toggle terminal.
+        // 3. Ghostty / PTY terminal guard: pass raw shell keys AND terminal-local chords
+        // (`⌘K`, `⌘F`, `⌘=`/`⌘-`/`⌘0` font zoom, `⌘⇧D`/`⌘⌥D` splits, `⌘↑`/`⌘↓` OSC 133 jump,
+        // `⌘G`/`⌘⇧G` find nav) straight through to the terminal view while permitting `⌃\`` & global nav.
         if isResponderInsideTerminal(firstResponder) {
             let isCtrlBacktick = mods == [.control] && event.keyCode == UInt16(kVK_ANSI_Grave)
             if isCtrlBacktick {
@@ -979,22 +990,63 @@ public final class OrbitMacShortcutController {
             if !mods.contains(.command) {
                 return true
             }
-            let isCmdK = mods == [.command] && (event.keyCode == UInt16(kVK_ANSI_K) || event.charactersIgnoringModifiers?.lowercased() == "k")
-            if isCmdK {
-                return true
+            let code = event.keyCode
+            if mods == [.command] {
+                if code == UInt16(kVK_ANSI_K)
+                    || code == UInt16(kVK_ANSI_F)
+                    || code == UInt16(kVK_ANSI_Equal)
+                    || code == UInt16(kVK_ANSI_KeypadPlus)
+                    || code == UInt16(kVK_ANSI_Minus)
+                    || code == UInt16(kVK_ANSI_KeypadMinus)
+                    || code == UInt16(kVK_ANSI_0)
+                    || code == UInt16(kVK_ANSI_Keypad0)
+                    || code == UInt16(kVK_UpArrow)
+                    || code == UInt16(kVK_DownArrow)
+                    || code == UInt16(kVK_ANSI_G) {
+                    return true
+                }
+            } else if mods == [.command, .shift] {
+                if code == UInt16(kVK_ANSI_D)
+                    || code == UInt16(kVK_ANSI_G)
+                    || code == UInt16(kVK_ANSI_Equal) {
+                    return true
+                }
+            } else if mods == [.command, .option] {
+                if code == UInt16(kVK_ANSI_D)
+                    || code == UInt16(kVK_LeftArrow)
+                    || code == UInt16(kVK_RightArrow)
+                    || code == UInt16(kVK_UpArrow)
+                    || code == UInt16(kVK_DownArrow) {
+                    return true
+                }
             }
             return false
         }
 
-        // 4. Code editor guard: yield `⌘K` (inline edit), `⌘D` (multi-cursor), `⌘F` (editor find),
-        // and non-Command keys to the code editor text view.
+        // 4. Code editor guard: yield editor-local shortcuts (`⌘S` save, `⌘E` toggle view/edit,
+        // `⌘⇧E` inline AI edit, `⌘I` hover, `⌘.` quick fix, `⌘/` toggle comment, `⌘K`/`⌘D`/`⌘F`,
+        // `⌃G` go-to-line, `⌘⇧O` symbol outline, and non-Command keys) to `OrbitCodeEditorTextView`.
         if isResponderInsideCodeEditor(firstResponder) {
+            if mods == [.control] && event.keyCode == UInt16(kVK_ANSI_G) {
+                return true
+            }
             if !mods.contains(.command) {
                 return true
             }
+            let code = event.keyCode
             if mods == [.command] {
-                let code = event.keyCode
-                if code == UInt16(kVK_ANSI_K) || code == UInt16(kVK_ANSI_D) || code == UInt16(kVK_ANSI_F) {
+                if code == UInt16(kVK_ANSI_K)
+                    || code == UInt16(kVK_ANSI_D)
+                    || code == UInt16(kVK_ANSI_F)
+                    || code == UInt16(kVK_ANSI_S)
+                    || code == UInt16(kVK_ANSI_E)
+                    || code == UInt16(kVK_ANSI_I)
+                    || code == UInt16(kVK_ANSI_Period)
+                    || code == UInt16(kVK_ANSI_Slash) {
+                    return true
+                }
+            } else if mods == [.command, .shift] {
+                if code == UInt16(kVK_ANSI_E) || code == UInt16(kVK_ANSI_O) {
                     return true
                 }
             }
@@ -1048,9 +1100,41 @@ public final class OrbitMacShortcutController {
         for event: NSEvent,
         shortcuts: OrbitMacShortcutStore,
         firstResponder: NSResponder?,
-        hasPendingArchiveUndo: Bool
+        hasPendingArchiveUndo: Bool,
+        isInspectorOpen: Bool = false,
+        activeInspectorTabKind: OrbitSidePanelTabKind? = nil,
+        openInspectorTabCount: Int = 0,
+        isResponderInInspector: Bool = false
     ) -> OrbitMacShortcutDispatch? {
         let flags = relevantModifiers(from: event)
+
+        // 0. Context-aware Inspector shortcuts when Inspector is open (`⌘W`, `⌘⇧[`, `⌘⇧]`, `⌘F`, `⌘R`, `⌘S`).
+        if isInspectorOpen {
+            if flags == [.command, .shift] && openInspectorTabCount > 1 {
+                if event.keyCode == UInt16(kVK_ANSI_LeftBracket) {
+                    return .prevInspectorTab
+                }
+                if event.keyCode == UInt16(kVK_ANSI_RightBracket) {
+                    return .nextInspectorTab
+                }
+            }
+            if isResponderInInspector {
+                if flags == [.command] && event.keyCode == UInt16(kVK_ANSI_W) && openInspectorTabCount > 0 {
+                    return .closeActiveInspectorTab
+                }
+                if flags == [.command] && event.keyCode == UInt16(kVK_ANSI_R) && activeInspectorTabKind == .browser {
+                    return .reloadInspectorBrowser
+                }
+                if flags == [.command] && event.keyCode == UInt16(kVK_ANSI_S) && activeInspectorTabKind == .fileViewer {
+                    return .saveActiveEditorFile
+                }
+                if flags == [.command] && event.keyCode == UInt16(kVK_ANSI_F),
+                   let kind = activeInspectorTabKind,
+                   (kind == .review || kind == .files || kind == .fileViewer) {
+                    return .focusInspectorFind
+                }
+            }
+        }
 
         // 1. OS-reserved Window Zoom (`⌘=`, `⌘⇧=`, `⌘+`, `⌘-`, `⌘0` + Keypad equivalents)
         if flags == [.command] || flags == [.command, .shift] {
@@ -1119,6 +1203,13 @@ public final class OrbitMacShortcutController {
         event.modifierFlags
             .intersection(.deviceIndependentFlagsMask)
             .intersection([.command, .control, .option, .shift])
+    }
+
+    private static func isResponderInsideInspector(_ responder: NSResponder?, window: NSWindow?) -> Bool {
+        if let controller = window?.windowController as? MainWorkspaceWindowController {
+            return controller.isResponderInsideInspector(responder)
+        }
+        return false
     }
 
     private static func isResponderInsideTerminal(_ responder: NSResponder?) -> Bool {

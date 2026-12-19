@@ -833,6 +833,7 @@ extension OrbitMacAppStore {
             }
             guard let self, self.session != nil else { return }
             self.stagePool.evict(targetScope)
+            self.cleanupInspectorResources(for: targetScope)
             let draftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: agentId)
             self.attachmentsByDraftKey.removeValue(forKey: draftKey)
             if wasSelected {
@@ -899,6 +900,7 @@ extension OrbitMacAppStore {
                     )
                 )
                 self.stagePool.evict(targetScope)
+                self.cleanupInspectorResources(for: targetScope)
                 self.attachmentsByDraftKey.removeValue(forKey: draftKey)
                 if wasSelected {
                     if let nextSibling {

@@ -1466,6 +1466,27 @@ impl OrbitAppCore {
                     } else {
                         None
                     };
+                    let prev_streaming_text_len = match &event.payload {
+                        TimelinePayload::AssistantMessage {
+                            item_id,
+                            streaming: true,
+                            ..
+                        } => list.iter().rev().find_map(|existing| {
+                            if let TimelinePayload::AssistantMessage {
+                                item_id: existing_id,
+                                text,
+                                streaming: true,
+                                ..
+                            } = &existing.payload
+                                && existing_id == item_id
+                            {
+                                Some(text.len())
+                            } else {
+                                None
+                            }
+                        }),
+                        _ => None,
+                    };
                     let live_event_to_persist = (live_seq > 0).then(|| event.clone());
                     let idx = list.coalesce(*event);
                     let mut dirty_idx = dirty_index_for_event(list, idx, &list[idx].payload);
@@ -1475,7 +1496,10 @@ impl OrbitAppCore {
                         force_full_dirty = true;
                         state.rewound_agents.insert(agent_id.clone());
                     }
-                    let aux_dirty = payload_affects_auxiliary_state(&list[idx].payload);
+                    let aux_dirty = payload_delta_affects_auxiliary_state(
+                        prev_streaming_text_len,
+                        &list[idx].payload,
+                    );
                     let pruned_orphaned_opt = if is_committed_prompt {
                         state.prune_orphaned_optimistic_prompts_on_committed_prompt(
                             &agent_id,
@@ -1733,11 +1757,17 @@ impl OrbitAppCore {
                         policy: policy.clone(),
                         active_failovers: active_failovers.clone(),
                     };
+                    let slots_changed = state.account_slots != slots
+                        || state.account_capabilities != capabilities
+                        || state.account_failover_policy != policy
+                        || state.active_failovers != active_failovers;
                     state.account_slots = slots;
                     state.account_capabilities = capabilities;
                     state.account_failover_policy = policy;
                     state.active_failovers = active_failovers;
-                    notify_host = true;
+                    if slots_changed {
+                        notify_host = true;
+                    }
                     if let Some(req_id) = request_id {
                         state.pending_rpcs.resolve_with(req_id, || snap);
                     }

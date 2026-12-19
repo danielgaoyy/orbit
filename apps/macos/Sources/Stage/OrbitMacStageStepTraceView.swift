@@ -53,6 +53,159 @@ final class OrbitMacDisclosureCoordinator {
     }
 }
 
+// MARK: - Bounded Step-Trace Presentation Cache (Eliminates Per-Render JSON & 15-Regex Reparsing)
+
+@MainActor
+private enum OrbitStepTracePresentationCache {
+    private final class StringArrayBox: NSObject {
+        let value: [String]
+        init(_ value: [String]) { self.value = value }
+    }
+
+    private final class PeerArgsBox: NSObject {
+        let recipient: String?
+        let message: String?
+        init(recipient: String?, message: String?) {
+            self.recipient = recipient
+            self.message = message
+        }
+    }
+
+    private final class DirectAgentMsgBox: NSObject {
+        let presentation: OrbitDirectAgentMessagePresentation
+        let resolvedBody: String
+        let preview: String
+        init(presentation: OrbitDirectAgentMessagePresentation, resolvedBody: String, preview: String) {
+            self.presentation = presentation
+            self.resolvedBody = resolvedBody
+            self.preview = preview
+        }
+    }
+
+    private final class CleanReportBox: NSObject {
+        let cleanBody: String
+        let preview: String
+        init(cleanBody: String, preview: String) {
+            self.cleanBody = cleanBody
+            self.preview = preview
+        }
+    }
+
+    private static let stringArrayCache: NSCache<NSString, StringArrayBox> = {
+        let c = NSCache<NSString, StringArrayBox>()
+        c.countLimit = 256
+        return c
+    }()
+
+    private static let peerArgsCache: NSCache<NSString, PeerArgsBox> = {
+        let c = NSCache<NSString, PeerArgsBox>()
+        c.countLimit = 256
+        return c
+    }()
+
+    private static let directAgentMsgCache: NSCache<NSString, DirectAgentMsgBox> = {
+        let c = NSCache<NSString, DirectAgentMsgBox>()
+        c.countLimit = 256
+        return c
+    }()
+
+    private static let cleanReportCache: NSCache<NSString, CleanReportBox> = {
+        let c = NSCache<NSString, CleanReportBox>()
+        c.countLimit = 256
+        return c
+    }()
+
+    static func stringArray(key: String, fromJson raw: String) -> [String] {
+        let cacheKey = "\(key):\(raw.hashValue):\(raw.utf8.count)" as NSString
+        if let hit = stringArrayCache.object(forKey: cacheKey) {
+            return hit.value
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed: [String]
+        if trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let list = obj[key] as? [Any] {
+            parsed = list.compactMap { item -> String? in
+                guard let s = item as? String else { return nil }
+                let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return clean.isEmpty ? nil : clean
+            }
+        } else {
+            parsed = []
+        }
+        stringArrayCache.setObject(StringArrayBox(parsed), forKey: cacheKey)
+        return parsed
+    }
+
+    static func peerMessageArgs(_ raw: String) -> (recipient: String?, message: String?) {
+        let cacheKey = "\(raw.hashValue):\(raw.utf8.count)" as NSString
+        if let hit = peerArgsCache.object(forKey: cacheKey) {
+            return (hit.recipient, hit.message)
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"),
+              let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            peerArgsCache.setObject(PeerArgsBox(recipient: nil, message: nil), forKey: cacheKey)
+            return (nil, nil)
+        }
+        func firstString(_ keys: [String]) -> String? {
+            for k in keys {
+                if let val = obj[k] as? String {
+                    let clean = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { return clean }
+                }
+            }
+            return nil
+        }
+        let recipient = firstString(["Recipient", "recipient", "agent_id", "target_agent_id", "to", "peer"])
+        let message = firstString(["Message", "message", "prompt", "text", "content"])
+        peerArgsCache.setObject(PeerArgsBox(recipient: recipient, message: message), forKey: cacheKey)
+        return (recipient, message)
+    }
+
+    static func directAgentMessage(
+        text: String,
+        sourceAgentId: String?,
+        sourceHostId: String?,
+        sourceTitle: String?,
+        event: String?
+    ) -> (presentation: OrbitDirectAgentMessagePresentation, resolvedBody: String, preview: String) {
+        let key = "\(text.hashValue):\(text.utf8.count):\(sourceAgentId ?? ""):\(sourceHostId ?? ""):\(sourceTitle ?? ""):\(event ?? "")" as NSString
+        if let hit = directAgentMsgCache.object(forKey: key) {
+            return (hit.presentation, hit.resolvedBody, hit.preview)
+        }
+        let cleaned = OrbitStageParityLogic.extractDirectAgentMessagePresentation(
+            text,
+            sourceAgentId: sourceAgentId,
+            sourceHostId: sourceHostId,
+            sourceTitle: sourceTitle,
+            event: event
+        )
+        let resolvedBody = cleaned.cleanText.isEmpty
+            ? OrbitStageParityLogic.extractCleanAgentMessageBody(text)
+            : cleaned.cleanText
+        let preview = OrbitStageParityLogic.formatCleanAgentMessagePreview(resolvedBody)
+        directAgentMsgCache.setObject(
+            DirectAgentMsgBox(presentation: cleaned, resolvedBody: resolvedBody, preview: preview),
+            forKey: key
+        )
+        return (cleaned, resolvedBody, preview)
+    }
+
+    static func cleanFinishReport(text: String) -> (cleanBody: String, preview: String) {
+        let key = "\(text.hashValue):\(text.utf8.count)" as NSString
+        if let hit = cleanReportCache.object(forKey: key) {
+            return (hit.cleanBody, hit.preview)
+        }
+        let cleanBody = OrbitStageParityLogic.extractCleanAgentMessageBody(text)
+        let preview = OrbitStageParityLogic.formatCleanAgentMessagePreview(cleanBody)
+        cleanReportCache.setObject(CleanReportBox(cleanBody: cleanBody, preview: preview), forKey: key)
+        return (cleanBody, preview)
+    }
+}
+
 // MARK: - Native macOS Step Disclosures, Vertical Trace Rail, Tool Rows, Inline Diffs & Milestones
 
 /// Completed-turn summary disclosure (`Worked for 12s` / `6 steps`), honoring `stepDisplayMode`
@@ -68,6 +221,7 @@ struct OrbitMacTurnWorkedDisclosure: View {
     let anchorSeq: Int64
     let stepDisplayMode: OrbitMacWindowPreferences.StepDisplayMode
     let liveSubagents: [OrbitOverviewSubagentItem]
+    var subagentEntries: [FfiSessionSubagentEntry] = []
     let onAskSideQuestion: ((String) -> Void)?
 
     @State private var isExpanded: Bool
@@ -85,6 +239,7 @@ struct OrbitMacTurnWorkedDisclosure: View {
         anchorSeq: Int64 = 0,
         stepDisplayMode: OrbitMacWindowPreferences.StepDisplayMode = .expandActive,
         liveSubagents: [OrbitOverviewSubagentItem] = [],
+        subagentEntries: [FfiSessionSubagentEntry] = [],
         onAskSideQuestion: ((String) -> Void)? = nil
     ) {
         self.fold = fold
@@ -97,6 +252,7 @@ struct OrbitMacTurnWorkedDisclosure: View {
         self.anchorSeq = anchorSeq
         self.stepDisplayMode = stepDisplayMode
         self.liveSubagents = liveSubagents
+        self.subagentEntries = subagentEntries
         self.onAskSideQuestion = onAskSideQuestion
 
         let saved = OrbitMacDisclosureCoordinator.shared.peek(
@@ -190,7 +346,26 @@ struct OrbitMacTurnWorkedDisclosure: View {
                     highlightQuery: highlightQuery,
                     router: router,
                     liveSubagents: liveSubagents,
+                    subagentEntries: subagentEntries,
                     onAskSideQuestion: onAskSideQuestion
+                )
+            }
+        }
+        .onChange(of: "\(agentId)::\(turnIndex)::\(anchorSeq)") { _, _ in
+            if let saved = OrbitMacDisclosureCoordinator.shared.peek(
+                agentId: agentId,
+                turnIndex: turnIndex,
+                workOrdinal: -1,
+                anchorSeq: anchorSeq
+            ) {
+                hasManualOverride = true
+                isExpanded = saved
+            } else {
+                hasManualOverride = false
+                isExpanded = OrbitMacDisclosureCoordinator.defaultExpanded(
+                    mode: stepDisplayMode,
+                    isWorkActive: false,
+                    autoOpenForError: fold.autoOpenForError
                 )
             }
         }
@@ -213,7 +388,7 @@ struct OrbitMacTurnWorkedDisclosure: View {
 /// Interleaved or live step-group disclosure inside a turn with `stepDisplayMode`,
 /// 400-entry LRU manual toggle persistence, and a 300ms settle cooldown so manual toggles
 /// never fight live streaming transitions.
-struct OrbitMacStepGroupDisclosure: View {
+struct OrbitMacStepGroupDisclosure: View, Equatable {
     private static let autoCollapseCooldownNs: UInt64 = 300_000_000
 
     let items: [FfiTimelineItem]
@@ -232,6 +407,7 @@ struct OrbitMacStepGroupDisclosure: View {
     let anchorSeq: Int64
     let stepDisplayMode: OrbitMacWindowPreferences.StepDisplayMode
     let liveSubagents: [OrbitOverviewSubagentItem]
+    let subagentEntries: [FfiSessionSubagentEntry]
     let onAskSideQuestion: ((String) -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -239,6 +415,26 @@ struct OrbitMacStepGroupDisclosure: View {
     @State private var hasManualOverride: Bool
     @State private var isHeaderHovered: Bool = false
     @State private var autoCollapseTask: Task<Void, Never>? = nil
+
+    static func == (lhs: OrbitMacStepGroupDisclosure, rhs: OrbitMacStepGroupDisclosure) -> Bool {
+        lhs.router === rhs.router
+            && lhs.isWorkActive == rhs.isWorkActive
+            && lhs.autoOpenForError == rhs.autoOpenForError
+            && lhs.liveStartedAtMs == rhs.liveStartedAtMs
+            && lhs.foldHint == rhs.foldHint
+            && lhs.cwd == rhs.cwd
+            && lhs.density == rhs.density
+            && lhs.highlightQuery == rhs.highlightQuery
+            && lhs.agentId == rhs.agentId
+            && lhs.turnIndex == rhs.turnIndex
+            && lhs.workOrdinal == rhs.workOrdinal
+            && lhs.anchorSeq == rhs.anchorSeq
+            && lhs.stepDisplayMode == rhs.stepDisplayMode
+            && lhs.liveSubagents == rhs.liveSubagents
+            && lhs.subagentEntries == rhs.subagentEntries
+            && lhs.summary == rhs.summary
+            && lhs.items == rhs.items
+    }
 
     init(
         items: [FfiTimelineItem],
@@ -257,6 +453,7 @@ struct OrbitMacStepGroupDisclosure: View {
         anchorSeq: Int64 = 0,
         stepDisplayMode: OrbitMacWindowPreferences.StepDisplayMode = .expandActive,
         liveSubagents: [OrbitOverviewSubagentItem] = [],
+        subagentEntries: [FfiSessionSubagentEntry] = [],
         onAskSideQuestion: ((String) -> Void)? = nil
     ) {
         self.items = items
@@ -275,6 +472,7 @@ struct OrbitMacStepGroupDisclosure: View {
         self.anchorSeq = anchorSeq
         self.stepDisplayMode = stepDisplayMode
         self.liveSubagents = liveSubagents
+        self.subagentEntries = subagentEntries
         self.onAskSideQuestion = onAskSideQuestion
 
         let saved = OrbitMacDisclosureCoordinator.shared.peek(
@@ -375,7 +573,7 @@ struct OrbitMacStepGroupDisclosure: View {
                                     .symbolEffect(
                                         .pulse.byLayer,
                                         options: .repeating.speed(0.85),
-                                        isActive: !reduceMotion
+                                        isActive: !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
                                     )
                                     .frame(width: 12, height: 12)
                             } else {
@@ -451,6 +649,7 @@ struct OrbitMacStepGroupDisclosure: View {
                         highlightQuery: highlightQuery,
                         router: router,
                         liveSubagents: liveSubagents,
+                        subagentEntries: subagentEntries,
                         onAskSideQuestion: onAskSideQuestion
                     )
                 }
@@ -547,19 +746,27 @@ struct OrbitMacStepGroupDisclosure: View {
     }
 }
 
-/// Live 1-second ticking elapsed duration label using native SwiftUI `TimelineView`.
+/// Live 1-second ticking elapsed duration label that automatically pauses when app/window is hidden or occluded.
 struct OrbitMacLiveElapsedLabel: View {
     let startedAtMs: Int64
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1.0)) { context in
-            let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
-            let elapsedMs = max(0, nowMs - startedAtMs)
-            if elapsedMs >= 1_000 {
-                Text(OrbitMacStageLogic.formatCompactDuration(ms: elapsedMs))
-                    .font(.system(size: 11.5, weight: .regular).monospacedDigit())
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+        if OrbitMacAppVisibilityState.shared.isVisible {
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                elapsedText(nowMs: Int64(context.date.timeIntervalSince1970 * 1_000))
             }
+        } else {
+            elapsedText(nowMs: Int64(Date().timeIntervalSince1970 * 1_000))
+        }
+    }
+
+    @ViewBuilder
+    private func elapsedText(nowMs: Int64) -> some View {
+        let elapsedMs = max(0, nowMs - startedAtMs)
+        if elapsedMs >= 1_000 {
+            Text(OrbitMacStageLogic.formatCompactDuration(ms: elapsedMs))
+                .font(.system(size: 11.5, weight: .regular).monospacedDigit())
+                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
         }
     }
 }
@@ -575,6 +782,7 @@ struct OrbitMacStepTimelineRail: View {
     let highlightQuery: String
     let router: OrbitMacStageActionRouter
     var liveSubagents: [OrbitOverviewSubagentItem] = []
+    var subagentEntries: [FfiSessionSubagentEntry] = []
     var onAskSideQuestion: ((String) -> Void)? = nil
 
     @State private var revealedEarlier: Bool = false
@@ -642,8 +850,10 @@ struct OrbitMacStepTimelineRail: View {
                         highlightQuery: highlightQuery,
                         router: router,
                         liveSubagents: liveSubagents,
+                        subagentEntries: subagentEntries,
                         onAskSideQuestion: onAskSideQuestion
                     )
+                    .equatable()
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -679,7 +889,10 @@ struct OrbitMacStepTimelineRail: View {
 }
 
 /// Individual step row inside the vertical trace rail (Thinking, Tool Call, Timer, WaitAgents, Peer Message, Interim Commentary, Resolved Approval).
-private struct OrbitMacStepItemRow: View {
+private struct OrbitMacStepItemRow: View, Equatable {
+    private static let maxShellPreviewBytes = 24_576
+    private static let maxShellPreviewLines = 400
+
     let item: FfiTimelineItem
     let cwd: String
     let density: OrbitPlatformDensity
@@ -688,10 +901,28 @@ private struct OrbitMacStepItemRow: View {
     let highlightQuery: String
     let router: OrbitMacStageActionRouter
     let liveSubagents: [OrbitOverviewSubagentItem]
+    let subagentEntries: [FfiSessionSubagentEntry]
     let onAskSideQuestion: ((String) -> Void)?
 
     @State private var isExpanded: Bool = false
     @State private var initializedExpansion: Bool = false
+    @State private var showFullShellOutput: Bool = false
+
+    private var effectiveAskSideQuestion: ((String) -> Void)? {
+        onAskSideQuestion ?? router.onAskSideQuestion
+    }
+
+    static func == (lhs: OrbitMacStepItemRow, rhs: OrbitMacStepItemRow) -> Bool {
+        lhs.router === rhs.router
+            && lhs.cwd == rhs.cwd
+            && lhs.density == rhs.density
+            && lhs.isActivelyThinking == rhs.isActivelyThinking
+            && lhs.autoExpandError == rhs.autoExpandError
+            && lhs.highlightQuery == rhs.highlightQuery
+            && lhs.liveSubagents == rhs.liveSubagents
+            && lhs.subagentEntries == rhs.subagentEntries
+            && lhs.item == rhs.item
+    }
 
     var body: some View {
         Group {
@@ -830,6 +1061,7 @@ private struct OrbitMacStepItemRow: View {
                             density: density,
                             compact: true,
                             highlightQuery: highlightQuery,
+                            subagentEntries: subagentEntries,
                             router: router
                         )
                         .equatable()
@@ -866,6 +1098,7 @@ private struct OrbitMacStepItemRow: View {
                             density: density,
                             compact: true,
                             highlightQuery: highlightQuery,
+                            subagentEntries: subagentEntries,
                             router: router
                         )
                         .equatable()
@@ -1046,9 +1279,9 @@ private struct OrbitMacStepItemRow: View {
                 }
                 .buttonStyle(.plain)
 
-                if isError, let onAskSideQuestion {
+                if isError, let askSide = effectiveAskSideQuestion {
                     OrbitMacAskBtwFailureButton {
-                        onAskSideQuestion(
+                        askSide(
                             Self.buildFailureBtwPrompt(
                                 verb: step.verb,
                                 target: step.target,
@@ -1176,9 +1409,9 @@ private struct OrbitMacStepItemRow: View {
                 }
                 .buttonStyle(.plain)
 
-                if isError, let onAskSideQuestion {
+                if isError, let askSide = effectiveAskSideQuestion {
                     OrbitMacAskBtwFailureButton {
-                        onAskSideQuestion(
+                        askSide(
                             Self.buildFailureBtwPrompt(
                                 verb: actionVerb,
                                 target: scheduleSummary ?? "",
@@ -1286,9 +1519,9 @@ private struct OrbitMacStepItemRow: View {
 
                 Spacer(minLength: 4)
 
-                if isError, let onAskSideQuestion {
+                if isError, let askSide = effectiveAskSideQuestion {
                     OrbitMacAskBtwFailureButton {
-                        onAskSideQuestion(
+                        askSide(
                             Self.buildFailureBtwPrompt(
                                 verb: headline,
                                 target: agentIds.joined(separator: ", "),
@@ -1432,9 +1665,9 @@ private struct OrbitMacStepItemRow: View {
                     .help(OrbitL10n.fmt("Open %@", recipientLabel))
                 }
 
-                if isError, let onAskSideQuestion {
+                if isError, let askSide = effectiveAskSideQuestion {
                     OrbitMacAskBtwFailureButton {
-                        onAskSideQuestion(
+                        askSide(
                             Self.buildFailureBtwPrompt(
                                 verb: toolName,
                                 target: recipientLabel,
@@ -1467,39 +1700,34 @@ private struct OrbitMacStepItemRow: View {
     }
 
     private static func extractStringArray(key: String, fromJson raw: String) -> [String] {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("{"),
-              let data = trimmed.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = obj[key] as? [Any] else {
-            return []
-        }
-        return list.compactMap { item -> String? in
-            guard let s = item as? String else { return nil }
-            let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            return clean.isEmpty ? nil : clean
-        }
+        OrbitStepTracePresentationCache.stringArray(key: key, fromJson: raw)
     }
 
     private static func parsePeerMessageArgs(_ raw: String) -> (recipient: String?, message: String?) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("{"),
-              let data = trimmed.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return (nil, nil)
+        OrbitStepTracePresentationCache.peerMessageArgs(raw)
+    }
+
+    private static func boundedShellPreview(_ output: String) -> (text: String, wasTruncated: Bool) {
+        if output.utf8.count <= maxShellPreviewBytes
+            && !OrbitMacStageLogic.lineCountExceeds(output, threshold: maxShellPreviewLines) {
+            return (output, false)
         }
-        func firstString(_ keys: [String]) -> String? {
-            for k in keys {
-                if let val = obj[k] as? String {
-                    let clean = val.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !clean.isEmpty { return clean }
-                }
+        var linesCount = 0
+        var endIdx = output.startIndex
+        var bytesCount = 0
+        for idx in output.indices {
+            let ch = output[idx]
+            bytesCount += ch.utf8.count
+            if ch == "\n" {
+                linesCount += 1
             }
-            return nil
+            if bytesCount >= maxShellPreviewBytes || linesCount >= maxShellPreviewLines {
+                endIdx = idx
+                break
+            }
+            endIdx = output.index(after: idx)
         }
-        let recipient = firstString(["Recipient", "recipient", "agent_id", "target_agent_id", "to", "peer"])
-        let message = firstString(["Message", "message", "prompt", "text", "content"])
-        return (recipient, message)
+        return (String(output[..<endIdx]), true)
     }
 
     private static func buildFailureBtwPrompt(
@@ -1557,8 +1785,18 @@ private struct OrbitMacStepItemRow: View {
                                 .foregroundStyle(Color(nsColor: .labelColor))
                         }
                         if let output = outputPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !output.isEmpty {
-                            Text(output)
+                            let bounded = showFullShellOutput
+                                ? (text: output, wasTruncated: false)
+                                : Self.boundedShellPreview(output)
+                            Text(bounded.text)
                                 .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            if bounded.wasTruncated {
+                                Button(OrbitL10n.fmt("Show full output (%d KB)", max(1, output.utf8.count / 1024))) {
+                                    showFullShellOutput = true
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 11, weight: .medium))
+                            }
                         } else if status != .running {
                             Text(OrbitL10n.tr("No output"))
                                 .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
@@ -1702,15 +1940,25 @@ struct OrbitMacInlineDiffPreview: View {
     var onOpenDiffReview: (() -> Void)? = nil
 
     var body: some View {
-        let nonMeta = lines.filter { $0.kind != .meta }
-        let visibleCount = min(80, nonMeta.count)
-        let remaining = max(0, nonMeta.count - visibleCount)
+        let (visibleLines, remaining): ([FfiDiffLine], Int) = {
+            var collected: [FfiDiffLine] = []
+            collected.reserveCapacity(min(80, lines.count))
+            var extra = 0
+            for line in lines where line.kind != .meta {
+                if collected.count < 80 {
+                    collected.append(line)
+                } else {
+                    extra += 1
+                }
+            }
+            return (collected, extra)
+        }()
 
         VStack(alignment: .leading, spacing: 0) {
             ScrollView([.vertical, .horizontal], showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(0..<visibleCount, id: \.self) { idx in
-                        let line = nonMeta[idx]
+                    ForEach(visibleLines.indices, id: \.self) { idx in
+                        let line = visibleLines[idx]
                         HStack(spacing: 6) {
                             Text(prefix(for: line.kind))
                                 .foregroundStyle(foreground(for: line.kind).opacity(0.7))
@@ -2207,6 +2455,7 @@ struct OrbitMacInlineAgentMessageCard: View {
     let blocks: [FfiRichBlock]
     let density: OrbitPlatformDensity
     let highlightQuery: String
+    var subagentEntries: [FfiSessionSubagentEntry] = []
     let router: OrbitMacStageActionRouter
     var kind: FfiAgentMessageKind = .directMessage
     var event: String? = nil
@@ -2217,16 +2466,15 @@ struct OrbitMacInlineAgentMessageCard: View {
     @State private var isExpanded: Bool = false
 
     var body: some View {
-        let cleaned = OrbitStageParityLogic.extractDirectAgentMessagePresentation(
-            text,
+        let cached = OrbitStepTracePresentationCache.directAgentMessage(
+            text: text,
             sourceAgentId: sourceAgentId,
             sourceHostId: sourceHostId,
             sourceTitle: sourceTitle,
             event: event
         )
-        let resolvedBody = cleaned.cleanText.isEmpty
-            ? OrbitStageParityLogic.extractCleanAgentMessageBody(text)
-            : cleaned.cleanText
+        let cleaned = cached.presentation
+        let resolvedBody = cached.resolvedBody
         let resolvedTitle = cleaned.sourceTitle ?? sourceTitle ?? OrbitL10n.tr("Peer agent")
         let resolvedAgentId = cleaned.sourceAgentId ?? sourceAgentId
         let resolvedHostId = cleaned.sourceHostId ?? sourceHostId
@@ -2234,7 +2482,7 @@ struct OrbitMacInlineAgentMessageCard: View {
         if kind == .heartbeat {
             OrbitMacWakeupRow(label: resolvedBody.isEmpty ? OrbitL10n.tr("Heartbeat") : resolvedBody)
         } else if !resolvedBody.isEmpty || !blocks.isEmpty || permissionContext != nil {
-            let preview = OrbitStageParityLogic.formatCleanAgentMessagePreview(resolvedBody)
+            let preview = cached.preview
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 7) {
                     Button {
@@ -2316,6 +2564,7 @@ struct OrbitMacInlineAgentMessageCard: View {
                             density: density,
                             compact: true,
                             highlightQuery: highlightQuery,
+                            subagentEntries: subagentEntries,
                             router: router
                         )
                         .equatable()
@@ -2327,7 +2576,7 @@ struct OrbitMacInlineAgentMessageCard: View {
                         checkpoint: checkpoint,
                         fallbackHostId: resolvedHostId,
                         onOpenSubagent: { router.onOpenSubagent(checkpoint.childAgentId, resolvedTitle) },
-                        onDecision: onResolvePermissionCheckpoint
+                        onDecision: onResolvePermissionCheckpoint ?? router.onResolvePermissionCheckpoint
                     )
                 }
             }
@@ -2357,6 +2606,7 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
     let permissionContext: FfiPermissionCheckpointRef?
     let density: OrbitPlatformDensity
     let highlightQuery: String
+    var subagentEntries: [FfiSessionSubagentEntry] = []
     let router: OrbitMacStageActionRouter
     var onResolvePermissionCheckpoint: ((String, String, String, String) async -> Bool)? = nil
 
@@ -2377,8 +2627,9 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
     }
 
     var body: some View {
-        let cleanBody = OrbitStageParityLogic.extractCleanAgentMessageBody(text)
-        let preview = OrbitStageParityLogic.formatCleanAgentMessagePreview(cleanBody)
+        let cached = OrbitStepTracePresentationCache.cleanFinishReport(text: text)
+        let cleanBody = cached.cleanBody
+        let preview = cached.preview
         let workerTitle = sourceTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             ? (sourceTitle ?? OrbitL10n.tr("Worker"))
             : OrbitL10n.tr("Worker")
@@ -2467,6 +2718,7 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
                     density: density,
                     compact: true,
                     highlightQuery: highlightQuery,
+                    subagentEntries: subagentEntries,
                     router: router
                 )
                 .equatable()
@@ -2477,7 +2729,7 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
                     checkpoint: checkpoint,
                     fallbackHostId: sourceHostId,
                     onOpenSubagent: { router.onOpenSubagent(checkpoint.childAgentId, workerTitle) },
-                    onDecision: onResolvePermissionCheckpoint
+                    onDecision: onResolvePermissionCheckpoint ?? router.onResolvePermissionCheckpoint
                 )
             }
         }
@@ -2504,6 +2756,7 @@ private struct OrbitMacInlinePermissionCheckpointBar: View {
     @State private var resolvedLocally: String? = nil
     @State private var isSubmitting: Bool = false
     @State private var failedLocally: Bool = false
+    @State private var submitTask: Task<Void, Never>? = nil
 
     var body: some View {
         let hostId = (checkpoint.childHostId?.isEmpty == false ? checkpoint.childHostId : nil) ?? fallbackHostId ?? ""
@@ -2586,9 +2839,15 @@ private struct OrbitMacInlinePermissionCheckpointBar: View {
                 .strokeBorder(Color(nsColor: .systemOrange).opacity(0.28), lineWidth: 0.5)
         )
         .onChange(of: checkpoint.permissionRequestId) { _, _ in
+            submitTask?.cancel()
+            submitTask = nil
             resolvedLocally = nil
             isSubmitting = false
             failedLocally = false
+        }
+        .onDisappear {
+            submitTask?.cancel()
+            submitTask = nil
         }
     }
 
@@ -2599,16 +2858,21 @@ private struct OrbitMacInlinePermissionCheckpointBar: View {
         onDecision: @escaping (String, String, String, String) async -> Bool
     ) {
         guard !isSubmitting else { return }
+        let expectedRequestId = checkpoint.permissionRequestId
+        let childAgentId = checkpoint.childAgentId
         isSubmitting = true
         failedLocally = false
-        Task { @MainActor in
+        submitTask?.cancel()
+        submitTask = Task { @MainActor in
             let ok = await onDecision(
                 hostId,
-                checkpoint.childAgentId,
-                checkpoint.permissionRequestId,
+                childAgentId,
+                expectedRequestId,
                 token
             )
+            guard !Task.isCancelled, checkpoint.permissionRequestId == expectedRequestId else { return }
             isSubmitting = false
+            submitTask = nil
             if ok {
                 resolvedLocally = resolvedLabel
                 failedLocally = false

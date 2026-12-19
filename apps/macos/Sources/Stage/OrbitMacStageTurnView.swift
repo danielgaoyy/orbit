@@ -13,7 +13,8 @@ final class OrbitTurnHoverState {
 }
 
 /// Single shared 30-second relative timestamp clock for the entire Stage, replacing `2×N`
-/// per-turn `TimelineView` schedules. Automatically stops when no visible recent labels subscribe.
+/// per-turn `TimelineView` schedules. Automatically stops when no visible recent labels subscribe
+/// OR whenever the app is hidden/minimized/occluded.
 @MainActor
 @Observable
 final class OrbitStageRelativeClock {
@@ -26,8 +27,39 @@ final class OrbitStageRelativeClock {
     @ObservationIgnored
     private var tickTask: Task<Void, Never>?
 
+    private init() {
+        OrbitMacAppVisibilityState.shared.addListener(self) { [weak self] isVisible in
+            self?.handleVisibilityChange(isVisible)
+        }
+    }
+
     func retainSubscriber() {
         subscriberCount += 1
+        startLoopIfNeeded()
+    }
+
+    func releaseSubscriber() {
+        subscriberCount = max(0, subscriberCount - 1)
+        if subscriberCount == 0 {
+            tickTask?.cancel()
+            tickTask = nil
+        }
+    }
+
+    private func handleVisibilityChange(_ isVisible: Bool) {
+        if isVisible {
+            if subscriberCount > 0 {
+                nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+                startLoopIfNeeded()
+            }
+        } else {
+            tickTask?.cancel()
+            tickTask = nil
+        }
+    }
+
+    private func startLoopIfNeeded() {
+        guard subscriberCount > 0, OrbitMacAppVisibilityState.shared.isVisible else { return }
         if tickTask == nil {
             nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
             tickTask = Task { @MainActor [weak self] in
@@ -37,18 +69,15 @@ final class OrbitStageRelativeClock {
                     } catch {
                         return
                     }
-                    guard let self, self.subscriberCount > 0 else { return }
+                    guard let self,
+                          self.subscriberCount > 0,
+                          OrbitMacAppVisibilityState.shared.isVisible else {
+                        self?.tickTask = nil
+                        return
+                    }
                     self.nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
                 }
             }
-        }
-    }
-
-    func releaseSubscriber() {
-        subscriberCount = max(0, subscriberCount - 1)
-        if subscriberCount == 0 {
-            tickTask?.cancel()
-            tickTask = nil
         }
     }
 }
@@ -83,6 +112,7 @@ private struct OrbitPromptClampMaskModifier: ViewModifier {
 
 struct OrbitMacStageTurnCardView: View, Equatable {
     let turn: FfiStageTurn
+    var turnVersion: UInt64 = 0
     let cwd: String
     let density: OrbitPlatformDensity
     let isTurnActive: Bool
@@ -99,13 +129,14 @@ struct OrbitMacStageTurnCardView: View, Equatable {
     var isWaitingOnlyOnBackgroundTasks: Bool = false
     var foregroundPhase: FfiForegroundTurnPhase? = nil
     var liveSubagents: [OrbitOverviewSubagentItem] = []
+    var subagentEntries: [FfiSessionSubagentEntry] = []
     var onAskSideQuestion: ((String) -> Void)? = nil
     var onResolvePermissionCheckpoint: ((String, String, String, String) async -> Bool)? = nil
 
     @State private var hoverState = OrbitTurnHoverState()
 
     static func == (lhs: OrbitMacStageTurnCardView, rhs: OrbitMacStageTurnCardView) -> Bool {
-        lhs.router === rhs.router
+        guard lhs.router === rhs.router
             && lhs.isTurnActive == rhs.isTurnActive
             && lhs.isLastTurn == rhs.isLastTurn
             && lhs.isHighlighted == rhs.isHighlighted
@@ -121,7 +152,15 @@ struct OrbitMacStageTurnCardView: View, Equatable {
             && lhs.isWaitingOnlyOnBackgroundTasks == rhs.isWaitingOnlyOnBackgroundTasks
             && lhs.foregroundPhase == rhs.foregroundPhase
             && lhs.liveSubagents == rhs.liveSubagents
-            && lhs.turn == rhs.turn
+            && lhs.subagentEntries == rhs.subagentEntries else {
+            return false
+        }
+        // O(1) turn equality via monotonic per-turn version tracked by OrbitStageStore;
+        // falls back to full structural equality for standalone callers/tests with turnVersion == 0.
+        if lhs.turnVersion > 0 && rhs.turnVersion > 0 {
+            return lhs.turnVersion == rhs.turnVersion && lhs.turn.key == rhs.turn.key
+        }
+        return lhs.turn == rhs.turn
     }
 
     var body: some View {
@@ -215,6 +254,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                                 anchorSeq: Int64(turn.anchorSeq),
                                 stepDisplayMode: stepDisplayMode,
                                 liveSubagents: liveSubagents,
+                                subagentEntries: subagentEntries,
                                 onAskSideQuestion: onAskSideQuestion
                             )
                             segmentView(trailingSeg, isLastSegment: true)
@@ -312,6 +352,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                         permissionContext: permissionContext,
                         density: density,
                         highlightQuery: highlightQuery,
+                        subagentEntries: subagentEntries,
                         router: router,
                         onResolvePermissionCheckpoint: onResolvePermissionCheckpoint
                     )
@@ -324,6 +365,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                         blocks: blocks,
                         density: density,
                         highlightQuery: highlightQuery,
+                        subagentEntries: subagentEntries,
                         router: router,
                         kind: kind,
                         event: resolvedEvent,
@@ -341,17 +383,20 @@ struct OrbitMacStageTurnCardView: View, Equatable {
         switch segment {
         case let .assistantMessage(_, item):
             if case let .assistantMessage(_, _, text, streaming, blocks, _) = item {
+                let isActivelyStreamingTail = streaming && isTurnActive && isLastSegment
                 VStack(alignment: .leading, spacing: 8) {
                     OrbitMacStageMarkdownView(
                         blocks: blocks,
                         fallbackText: text,
                         density: density,
                         highlightQuery: highlightQuery,
+                        isStreaming: isActivelyStreamingTail,
+                        subagentEntries: subagentEntries,
                         router: router
                     )
                     .equatable()
 
-                    if streaming && isTurnActive && isLastSegment {
+                    if isActivelyStreamingTail {
                         OrbitMacStreamingSilenceRow(textLength: text.utf16.count)
                     }
                 }
@@ -379,8 +424,10 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                 anchorSeq: Int64(turn.anchorSeq),
                 stepDisplayMode: stepDisplayMode,
                 liveSubagents: liveSubagents,
+                subagentEntries: subagentEntries,
                 onAskSideQuestion: onAskSideQuestion
             )
+            .equatable()
 
         case let .compaction(_, label):
             OrbitMacCompactionMilestoneRow(label: label)
@@ -776,7 +823,7 @@ private struct OrbitMacPromptImageThumb: View {
     let badge: FfiPromptBadge
     let router: OrbitMacStageActionRouter
 
-    @State private var resolvedURL: URL?
+    @State private var loadedImage: NSImage?
 
     private var targetPath: String {
         badge.path?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -789,17 +836,10 @@ private struct OrbitMacPromptImageThumb: View {
             router.onOpenMedia(targetPath, badge.label, "image")
         } label: {
             Group {
-                if let resolvedURL {
-                    AsyncImage(url: resolvedURL) { phase in
-                        switch phase {
-                        case let .success(image):
-                            image
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                        default:
-                            placeholderThumb
-                        }
-                    }
+                if let loadedImage {
+                    Image(nsImage: loadedImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
                 } else {
                     placeholderThumb
                 }
@@ -814,10 +854,26 @@ private struct OrbitMacPromptImageThumb: View {
         .buttonStyle(.plain)
         .help(OrbitL10n.fmt("Preview %@", badge.label))
         .task(id: targetPath) {
+            let resolvedURL: URL?
             if let direct = OrbitMacAppStore.isAllowedDirectRemoteMediaURL(targetPath) {
                 resolvedURL = direct
             } else if let onResolveMediaURL = router.onResolveMediaURL {
                 resolvedURL = await onResolveMediaURL(targetPath)
+            } else {
+                resolvedURL = nil
+            }
+            guard !Task.isCancelled, let resolvedURL else {
+                loadedImage = nil
+                return
+            }
+            let previewURL = OrbitMacMediaURLHelper.imagePreviewURL(from: resolvedURL, maxEdge: 192, quality: 80) ?? resolvedURL
+            if let cached = OrbitStageImageCache.shared.cachedImage(for: previewURL, maxPixelDimension: 168) {
+                loadedImage = cached
+                return
+            }
+            let img = await OrbitStageImageCache.shared.loadImage(url: previewURL, maxPixelDimension: 168)
+            if !Task.isCancelled {
+                loadedImage = img
             }
         }
     }
@@ -1061,17 +1117,36 @@ struct OrbitMacRelativeTimestampLabel: View {
 
 // MARK: - 10s Streaming Silence Indicator (Active Assistant Stream)
 
+/// Reference timestamp tracker avoiding 30Hz `@State` mutations & `Task` cancel/recreate storms.
+@MainActor
+private final class OrbitStreamingGrowthTracker {
+    var lastTextLength: Int = -1
+    var lastGrowthAt: Date = Date()
+
+    func record(length: Int) -> Bool {
+        guard length != lastTextLength else { return false }
+        lastTextLength = length
+        lastGrowthAt = Date()
+        return true
+    }
+}
+
 /// Shows a calm hairline indicator when an actively streaming assistant message produces no new
-/// characters for >= 10 seconds, without interrupting markdown rendering or scroll position.
+/// characters for >= 10 seconds, without interrupting markdown rendering, scroll position, or
+/// cancelling/spawning Tasks at 30Hz.
 private struct OrbitMacStreamingSilenceRow: View {
     let textLength: Int
 
-    @State private var lastGrowthAt: Date = Date()
+    @State private var tracker = OrbitStreamingGrowthTracker()
     @State private var isSilent: Bool = false
+    @State private var silentSinceMs: Int64 = 0
 
     var body: some View {
+        let grew = tracker.record(length: textLength)
+        let isVisible = OrbitMacAppVisibilityState.shared.isVisible
+
         Group {
-            if isSilent {
+            if isSilent && !grew {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
@@ -1080,24 +1155,40 @@ private struct OrbitMacStreamingSilenceRow: View {
                     Text(OrbitL10n.tr("Waiting for response…"))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                    OrbitMacLiveElapsedLabel(startedAtMs: Int64(lastGrowthAt.timeIntervalSince1970 * 1_000))
+                    OrbitMacLiveElapsedLabel(startedAtMs: silentSinceMs)
                 }
                 .padding(.top, 2)
                 .transition(.opacity)
             }
         }
-        .task(id: textLength) {
-            lastGrowthAt = Date()
-            if isSilent {
-                isSilent = false
+        .task(id: isVisible) {
+            guard isVisible else { return }
+            while !Task.isCancelled {
+                let elapsed = Date().timeIntervalSince(tracker.lastGrowthAt)
+                if elapsed >= 10.0 {
+                    let ts = Int64(tracker.lastGrowthAt.timeIntervalSince1970 * 1_000)
+                    if !isSilent || silentSinceMs != ts {
+                        silentSinceMs = ts
+                        isSilent = true
+                    }
+                    do {
+                        try await Task.sleep(nanoseconds: 2_000_000_000)
+                    } catch {
+                        return
+                    }
+                } else {
+                    if isSilent {
+                        isSilent = false
+                    }
+                    let waitSec = max(1.0, 10.0 - elapsed)
+                    let nanos = UInt64(waitSec * 1_000_000_000)
+                    do {
+                        try await Task.sleep(nanoseconds: nanos)
+                    } catch {
+                        return
+                    }
+                }
             }
-            do {
-                try await Task.sleep(nanoseconds: 10_000_000_000)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            isSilent = true
         }
     }
 }

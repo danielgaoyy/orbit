@@ -152,12 +152,17 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     private var isObservingWindowState = false
     private var isSyncingInspectorCollapse = false
     private var isInspectorCollapseAnimating = false
+    private var isApplyingStoredInspectorWidth = false
     private var inspectorCollapsedObservation: NSKeyValueObservation?
+    nonisolated(unsafe) private var splitResizeObserver: NSObjectProtocol?
     private var hasAppliedInitialSidebarWidth = false
     private var sidebarAutoCollapsedForNarrowWidth = false
+    private var inspectorAutoCollapsedForNarrowWidth = false
     private var isUpdatingResponsiveSidebar = false
     private let dividerDoubleClickMonitor = OrbitEventMonitorHolder()
     private var isZoomHudVisible = false
+    private weak var overviewToolbarItem: NSToolbarItem?
+    private weak var inspectorToolbarItem: NSToolbarItem?
 
     private var connectionBannerHost: OrbitAutoPassThroughHostingView<OrbitMacShellConnectionBannerHost>?
     private var toastBannerHost: OrbitAutoPassThroughHostingView<OrbitMacShellToastBannerHost>?
@@ -306,6 +311,15 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         installDividerDoubleClickMonitor()
 
         isObservingWindowState = true
+        splitResizeObserver = NotificationCenter.default.addObserver(
+            forName: NSSplitView.didResizeSubviewsNotification,
+            object: splitViewController.splitView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleSplitViewDidResizeSubviews()
+            }
+        }
         inspectorCollapsedObservation = inspectorSplitItem.observe(\.isCollapsed, options: [.new]) { [weak self] item, _ in
             let collapsed = item.isCollapsed
             if Thread.isMainThread {
@@ -320,12 +334,17 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         }
         observeInspectorOpenState()
         observeUpdaterAvailability()
+        observeToolbarToggleBadges()
     }
 
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
         applyDefaultSidebarWidthIfNeeded()
+        if !inspectorSplitItem.isCollapsed {
+            applyStoredInspectorWidth(animated: false)
+        }
         updateResponsiveSidebarCollapseIfNeeded()
+        refreshNativeToolbarToggleAppearance()
     }
 
     private func claimActiveSheetHost() {
@@ -354,6 +373,9 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     }
 
     deinit {
+        if let token = splitResizeObserver {
+            NotificationCenter.default.removeObserver(token)
+        }
         dividerDoubleClickMonitor.invalidate()
     }
 
@@ -589,21 +611,113 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
-    // MARK: - Responsive Narrow-Window Sidebar Auto-Collapse
+    // MARK: - Responsive Narrow-Window Sidebar & Inspector Auto-Collapse (`docs/design/side-panel.md` §4-5)
 
     private func updateResponsiveSidebarCollapseIfNeeded() {
         guard !isUpdatingResponsiveSidebar, let width = window?.frame.width else { return }
-        if width < Self.sidebarAutoCollapseWidth && !sidebarSplitItem.isCollapsed {
+        isUpdatingResponsiveSidebar = true
+        defer { isUpdatingResponsiveSidebar = false }
+
+        if width < Self.sidebarAutoCollapseWidth {
+            if !sidebarSplitItem.isCollapsed {
+                sidebarAutoCollapsedForNarrowWidth = true
+                sidebarSplitItem.animator().isCollapsed = true
+            }
+            if !inspectorSplitItem.isCollapsed && !inspectorAutoCollapsedForNarrowWidth {
+                inspectorAutoCollapsedForNarrowWidth = true
+                applyInspectorCollapsed(true, animated: false, persistModelState: false)
+            }
+        } else if width >= Self.sidebarAutoRestoreWidth {
+            if inspectorAutoCollapsedForNarrowWidth && inspectorSplitItem.isCollapsed {
+                inspectorAutoCollapsedForNarrowWidth = false
+                if store.sidePanel.isActiveScopeOpen {
+                    applyInspectorCollapsed(false, animated: false, persistModelState: false)
+                }
+            }
+            if sidebarAutoCollapsedForNarrowWidth && sidebarSplitItem.isCollapsed {
+                let inspectorWidth = inspectorSplitItem.isCollapsed ? 0 : inspectorHostController.view.frame.width
+                let canRestoreSidebar = (width - inspectorWidth - Self.minSidebarWidth) >= Self.minStageWidth
+                if canRestoreSidebar {
+                    sidebarAutoCollapsedForNarrowWidth = false
+                    sidebarSplitItem.animator().isCollapsed = false
+                }
+            }
+        }
+    }
+
+    private func handleSplitViewDidResizeSubviews() {
+        guard isObservingWindowState,
+              !isSyncingInspectorCollapse,
+              !isInspectorCollapseAnimating,
+              !isApplyingStoredInspectorWidth,
+              !isUpdatingResponsiveSidebar,
+              !inspectorSplitItem.isCollapsed else {
+            return
+        }
+        let splitView = splitViewController.splitView
+        let subviews = splitView.subviews
+        guard subviews.count >= 3,
+              !splitView.isSubviewCollapsed(subviews[2]) else {
+            return
+        }
+        let currentWidth = subviews[2].frame.width
+        guard currentWidth >= CGFloat(OrbitSidePanelScopeModel.minWidth) - 1 else { return }
+        let combinedWidth = subviews[1].frame.width + currentWidth
+        let stored = CGFloat(store.sidePanel.panelWidth)
+        if abs(currentWidth - stored) >= 2 {
+            store.sidePanel.setWidth(
+                Double(currentWidth),
+                viewportWidth: Double(max(combinedWidth, currentWidth + Self.minStageWidth)),
+                persistImmediately: false
+            )
+        }
+    }
+
+    private func applyStoredInspectorWidth(animated: Bool) {
+        let splitView = splitViewController.splitView
+        splitView.layoutSubtreeIfNeeded()
+        let subviews = splitView.subviews
+        guard subviews.count >= 3, !inspectorSplitItem.isCollapsed else { return }
+
+        let sidebarWidth: CGFloat = sidebarSplitItem.isCollapsed ? 0 : subviews[0].frame.width
+        let available = max(0, splitView.bounds.width - sidebarWidth - splitView.dividerThickness * 2)
+        guard available > CGFloat(OrbitSidePanelScopeModel.minWidth) else { return }
+
+        let targetWidth = CGFloat(
+            OrbitSidePanelScopeModel.clampWidth(
+                store.sidePanel.panelWidth,
+                viewportWidth: Double(available)
+            )
+        )
+        let targetDividerX = max(
+            sidebarWidth + Self.minStageWidth,
+            splitView.bounds.width - targetWidth - splitView.dividerThickness
+        )
+        isApplyingStoredInspectorWidth = true
+        defer { isApplyingStoredInspectorWidth = false }
+        if animated {
+            NSAnimationContext.runAnimationGroup { context in
+                context.allowsImplicitAnimation = true
+                context.duration = 0.18
+                splitView.setPosition(targetDividerX, ofDividerAt: 1)
+            }
+        } else {
+            splitView.setPosition(targetDividerX, ofDividerAt: 1)
+        }
+    }
+
+    private func yieldLeadingSidebarForInspectorIfNeeded() {
+        guard !sidebarSplitItem.isCollapsed else { return }
+        let splitView = splitViewController.splitView
+        let totalWidth = splitView.bounds.width
+        guard totalWidth > 0 else { return }
+        let sidebarWidth = max(Self.minSidebarWidth, sidebarHostController.view.frame.width)
+        let desiredInspector = CGFloat(OrbitSidePanelScopeModel.clampWidth(store.sidePanel.panelWidth))
+        let remainingStage = totalWidth - sidebarWidth - min(desiredInspector, CGFloat(OrbitSidePanelScopeModel.defaultWidth))
+        if remainingStage < Self.minStageWidth {
             sidebarAutoCollapsedForNarrowWidth = true
             isUpdatingResponsiveSidebar = true
             sidebarSplitItem.animator().isCollapsed = true
-            isUpdatingResponsiveSidebar = false
-        } else if width >= Self.sidebarAutoRestoreWidth
-                    && sidebarAutoCollapsedForNarrowWidth
-                    && sidebarSplitItem.isCollapsed {
-            sidebarAutoCollapsedForNarrowWidth = false
-            isUpdatingResponsiveSidebar = true
-            sidebarSplitItem.animator().isCollapsed = false
             isUpdatingResponsiveSidebar = false
         }
     }
@@ -643,11 +757,13 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     }
 
     func toggleInspector() {
-        if store.activeScope != nil {
+        if let scope = store.activeInspectorScope {
+            inspectorAutoCollapsedForNarrowWidth = false
             if !store.sidePanel.isOpen && store.sidePanel.tabs.isEmpty {
-                store.openInspectorTab(.overview)
+                store.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = true
+                store.sidePanel.setOpen(true, in: scope)
             } else {
-                store.sidePanel.toggleOpen()
+                store.sidePanel.toggleOpen(in: scope)
             }
             setInspectorCollapsed(!store.sidePanel.isOpen)
         } else {
@@ -659,8 +775,21 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         stageController.focusComposer()
     }
 
+    func isResponderInsideInspector(_ responder: NSResponder?) -> Bool {
+        guard let view = responder as? NSView else { return false }
+        return view === inspectorHostController.view || view.isDescendant(of: inspectorHostController.view)
+    }
+
     func performStageFind() {
         stageController.performFindBarAction()
+    }
+
+    func performStageFindNext() {
+        stageController.performFindNextAction()
+    }
+
+    func performStageFindPrevious() {
+        stageController.performFindPreviousAction()
     }
 
     func focusSidebarSearch() {
@@ -668,7 +797,8 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     }
 
     private func setInspectorCollapsed(_ collapsed: Bool) {
-        if let scope = store.activeScope, store.sidePanel.isOpen == collapsed {
+        inspectorAutoCollapsedForNarrowWidth = false
+        if let scope = store.activeInspectorScope, store.sidePanel.isOpen == collapsed {
             isSyncingInspectorCollapse = true
             store.sidePanel.setOpen(!collapsed, in: scope)
             isSyncingInspectorCollapse = false
@@ -680,9 +810,10 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     /// mounts SwiftUI content before animation begins while collapsing waits for the slide animation
     /// to finish before unmounting (eliminating frame-1 blank-pane flashes when `observeInspectorOpenState`
     /// fires immediately after `animator().isCollapsed = true` flips the property synchronously).
-    private func applyInspectorCollapsed(_ collapsed: Bool, animated: Bool) {
+    private func applyInspectorCollapsed(_ collapsed: Bool, animated: Bool, persistModelState: Bool = true) {
         let wasHidden = !inspectorHostState.isVisible || inspectorSplitItem.isCollapsed
         if !collapsed {
+            yieldLeadingSidebarForInspectorIfNeeded()
             isInspectorCollapseAnimating = false
             if !inspectorHostState.isVisible {
                 inspectorHostState.isVisible = true
@@ -701,6 +832,8 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
                         self.isInspectorCollapseAnimating = false
                         if self.inspectorSplitItem.isCollapsed && self.inspectorHostState.isVisible {
                             self.inspectorHostState.isVisible = false
+                        } else if !self.inspectorSplitItem.isCollapsed && wasHidden {
+                            self.applyStoredInspectorWidth(animated: false)
                         }
                     }
                 })
@@ -709,13 +842,15 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
                 inspectorSplitItem.isCollapsed = collapsed
                 if collapsed && inspectorHostState.isVisible {
                     inspectorHostState.isVisible = false
+                } else if !collapsed && wasHidden {
+                    applyStoredInspectorWidth(animated: false)
                 }
             }
             isSyncingInspectorCollapse = false
         } else if inspectorHostState.isVisible == collapsed && !isInspectorCollapseAnimating {
             inspectorHostState.isVisible = !collapsed
         }
-        if !collapsed && wasHidden {
+        if !collapsed && wasHidden && persistModelState {
             Task { @MainActor [weak self] in
                 await self?.store.refreshActiveInspectorContent()
             }
@@ -729,12 +864,15 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         if inspectorHostState.isVisible == collapsed {
             inspectorHostState.isVisible = !collapsed
         }
-        if let scope = store.activeScope, store.sidePanel.isOpen == collapsed {
+        if !inspectorAutoCollapsedForNarrowWidth,
+           let scope = store.activeInspectorScope,
+           store.sidePanel.isOpen == collapsed {
             isSyncingInspectorCollapse = true
             store.sidePanel.setOpen(!collapsed, in: scope)
             isSyncingInspectorCollapse = false
         }
         if !collapsed {
+            applyStoredInspectorWidth(animated: false)
             Task { @MainActor [weak self] in
                 await self?.store.refreshActiveInspectorContent()
             }
@@ -750,10 +888,133 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
             Task { @MainActor [weak self] in
                 guard let self, self.isObservingWindowState else { return }
                 let desiredCollapsed = !self.store.sidePanel.isActiveScopeOpen
-                self.applyInspectorCollapsed(desiredCollapsed, animated: true)
+                // Zero-flash snap when switching sessions (`docs/design/side-panel.md` §5);
+                // animate smoothly only on explicit user toggle or tab open/close inside the same scope.
+                let shouldAnimate = !self.store.sidePanel.lastOpenTransitionWasScopeSwitch
+                if !desiredCollapsed {
+                    self.inspectorAutoCollapsedForNarrowWidth = false
+                }
+                self.applyInspectorCollapsed(desiredCollapsed, animated: shouldAnimate)
                 self.observeInspectorOpenState()
             }
         }
+    }
+
+    private func observeToolbarToggleBadges() {
+        guard isObservingWindowState else { return }
+        withObservationTracking {
+            _ = store.sidePanel.isActiveScopeOpen
+            _ = store.sidePanel.unseenTabIDs
+            _ = store.workspacePanel
+            _ = store.activeScope
+            _ = store.stageCanDockOverview
+            _ = store.isOverviewPopoverOpen
+            _ = store.cachedHiddenOverviewIndicatorTone
+            _ = preferences.isOverviewPanelOpen
+            _ = preferences.appearanceMode
+            _ = preferences.systemAppearanceEpoch
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isObservingWindowState else { return }
+                self.refreshNativeToolbarToggleAppearance()
+                self.observeToolbarToggleBadges()
+            }
+        }
+    }
+
+    private func refreshNativeToolbarToggleAppearance() {
+        let isDark = window?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let palette = preferences.resolvedPalette(for: isDark ? .dark : .light)
+
+        if let overviewItem = overviewToolbarItem {
+            let isVisible = store.workspacePanel == .conversation
+                && store.activeScope != nil
+                && (store.stageCanDockOverview ? preferences.isOverviewPanelOpen : store.isOverviewPopoverOpen)
+            let tone: OrbitOverviewIndicatorTone = isVisible ? .none : store.cachedHiddenOverviewIndicatorTone
+            let dotNSColor: NSColor? = {
+                switch tone {
+                case .none: return nil
+                case .approval: return NSColor(palette.warning)
+                case .running: return NSColor(palette.direct)
+                case .goal: return NSColor(palette.accentSky)
+                }
+            }()
+            overviewItem.image = Self.makeNativeToolbarSymbolImage(
+                systemName: "list.bullet",
+                accessibilityDescription: OrbitL10n.tr("Overview"),
+                dotColor: dotNSColor,
+                activeTint: isVisible ? NSColor.labelColor : nil
+            )
+            switch tone {
+            case .none:
+                overviewItem.toolTip = OrbitL10n.tr("Toggle Overview (⌘⌥O)")
+            case .approval:
+                overviewItem.toolTip = "\(OrbitL10n.tr("Toggle Overview (⌘⌥O)")) — \(OrbitL10n.tr("Pending approval"))"
+            case .running:
+                overviewItem.toolTip = "\(OrbitL10n.tr("Toggle Overview (⌘⌥O)")) — \(OrbitL10n.tr("Active background work"))"
+            case .goal:
+                overviewItem.toolTip = "\(OrbitL10n.tr("Toggle Overview (⌘⌥O)")) — \(OrbitL10n.tr("Goal or timer active"))"
+            }
+        }
+
+        if let inspectorItem = inspectorToolbarItem {
+            let isOpen = store.sidePanel.isActiveScopeOpen
+            let hasUnseen = !isOpen && !store.sidePanel.unseenTabIDs.isEmpty
+            inspectorItem.image = Self.makeNativeToolbarSymbolImage(
+                systemName: "sidebar.right",
+                accessibilityDescription: OrbitL10n.tr("Inspector"),
+                dotColor: hasUnseen ? NSColor(palette.accentSky) : nil,
+                activeTint: isOpen ? NSColor.labelColor : nil
+            )
+            inspectorItem.toolTip = hasUnseen
+                ? "\(OrbitL10n.tr("Toggle Inspector (⌘\\)")) — \(OrbitL10n.tr("Unseen updates"))"
+                : OrbitL10n.tr("Toggle Inspector (⌘\\)")
+        }
+    }
+
+    private static func makeNativeToolbarSymbolImage(
+        systemName: String,
+        accessibilityDescription: String,
+        dotColor: NSColor?,
+        activeTint: NSColor?
+    ) -> NSImage? {
+        guard let base = NSImage(systemSymbolName: systemName, accessibilityDescription: accessibilityDescription) else {
+            return nil
+        }
+        guard let dotColor else {
+            base.isTemplate = true
+            return base
+        }
+        let canvasSize = NSSize(width: 22, height: 18)
+        let composed = NSImage(size: canvasSize, flipped: false) { rect in
+            let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+            let styled = base.withSymbolConfiguration(symbolConfig) ?? base
+            let drawTint = activeTint ?? NSColor.secondaryLabelColor
+            let symbolSize = styled.size
+            let drawRect = NSRect(
+                x: floor((rect.width - symbolSize.width) * 0.5),
+                y: floor((rect.height - symbolSize.height) * 0.5),
+                width: symbolSize.width,
+                height: symbolSize.height
+            )
+            if let tinted = styled.copy() as? NSImage {
+                tinted.isTemplate = false
+                tinted.lockFocus()
+                drawTint.set()
+                NSRect(origin: .zero, size: tinted.size).fill(using: .sourceAtop)
+                tinted.unlockFocus()
+                tinted.draw(in: drawRect)
+            } else {
+                styled.draw(in: drawRect)
+            }
+            let dotRect = NSRect(x: rect.width - 6.5, y: rect.height - 6.5, width: 6, height: 6)
+            dotColor.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            return true
+        }
+        composed.isTemplate = false
+        composed.accessibilityDescription = accessibilityDescription
+        return composed
     }
 
     // MARK: - NSWindowDelegate
@@ -768,6 +1029,10 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
 
     func windowWillClose(_ notification: Notification) {
         isObservingWindowState = false
+        if let token = splitResizeObserver {
+            NotificationCenter.default.removeObserver(token)
+            splitResizeObserver = nil
+        }
         inspectorCollapsedObservation?.invalidate()
         inspectorCollapsedObservation = nil
         dividerDoubleClickMonitor.invalidate()
@@ -865,48 +1130,30 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = OrbitL10n.tr("Overview")
             item.toolTip = OrbitL10n.tr("Toggle Overview (⌘⌥O)")
-            let hosting = NSHostingView(
-                rootView: OrbitMacOverviewToolbarButton(
-                    store: store,
-                    preferences: preferences,
-                    onToggle: { [weak self] in
-                        self?.toggleOverviewPanel()
-                    }
-                )
+            item.isBordered = true
+            item.image = NSImage(
+                systemSymbolName: "list.bullet",
+                accessibilityDescription: OrbitL10n.tr("Overview")
             )
-            hosting.sizingOptions = [.intrinsicContentSize]
-            hosting.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                hosting.widthAnchor.constraint(equalToConstant: 30),
-                hosting.heightAnchor.constraint(equalToConstant: 26),
-            ])
-            item.view = hosting
             item.target = self
             item.action = #selector(handleToggleOverviewToolbar(_:))
+            overviewToolbarItem = item
+            refreshNativeToolbarToggleAppearance()
             return item
 
         case ToolbarID.toggleInspector:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = OrbitL10n.tr("Inspector")
             item.toolTip = OrbitL10n.tr("Toggle Inspector (⌘\\)")
-            let hosting = NSHostingView(
-                rootView: OrbitMacInspectorToolbarButton(
-                    store: store,
-                    preferences: preferences,
-                    onToggle: { [weak self] in
-                        self?.toggleInspector()
-                    }
-                )
+            item.isBordered = true
+            item.image = NSImage(
+                systemSymbolName: "sidebar.right",
+                accessibilityDescription: OrbitL10n.tr("Inspector")
             )
-            hosting.sizingOptions = [.intrinsicContentSize]
-            hosting.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                hosting.widthAnchor.constraint(equalToConstant: 30),
-                hosting.heightAnchor.constraint(equalToConstant: 26),
-            ])
-            item.view = hosting
             item.target = self
             item.action = #selector(handleToggleInspectorToolbar(_:))
+            inspectorToolbarItem = item
+            refreshNativeToolbarToggleAppearance()
             return item
 
         case ToolbarID.conversationActions:
@@ -1431,110 +1678,6 @@ private struct OrbitMacToolbarWorkspaceSwitcherStrip: View {
         if peer.agent.isRunningOrAsync { return palette.direct }
         if !isSelected && (peer.isUnread || peer.agent.isUnread) { return palette.accentSky }
         return nil
-    }
-}
-
-// MARK: - Overview & Inspector Toolbar Buttons with Live Semantic Indicator Dots
-
-private struct OrbitMacOverviewToolbarButton: View {
-    @Bindable var store: OrbitMacAppStore
-    @Bindable var preferences: OrbitMacWindowPreferences
-    let onToggle: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered = false
-
-    var body: some View {
-        let palette = preferences.resolvedPalette(for: colorScheme)
-        let isVisible = store.workspacePanel == .conversation
-            && store.activeScope != nil
-            && (store.stageCanDockOverview ? preferences.isOverviewPanelOpen : store.isOverviewPopoverOpen)
-        let tone: OrbitOverviewIndicatorTone = isVisible ? .none : store.cachedHiddenOverviewIndicatorTone
-
-        Button(action: onToggle) {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: "list.bullet")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(isVisible ? palette.fgPrimary : palette.fgSecondary)
-                    .frame(width: 28, height: 24)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isVisible ? palette.activeRowFill : (isHovered ? palette.subtleFill : Color.clear))
-                    )
-                if let dotColor = dotColor(for: tone, palette: palette) {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 6, height: 6)
-                        .offset(x: -2, y: 2)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(tooltipText(for: tone))
-    }
-
-    private func dotColor(for tone: OrbitOverviewIndicatorTone, palette: OrbitPalette) -> Color? {
-        switch tone {
-        case .none: return nil
-        case .approval: return palette.warning
-        case .running: return palette.direct
-        case .goal: return palette.accentSky
-        }
-    }
-
-    private func tooltipText(for tone: OrbitOverviewIndicatorTone) -> String {
-        switch tone {
-        case .none:
-            return OrbitL10n.tr("Toggle Overview (⌘⌥O)")
-        case .approval:
-            return "\(OrbitL10n.tr("Toggle Overview (⌘⌥O)")) — \(OrbitL10n.tr("Pending approval"))"
-        case .running:
-            return "\(OrbitL10n.tr("Toggle Overview (⌘⌥O)")) — \(OrbitL10n.tr("Active background work"))"
-        case .goal:
-            return "\(OrbitL10n.tr("Toggle Overview (⌘⌥O)")) — \(OrbitL10n.tr("Goal or timer active"))"
-        }
-    }
-}
-
-private struct OrbitMacInspectorToolbarButton: View {
-    @Bindable var store: OrbitMacAppStore
-    @Bindable var preferences: OrbitMacWindowPreferences
-    let onToggle: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered = false
-
-    var body: some View {
-        let palette = preferences.resolvedPalette(for: colorScheme)
-        let isOpen = store.sidePanel.isActiveScopeOpen
-        let hasUnseen = !isOpen && !store.sidePanel.unseenTabIDs.isEmpty
-
-        Button(action: onToggle) {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: "sidebar.right")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(isOpen ? palette.fgPrimary : palette.fgSecondary)
-                    .frame(width: 28, height: 24)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isOpen ? palette.activeRowFill : (isHovered ? palette.subtleFill : Color.clear))
-                    )
-                if hasUnseen {
-                    Circle()
-                        .fill(palette.accentSky)
-                        .frame(width: 6, height: 6)
-                        .offset(x: -2, y: 2)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(
-            hasUnseen
-                ? "\(OrbitL10n.tr("Toggle Inspector (⌘\\)")) — \(OrbitL10n.tr("Unseen updates"))"
-                : OrbitL10n.tr("Toggle Inspector (⌘\\)")
-        )
     }
 }
 

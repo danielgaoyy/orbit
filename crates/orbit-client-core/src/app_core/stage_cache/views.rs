@@ -63,11 +63,7 @@ impl OrbitAppCore {
     fn stage_history(&self, host_id: &str, agent_id: &str) -> Option<(u64, bool)> {
         let guard = self.hosts.read().ok()?;
         let host = guard.get(host_id)?;
-        let oldest = host
-            .timelines
-            .get(agent_id)
-            .and_then(|events| events.iter().map(|e| e.seq).filter(|seq| *seq > 0).min())
-            .unwrap_or(0);
+        let oldest = host.timelines.get(agent_id).map_or(0, |tl| tl.min_seq);
         Some((oldest, host.effective_timeline_has_older(agent_id, oldest)))
     }
 

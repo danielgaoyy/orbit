@@ -41,6 +41,7 @@ extension OrbitMacAppStore {
                 showToast(OrbitL10n.tr("Failed to start new session"))
                 return
             }
+            promoteDraftSidePanelScope(hostId: hostId, toAgentId: createdAgentId)
             selectSession(hostId: hostId, agentId: createdAgentId)
             await fleet.refreshSidebar(core: core)
             return
@@ -723,6 +724,7 @@ extension OrbitMacAppStore {
             }
             guard let self, self.session != nil else { return }
             self.stagePool.evict(targetScope)
+            self.cleanupInspectorResources(for: targetScope)
             self.attachmentsByDraftKey.removeValue(forKey: draftKey)
             self.lastCheckedApprovalSeqByScope.removeValue(forKey: "\(hostId)::\(agentId)")
             if wasSelected {

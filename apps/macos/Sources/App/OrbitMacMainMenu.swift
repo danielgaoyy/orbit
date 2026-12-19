@@ -145,6 +145,15 @@ enum OrbitMacMainMenu {
                 target: delegate
             )
         )
+        fileMenu.addItem(
+            makeItem(
+                title: OrbitL10n.tr("Save File"),
+                action: #selector(OrbitMacAppDelegate.saveActiveEditorFileAction(_:)),
+                keyEquivalent: "s",
+                modifiers: [.command],
+                target: delegate
+            )
+        )
         fileMenu.addItem(.separator())
         fileMenu.addItem(
             withTitle: OrbitL10n.tr("Close Window"),
@@ -173,6 +182,24 @@ enum OrbitMacMainMenu {
                 action: #selector(OrbitMacAppDelegate.focusStageFindAction(_:)),
                 shortcutId: .find,
                 shortcuts: shortcuts,
+                target: delegate
+            )
+        )
+        editMenu.addItem(
+            makeItem(
+                title: OrbitL10n.tr("Find Next"),
+                action: #selector(OrbitMacAppDelegate.findNextInStageAction(_:)),
+                keyEquivalent: "g",
+                modifiers: [.command],
+                target: delegate
+            )
+        )
+        editMenu.addItem(
+            makeItem(
+                title: OrbitL10n.tr("Find Previous"),
+                action: #selector(OrbitMacAppDelegate.findPreviousInStageAction(_:)),
+                keyEquivalent: "g",
+                modifiers: [.command, .shift],
                 target: delegate
             )
         )
@@ -407,6 +434,33 @@ enum OrbitMacMainMenu {
                 action: #selector(OrbitMacAppDelegate.reopenClosedSideTabAction(_:)),
                 shortcutId: .reopenClosedSideTab,
                 shortcuts: shortcuts,
+                target: delegate
+            )
+        )
+        viewMenu.addItem(
+            makeItem(
+                title: OrbitL10n.tr("Close Active Side Tab"),
+                action: #selector(OrbitMacAppDelegate.closeActiveSideTabAction(_:)),
+                keyEquivalent: "w",
+                modifiers: [.command, .control],
+                target: delegate
+            )
+        )
+        viewMenu.addItem(
+            makeItem(
+                title: OrbitL10n.tr("Previous Side Tab"),
+                action: #selector(OrbitMacAppDelegate.prevSideTabAction(_:)),
+                keyEquivalent: "[",
+                modifiers: [.command, .shift],
+                target: delegate
+            )
+        )
+        viewMenu.addItem(
+            makeItem(
+                title: OrbitL10n.tr("Next Side Tab"),
+                action: #selector(OrbitMacAppDelegate.nextSideTabAction(_:)),
+                keyEquivalent: "]",
+                modifiers: [.command, .shift],
                 target: delegate
             )
         )

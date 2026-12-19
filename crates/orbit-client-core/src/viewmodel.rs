@@ -1744,11 +1744,52 @@ impl StreamingMarkdownCache {
     ) -> Vec<RichBlockView> {
         self.tick = self.tick.wrapping_add(1);
         let now_tick = self.tick;
-        let full_hash = crate::render::fnv1a_64(text.as_bytes());
 
         if let Some(existing) = self.entries.get_mut(&key) {
             existing.last_used = now_tick;
-            if existing.full_len == text.len() && existing.full_hash == full_hash {
+            if existing.full_len == text.len()
+                && crate::render::fnv1a_64(text.as_bytes()) == existing.full_hash
+            {
+                let mut out =
+                    Vec::with_capacity(existing.settled_blocks.len() + existing.tail_blocks.len());
+                out.extend(existing.settled_blocks.iter().cloned());
+                out.extend(existing.tail_blocks.iter().cloned());
+                return out;
+            }
+
+            // O(tail) incremental fast path: `existing.settled_len` always ends on a blank-line
+            // boundary outside open fences/math/HTML blocks, so scanning only `&text[settled_len..]`
+            // yields the exact same split point without re-scanning or re-hashing the settled prefix.
+            if existing.settled_len > 0
+                && text.len() >= existing.settled_len
+                && text.is_char_boundary(existing.settled_len)
+                && crate::render::fnv1a_64(&text.as_bytes()[..existing.settled_len])
+                    == existing.settled_hash
+            {
+                let remaining = &text[existing.settled_len..];
+                let rel_split = find_settled_streaming_split(remaining);
+                let split = existing.settled_len + rel_split;
+                if rel_split > 0 {
+                    let newly_settled = &remaining[..rel_split];
+                    existing
+                        .settled_blocks
+                        .extend(parse_markdown_blocks(newly_settled, false));
+                    existing.settled_len = split;
+                    existing.settled_hash = crate::render::fnv1a_64_continue(
+                        existing.settled_hash,
+                        newly_settled.as_bytes(),
+                    );
+                }
+                let tail = &text[split..];
+                existing.tail_blocks = parse_markdown_blocks(tail, true);
+                existing.full_len = text.len();
+                existing.full_hash =
+                    crate::render::fnv1a_64_continue(existing.settled_hash, tail.as_bytes());
+                existing.last_used = now_tick;
+                #[cfg(test)]
+                {
+                    self.incremental_tail_parses += 1;
+                }
                 let mut out =
                     Vec::with_capacity(existing.settled_blocks.len() + existing.tail_blocks.len());
                 out.extend(existing.settled_blocks.iter().cloned());
@@ -1758,49 +1799,26 @@ impl StreamingMarkdownCache {
         }
 
         let split = find_settled_streaming_split(text);
-        if let Some(existing) = self.entries.get_mut(&key)
-            && split > 0
-            && existing.settled_len > 0
-            && split >= existing.settled_len
-            && text.is_char_boundary(existing.settled_len)
-            && crate::render::fnv1a_64(&text.as_bytes()[..existing.settled_len])
-                == existing.settled_hash
-        {
-            if split > existing.settled_len {
-                let newly_settled = &text[existing.settled_len..split];
-                existing
-                    .settled_blocks
-                    .extend(parse_markdown_blocks(newly_settled, false));
-                existing.settled_len = split;
-                existing.settled_hash = crate::render::fnv1a_64(&text.as_bytes()[..split]);
-            }
-            let tail = &text[split..];
-            existing.tail_blocks = parse_markdown_blocks(tail, true);
-            existing.full_len = text.len();
-            existing.full_hash = full_hash;
-            existing.last_used = now_tick;
-            #[cfg(test)]
-            {
-                self.incremental_tail_parses += 1;
-            }
-            let mut out =
-                Vec::with_capacity(existing.settled_blocks.len() + existing.tail_blocks.len());
-            out.extend(existing.settled_blocks.iter().cloned());
-            out.extend(existing.tail_blocks.iter().cloned());
-            return out;
-        }
-
-        let (settled_len, settled_hash, settled_blocks, tail_blocks) = if split > 0 {
+        let (settled_len, settled_hash, settled_blocks, tail_blocks, full_hash) = if split > 0 {
             let prefix = &text[..split];
             let tail = &text[split..];
+            let s_hash = crate::render::fnv1a_64(prefix.as_bytes());
+            let f_hash = crate::render::fnv1a_64_continue(s_hash, tail.as_bytes());
             (
                 split,
-                crate::render::fnv1a_64(prefix.as_bytes()),
+                s_hash,
                 parse_markdown_blocks(prefix, false),
                 parse_markdown_blocks(tail, true),
+                f_hash,
             )
         } else {
-            (0, 0, Vec::new(), parse_markdown_blocks(text, true))
+            (
+                0,
+                0,
+                Vec::new(),
+                parse_markdown_blocks(text, true),
+                crate::render::fnv1a_64(text.as_bytes()),
+            )
         };
 
         #[cfg(test)]
@@ -3690,5 +3708,31 @@ mod tests {
         }
         assert!(cache.len() <= STREAMING_MARKDOWN_CACHE_CAP);
         assert!(cache.len() >= STREAMING_MARKDOWN_CACHE_CAP / 2);
+    }
+
+    #[test]
+    fn fnv1a_64_continue_and_streaming_utf8_tail_scan_match_full_parse() {
+        let joined =
+            "你好世界 — streaming UTF-8 paragraph\n\n```swift\nlet x = 42\n```\n\n尾部继续输出…";
+        let split = "你好世界 — streaming UTF-8 paragraph\n\n".len();
+        let seed = crate::render::fnv1a_64(&joined.as_bytes()[..split]);
+        let continued = crate::render::fnv1a_64_continue(seed, &joined.as_bytes()[split..]);
+        assert_eq!(continued, crate::render::fnv1a_64(joined.as_bytes()));
+
+        let mut cache = StreamingMarkdownCache::new();
+        let key = ("ag_utf8".to_string(), "msg_utf8".to_string());
+        let mut prefix = String::new();
+        for ch in joined.chars() {
+            prefix.push(ch);
+            let cached = cache.parse_or_update(key.clone(), &prefix);
+            let fresh = crate::render::parse_markdown_blocks(&prefix, true);
+            assert_eq!(
+                cached,
+                fresh,
+                "UTF-8 incremental tail scan diverged at len {}",
+                prefix.len()
+            );
+        }
+        assert!(cache.incremental_tail_parses > 0);
     }
 }

@@ -834,8 +834,9 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
                             ProgressView().controlSize(.small)
                         }
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 20)
                     .padding(.vertical, 10)
+                    .background(.bar)
 
                     OrbitMacHairline()
 
@@ -845,7 +846,7 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
                             onRetry: { Task { @MainActor in await loadActiveTab(hostId: hid) } },
                             onDismiss: { self.errorMessage = nil }
                         )
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 20)
                         .padding(.top, 12)
                     }
 
@@ -2590,8 +2591,9 @@ public struct OrbitMacSettingsContextSkillsHooksView: View {
                             Spacer()
                         }
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 20)
                     .padding(.vertical, 10)
+                    .background(.bar)
 
                     OrbitMacHairline()
 

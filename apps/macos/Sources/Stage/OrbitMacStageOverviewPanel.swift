@@ -132,7 +132,15 @@ struct OrbitMacStageOverviewPanel: View {
             localUrls: insights?.detectedLocalUrls ?? [],
             externalLinks: insights?.detectedLinks ?? []
         )
-        let sideQuestionUserMessages = store.sideQuestionMessages.filter(\.isUser)
+        let sideQuestionSummary = OrbitOverviewSideQuestionAggregationLogic.collectEntries(
+            hostId: hostId,
+            agentId: agentId,
+            sideQuestionsByThreadKey: store.ui.sideQuestionsByThreadKey,
+            streamingByThreadKey: store.ui.sideQuestionStreamingByThreadKey,
+            legacyMessages: store.sideQuestionMessages,
+            legacyIsStreaming: store.isSideQuestionStreaming
+        )
+        let sideQuestionEntries = sideQuestionSummary.entries
 
         let formattedTouchedFiles = OrbitMacStageOverviewLogic.mergeAndFormatTouchedFiles(
             insightsFiles: insights?.touchedFiles ?? [],
@@ -148,7 +156,7 @@ struct OrbitMacStageOverviewPanel: View {
             || !pullRequests.isEmpty
             || !artifacts.isEmpty
             || !links.isEmpty
-            || !sideQuestionUserMessages.isEmpty
+            || !sideQuestionEntries.isEmpty
             || !activeFileList.isEmpty
 
         let activeSideTab = store.sidePanel.isOpen ? store.sidePanel.activeTab : nil
@@ -610,34 +618,48 @@ struct OrbitMacStageOverviewPanel: View {
 
                             // === Tier 3: Secondary Context ===
 
-                            // 7. Side Questions (/btw)
-                            if !sideQuestionUserMessages.isEmpty {
+                            // 7. Side Questions (/btw) — aggregated across all threads for active (hostId, agentId)
+                            if !sideQuestionEntries.isEmpty {
                                 let defaultCount = OrbitMacStageOverviewLogic.defaultVisibleListItems
                                 let isExpanded = expandedPagination.contains("sideQuestions")
-                                let ordered = Array(sideQuestionUserMessages.reversed())
-                                let visibleQuestions = isExpanded ? ordered : Array(ordered.prefix(defaultCount))
+                                let visibleQuestions = isExpanded
+                                    ? sideQuestionEntries
+                                    : Array(sideQuestionEntries.prefix(defaultCount))
+                                let activeSideThreadKey: String = {
+                                    guard let raw = activeSideTab?.threadKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                          !raw.isEmpty else {
+                                        return "default"
+                                    }
+                                    return raw
+                                }()
 
                                 OrbitOverviewSection(
                                     title: OrbitL10n.tr("Side Questions"),
-                                    count: sideQuestionUserMessages.count,
+                                    count: sideQuestionEntries.count,
                                     isCollapsed: preferences.isOverviewSectionCollapsed(.sideQuestions),
-                                    isRunning: store.isSideQuestionStreaming,
+                                    isRunning: sideQuestionSummary.anyStreaming,
                                     onToggle: { preferences.toggleOverviewSection(.sideQuestions) }
                                 ) {
                                     VStack(spacing: 2) {
-                                        ForEach(visibleQuestions) { question in
+                                        ForEach(visibleQuestions) { entry in
                                             OrbitOverviewSideQuestionRow(
-                                                text: question.text,
-                                                isStreaming: store.isSideQuestionStreaming && question.id == ordered.first?.id,
-                                                isSelected: activeSideTab?.kind == .sideQuestion,
+                                                text: entry.text,
+                                                threadLabel: entry.threadLabel,
+                                                isStreaming: entry.isStreaming,
+                                                isSelected: activeSideTab?.kind == .sideQuestion
+                                                    && activeSideThreadKey == entry.threadKey,
                                                 onSelect: {
-                                                    store.openInspectorTab(.sideQuestion, title: OrbitL10n.tr("Side Q&A"))
+                                                    store.openInspectorTab(
+                                                        .sideQuestion,
+                                                        title: OrbitL10n.tr("Side Question"),
+                                                        threadKey: entry.threadKey
+                                                    )
                                                 }
                                             )
                                         }
-                                        if ordered.count > defaultCount {
+                                        if sideQuestionEntries.count > defaultCount {
                                             OrbitOverviewExpandFooter(
-                                                hiddenCount: ordered.count - defaultCount,
+                                                hiddenCount: sideQuestionEntries.count - defaultCount,
                                                 isExpanded: isExpanded,
                                                 onToggle: { togglePagination("sideQuestions") }
                                             )
@@ -1726,8 +1748,132 @@ private struct OrbitOverviewLinkRow: View {
     }
 }
 
+public struct OrbitOverviewSideQuestionEntry: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let storageKey: String
+    public let threadKey: String
+    public let threadLabel: String?
+    public let text: String
+    public let isStreaming: Bool
+
+    public init(
+        id: String,
+        storageKey: String,
+        threadKey: String,
+        threadLabel: String?,
+        text: String,
+        isStreaming: Bool
+    ) {
+        self.id = id
+        self.storageKey = storageKey
+        self.threadKey = threadKey
+        self.threadLabel = threadLabel
+        self.text = text
+        self.isStreaming = isStreaming
+    }
+}
+
+public enum OrbitOverviewSideQuestionAggregationLogic {
+    public static func collectEntries(
+        hostId: String,
+        agentId: String,
+        sideQuestionsByThreadKey: [String: [OrbitSideQuestionMessage]],
+        streamingByThreadKey: [String: Bool],
+        legacyMessages: [OrbitSideQuestionMessage],
+        legacyIsStreaming: Bool
+    ) -> (entries: [OrbitOverviewSideQuestionEntry], anyStreaming: Bool) {
+        let trimmedAgent = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAgent = (trimmedAgent.isEmpty || trimmedAgent == OrbitSessionScopeKey.draftAgentId) ? "" : trimmedAgent
+        let prefix = "\(hostId)::\(cleanAgent)::"
+
+        struct ThreadBucket {
+            let storageKey: String
+            let threadKey: String
+            let userMessages: [OrbitSideQuestionMessage]
+            let isStreaming: Bool
+        }
+
+        var bucketsByThreadKey: [String: ThreadBucket] = [:]
+        for (storageKey, messages) in sideQuestionsByThreadKey where storageKey.hasPrefix(prefix) {
+            let suffix = String(storageKey.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let threadKey = suffix.isEmpty ? "default" : suffix
+            let userMessages = messages.filter {
+                $0.isUser && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            let isStreaming = streamingByThreadKey[storageKey] ?? false
+            guard !userMessages.isEmpty || isStreaming else { continue }
+            bucketsByThreadKey[threadKey] = ThreadBucket(
+                storageKey: storageKey,
+                threadKey: threadKey,
+                userMessages: userMessages,
+                isStreaming: isStreaming
+            )
+        }
+
+        // Preserve backward compatibility with legacy single-thread mirror when scoped storage is empty.
+        if bucketsByThreadKey["default"] == nil {
+            let legacyUserMessages = legacyMessages.filter {
+                $0.isUser && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            if !legacyUserMessages.isEmpty {
+                let defaultStorageKey = "\(prefix)default"
+                bucketsByThreadKey["default"] = ThreadBucket(
+                    storageKey: defaultStorageKey,
+                    threadKey: "default",
+                    userMessages: legacyUserMessages,
+                    isStreaming: streamingByThreadKey[defaultStorageKey] ?? legacyIsStreaming
+                )
+            }
+        }
+
+        let orderedBuckets = bucketsByThreadKey.values.sorted { lhs, rhs in
+            if lhs.isStreaming != rhs.isStreaming {
+                return lhs.isStreaming && !rhs.isStreaming
+            }
+            if lhs.threadKey == "default" && rhs.threadKey != "default" {
+                return true
+            }
+            if rhs.threadKey == "default" && lhs.threadKey != "default" {
+                return false
+            }
+            return lhs.threadKey < rhs.threadKey
+        }
+
+        let showThreadBadges = orderedBuckets.count > 1
+        var entries: [OrbitOverviewSideQuestionEntry] = []
+        var anyStreaming = false
+
+        for (bucketIndex, bucket) in orderedBuckets.enumerated() {
+            if bucket.isStreaming {
+                anyStreaming = true
+            }
+            let badge: String? = {
+                guard showThreadBadges else { return nil }
+                return bucket.threadKey == "default" ? "/btw" : "#\(bucketIndex + 1)"
+            }()
+            let reversedMessages = Array(bucket.userMessages.reversed())
+            for (msgIdx, msg) in reversedMessages.enumerated() {
+                entries.append(
+                    OrbitOverviewSideQuestionEntry(
+                        id: "\(bucket.storageKey)::\(msg.id)",
+                        storageKey: bucket.storageKey,
+                        threadKey: bucket.threadKey,
+                        threadLabel: badge,
+                        text: msg.text,
+                        isStreaming: bucket.isStreaming && msgIdx == 0
+                    )
+                )
+            }
+        }
+
+        return (entries, anyStreaming)
+    }
+}
+
 private struct OrbitOverviewSideQuestionRow: View {
     let text: String
+    var threadLabel: String? = nil
     let isStreaming: Bool
     let isSelected: Bool
     let onSelect: () -> Void
@@ -1755,6 +1901,15 @@ private struct OrbitOverviewSideQuestionRow: View {
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
+
+                if let threadLabel, !threadLabel.isEmpty {
+                    Text(threadLabel)
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
+                }
             }
             .padding(.horizontal, 8)
             .frame(height: 27)

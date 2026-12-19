@@ -2303,6 +2303,10 @@ private struct OrbitBriefingPulseDot: View {
 
     @State private var isPulsing: Bool = false
 
+    private var shouldAnimate: Bool {
+        !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
+    }
+
     var body: some View {
         ZStack {
             if !reduceMotion {
@@ -2316,9 +2320,25 @@ private struct OrbitBriefingPulseDot: View {
         }
         .frame(width: 12, height: 12)
         .onAppear {
-            guard !reduceMotion else { return }
+            syncAnimation(active: shouldAnimate)
+        }
+        .onChange(of: shouldAnimate) { _, active in
+            syncAnimation(active: active)
+        }
+        .onDisappear {
+            isPulsing = false
+        }
+    }
+
+    private func syncAnimation(active: Bool) {
+        if active {
+            isPulsing = false
             withAnimation(.easeOut(duration: 1.3).repeatForever(autoreverses: false)) {
                 isPulsing = true
+            }
+        } else {
+            withAnimation(nil) {
+                isPulsing = false
             }
         }
     }

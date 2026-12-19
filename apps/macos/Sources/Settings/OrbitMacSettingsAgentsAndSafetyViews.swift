@@ -992,7 +992,7 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                             onRetry: { Task { @MainActor in await loadAll(hostId: hid) } },
                             onDismiss: { self.errorMessage = nil }
                         )
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 20)
                         .padding(.top, 12)
                     }
                     Form {
@@ -1110,8 +1110,9 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
             .controlSize(.small)
             .disabled(isRefreshingQuotas)
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 20)
         .padding(.vertical, 10)
+        .background(.bar)
     }
 
     // MARK: Tab 1 — Quotas & Swift Charts Spend
@@ -1122,8 +1123,9 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
             let quotas = hostDetail?.quotas ?? []
             if quotas.isEmpty {
                 HStack(spacing: 10) {
-                    Image(systemName: "gauge.with.dots.needle.33percent")
-                        .foregroundStyle(palette.fgMuted)
+                    Image(systemName: OrbitMacSettingsSection.quotas.systemImage)
+                        .symbolRenderingMode(.monochrome)
+                        .foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(OrbitL10n.tr("No live subscription quotas detected"))
                             .font(.system(size: 13, weight: .medium))
@@ -3241,8 +3243,9 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                             ProgressView().controlSize(.small)
                         }
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 20)
                     .padding(.vertical, 10)
+                    .background(.bar)
 
                     OrbitMacHairline()
 
@@ -3252,7 +3255,7 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                             onRetry: { Task { @MainActor in await loadAll(hostId: hid) } },
                             onDismiss: { self.errorMessage = nil }
                         )
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 20)
                         .padding(.top, 12)
                     }
 
@@ -4353,7 +4356,7 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                             onRetry: { Task { @MainActor in await loadPolicy(hostId: hid) } },
                             onDismiss: { self.errorMessage = nil }
                         )
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 20)
                         .padding(.top, 12)
                     }
                     Form {
@@ -4415,8 +4418,9 @@ public struct OrbitMacSettingsTaskRoutingView: View {
             .controlSize(.small)
             .disabled(isSaving)
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 20)
         .padding(.vertical, 10)
+        .background(.bar)
     }
 
     @ViewBuilder
@@ -5047,8 +5051,9 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
                             ProgressView().controlSize(.small)
                         }
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 20)
                     .padding(.vertical, 10)
+                    .background(.bar)
 
                     OrbitMacHairline()
 
@@ -5058,7 +5063,7 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
                             onRetry: { Task { @MainActor in await loadAll(hostId: hid) } },
                             onDismiss: { self.errorMessage = nil }
                         )
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 20)
                         .padding(.top, 12)
                     }
 
@@ -5977,7 +5982,7 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
                     },
                     onDismiss: { self.errorMessage = nil }
                 )
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 20)
                 .padding(.top, 12)
             }
 

@@ -367,6 +367,7 @@ final class OrbitMacTests: XCTestCase {
         registry.closeSurface(hostId: "h1", terminalId: "t1")
     }
 
+    @MainActor
     func testAll16SettingsDestinationsAcrossFourGroupsAndSearchFilter() {
         XCTAssertEqual(OrbitMacSettingsSection.allCases.count, 16)
         XCTAssertEqual(OrbitMacSettingsGroup.allCases.count, 4)
@@ -374,6 +375,32 @@ final class OrbitMacTests: XCTestCase {
             let count = OrbitMacSettingsSection.allCases.filter { $0.group == group }.count
             XCTAssertEqual(count, 4, "Each canonical Settings group should hold 4 destinations")
         }
+        // Every Settings sidebar destination uses a unique, simple, valid macOS SF Symbol.
+        let symbols = OrbitMacSettingsSection.allCases.map(\.systemImage)
+        XCTAssertEqual(Set(symbols).count, 16, "Each Settings sidebar item must have a distinct SF Symbol")
+        for section in OrbitMacSettingsSection.allCases {
+            XCTAssertNotNil(
+                NSImage(systemSymbolName: section.systemImage, accessibilityDescription: nil),
+                "Expected valid macOS SF Symbol '\(section.systemImage)' for Settings section '\(section.rawValue)'"
+            )
+        }
+        XCTAssertEqual(OrbitMacSettingsSection.general.systemImage, "gearshape")
+        XCTAssertEqual(OrbitMacSettingsSection.appearance.systemImage, "paintbrush")
+        XCTAssertEqual(OrbitMacSettingsSection.voice.systemImage, "mic")
+        XCTAssertEqual(OrbitMacSettingsSection.quotas.systemImage, "chart.bar")
+        XCTAssertEqual(OrbitMacSettingsSection.routing.systemImage, "signpost.right")
+        XCTAssertEqual(OrbitMacSettingsSection.sandbox.systemImage, "shield")
+        XCTAssertEqual(OrbitMacSettingsSection.security.systemImage, "lock")
+        XCTAssertEqual(OrbitMacSettingsSection.plugins.systemImage, "puzzlepiece")
+        XCTAssertEqual(OrbitMacSettingsSection.skills.systemImage, "book.closed")
+        XCTAssertEqual(OrbitMacSettingsSection.automations.systemImage, "clock")
+        XCTAssertEqual(OrbitMacSettingsSection.migration.systemImage, "square.and.arrow.down")
+
+        // Settings sidebar rail aligns with Tauri Desktop's 240pt sidebar width.
+        XCTAssertEqual(OrbitMacSettingsWindowController.sidebarMinWidth, 240)
+        XCTAssertEqual(OrbitMacSettingsWindowController.sidebarIdealWidth, 240)
+        XCTAssertGreaterThanOrEqual(OrbitMacSettingsWindowController.sidebarMaxWidth, 240)
+
         let quotaMatches = OrbitMacSettingsSection.matching(query: "credits")
         XCTAssertEqual(quotaMatches, [.quotas])
         let hotkeyMatches = OrbitMacSettingsSection.matching(query: "hotkey")
@@ -2069,32 +2096,37 @@ final class OrbitMacTests: XCTestCase {
 
     @MainActor
     func testSettingsPresentsAsInWindowSheetWithAdaptiveSizeAndCleanDismissal() throws {
-        // 1. Adaptive sheet sizing scales cleanly across default, compact, narrow, and ultrawide parent windows.
+        // 1. Adaptive sheet sizing aligns with Tauri Desktop (`min(1180, 92vw) × min(820, 88vh)`)
+        // across default, compact, narrow, standalone, and ultrawide parent windows.
+        let standaloneSheet = OrbitMacSettingsWindowController.resolveSheetSize(forParentSize: nil)
+        XCTAssertEqual(standaloneSheet.width, 1180)
+        XCTAssertEqual(standaloneSheet.height, 820)
+
         let defaultSheet = OrbitMacSettingsWindowController.resolveSheetSize(
             forParentSize: NSSize(width: 1440, height: 880)
         )
-        XCTAssertEqual(defaultSheet.width, 920)
-        XCTAssertEqual(defaultSheet.height, 660)
+        XCTAssertEqual(defaultSheet.width, 1180)
+        XCTAssertEqual(defaultSheet.height, 774)
 
         let compactSheet = OrbitMacSettingsWindowController.resolveSheetSize(
             forParentSize: NSSize(width: 960, height: 600)
         )
-        XCTAssertEqual(compactSheet.width, 768)
-        XCTAssertEqual(compactSheet.height, 492)
+        XCTAssertEqual(compactSheet.width, 883)
+        XCTAssertEqual(compactSheet.height, 528)
         XCTAssertLessThan(compactSheet.width, 960)
         XCTAssertLessThan(compactSheet.height, 600)
 
         let narrowSheet = OrbitMacSettingsWindowController.resolveSheetSize(
             forParentSize: NSSize(width: 700, height: 500)
         )
-        XCTAssertLessThanOrEqual(narrowSheet.width, 700 - 48)
+        XCTAssertLessThanOrEqual(narrowSheet.width, 700 - 40)
         XCTAssertLessThanOrEqual(narrowSheet.height, 500 - 64)
 
         let ultrawideSheet = OrbitMacSettingsWindowController.resolveSheetSize(
             forParentSize: NSSize(width: 2200, height: 1200)
         )
-        XCTAssertEqual(ultrawideSheet.width, 920)
-        XCTAssertEqual(ultrawideSheet.height, 660)
+        XCTAssertEqual(ultrawideSheet.width, 1180)
+        XCTAssertEqual(ultrawideSheet.height, 820)
 
         // 2. Real AppKit sheet attachment & Esc / ⌘W dismissal without closing the parent workspace window.
         let suite = "dev.orbit.macos.tests.settingssheet.\(UUID().uuidString)"
@@ -4542,12 +4574,509 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertTrue(OrbitMacSettingsSection.matching(query: "Hermes").contains(.providers))
         XCTAssertTrue(OrbitMacSettingsSection.matching(query: "hotkey").contains(.shortcuts))
 
-        // 4. Settings modal sheet sizing preserves canonical 920x660 on desktop and clamps on compact windows.
+        // 4. Settings modal sheet sizing aligns with Tauri (`min(1180, 92%) × min(820, 88%)`) and clamps on compact windows.
         let generous = OrbitMacSettingsWindowController.resolveSheetSize(forParentSize: NSSize(width: 1440, height: 900))
-        XCTAssertEqual(generous.width, 920)
-        XCTAssertEqual(generous.height, 660)
+        XCTAssertEqual(generous.width, 1180)
+        XCTAssertEqual(generous.height, 792)
+        let fullCap = OrbitMacSettingsWindowController.resolveSheetSize(forParentSize: NSSize(width: 1600, height: 1000))
+        XCTAssertEqual(fullCap.width, 1180)
+        XCTAssertEqual(fullCap.height, 820)
         let compact = OrbitMacSettingsWindowController.resolveSheetSize(forParentSize: NSSize(width: 760, height: 520))
         XCTAssertLessThanOrEqual(compact.width, 760)
         XCTAssertLessThanOrEqual(compact.height, 520)
+    }
+
+    @MainActor
+    func testStagePerformanceInvariantsAndRegressionFixes() throws {
+        func makePerfCard(
+            agentId: String,
+            title: String,
+            latestSeq: UInt64,
+            updatedAtRfc3339: String,
+            isForegroundRunning: Bool
+        ) -> FfiAgentCard {
+            FfiAgentCard(
+                agentId: agentId,
+                workspaceId: "ws1",
+                cwd: "/Users/jess/Code/orbit",
+                title: title,
+                provider: .claudeCode,
+                providerLabel: "Claude Code",
+                model: "claude-opus-4-6",
+                effort: .medium,
+                fastMode: false,
+                mode: .acceptEdits,
+                statusLabel: isForegroundRunning ? "Running" : "Idle",
+                isRunning: isForegroundRunning,
+                hasBackgroundTasks: false,
+                hasArmedTimers: false,
+                hasRunningSubagents: false,
+                hasPendingAsyncWork: false,
+                isAwaitingPermission: false,
+                parentAgentId: nil,
+                parentHostId: nil,
+                archivedAtRfc3339: nil,
+                handle: nil,
+                clusterSuggestion: nil,
+                worktreeBranch: nil,
+                taskSummary: nil,
+                forkedFromAgentId: nil,
+                forkedAtSeq: nil,
+                acpAgentId: nil,
+                attentionLabel: nil,
+                latestSeq: latestSeq,
+                createdAtRfc3339: "2026-12-19T00:00:00Z",
+                lastHumanPromptAtRfc3339: "2026-12-19T00:00:00Z",
+                updatedAtRfc3339: updatedAtRfc3339,
+                isPinned: false,
+                seenSeq: latestSeq,
+                isUnread: false,
+                queuedPrompts: [],
+                labels: [:],
+                isPersonalRouter: false,
+                isForegroundRunning: isForegroundRunning
+            )
+        }
+
+        func makePerfTurn(key: String, turnIndex: UInt32, anchorSeq: UInt64, prompt: String, reply: String) -> FfiStageTurn {
+            let promptItem = FfiTimelineItem.userPrompt(
+                seq: anchorSeq,
+                messageId: "u-\(key)",
+                text: prompt,
+                displayText: prompt,
+                slashDirective: nil,
+                badges: [],
+                inferredBadges: [],
+                blocks: [],
+                timestampMs: 1_700_000_000_000
+            )
+            let replyItem = FfiTimelineItem.assistantMessage(
+                seq: anchorSeq + 1,
+                itemId: "a-\(key)",
+                text: reply,
+                streaming: false,
+                blocks: [],
+                timestampMs: 1_700_000_001_000
+            )
+            let replySeg = FfiTurnLiveSegment.assistantMessage(key: "\(key):reply", item: replyItem)
+            return FfiStageTurn(
+                key: key,
+                turnIndex: turnIndex,
+                anchorSeq: anchorSeq,
+                userPrompt: promptItem,
+                agentMessage: nil,
+                isCompactionCommand: false,
+                foldedSteps: [],
+                workCounts: FfiTurnWorkCounts(
+                    editedFileCount: 0,
+                    createdFileCount: 0,
+                    commandCount: 0,
+                    readFileCount: 0,
+                    searchCount: 0,
+                    subagentCount: 0,
+                    mcpServerCount: 0,
+                    otherToolCount: 0,
+                    thoughtCount: 0,
+                    narrationCount: 0,
+                    actionSteps: 0,
+                    totalSteps: 0,
+                    failedCount: 0,
+                    deniedCount: 0,
+                    unrecoveredFailureCount: 0,
+                    additions: 0,
+                    deletions: 0
+                ),
+                workSummaryLabel: "",
+                workSummaryLiveLabel: "",
+                workSummaryLiveDetail: nil,
+                workSummaryIncludesFailure: false,
+                thoughtDurationMs: nil,
+                workDurationMs: nil,
+                turnDurationMs: nil,
+                terminalReply: replyItem,
+                lastAssistantReply: replyItem,
+                notices: [],
+                compactions: [],
+                liveSegments: [replySeg],
+                turnDiffs: [],
+                hasError: false,
+                hasUnrecoveredError: false,
+                hasActiveItem: false,
+                startedAtMs: 1_700_000_000_000,
+                completedAtMs: 1_700_000_001_000,
+                latestActivityMs: 1_700_000_001_000,
+                latestVisibleProgressMs: 1_700_000_001_000,
+                foldHint: nil,
+                displaySegments: [replySeg],
+                hasVisibleBody: true,
+                forkUpToSeq: nil,
+                footerReplyText: reply,
+                effectiveWorkDurationMs: nil,
+                trailingActivityStartedAtMs: nil
+            )
+        }
+
+        // 1. OrbitStageStore O(1) turnVersion stability & structural agentCard comparison
+        let scope = OrbitSessionScopeKey(hostId: "h1", agentId: "ag1")
+        let stageStore = OrbitStageStore(scope: scope, defaultTurnLimit: 40)
+        let card1 = makePerfCard(
+            agentId: "ag1",
+            title: "Perf Test",
+            latestSeq: 10,
+            updatedAtRfc3339: "2026-12-19T00:00:01Z",
+            isForegroundRunning: true
+        )
+        var card1SeqOnly = card1
+        card1SeqOnly.latestSeq = 99
+        card1SeqOnly.updatedAtRfc3339 = "2026-12-19T00:00:09Z"
+        XCTAssertTrue(
+            OrbitStageStore.agentCardEqualsStructurally(card1, card1SeqOnly),
+            "Pure per-token latestSeq/updatedAt bumps must not invalidate agentCard observers"
+        )
+        var card1StatusChanged = card1SeqOnly
+        card1StatusChanged.isForegroundRunning = false
+        XCTAssertFalse(
+            OrbitStageStore.agentCardEqualsStructurally(card1, card1StatusChanged),
+            "Structural agent state changes must still invalidate agentCard observers"
+        )
+
+        let emptyInsights = FfiSessionInsights(touchedFiles: [], backgroundTasks: [], subagents: [], detectedLocalUrls: [])
+        let turn1 = makePerfTurn(key: "t1", turnIndex: 0, anchorSeq: 1, prompt: "hello", reply: "world")
+        let turn2v1 = makePerfTurn(key: "t2", turnIndex: 1, anchorSeq: 5, prompt: "build", reply: "streaming...")
+        let initialStage = FfiAgentStage(
+            revision: 1,
+            hostId: "h1",
+            agent: card1,
+            turns: [turn1, turn2v1],
+            pendingPermissions: [],
+            pendingQuestions: [],
+            sessionTurnDiffs: [],
+            insights: emptyInsights,
+            latestSeq: 10,
+            pendingPlanApproval: nil
+        )
+        stageStore.applyFullStage(initialStage)
+        let v1Before = stageStore.turnVersion(for: "t1")
+        let v2Before = stageStore.turnVersion(for: "t2")
+        XCTAssertGreaterThan(v1Before, 0)
+        XCTAssertGreaterThan(v2Before, 0)
+        XCTAssertEqual(stageStore.cachedOrderedTurnKeys, ["t1", "t2"])
+
+        // Incremental tail delta mutating ONLY turn 2 must preserve turn 1's O(1) version!
+        let turn2v2 = makePerfTurn(key: "t2", turnIndex: 1, anchorSeq: 5, prompt: "build", reply: "streaming... done")
+        let delta = FfiAgentStageDelta(
+            revision: 2,
+            hostId: "h1",
+            agent: card1SeqOnly,
+            replaceFromTurnIndex: 1,
+            changedTurns: [turn2v2],
+            totalTurnCount: 2,
+            pendingPermissions: [],
+            pendingQuestions: [],
+            sessionTurnDiffs: [],
+            insights: emptyInsights,
+            latestSeq: 11,
+            reset: false,
+            auxRevision: 0,
+            auxUnchanged: true,
+            windowStartTurnIndex: 0,
+            hasOlderTurns: false,
+            oldestLoadedSeq: 1,
+            hasOlderHistory: false,
+            activeTurnKey: "t2",
+            pendingPlanApproval: nil
+        )
+        XCTAssertTrue(stageStore.applyDelta(delta))
+        XCTAssertEqual(stageStore.turnVersion(for: "t1"), v1Before, "Historical turn version must remain stable")
+        XCTAssertGreaterThan(stageStore.turnVersion(for: "t2"), v2Before, "Mutated tail turn must bump version")
+        XCTAssertEqual(stageStore.cachedOrderedTurnKeys, ["t1", "t2"])
+
+        // 2. OrbitStageStorePool untracked lookup matches tracked store and clears cleanly on eviction
+        let pool = OrbitStageStorePool(maxActiveStores: 4)
+        let pooled = pool.store(for: scope)
+        XCTAssertTrue(pool.existingStoreUntracked(for: scope) === pooled)
+        pool.evict(scope)
+        XCTAssertNil(pool.existingStoreUntracked(for: scope))
+
+        // 3. OrbitFleetStore revision-only bumps do not trigger false sidebarSnapshotVersion churn
+        let fleet = OrbitFleetStore()
+        let sidebar1 = FfiFleetSidebar(
+            revision: 10,
+            projects: [],
+            launchpadProjects: [],
+            needsAttention: [],
+            pinnedConversations: [],
+            sort: .recent,
+            filter: .all
+        )
+        fleet.applySidebar(sidebar1)
+        let verAfterFirst = fleet.sidebarSnapshotVersion
+        var sidebarRevOnly = sidebar1
+        sidebarRevOnly.revision = 11
+        fleet.applySidebar(sidebarRevOnly)
+        XCTAssertEqual(
+            fleet.sidebarSnapshotVersion,
+            verAfterFirst,
+            "Revision-only sidebar snapshot must not trigger false Sidebar re-renders"
+        )
+
+        // 4. OrbitSubagentNameMatcher precompiled regex & signature + ASCII directive fast path
+        let nodes = [
+            OrbitSubagentTreeNode(
+                key: "sub-1",
+                callId: "c1",
+                title: "Codebase Researcher",
+                status: .running,
+                childHostId: "h1",
+                childAgentId: "ag-sub-1",
+                parentHostId: "h1",
+                parentAgentId: "ag1",
+                depth: 1
+            ),
+        ]
+        let matcher = try XCTUnwrap(OrbitSubagentTreeLogic.buildSubagentNameMatcher(subagents: nodes))
+        XCTAssertNotEqual(matcher.signature, 0)
+        XCTAssertNotNil(matcher.matchExact("Codebase Researcher"))
+        let directives = OrbitInlineArtifactDirectives.extract(
+            from: "Check <ORBIT-ARTIFACT id=\"art-1\" title=\"Report\" /> now."
+        )
+        XCTAssertEqual(directives.count, 1)
+        XCTAssertEqual(directives.first?.id, "art-1")
+        XCTAssertTrue(OrbitInlineArtifactDirectives.extract(from: "Plain streaming text without tags").isEmpty)
+
+        // 5. parseWaitAgentsToolCall fast-path rejects unrelated tools before JSON parsing
+        XCTAssertNil(OrbitStageParityLogic.parseWaitAgentsToolCall(toolName: "read_file", argumentsJson: "{invalid-json"))
+        XCTAssertEqual(
+            OrbitStageParityLogic.parseWaitAgentsToolCall(
+                toolName: "wait_agents",
+                argumentsJson: #"{"agent_ids":["a","b"]}"#
+            ),
+            2
+        )
+
+        // 6. OrbitMacStageLogic single-pass findMatchesWithOccurrences + >64KB diff cache + unflipped originYForTurn
+        let findTurns = [
+            makePerfTurn(key: "ft-1", turnIndex: 0, anchorSeq: 10, prompt: "alpha beta alpha", reply: "alpha again"),
+            makePerfTurn(key: "ft-2", turnIndex: 1, anchorSeq: 20, prompt: "unrelated", reply: "nothing here"),
+        ]
+        let findSummaries = OrbitMacStageLogic.findMatchesWithOccurrences(
+            query: "alpha",
+            in: findTurns,
+            maxOccurrencesPerTurn: 25
+        )
+        XCTAssertEqual(findSummaries.count, 1)
+        XCTAssertEqual(findSummaries.first?.turnKey, "ft-1")
+        XCTAssertEqual(findSummaries.first?.occurrenceCount, 3)
+
+        let largeDiff = "@@ -1,2 +1,2 @@\n" + String(repeating: "+let line = 12345678901234567890\n", count: 2_500)
+        XCTAssertGreaterThan(largeDiff.utf8.count, 65_536)
+        let parsedLarge1 = OrbitMacStageLogic.parseUnifiedDiffFallback(largeDiff)
+        let parsedLarge2 = OrbitMacStageLogic.parseUnifiedDiffFallback(largeDiff)
+        XCTAssertEqual(parsedLarge1.count, parsedLarge2.count)
+        XCTAssertGreaterThan(parsedLarge1.count, 2_000)
+
+        let unflipped = OrbitMacStageScrollGeometry(
+            documentHeight: 2000,
+            visibleHeight: 500,
+            contentOriginY: 0,
+            topInset: 40,
+            bottomInset: 20,
+            isFlipped: false
+        )
+        // maxOriginY = 2000 + 20 - 500 = 1520; at frameMinY = 300, topPadding = 16 -> 1520 - 284 = 1236
+        XCTAssertEqual(unflipped.originYForTurn(frameMinY: 300, topPadding: 16), 1236)
+
+        // 7. Inline `$...$` math splitter rejects currency ranges & env vars while matching real LaTeX
+        let currencyParts = OrbitMacRichInlineTextView.splitInlineDollarMath("Budget is $10-$20 or $5 to $10.")
+        XCTAssertFalse(currencyParts.contains(where: \.isMath), "Currency ranges must not trigger inline math")
+        let envParts = OrbitMacRichInlineTextView.splitInlineDollarMath("Path is $HOME/$USER/bin.")
+        XCTAssertFalse(envParts.contains(where: \.isMath), "Shell env vars must not trigger inline math")
+        let latexParts = OrbitMacRichInlineTextView.splitInlineDollarMath("Formula $x^2 + y^2$ and $x$的平方.")
+        let mathChunks = latexParts.filter(\.isMath).map(\.text)
+        XCTAssertEqual(mathChunks, ["x^2 + y^2", "x"])
+    }
+
+    @MainActor
+    func testRightInspectorRefactorModulesM1ThroughM10() throws {
+        // M1/M2: Draft Scope (`__draft__`), promotion, cleanup, and Launchpad enhanced URL detection
+        let store = OrbitMacAppStore()
+        store.startNewSessionDraft(hostId: "host-a", cwd: "/repo")
+        let draftScope = try XCTUnwrap(store.activeInspectorScope)
+        XCTAssertTrue(draftScope.isDraftScope)
+        XCTAssertEqual(draftScope.hostId, "host-a")
+        store.openInspectorTab(.files, title: "Files")
+        XCTAssertTrue(store.sidePanel.isActiveScopeOpen)
+        XCTAssertEqual(store.sidePanel.tabs.map(\.kind), [.files])
+
+        store.promoteDraftSidePanelScope(hostId: "host-a", toAgentId: "ag-promoted")
+        XCTAssertEqual(store.sidePanel.activeScope, OrbitSessionScopeKey(hostId: "host-a", agentId: "ag-promoted"))
+        XCTAssertEqual(store.sidePanel.tabs.map(\.kind), [.files])
+
+        let promotedScope = OrbitSessionScopeKey(hostId: "host-a", agentId: "ag-promoted")
+        store.cleanupInspectorResources(for: promotedScope)
+        XCTAssertTrue(store.sidePanel.state(for: promotedScope).tabs.isEmpty)
+
+        XCTAssertEqual(OrbitMacSidePanelLaunchpadView.detectBrowserURL(from: ":5173"), "http://127.0.0.1:5173")
+        XCTAssertEqual(OrbitMacSidePanelLaunchpadView.detectBrowserURL(from: "192.168.1.5:3000"), "http://192.168.1.5:3000")
+        XCTAssertEqual(OrbitMacSidePanelLaunchpadView.detectBrowserURL(from: "docs.dev/guide"), "https://docs.dev/guide")
+        XCTAssertNil(OrbitMacSidePanelLaunchpadView.detectBrowserURL(from: "MainWorkspaceWindowController.swift"))
+
+        // M4: Intraline diff, Shift+Click multi-line range comments & O(1) indexing
+        let pair = OrbitDiffIntralineLogic.computeChangedSpans(
+            oldLine: "let timeout = 30",
+            newLine: "let timeout = 60"
+        )
+        XCTAssertFalse(pair.removedSpans.isEmpty)
+        XCTAssertFalse(pair.addedSpans.isEmpty)
+
+        let diffLines: [FfiDiffLine] = [
+            FfiDiffLine(kind: .added, oldLine: nil, newLine: 10, content: "line 10", tokens: [], inlineChanges: []),
+            FfiDiffLine(kind: .added, oldLine: nil, newLine: 11, content: "line 11", tokens: [], inlineChanges: []),
+            FfiDiffLine(kind: .added, oldLine: nil, newLine: 12, content: "line 12", tokens: [], inlineChanges: []),
+        ]
+        let anchor1 = OrbitDiffCommentRangeLogic.selectLine(
+            existing: nil,
+            filePath: "Sources/App.swift",
+            lines: diffLines,
+            lineIndex: 0,
+            side: .new,
+            lineNumber: 10,
+            isShiftHeld: false
+        )
+        let anchorRange = OrbitDiffCommentRangeLogic.selectLine(
+            existing: anchor1,
+            filePath: "Sources/App.swift",
+            lines: diffLines,
+            lineIndex: 2,
+            side: .new,
+            lineNumber: 12,
+            isShiftHeld: true
+        )
+        XCTAssertEqual(anchorRange.startLine, 10)
+        XCTAssertEqual(anchorRange.endLine, 12)
+
+        let indexedComments = OrbitDiffInlineIndexing.indexComments([
+            OrbitReviewCommentDraft(
+                id: "c1",
+                path: "Sources/App.swift",
+                side: .new,
+                lineNumber: 12,
+                startLine: 10,
+                endLine: 12,
+                code: "line 10\nline 11\nline 12",
+                comment: "Check bounds"
+            ),
+        ])
+        let commentKey = OrbitDiffInlineIndexing.commentLineKey(path: "Sources/App.swift", side: .new, lineNumber: 12)
+        XCTAssertEqual(indexedComments[commentKey]?.count, 1)
+
+        // M5: Files Explorer hidden filter, reparent ancestor-loop guard, collision-free naming
+        XCTAssertTrue(OrbitMacFilesExplorerTreeLogic.isHiddenWorkspacePath(".git/config"))
+        XCTAssertTrue(OrbitMacFilesExplorerTreeLogic.isHiddenWorkspacePath("src/.env"))
+        XCTAssertFalse(OrbitMacFilesExplorerTreeLogic.isHiddenWorkspacePath("src/main.swift"))
+        XCTAssertNil(OrbitMacFilesExplorerTreeLogic.reparentDestination(sourcePath: "src/ui", targetFolderPath: "src/ui/nested"))
+        XCTAssertEqual(
+            OrbitMacFilesExplorerTreeLogic.reparentDestination(sourcePath: "src/a.swift", targetFolderPath: "src/ui"),
+            "src/ui/a.swift"
+        )
+        XCTAssertEqual(
+            OrbitMacFilesExplorerTreeLogic.uniqueDestinationFilename(desiredName: "note.md", existingNames: ["note.md", "note 2.md"]),
+            "note 3.md"
+        )
+
+        // M6: Code Editor O(log N) lineAndColumn, Go-to-Line, Breadcrumbs, Comment Toggle, Fallback Symbols & Selection /btw
+        let sampleCode = "func greet() {\n    let x = 1\n}\n" as NSString
+        let lineStarts = OrbitCodeEditorLogic.computeLineStartOffsets(in: sampleCode)
+        let pos = OrbitCodeEditorLogic.lineAndColumn(utf16Offset: 19, lineStarts: lineStarts, textLength: sampleCode.length)
+        XCTAssertEqual(pos.line, 2)
+        XCTAssertEqual(pos.column, 5)
+        let parsedJump = try XCTUnwrap(OrbitCodeEditorLogic.parseGoToLineSpec("L42:7", maxLine: 100))
+        XCTAssertEqual(parsedJump.line, 42)
+        XCTAssertEqual(parsedJump.column, 7)
+        let crumbs = OrbitCodeEditorLogic.breadcrumbSegments(for: "apps/macos/Sources/App.swift")
+        XCTAssertEqual(crumbs.map(\.name), ["apps", "macos", "Sources", "App.swift"])
+        let toggled = try XCTUnwrap(
+            OrbitCodeEditorEditingLogic.toggleLineComment(
+                in: "let a = 1",
+                selectedRange: NSRange(location: 0, length: 0),
+                language: "swift",
+                path: "App.swift"
+            )
+        )
+        XCTAssertEqual(toggled.text, "// let a = 1")
+        let symbols = OrbitCodeEditorSymbolOutlineLogic.extractFallbackSymbols(
+            from: "struct Foo {\n    func bar() {}\n}",
+            path: "Foo.swift",
+            language: "swift"
+        )
+        XCTAssertGreaterThanOrEqual(symbols.count, 2)
+        let quoteText = "line1\nline2\nline3"
+        let quoteLineStarts = OrbitCodeEditorLogic.computeLineStartOffsets(in: quoteText as NSString)
+        let quoteSnippet = OrbitCodeEditorLogic.sideQuestionContextSnippet(
+            path: "Sources/Foo.swift",
+            text: quoteText,
+            selectionStart: 6,
+            selectionLength: 5,
+            lineStarts: quoteLineStarts
+        )
+        XCTAssertTrue(quoteSnippet.contains("Sources/Foo.swift:L2"))
+        XCTAssertTrue(quoteSnippet.contains("line2"))
+
+        // M7: Terminal VT100 `\r` overwrite, CSI K, Alt-Screen `?1049h/l`, O(1) line index, polling & split nav
+        var screen = OrbitTerminalVt100Screen(cols: 80, rows: 24)
+        screen.feed("hello world\rHI")
+        XCTAssertEqual(screen.line(at: 0), "HIllo world")
+        screen.feed("\u{1B}[K")
+        XCTAssertEqual(screen.line(at: 0), "HI")
+        screen.feed("\nnext")
+        XCTAssertEqual(screen.trackedLineCount, 2)
+        screen.feed("\u{1B}[?1049hALT SCREEN")
+        XCTAssertTrue(screen.isAlternateScreen)
+        XCTAssertTrue(screen.text.contains("ALT SCREEN"))
+        screen.feed("\u{1B}[?1049l")
+        XCTAssertFalse(screen.isAlternateScreen)
+        XCTAssertEqual(screen.line(at: 0), "HI")
+        XCTAssertEqual(screen.line(at: 1), "next")
+        XCTAssertGreaterThan(
+            OrbitTerminalPollingPolicy.pollTimeoutMs(isVisible: false, hasBufferedOutput: false),
+            OrbitTerminalPollingPolicy.pollTimeoutMs(isVisible: true, hasBufferedOutput: false)
+        )
+        XCTAssertEqual(
+            OrbitTerminalSplitLayoutLogic.nextPaneIndex(paneCount: 2, currentIndex: 0, orientation: .horizontal, direction: .right),
+            1
+        )
+
+        // M8/M9: Side Question suggestions, Trace path extraction, Overview aggregation, Artifact diff, MCP unbound & Tunnels
+        let dirtyPrompts = OrbitSideQuestionSuggestionsLogic.prompts(
+            isRunning: false,
+            hasError: false,
+            hasDirtyGit: true,
+            activeFile: "Sources/App.swift"
+        )
+        XCTAssertFalse(dirtyPrompts.isEmpty)
+        let traceLocs = OrbitSideQuestionTracePathLogic.extractLocations(from: "Checked Sources/App.swift:42 and README.md")
+        XCTAssertEqual(traceLocs.first?.path, "Sources/App.swift")
+        XCTAssertEqual(traceLocs.first?.line, 42)
+
+        let aggregated = OrbitOverviewSideQuestionAggregationLogic.collectEntries(
+            hostId: "h1",
+            agentId: "ag1",
+            sideQuestionsByThreadKey: [
+                "h1::ag1::default": [OrbitSideQuestionMessage(isUser: true, text: "First?")],
+                "h1::ag1::btw-2": [OrbitSideQuestionMessage(isUser: true, text: "Second?")],
+            ],
+            streamingByThreadKey: ["h1::ag1::btw-2": true],
+            legacyMessages: [],
+            legacyIsStreaming: false
+        )
+        XCTAssertEqual(aggregated.entries.count, 2)
+        XCTAssertTrue(aggregated.anyStreaming)
+
+        let revDiff = OrbitArtifactRevisionDiffLogic.diff(oldText: "alpha\nbeta", newText: "alpha\ngamma")
+        XCTAssertEqual(revDiff.deletions, 1)
+        XCTAssertEqual(revDiff.additions, 1)
+        XCTAssertTrue(OrbitMcpUnboundErrorLogic.isUnboundServerError("Tool call rejected: artifact has no owning MCP server"))
+        let tunnels = OrbitActivePreviewTunnelLogic.parseTunnels(from: ["h1::5173": "http://127.0.0.1:49152"])
+        XCTAssertEqual(tunnels.first?.port, 5173)
     }
 }

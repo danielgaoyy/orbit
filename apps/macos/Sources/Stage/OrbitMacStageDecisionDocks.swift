@@ -125,10 +125,7 @@ public struct OrbitMacStageFailoverDock: View {
         let agentId: String
         let connectionState: FfiConnectionState?
         let agentProvider: FfiProviderKind?
-        let agentStatusLabel: String
         let agentAttentionLabel: String?
-        let agentIsRunning: Bool
-        let agentIsForegroundRunning: Bool
         let agentWaitingOn: FfiAgentWaitingSummary?
         let quotaSignatures: [QuotaTriggerSignature]
         let isAccountLoginModalOpen: Bool
@@ -165,10 +162,7 @@ public struct OrbitMacStageFailoverDock: View {
             agentId: agentId,
             connectionState: detail?.host.connectionState,
             agentProvider: agent?.provider,
-            agentStatusLabel: agent?.statusLabel ?? "",
             agentAttentionLabel: agent?.attentionLabel,
-            agentIsRunning: agent?.isRunning ?? false,
-            agentIsForegroundRunning: agent?.isForegroundRunning ?? false,
             agentWaitingOn: agent?.waitingOn,
             quotaSignatures: quotaSignatures,
             isAccountLoginModalOpen: store.ui.accountLoginRequest != nil
@@ -176,7 +170,8 @@ public struct OrbitMacStageFailoverDock: View {
     }
 
     private var transitionalFailoverPollKey: String {
-        guard let failover = activeFailover,
+        guard OrbitMacAppVisibilityState.shared.isVisible,
+              let failover = activeFailover,
               failover.status == .switching || failover.status == .burstBackoff else {
             return ""
         }
@@ -191,10 +186,12 @@ public struct OrbitMacStageFailoverDock: View {
         return found
     }
 
-    private var providerSlots: [OrbitAccountSlotRecord] {
-        guard let failover = activeFailover else { return [] }
+    private func computeProviderSlots(
+        for failover: OrbitStageFailoverState,
+        quotas: [OrbitQuotaSnapshotRecord],
+        nowMs: Int64
+    ) -> [OrbitAccountSlotRecord] {
         let allSlots = snapshot?.slots ?? []
-        let quotas = OrbitStageFailoverLogic.convertQuotas(hostDetail?.quotas ?? [])
         let matching = allSlots.filter {
             $0.provider.lowercased() == failover.provider.lowercased()
                 && $0.authState != .unauthenticated
@@ -202,7 +199,7 @@ public struct OrbitMacStageFailoverDock: View {
         return OrbitAccountsQuotaLogic.sortAccountSlots(
             matching,
             quotas: quotas,
-            nowMs: Int64(Date().timeIntervalSince1970 * 1000)
+            nowMs: nowMs
         )
     }
 
@@ -267,6 +264,7 @@ public struct OrbitMacStageFailoverDock: View {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let quotas = OrbitStageFailoverLogic.convertQuotas(hostDetail?.quotas ?? [])
         let allSlots = snapshot?.slots ?? []
+        let sortedSlots = computeProviderSlots(for: failover, quotas: quotas, nowMs: nowMs)
         let effectiveCandidates = OrbitStageFailoverLogic.resolveEffectiveCandidates(
             failover: failover,
             allSlots: allSlots,
@@ -274,7 +272,7 @@ public struct OrbitMacStageFailoverDock: View {
             nowMs: nowMs,
             defaultLabel: OrbitL10n.tr("Default")
         )
-        let signedInCount = providerSlots.count
+        let signedInCount = sortedSlots.count
         let headline = OrbitStageFailoverLogic.headline(
             for: failover,
             signedInSlotCount: signedInCount,
@@ -318,9 +316,10 @@ public struct OrbitMacStageFailoverDock: View {
                 Spacer(minLength: 8)
 
                 // Manual Account Slot Switcher (available across failover states)
-                if !providerSlots.isEmpty && failover.status != .switching {
+                if !sortedSlots.isEmpty && failover.status != .switching {
                     manualSlotSwitcherMenu(
                         failover: failover,
+                        slots: sortedSlots,
                         quotas: quotas,
                         isPausedPartial: isPausedPartial,
                         disabled: isBusy
@@ -384,12 +383,13 @@ public struct OrbitMacStageFailoverDock: View {
     @ViewBuilder
     private func manualSlotSwitcherMenu(
         failover: OrbitStageFailoverState,
+        slots: [OrbitAccountSlotRecord],
         quotas: [OrbitQuotaSnapshotRecord],
         isPausedPartial: Bool,
         disabled: Bool
     ) -> some View {
         Menu {
-            ForEach(providerSlots) { slot in
+            ForEach(slots) { slot in
                 let displayName = OrbitAccountsQuotaLogic.formatAccountDisplayName(
                     slot,
                     defaultLabel: OrbitL10n.tr("Default")
@@ -885,7 +885,11 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
     }
 
     /// Recursively collects non-archived descendant subagents awaiting permission across all hosts (depth <= 8).
-    private var awaitingDescendantSubagents: [OrbitEscalatedSubagentContext] {
+    /// Short-circuits in O(1) when fleet has zero pending approvals (eliminating 8-level BFS on normal ticks).
+    private func computeAwaitingDescendantSubagents() -> [OrbitEscalatedSubagentContext] {
+        guard store.fleet.totalPendingApprovals > 0 else {
+            return []
+        }
         var descendants: [OrbitEscalatedSubagentContext] = []
         var visited: Set<String> = ["\(hostId)::\(agentId)"]
         var frontier: [(hostId: String, agentId: String)] = [(hostId, agentId)]
@@ -926,8 +930,9 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
         return descendants.sorted { $0.agentId < $1.agentId }
     }
 
-    private var awaitingSubagentsTaskKey: String {
-        awaitingDescendantSubagents
+    private func awaitingSubagentsTaskKey(for subagents: [OrbitEscalatedSubagentContext]) -> String {
+        guard !subagents.isEmpty else { return "" }
+        return subagents
             .map { sub in
                 let latest = store.fleet.hostDetailsById[sub.hostId]?.agents
                     .first(where: { $0.agentId == sub.agentId })?.latestSeq ?? 0
@@ -966,7 +971,9 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
         return nil
     }
 
-    private var unifiedQueue: [OrbitUnifiedDecisionItem] {
+    private func buildUnifiedQueue(
+        awaitingSubagents: [OrbitEscalatedSubagentContext]
+    ) -> [OrbitUnifiedDecisionItem] {
         var items: [OrbitUnifiedDecisionItem] = []
         var seen = Set<String>()
         let activePlanReqId = primaryPlanApproval?.requestId
@@ -1024,45 +1031,47 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
         }
 
         // 3. Escalated child subagent permissions (pooled first, then off-main fetched)
-        let awaitingSet = Set(awaitingDescendantSubagents.map { "\($0.hostId)::\($0.agentId)" })
-        var combinedChildPerms: [OrbitEscalatedSubagentPermission] = []
+        if !awaitingSubagents.isEmpty {
+            let awaitingSet = Set(awaitingSubagents.map { "\($0.hostId)::\($0.agentId)" })
+            var combinedChildPerms: [OrbitEscalatedSubagentPermission] = []
 
-        for sub in awaitingDescendantSubagents {
-            let scope = OrbitSessionScopeKey(hostId: sub.hostId, agentId: sub.agentId)
-            if let pooled = store.stagePool.existingStore(for: scope), !pooled.pendingPermissions.isEmpty {
-                for item in pooled.pendingPermissions {
-                    combinedChildPerms.append(OrbitEscalatedSubagentPermission(subagent: sub, item: item))
+            for sub in awaitingSubagents {
+                let scope = OrbitSessionScopeKey(hostId: sub.hostId, agentId: sub.agentId)
+                if let pooled = store.stagePool.existingStoreUntracked(for: scope), !pooled.pendingPermissions.isEmpty {
+                    for item in pooled.pendingPermissions {
+                        combinedChildPerms.append(OrbitEscalatedSubagentPermission(subagent: sub, item: item))
+                    }
                 }
             }
-        }
-        for fetched in fetchedChildPermissions where awaitingSet.contains("\(fetched.subagent.hostId)::\(fetched.subagent.agentId)") {
-            combinedChildPerms.append(fetched)
-        }
+            for fetched in fetchedChildPermissions where awaitingSet.contains("\(fetched.subagent.hostId)::\(fetched.subagent.agentId)") {
+                combinedChildPerms.append(fetched)
+            }
 
-        for entry in combinedChildPerms {
-            if case let .permissionRequest(seq, reqId, title, cmdOrPath, detail, allowed, resolved, guardian, planPayload, diffFiles, _) = entry.item,
-               resolved == nil {
-                let key = "subperm:\(entry.subagent.hostId):\(entry.subagent.agentId):\(reqId)"
-                guard seen.insert(key).inserted else { continue }
-                items.append(
-                    .permission(
-                        queueKey: key,
-                        sortGroup: 1,
-                        orderSeq: seq,
-                        targetHostId: entry.subagent.hostId,
-                        targetAgentId: entry.subagent.agentId,
-                        targetCwd: entry.subagent.cwd,
-                        requestId: reqId,
-                        title: title,
-                        commandOrPath: cmdOrPath,
-                        detail: detail,
-                        allowedDecisions: allowed,
-                        guardianAssessment: guardian,
-                        planApproval: planPayload,
-                        diffFiles: diffFiles,
-                        subagent: entry.subagent
+            for entry in combinedChildPerms {
+                if case let .permissionRequest(seq, reqId, title, cmdOrPath, detail, allowed, resolved, guardian, planPayload, diffFiles, _) = entry.item,
+                   resolved == nil {
+                    let key = "subperm:\(entry.subagent.hostId):\(entry.subagent.agentId):\(reqId)"
+                    guard seen.insert(key).inserted else { continue }
+                    items.append(
+                        .permission(
+                            queueKey: key,
+                            sortGroup: 1,
+                            orderSeq: seq,
+                            targetHostId: entry.subagent.hostId,
+                            targetAgentId: entry.subagent.agentId,
+                            targetCwd: entry.subagent.cwd,
+                            requestId: reqId,
+                            title: title,
+                            commandOrPath: cmdOrPath,
+                            detail: detail,
+                            allowedDecisions: allowed,
+                            guardianAssessment: guardian,
+                            planApproval: planPayload,
+                            diffFiles: diffFiles,
+                            subagent: entry.subagent
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -1123,7 +1132,9 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
     }
 
     public var body: some View {
-        let queue = unifiedQueue
+        let awaitingSubagents = computeAwaitingDescendantSubagents()
+        let taskKey = awaitingSubagentsTaskKey(for: awaitingSubagents)
+        let queue = buildUnifiedQueue(awaitingSubagents: awaitingSubagents)
         let activeIdx = resolvedActiveIndex(for: queue)
         let activeItem = queue.indices.contains(activeIdx) ? queue[activeIdx] : nil
         let safeBatch = computeSafeBatchCandidates(from: queue)
@@ -1222,17 +1233,18 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
                     : activeKeys.last
             }
         }
-        .task(id: awaitingSubagentsTaskKey) {
-            let targets = awaitingDescendantSubagents
-            guard !targets.isEmpty else {
-                fetchedChildPermissions = []
+        .task(id: taskKey) {
+            guard !awaitingSubagents.isEmpty else {
+                if !fetchedChildPermissions.isEmpty {
+                    fetchedChildPermissions = []
+                }
                 return
             }
             var loaded: [OrbitEscalatedSubagentPermission] = []
-            for sub in targets {
+            for sub in awaitingSubagents {
                 guard !Task.isCancelled else { return }
                 let scope = OrbitSessionScopeKey(hostId: sub.hostId, agentId: sub.agentId)
-                if let pooled = store.stagePool.existingStore(for: scope), !pooled.pendingPermissions.isEmpty {
+                if let pooled = store.stagePool.existingStoreUntracked(for: scope), !pooled.pendingPermissions.isEmpty {
                     continue
                 }
                 let perms = await store.fetchPendingPermissionsForSubagent(hostId: sub.hostId, agentId: sub.agentId)
@@ -1349,15 +1361,25 @@ private struct OrbitDecisionInlineDiffView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let filtered = lines.filter { $0.kind != .meta }
-        let visibleCount = min(maxLines, filtered.count)
-        let remaining = max(0, filtered.count - visibleCount)
+        let (visibleLines, remaining): ([FfiDiffLine], Int) = {
+            var collected: [FfiDiffLine] = []
+            collected.reserveCapacity(min(maxLines, lines.count))
+            var extra = 0
+            for line in lines where line.kind != .meta {
+                if collected.count < maxLines {
+                    collected.append(line)
+                } else {
+                    extra += 1
+                }
+            }
+            return (collected, extra)
+        }()
 
         VStack(alignment: .leading, spacing: 0) {
             ScrollView([.vertical, .horizontal], showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(0..<visibleCount, id: \.self) { idx in
-                        let line = filtered[idx]
+                    ForEach(visibleLines.indices, id: \.self) { idx in
+                        let line = visibleLines[idx]
                         HStack(spacing: 6) {
                             if line.kind != .hunkHeader {
                                 Text(line.oldLine.map(String.init) ?? "")
@@ -1461,6 +1483,7 @@ private struct OrbitDecisionPermissionCard: View {
 
     @State private var isDetailExpanded: Bool = false
     @State private var copiedPreview: Bool = false
+    @State private var copyResetTask: Task<Void, Never>?
     @State private var submittingDecision: String?
 
     private struct TargetPresentation {
@@ -1699,9 +1722,16 @@ private struct OrbitDecisionPermissionCard: View {
                                 pb.clearContents()
                                 pb.setString(copyText, forType: .string)
                                 copiedPreview = true
-                                Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 1_400_000_000)
-                                    copiedPreview = false
+                                copyResetTask?.cancel()
+                                copyResetTask = Task { @MainActor in
+                                    do {
+                                        try await Task.sleep(nanoseconds: 1_400_000_000)
+                                    } catch {
+                                        return
+                                    }
+                                    if !Task.isCancelled {
+                                        copiedPreview = false
+                                    }
                                 }
                             } label: {
                                 Image(systemName: copiedPreview ? "checkmark" : "doc.on.doc")
@@ -1879,6 +1909,10 @@ private struct OrbitDecisionPermissionCard: View {
                 .strokeBorder(borderTint, lineWidth: 0.75)
         )
         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isDetailExpanded)
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
     }
 
     @ViewBuilder
@@ -2298,6 +2332,41 @@ private struct OptionalCommandShortcutModifier: ViewModifier {
 
 // MARK: - 3C. Multi-Question Interactive Card (1–9 Shortcuts, Recommended Badges, Preserved Custom Drafts)
 
+@MainActor
+private final class OrbitQuestionCardShortcutContext {
+    weak var hostWindow: NSWindow?
+    var isSubmitting: Bool = false
+    var hasFocusedCustomField: Bool = false
+    var singleQuestion: FfiQuestionItem? = nil
+    var onSelectOption: ((String, Bool) -> Void)? = nil
+}
+
+private struct OrbitQuestionCardWindowAnchor: NSViewRepresentable {
+    let contextBox: OrbitQuestionCardShortcutContext
+
+    func makeNSView(context: Context) -> OrbitQuestionWindowProbeView {
+        let view = OrbitQuestionWindowProbeView(frame: .zero)
+        view.isHidden = true
+        view.onWindowChanged = { [weak contextBox] window in
+            contextBox?.hostWindow = window
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: OrbitQuestionWindowProbeView, context: Context) {
+        contextBox.hostWindow = nsView.window
+    }
+
+    @MainActor
+    final class OrbitQuestionWindowProbeView: NSView {
+        var onWindowChanged: ((NSWindow?) -> Void)?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChanged?(window)
+        }
+    }
+}
+
 private struct OrbitDecisionQuestionCard: View {
     @Bindable var store: OrbitMacAppStore
     let targetHostId: String
@@ -2314,6 +2383,7 @@ private struct OrbitDecisionQuestionCard: View {
     @FocusState private var focusedCustomIndex: Int?
     @State private var isSubmitting: Bool = false
     @State private var digitShortcutMonitor: Any?
+    @State private var shortcutContext = OrbitQuestionCardShortcutContext()
 
     private var resolvedAnswers: [[String]] {
         draft.resolveAnswers(for: questions)
@@ -2425,38 +2495,72 @@ private struct OrbitDecisionQuestionCard: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
         )
+        .background(
+            OrbitQuestionCardWindowAnchor(contextBox: shortcutContext)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+        )
         .onAppear {
+            syncShortcutContext()
             installDigitShortcutMonitorIfNeeded()
+        }
+        .onChange(of: requestId) { _, _ in
+            syncShortcutContext()
+        }
+        .onChange(of: questions) { _, _ in
+            syncShortcutContext()
+        }
+        .onChange(of: isSubmitting) { _, _ in
+            syncShortcutContext()
+        }
+        .onChange(of: focusedCustomIndex) { _, _ in
+            syncShortcutContext()
         }
         .onDisappear {
             removeDigitShortcutMonitor()
         }
     }
 
+    private func syncShortcutContext() {
+        shortcutContext.isSubmitting = isSubmitting
+        shortcutContext.hasFocusedCustomField = (focusedCustomIndex != nil)
+        shortcutContext.singleQuestion = singleQuestion
+        let draftBinding = $draft
+        shortcutContext.onSelectOption = { option, isMultiSelect in
+            draftBinding.wrappedValue.toggleOption(option, at: 0, isMultiSelect: isMultiSelect)
+        }
+    }
+
     private func installDigitShortcutMonitorIfNeeded() {
         guard digitShortcutMonitor == nil else { return }
-        digitShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard !isSubmitting,
-                  focusedCustomIndex == nil,
-                  let single = singleQuestion,
-                  !single.options.isEmpty else {
-                return event
-            }
-            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            guard flags.isEmpty else { return event }
-            guard let chars = event.charactersIgnoringModifiers,
-                  chars.count == 1,
-                  let digit = Int(chars),
-                  digit >= 1,
-                  digit <= min(9, single.options.count) else {
-                return event
-            }
-            // Never steal digits when typing in OmniComposer, Find bar, Terminal, WebView, or any sheet/text control.
-            if let keyWindow = NSApp.keyWindow {
-                if keyWindow.attachedSheet != nil {
+        let box = shortcutContext
+        digitShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak box] event in
+            MainActor.assumeIsolated {
+                guard let box,
+                      !box.isSubmitting,
+                      !box.hasFocusedCustomField,
+                      let single = box.singleQuestion,
+                      !single.options.isEmpty else {
                     return event
                 }
-                if let responder = keyWindow.firstResponder {
+                // Scope 1–9 shortcut strictly to the hosting workspace window (never steal digits from Settings/Lightbox).
+                guard let hostWindow = box.hostWindow,
+                      event.window === hostWindow,
+                      hostWindow.isKeyWindow,
+                      hostWindow.attachedSheet == nil else {
+                    return event
+                }
+                let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                guard flags.isEmpty else { return event }
+                guard let chars = event.charactersIgnoringModifiers,
+                      chars.count == 1,
+                      let digit = Int(chars),
+                      digit >= 1,
+                      digit <= min(9, single.options.count) else {
+                    return event
+                }
+                // Never steal digits when typing in OmniComposer, Find bar, Terminal, WebView, or any text control.
+                if let responder = hostWindow.firstResponder {
                     if let textView = responder as? NSTextView {
                         if textView.isEditable || textView.hasMarkedText() {
                             return event
@@ -2470,9 +2574,9 @@ private struct OrbitDecisionQuestionCard: View {
                         }
                     }
                 }
+                box.onSelectOption?(single.options[digit - 1], single.isMultiSelect)
+                return nil
             }
-            draft.toggleOption(single.options[digit - 1], at: 0, isMultiSelect: single.isMultiSelect)
-            return nil
         }
     }
 
@@ -2704,7 +2808,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
     @State private var draft: OrbitPlanDraftCache.Entry
     @State private var parsedPreviewBlocks: [FfiRichBlock]?
     @State private var submittingAction: String?
-    @State private var markdownRouter = OrbitMacStageActionRouter()
+    @State private var markdownRouter: OrbitMacStageActionRouter
 
     public init(
         store: OrbitMacAppStore,
@@ -2727,13 +2831,25 @@ public struct OrbitMacEditablePlanApprovalCard: View {
 
         let cached = OrbitPlanDraftCache.shared.entry(for: requestId)
         _draft = State(initialValue: cached ?? OrbitPlanDraftCache.Entry(markdown: planPayload.planMarkdown))
+        _markdownRouter = State(initialValue: OrbitMacStageActionRouter(
+            onOpenLink: { [weak store] target in
+                store?.openStageLink(target)
+            },
+            onOpenMedia: { [weak store] pathOrUrl, alt, mediaKind in
+                store?.openMediaPreview(pathOrUrl: pathOrUrl, alt: alt, mediaKind: mediaKind)
+            },
+            onResolveMediaURL: { [weak store] pathOrUrl in
+                await store?.resolveMediaURLAsync(pathOrUrl: pathOrUrl)
+            },
+            store: store
+        ))
     }
 
     private var normalizedOriginalMarkdown: String {
         planPayload.planMarkdown.replacingOccurrences(of: "\r\n", with: "\n")
     }
 
-    private var isModified: Bool {
+    private func computeIsModified() -> Bool {
         let currentNorm = draft.markdown.replacingOccurrences(of: "\r\n", with: "\n")
         return currentNorm.trimmingCharacters(in: .whitespacesAndNewlines)
             != normalizedOriginalMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2749,7 +2865,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
 
     private var sessionCwd: String {
         let scope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
-        if let cwd = store.stagePool.existingStore(for: scope)?.agentCard?.cwd, !cwd.isEmpty {
+        if let cwd = store.stagePool.existingStoreUntracked(for: scope)?.agentCard?.cwd, !cwd.isEmpty {
             return cwd
         }
         return store.activeCwd
@@ -2766,7 +2882,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
 
     private var preParsedUnmodifiedBlocks: [FfiRichBlock] {
         let scope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
-        if let pending = store.stagePool.existingStore(for: scope)?.pendingPlanApproval,
+        if let pending = store.stagePool.existingStoreUntracked(for: scope)?.pendingPlanApproval,
            pending.requestId == requestId,
            !pending.blocks.isEmpty {
             return pending.blocks
@@ -2774,15 +2890,11 @@ public struct OrbitMacEditablePlanApprovalCard: View {
         return []
     }
 
-    private var canSendRevision: Bool {
-        !draft.feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isModified
-    }
-
     private var contentHeight: CGFloat {
         draft.isExpanded ? 460 : 240
     }
 
-    private var allowDecisionToken: String {
+    private func allowDecisionToken(isModified: Bool) -> String {
         let allowMatch = allowedDecisions.first { raw in
             let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return norm == "allow" || norm == "allow_once" || norm == "accept" || norm == "approve"
@@ -2794,13 +2906,10 @@ public struct OrbitMacEditablePlanApprovalCard: View {
     }
 
     public var body: some View {
-        let _ = {
-            markdownRouter.onOpenLink = { store.openStageLink($0) }
-            markdownRouter.onOpenMedia = { store.openMediaPreview(pathOrUrl: $0, alt: $1, mediaKind: $2) }
-            markdownRouter.onResolveMediaURL = { await store.resolveMediaURLAsync(pathOrUrl: $0) }
-        }()
         let isBusy = submittingAction != nil
-        let activeBlocks = isModified ? (parsedPreviewBlocks ?? []) : (preParsedUnmodifiedBlocks.isEmpty ? (parsedPreviewBlocks ?? []) : preParsedUnmodifiedBlocks)
+        let modified = computeIsModified()
+        let canSendRevision = !draft.feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || modified
+        let activeBlocks = modified ? (parsedPreviewBlocks ?? []) : (preParsedUnmodifiedBlocks.isEmpty ? (parsedPreviewBlocks ?? []) : preParsedUnmodifiedBlocks)
 
         VStack(alignment: .leading, spacing: 0) {
             // Header bar
@@ -2818,7 +2927,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                     .foregroundStyle(Color(nsColor: .labelColor))
                     .lineLimit(1)
 
-                if isModified {
+                if modified {
                     Text(OrbitL10n.tr("Modified"))
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Color(nsColor: .systemOrange))
@@ -2864,7 +2973,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                 .frame(width: 128)
                 .disabled(isBusy)
 
-                if isModified {
+                if modified {
                     Button {
                         draft.markdown = planPayload.planMarkdown
                     } label: {
@@ -2997,7 +3106,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
 
                     HStack(spacing: 8) {
                         Text(
-                            isModified
+                            modified
                                 ? OrbitL10n.tr("Your inline Markdown edits will be included.")
                                 : OrbitL10n.tr("Ask the agent to revise the plan before building.")
                         )
@@ -3016,7 +3125,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                         .disabled(isBusy)
 
                         Button {
-                            submitPlan(decision: "request_changes")
+                            submitPlan(decision: "request_changes", isModified: modified)
                         } label: {
                             HStack(spacing: 5) {
                                 if submittingAction == "request_changes" {
@@ -3040,7 +3149,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
             // Footer action bar
             HStack(spacing: 8) {
                 Button(role: .destructive) {
-                    submitPlan(decision: "reject")
+                    submitPlan(decision: "reject", isModified: modified)
                 } label: {
                     HStack(spacing: 5) {
                         if submittingAction == "reject" {
@@ -3067,7 +3176,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                 Spacer(minLength: 6)
 
                 Button {
-                    submitPlan(decision: allowDecisionToken)
+                    submitPlan(decision: allowDecisionToken(isModified: modified), isModified: modified)
                 } label: {
                     HStack(spacing: 5) {
                         if submittingAction == "approve" {
@@ -3077,7 +3186,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                                 .font(.system(size: 10))
                         }
                         Text(
-                            isModified
+                            modified
                                 ? OrbitL10n.tr("Approve with Edits")
                                 : OrbitL10n.tr("Approve & Build")
                         )
@@ -3113,9 +3222,9 @@ public struct OrbitMacEditablePlanApprovalCard: View {
         .onChange(of: draft) { _, nextDraft in
             OrbitPlanDraftCache.shared.save(nextDraft, for: requestId)
         }
-        .task(id: "\(draft.tabMode.rawValue)::\(draft.markdown.hashValue)::\(isModified)") {
+        .task(id: "\(draft.tabMode.rawValue)::\(draft.markdown.hashValue)::\(modified)") {
             guard draft.tabMode == .preview else { return }
-            if !isModified && !preParsedUnmodifiedBlocks.isEmpty {
+            if !modified && !preParsedUnmodifiedBlocks.isEmpty {
                 parsedPreviewBlocks = nil
                 return
             }
@@ -3124,15 +3233,15 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                 parsedPreviewBlocks = []
                 return
             }
-            let blocks = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+            let blocks = await OrbitCoreExecutor.shared.runCancellable(lane: .userInitiated) {
                 parseMarkdownPreview(markdown: markdownToParse, streaming: false)
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let blocks else { return }
             parsedPreviewBlocks = blocks
         }
     }
 
-    private func submitPlan(decision: String) {
+    private func submitPlan(decision: String, isModified: Bool) {
         guard submittingAction == nil else { return }
         let isReject = decision == "reject" || decision == "dismiss"
         let isChanges = decision == "request_changes"

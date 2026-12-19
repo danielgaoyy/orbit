@@ -59,6 +59,16 @@ public final class OrbitStageStore {
     @ObservationIgnored
     private var lastOutlineSignature: Int? = nil
     @ObservationIgnored
+    private var outlineSignatureByTurnKey: [String: Int] = [:]
+    @ObservationIgnored
+    private var turnVersionCounter: UInt64 = 0
+    @ObservationIgnored
+    private var turnVersionByKey: [String: UInt64] = [:]
+    @ObservationIgnored
+    public private(set) var cachedOrderedTurnKeys: [String] = []
+    @ObservationIgnored
+    public private(set) var subagentBearingTurnKeys: Set<String> = []
+    @ObservationIgnored
     private var deltaGeneration: UInt64 = 0
     @ObservationIgnored
     private var prependGeneration: UInt64 = 0
@@ -82,6 +92,207 @@ public final class OrbitStageStore {
         hasOlderTurns || hasOlderHistory
     }
 
+    /// O(1) monotonic structural version for `turnKey`, bumped strictly when that turn's content
+    /// changes so SwiftUI `.equatable()` skips all historical turns without deep recursive `FfiStageTurn ==`.
+    public func turnVersion(for turnKey: String) -> UInt64 {
+        turnVersionByKey[turnKey] ?? 0
+    }
+
+    /// Precomputed O(1) check whether a turn references live subagent wait/peer tools.
+    public func turnNeedsLiveSubagents(for turnKey: String) -> Bool {
+        subagentBearingTurnKeys.contains(turnKey)
+    }
+
+    private static func computeTurnNeedsLiveSubagents(_ turn: FfiStageTurn) -> Bool {
+        let segments: [FfiTurnLiveSegment] = {
+            if let display = turn.displaySegments, !display.isEmpty {
+                return display
+            }
+            return turn.liveSegments
+        }()
+        if segments.isEmpty {
+            for item in turn.foldedSteps {
+                guard case let .toolCall(_, _, _, _, _, detail, _, _, _) = item else { continue }
+                guard case let .generic(toolName, argumentsJson) = detail else { continue }
+                if OrbitStageParityLogic.parseWaitAgentsToolCall(
+                    toolName: toolName,
+                    argumentsJson: argumentsJson
+                ) != nil || OrbitStageParityLogic.classifyGenericSubagentTool(toolName) == .message {
+                    return true
+                }
+            }
+            return false
+        }
+        for seg in segments {
+            guard case let .stepGroup(_, _, items, _, _, _, _, _, _, _, _, _) = seg else { continue }
+            for item in items {
+                guard case let .toolCall(_, _, _, _, _, detail, _, _, _) = item else { continue }
+                guard case let .generic(toolName, argumentsJson) = detail else { continue }
+                if OrbitStageParityLogic.parseWaitAgentsToolCall(
+                    toolName: toolName,
+                    argumentsJson: argumentsJson
+                ) != nil || OrbitStageParityLogic.classifyGenericSubagentTool(toolName) == .message {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Compares two `FfiAgentCard` values ignoring pure per-token `latestSeq` / `updatedAtRfc3339`
+    /// bumps so 30Hz streaming chunks don't wake `agentCard` chrome observers (`JumpToLatest`,
+    /// `LiveStallBanner`, `PendingDecisionsDeck`) when status/phase/cwd/model are unchanged.
+    public static func agentCardEqualsStructurally(_ lhs: FfiAgentCard?, _ rhs: FfiAgentCard?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case (var a?, let b?):
+            a.latestSeq = b.latestSeq
+            a.updatedAtRfc3339 = b.updatedAtRfc3339
+            return a == b
+        default:
+            return false
+        }
+    }
+
+    private static func outlineSignature(for turn: FfiStageTurn) -> Int {
+        var hasher = Hasher()
+        hasher.combine(turn.key)
+        hasher.combine(turn.isCompactionCommand)
+        hasher.combine(turn.hasError || turn.workSummaryIncludesFailure)
+        hasher.combine(!turn.turnDiffs.isEmpty)
+        if case let .userPrompt(_, _, text, displayText, _, _, _, _, _)? = turn.userPrompt {
+            hasher.combine(displayText.isEmpty ? text.prefix(64) : displayText.prefix(64))
+        } else {
+            hasher.combine(0)
+        }
+        return hasher.finalize()
+    }
+
+    private func rebuildTurnIndices(for currentTurns: [FfiStageTurn], bumpAllVersions: Bool) {
+        if bumpAllVersions {
+            turnVersionByKey.removeAll(keepingCapacity: true)
+            for turn in currentTurns {
+                turnVersionCounter &+= 1
+                turnVersionByKey[turn.key] = turnVersionCounter
+            }
+        } else {
+            var nextVersions: [String: UInt64] = Dictionary(minimumCapacity: currentTurns.count)
+            for turn in currentTurns {
+                if let existing = turnVersionByKey[turn.key] {
+                    nextVersions[turn.key] = existing
+                } else {
+                    turnVersionCounter &+= 1
+                    nextVersions[turn.key] = turnVersionCounter
+                }
+            }
+            turnVersionByKey = nextVersions
+        }
+        cachedOrderedTurnKeys = currentTurns.map(\.key)
+        var nextSubagentKeys = Set<String>()
+        var nextOutlineSigs: [String: Int] = Dictionary(minimumCapacity: currentTurns.count)
+        var overallOutlineHasher = Hasher()
+        overallOutlineHasher.combine(currentTurns.count)
+        for turn in currentTurns {
+            if Self.computeTurnNeedsLiveSubagents(turn) {
+                nextSubagentKeys.insert(turn.key)
+            }
+            let turnSig = Self.outlineSignature(for: turn)
+            nextOutlineSigs[turn.key] = turnSig
+            overallOutlineHasher.combine(turnSig)
+        }
+        subagentBearingTurnKeys = nextSubagentKeys
+        outlineSignatureByTurnKey = nextOutlineSigs
+        let sig = overallOutlineHasher.finalize()
+        if sig != lastOutlineSignature {
+            lastOutlineSignature = sig
+            outlineVersion &+= 1
+        }
+    }
+
+    private func updateIncrementalTurnIndices(
+        previousTurns: [FfiStageTurn],
+        mergedTurns: [FfiStageTurn],
+        replaceFrom: Int,
+        changedTurns: [FfiStageTurn]
+    ) {
+        let keysChanged: Bool = {
+            if previousTurns.count != mergedTurns.count { return true }
+            for i in 0..<changedTurns.count {
+                if previousTurns[replaceFrom + i].key != changedTurns[i].key {
+                    return true
+                }
+            }
+            return false
+        }()
+
+        // Prune removed tail keys if the slice shrank or keys shifted.
+        if keysChanged {
+            let liveKeys = Set(mergedTurns.map(\.key))
+            turnVersionByKey = turnVersionByKey.filter { liveKeys.contains($0.key) }
+            subagentBearingTurnKeys = subagentBearingTurnKeys.filter { liveKeys.contains($0) }
+            outlineSignatureByTurnKey = outlineSignatureByTurnKey.filter { liveKeys.contains($0.key) }
+            cachedOrderedTurnKeys = mergedTurns.map(\.key)
+        }
+
+        var outlineAffected = keysChanged
+        for i in 0..<changedTurns.count {
+            let turn = changedTurns[i]
+            let prevTurn: FfiStageTurn? = (replaceFrom + i < previousTurns.count) ? previousTurns[replaceFrom + i] : nil
+            if prevTurn == nil || prevTurn != turn {
+                turnVersionCounter &+= 1
+                turnVersionByKey[turn.key] = turnVersionCounter
+                if Self.computeTurnNeedsLiveSubagents(turn) {
+                    subagentBearingTurnKeys.insert(turn.key)
+                } else {
+                    subagentBearingTurnKeys.remove(turn.key)
+                }
+                let turnSig = Self.outlineSignature(for: turn)
+                if outlineSignatureByTurnKey[turn.key] != turnSig {
+                    outlineSignatureByTurnKey[turn.key] = turnSig
+                    outlineAffected = true
+                }
+            }
+        }
+
+        if outlineAffected {
+            var overallOutlineHasher = Hasher()
+            overallOutlineHasher.combine(mergedTurns.count)
+            for turn in mergedTurns {
+                overallOutlineHasher.combine(outlineSignatureByTurnKey[turn.key] ?? Self.outlineSignature(for: turn))
+            }
+            let sig = overallOutlineHasher.finalize()
+            if sig != lastOutlineSignature {
+                lastOutlineSignature = sig
+                outlineVersion &+= 1
+            }
+        }
+    }
+
+    private func updatePrependedTurnIndices(prependedTurns: [FfiStageTurn], mergedTurns: [FfiStageTurn]) {
+        for turn in prependedTurns {
+            turnVersionCounter &+= 1
+            turnVersionByKey[turn.key] = turnVersionCounter
+            if Self.computeTurnNeedsLiveSubagents(turn) {
+                subagentBearingTurnKeys.insert(turn.key)
+            } else {
+                subagentBearingTurnKeys.remove(turn.key)
+            }
+            outlineSignatureByTurnKey[turn.key] = Self.outlineSignature(for: turn)
+        }
+        cachedOrderedTurnKeys = mergedTurns.map(\.key)
+        var overallOutlineHasher = Hasher()
+        overallOutlineHasher.combine(mergedTurns.count)
+        for turn in mergedTurns {
+            overallOutlineHasher.combine(outlineSignatureByTurnKey[turn.key] ?? Self.outlineSignature(for: turn))
+        }
+        let sig = overallOutlineHasher.finalize()
+        if sig != lastOutlineSignature {
+            lastOutlineSignature = sig
+            outlineVersion &+= 1
+        }
+    }
+
     /// Bumps the scope generation so any in-flight remote pagination or adaptive backoff polling
     /// aborts cleanly on session switches or resets.
     public func invalidateScopeGeneration() {
@@ -101,11 +312,11 @@ public final class OrbitStageStore {
         if !hasLoadedStage { hasLoadedStage = true }
         if turns != next.turns {
             turns = next.turns
-            updateOutlineVersionIfNeeded(for: next.turns)
+            rebuildTurnIndices(for: next.turns, bumpAllVersions: true)
         }
         let nextHasTurns = !next.turns.isEmpty
         if hasTurns != nextHasTurns { hasTurns = nextHasTurns }
-        if agentCard != next.agent { agentCard = next.agent }
+        if !Self.agentCardEqualsStructurally(agentCard, next.agent) { agentCard = next.agent }
         if pendingPermissions != next.pendingPermissions { pendingPermissions = next.pendingPermissions }
         if pendingQuestions != next.pendingQuestions { pendingQuestions = next.pendingQuestions }
         if sessionTurnDiffs != next.sessionTurnDiffs { sessionTurnDiffs = next.sessionTurnDiffs }
@@ -127,29 +338,6 @@ public final class OrbitStageStore {
         if isLoadingOlderTurns { isLoadingOlderTurns = false }
     }
 
-    private func updateOutlineVersionIfNeeded(for currentTurns: [FfiStageTurn]) {
-        var hasher = Hasher()
-        hasher.combine(currentTurns.count)
-        for turn in currentTurns {
-            hasher.combine(turn.key)
-            hasher.combine(turn.isCompactionCommand)
-            hasher.combine(turn.hasError || turn.workSummaryIncludesFailure)
-            hasher.combine(!turn.turnDiffs.isEmpty)
-            // Only hash fields `OrbitStageOutlineBuilder.build(turns:)` actually consumes (never `agentMessage`,
-            // which streams at 30Hz on prompt-less autonomous/subagent turns).
-            if case let .userPrompt(_, _, text, displayText, _, _, _, _, _)? = turn.userPrompt {
-                hasher.combine(displayText.isEmpty ? text.prefix(64) : displayText.prefix(64))
-            } else {
-                hasher.combine(0)
-            }
-        }
-        let sig = hasher.finalize()
-        if sig != lastOutlineSignature {
-            lastOutlineSignature = sig
-            outlineVersion &+= 1
-        }
-    }
-
     private static func earliestSeq(in turn: FfiStageTurn) -> UInt64 {
         if turn.anchorSeq > 0 {
             return turn.anchorSeq
@@ -166,10 +354,10 @@ public final class OrbitStageStore {
               delta.agent.map({ $0.agentId == scope.agentId }) ?? true else {
             return true
         }
-        needsRefresh = false
         let existing = stage
         if !isFullRead && !delta.reset, let existing {
             if delta.revision < existing.revision {
+                needsRefresh = false
                 return true
             }
             let sameAux = (delta.auxUnchanged && delta.auxRevision == auxRevision)
@@ -191,29 +379,56 @@ public final class OrbitStageStore {
                 && sameAux
                 && sameAgent
                 && sameWindow {
+                needsRefresh = false
                 if loadError != nil { loadError = nil }
                 if isHydrating { isHydrating = false }
                 return true
             }
             if delta.windowStartTurnIndex != windowStartTurnIndex
                 || Int(delta.replaceFromTurnIndex) > existing.turns.count {
+                // Keep `needsRefresh = true` so exhausted retry budgets never silently stay stale.
+                needsRefresh = true
                 return false
             }
         }
+        needsRefresh = false
 
+        let replaceFrom = Int(delta.replaceFromTurnIndex)
         let canIncremental = !isFullRead && !delta.reset && existing != nil
-            && Int(delta.replaceFromTurnIndex) <= (existing?.turns.count ?? 0)
+            && replaceFrom <= (existing?.turns.count ?? 0)
         let mergedTurns: [FfiStageTurn]
         let turnsChanged: Bool
         if canIncremental, let currentTurns = existing?.turns {
-            if delta.changedTurns.isEmpty && Int(delta.replaceFromTurnIndex) == currentTurns.count {
+            if delta.changedTurns.isEmpty && replaceFrom == currentTurns.count {
                 mergedTurns = currentTurns
                 turnsChanged = false
             } else {
-                var updated = Array(currentTurns.prefix(Int(delta.replaceFromTurnIndex)))
-                updated.append(contentsOf: delta.changedTurns)
-                mergedTurns = updated
-                turnsChanged = (updated != currentTurns)
+                // O(changedSlice) equality check instead of O(N) deep equality across all historical turns.
+                let oldTailCount = currentTurns.count - replaceFrom
+                let sliceDiffers: Bool
+                if oldTailCount != delta.changedTurns.count {
+                    sliceDiffers = true
+                } else {
+                    var differs = false
+                    for i in 0..<delta.changedTurns.count {
+                        if currentTurns[replaceFrom + i] != delta.changedTurns[i] {
+                            differs = true
+                            break
+                        }
+                    }
+                    sliceDiffers = differs
+                }
+                if sliceDiffers {
+                    var updated: [FfiStageTurn] = []
+                    updated.reserveCapacity(replaceFrom + delta.changedTurns.count)
+                    updated.append(contentsOf: currentTurns.prefix(replaceFrom))
+                    updated.append(contentsOf: delta.changedTurns)
+                    mergedTurns = updated
+                    turnsChanged = true
+                } else {
+                    mergedTurns = currentTurns
+                    turnsChanged = false
+                }
             }
         } else {
             mergedTurns = delta.changedTurns
@@ -261,21 +476,53 @@ public final class OrbitStageStore {
             latestSeq: delta.latestSeq,
             pendingPlanApproval: planApproval
         )
-        if existing != nextStage {
+        let stageChanged = existing == nil
+            || turnsChanged
+            || !reuseAux
+            || existing?.revision != delta.revision
+            || existing?.latestSeq != delta.latestSeq
+            || existing?.agent != resolvedAgent
+        if stageChanged {
             stage = nextStage
         }
         if !hasLoadedStage {
             hasLoadedStage = true
         }
         if turnsChanged {
+            let previousTurns = turns
             turns = mergedTurns
-            updateOutlineVersionIfNeeded(for: mergedTurns)
+            if canIncremental {
+                updateIncrementalTurnIndices(
+                    previousTurns: previousTurns,
+                    mergedTurns: mergedTurns,
+                    replaceFrom: replaceFrom,
+                    changedTurns: delta.changedTurns
+                )
+            } else {
+                // Full/reset pull: preserve version numbers for unchanged historical turns so
+                // their SwiftUI views still skip re-render cleanly.
+                let previousByKey: [String: FfiStageTurn] = Dictionary(
+                    previousTurns.map { ($0.key, $0) },
+                    uniquingKeysWith: { _, latest in latest }
+                )
+                var nextVersions: [String: UInt64] = Dictionary(minimumCapacity: mergedTurns.count)
+                for turn in mergedTurns {
+                    if let prev = previousByKey[turn.key], prev == turn, let ver = turnVersionByKey[turn.key] {
+                        nextVersions[turn.key] = ver
+                    } else {
+                        turnVersionCounter &+= 1
+                        nextVersions[turn.key] = turnVersionCounter
+                    }
+                }
+                turnVersionByKey = nextVersions
+                rebuildTurnIndices(for: mergedTurns, bumpAllVersions: false)
+            }
         }
         let nextHasTurns = !mergedTurns.isEmpty
         if hasTurns != nextHasTurns {
             hasTurns = nextHasTurns
         }
-        if agentCard != resolvedAgent {
+        if !Self.agentCardEqualsStructurally(agentCard, resolvedAgent) {
             agentCard = resolvedAgent
         }
         if latestSeq != delta.latestSeq {
@@ -323,7 +570,9 @@ public final class OrbitStageStore {
             prependCommitVersion &+= 1
         }
         if loadError != nil { loadError = nil }
-        if isHydrating { isHydrating = false }
+        if isHydrating && (isFullRead || delta.revision > 0 || !mergedTurns.isEmpty || delta.latestSeq > 0) {
+            isHydrating = false
+        }
         return true
     }
 
@@ -381,19 +630,20 @@ public final class OrbitStageStore {
             latestSeq: nextLatestSeq,
             pendingPlanApproval: planApproval
         )
-        if existing != nextStage {
+        let turnsMutated = !delta.prependedTurns.isEmpty || replaceHeadCount > 0 || !delta.tailChangedTurns.isEmpty
+        if turnsMutated || !reuseAux || existing.revision != delta.revision || existing.latestSeq != nextLatestSeq || existing.agent != resolvedAgent {
             stage = nextStage
         }
         if !hasLoadedStage {
             hasLoadedStage = true
         }
-        if turns != merged {
+        if turnsMutated {
             turns = merged
-            updateOutlineVersionIfNeeded(for: merged)
+            updatePrependedTurnIndices(prependedTurns: delta.prependedTurns + delta.tailChangedTurns, mergedTurns: merged)
         }
         let nextHasTurns = !merged.isEmpty
         if hasTurns != nextHasTurns { hasTurns = nextHasTurns }
-        if agentCard != resolvedAgent { agentCard = resolvedAgent }
+        if !Self.agentCardEqualsStructurally(agentCard, resolvedAgent) { agentCard = resolvedAgent }
         if latestSeq != nextLatestSeq { latestSeq = nextLatestSeq }
         if revision != delta.revision { revision = delta.revision }
         if !reuseAux {
@@ -467,10 +717,12 @@ public final class OrbitStageStore {
             turnLimit: effectiveLimit,
             sinceWindowStartTurnIndex: isFull ? nil : capturedWindowStart
         )
-        let delta = await executor.run(lane: lane) {
+        guard let delta = await executor.runCancellable(lane: lane, {
             core.agentStageDeltaRequest(req: req)
+        }) else {
+            return
         }
-        guard deltaGeneration == gen else { return }
+        guard !Task.isCancelled, deltaGeneration == gen else { return }
 
         // Guard against concurrent `loadOlderTurns` / state mutations that occurred while awaiting FFI.
         if !isFull && (revision != capturedRevision
@@ -574,7 +826,7 @@ public final class OrbitStageStore {
                 stage = nextStage
                 if !hasLoadedStage { hasLoadedStage = true }
                 turns = merged
-                updateOutlineVersionIfNeeded(for: merged)
+                updatePrependedTurnIndices(prependedTurns: olderSlice, mergedTurns: merged)
                 if !hasTurns { hasTurns = !merged.isEmpty }
                 windowStartTurnIndex = nextStart
                 hasOlderTurns = (nextStart > 0) || hasOlderHistory
@@ -791,6 +1043,8 @@ public final class OrbitStageStorePool {
     public private(set) var pinnedScopes: Set<OrbitSessionScopeKey> = []
 
     @ObservationIgnored
+    private var untrackedStoresByScope: [OrbitSessionScopeKey: OrbitStageStore] = [:]
+    @ObservationIgnored
     private var pinOwnersByScope: [OrbitSessionScopeKey: Set<String>] = [:]
     @ObservationIgnored
     private let clockMs: () -> Int64
@@ -810,17 +1064,25 @@ public final class OrbitStageStorePool {
         return storesByScope[scope]
     }
 
+    /// Non-reactive lookup for views that already observe a specific `OrbitStageStore` directly,
+    /// avoiding coarse invalidations whenever unrelated sessions enter or leave the pool.
+    public func existingStoreUntracked(for scope: OrbitSessionScopeKey) -> OrbitStageStore? {
+        guard scope.isValid else { return nil }
+        return untrackedStoresByScope[scope]
+    }
+
     @discardableResult
     public func store(for scope: OrbitSessionScopeKey) -> OrbitStageStore {
         let now = clockMs()
         guard scope.isValid else {
             return OrbitStageStore(scope: scope, nowMs: now, defaultTurnLimit: defaultTurnLimit)
         }
-        if let existing = storesByScope[scope] {
+        if let existing = untrackedStoresByScope[scope] {
             existing.lastAccessedMs = now
             return existing
         }
         let created = OrbitStageStore(scope: scope, nowMs: now, defaultTurnLimit: defaultTurnLimit)
+        untrackedStoresByScope[scope] = created
         storesByScope[scope] = created
         evictIfNeeded(protecting: scope)
         return created
@@ -865,21 +1127,29 @@ public final class OrbitStageStorePool {
     public func evict(_ scope: OrbitSessionScopeKey) {
         pinOwnersByScope.removeValue(forKey: scope)
         pinnedScopes.remove(scope)
+        untrackedStoresByScope.removeValue(forKey: scope)?.invalidateScopeGeneration()
         storesByScope.removeValue(forKey: scope)
     }
 
     public func resetAll() {
+        for store in untrackedStoresByScope.values {
+            store.invalidateScopeGeneration()
+        }
         pinOwnersByScope.removeAll()
         pinnedScopes.removeAll()
+        untrackedStoresByScope.removeAll()
         storesByScope.removeAll()
     }
 
     /// Trims unpinned cached stage stores under OS memory warnings.
     public func trimForMemoryPressure(keeping extraProtected: Set<OrbitSessionScopeKey> = []) {
         let protected = pinnedScopes.union(extraProtected)
-        if storesByScope.keys.contains(where: { !protected.contains($0) }) {
-            storesByScope = storesByScope.filter { protected.contains($0.key) }
+        let toEvict = untrackedStoresByScope.keys.filter { !protected.contains($0) }
+        guard !toEvict.isEmpty else { return }
+        for key in toEvict {
+            untrackedStoresByScope.removeValue(forKey: key)?.invalidateScopeGeneration()
         }
+        storesByScope = untrackedStoresByScope
     }
 
     /// Pulls incremental deltas strictly for visibly mounted (`pinnedScopes`) stores invalidated
@@ -934,6 +1204,7 @@ public final class OrbitStageStorePool {
             }
         let overflow = storesByScope.count - maxActiveStores
         for entry in candidates.prefix(overflow) {
+            untrackedStoresByScope.removeValue(forKey: entry.key)?.invalidateScopeGeneration()
             storesByScope.removeValue(forKey: entry.key)
         }
     }

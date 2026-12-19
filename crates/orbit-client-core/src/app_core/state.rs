@@ -543,32 +543,50 @@ pub(super) type PendingQueueRemovalEntry = (Uuid, String, Option<(usize, QueuedP
 #[derive(Default)]
 pub(super) struct CachedTimeline {
     pub(super) events: Vec<Arc<TimelineEvent>>,
-    // In-place coalescing can move the largest sequence ahead of smaller ones. Track the
-    // exact maximum of the cached events, including after replacements and history rebuilds.
+    // In-place coalescing can move the largest sequence ahead of smaller ones. Track both
+    // exact maximum and exact minimum positive sequence (`seq > 0`, or `0` when none) so
+    // `stage_history()` stays O(1) on every 32ms streaming delta pull.
     pub(super) max_seq: u64,
+    pub(super) min_seq: u64,
 }
 
 impl From<Vec<TimelineEvent>> for CachedTimeline {
     fn from(events: Vec<TimelineEvent>) -> Self {
         let mut max_seq = 0u64;
+        let mut min_seq = 0u64;
         let wrapped = events
             .into_iter()
             .map(|event| {
                 max_seq = max_seq.max(event.seq);
+                if event.seq > 0 && (min_seq == 0 || event.seq < min_seq) {
+                    min_seq = event.seq;
+                }
                 Arc::new(event)
             })
             .collect();
         Self {
             events: wrapped,
             max_seq,
+            min_seq,
         }
     }
 }
 
 impl From<Vec<Arc<TimelineEvent>>> for CachedTimeline {
     fn from(events: Vec<Arc<TimelineEvent>>) -> Self {
-        let max_seq = events.iter().map(|event| event.seq).max().unwrap_or(0);
-        Self { events, max_seq }
+        let mut max_seq = 0u64;
+        let mut min_seq = 0u64;
+        for event in &events {
+            max_seq = max_seq.max(event.seq);
+            if event.seq > 0 && (min_seq == 0 || event.seq < min_seq) {
+                min_seq = event.seq;
+            }
+        }
+        Self {
+            events,
+            max_seq,
+            min_seq,
+        }
     }
 }
 
@@ -585,6 +603,15 @@ impl CachedTimeline {
         self.events.into_iter().map(Arc::unwrap_or_clone).collect()
     }
 
+    fn recompute_min_seq(&self) -> u64 {
+        self.events
+            .iter()
+            .filter(|event| event.seq > 0)
+            .map(|event| event.seq)
+            .min()
+            .unwrap_or(0)
+    }
+
     pub(super) fn coalesce(&mut self, event: TimelineEvent) -> usize {
         let len = self.events.len();
         let incoming_seq = event.seq;
@@ -597,11 +624,30 @@ impl CachedTimeline {
             // preserve the slot's sequence, while inserts and appends preserve every old slot.
             self.max_seq = self.events.iter().map(|event| event.seq).max().unwrap_or(0);
         }
+        if seq > 0 && (self.min_seq == 0 || seq < self.min_seq) {
+            self.min_seq = seq;
+        } else if self.events.len() == len && seq == incoming_seq && self.min_seq > 0 {
+            // O(1) fast path: when an in-place streaming coalesce happens at the tail (`index > 0`)
+            // and slot 0 still holds `min_seq`, `min_seq` cannot have changed.
+            let min_still_at_front = index > 0
+                && self
+                    .events
+                    .first()
+                    .is_some_and(|first| first.seq == self.min_seq);
+            if !min_still_at_front
+                && (index == 0 || !self.events.iter().any(|e| e.seq == self.min_seq))
+            {
+                self.min_seq = self.recompute_min_seq();
+            }
+        }
         index
     }
 
     pub(super) fn push(&mut self, event: TimelineEvent) {
         self.max_seq = self.max_seq.max(event.seq);
+        if event.seq > 0 && (self.min_seq == 0 || event.seq < self.min_seq) {
+            self.min_seq = event.seq;
+        }
         self.events.push(Arc::new(event));
     }
 
@@ -609,6 +655,9 @@ impl CachedTimeline {
         let removed = self.events.remove(index);
         if removed.seq > 0 && removed.seq == self.max_seq {
             self.max_seq = self.events.iter().map(|event| event.seq).max().unwrap_or(0);
+        }
+        if removed.seq > 0 && removed.seq == self.min_seq {
+            self.min_seq = self.recompute_min_seq();
         }
     }
 
@@ -624,13 +673,7 @@ impl CachedTimeline {
     /// existing leading turn. Falls back to full sort + coalesce when sequence ranges overlap.
     pub(super) fn prepend_older(&mut self, mut older: Vec<TimelineEvent>) -> u64 {
         if older.is_empty() {
-            return self
-                .events
-                .iter()
-                .filter(|e| e.seq > 0)
-                .map(|e| e.seq)
-                .min()
-                .unwrap_or(0);
+            return self.min_seq;
         }
 
         older.sort_by_key(|e| (e.seq == 0, e.seq));
@@ -641,12 +684,7 @@ impl CachedTimeline {
 
         let older_max_seq = older_coalesced.iter().map(|e| e.seq).max().unwrap_or(0);
         let older_all_positive = older_coalesced.iter().all(|e| e.seq > 0);
-        let existing_min_positive = self
-            .events
-            .iter()
-            .filter(|e| e.seq > 0)
-            .map(|e| e.seq)
-            .min();
+        let existing_min_positive = (self.min_seq > 0).then_some(self.min_seq);
 
         let can_fast_prepend = older_all_positive
             && !self.events.is_empty()
@@ -657,6 +695,9 @@ impl CachedTimeline {
             let mut next = Vec::with_capacity(older_coalesced.len() + self.events.len());
             for ev in older_coalesced {
                 self.max_seq = self.max_seq.max(ev.seq);
+                if ev.seq > 0 && (self.min_seq == 0 || ev.seq < self.min_seq) {
+                    self.min_seq = ev.seq;
+                }
                 next.push(Arc::new(ev));
             }
             next.append(&mut self.events);
@@ -675,12 +716,7 @@ impl CachedTimeline {
             *self = rebuilt.into();
         }
 
-        self.events
-            .iter()
-            .filter(|e| e.seq > 0)
-            .map(|e| e.seq)
-            .min()
-            .unwrap_or(0)
+        self.min_seq
     }
 }
 

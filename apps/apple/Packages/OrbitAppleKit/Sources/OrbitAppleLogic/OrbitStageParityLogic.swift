@@ -1273,10 +1273,47 @@ public enum OrbitInlineArtifactDirectives {
         return nil
     }
 
+    /// Zero-allocation ASCII case-insensitive substring probe so 30Hz streaming prose skips
+    /// allocating a full lowercased copy of a 50KB message on every tick.
+    private static func containsAsciiCaseInsensitive(_ haystack: String, needleAsciiLower: [UInt8]) -> Bool {
+        let utf8 = haystack.utf8
+        let n = needleAsciiLower.count
+        guard n > 0, utf8.count >= n else { return false }
+        let firstNeedle = needleAsciiLower[0]
+        var start = utf8.startIndex
+        var remaining = utf8.count
+        while remaining >= n {
+            var b = utf8[start]
+            if b >= 65 && b <= 90 { b &+= 32 }
+            if b == firstNeedle {
+                var idx = utf8.index(after: start)
+                var j = 1
+                var matched = true
+                while j < n {
+                    var cb = utf8[idx]
+                    if cb >= 65 && cb <= 90 { cb &+= 32 }
+                    if cb != needleAsciiLower[j] {
+                        matched = false
+                        break
+                    }
+                    idx = utf8.index(after: idx)
+                    j += 1
+                }
+                if matched { return true }
+            }
+            start = utf8.index(after: start)
+            remaining -= 1
+        }
+        return false
+    }
+
+    private static let orbitArtifactTagBytes: [UInt8] = Array("<orbit-artifact".utf8)
+    private static let agentEmbedTagBytes: [UInt8] = Array("<agent-embed".utf8)
+
     /// Extracts `<orbit-artifact>` / `<agent-embed>` directives ignoring fenced & inline code blocks.
     public static func extract(from text: String) -> [OrbitParsedInlineArtifactDirective] {
-        let lowerRaw = text.lowercased()
-        if !lowerRaw.contains("<orbit-artifact") && !lowerRaw.contains("<agent-embed") {
+        guard containsAsciiCaseInsensitive(text, needleAsciiLower: orbitArtifactTagBytes)
+            || containsAsciiCaseInsensitive(text, needleAsciiLower: agentEmbedTagBytes) else {
             return []
         }
 
@@ -1862,13 +1899,20 @@ public enum OrbitSubagentTextSegment: Equatable, Hashable, Sendable {
 }
 
 /// Compiled CJK-safe longest-first subagent name matcher (`subagents.ts:1391-1473`).
-public struct OrbitSubagentNameMatcher: Sendable {
+/// Precompiles its immutable `NSRegularExpression` once at initialization so inline Markdown span
+/// rendering never recompiles ICU regexes on `@MainActor`.
+public struct OrbitSubagentNameMatcher: @unchecked Sendable {
     private let byLower: [String: OrbitSubagentTreeNode]
-    private let pattern: String
+    private let compiledRegex: NSRegularExpression?
+    public let signature: Int
 
     fileprivate init(byLower: [String: OrbitSubagentTreeNode], pattern: String) {
         self.byLower = byLower
-        self.pattern = pattern
+        self.compiledRegex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        var hasher = Hasher()
+        hasher.combine(pattern)
+        hasher.combine(byLower.count)
+        self.signature = hasher.finalize()
     }
 
     public func matchExact(_ raw: String) -> OrbitSubagentTreeNode? {
@@ -1890,10 +1934,7 @@ public struct OrbitSubagentNameMatcher: Sendable {
     }
 
     public func splitText(_ text: String) -> [OrbitSubagentTextSegment] {
-        guard !text.isEmpty else { return [.text(text)] }
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return [.text(text)]
-        }
+        guard !text.isEmpty, let regex = compiledRegex else { return [.text(text)] }
         let fullNsRange = NSRange(location: 0, length: (text as NSString).length)
         let matches = regex.matches(in: text, options: [], range: fullNsRange)
         guard !matches.isEmpty else { return [.text(text)] }

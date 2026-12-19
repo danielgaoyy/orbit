@@ -74,9 +74,27 @@ public final class OrbitFleetStore {
         }
     }
 
+    private static func overviewEqualsIgnoringRevision(_ lhs: FfiFleetOverview?, _ rhs: FfiFleetOverview) -> Bool {
+        guard var old = lhs else { return false }
+        old.revision = rhs.revision
+        return old == rhs
+    }
+
+    private static func sidebarEqualsIgnoringRevision(_ lhs: FfiFleetSidebar?, _ rhs: FfiFleetSidebar) -> Bool {
+        guard var old = lhs else { return false }
+        old.revision = rhs.revision
+        return old == rhs
+    }
+
+    private static func hostDetailEqualsIgnoringRevision(_ lhs: FfiHostDetail?, _ rhs: FfiHostDetail) -> Bool {
+        guard var old = lhs else { return false }
+        old.revision = rhs.revision
+        return old == rhs
+    }
+
     /// Directly applies a fleet overview snapshot (useful for facade bridging and unit tests).
     public func applyOverview(_ next: FfiFleetOverview) {
-        if overview != next {
+        if !Self.overviewEqualsIgnoringRevision(overview, next) {
             overview = next
         }
         if hosts != next.hosts {
@@ -102,7 +120,7 @@ public final class OrbitFleetStore {
     }
 
     public func applySidebar(_ next: FfiFleetSidebar) {
-        if sidebar != next {
+        if !Self.sidebarEqualsIgnoringRevision(sidebar, next) {
             sidebar = next
             sidebarSnapshotVersion &+= 1
         }
@@ -113,7 +131,7 @@ public final class OrbitFleetStore {
     }
 
     public func applyHostDetail(_ detail: FfiHostDetail, forHostId hostId: String) {
-        if hostDetailsById[hostId] != detail {
+        if !Self.hostDetailEqualsIgnoringRevision(hostDetailsById[hostId], detail) {
             hostDetailsById[hostId] = detail
         }
     }

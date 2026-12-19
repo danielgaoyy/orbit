@@ -125,6 +125,28 @@ public struct OrbitStageFindMatch: Equatable, Hashable, Identifiable, Sendable {
     public let preview: String
 }
 
+public struct OrbitStageTurnFindSummary: Equatable, Hashable, Sendable {
+    public let turnKey: String
+    public let turnIndex: Int
+    public let anchorSeq: UInt64
+    public let preview: String
+    public let occurrenceCount: Int
+
+    public init(
+        turnKey: String,
+        turnIndex: Int,
+        anchorSeq: UInt64,
+        preview: String,
+        occurrenceCount: Int
+    ) {
+        self.turnKey = turnKey
+        self.turnIndex = turnIndex
+        self.anchorSeq = anchorSeq
+        self.preview = preview
+        self.occurrenceCount = occurrenceCount
+    }
+}
+
 public enum OrbitMacStageLogic {
     public static let longStepListThreshold: Int = 12
     public static let recentVisibleStepCount: Int = 8
@@ -781,14 +803,25 @@ public enum OrbitMacStageLogic {
 
     /// Parses raw unified diff string into `FfiDiffLine` items when `item.diffFiles` has no pre-parsed lines.
     private final class DiffLinesBox: NSObject {
+        let byteCost: Int
+        let prefix64: String
+        let suffix64: String
+        let sampleHash: Int
         let lines: [FfiDiffLine]
-        init(_ lines: [FfiDiffLine]) { self.lines = lines }
+
+        init(byteCost: Int, prefix64: String, suffix64: String, sampleHash: Int, lines: [FfiDiffLine]) {
+            self.byteCost = byteCost
+            self.prefix64 = prefix64
+            self.suffix64 = suffix64
+            self.sampleHash = sampleHash
+            self.lines = lines
+        }
     }
 
     private static let unifiedDiffCache: NSCache<NSString, DiffLinesBox> = {
         let cache = NSCache<NSString, DiffLinesBox>()
         cache.countLimit = 128
-        cache.totalCostLimit = 2 * 1024 * 1024
+        cache.totalCostLimit = 4 * 1024 * 1024
         return cache
     }()
 
@@ -797,11 +830,43 @@ public enum OrbitMacStageLogic {
         prettyJsonCache.removeAllObjects()
     }
 
+    private static func contentFingerprint(for text: String) -> (key: NSString, byteCost: Int, prefix64: String, suffix64: String, sampleHash: Int) {
+        let utf8 = text.utf8
+        let byteCost = utf8.count
+        let prefix64 = String(text.prefix(64))
+        let suffix64 = String(text.suffix(64))
+        var hasher = Hasher()
+        hasher.combine(byteCost)
+        hasher.combine(prefix64)
+        hasher.combine(suffix64)
+        if byteCost > 128 {
+            // Sample 8 evenly spaced interior slices so large diffs/JSON collide with probability ~0 in O(1).
+            let step = max(1, byteCost / 8)
+            var offset = step
+            while offset < byteCost - 16 {
+                let start = utf8.index(utf8.startIndex, offsetBy: offset)
+                let end = utf8.index(start, offsetBy: min(16, byteCost - offset))
+                for byte in utf8[start..<end] {
+                    hasher.combine(byte)
+                }
+                offset += step
+            }
+        }
+        let sampleHash = hasher.finalize()
+        let key: NSString = byteCost <= 4_096
+            ? (text as NSString)
+            : ("fp:\(byteCost):\(sampleHash)" as NSString)
+        return (key, byteCost, prefix64, suffix64, sampleHash)
+    }
+
     public static func parseUnifiedDiffFallback(_ rawDiff: String) -> [FfiDiffLine] {
-        let byteCost = rawDiff.utf8.count
-        let shouldCache = byteCost <= 65_536
-        let cacheKey = shouldCache ? (rawDiff as NSString) : nil
-        if let cacheKey, let cached = unifiedDiffCache.object(forKey: cacheKey) {
+        guard !rawDiff.isEmpty else { return [] }
+        let fp = contentFingerprint(for: rawDiff)
+        if let cached = unifiedDiffCache.object(forKey: fp.key),
+           cached.byteCost == fp.byteCost,
+           cached.sampleHash == fp.sampleHash,
+           cached.prefix64 == fp.prefix64,
+           cached.suffix64 == fp.suffix64 {
             return cached.lines
         }
         var result: [FfiDiffLine] = []
@@ -821,9 +886,14 @@ public enum OrbitMacStageLogic {
                 result.append(FfiDiffLine(kind: .context, oldLine: nil, newLine: nil, content: rawLine))
             }
         }
-        if let cacheKey {
-            unifiedDiffCache.setObject(DiffLinesBox(result), forKey: cacheKey, cost: max(1, byteCost))
-        }
+        let box = DiffLinesBox(
+            byteCost: fp.byteCost,
+            prefix64: fp.prefix64,
+            suffix64: fp.suffix64,
+            sampleHash: fp.sampleHash,
+            lines: result
+        )
+        unifiedDiffCache.setObject(box, forKey: fp.key, cost: max(1, min(fp.byteCost, 512_000)))
         return result
     }
 
@@ -873,97 +943,130 @@ public enum OrbitMacStageLogic {
 
     // MARK: - In-Stage Find (`⌘F`)
 
-    public static func findMatches(query: String, in turns: [FfiStageTurn]) -> [OrbitStageFindMatch] {
+    /// Single-pass in-stage search that captures the first preview snippet AND counts per-turn
+    /// occurrences up to `maxOccurrencesPerTurn` without allocating intermediate chunk arrays.
+    public static func findMatchesWithOccurrences(
+        query: String,
+        in turns: [FfiStageTurn],
+        maxOccurrencesPerTurn: Int = 25
+    ) -> [OrbitStageTurnFindSummary] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
-        let needle = trimmed.lowercased()
-        var matches: [OrbitStageFindMatch] = []
+        guard !trimmed.isEmpty, maxOccurrencesPerTurn > 0 else { return [] }
+        let cap = maxOccurrencesPerTurn
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        var results: [OrbitStageTurnFindSummary] = []
 
         for (index, turn) in turns.enumerated() {
-            var searchableChunks: [String] = []
-            if let prompt = turn.userPrompt {
-                let pres = extractPromptPresentation(from: prompt)
-                if !pres.cleanText.isEmpty { searchableChunks.append(pres.cleanText) }
-            }
-            if let agentMsg = turn.agentMessage {
-                let pres = extractPromptPresentation(from: agentMsg)
-                if !pres.cleanText.isEmpty { searchableChunks.append(pres.cleanText) }
-            }
-            for seg in resolvedSegments(for: turn) {
-                switch seg {
-                case let .assistantMessage(_, item):
-                    if case let .assistantMessage(_, _, text, _, _, _) = item {
-                        searchableChunks.append(text)
+            var count = 0
+            var firstPreview: String?
+
+            func scan(_ raw: String?) {
+                guard count < cap, let raw, !raw.isEmpty else { return }
+                var searchStart = raw.startIndex
+                while count < cap,
+                      let range = raw.range(of: trimmed, options: options, range: searchStart..<raw.endIndex) {
+                    if firstPreview == nil {
+                        let preview = raw
+                            .replacingOccurrences(of: "\n", with: " ")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        firstPreview = preview.count > 80 ? String(preview.prefix(79)) + "…" : preview
                     }
-                case let .stepGroup(_, _, items, summary, _, _, _, _, _, _, _, _):
-                    if !summary.label.isEmpty { searchableChunks.append(summary.label) }
-                    for item in items {
-                        switch item {
-                        case let .assistantThinking(_, _, text, _, _):
-                            searchableChunks.append(text)
-                        case let .assistantMessage(_, _, text, _, _, _):
-                            searchableChunks.append(text)
-                        case let .toolCall(_, _, _, title, previewBody, detail, _, _, _):
-                            searchableChunks.append(title)
-                            if let previewBody { searchableChunks.append(previewBody) }
-                            switch detail {
-                            case let .shell(command, _, _, outputPreview):
-                                searchableChunks.append(command)
-                                if let outputPreview { searchableChunks.append(outputPreview) }
-                            case let .fileRead(path, _, _):
-                                searchableChunks.append(path)
-                            case let .fileEdit(path, unifiedDiff):
-                                searchableChunks.append(path)
-                                if let unifiedDiff { searchableChunks.append(unifiedDiff) }
-                            case let .search(q, scope):
-                                searchableChunks.append(q)
-                                if let scope { searchableChunks.append(scope) }
-                            case let .subagent(_, role, promptPreview):
-                                searchableChunks.append(role)
-                                searchableChunks.append(promptPreview)
-                            case let .generic(toolName, argumentsJson):
-                                searchableChunks.append(toolName)
-                                searchableChunks.append(argumentsJson)
-                            }
-                        default:
-                            break
-                        }
-                    }
-                case let .notice(_, item):
-                    if case let .notice(_, _, message, retry, _) = item {
-                        searchableChunks.append(message)
-                        if let retry {
-                            searchableChunks.append(retry.summary)
-                            searchableChunks.append(retry.detail)
-                        }
-                    }
-                case let .agentMessage(_, item):
-                    if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, _, cleanText, _, _) = item {
-                        searchableChunks.append(cleanText ?? text)
-                    }
-                case let .compaction(_, label):
-                    searchableChunks.append(label)
-                case let .wakeup(_, label):
-                    searchableChunks.append(label)
+                    count += 1
+                    searchStart = range.upperBound
                 }
             }
 
-            if let matchingChunk = searchableChunks.first(where: { $0.lowercased().contains(needle) }) {
-                let preview = matchingChunk
-                    .replacingOccurrences(of: "\n", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let clipped = preview.count > 80 ? String(preview.prefix(79)) + "…" : preview
-                matches.append(
-                    OrbitStageFindMatch(
-                        id: "\(turn.key)#\(index)",
+            if let prompt = turn.userPrompt {
+                scan(extractPromptPresentation(from: prompt).cleanText)
+            }
+            if count < cap, let agentMsg = turn.agentMessage {
+                scan(extractPromptPresentation(from: agentMsg).cleanText)
+            }
+            if count < cap {
+                for seg in resolvedSegments(for: turn) {
+                    guard count < cap else { break }
+                    switch seg {
+                    case let .assistantMessage(_, item):
+                        if case let .assistantMessage(_, _, text, _, _, _) = item {
+                            scan(text)
+                        }
+                    case let .stepGroup(_, _, items, summary, _, _, _, _, _, _, _, _):
+                        scan(summary.label)
+                        for item in items {
+                            guard count < cap else { break }
+                            switch item {
+                            case let .assistantThinking(_, _, text, _, _):
+                                scan(text)
+                            case let .assistantMessage(_, _, text, _, _, _):
+                                scan(text)
+                            case let .toolCall(_, _, _, title, previewBody, detail, _, _, _):
+                                scan(title)
+                                scan(previewBody)
+                                switch detail {
+                                case let .shell(command, _, _, outputPreview):
+                                    scan(command)
+                                    scan(outputPreview)
+                                case let .fileRead(path, _, _):
+                                    scan(path)
+                                case let .fileEdit(path, unifiedDiff):
+                                    scan(path)
+                                    scan(unifiedDiff)
+                                case let .search(q, scope):
+                                    scan(q)
+                                    scan(scope)
+                                case let .subagent(_, role, promptPreview):
+                                    scan(role)
+                                    scan(promptPreview)
+                                case let .generic(toolName, argumentsJson):
+                                    scan(toolName)
+                                    scan(argumentsJson)
+                                }
+                            default:
+                                break
+                            }
+                        }
+                    case let .notice(_, item):
+                        if case let .notice(_, _, message, retry, _) = item {
+                            scan(message)
+                            scan(retry?.summary)
+                            scan(retry?.detail)
+                        }
+                    case let .agentMessage(_, item):
+                        if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, _, cleanText, _, _) = item {
+                            scan(cleanText ?? text)
+                        }
+                    case let .compaction(_, label):
+                        scan(label)
+                    case let .wakeup(_, label):
+                        scan(label)
+                    }
+                }
+            }
+
+            if count > 0 {
+                results.append(
+                    OrbitStageTurnFindSummary(
                         turnKey: turn.key,
                         turnIndex: index,
-                        preview: clipped
+                        anchorSeq: turn.anchorSeq,
+                        preview: firstPreview ?? "",
+                        occurrenceCount: count
                     )
                 )
             }
         }
-        return matches
+        return results
+    }
+
+    public static func findMatches(query: String, in turns: [FfiStageTurn]) -> [OrbitStageFindMatch] {
+        findMatchesWithOccurrences(query: query, in: turns, maxOccurrencesPerTurn: 1).map { summary in
+            OrbitStageFindMatch(
+                id: "\(summary.turnKey)#\(summary.turnIndex)",
+                turnKey: summary.turnKey,
+                turnIndex: summary.turnIndex,
+                preview: summary.preview
+            )
+        }
     }
 
     // MARK: - Formatting & Path Helpers
@@ -1028,34 +1131,59 @@ public enum OrbitMacStageLogic {
         return cleanPath
     }
 
-    private static let prettyJsonCache: NSCache<NSString, NSString> = {
-        let cache = NSCache<NSString, NSString>()
+    private final class PrettyJsonBox: NSObject {
+        let byteCost: Int
+        let prefix64: String
+        let suffix64: String
+        let sampleHash: Int
+        let formatted: String
+
+        init(byteCost: Int, prefix64: String, suffix64: String, sampleHash: Int, formatted: String) {
+            self.byteCost = byteCost
+            self.prefix64 = prefix64
+            self.suffix64 = suffix64
+            self.sampleHash = sampleHash
+            self.formatted = formatted
+        }
+    }
+
+    private static let prettyJsonCache: NSCache<NSString, PrettyJsonBox> = {
+        let cache = NSCache<NSString, PrettyJsonBox>()
         cache.countLimit = 128
-        cache.totalCostLimit = 2 * 1024 * 1024
+        cache.totalCostLimit = 4 * 1024 * 1024
         return cache
     }()
 
     public static func formatPrettyJSONPreview(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        let byteCost = trimmed.utf8.count
-        let shouldCache = byteCost <= 65_536
-        let cacheKey = shouldCache ? (trimmed as NSString) : nil
-        if let cacheKey, let cached = prettyJsonCache.object(forKey: cacheKey) {
-            return cached as String
+        let fp = contentFingerprint(for: trimmed)
+        if let cached = prettyJsonCache.object(forKey: fp.key),
+           cached.byteCost == fp.byteCost,
+           cached.sampleHash == fp.sampleHash,
+           cached.prefix64 == fp.prefix64,
+           cached.suffix64 == fp.suffix64 {
+            return cached.formatted
         }
         let formatted: String
-        if let data = trimmed.data(using: .utf8),
-           let object = try? JSONSerialization.jsonObject(with: data),
-           let pretty = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
-           let output = String(data: pretty, encoding: .utf8) {
+        if fp.byteCost > 262_144 {
+            formatted = String(trimmed.prefix(32_768)) + "\n… [truncated \(fp.byteCost) bytes]"
+        } else if let data = trimmed.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data),
+                  let pretty = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+                  let output = String(data: pretty, encoding: .utf8) {
             formatted = output
         } else {
             formatted = trimmed
         }
-        if let cacheKey {
-            prettyJsonCache.setObject(formatted as NSString, forKey: cacheKey, cost: max(1, formatted.utf8.count))
-        }
+        let box = PrettyJsonBox(
+            byteCost: fp.byteCost,
+            prefix64: fp.prefix64,
+            suffix64: fp.suffix64,
+            sampleHash: fp.sampleHash,
+            formatted: formatted
+        )
+        prettyJsonCache.setObject(box, forKey: fp.key, cost: max(1, min(formatted.utf8.count, 512_000)))
         return formatted
     }
 
@@ -1249,9 +1377,11 @@ public struct OrbitMacStageScrollGeometry: Equatable, Sendable {
         return distanceFromTop <= OrbitMacStageLogic.topPaginateThresholdPx
     }
 
-    /// Target `origin.y` to bring a turn's `minY` cleanly below the unified toolbar.
+    /// Target `origin.y` to bring a turn's `minY` (in top-down SwiftUI coordinates) cleanly below the unified toolbar.
     public func originYForTurn(frameMinY: CGFloat, topPadding: CGFloat = 16) -> CGFloat {
-        let desired = frameMinY - topInset - topPadding
+        let desired = isFlipped
+            ? (frameMinY - topInset - topPadding)
+            : (maxOriginY - (frameMinY - topPadding))
         return min(maxOriginY, max(minOriginY, desired))
     }
 

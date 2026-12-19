@@ -578,6 +578,847 @@ public struct OrbitLspFormatResult: Equatable, Sendable {
     }
 }
 
+// MARK: - LSP Quick Fix Code Actions, Server Status & Document Symbol Outline Models
+
+public struct OrbitLspCodeActionItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let kind: String?
+    public let isPreferred: Bool
+    public let editJson: String?
+
+    public var hasWorkspaceEdit: Bool {
+        guard let editJson else { return false }
+        return !editJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var kindLabel: String? {
+        guard let kind, !kind.isEmpty else { return nil }
+        let lower = kind.lowercased()
+        if lower.contains("quickfix") { return "Quick Fix" }
+        if lower.contains("refactor.extract") { return "Extract" }
+        if lower.contains("refactor.inline") { return "Inline" }
+        if lower.contains("refactor.rewrite") { return "Rewrite" }
+        if lower.contains("refactor") { return "Refactor" }
+        if lower.contains("source.organize") { return "Organize" }
+        if lower.contains("source") { return "Source" }
+        return kind
+    }
+
+    public init(
+        id: String = UUID().uuidString,
+        title: String,
+        kind: String? = nil,
+        isPreferred: Bool = false,
+        editJson: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.kind = kind
+        self.isPreferred = isPreferred
+        self.editJson = editJson
+    }
+
+    /// Parses `Vec<LspCodeAction>` or `{"actions":[...]}` returned by `requestLspCodeActionsJson`.
+    public static func parse(fromJson json: String) -> [OrbitLspCodeActionItem] {
+        let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "null", let data = trimmed.data(using: .utf8) else { return [] }
+        let raw: Any
+        do {
+            raw = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            return []
+        }
+
+        let items: [[String: Any]]
+        if let arr = raw as? [[String: Any]] {
+            items = arr
+        } else if let obj = raw as? [String: Any], let arr = obj["actions"] as? [[String: Any]] {
+            items = arr
+        } else {
+            return []
+        }
+
+        var parsed: [OrbitLspCodeActionItem] = items.enumerated().compactMap { idx, entry in
+            guard let title = entry["title"] as? String, !title.isEmpty else { return nil }
+            let kind = entry["kind"] as? String
+            let isPreferred = (entry["is_preferred"] as? Bool) ?? (entry["isPreferred"] as? Bool) ?? false
+            var editJson: String? = nil
+            if let editObj = entry["edit"] as? [String: Any],
+               let fileEdits = editObj["file_edits"] as? [[String: Any]],
+               !fileEdits.isEmpty,
+               let serialized = try? JSONSerialization.data(withJSONObject: editObj),
+               let str = String(data: serialized, encoding: .utf8) {
+                editJson = str
+            }
+            return OrbitLspCodeActionItem(
+                id: "ca-\(idx)-\(title)",
+                title: title,
+                kind: kind,
+                isPreferred: isPreferred,
+                editJson: editJson
+            )
+        }
+        parsed.sort { lhs, rhs in
+            if lhs.isPreferred != rhs.isPreferred { return lhs.isPreferred }
+            if lhs.hasWorkspaceEdit != rhs.hasWorkspaceEdit { return lhs.hasWorkspaceEdit }
+            return false
+        }
+        return parsed
+    }
+
+    /// Encodes `[OrbitEditorDiagnostic]` into Rust `Vec<LspDiagnostic>` JSON for `requestLspCodeActionsJson`.
+    public static func encodeDiagnosticsJson(_ diagnostics: [OrbitEditorDiagnostic], path: String) -> String {
+        guard !diagnostics.isEmpty else { return "[]" }
+        let wire: [[String: Any]] = diagnostics.map { diag in
+            let normalizedSev: String = {
+                let lower = diag.severity.lowercased()
+                if lower.contains("err") { return "error" }
+                if lower.contains("warn") { return "warning" }
+                if lower.contains("info") { return "info" }
+                return "hint"
+            }()
+            var dict: [String: Any] = [
+                "path": path,
+                "line": max(1, diag.line),
+                "col": max(1, diag.col),
+                "end_line": max(diag.line, diag.endLine),
+                "end_col": max(1, diag.endCol),
+                "severity": normalizedSev,
+                "message": diag.message,
+            ]
+            if let source = diag.source, !source.isEmpty { dict["source"] = source }
+            if let code = diag.code, !code.isEmpty { dict["code"] = code }
+            return dict
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: wire),
+              let str = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return str
+    }
+}
+
+public struct OrbitLspServerStatusItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let state: String
+    public let diagnosticsCount: Int
+    public let error: String?
+    public let languageIds: [String]
+    public let binaryPath: String?
+
+    public var isReady: Bool { state.lowercased() == "ready" }
+    public var isStarting: Bool { state.lowercased() == "starting" }
+    public var isError: Bool { state.lowercased() == "error" }
+
+    public var stateDisplayLabel: String {
+        switch state.lowercased() {
+        case "ready": return OrbitL10n.tr("Ready")
+        case "starting": return OrbitL10n.tr("Starting")
+        case "error": return OrbitL10n.tr("Error")
+        case "unavailable": return OrbitL10n.tr("Unavailable")
+        default: return OrbitL10n.tr("Stopped")
+        }
+    }
+
+    public static func parse(fromJson json: String) -> [OrbitLspServerStatusItem] {
+        let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "null", let data = trimmed.data(using: .utf8) else { return [] }
+        let raw: Any
+        do {
+            raw = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            return []
+        }
+
+        let items: [[String: Any]]
+        if let arr = raw as? [[String: Any]] {
+            items = arr
+        } else if let obj = raw as? [String: Any], let arr = obj["servers"] as? [[String: Any]] {
+            items = arr
+        } else {
+            return []
+        }
+
+        return items.compactMap { entry in
+            guard let id = entry["id"] as? String, !id.isEmpty else { return nil }
+            let rawName = entry["name"] as? String
+            let name = (rawName?.isEmpty == false ? rawName : nil) ?? id
+            let state = (entry["state"] as? String) ?? "stopped"
+            let diagCount = (entry["diagnostics_count"] as? Int) ?? (entry["diagnosticsCount"] as? Int) ?? 0
+            let error = entry["error"] as? String
+            let langIds = (entry["language_ids"] as? [String]) ?? (entry["languageIds"] as? [String]) ?? []
+            let binary = (entry["binary_path"] as? String) ?? (entry["binaryPath"] as? String)
+            return OrbitLspServerStatusItem(
+                id: id,
+                name: name,
+                state: state,
+                diagnosticsCount: diagCount,
+                error: error,
+                languageIds: langIds,
+                binaryPath: binary
+            )
+        }
+    }
+}
+
+public struct OrbitDocumentSymbolItem: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let kind: String
+    public let containerName: String?
+    public let line: Int
+    public let col: Int
+    public let endLine: Int
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        kind: String,
+        containerName: String? = nil,
+        line: Int,
+        col: Int = 1,
+        endLine: Int? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.containerName = containerName
+        self.line = max(1, line)
+        self.col = max(1, col)
+        self.endLine = max(max(1, line), endLine ?? line)
+    }
+
+    public var kindAbbreviation: String {
+        let lower = kind.lowercased()
+        if lower.hasPrefix("h") && lower.count == 2 { return kind.uppercased() }
+        if lower.contains("func") || lower.contains("method") { return "fn" }
+        if lower.contains("struct") { return "S" }
+        if lower.contains("class") || lower.contains("actor") { return "C" }
+        if lower.contains("enum") { return "E" }
+        if lower.contains("proto") || lower.contains("trait") || lower.contains("interface") { return "P" }
+        if lower.contains("ext") || lower.contains("impl") { return "ex" }
+        if lower.contains("mod") || lower.contains("namespace") { return "M" }
+        if lower.contains("type") { return "T" }
+        if lower.contains("const") || lower.contains("var") { return "v" }
+        return "•"
+    }
+}
+
+public enum OrbitCodeEditorSymbolOutlineLogic {
+    /// Parses `Vec<LspSymbolInfo>` or `{"symbols":[...]}` returned by `queryLspDocumentSymbolsJson`.
+    public static func parseLspSymbols(fromJson json: String, currentPath: String) -> [OrbitDocumentSymbolItem] {
+        let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "null", let data = trimmed.data(using: .utf8) else { return [] }
+        let raw: Any
+        do {
+            raw = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            return []
+        }
+
+        let items: [[String: Any]]
+        if let arr = raw as? [[String: Any]] {
+            items = arr
+        } else if let obj = raw as? [String: Any], let arr = obj["symbols"] as? [[String: Any]] {
+            items = arr
+        } else {
+            return []
+        }
+
+        let normalizedCur = currentPath.replacingOccurrences(of: "\\", with: "/")
+        var matched: [OrbitDocumentSymbolItem] = []
+        var fallbackAll: [OrbitDocumentSymbolItem] = []
+
+        for (idx, entry) in items.enumerated() {
+            guard let name = entry["name"] as? String, !name.isEmpty else { continue }
+            let kind = (entry["kind"] as? String) ?? "symbol"
+            let container = (entry["container_name"] as? String) ?? (entry["containerName"] as? String)
+            let line = max(1, (entry["line"] as? Int) ?? 1)
+            let col = max(1, (entry["col"] as? Int) ?? 1)
+            let endLine = max(line, (entry["end_line"] as? Int) ?? (entry["endLine"] as? Int) ?? line)
+            let symPath = ((entry["path"] as? String) ?? "").replacingOccurrences(of: "\\", with: "/")
+            let item = OrbitDocumentSymbolItem(
+                id: "lsp-sym-\(idx)-\(line)-\(name)",
+                name: name,
+                kind: kind,
+                containerName: container?.isEmpty == false ? container : nil,
+                line: line,
+                col: col,
+                endLine: endLine
+            )
+            fallbackAll.append(item)
+            if symPath.isEmpty || symPath == normalizedCur || symPath.hasSuffix("/" + normalizedCur) || normalizedCur.hasSuffix("/" + symPath) {
+                matched.append(item)
+            }
+        }
+        let result = matched.isEmpty ? fallbackAll : matched
+        return result.sorted { lhs, rhs in
+            if lhs.line != rhs.line { return lhs.line < rhs.line }
+            return lhs.col < rhs.col
+        }
+    }
+
+    private struct PatternRule: Sendable {
+        let regex: NSRegularExpression
+        let kind: String
+        let nameGroup: Int
+    }
+
+    private static func compileRules(_ specs: [(pattern: String, kind: String, group: Int)]) -> [PatternRule] {
+        specs.compactMap { spec in
+            guard let regex = try? NSRegularExpression(pattern: spec.pattern, options: []) else { return nil }
+            return PatternRule(regex: regex, kind: spec.kind, nameGroup: spec.group)
+        }
+    }
+
+    private static let swiftRules = compileRules([
+        (#"^\s*(?:(?:public|private|fileprivate|internal|open|final|indirect|nonisolated|@MainActor)\s+)*(struct|class|enum|protocol|actor|extension)\s+([A-Za-z_][A-Za-z0-9_\.]*)"#, "type", 2),
+        (#"^\s*(?:(?:public|private|fileprivate|internal|open|override|mutating|nonmutating|static|class|async|nonisolated|@discardableResult|@MainActor)\s+)*func\s+([A-Za-z_][A-Za-z0-9_]*)"#, "function", 1),
+        (#"^\s*(?:(?:public|private|fileprivate|internal)\s+)*typealias\s+([A-Za-z_][A-Za-z0-9_]*)"#, "type", 1),
+    ])
+
+    private static let rustRules = compileRules([
+        (#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)"#, "function", 1),
+        (#"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)"#, "struct", 1),
+        (#"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)"#, "enum", 1),
+        (#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)"#, "trait", 1),
+        (#"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_:<> ]*)"#, "impl", 1),
+        (#"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)"#, "module", 1),
+        (#"^\s*(?:pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)"#, "type", 1),
+    ])
+
+    private static let tsJsRules = compileRules([
+        (#"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)"#, "function", 1),
+        (#"^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)"#, "class", 1),
+        (#"^\s*(?:export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)"#, "interface", 1),
+        (#"^\s*(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<|=)"#, "type", 1),
+        (#"^\s*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)"#, "enum", 1),
+        (#"^\s*(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>"#, "function", 1),
+    ])
+
+    private static let pythonRules = compileRules([
+        (#"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)"#, "class", 1),
+        (#"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)"#, "function", 1),
+    ])
+
+    private static let goRules = compileRules([
+        (#"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)"#, "function", 1),
+        (#"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(struct|interface)\b"#, "struct", 1),
+        (#"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+"#, "type", 1),
+    ])
+
+    private static let markdownHeadingRegex = try? NSRegularExpression(pattern: #"^(#{1,6})\s+(.+?)\s*#*$"#, options: [])
+
+    /// Fast pure-Swift regex document symbol outline fallback covering Swift, Rust, TS/JS, Python, Go, and Markdown.
+    public static func extractFallbackSymbols(
+        from text: String,
+        path: String,
+        language: String
+    ) -> [OrbitDocumentSymbolItem] {
+        guard !text.isEmpty else { return [] }
+        let ext = OrbitPathLogic.pathExtension(path).lowercased()
+        let lang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+
+        // Markdown headings
+        if ext == "md" || ext == "mdx" || ext == "markdown" || lang == "markdown" || lang == "md" {
+            guard let regex = markdownHeadingRegex else { return [] }
+            var out: [OrbitDocumentSymbolItem] = []
+            var inCodeFence = false
+            for (idx, line) in lines.enumerated() {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                    inCodeFence.toggle()
+                    continue
+                }
+                guard !inCodeFence else { continue }
+                let ns = line as NSString
+                let range = NSRange(location: 0, length: ns.length)
+                if let match = regex.firstMatch(in: line, options: [], range: range), match.numberOfRanges >= 3 {
+                    let hashes = ns.substring(with: match.range(at: 1))
+                    let headingText = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespaces)
+                    guard !headingText.isEmpty else { continue }
+                    out.append(
+                        OrbitDocumentSymbolItem(
+                            id: "md-h-\(idx + 1)-\(headingText)",
+                            name: headingText,
+                            kind: "H\(hashes.count)",
+                            containerName: nil,
+                            line: idx + 1,
+                            col: 1,
+                            endLine: idx + 1
+                        )
+                    )
+                }
+            }
+            return out
+        }
+
+        let rules: [PatternRule]
+        if ext == "swift" || lang == "swift" {
+            rules = swiftRules
+        } else if ext == "rs" || lang == "rust" || lang == "rs" {
+            rules = rustRules
+        } else if ["ts", "tsx", "js", "jsx", "mjs", "cjs"].contains(ext)
+            || ["typescript", "tsx", "javascript", "jsx", "ts", "js"].contains(lang) {
+            rules = tsJsRules
+        } else if ext == "py" || lang == "python" || lang == "py" {
+            rules = pythonRules
+        } else if ext == "go" || lang == "go" {
+            rules = goRules
+        } else {
+            rules = swiftRules + rustRules + tsJsRules + pythonRules + goRules
+        }
+
+        var symbols: [OrbitDocumentSymbolItem] = []
+        symbols.reserveCapacity(min(128, lines.count / 8))
+        let maxLinesToScan = min(lines.count, 10_000)
+
+        for idx in 0..<maxLinesToScan {
+            let line = lines[idx]
+            guard line.count <= 320 else { continue }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("//") || trimmed.hasPrefix("#") || trimmed.hasPrefix("*") || trimmed.hasPrefix("/*") {
+                continue
+            }
+            let ns = line as NSString
+            let fullRange = NSRange(location: 0, length: ns.length)
+
+            for rule in rules {
+                guard let match = rule.regex.firstMatch(in: line, options: [], range: fullRange),
+                      rule.nameGroup < match.numberOfRanges else { continue }
+                let nameRange = match.range(at: rule.nameGroup)
+                guard nameRange.location != NSNotFound, nameRange.length > 0 else { continue }
+                var name = ns.substring(with: nameRange).trimmingCharacters(in: .whitespaces)
+                if rule.kind == "impl" {
+                    if let braceIdx = name.firstIndex(of: "{") {
+                        name = String(name[..<braceIdx]).trimmingCharacters(in: .whitespaces)
+                    }
+                    if let whereRange = name.range(of: " where ") {
+                        name = String(name[..<whereRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                guard !name.isEmpty else { continue }
+
+                var resolvedKind = rule.kind
+                if ext == "swift" || lang == "swift", rule.nameGroup == 2, match.numberOfRanges > 1 {
+                    let kwRange = match.range(at: 1)
+                    if kwRange.location != NSNotFound {
+                        resolvedKind = ns.substring(with: kwRange)
+                    }
+                } else if ext == "go" || lang == "go", match.numberOfRanges > 2 {
+                    let kwRange = match.range(at: 2)
+                    if kwRange.location != NSNotFound {
+                        resolvedKind = ns.substring(with: kwRange)
+                    }
+                }
+
+                symbols.append(
+                    OrbitDocumentSymbolItem(
+                        id: "fb-sym-\(idx + 1)-\(nameRange.location)-\(name)",
+                        name: name,
+                        kind: resolvedKind,
+                        containerName: nil,
+                        line: idx + 1,
+                        col: nameRange.location + 1,
+                        endLine: idx + 1
+                    )
+                )
+                break
+            }
+        }
+        return symbols
+    }
+
+    public static func filterSymbols(_ symbols: [OrbitDocumentSymbolItem], query: String) -> [OrbitDocumentSymbolItem] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return symbols }
+        let lower = trimmed.lowercased()
+        return symbols.compactMap { sym -> (OrbitDocumentSymbolItem, Int)? in
+            if let match = OrbitFuzzyMatcher.fuzzyMatch(query: trimmed, target: sym.name) {
+                return (sym, match.score + 20)
+            }
+            if let container = sym.containerName, container.lowercased().contains(lower) {
+                return (sym, 10)
+            }
+            if sym.name.lowercased().contains(lower) {
+                return (sym, 15)
+            }
+            return nil
+        }
+        .sorted { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+            return lhs.0.line < rhs.0.line
+        }
+        .map(\.0)
+    }
+}
+
+public struct OrbitPathBreadcrumbSegment: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { fullPath }
+    public let name: String
+    public let fullPath: String
+    public let isDirectory: Bool
+
+    public init(name: String, fullPath: String, isDirectory: Bool) {
+        self.name = name
+        self.fullPath = fullPath
+        self.isDirectory = isDirectory
+    }
+}
+
+// MARK: - Pure Code Editing Ergonomics Logic (Auto-Indent, Pairs, Line Comments, Move Lines)
+
+public enum OrbitCodeEditorEditingLogic {
+    public struct CommentSyntax: Equatable, Sendable {
+        public let linePrefix: String?
+        public let blockOpen: String?
+        public let blockClose: String?
+
+        public init(linePrefix: String? = nil, blockOpen: String? = nil, blockClose: String? = nil) {
+            self.linePrefix = linePrefix
+            self.blockOpen = blockOpen
+            self.blockClose = blockClose
+        }
+    }
+
+    public static func commentSyntax(forLanguage language: String, path: String) -> CommentSyntax {
+        let lang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ext = OrbitPathLogic.pathExtension(path).lowercased()
+        let base = OrbitPathLogic.basename(path).lowercased()
+
+        let slashLangs: Set<String> = [
+            "swift", "rust", "rs", "typescript", "ts", "tsx", "javascript", "js", "jsx", "mjs", "cjs",
+            "go", "c", "h", "cpp", "cc", "cxx", "hpp", "mm", "m", "java", "kotlin", "kt", "kts",
+            "csharp", "cs", "zig", "proto", "scala", "dart", "php", "jsonc", "scss", "less",
+        ]
+        if slashLangs.contains(lang) || slashLangs.contains(ext) {
+            return CommentSyntax(linePrefix: "//")
+        }
+
+        let hashLangs: Set<String> = [
+            "python", "py", "shell", "sh", "bash", "zsh", "fish", "ruby", "rb", "yaml", "yml",
+            "toml", "dockerfile", "makefile", "justfile", "perl", "pl", "r", "terraform", "tf",
+            "hcl", "conf", "ini", "nix", "graphql", "gql", "prisma", "env",
+        ]
+        if hashLangs.contains(lang) || hashLangs.contains(ext)
+            || base == "dockerfile" || base == "makefile" || base == "justfile" || base.hasPrefix(".env") {
+            return CommentSyntax(linePrefix: "#")
+        }
+
+        let dashLangs: Set<String> = ["sql", "lua", "haskell", "hs", "elm", "ada"]
+        if dashLangs.contains(lang) || dashLangs.contains(ext) {
+            return CommentSyntax(linePrefix: "--")
+        }
+
+        let htmlLangs: Set<String> = ["html", "htm", "xml", "svg", "markdown", "md", "mdx", "vue", "svelte"]
+        if htmlLangs.contains(lang) || htmlLangs.contains(ext) {
+            return CommentSyntax(blockOpen: "<!--", blockClose: "-->")
+        }
+
+        let cssLangs: Set<String> = ["css"]
+        if cssLangs.contains(lang) || cssLangs.contains(ext) {
+            return CommentSyntax(blockOpen: "/*", blockClose: "*/")
+        }
+
+        return CommentSyntax(linePrefix: "//")
+    }
+
+    /// Computes auto-indent text to insert when pressing Return at `utf16Offset`.
+    public static func autoIndentInsertion(
+        in text: NSString,
+        at utf16Offset: Int,
+        indentUnit: String = "    "
+    ) -> (insertText: String, cursorAdvance: Int) {
+        let len = text.length
+        let pos = min(max(0, utf16Offset), len)
+
+        // Find start of current line
+        var lineStart = pos
+        while lineStart > 0 && text.character(at: lineStart - 1) != 0x0A {
+            lineStart -= 1
+        }
+
+        // Capture leading horizontal whitespace
+        var wsEnd = lineStart
+        var usesTabs = false
+        while wsEnd < pos {
+            let ch = text.character(at: wsEnd)
+            if ch == 0x20 { // space
+                wsEnd += 1
+            } else if ch == 0x09 { // tab
+                usesTabs = true
+                wsEnd += 1
+            } else {
+                break
+            }
+        }
+        let baseIndent = text.substring(with: NSRange(location: lineStart, length: wsEnd - lineStart))
+        let unit = usesTabs ? "\t" : indentUnit
+
+        // Check last non-whitespace character before caret on this line
+        var prevNonWsIdx = pos - 1
+        while prevNonWsIdx >= lineStart {
+            let ch = text.character(at: prevNonWsIdx)
+            if ch != 0x20 && ch != 0x09 && ch != 0x0D { break }
+            prevNonWsIdx -= 1
+        }
+        let prevChar: unichar? = (prevNonWsIdx >= lineStart) ? text.character(at: prevNonWsIdx) : nil
+        let nextChar: unichar? = (pos < len) ? text.character(at: pos) : nil
+
+        let increasesIndent = prevChar == 0x7B /* { */
+            || prevChar == 0x3A /* : */
+            || prevChar == 0x5B /* [ */
+            || prevChar == 0x28 /* ( */
+
+        let betweenMatchingBraces = (prevChar == 0x7B && nextChar == 0x7D)
+            || (prevChar == 0x5B && nextChar == 0x5D)
+            || (prevChar == 0x28 && nextChar == 0x29)
+
+        if betweenMatchingBraces {
+            let inner = "\n\(baseIndent)\(unit)"
+            let full = "\(inner)\n\(baseIndent)"
+            return (insertText: full, cursorAdvance: (inner as NSString).length)
+        }
+
+        let nextIndent = increasesIndent ? (baseIndent + unit) : baseIndent
+        let insertion = "\n\(nextIndent)"
+        return (insertText: insertion, cursorAdvance: (insertion as NSString).length)
+    }
+
+    public static func closingPair(for opening: String) -> String? {
+        switch opening {
+        case "(": return ")"
+        case "[": return "]"
+        case "{": return "}"
+        case "\"": return "\""
+        case "'": return "'"
+        case "`": return "`"
+        default: return nil
+        }
+    }
+
+    private static let closingDelimiters: Set<String> = [")", "]", "}", "\"", "'", "`"]
+
+    public static func shouldSkipClosingDelimiter(_ typed: String, in text: NSString, at utf16Offset: Int) -> Bool {
+        guard closingDelimiters.contains(typed), utf16Offset >= 0, utf16Offset < text.length else {
+            return false
+        }
+        guard let expectedUnit = typed.utf16.first else { return false }
+        return text.character(at: utf16Offset) == expectedUnit
+    }
+
+    public static func shouldAutoClose(opening: String, in text: NSString, selectedRange: NSRange) -> Bool {
+        guard closingPair(for: opening) != nil else { return false }
+        if selectedRange.length > 0 {
+            return true
+        }
+        let pos = min(max(0, selectedRange.location), text.length)
+        let isQuote = (opening == "\"" || opening == "'" || opening == "`")
+        let isWordUnit: (unichar) -> Bool = { u in
+            (u >= 0x30 && u <= 0x39)
+                || (u >= 0x41 && u <= 0x5A)
+                || (u >= 0x61 && u <= 0x7A)
+                || u == 0x5F
+        }
+
+        if isQuote && pos > 0 {
+            let prev = text.character(at: pos - 1)
+            if isWordUnit(prev) || prev == 0x5C /* \ */ {
+                return false
+            }
+        }
+        if pos < text.length {
+            let next = text.character(at: pos)
+            if isWordUnit(next) {
+                return false
+            }
+            if isQuote && (next == 0x22 || next == 0x27 || next == 0x60) {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func isEmptyAutoClosePair(in text: NSString, at utf16Offset: Int) -> Bool {
+        guard utf16Offset > 0, utf16Offset < text.length else { return false }
+        let left = text.substring(with: NSRange(location: utf16Offset - 1, length: 1))
+        let right = text.substring(with: NSRange(location: utf16Offset, length: 1))
+        return closingPair(for: left) == right
+    }
+
+    /// Language-aware `⌘/` line comment toggle preserving selection range.
+    public static func toggleLineComment(
+        in text: String,
+        selectedRange: NSRange,
+        language: String,
+        path: String
+    ) -> (text: String, selectedRange: NSRange)? {
+        let syntax = commentSyntax(forLanguage: language, path: path)
+        let ns = text as NSString
+        let totalLen = ns.length
+        let clampedStart = min(max(0, selectedRange.location), totalLen)
+        let clampedEnd = min(max(clampedStart, clampedStart + selectedRange.length), totalLen)
+
+        let lineStarts = OrbitCodeEditorLogic.computeLineStartOffsets(in: ns)
+        let startLineIdx = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: clampedStart, lineStarts: lineStarts) - 1
+        var endLineIdx = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: clampedEnd, lineStarts: lineStarts) - 1
+        // If selection ends cleanly at col 1 of a subsequent line, don't comment that trailing line.
+        if selectedRange.length > 0 && endLineIdx > startLineIdx && clampedEnd == lineStarts[endLineIdx] {
+            endLineIdx -= 1
+        }
+        guard startLineIdx >= 0, endLineIdx >= startLineIdx, endLineIdx < lineStarts.count else { return nil }
+
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.isEmpty { lines = [""] }
+        let safeEnd = min(endLineIdx, lines.count - 1)
+        let safeStart = min(startLineIdx, safeEnd)
+
+        let targetIndices = safeStart...safeEnd
+        var firstLineDelta = 0
+        var totalDelta = 0
+
+        if let prefix = syntax.linePrefix {
+            let nonEmptyIndices = targetIndices.filter { !lines[$0].trimmingCharacters(in: .whitespaces).isEmpty }
+            let indicesToCheck = nonEmptyIndices.isEmpty ? Array(targetIndices) : nonEmptyIndices
+            let allCommented = indicesToCheck.allSatisfy { idx in
+                lines[idx].trimmingCharacters(in: .whitespaces).hasPrefix(prefix)
+            }
+
+            if allCommented {
+                for idx in indicesToCheck {
+                    let line = lines[idx]
+                    let leadingSpaces = line.prefix(while: { $0 == " " || $0 == "\t" })
+                    let afterWs = line.dropFirst(leadingSpaces.count)
+                    guard afterWs.hasPrefix(prefix) else { continue }
+                    var remainder = afterWs.dropFirst(prefix.count)
+                    let removedSpace = remainder.hasPrefix(" ")
+                    if removedSpace {
+                        remainder = remainder.dropFirst()
+                    }
+                    let delta = -(prefix.utf16.count + (removedSpace ? 1 : 0))
+                    lines[idx] = String(leadingSpaces) + String(remainder)
+                    if idx == safeStart { firstLineDelta = delta }
+                    totalDelta += delta
+                }
+            } else {
+                let minIndent = nonEmptyIndices.map { idx in
+                    lines[idx].prefix(while: { $0 == " " || $0 == "\t" }).count
+                }.min() ?? 0
+                let insertToken = "\(prefix) "
+                let insertUtf16Len = insertToken.utf16.count
+                for idx in indicesToCheck {
+                    let line = lines[idx]
+                    let splitCount = min(minIndent, line.count)
+                    let splitIdx = line.index(line.startIndex, offsetBy: splitCount)
+                    lines[idx] = String(line[..<splitIdx]) + insertToken + String(line[splitIdx...])
+                    if idx == safeStart { firstLineDelta = insertUtf16Len }
+                    totalDelta += insertUtf16Len
+                }
+            }
+        } else if let open = syntax.blockOpen, let close = syntax.blockClose {
+            let nonEmptyIndices = targetIndices.filter { !lines[$0].trimmingCharacters(in: .whitespaces).isEmpty }
+            let indicesToCheck = nonEmptyIndices.isEmpty ? Array(targetIndices) : nonEmptyIndices
+            let allCommented = indicesToCheck.allSatisfy { idx in
+                let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+                return trimmed.hasPrefix(open) && trimmed.hasSuffix(close) && trimmed.count >= open.count + close.count
+            }
+
+            if allCommented {
+                for idx in indicesToCheck {
+                    let line = lines[idx]
+                    let leadingWs = line.prefix(while: { $0 == " " || $0 == "\t" })
+                    var body = String(line.dropFirst(leadingWs.count))
+                    while body.hasSuffix(" ") || body.hasSuffix("\t") { body.removeLast() }
+                    guard body.hasPrefix(open), body.hasSuffix(close) else { continue }
+                    body.removeFirst(open.count)
+                    body.removeLast(close.count)
+                    if body.hasPrefix(" ") { body.removeFirst() }
+                    if body.hasSuffix(" ") { body.removeLast() }
+                    let replacement = String(leadingWs) + body
+                    let delta = replacement.utf16.count - line.utf16.count
+                    lines[idx] = replacement
+                    if idx == safeStart { firstLineDelta = delta }
+                    totalDelta += delta
+                }
+            } else {
+                for idx in indicesToCheck {
+                    let line = lines[idx]
+                    let leadingWs = line.prefix(while: { $0 == " " || $0 == "\t" })
+                    let body = line.dropFirst(leadingWs.count)
+                    let replacement = "\(leadingWs)\(open) \(body) \(close)"
+                    let delta = replacement.utf16.count - line.utf16.count
+                    lines[idx] = replacement
+                    if idx == safeStart { firstLineDelta = (open.utf16.count + 1) }
+                    totalDelta += delta
+                }
+            }
+        } else {
+            return nil
+        }
+
+        let updated = lines.joined(separator: "\n")
+        let updatedLen = (updated as NSString).length
+        let nextStart: Int
+        let nextLength: Int
+        if selectedRange.length == 0 {
+            nextStart = min(max(0, clampedStart + firstLineDelta), updatedLen)
+            nextLength = 0
+        } else {
+            nextStart = min(max(0, clampedStart + firstLineDelta), updatedLen)
+            let rawEnd = clampedEnd + totalDelta
+            nextLength = min(max(0, rawEnd - nextStart), max(0, updatedLen - nextStart))
+        }
+        return (text: updated, selectedRange: NSRange(location: nextStart, length: nextLength))
+    }
+
+    /// Moves the current line (or selected lines) up (`direction < 0`) or down (`direction > 0`).
+    public static func moveLines(
+        in text: String,
+        selectedRange: NSRange,
+        direction: Int
+    ) -> (text: String, selectedRange: NSRange)? {
+        guard direction != 0 else { return nil }
+        let ns = text as NSString
+        let totalLen = ns.length
+        let clampedStart = min(max(0, selectedRange.location), totalLen)
+        let clampedEnd = min(max(clampedStart, clampedStart + selectedRange.length), totalLen)
+
+        let lineStarts = OrbitCodeEditorLogic.computeLineStartOffsets(in: ns)
+        let startLineIdx = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: clampedStart, lineStarts: lineStarts) - 1
+        var endLineIdx = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: clampedEnd, lineStarts: lineStarts) - 1
+        if selectedRange.length > 0 && endLineIdx > startLineIdx && clampedEnd == lineStarts[endLineIdx] {
+            endLineIdx -= 1
+        }
+
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard lines.count > 1, startLineIdx >= 0, endLineIdx < lines.count else { return nil }
+
+        let shift: Int
+        if direction < 0 {
+            guard startLineIdx > 0 else { return nil }
+            let displaced = lines.remove(at: startLineIdx - 1)
+            lines.insert(displaced, at: endLineIdx)
+            shift = -((displaced as NSString).length + 1)
+        } else {
+            guard endLineIdx < lines.count - 1 else { return nil }
+            let displaced = lines.remove(at: endLineIdx + 1)
+            lines.insert(displaced, at: startLineIdx)
+            shift = (displaced as NSString).length + 1
+        }
+
+        let updated = lines.joined(separator: "\n")
+        let updatedLen = (updated as NSString).length
+        let nextStart = min(max(0, clampedStart + shift), updatedLen)
+        let nextLen = min(max(0, selectedRange.length), max(0, updatedLen - nextStart))
+        return (text: updated, selectedRange: NSRange(location: nextStart, length: nextLen))
+    }
+}
+
 public enum OrbitFimTriggerMode: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
     case off
     case subtle
@@ -693,10 +1534,28 @@ public struct OrbitFimSettingsModel: Equatable, Sendable {
     }
 }
 
-// MARK: - Pure Code Editor Logic (Zero-Allocation UTF-16 Math, CRLF, Modality, Word Accept)
+// MARK: - Pure Code Editor Logic (O(log N) UTF-16 Math, Incremental Offsets, Viewport Windowing, Modality)
 
 public enum OrbitCodeEditorLogic {
-    /// Zero-allocation UTF-16 line/column calculator for 120Hz cursor tracking.
+    public static let largeFileLineThreshold = 600
+    public static let highlightViewportOverscanLines = 120
+
+    /// O(log N) UTF-16 line/column calculator over precomputed `lineStarts` (index 0 = line 1).
+    public static func lineAndColumn(
+        utf16Offset: Int,
+        lineStarts: [Int],
+        textLength: Int
+    ) -> (line: Int, column: Int) {
+        let clamped = min(max(0, utf16Offset), max(0, textLength))
+        guard !lineStarts.isEmpty else {
+            return (line: 1, column: clamped + 1)
+        }
+        let line = oneBasedLine(forUtf16Offset: clamped, lineStarts: lineStarts)
+        let start = lineStarts[min(max(0, line - 1), lineStarts.count - 1)]
+        return (line: line, column: max(1, (clamped - start) + 1))
+    }
+
+    /// Zero-allocation UTF-16 line/column calculator when `lineStarts` is not cached.
     public static func lineAndColumn(in text: NSString, utf16Offset: Int) -> (line: Int, column: Int) {
         let clamped = min(max(0, utf16Offset), text.length)
         var line = 1
@@ -710,6 +1569,23 @@ public enum OrbitCodeEditorLogic {
             i += 1
         }
         return (line: line, column: (clamped - lastNewlineEnd) + 1)
+    }
+
+    /// O(1) UTF-16 offset lookup for 1-based `(line, column)` using precomputed `lineStarts`.
+    public static func utf16Offset(
+        line: Int,
+        column: Int,
+        lineStarts: [Int],
+        textLength: Int
+    ) -> Int {
+        guard !lineStarts.isEmpty else { return min(max(0, column - 1), max(0, textLength)) }
+        let idx = min(max(0, line - 1), lineStarts.count - 1)
+        let lineStart = lineStarts[idx]
+        let lineEnd: Int = (idx + 1 < lineStarts.count)
+            ? max(lineStart, lineStarts[idx + 1] - 1)
+            : max(lineStart, textLength)
+        let target = lineStart + max(0, column - 1)
+        return min(max(lineStart, target), min(lineEnd, max(0, textLength)))
     }
 
     /// Computes UTF-16 offset for 1-based `(line, column)`, safely clamped within `text.length`.
@@ -753,7 +1629,7 @@ public enum OrbitCodeEditorLogic {
         return NSRange(location: startOffset, length: max(0, i - startOffset))
     }
 
-    /// Precomputes UTF-16 starting offsets for every 1-based line (index 0 = line 1) for O(log N) gutter rendering.
+    /// Precomputes UTF-16 starting offsets for every 1-based line (index 0 = line 1) for O(log N) lookup.
     public static func computeLineStartOffsets(in text: NSString) -> [Int] {
         var starts: [Int] = [0]
         let length = text.length
@@ -766,6 +1642,179 @@ public enum OrbitCodeEditorLogic {
             i += 1
         }
         return starts
+    }
+
+    /// Incrementally updates `lineStarts` after replacing `editedRange` with `replacement`,
+    /// avoiding a full document rescan on keystrokes.
+    public static func updateLineStartOffsets(
+        _ lineStarts: [Int],
+        editedRange: NSRange,
+        replacement: NSString,
+        newTextLength: Int
+    ) -> [Int] {
+        guard !lineStarts.isEmpty else { return [0] }
+        let editStart = max(0, editedRange.location)
+        let editEnd = editStart + max(0, editedRange.length)
+        let repLen = replacement.length
+        let delta = repLen - max(0, editedRange.length)
+
+        // First line index strictly AFTER `editStart` (line 0 always starts at 0).
+        let firstAffectedLineIdx = oneBasedLine(forUtf16Offset: editStart, lineStarts: lineStarts)
+        // Last line index whose start offset was inside `(editStart, editEnd]` (removed newlines).
+        let firstTrailingLineIdx = oneBasedLine(forUtf16Offset: editEnd, lineStarts: lineStarts)
+
+        // Scan only the replacement string for inserted newlines.
+        var insertedStarts: [Int] = []
+        var i = 0
+        while i < repLen {
+            if replacement.character(at: i) == 0x0A {
+                insertedStarts.append(editStart + i + 1)
+            }
+            i += 1
+        }
+
+        // Fast path: single-line edit with no inserted or removed newlines.
+        if insertedStarts.isEmpty && firstAffectedLineIdx == firstTrailingLineIdx {
+            if delta == 0 { return lineStarts }
+            var updated = lineStarts
+            if firstAffectedLineIdx < updated.count {
+                for idx in firstAffectedLineIdx..<updated.count {
+                    updated[idx] = min(max(0, updated[idx] + delta), newTextLength)
+                }
+            }
+            return updated
+        }
+
+        var updated: [Int] = []
+        let trailingCount = max(0, lineStarts.count - firstTrailingLineIdx)
+        updated.reserveCapacity(firstAffectedLineIdx + insertedStarts.count + trailingCount)
+        if firstAffectedLineIdx > 0 {
+            updated.append(contentsOf: lineStarts[0..<min(firstAffectedLineIdx, lineStarts.count)])
+        } else {
+            updated.append(0)
+        }
+        updated.append(contentsOf: insertedStarts)
+        if firstTrailingLineIdx < lineStarts.count {
+            for idx in firstTrailingLineIdx..<lineStarts.count {
+                updated.append(min(max(0, lineStarts[idx] + delta), newTextLength))
+            }
+        }
+        return updated
+    }
+
+    /// Computes the viewport-windowed syntax highlight line range (`visibleLines ± overscan`) clamped to `1...totalLineCount`.
+    public static func highlightLineWindow(
+        visibleLines: ClosedRange<Int>,
+        totalLineCount: Int,
+        overscan: Int = highlightViewportOverscanLines
+    ) -> ClosedRange<Int> {
+        let clampedTotal = max(1, totalLineCount)
+        let lo = max(1, visibleLines.lowerBound - max(0, overscan))
+        let hi = min(clampedTotal, max(lo, visibleLines.upperBound + max(0, overscan)))
+        return lo...hi
+    }
+
+    /// Builds clickable path breadcrumb segments (`parent folders` + `filename`).
+    public static func breadcrumbSegments(for path: String) -> [OrbitPathBreadcrumbSegment] {
+        var clean = path
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        while clean.hasPrefix("/") { clean.removeFirst() }
+        while clean.hasSuffix("/") { clean.removeLast() }
+        let parts = clean.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !parts.isEmpty else { return [] }
+        var out: [OrbitPathBreadcrumbSegment] = []
+        out.reserveCapacity(parts.count)
+        var acc = ""
+        for (idx, part) in parts.enumerated() {
+            acc = acc.isEmpty ? part : "\(acc)/\(part)"
+            out.append(
+                OrbitPathBreadcrumbSegment(
+                    name: part,
+                    fullPath: acc,
+                    isDirectory: idx < parts.count - 1
+                )
+            )
+        }
+        return out
+    }
+
+    /// Parses Go-to-Line input such as `"42"`, `"42:10"`, `":42"`, `"L42:5"`, or `"42,10"`.
+    public static func parseGoToLineSpec(_ raw: String, maxLine: Int) -> (line: Int, column: Int)? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if s.hasPrefix(":") || s.hasPrefix("L") || s.hasPrefix("l") {
+            s.removeFirst()
+        }
+        let separators = CharacterSet(charactersIn: ":,")
+        let parts = s.components(separatedBy: separators).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let firstStr = parts.first, let rawLine = Int(firstStr), rawLine >= 1 else {
+            return nil
+        }
+        let clampedLine = min(max(1, rawLine), max(1, maxLine))
+        let col: Int
+        if parts.count >= 2, let parsedCol = Int(parts[1]), parsedCol >= 1 {
+            col = parsedCol
+        } else {
+            col = 1
+        }
+        return (line: clampedLine, column: col)
+    }
+
+    /// Case-insensitive substring match count for Markdown Preview Find bar telemetry.
+    public static func countOccurrences(of query: String, in text: String) -> Int {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty, !text.isEmpty else { return 0 }
+        let haystack = text.lowercased()
+        let lowerNeedle = needle.lowercased()
+        var count = 0
+        var searchRange = haystack.startIndex..<haystack.endIndex
+        while let found = haystack.range(of: lowerNeedle, options: [], range: searchRange) {
+            count += 1
+            searchRange = found.upperBound..<haystack.endIndex
+        }
+        return count
+    }
+
+    /// Formats a selection-aware context quote for `/btw` Side Question without auto-sending a prompt.
+    public static func sideQuestionContextSnippet(
+        path: String,
+        text: String,
+        selectionStart: Int,
+        selectionLength: Int,
+        lineStarts: [Int]
+    ) -> String {
+        let ns = text as NSString
+        let totalLen = ns.length
+        let clampedStart = min(max(0, selectionStart), totalLen)
+        let clampedLen = min(max(0, selectionLength), max(0, totalLen - clampedStart))
+        let lang = OrbitFimProtocol.inferLanguage(forPath: path)
+
+        if clampedLen > 0 {
+            let selectedRaw = ns.substring(with: NSRange(location: clampedStart, length: clampedLen))
+            let trimmedSel = selectedRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedSel.isEmpty {
+                let startLoc = lineAndColumn(utf16Offset: clampedStart, lineStarts: lineStarts, textLength: totalLen)
+                let endOffset = max(clampedStart, clampedStart + clampedLen - 1)
+                let endLoc = lineAndColumn(utf16Offset: endOffset, lineStarts: lineStarts, textLength: totalLen)
+                let lineLabel = startLoc.line == endLoc.line
+                    ? "L\(startLoc.line)"
+                    : "L\(startLoc.line)-L\(endLoc.line)"
+                let capped = selectedRaw.count > 4_000
+                    ? String(selectedRaw.prefix(4_000)) + "\n…"
+                    : selectedRaw
+                return """
+                `\(path):\(lineLabel)`
+                ```\(lang)
+                \(capped)
+                ```
+                """
+            }
+        }
+
+        let totalLines = max(1, lineStarts.count)
+        let cursorLoc = lineAndColumn(utf16Offset: clampedStart, lineStarts: lineStarts, textLength: totalLen)
+        return "`\(path)` (line \(cursorLoc.line) of \(totalLines))"
     }
 
     /// Binary search converting a UTF-16 offset to a 1-based line number using precomputed `lineStarts`.
@@ -948,6 +1997,7 @@ public enum OrbitCodeEditorLogic {
 private final class OrbitCodeEditorDocumentBox {
     var activePath: String = ""
     var text: String = ""
+    var lineStartOffsets: [Int] = [0]
     var syntaxHighlightGeneration: UInt64 = 0
     var preserveUndoOnNextReplace: Bool = false
 }
@@ -974,7 +2024,7 @@ private final class OrbitCodeEditorCursorState {
 @MainActor
 private final class OrbitCodeEditorGutterRulerView: NSRulerView {
     weak var editorTextView: OrbitCodeEditorTextView?
-    var isDark: Bool = true
+    var palette: OrbitPalette = .raycastObsidian
     var codeFont: NSFont = .monospacedSystemFont(ofSize: 12, weight: .regular)
     var activeLine: Int = 1
     var focusRange: ClosedRange<Int>? = nil
@@ -1024,12 +2074,12 @@ private final class OrbitCodeEditorGutterRulerView: NSRulerView {
     }
 
     override func drawHashMarksAndLabels(in rect: NSRect) {
-        let bg = isDark ? NSColor.orbitHex("#0E0F14") : NSColor.orbitHex("#F6F7FA")
+        let bg = NSColor(palette.drawer)
         bg.setFill()
         rect.fill()
 
         // Crisp 0.5pt right separator hairline
-        let sep = isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.08)
+        let sep = NSColor(palette.hairline)
         sep.setFill()
         NSRect(x: bounds.maxX - 0.5, y: rect.minY, width: 0.5, height: rect.height).fill()
 
@@ -1048,8 +2098,15 @@ private final class OrbitCodeEditorGutterRulerView: NSRulerView {
 
         let numberFont = NSFont.monospacedDigitSystemFont(ofSize: max(10, codeFont.pointSize - 1.5), weight: .regular)
         let activeNumberFont = NSFont.monospacedDigitSystemFont(ofSize: max(10, codeFont.pointSize - 1.5), weight: .semibold)
-        let normalColor = isDark ? NSColor.orbitHex("#646B7A") : NSColor.orbitHex("#8B92A0")
-        let activeColor = isDark ? NSColor.orbitHex("#E6E8F0") : NSColor.orbitHex("#14161D")
+        let normalColor = NSColor(palette.fgFaint)
+        let activeColor = NSColor(palette.fgPrimary)
+        let focusTintColor = NSColor(palette.accentSky).withAlphaComponent(0.18)
+        let activeTintColor = NSColor(palette.subtleFill).withAlphaComponent(0.65)
+        let addedBarColor = NSColor(palette.added)
+        let modifiedBarColor = NSColor(palette.accentSky)
+        let deletedBarColor = NSColor(palette.removed)
+        let errorDotColor = NSColor(palette.danger)
+        let warningDotColor = NSColor(palette.warning)
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .right
@@ -1062,15 +2119,10 @@ private final class OrbitCodeEditorGutterRulerView: NSRulerView {
             let rowHeight = max(14, lineRect.height)
 
             if let focus = self.focusRange, focus.contains(lineNum) {
-                let focusTint = (self.isDark ? NSColor.orbitHex("#38BDF8") : NSColor.orbitHex("#0284C7"))
-                    .withAlphaComponent(0.18)
-                focusTint.setFill()
+                focusTintColor.setFill()
                 NSRect(x: 0, y: yPos, width: self.bounds.width - 0.5, height: rowHeight).fill()
             } else if lineNum == self.activeLine {
-                let activeTint = self.isDark
-                    ? NSColor.white.withAlphaComponent(0.04)
-                    : NSColor.black.withAlphaComponent(0.035)
-                activeTint.setFill()
+                activeTintColor.setFill()
                 NSRect(x: 0, y: yPos, width: self.bounds.width - 0.5, height: rowHeight).fill()
             }
 
@@ -1079,11 +2131,11 @@ private final class OrbitCodeEditorGutterRulerView: NSRulerView {
                 let barColor: NSColor
                 switch marker {
                 case .added:
-                    barColor = self.isDark ? NSColor.orbitHex("#4ADE80") : NSColor.orbitHex("#16A34A")
+                    barColor = addedBarColor
                 case .modified:
-                    barColor = self.isDark ? NSColor.orbitHex("#38BDF8") : NSColor.orbitHex("#0284C7")
+                    barColor = modifiedBarColor
                 case .deleted:
-                    barColor = self.isDark ? NSColor.orbitHex("#F87171") : NSColor.orbitHex("#DC2626")
+                    barColor = deletedBarColor
                 }
                 barColor.setFill()
                 NSRect(x: self.bounds.width - 3.5, y: yPos + 1, width: 2.5, height: max(2, rowHeight - 2)).fill()
@@ -1092,9 +2144,7 @@ private final class OrbitCodeEditorGutterRulerView: NSRulerView {
             // Clickable LSP diagnostic dot along left edge
             if let diags = self.diagnosticsByLine[lineNum], !diags.isEmpty {
                 let hasError = diags.contains(where: \.isError)
-                let dotColor: NSColor = hasError
-                    ? (self.isDark ? NSColor.orbitHex("#F87171") : NSColor.orbitHex("#DC2626"))
-                    : (self.isDark ? NSColor.orbitHex("#FBBF24") : NSColor.orbitHex("#D97706"))
+                let dotColor = hasError ? errorDotColor : warningDotColor
                 dotColor.setFill()
                 let dotSize: CGFloat = 6.5
                 let dotRect = NSRect(
@@ -1148,13 +2198,16 @@ private final class OrbitCodeEditorGutterRulerView: NSRulerView {
     }
 }
 
-// MARK: - Interactive AppKit Code Editor NSTextView (FIM Ghost Text, Active Line, LSP Mouse/Key Shortcuts)
+// MARK: - Interactive AppKit Code Editor NSTextView (performKeyEquivalent Shortcuts, Ergonomics, FIM Ghost Text)
 
 @MainActor
 private final class OrbitCodeEditorTextView: NSTextView {
     var onSaveRequested: (() -> Void)?
     var onToggleEditRequested: (() -> Void)?
     var onInlineAiEditRequested: (() -> Void)?
+    var onQuickFixRequested: ((Int, Int) -> Void)?
+    var onGoToLineRequested: (() -> Void)?
+    var onSymbolOutlineRequested: (() -> Void)?
     var onAcceptFimAll: (() -> Bool)?
     var onAcceptFimWord: (() -> Bool)?
     var onDismissFimOrPopover: (() -> Bool)?
@@ -1167,7 +2220,9 @@ private final class OrbitCodeEditorTextView: NSTextView {
     var onUnmarkText: (() -> Void)?
     var onTypeThroughCandidate: ((String) -> Bool)?
 
-    var isDarkAppearance: Bool = true
+    var palette: OrbitPalette = .raycastObsidian
+    var languageIdentifier: String = ""
+    var filePath: String = ""
     var activeLineNumber: Int = 1
     var focusLineRange: ClosedRange<Int>? = nil
     var lineStartOffsets: [Int] = [0]
@@ -1218,27 +2273,27 @@ private final class OrbitCodeEditorTextView: NSTextView {
 
         // Highlight focused range (`focusLine...focusEndLine`)
         if let focus = focusLineRange {
-            let ns = (textStorage?.string as NSString?) ?? (string as NSString)
-            let charRange = OrbitCodeEditorLogic.utf16LineRange(in: ns, startLine: focus.lowerBound, endLine: focus.upperBound)
-            if charRange.location <= ns.length {
-                let safeRange = NSRange(location: charRange.location, length: min(charRange.length, ns.length - charRange.location))
-                let glyphRange = lm.glyphRange(forCharacterRange: safeRange, actualCharacterRange: nil)
-                var bandRect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
-                if bandRect.height <= 0 {
-                    bandRect = lm.extraLineFragmentRect
-                }
-                if bandRect.height > 0 {
-                    let fillRect = NSRect(
-                        x: rect.minX,
-                        y: bandRect.minY + textContainerInset.height,
-                        width: rect.width,
-                        height: bandRect.height
-                    )
-                    let tint = (isDarkAppearance ? NSColor.orbitHex("#38BDF8") : NSColor.orbitHex("#0284C7"))
-                        .withAlphaComponent(isDarkAppearance ? 0.14 : 0.10)
-                    tint.setFill()
-                    fillRect.fill()
-                }
+            let totalLen = textStorage?.length ?? (string as NSString).length
+            let startOff = OrbitCodeEditorLogic.utf16Offset(line: focus.lowerBound, column: 1, lineStarts: lineStartOffsets, textLength: totalLen)
+            let endOff: Int = (focus.upperBound < lineStartOffsets.count)
+                ? max(startOff, lineStartOffsets[focus.upperBound] - 1)
+                : totalLen
+            let safeRange = NSRange(location: min(startOff, totalLen), length: max(0, min(endOff, totalLen) - min(startOff, totalLen)))
+            let glyphRange = lm.glyphRange(forCharacterRange: safeRange, actualCharacterRange: nil)
+            var bandRect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+            if bandRect.height <= 0 {
+                bandRect = lm.extraLineFragmentRect
+            }
+            if bandRect.height > 0 {
+                let fillRect = NSRect(
+                    x: rect.minX,
+                    y: bandRect.minY + textContainerInset.height,
+                    width: rect.width,
+                    height: bandRect.height
+                )
+                let tint = NSColor(palette.accentSky).withAlphaComponent(palette.isDark ? 0.14 : 0.10)
+                tint.setFill()
+                fillRect.fill()
             }
         }
 
@@ -1252,9 +2307,7 @@ private final class OrbitCodeEditorTextView: NSTextView {
                     width: rect.width,
                     height: caretLineRect.height
                 )
-                let tint = isDarkAppearance
-                    ? NSColor.white.withAlphaComponent(0.035)
-                    : NSColor.black.withAlphaComponent(0.03)
+                let tint = NSColor(palette.subtleFill).withAlphaComponent(palette.isDark ? 0.55 : 0.65)
                 tint.setFill()
                 fillRect.fill()
             }
@@ -1299,8 +2352,7 @@ private final class OrbitCodeEditorTextView: NSTextView {
         let baseFont = font ?? .monospacedSystemFont(ofSize: 12, weight: .regular)
         let italicDescriptor = baseFont.fontDescriptor.withSymbolicTraits(.italic)
         let ghostFont = NSFont(descriptor: italicDescriptor, size: baseFont.pointSize) ?? baseFont
-        let ghostColor = (isDarkAppearance ? NSColor.orbitHex("#9AA4B8") : NSColor.orbitHex("#6B7280"))
-            .withAlphaComponent(0.68)
+        let ghostColor = NSColor(palette.fgMuted).withAlphaComponent(0.68)
 
         let normalized = ghost.replacingOccurrences(of: "\r\n", with: "\n")
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -1373,45 +2425,85 @@ private final class OrbitCodeEditorTextView: NSTextView {
         )
         let glyphIdx = lm.glyphIndex(for: containerPt, in: tc)
         let charIdx = lm.characterIndexForGlyph(at: glyphIdx)
-        let ns = (textStorage?.string as NSString?) ?? (string as NSString)
-        return OrbitCodeEditorLogic.lineAndColumn(in: ns, utf16Offset: charIdx)
+        let totalLen = textStorage?.length ?? (string as NSString).length
+        return OrbitCodeEditorLogic.lineAndColumn(utf16Offset: charIdx, lineStarts: lineStartOffsets, textLength: totalLen)
     }
 
     private func currentCaretLineAndColumn() -> (line: Int, column: Int) {
-        let ns = (textStorage?.string as NSString?) ?? (string as NSString)
-        return OrbitCodeEditorLogic.lineAndColumn(in: ns, utf16Offset: selectedRange().location)
+        let totalLen = textStorage?.length ?? (string as NSString).length
+        return OrbitCodeEditorLogic.lineAndColumn(
+            utf16Offset: selectedRange().location,
+            lineStarts: lineStartOffsets,
+            textLength: totalLen
+        )
     }
 
-    override func keyDown(with event: NSEvent) {
+    /// Routes editor shortcuts before macOS main menu items can hijack them, strictly when this text view is focused.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self, !hasMarkedText() else {
+            return super.performKeyEquivalent(with: event)
+        }
+
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let lowerChars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
         // ⌘S -> Save
         if flags == .command, lowerChars == "s" {
             onSaveRequested?()
-            return
+            return true
         }
         // ⌘E -> Toggle View / Edit
         if flags == .command, lowerChars == "e" {
             onToggleEditRequested?()
-            return
+            return true
         }
         // ⌘⇧E -> Inline AI Edit
         if flags == [.command, .shift], lowerChars == "e" {
             onInlineAiEditRequested?()
-            return
+            return true
         }
         // ⌘I -> LSP Hover
         if flags == .command, lowerChars == "i" {
             let loc = currentCaretLineAndColumn()
             onHoverRequested?(loc.line, loc.column)
-            return
+            return true
+        }
+        // ⌘. -> LSP Quick Fix / Code Actions
+        if flags == .command, lowerChars == "." {
+            let loc = currentCaretLineAndColumn()
+            onQuickFixRequested?(loc.line, loc.column)
+            return true
+        }
+        // ⌘/ -> Language-aware toggle line comment
+        if flags == .command, lowerChars == "/" {
+            if isEditable {
+                performToggleLineComment()
+            }
+            return true
+        }
+        // ⌃G -> Go to Line
+        if flags == .control, lowerChars == "g" {
+            onGoToLineRequested?()
+            return true
+        }
+        // ⌘⇧O -> Document Symbol Outline
+        if flags == [.command, .shift], lowerChars == "o" {
+            onSymbolOutlineRequested?()
+            return true
         }
         // ⇧⌥F -> LSP Format Document
         if flags == [.shift, .option], lowerChars == "f" {
             onFormatRequested?()
-            return
+            return true
         }
+
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let lowerChars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
         // ⌃Space -> LSP Completions
         if flags == .control, event.keyCode == 49 {
             let loc = currentCaretLineAndColumn()
@@ -1435,7 +2527,7 @@ private final class OrbitCodeEditorTextView: NSTextView {
             return
         }
 
-        // FIM inline ghost-text keyboard shortcuts (IME-safe)
+        // FIM inline ghost-text & ergonomics (IME-safe)
         if !hasMarkedText() {
             // ⌘→ accepts next word of ghost suggestion
             if flags.contains(.command), !flags.contains(.shift), !flags.contains(.option), event.keyCode == 124 {
@@ -1443,7 +2535,7 @@ private final class OrbitCodeEditorTextView: NSTextView {
                     return
                 }
             }
-            // Tab accepts full ghost suggestion
+            // Tab accepts full ghost suggestion; Esc dismisses ghost / floating overlays
             if flags.intersection([.command, .control, .option, .shift]).isEmpty {
                 if event.keyCode == 48, onAcceptFimAll?() == true {
                     return
@@ -1452,15 +2544,172 @@ private final class OrbitCodeEditorTextView: NSTextView {
                     return
                 }
             }
+
+            // ⌥↑ / ⌥↓ -> Move current line (or selected lines) up/down
+            if isEditable, flags == .option {
+                if event.keyCode == 126 { // Up arrow
+                    performMoveLines(direction: -1)
+                    return
+                }
+                if event.keyCode == 125 { // Down arrow
+                    performMoveLines(direction: 1)
+                    return
+                }
+            }
+
             // Type-through: notify ghost engine when user types a single character
             if let typed = event.characters, typed.count == 1,
                flags.intersection([.command, .control, .option]).isEmpty,
                ghostText != nil {
                 _ = onTypeThroughCandidate?(typed)
             }
+
+            // Essential code editing ergonomics when editable
+            if isEditable {
+                let noCmdCtrlOpt = flags.intersection([.command, .control, .option]).isEmpty
+                // Return -> Auto-indent preserving leading whitespace (+ indent after `{` / `:`)
+                if noCmdCtrlOpt && !flags.contains(.shift), (event.keyCode == 36 || event.keyCode == 76) {
+                    if performAutoIndentReturn() {
+                        return
+                    }
+                }
+                // Backspace inside empty auto-close pair (`()`, `[]`, `{}`, `""`, `''`, `` `` ``)
+                if noCmdCtrlOpt && !flags.contains(.shift), event.keyCode == 51 {
+                    if performSmartPairBackspace() {
+                        return
+                    }
+                }
+                // Smart auto-close pairs & skip-over closing delimiter
+                if noCmdCtrlOpt, let typed = event.characters, typed.count == 1 {
+                    if performSmartPairOrSkipOver(typed: typed) {
+                        return
+                    }
+                }
+            }
+
+            // Fallback in case ⌃G was delivered via keyDown instead of performKeyEquivalent
+            if flags == .control, lowerChars == "g" {
+                onGoToLineRequested?()
+                return
+            }
         }
 
         super.keyDown(with: event)
+    }
+
+    // MARK: - Undo-Safe Ergonomic Edit Operations
+
+    private func applyUndoableEdit(
+        replacement: String,
+        in range: NSRange,
+        nextSelectedRange: NSRange
+    ) -> Bool {
+        guard let storage = textStorage else { return false }
+        let safeLoc = min(max(0, range.location), storage.length)
+        let safeLen = min(max(0, range.length), max(0, storage.length - safeLoc))
+        let safeRange = NSRange(location: safeLoc, length: safeLen)
+        guard shouldChangeText(in: safeRange, replacementString: replacement) else { return false }
+        storage.beginEditing()
+        storage.replaceCharacters(in: safeRange, with: replacement)
+        storage.endEditing()
+        didChangeText()
+        let updatedLen = storage.length
+        let selLoc = min(max(0, nextSelectedRange.location), updatedLen)
+        let selLen = min(max(0, nextSelectedRange.length), max(0, updatedLen - selLoc))
+        setSelectedRange(NSRange(location: selLoc, length: selLen))
+        scrollRangeToVisible(NSRange(location: selLoc, length: selLen))
+        return true
+    }
+
+    private func performAutoIndentReturn() -> Bool {
+        let ns = (textStorage?.string as NSString?) ?? (string as NSString)
+        let sel = selectedRange()
+        let plan = OrbitCodeEditorEditingLogic.autoIndentInsertion(in: ns, at: sel.location)
+        let nextCaret = sel.location + plan.cursorAdvance
+        return applyUndoableEdit(
+            replacement: plan.insertText,
+            in: sel,
+            nextSelectedRange: NSRange(location: nextCaret, length: 0)
+        )
+    }
+
+    private func performSmartPairBackspace() -> Bool {
+        let sel = selectedRange()
+        guard sel.length == 0 else { return false }
+        let ns = (textStorage?.string as NSString?) ?? (string as NSString)
+        guard OrbitCodeEditorEditingLogic.isEmptyAutoClosePair(in: ns, at: sel.location) else {
+            return false
+        }
+        return applyUndoableEdit(
+            replacement: "",
+            in: NSRange(location: sel.location - 1, length: 2),
+            nextSelectedRange: NSRange(location: sel.location - 1, length: 0)
+        )
+    }
+
+    private func performSmartPairOrSkipOver(typed: String) -> Bool {
+        let sel = selectedRange()
+        let ns = (textStorage?.string as NSString?) ?? (string as NSString)
+
+        // Skip-over when typing a closing delimiter that already sits immediately after the caret.
+        if sel.length == 0 && OrbitCodeEditorEditingLogic.shouldSkipClosingDelimiter(typed, in: ns, at: sel.location) {
+            let nextLoc = min(sel.location + (typed as NSString).length, ns.length)
+            setSelectedRange(NSRange(location: nextLoc, length: 0))
+            return true
+        }
+
+        guard let closing = OrbitCodeEditorEditingLogic.closingPair(for: typed),
+              OrbitCodeEditorEditingLogic.shouldAutoClose(opening: typed, in: ns, selectedRange: sel) else {
+            return false
+        }
+
+        if sel.length > 0 {
+            let selectedText = ns.substring(with: sel)
+            let wrapped = "\(typed)\(selectedText)\(closing)"
+            let nextSel = NSRange(location: sel.location + (typed as NSString).length, length: sel.length)
+            return applyUndoableEdit(replacement: wrapped, in: sel, nextSelectedRange: nextSel)
+        } else {
+            let pair = "\(typed)\(closing)"
+            let nextCaret = sel.location + (typed as NSString).length
+            return applyUndoableEdit(
+                replacement: pair,
+                in: sel,
+                nextSelectedRange: NSRange(location: nextCaret, length: 0)
+            )
+        }
+    }
+
+    private func performToggleLineComment() {
+        let current = string
+        let sel = selectedRange()
+        guard let result = OrbitCodeEditorEditingLogic.toggleLineComment(
+            in: current,
+            selectedRange: sel,
+            language: languageIdentifier,
+            path: filePath
+        ) else {
+            return
+        }
+        let fullRange = NSRange(location: 0, length: (current as NSString).length)
+        breakUndoCoalescing()
+        _ = applyUndoableEdit(replacement: result.text, in: fullRange, nextSelectedRange: result.selectedRange)
+        breakUndoCoalescing()
+    }
+
+    private func performMoveLines(direction: Int) {
+        let current = string
+        let sel = selectedRange()
+        guard let result = OrbitCodeEditorEditingLogic.moveLines(
+            in: current,
+            selectedRange: sel,
+            direction: direction
+        ) else {
+            return
+        }
+        let fullRange = NSRange(location: 0, length: (current as NSString).length)
+        breakUndoCoalescing()
+        _ = applyUndoableEdit(replacement: result.text, in: fullRange, nextSelectedRange: result.selectedRange)
+        breakUndoCoalescing()
     }
 }
 
@@ -1471,9 +2720,13 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
     let externalDocumentVersion: Int
     let cursorState: OrbitCodeEditorCursorState
     let cursorRequest: OrbitCodeEditorCursorRequest?
+    let findBarRequestNonce: UInt64
     let palette: OrbitPalette
     let density: OrbitPlatformDensity
     let isWritable: Bool
+    let wordWrap: Bool
+    let languageIdentifier: String
+    let filePath: String
     let focusLineRange: ClosedRange<Int>?
     let diagnostics: [OrbitEditorDiagnostic]
     let gitMarkersByLine: [Int: OrbitGutterGitMarker]
@@ -1485,6 +2738,9 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
     let onSave: () -> Void
     let onToggleEdit: () -> Void
     let onInlineAiEdit: () -> Void
+    let onLspQuickFix: (Int, Int) -> Void
+    let onGoToLine: () -> Void
+    let onSymbolOutline: () -> Void
     let onAcceptFimAll: () -> Bool
     let onAcceptFimWord: () -> Bool
     let onDismissFimOrPopover: () -> Bool
@@ -1505,7 +2761,7 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = true
+        scrollView.hasHorizontalScroller = !wordWrap
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
@@ -1514,15 +2770,20 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
         let textView = OrbitCodeEditorTextView()
         let coordinator = context.coordinator
         textView.delegate = coordinator
-        textView.isHorizontallyResizable = true
+        textView.isHorizontallyResizable = !wordWrap
         textView.isVerticallyResizable = true
         textView.minSize = NSSize(width: 0, height: 0)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.languageIdentifier = languageIdentifier
+        textView.filePath = filePath
 
         // Wire callbacks ONCE through weak coordinator so updateNSView allocates zero closures.
         textView.onSaveRequested = { [weak coordinator] in coordinator?.parent.onSave() }
         textView.onToggleEditRequested = { [weak coordinator] in coordinator?.parent.onToggleEdit() }
         textView.onInlineAiEditRequested = { [weak coordinator] in coordinator?.parent.onInlineAiEdit() }
+        textView.onQuickFixRequested = { [weak coordinator] line, col in coordinator?.parent.onLspQuickFix(line, col) }
+        textView.onGoToLineRequested = { [weak coordinator] in coordinator?.parent.onGoToLine() }
+        textView.onSymbolOutlineRequested = { [weak coordinator] in coordinator?.parent.onSymbolOutline() }
         textView.onAcceptFimAll = { [weak coordinator] in coordinator?.parent.onAcceptFimAll() ?? false }
         textView.onAcceptFimWord = { [weak coordinator] in coordinator?.parent.onAcceptFimWord() ?? false }
         textView.onDismissFimOrPopover = { [weak coordinator] in coordinator?.parent.onDismissFimOrPopover() ?? false }
@@ -1553,7 +2814,15 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
         coordinator.gutterView = gutter
         coordinator.observeScrollBounds(of: scrollView)
 
-        coordinator.applyStyleIfNeeded(to: textView, scrollView: scrollView, gutter: gutter, palette: palette, density: density, isWritable: isWritable)
+        coordinator.applyStyleIfNeeded(
+            to: textView,
+            scrollView: scrollView,
+            gutter: gutter,
+            palette: palette,
+            density: density,
+            isWritable: isWritable,
+            wordWrap: wordWrap
+        )
         coordinator.isApplyingUpdate = true
         textView.string = documentBox.text
         coordinator.lastAppliedDocumentVersion = externalDocumentVersion
@@ -1563,7 +2832,8 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
             lines: highlightedLines,
             diagnostics: diagnostics,
             palette: palette,
-            density: density
+            density: density,
+            resetFullDocumentBase: true
         )
         coordinator.lastAppliedHighlightRevision = highlightRevision
         return scrollView
@@ -1575,14 +2845,34 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
         guard let textView = scrollView.documentView as? OrbitCodeEditorTextView,
               let gutter = coordinator.gutterView else { return }
 
+        if textView.languageIdentifier != languageIdentifier {
+            textView.languageIdentifier = languageIdentifier
+        }
+        if textView.filePath != filePath {
+            textView.filePath = filePath
+        }
+
         let styleChanged = coordinator.applyStyleIfNeeded(
             to: textView,
             scrollView: scrollView,
             gutter: gutter,
             palette: palette,
             density: density,
-            isWritable: isWritable
+            isWritable: isWritable,
+            wordWrap: wordWrap
         )
+
+        if coordinator.lastFindBarRequestNonce != findBarRequestNonce {
+            coordinator.lastFindBarRequestNonce = findBarRequestNonce
+            if findBarRequestNonce > 0 {
+                DispatchQueue.main.async {
+                    textView.window?.makeFirstResponder(textView)
+                    let menuItem = NSMenuItem()
+                    menuItem.tag = Int(NSTextFinder.Action.showFindInterface.rawValue)
+                    textView.performFindPanelAction(menuItem)
+                }
+            }
+        }
 
         if textView.focusLineRange != focusLineRange {
             textView.focusLineRange = focusLineRange
@@ -1674,7 +2964,8 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                 lines: highlightedLines,
                 diagnostics: diagnostics,
                 palette: palette,
-                density: density
+                density: density,
+                resetFullDocumentBase: documentReplaced || styleChanged
             )
         }
     }
@@ -1694,12 +2985,18 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
         var lastAppliedDocumentVersion: Int = -1
         var lastAppliedCursorNonce: UInt64 = 0
         var lastAppliedHighlightRevision: UInt64 = 0
+        var lastFindBarRequestNonce: UInt64 = 0
         var lastDiagnosticsSignature: [OrbitEditorDiagnostic] = []
 
-        private var lastIsDark: Bool? = nil
+        private var lastPalette: OrbitPalette? = nil
         private var lastFontSize: CGFloat = 0
         private var lastCodeFontFamily: String? = nil
         private var lastIsWritable: Bool? = nil
+        private var lastWordWrap: Bool? = nil
+        private var lastTrackedTextLength: Int = 0
+        private var pendingIncrementalEdit: (range: NSRange, replacement: String)? = nil
+        private var lastHighlightedWindow: ClosedRange<Int>? = nil
+        private var scrollHighlightTask: Task<Void, Never>? = nil
         nonisolated(unsafe) private var scrollBoundsObserver: NSObjectProtocol?
 
         init(parent: OrbitCodeEditorTextViewBridge) {
@@ -1720,15 +3017,51 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.gutterView?.needsDisplay = true
+                    self?.handleScrollBoundsDidChange()
                 }
             }
         }
 
         func stopObservingScrollBounds() {
+            scrollHighlightTask?.cancel()
+            scrollHighlightTask = nil
             if let observer = scrollBoundsObserver {
                 NotificationCenter.default.removeObserver(observer)
                 scrollBoundsObserver = nil
+            }
+        }
+
+        private func handleScrollBoundsDidChange() {
+            gutterView?.needsDisplay = true
+            guard let tv = textView,
+                  tv.lineStartOffsets.count > OrbitCodeEditorLogic.largeFileLineThreshold,
+                  !tv.hasMarkedText() else {
+                return
+            }
+            let visible = currentVisibleLineRange(for: tv)
+            if let existing = lastHighlightedWindow {
+                let margin = 40
+                let coveredTop = existing.lowerBound == 1 || visible.lowerBound >= existing.lowerBound + margin
+                let coveredBottom = existing.upperBound >= tv.lineStartOffsets.count || visible.upperBound <= existing.upperBound - margin
+                if coveredTop && coveredBottom {
+                    return
+                }
+            }
+            scrollHighlightTask?.cancel()
+            scrollHighlightTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: 45_000_000)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.applySyntaxHighlightingAndDiagnostics(
+                    lines: self.parent.highlightedLines,
+                    diagnostics: self.parent.diagnostics,
+                    palette: self.parent.palette,
+                    density: self.parent.density,
+                    resetFullDocumentBase: false
+                )
             }
         }
 
@@ -1739,24 +3072,25 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
             gutter: OrbitCodeEditorGutterRulerView,
             palette: OrbitPalette,
             density: OrbitPlatformDensity,
-            isWritable: Bool
+            isWritable: Bool,
+            wordWrap: Bool
         ) -> Bool {
             var changed = false
-            let isDark = palette.isDark
             let fontSize = density.codeFontSize
             let fontFamily = density.fontFamilies.codeFontFamily
 
-            if lastIsDark != isDark {
-                lastIsDark = isDark
+            if lastPalette != palette {
+                lastPalette = palette
                 changed = true
-                let bg = isDark ? NSColor.orbitHex("#0B0C10") : NSColor.orbitHex("#FCFCFE")
-                let fg = isDark ? NSColor.orbitHex("#E6E8F0") : NSColor.orbitHex("#14161D")
+                let bg = NSColor(palette.code)
+                let fg = NSColor(palette.fgPrimary)
                 scrollView.backgroundColor = bg
                 textView.backgroundColor = bg
                 textView.textColor = fg
                 textView.insertionPointColor = fg
-                textView.isDarkAppearance = isDark
-                gutter.isDark = isDark
+                textView.palette = palette
+                gutter.palette = palette
+                textView.needsDisplay = true
                 gutter.needsDisplay = true
             }
             if abs(lastFontSize - fontSize) > 0.01 || lastCodeFontFamily != fontFamily {
@@ -1772,13 +3106,64 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                 lastIsWritable = isWritable
                 textView.isEditable = isWritable
             }
+            if lastWordWrap != wordWrap {
+                lastWordWrap = wordWrap
+                scrollView.hasHorizontalScroller = !wordWrap
+                textView.isHorizontallyResizable = !wordWrap
+                textView.autoresizingMask = wordWrap ? [.width] : []
+                if let tc = textView.textContainer {
+                    tc.widthTracksTextView = wordWrap
+                    if wordWrap {
+                        let width = max(120, scrollView.contentSize.width)
+                        textView.frame.size.width = width
+                        tc.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+                    } else {
+                        tc.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+                    }
+                    textView.layoutManager?.ensureLayout(for: tc)
+                }
+                textView.needsDisplay = true
+                gutter.needsDisplay = true
+            }
             return changed
         }
 
         func rebuildLineOffsets(for ns: NSString) {
             let starts = OrbitCodeEditorLogic.computeLineStartOffsets(in: ns)
+            lastTrackedTextLength = ns.length
+            parent.documentBox.lineStartOffsets = starts
             textView?.lineStartOffsets = starts
             gutterView?.lineStartOffsets = starts
+            gutterView?.updateRuleThicknessIfNeeded()
+            gutterView?.needsDisplay = true
+        }
+
+        private func updateLineOffsetsIncrementally(for ns: NSString) {
+            guard let tv = textView,
+                  let edit = pendingIncrementalEdit,
+                  !tv.lineStartOffsets.isEmpty,
+                  edit.range.location + edit.range.length <= lastTrackedTextLength else {
+                pendingIncrementalEdit = nil
+                rebuildLineOffsets(for: ns)
+                return
+            }
+            pendingIncrementalEdit = nil
+            let rep = edit.replacement as NSString
+            let expectedLen = lastTrackedTextLength - edit.range.length + rep.length
+            guard expectedLen == ns.length else {
+                rebuildLineOffsets(for: ns)
+                return
+            }
+            let updated = OrbitCodeEditorLogic.updateLineStartOffsets(
+                tv.lineStartOffsets,
+                editedRange: edit.range,
+                replacement: rep,
+                newTextLength: ns.length
+            )
+            lastTrackedTextLength = ns.length
+            parent.documentBox.lineStartOffsets = updated
+            tv.lineStartOffsets = updated
+            gutterView?.lineStartOffsets = updated
             gutterView?.updateRuleThicknessIfNeeded()
             gutterView?.needsDisplay = true
         }
@@ -1818,17 +3203,48 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
         func jumpToLine(_ line: Int) {
             guard let tv = textView else { return }
             let ns = (tv.textStorage?.string as NSString?) ?? (tv.string as NSString)
-            let offset = OrbitCodeEditorLogic.utf16Offset(in: ns, line: line, column: 1)
+            let offset = OrbitCodeEditorLogic.utf16Offset(
+                line: line,
+                column: 1,
+                lineStarts: tv.lineStartOffsets,
+                textLength: ns.length
+            )
             tv.setSelectedRange(NSRange(location: offset, length: 0))
             tv.scrollRangeToVisible(NSRange(location: offset, length: 0))
             updateCursorState(text: ns, range: NSRange(location: offset, length: 0))
+        }
+
+        private func currentVisibleLineRange(for tv: OrbitCodeEditorTextView) -> ClosedRange<Int> {
+            let starts = tv.lineStartOffsets
+            let totalLines = max(1, starts.count)
+            guard let lm = tv.layoutManager, let tc = tv.textContainer else {
+                return 1...totalLines
+            }
+            let visibleRect = tv.visibleRect
+            let insetY = tv.textContainerInset.height
+            let rect = NSRect(
+                x: 0,
+                y: max(0, visibleRect.origin.y - insetY),
+                width: max(1, tc.containerSize.width),
+                height: max(120, visibleRect.height + insetY * 2)
+            )
+            let glyphRange = lm.glyphRange(forBoundingRect: rect, in: tc)
+            guard glyphRange.length > 0 else {
+                return 1...min(totalLines, 80)
+            }
+            let charRange = lm.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+            let startLine = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: charRange.location, lineStarts: starts)
+            let endOffset = max(charRange.location, charRange.location + charRange.length - 1)
+            let endLine = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: endOffset, lineStarts: starts)
+            return min(startLine, endLine)...max(startLine, endLine)
         }
 
         func applySyntaxHighlightingAndDiagnostics(
             lines: [FfiHighlightedLine],
             diagnostics: [OrbitEditorDiagnostic],
             palette: OrbitPalette,
-            density: OrbitPlatformDensity
+            density: OrbitPlatformDensity,
+            resetFullDocumentBase: Bool = false
         ) {
             guard let tv = textView, !tv.hasMarkedText(), let storage = tv.textStorage else { return }
             let totalLen = storage.length
@@ -1838,17 +3254,66 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
             let boldFont = density.nsCodeFont(size: density.codeFontSize, weight: .semibold, italic: false)
             let italicFont = density.nsCodeFont(size: density.codeFontSize, weight: .regular, italic: true)
             let boldItalicFont = density.nsCodeFont(size: density.codeFontSize, weight: .semibold, italic: true)
-            let defaultFg = palette.isDark ? NSColor.orbitHex("#E6E8F0") : NSColor.orbitHex("#14161D")
+            let defaultFg = NSColor(palette.fgPrimary)
+            let errorUnderlineColor = NSColor(palette.danger)
+            let warningUnderlineColor = NSColor(palette.warning)
             let starts = tv.lineStartOffsets
+            let totalLines = max(1, starts.count)
+            let isLargeFile = totalLines > OrbitCodeEditorLogic.largeFileLineThreshold
+
+            let window: ClosedRange<Int>
+            if isLargeFile {
+                let visible = currentVisibleLineRange(for: tv)
+                window = OrbitCodeEditorLogic.highlightLineWindow(
+                    visibleLines: visible,
+                    totalLineCount: totalLines,
+                    overscan: OrbitCodeEditorLogic.highlightViewportOverscanLines
+                )
+            } else {
+                window = 1...totalLines
+            }
+
+            let winStartOff = starts[min(max(0, window.lowerBound - 1), starts.count - 1)]
+            let winEndOff: Int = (window.upperBound < starts.count)
+                ? starts[window.upperBound]
+                : totalLen
+            let clampedWinStart = min(max(0, winStartOff), totalLen)
+            let clampedWinLen = max(0, min(winEndOff, totalLen) - clampedWinStart)
+            let windowRange = NSRange(location: clampedWinStart, length: clampedWinLen)
 
             storage.beginEditing()
-            let fullRange = NSRange(location: 0, length: totalLen)
-            storage.setAttributes([.font: baseFont, .foregroundColor: defaultFg], range: fullRange)
+            if !isLargeFile || resetFullDocumentBase {
+                let fullRange = NSRange(location: 0, length: totalLen)
+                storage.setAttributes([.font: baseFont, .foregroundColor: defaultFg], range: fullRange)
+            } else if windowRange.length > 0 {
+                storage.setAttributes([.font: baseFont, .foregroundColor: defaultFg], range: windowRange)
+            }
 
             if !lines.isEmpty {
-                for hLine in lines {
-                    let lineIdx = Int(hLine.lineNumber) - 1
-                    guard lineIdx >= 0, lineIdx < starts.count else { continue }
+                // Binary search the first highlighted line at or after `window.lowerBound` when lines are sorted.
+                var startIdx = 0
+                if isLargeFile && lines.count > 64 {
+                    var lo = 0
+                    var hi = lines.count - 1
+                    while lo <= hi {
+                        let mid = (lo + hi) >> 1
+                        if Int(lines[mid].lineNumber) < window.lowerBound {
+                            lo = mid + 1
+                        } else {
+                            hi = mid - 1
+                        }
+                    }
+                    startIdx = min(lo, lines.count)
+                }
+
+                for idx in startIdx..<lines.count {
+                    let hLine = lines[idx]
+                    let lineNum = Int(hLine.lineNumber)
+                    if isLargeFile && lineNum > window.upperBound {
+                        break
+                    }
+                    let lineIdx = lineNum - 1
+                    guard lineIdx >= 0, lineIdx < starts.count, window.contains(lineNum) else { continue }
                     var cursor = starts[lineIdx]
                     let lineLimit: Int = (lineIdx + 1 < starts.count)
                         ? max(cursor, starts[lineIdx + 1] - 1)
@@ -1881,12 +3346,25 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                 }
             }
 
-            // Apply LSP diagnostic wavy/dotted underlines
+            // Apply LSP diagnostic wavy/dotted underlines intersecting the attributed window
             if !diagnostics.isEmpty {
                 let ns = storage.string as NSString
                 for diag in diagnostics {
-                    let startOff = OrbitCodeEditorLogic.utf16Offset(in: ns, line: diag.line, column: diag.col)
-                    var endOff = OrbitCodeEditorLogic.utf16Offset(in: ns, line: diag.endLine, column: diag.endCol)
+                    if isLargeFile && (diag.endLine < window.lowerBound || diag.line > window.upperBound) {
+                        continue
+                    }
+                    let startOff = OrbitCodeEditorLogic.utf16Offset(
+                        line: diag.line,
+                        column: diag.col,
+                        lineStarts: starts,
+                        textLength: totalLen
+                    )
+                    var endOff = OrbitCodeEditorLogic.utf16Offset(
+                        line: diag.endLine,
+                        column: diag.endCol,
+                        lineStarts: starts,
+                        textLength: totalLen
+                    )
                     if endOff <= startOff {
                         let ident = OrbitCodeEditorLogic.identifierRange(in: ns, around: startOff)
                         endOff = ident.length > 0 ? (ident.location + ident.length) : min(totalLen, startOff + 1)
@@ -1894,9 +3372,7 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                     let lo = min(max(0, startOff), totalLen)
                     let len = max(0, min(endOff - lo, totalLen - lo))
                     guard len > 0 else { continue }
-                    let underlineColor: NSColor = diag.isError
-                        ? (palette.isDark ? NSColor.orbitHex("#F87171") : NSColor.orbitHex("#DC2626"))
-                        : (palette.isDark ? NSColor.orbitHex("#FBBF24") : NSColor.orbitHex("#D97706"))
+                    let underlineColor = diag.isError ? errorUnderlineColor : warningUnderlineColor
                     storage.addAttributes(
                         [
                             .underlineStyle: NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue,
@@ -1908,11 +3384,26 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
             }
 
             storage.endEditing()
+            lastHighlightedWindow = window
             tv.typingAttributes = [.font: baseFont, .foregroundColor: defaultFg]
+        }
+
+        func textView(
+            _ textView: NSTextView,
+            shouldChangeTextIn affectedCharRange: NSRange,
+            replacementString: String?
+        ) -> Bool {
+            if !isApplyingUpdate, let replacementString {
+                pendingIncrementalEdit = (range: affectedCharRange, replacement: replacementString)
+            } else {
+                pendingIncrementalEdit = nil
+            }
+            return true
         }
 
         func handleUnmarkText() {
             guard !isApplyingUpdate, let tv = textView, !tv.hasMarkedText() else { return }
+            pendingIncrementalEdit = nil
             let current = tv.string
             if parent.documentBox.text != current {
                 parent.documentBox.text = current
@@ -1926,7 +3417,7 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
             guard !isApplyingUpdate, let tv = textView, !tv.hasMarkedText() else { return }
             let current = tv.string
             parent.documentBox.text = current
-            rebuildLineOffsets(for: current as NSString)
+            updateLineOffsetsIncrementally(for: current as NSString)
             parent.onTextEdited()
             updateCursorState(text: current as NSString, range: tv.selectedRange())
         }
@@ -1939,7 +3430,12 @@ private struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
 
         func updateCursorState(text: NSString, range: NSRange) {
             let clamped = min(max(0, range.location), text.length)
-            let loc = OrbitCodeEditorLogic.lineAndColumn(in: text, utf16Offset: clamped)
+            let starts = textView?.lineStartOffsets ?? parent.documentBox.lineStartOffsets
+            let loc = OrbitCodeEditorLogic.lineAndColumn(
+                utf16Offset: clamped,
+                lineStarts: starts,
+                textLength: text.length
+            )
             parent.cursorState.utf16Offset = clamped
             parent.cursorState.selectionLength = range.length
             if parent.cursorState.line != loc.line { parent.cursorState.line = loc.line }
@@ -2078,25 +3574,181 @@ private struct OrbitEditorAVPlayerView: NSViewRepresentable {
     }
 }
 
-// MARK: - Isolated 120Hz Status Bar Leaf View
+// MARK: - Isolated 120Hz Status Bar Leaf View & LSP Server Status Popover
+
+private struct OrbitMacLspServersPopoverView: View {
+    let servers: [OrbitLspServerStatusItem]
+    let isLoading: Bool
+    let restartingServerIds: Set<String>
+    let palette: OrbitPalette
+    let onRefresh: () -> Void
+    let onRestart: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "stethoscope")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Text(OrbitL10n.tr("LSP Language Servers"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Spacer()
+                Button(action: onRefresh) {
+                    if isLoading {
+                        ProgressView().controlSize(.mini).scaleEffect(0.75)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(isLoading)
+                .help(OrbitL10n.tr("Refresh LSP Servers"))
+            }
+
+            if servers.isEmpty {
+                Text(isLoading ? OrbitL10n.tr("Checking language servers…") : OrbitL10n.tr("No language servers configured for this workspace"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(servers) { server in
+                            let isRestarting = restartingServerIds.contains(server.id)
+                            HStack(alignment: .top, spacing: 8) {
+                                Circle()
+                                    .fill(statusDotColor(for: server))
+                                    .frame(width: 7, height: 7)
+                                    .padding(.top, 4)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(server.name)
+                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(palette.fgPrimary)
+                                            .lineLimit(1)
+                                        Text(server.stateDisplayLabel)
+                                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(statusDotColor(for: server))
+                                    }
+                                    if !server.languageIds.isEmpty {
+                                        Text(server.languageIds.joined(separator: ", "))
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(palette.fgMuted)
+                                            .lineLimit(1)
+                                    }
+                                    if server.diagnosticsCount > 0 {
+                                        Text(OrbitL10n.fmt("%d diagnostic(s)", server.diagnosticsCount))
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(palette.fgFaint)
+                                    }
+                                    if let err = server.error, !err.isEmpty {
+                                        Text(err)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(palette.danger)
+                                            .lineLimit(2)
+                                    }
+                                }
+
+                                Spacer(minLength: 4)
+
+                                Button {
+                                    onRestart(server.id)
+                                } label: {
+                                    if isRestarting {
+                                        ProgressView().controlSize(.mini).scaleEffect(0.75)
+                                    } else {
+                                        Text(OrbitL10n.tr("Restart"))
+                                            .font(.system(size: 10.5, weight: .medium))
+                                    }
+                                }
+                                .controlSize(.small)
+                                .disabled(isRestarting || server.state.lowercased() == "unavailable")
+                            }
+                            .padding(8)
+                            .background(palette.subtleFill.opacity(0.6), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+        }
+        .padding(12)
+        .frame(width: 330)
+    }
+
+    private func statusDotColor(for server: OrbitLspServerStatusItem) -> Color {
+        if server.isReady { return palette.added }
+        if server.isStarting { return palette.warning }
+        if server.isError { return palette.danger }
+        return palette.fgFaint
+    }
+}
 
 private struct OrbitMacCodeEditorStatusBar: View {
     @Bindable var cursorState: OrbitCodeEditorCursorState
     let lineEnding: OrbitLineEnding
     let fileSizeBytes: UInt64
+    let isWordWrapEnabled: Bool
     let errorCount: Int
     let warningCount: Int
+    let lspServers: [OrbitLspServerStatusItem]
+    @Binding var isLspServersPopoverPresented: Bool
+    let isLoadingLspServers: Bool
+    let restartingServerIds: Set<String>
     let fimMode: OrbitFimTriggerMode
-    let lastFimTelemetry: OrbitFimTelemetry?
+    let lastFimLatencyMs: Int?
+    let lastFimSource: String?
     let path: String
     let palette: OrbitPalette
     let onToggleDiagnostics: () -> Void
+    let onToggleWordWrap: () -> Void
+    let onOpenGoToLine: () -> Void
+    let onRefreshLspServers: () -> Void
+    let onRestartLspServer: (String) -> Void
+    let onOpenFimSettings: () -> Void
+
+    private var aggregateLspDotColor: Color {
+        if lspServers.contains(where: \.isError) { return palette.danger }
+        if lspServers.contains(where: \.isReady) { return palette.added }
+        if lspServers.contains(where: \.isStarting) { return palette.warning }
+        return palette.fgFaint
+    }
+
+    private var aggregateLspLabel: String {
+        let ready = lspServers.filter(\.isReady)
+        if let first = ready.first {
+            return ready.count == 1 ? first.name : "LSP \(ready.count)"
+        }
+        if let err = lspServers.first(where: \.isError) {
+            return "\(err.name) !"
+        }
+        return "LSP"
+    }
+
+    private var fimHelpText: String {
+        var parts = ["FIM: \(fimMode.label)"]
+        if let ms = lastFimLatencyMs {
+            parts.append("\(ms) ms")
+        }
+        if let src = lastFimSource, !src.isEmpty {
+            parts.append(src)
+        }
+        return parts.joined(separator: " · ")
+    }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Text("Ln \(cursorState.line), Col \(cursorState.column)")
-                .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
-                .foregroundStyle(palette.fgMuted)
+        HStack(spacing: 9) {
+            Button(action: onOpenGoToLine) {
+                Text("Ln \(cursorState.line), Col \(cursorState.column)")
+                    .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(palette.fgMuted)
+            }
+            .buttonStyle(.plain)
+            .help(OrbitL10n.tr("Go to Line (⌃G)"))
 
             if cursorState.selectedCharCount > 0 {
                 Text("(\(cursorState.selectedCharCount) sel)")
@@ -2122,6 +3774,44 @@ private struct OrbitMacCodeEditorStatusBar: View {
                 .help(OrbitL10n.tr("Toggle LSP Diagnostics Drawer"))
             }
 
+            // Clickable LSP Server Status Pill & Popover
+            Button {
+                isLspServersPopoverPresented.toggle()
+                if isLspServersPopoverPresented {
+                    onRefreshLspServers()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(aggregateLspDotColor)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(aggregateLspLabel)
+                        .lineLimit(1)
+                }
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(palette.fgMuted)
+            }
+            .buttonStyle(.plain)
+            .help(OrbitL10n.tr("LSP Server Status & Restart"))
+            .popover(isPresented: $isLspServersPopoverPresented, arrowEdge: .top) {
+                OrbitMacLspServersPopoverView(
+                    servers: lspServers,
+                    isLoading: isLoadingLspServers,
+                    restartingServerIds: restartingServerIds,
+                    palette: palette,
+                    onRefresh: onRefreshLspServers,
+                    onRestart: onRestartLspServer
+                )
+            }
+
+            Button(action: onToggleWordWrap) {
+                Text(isWordWrapEnabled ? OrbitL10n.tr("Wrap") : OrbitL10n.tr("No Wrap"))
+                    .font(.system(size: 10, weight: isWordWrapEnabled ? .semibold : .regular, design: .monospaced))
+                    .foregroundStyle(isWordWrapEnabled ? palette.fgSecondary : palette.fgFaint)
+            }
+            .buttonStyle(.plain)
+            .help(OrbitL10n.tr("Toggle Soft Word Wrap"))
+
             Text(lineEnding.rawValue)
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(palette.fgFaint)
@@ -2132,19 +3822,23 @@ private struct OrbitMacCodeEditorStatusBar: View {
                     .foregroundStyle(palette.fgFaint)
             }
 
-            if fimMode != .off {
-                HStack(spacing: 3) {
-                    Circle()
-                        .fill(palette.added)
-                        .frame(width: 5, height: 5)
-                    if let ms = lastFimTelemetry?.latencyMs {
-                        Text("FIM \(ms)ms")
-                    } else {
-                        Text("FIM \(fimMode.label)")
+            if fimMode != .off || lastFimLatencyMs != nil {
+                Button(action: onOpenFimSettings) {
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(fimMode != .off ? palette.added : palette.fgFaint)
+                            .frame(width: 5, height: 5)
+                        if let ms = lastFimLatencyMs {
+                            Text("FIM \(ms)ms")
+                        } else {
+                            Text("FIM \(fimMode.label)")
+                        }
                     }
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(palette.fgMuted)
                 }
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(palette.fgFaint)
+                .buttonStyle(.plain)
+                .help(fimHelpText)
             }
 
             Spacer(minLength: 4)
@@ -2356,7 +4050,8 @@ private struct OrbitMacAnsiLogViewerView: View {
 
 private struct OrbitMacFimSettingsPopoverView: View {
     @Binding var settings: OrbitFimSettingsModel
-    let lastTelemetry: OrbitFimTelemetry?
+    let lastLatencyMs: Int?
+    let lastSource: String?
     let isSaving: Bool
     let palette: OrbitPalette
     let onSave: (OrbitFimSettingsModel) -> Void
@@ -2365,15 +4060,23 @@ private struct OrbitMacFimSettingsPopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 6) {
                 Image(systemName: "wand.and.stars")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.accentSky)
+                    .foregroundStyle(palette.fgPrimary)
                 Text(OrbitL10n.tr("FIM Inline Autocomplete"))
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(palette.fgPrimary)
                 Spacer()
-                if let ms = lastTelemetry?.latencyMs {
+                if let source = lastSource, !source.isEmpty {
+                    Text(source)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(palette.fgMuted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(palette.subtleFill, in: Capsule())
+                }
+                if let ms = lastLatencyMs {
                     Text("\(ms)ms")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(palette.fgMuted)
@@ -2561,6 +4264,32 @@ private struct OrbitInlineEditDiffRow: Identifiable, Equatable {
     }
 }
 
+// MARK: - Responsive Header Measurement & Markdown View Mode
+
+private struct OrbitEditorHeaderWidthPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 560
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
+private enum OrbitMarkdownViewMode: String, CaseIterable, Equatable {
+    case preview
+    case split
+    case source
+    case edit
+
+    var label: String {
+        switch self {
+        case .preview: return OrbitL10n.tr("Preview")
+        case .split: return OrbitL10n.tr("Split")
+        case .source: return OrbitL10n.tr("Source")
+        case .edit: return OrbitL10n.tr("Edit")
+        }
+    }
+}
+
 // MARK: - Main Rich Multi-Modality File Viewer & Interactive Code Editor View
 
 public struct OrbitMacCodeEditorView: View {
@@ -2586,16 +4315,33 @@ public struct OrbitMacCodeEditorView: View {
     @State private var isDirty: Bool = false
     @State private var isSaving: Bool = false
     @State private var isEditingMode: Bool = true
+    @State private var markdownViewMode: OrbitMarkdownViewMode = .preview
     @State private var conflictBanner: String?
     @State private var cursorRequest: OrbitCodeEditorCursorRequest?
+    @State private var findBarRequestNonce: UInt64 = 0
     @State private var activeFocusRange: ClosedRange<Int>? = nil
     @State private var lastHandledFocusSignature: String = ""
+    @State private var headerWidth: CGFloat = 560
 
-    // Syntax highlighting & Markdown preview cache
+    // Syntax highlighting & Markdown preview cache + Markdown Find bar
     @State private var highlightedLines: [FfiHighlightedLine] = []
     @State private var highlightRevision: UInt64 = 0
     @State private var markdownBlocks: [FfiRichBlock] = []
     @State private var markdownRouter = OrbitMacStageActionRouter()
+    @State private var isMarkdownFindBarOpen: Bool = false
+    @State private var markdownFindQuery: String = ""
+    @FocusState private var markdownFindFieldFocused: Bool
+
+    // Go-to-Line (`⌃G`) & Document Symbol Outline (`⌘⇧O`)
+    @State private var isGoToLineOpen: Bool = false
+    @State private var goToLineDraft: String = ""
+    @FocusState private var goToLineFieldFocused: Bool
+    @State private var isSymbolOutlineOpen: Bool = false
+    @State private var symbolOutlineQuery: String = ""
+    @State private var symbolOutlineItems: [OrbitDocumentSymbolItem] = []
+    @State private var symbolOutlineIsFromLsp: Bool = false
+    @State private var isLoadingSymbols: Bool = false
+    @FocusState private var symbolOutlineFieldFocused: Bool
 
     // Multi-modality asset state (Image / PDF / AVKit / ANSI Log)
     @State private var resolvedMediaURL: URL? = nil
@@ -2614,7 +4360,7 @@ public struct OrbitMacCodeEditorView: View {
     @State private var isAnsiTailFollow: Bool = false
     @State private var ansiTailTask: Task<Void, Never>? = nil
 
-    // 7-Endpoint LSP state
+    // Full Interactive LSP state (Diagnostics, Hover, Def, Refs, Completions, Rename, Format, Code Actions, Servers)
     @State private var diagnostics: [OrbitEditorDiagnostic] = []
     @State private var isDiagnosticsDrawerOpen: Bool = false
     @State private var diagnosticsSeverityFilter: String = "all"
@@ -2625,6 +4371,13 @@ public struct OrbitMacCodeEditorView: View {
     @State private var isReferencesOverlayOpen: Bool = false
     @State private var lspCompletions: [OrbitLspCompletionResult] = []
     @State private var isCompletionsOverlayOpen: Bool = false
+    @State private var lspCodeActions: [OrbitLspCodeActionItem] = []
+    @State private var isCodeActionsOpen: Bool = false
+    @State private var isApplyingCodeAction: Bool = false
+    @State private var lspServers: [OrbitLspServerStatusItem] = []
+    @State private var isLspServersPopoverPresented: Bool = false
+    @State private var isLoadingLspServers: Bool = false
+    @State private var restartingServerIds: Set<String> = []
     @State private var isRenameSheetPresented: Bool = false
     @State private var renameSymbolDraft: String = ""
     @State private var renameTargetLine: UInt32 = 1
@@ -2659,6 +4412,9 @@ public struct OrbitMacCodeEditorView: View {
     @State private var lspActionTask: Task<Void, Never>? = nil
     @State private var inlineAiTask: Task<Void, Never>? = nil
     @State private var focusClearTask: Task<Void, Never>? = nil
+    @State private var symbolOutlineTask: Task<Void, Never>? = nil
+    @State private var lspServersTask: Task<Void, Never>? = nil
+    @State private var markdownPreviewRefreshTask: Task<Void, Never>? = nil
 
     public init(
         store: OrbitMacAppStore,
@@ -2684,6 +4440,10 @@ public struct OrbitMacCodeEditorView: View {
 
     private var isLocalHost: Bool {
         store.fleet.activeHost?.isLocal ?? true
+    }
+
+    private var isActiveFileTab: Bool {
+        store.sidePanel.activeTab?.kind == .fileViewer && store.sidePanel.activeTab?.targetId == path
     }
 
     private var draftKey: String {
@@ -2728,6 +4488,31 @@ public struct OrbitMacCodeEditorView: View {
         OrbitCodeEditorLogic.classifyModality(path: path, file: activeFile)
     }
 
+    private var isCodeCanvasVisible: Bool {
+        switch modality {
+        case .code:
+            return true
+        case .markdown:
+            return markdownViewMode != .preview
+        case .ansiLog:
+            return isEditingMode
+        default:
+            return false
+        }
+    }
+
+    private var isCurrentBufferEditable: Bool {
+        guard activeFile?.writable == true else { return false }
+        switch modality {
+        case .markdown:
+            return markdownViewMode == .edit || markdownViewMode == .split
+        case .code, .ansiLog:
+            return isEditingMode
+        default:
+            return false
+        }
+    }
+
     private var isFileInGitDiff: Bool {
         guard let review = store.activeGitReview else { return false }
         let normalized = path.replacingOccurrences(of: "\\", with: "/")
@@ -2744,6 +4529,14 @@ public struct OrbitMacCodeEditorView: View {
 
     private var warningCount: Int {
         diagnostics.filter(\.isWarning).count
+    }
+
+    private var effectiveFimLatencyMs: Int? {
+        store.workbench.lastFimLatencyMs ?? lastFimTelemetry?.latencyMs
+    }
+
+    private var effectiveFimSource: String? {
+        store.workbench.lastFimSource ?? lastFimTelemetry?.source
     }
 
     public var body: some View {
@@ -2770,6 +4563,15 @@ public struct OrbitMacCodeEditorView: View {
 
                 OrbitLiquidGlassGroup(spacing: 8) {
                     VStack(alignment: .trailing, spacing: 8) {
+                        if isGoToLineOpen {
+                            goToLineFloatingBar(palette: palette)
+                        }
+                        if isSymbolOutlineOpen {
+                            symbolOutlineOverlayCard(palette: palette)
+                        }
+                        if isCodeActionsOpen {
+                            lspCodeActionsOverlayCard(palette: palette)
+                        }
                         if let hover = lspHoverResult {
                             lspHoverOverlayCard(hover: hover, palette: palette)
                         }
@@ -2807,16 +4609,38 @@ public struct OrbitMacCodeEditorView: View {
                     cursorState: cursorState,
                     lineEnding: detectedLineEnding,
                     fileSizeBytes: file?.sizeBytes ?? UInt64(documentBox.text.utf8.count),
+                    isWordWrapEnabled: preferences.editorWordWrap,
                     errorCount: errorCount,
                     warningCount: warningCount,
+                    lspServers: lspServers,
+                    isLspServersPopoverPresented: $isLspServersPopoverPresented,
+                    isLoadingLspServers: isLoadingLspServers,
+                    restartingServerIds: restartingServerIds,
                     fimMode: fimSettings.mode,
-                    lastFimTelemetry: lastFimTelemetry,
+                    lastFimLatencyMs: effectiveFimLatencyMs,
+                    lastFimSource: effectiveFimSource,
                     path: path,
                     palette: palette,
                     onToggleDiagnostics: {
                         OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
                             isDiagnosticsDrawerOpen.toggle()
                         }
+                    },
+                    onToggleWordWrap: {
+                        preferences.editorWordWrap.toggle()
+                    },
+                    onOpenGoToLine: {
+                        openGoToLineBar()
+                    },
+                    onRefreshLspServers: {
+                        refreshLspServers()
+                    },
+                    onRestartLspServer: { serverId in
+                        restartLspServer(serverId: serverId)
+                    },
+                    onOpenFimSettings: {
+                        isFimSettingsPresented = true
+                        loadFimSettingsFromHost()
                     }
                 )
             }
@@ -2840,6 +4664,18 @@ public struct OrbitMacCodeEditorView: View {
         .onChange(of: focusNonce) { _, _ in
             applyPendingFocusTargetIfNeeded()
         }
+        .onChange(of: store.workbench.editorSaveFileNonce) { _, _ in
+            guard isActiveFileTab else { return }
+            saveFile(forceOverwrite: false)
+        }
+        .onChange(of: store.workbench.editorToggleEditNonce) { _, _ in
+            guard isActiveFileTab else { return }
+            toggleEditModeFromShortcut()
+        }
+        .onChange(of: store.workbench.inspectorFindFocusNonce) { _, _ in
+            guard isActiveFileTab else { return }
+            handleInspectorFindShortcut()
+        }
         .onChange(of: store.ui.staleFileKeys.contains(draftKey)) { _, isStale in
             if isStale && !isDirty {
                 silentlyRevalidateIfClean()
@@ -2858,7 +4694,7 @@ public struct OrbitMacCodeEditorView: View {
         }
     }
 
-    // MARK: - Header Toolbar
+    // MARK: - Responsive Header Toolbar & Clickable Path Breadcrumbs
 
     @ViewBuilder
     private func editorHeader(
@@ -2868,17 +4704,20 @@ public struct OrbitMacCodeEditorView: View {
     ) -> some View {
         let iconInfo = OrbitMacFilesExplorerTreeLogic.semanticIcon(forPath: path, isDirectory: false)
         let supportsTextEditing = (modality == .code || modality == .markdown || modality == .ansiLog) && (file?.writable == true)
+        let isCompactHeader = headerWidth < 460
+        let isVeryCompactHeader = headerWidth < 365
 
-        HStack(spacing: 7) {
+        HStack(spacing: isCompactHeader ? 5 : 7) {
             Image(systemName: iconInfo.symbol)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(iconInfo.tone.color(in: palette))
 
-            Text(OrbitPathLogic.basename(path))
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(palette.fgPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            clickablePathBreadcrumbs(
+                isCompact: isCompactHeader,
+                isVeryCompact: isVeryCompactHeader,
+                palette: palette
+            )
+            .layoutPriority(2)
 
             if isDirty {
                 Circle()
@@ -2887,7 +4726,7 @@ public struct OrbitMacCodeEditorView: View {
                     .help(OrbitL10n.tr("Unsaved changes"))
             }
 
-            if let lang = file?.language, !lang.isEmpty {
+            if !isCompactHeader, let lang = file?.language, !lang.isEmpty {
                 Text(lang)
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(palette.fgMuted)
@@ -2896,7 +4735,7 @@ public struct OrbitMacCodeEditorView: View {
                     .background(palette.subtleFill, in: Capsule())
             }
 
-            if let focus = effectiveFocusTarget {
+            if !isVeryCompactHeader, let focus = effectiveFocusTarget {
                 Button {
                     applyFocusTarget(line: focus.line, endLine: focus.endLine, col: focus.col)
                 } label: {
@@ -2913,116 +4752,310 @@ public struct OrbitMacCodeEditorView: View {
 
             Spacer(minLength: 4)
 
-            // View / Edit Mode Segmented Toggle (`⌘E`)
+            // View / Split / Source / Edit Mode Control (`⌘E`)
             if modality == .markdown || modality == .ansiLog || modality == .code {
-                modeToggleControl(modality: modality, writable: file?.writable == true, palette: palette)
+                modeToggleControl(
+                    modality: modality,
+                    writable: file?.writable == true,
+                    isCompact: isCompactHeader,
+                    palette: palette
+                )
             }
 
-            if isFileInGitDiff {
-                headerIconButton(systemImage: "arrow.left.arrow.right", help: OrbitL10n.tr("View Git Diff"), palette: palette) {
-                    store.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: path)
+            if !isCompactHeader {
+                if isFileInGitDiff {
+                    headerIconButton(systemImage: "arrow.left.arrow.right", help: OrbitL10n.tr("View Git Diff"), palette: palette) {
+                        store.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: path)
+                    }
                 }
-            }
 
-            if modality == .code || (isEditingMode && (modality == .markdown || modality == .ansiLog)) {
-                if supportsTextEditing {
+                if modality == .code || modality == .markdown {
                     headerIconButton(
-                        systemImage: "sparkles.rectangle.stack",
-                        help: OrbitL10n.tr("Inline AI Edit (⌘⇧E)"),
-                        tint: isInlineAiEditOpen ? palette.accentSky : nil,
+                        systemImage: "list.bullet.indent",
+                        help: OrbitL10n.tr("Document Symbols (⌘⇧O)"),
+                        tint: isSymbolOutlineOpen ? palette.fgPrimary : nil,
                         palette: palette
                     ) {
-                        openInlineAiEdit()
+                        openSymbolOutline()
                     }
                 }
 
-                lspActionsMenu(palette: palette)
+                if isCodeCanvasVisible {
+                    if supportsTextEditing {
+                        headerIconButton(
+                            systemImage: "sparkles.rectangle.stack",
+                            help: OrbitL10n.tr("Inline AI Edit (⌘⇧E)"),
+                            tint: isInlineAiEditOpen ? palette.accentSky : nil,
+                            palette: palette
+                        ) {
+                            openInlineAiEdit()
+                        }
+                    }
 
-                // FIM Settings Popover Button
-                Button {
-                    isFimSettingsPresented.toggle()
-                    if isFimSettingsPresented {
-                        loadFimSettingsFromHost()
+                    lspActionsMenu(palette: palette)
+
+                    // FIM Settings Popover Button
+                    Button {
+                        isFimSettingsPresented.toggle()
+                        if isFimSettingsPresented {
+                            loadFimSettingsFromHost()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(fimSettings.isEnabled ? palette.added : palette.fgFaint.opacity(0.6))
+                                .frame(width: 5.5, height: 5.5)
+                            Text("FIM")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        }
+                        .foregroundStyle(fimSettings.isEnabled ? palette.fgPrimary : palette.fgMuted)
+                        .padding(.horizontal, 7)
+                        .frame(height: 24)
+                        .background(palette.subtleFill.opacity(0.75), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(fimSettings.isEnabled ? palette.added : palette.fgFaint.opacity(0.6))
-                            .frame(width: 5.5, height: 5.5)
-                        Text("FIM")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .buttonStyle(.plain)
+                    .help(OrbitL10n.tr("FIM Autocomplete Settings"))
+                    .popover(isPresented: $isFimSettingsPresented, arrowEdge: .bottom) {
+                        OrbitMacFimSettingsPopoverView(
+                            settings: $fimSettings,
+                            lastLatencyMs: effectiveFimLatencyMs,
+                            lastSource: effectiveFimSource,
+                            isSaving: isSavingFimSettings,
+                            palette: palette,
+                            onSave: { next in saveFimSettings(next) }
+                        )
                     }
-                    .foregroundStyle(fimSettings.isEnabled ? palette.fgPrimary : palette.fgMuted)
-                    .padding(.horizontal, 7)
-                    .frame(height: 24)
-                    .background(palette.subtleFill.opacity(0.75), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help(OrbitL10n.tr("FIM Autocomplete Settings"))
-                .popover(isPresented: $isFimSettingsPresented, arrowEdge: .bottom) {
-                    OrbitMacFimSettingsPopoverView(
-                        settings: $fimSettings,
-                        lastTelemetry: lastFimTelemetry,
-                        isSaving: isSavingFimSettings,
-                        palette: palette,
-                        onSave: { next in saveFimSettings(next) }
-                    )
                 }
             }
 
-            if supportsTextEditing {
-                OrbitMacPillButton(
-                    title: isSaving ? OrbitL10n.tr("Saving…") : OrbitL10n.tr("Save"),
-                    systemImage: "square.and.arrow.down",
-                    isProminent: isDirty
-                ) {
-                    saveFile(forceOverwrite: false)
+            if supportsTextEditing && (!isCompactHeader || isDirty) {
+                if isCompactHeader {
+                    Button {
+                        saveFile(forceOverwrite: false)
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(isDirty ? palette.onPrimary : palette.fgMuted)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                isDirty ? palette.primary : palette.subtleFill,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isDirty || isSaving)
+                    .help(OrbitL10n.tr("Save (⌘S)"))
+                } else {
+                    OrbitMacPillButton(
+                        title: isSaving ? OrbitL10n.tr("Saving…") : OrbitL10n.tr("Save"),
+                        systemImage: "square.and.arrow.down",
+                        isProminent: isDirty
+                    ) {
+                        saveFile(forceOverwrite: false)
+                    }
+                    .disabled(!isDirty || isSaving)
                 }
-                .disabled(!isDirty || isSaving)
             }
 
-            moreActionsMenu(file: file, palette: palette)
+            moreActionsMenu(
+                file: file,
+                isCompactHeader: isCompactHeader,
+                supportsTextEditing: supportsTextEditing,
+                palette: palette
+            )
+            .popover(
+                isPresented: Binding(
+                    get: { isCompactHeader && isFimSettingsPresented },
+                    set: { next in if !next { isFimSettingsPresented = false } }
+                ),
+                arrowEdge: .bottom
+            ) {
+                OrbitMacFimSettingsPopoverView(
+                    settings: $fimSettings,
+                    lastLatencyMs: effectiveFimLatencyMs,
+                    lastSource: effectiveFimSource,
+                    isSaving: isSavingFimSettings,
+                    palette: palette,
+                    onSave: { next in saveFimSettings(next) }
+                )
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(palette.drawer)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: OrbitEditorHeaderWidthPreferenceKey.self, value: geo.size.width)
+            }
+        )
+        .onPreferenceChange(OrbitEditorHeaderWidthPreferenceKey.self) { nextWidth in
+            if abs(headerWidth - nextWidth) > 2 {
+                headerWidth = nextWidth
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func clickablePathBreadcrumbs(
+        isCompact: Bool,
+        isVeryCompact: Bool,
+        palette: OrbitPalette
+    ) -> some View {
+        let segments = OrbitCodeEditorLogic.breadcrumbSegments(for: path)
+        let dirSegments = segments.filter(\.isDirectory)
+        let fileName = segments.last?.name ?? OrbitPathLogic.basename(path)
+
+        HStack(spacing: 3) {
+            if !dirSegments.isEmpty {
+                if isVeryCompact {
+                    // Ultra-compact: single clickable folder menu for all parent folders so filename stays uncrushed.
+                    ancestorFolderOverflowMenu(ancestors: dirSegments, palette: palette)
+                    breadcrumbSeparator(palette: palette)
+                } else if isCompact || dirSegments.count > 2 {
+                    let hiddenAncestors = Array(dirSegments.dropLast())
+                    if !hiddenAncestors.isEmpty {
+                        ancestorFolderOverflowMenu(ancestors: hiddenAncestors, palette: palette)
+                        breadcrumbSeparator(palette: palette)
+                    }
+                    if let immediateParent = dirSegments.last {
+                        breadcrumbFolderButton(segment: immediateParent, palette: palette)
+                        breadcrumbSeparator(palette: palette)
+                    }
+                } else {
+                    ForEach(dirSegments) { segment in
+                        breadcrumbFolderButton(segment: segment, palette: palette)
+                        breadcrumbSeparator(palette: palette)
+                    }
+                }
+            }
+
+            Text(fileName.isEmpty ? path : fileName)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(palette.fgPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .layoutPriority(3)
+        }
+        .frame(minWidth: 72, alignment: .leading)
+    }
+
+    private func breadcrumbFolderButton(segment: OrbitPathBreadcrumbSegment, palette: OrbitPalette) -> some View {
+        Button {
+            revealDirectoryInFilesExplorer(segment.fullPath)
+        } label: {
+            Text(segment.name)
+                .font(.system(size: 11, weight: .regular, design: .monospaced))
+                .foregroundStyle(palette.fgMuted)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .buttonStyle(.plain)
+        .help(OrbitL10n.fmt("Reveal %@ in Files", segment.fullPath))
+    }
+
+    private func ancestorFolderOverflowMenu(ancestors: [OrbitPathBreadcrumbSegment], palette: OrbitPalette) -> some View {
+        Menu {
+            ForEach(ancestors) { segment in
+                Button {
+                    revealDirectoryInFilesExplorer(segment.fullPath)
+                } label: {
+                    Label(segment.fullPath, systemImage: "folder")
+                }
+            }
+        } label: {
+            Text("…")
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(palette.fgMuted)
+                .padding(.horizontal, 3)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(OrbitL10n.tr("Reveal Parent Folder in Files"))
+    }
+
+    private func breadcrumbSeparator(palette: OrbitPalette) -> some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 7.5, weight: .semibold))
+            .foregroundStyle(palette.fgFaint)
+    }
+
+    private func revealDirectoryInFilesExplorer(_ folderPath: String) {
+        store.workbench.filesRevealDirectoryPath = folderPath
+        store.openInspectorTab(.files, title: OrbitL10n.tr("Files"))
     }
 
     @ViewBuilder
     private func modeToggleControl(
         modality: OrbitFileViewerModality,
         writable: Bool,
+        isCompact: Bool,
         palette: OrbitPalette
     ) -> some View {
-        let previewLabel: String = {
-            switch modality {
-            case .markdown: return OrbitL10n.tr("Preview")
-            case .ansiLog: return OrbitL10n.tr("Log")
-            default: return OrbitL10n.tr("View")
-            }
-        }()
-        let editLabel = OrbitL10n.tr("Edit")
+        if modality == .markdown {
+            let modes: [OrbitMarkdownViewMode] = writable
+                ? [.preview, .split, .source, .edit]
+                : [.preview, .source]
 
-        HStack(spacing: 2) {
-            modePillButton(title: previewLabel, selected: !isEditingMode, palette: palette) {
-                setEditingMode(false)
-            }
-            if writable {
-                if (modality == .markdown || modality == .ansiLog) && !isEditingMode {
-                    modePillButton(title: editLabel, selected: isEditingMode, palette: palette) {
-                        setEditingMode(true)
+            if isCompact {
+                Menu {
+                    ForEach(modes, id: \.self) { mode in
+                        Button {
+                            setMarkdownViewMode(mode)
+                        } label: {
+                            if markdownViewMode == mode {
+                                Label(mode.label, systemImage: "checkmark")
+                            } else {
+                                Text(mode.label)
+                            }
+                        }
                     }
-                    .keyboardShortcut("e", modifiers: .command)
-                } else {
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(markdownViewMode.label)
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                    }
+                    .foregroundStyle(palette.fgPrimary)
+                    .padding(.horizontal, 7)
+                    .frame(height: 22)
+                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(OrbitL10n.tr("Switch Markdown Mode (⌘E)"))
+            } else {
+                HStack(spacing: 2) {
+                    ForEach(modes, id: \.self) { mode in
+                        modePillButton(title: mode.label, selected: markdownViewMode == mode, palette: palette) {
+                            setMarkdownViewMode(mode)
+                        }
+                    }
+                }
+                .padding(2)
+                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .help(OrbitL10n.tr("Markdown View Mode (⌘E)"))
+            }
+        } else {
+            let previewLabel: String = (modality == .ansiLog) ? OrbitL10n.tr("Log") : OrbitL10n.tr("View")
+            let editLabel = OrbitL10n.tr("Edit")
+
+            HStack(spacing: 2) {
+                modePillButton(title: previewLabel, selected: !isEditingMode, palette: palette) {
+                    setEditingMode(false)
+                }
+                if writable {
                     modePillButton(title: editLabel, selected: isEditingMode, palette: palette) {
                         setEditingMode(true)
                     }
                 }
             }
+            .padding(2)
+            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .help(OrbitL10n.tr("Toggle View / Edit (⌘E)"))
         }
-        .padding(2)
-        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .help(OrbitL10n.tr("Toggle View / Edit (⌘E)"))
     }
 
     private func modePillButton(
@@ -3049,6 +5082,16 @@ public struct OrbitMacCodeEditorView: View {
     private func lspActionsMenu(palette: OrbitPalette) -> some View {
         Menu {
             Button {
+                triggerLspCodeActions(line: cursorState.line, col: cursorState.column)
+            } label: {
+                Label(OrbitL10n.tr("Quick Fix / Refactor… (⌘.)"), systemImage: "lightbulb")
+            }
+            Button {
+                openSymbolOutline()
+            } label: {
+                Label(OrbitL10n.tr("Document Symbols… (⌘⇧O)"), systemImage: "list.bullet.indent")
+            }
+            Button {
                 refreshDiagnostics()
                 isDiagnosticsDrawerOpen = true
             } label: {
@@ -3058,6 +5101,12 @@ public struct OrbitMacCodeEditorView: View {
                         : OrbitL10n.fmt("Diagnostics (%d)", diagnostics.count),
                     systemImage: "stethoscope"
                 )
+            }
+            Button {
+                isLspServersPopoverPresented = true
+                refreshLspServers()
+            } label: {
+                Label(OrbitL10n.tr("LSP Server Status…"), systemImage: "server.rack")
             }
             Divider()
             Button {
@@ -3123,12 +5172,83 @@ public struct OrbitMacCodeEditorView: View {
     }
 
     @ViewBuilder
-    private func moreActionsMenu(file: FfiWorkspaceFile?, palette: OrbitPalette) -> some View {
+    private func moreActionsMenu(
+        file: FfiWorkspaceFile?,
+        isCompactHeader: Bool,
+        supportsTextEditing: Bool,
+        palette: OrbitPalette
+    ) -> some View {
         Menu {
+            if isCompactHeader {
+                if isFileInGitDiff {
+                    Button {
+                        store.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: path)
+                    } label: {
+                        Label(OrbitL10n.tr("View Git Diff"), systemImage: "arrow.left.arrow.right")
+                    }
+                }
+                if supportsTextEditing && isCodeCanvasVisible {
+                    Button {
+                        openInlineAiEdit()
+                    } label: {
+                        Label(OrbitL10n.tr("Inline AI Edit (⌘⇧E)"), systemImage: "sparkles.rectangle.stack")
+                    }
+                }
+                if isCodeCanvasVisible {
+                    Button {
+                        triggerLspCodeActions(line: cursorState.line, col: cursorState.column)
+                    } label: {
+                        Label(OrbitL10n.tr("Quick Fix / Refactor… (⌘.)"), systemImage: "lightbulb")
+                    }
+                    Button {
+                        isLspServersPopoverPresented = true
+                        refreshLspServers()
+                    } label: {
+                        Label(OrbitL10n.tr("LSP Server Status…"), systemImage: "stethoscope")
+                    }
+                    Button {
+                        isFimSettingsPresented = true
+                        loadFimSettingsFromHost()
+                    } label: {
+                        Label(OrbitL10n.tr("FIM Autocomplete Settings…"), systemImage: "wand.and.stars")
+                    }
+                }
+                Divider()
+            }
+
+            if modality == .code || modality == .markdown || modality == .ansiLog {
+                Button {
+                    openGoToLineBar()
+                } label: {
+                    Label(OrbitL10n.tr("Go to Line… (⌃G)"), systemImage: "arrow.right.to.line")
+                }
+                if modality == .code || modality == .markdown {
+                    Button {
+                        openSymbolOutline()
+                    } label: {
+                        Label(OrbitL10n.tr("Document Symbols… (⌘⇧O)"), systemImage: "list.bullet.indent")
+                    }
+                }
+                Button {
+                    preferences.editorWordWrap.toggle()
+                } label: {
+                    Label(
+                        preferences.editorWordWrap ? OrbitL10n.tr("Disable Word Wrap") : OrbitL10n.tr("Enable Word Wrap"),
+                        systemImage: preferences.editorWordWrap ? "checkmark.circle" : "text.word.spacing"
+                    )
+                }
+                Divider()
+            }
+
             Button {
                 askSideQuestionAboutFile()
             } label: {
-                Label(OrbitL10n.tr("Ask /btw About File"), systemImage: "bubble.left.and.text.bubble.right")
+                Label(
+                    cursorState.selectedCharCount > 0
+                        ? OrbitL10n.tr("Ask /btw About Selection")
+                        : OrbitL10n.tr("Ask /btw About File"),
+                    systemImage: "bubble.left.and.text.bubble.right"
+                )
             }
             Button {
                 let pb = NSPasteboard.general
@@ -3378,10 +5498,21 @@ public struct OrbitMacCodeEditorView: View {
         case .markdown:
             if file == nil {
                 loadingPlaceholder(palette: palette)
-            } else if !isEditingMode {
-                markdownPreviewViewport(palette: palette)
             } else {
-                codeEditorViewport(file: file, palette: palette)
+                switch markdownViewMode {
+                case .preview:
+                    markdownPreviewViewport(palette: palette)
+                case .split:
+                    HStack(spacing: 0) {
+                        codeEditorViewport(file: file, palette: palette)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        OrbitMacHairline(axis: .vertical)
+                        markdownPreviewViewport(palette: palette)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                case .source, .edit:
+                    codeEditorViewport(file: file, palette: palette)
+                }
             }
         case .ansiLog:
             if file == nil {
@@ -3420,15 +5551,19 @@ public struct OrbitMacCodeEditorView: View {
 
     @ViewBuilder
     private func codeEditorViewport(file: FfiWorkspaceFile?, palette: OrbitPalette) -> some View {
-        let canEdit = isEditingMode && (file?.writable == true)
+        let canEdit = isCurrentBufferEditable
         OrbitCodeEditorTextViewBridge(
             documentBox: documentBox,
             externalDocumentVersion: externalDocumentVersion,
             cursorState: cursorState,
             cursorRequest: cursorRequest,
+            findBarRequestNonce: findBarRequestNonce,
             palette: palette,
             density: preferences.density,
             isWritable: canEdit,
+            wordWrap: preferences.editorWordWrap,
+            languageIdentifier: resolvedLanguageIdentifier(),
+            filePath: path,
             focusLineRange: activeFocusRange,
             diagnostics: diagnostics,
             gitMarkersByLine: gitMarkersByLine,
@@ -3438,16 +5573,17 @@ public struct OrbitMacCodeEditorView: View {
             ghostAnchorOffset: fimGhostAnchorOffset,
             onTextEdited: { handleEditorTextChanged() },
             onSave: { saveFile(forceOverwrite: false) },
-            onToggleEdit: {
-                if file?.writable == true {
-                    setEditingMode(!isEditingMode)
-                }
-            },
+            onToggleEdit: { toggleEditModeFromShortcut() },
             onInlineAiEdit: {
                 if file?.writable == true {
                     openInlineAiEdit()
                 }
             },
+            onLspQuickFix: { line, col in
+                triggerLspCodeActions(line: line, col: col)
+            },
+            onGoToLine: { openGoToLineBar() },
+            onSymbolOutline: { openSymbolOutline() },
             onAcceptFimAll: { acceptFimSuggestion(wordOnly: false) },
             onAcceptFimWord: { acceptFimSuggestion(wordOnly: true) },
             onDismissFimOrPopover: { dismissActiveInlineOverlayOrFim() },
@@ -3471,19 +5607,78 @@ public struct OrbitMacCodeEditorView: View {
 
     @ViewBuilder
     private func markdownPreviewViewport(palette: OrbitPalette) -> some View {
-        ScrollView {
-            OrbitMacStageMarkdownView(
-                blocks: markdownBlocks,
-                fallbackText: documentBox.text,
-                density: preferences.density,
-                compact: false,
-                router: markdownRouter
-            )
-            .equatable()
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 0) {
+            if isMarkdownFindBarOpen {
+                markdownFindBar(palette: palette)
+                OrbitMacHairline()
+            }
+            ScrollView {
+                OrbitMacStageMarkdownView(
+                    blocks: markdownBlocks,
+                    fallbackText: documentBox.text,
+                    density: preferences.density,
+                    compact: markdownViewMode == .split,
+                    highlightQuery: isMarkdownFindBarOpen ? markdownFindQuery : "",
+                    router: markdownRouter
+                )
+                .equatable()
+                .padding(markdownViewMode == .split ? 14 : 18)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(palette.canvas)
         }
-        .background(palette.canvas)
+    }
+
+    @ViewBuilder
+    private func markdownFindBar(palette: OrbitPalette) -> some View {
+        let matchCount = OrbitCodeEditorLogic.countOccurrences(of: markdownFindQuery, in: documentBox.text)
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10.5))
+                .foregroundStyle(palette.fgFaint)
+
+            TextField(OrbitL10n.tr("Find in preview…"), text: $markdownFindQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11.5))
+                .focused($markdownFindFieldFocused)
+                .onExitCommand {
+                    isMarkdownFindBarOpen = false
+                    markdownFindQuery = ""
+                }
+
+            if !markdownFindQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(matchCount == 1 ? OrbitL10n.tr("1 match") : OrbitL10n.fmt("%d matches", matchCount))
+                    .font(.system(size: 10, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(matchCount > 0 ? palette.fgMuted : palette.warning)
+
+                Button {
+                    markdownFindQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.fgFaint)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                isMarkdownFindBarOpen = false
+                markdownFindQuery = ""
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(palette.fgMuted)
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .help(OrbitL10n.tr("Close Find Bar (Esc)"))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(palette.drawer)
+        .onAppear {
+            markdownFindFieldFocused = true
+        }
     }
 
     @ViewBuilder
@@ -3751,7 +5946,242 @@ public struct OrbitMacCodeEditorView: View {
         .background(palette.canvas)
     }
 
-    // MARK: - Liquid Glass LSP Overlays & Drawers
+    // MARK: - Liquid Glass Go-to-Line, Symbol Outline, Quick Fix & LSP Overlays
+
+    @ViewBuilder
+    private func goToLineFloatingBar(palette: OrbitPalette) -> some View {
+        let totalLines = max(1, documentBox.lineStartOffsets.count)
+        let parsedTarget = OrbitCodeEditorLogic.parseGoToLineSpec(goToLineDraft, maxLine: totalLines)
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.right.to.line")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(palette.fgMuted)
+
+            TextField(OrbitL10n.tr("Line or line:col"), text: $goToLineDraft)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, design: .monospaced))
+                .focused($goToLineFieldFocused)
+                .onSubmit { commitGoToLine() }
+                .onExitCommand { isGoToLineOpen = false }
+                .frame(width: 140)
+
+            if let target = parsedTarget {
+                Text("L\(target.line):\(target.column) / \(totalLines)")
+                    .font(.system(size: 10, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(palette.fgMuted)
+            } else {
+                Text("/ \(totalLines)")
+                    .font(.system(size: 10, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(palette.fgFaint)
+            }
+
+            Button(OrbitL10n.tr("Go")) {
+                commitGoToLine()
+            }
+            .controlSize(.mini)
+            .disabled(parsedTarget == nil)
+
+            Button {
+                isGoToLineOpen = false
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(palette.fgFaint)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .orbitLiquidGlassSurface(cornerRadius: 10, interactive: true)
+        .onAppear {
+            goToLineFieldFocused = true
+        }
+    }
+
+    @ViewBuilder
+    private func symbolOutlineOverlayCard(palette: OrbitPalette) -> some View {
+        let filtered = OrbitCodeEditorSymbolOutlineLogic.filterSymbols(symbolOutlineItems, query: symbolOutlineQuery)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "list.bullet.indent")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Text(OrbitL10n.fmt("Symbols (%d)", filtered.count))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Text(symbolOutlineIsFromLsp ? "LSP" : OrbitL10n.tr("Outline"))
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(palette.subtleFill, in: Capsule())
+                if isLoadingSymbols {
+                    ProgressView().controlSize(.mini).scaleEffect(0.65)
+                }
+                Spacer()
+                Button {
+                    isSymbolOutlineOpen = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(palette.fgFaint)
+                }
+                .buttonStyle(.plain)
+            }
+
+            TextField(OrbitL10n.tr("Filter symbols…"), text: $symbolOutlineQuery)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5, design: .monospaced))
+                .focused($symbolOutlineFieldFocused)
+                .onSubmit {
+                    if let first = filtered.first {
+                        jumpToDocumentSymbol(first)
+                    }
+                }
+                .onExitCommand {
+                    isSymbolOutlineOpen = false
+                }
+
+            if filtered.isEmpty {
+                Text(OrbitL10n.tr("No symbols found in this file"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(filtered) { sym in
+                            Button {
+                                jumpToDocumentSymbol(sym)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(sym.kindAbbreviation)
+                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(palette.fgSecondary)
+                                        .frame(width: 22, height: 18)
+                                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(sym.name)
+                                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(palette.fgPrimary)
+                                            .lineLimit(1)
+                                        if let container = sym.containerName, !container.isEmpty {
+                                            Text(container)
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundStyle(palette.fgFaint)
+                                                .lineLimit(1)
+                                        }
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    Text("L\(sym.line)")
+                                        .font(.system(size: 10, design: .monospaced).monospacedDigit())
+                                        .foregroundStyle(palette.fgMuted)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 230)
+            }
+        }
+        .padding(10)
+        .frame(width: 330)
+        .orbitLiquidGlassSurface(cornerRadius: 12, interactive: true)
+        .onAppear {
+            symbolOutlineFieldFocused = true
+        }
+    }
+
+    @ViewBuilder
+    private func lspCodeActionsOverlayCard(palette: OrbitPalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "lightbulb.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.warning)
+                Text(OrbitL10n.fmt("Quick Fixes (%d)", lspCodeActions.count))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                if isApplyingCodeAction {
+                    ProgressView().controlSize(.mini).scaleEffect(0.65)
+                }
+                Spacer()
+                Button {
+                    isCodeActionsOpen = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(palette.fgFaint)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if lspCodeActions.isEmpty {
+                Text(OrbitL10n.tr("No quick fixes or refactorings available here"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.vertical, 4)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(lspCodeActions) { action in
+                            Button {
+                                applyLspCodeAction(action)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: action.isPreferred ? "bolt.fill" : "wand.and.stars")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(action.isPreferred ? palette.warning : palette.fgMuted)
+                                        .frame(width: 14)
+
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(action.title)
+                                            .font(.system(size: 11.5, weight: action.isPreferred ? .semibold : .medium))
+                                            .foregroundStyle(action.hasWorkspaceEdit ? palette.fgPrimary : palette.fgMuted)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        if let kindLabel = action.kindLabel {
+                                            Text(kindLabel)
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundStyle(palette.fgFaint)
+                                        }
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    if action.isPreferred {
+                                        Text(OrbitL10n.tr("Preferred"))
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundStyle(palette.fgMuted)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(palette.subtleFill, in: Capsule())
+                                    }
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 5)
+                                .background(palette.subtleFill.opacity(0.55), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!action.hasWorkspaceEdit || isApplyingCodeAction)
+                        }
+                    }
+                }
+                .frame(maxHeight: 210)
+            }
+        }
+        .padding(10)
+        .frame(width: 340)
+        .orbitLiquidGlassSurface(cornerRadius: 12, interactive: true)
+    }
 
     @ViewBuilder
     private func lspHoverOverlayCard(hover: OrbitLspHoverResult, palette: OrbitPalette) -> some View {
@@ -3912,6 +6342,25 @@ public struct OrbitMacCodeEditorView: View {
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(palette.fgPrimary)
                 Spacer()
+                Button {
+                    let firstCol = items.first?.col ?? 1
+                    gutterDiagnosticPopover = nil
+                    triggerLspCodeActions(line: line, col: firstCol, diagnosticsForRange: items)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "lightbulb")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(OrbitL10n.tr("Quick Fix"))
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.warning)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(palette.warning.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(OrbitL10n.tr("Request LSP Quick Fixes (⌘.)"))
+
                 Button {
                     gutterDiagnosticPopover = nil
                 } label: {
@@ -4092,33 +6541,46 @@ public struct OrbitMacCodeEditorView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(filtered) { diag in
-                        Button {
-                            applyFocusTarget(line: diag.line, endLine: diag.endLine, col: diag.col)
-                        } label: {
-                            HStack(spacing: 7) {
-                                Circle()
-                                    .fill(diag.isError ? palette.danger : (diag.isWarning ? palette.warning : palette.accentSky))
-                                    .frame(width: 6, height: 6)
-                                Text("L\(diag.line):\(diag.col)")
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .frame(minWidth: 48, alignment: .leading)
-                                Text(diag.message)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(palette.fgSecondary)
-                                    .lineLimit(1)
-                                Spacer()
-                                if let source = diag.source {
-                                    Text(source)
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(palette.fgFaint)
+                        HStack(spacing: 7) {
+                            Button {
+                                applyFocusTarget(line: diag.line, endLine: diag.endLine, col: diag.col)
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Circle()
+                                        .fill(diag.isError ? palette.danger : (diag.isWarning ? palette.warning : palette.accentSky))
+                                        .frame(width: 6, height: 6)
+                                    Text("L\(diag.line):\(diag.col)")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(palette.fgMuted)
+                                        .frame(minWidth: 48, alignment: .leading)
+                                    Text(diag.message)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.fgSecondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if let source = diag.source {
+                                        Text(source)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(palette.fgFaint)
+                                    }
                                 }
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+
+                            Button {
+                                triggerLspCodeActions(line: diag.line, col: diag.col, diagnosticsForRange: [diag])
+                            } label: {
+                                Image(systemName: "lightbulb")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(palette.warning)
+                                    .frame(width: 20, height: 20)
+                            }
+                            .buttonStyle(.plain)
+                            .help(OrbitL10n.tr("Quick Fix (⌘.)"))
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 3)
                     }
                 }
                 .padding(.vertical, 4)
@@ -4175,6 +6637,7 @@ public struct OrbitMacCodeEditorView: View {
         documentBox.activePath = path
         documentBox.preserveUndoOnNextReplace = false
         documentBox.text = ""
+        documentBox.lineStartOffsets = [0]
         documentBox.syntaxHighlightGeneration &+= 1
         externalDocumentVersion &+= 1
         loadedFile = nil
@@ -4188,6 +6651,16 @@ public struct OrbitMacCodeEditorView: View {
         highlightedLines = []
         highlightRevision &+= 1
         markdownBlocks = []
+        markdownViewMode = .preview
+        isMarkdownFindBarOpen = false
+        markdownFindQuery = ""
+        isGoToLineOpen = false
+        goToLineDraft = ""
+        isSymbolOutlineOpen = false
+        symbolOutlineQuery = ""
+        symbolOutlineItems = []
+        lspCodeActions = []
+        isCodeActionsOpen = false
         clearFimGhost()
         lspHoverResult = nil
         lspDefinitions = []
@@ -4246,6 +6719,7 @@ public struct OrbitMacCodeEditorView: View {
             await loadRichMediaAsset(for: resolvedModality)
         } else if resolvedModality == .code || resolvedModality == .markdown || resolvedModality == .ansiLog {
             refreshDiagnostics()
+            refreshLspServers()
         }
     }
 
@@ -4279,7 +6753,10 @@ public struct OrbitMacCodeEditorView: View {
         let resolvedModality = OrbitCodeEditorLogic.classifyModality(path: path, file: file)
         if force {
             switch resolvedModality {
-            case .markdown, .ansiLog:
+            case .markdown:
+                markdownViewMode = .preview
+                isEditingMode = false
+            case .ansiLog:
                 isEditingMode = false
             case .code:
                 isEditingMode = file.writable
@@ -4298,6 +6775,7 @@ public struct OrbitMacCodeEditorView: View {
         documentBox.activePath = path
         documentBox.preserveUndoOnNextReplace = false
         documentBox.text = effectiveText
+        documentBox.lineStartOffsets = OrbitCodeEditorLogic.computeLineStartOffsets(in: effectiveText as NSString)
         externalDocumentVersion &+= 1
         loadedEtag = file.etag
         hydratedFileSignature = sig
@@ -4340,19 +6818,70 @@ public struct OrbitMacCodeEditorView: View {
     }
 
     private func setEditingMode(_ editing: Bool) {
+        if modality == .markdown {
+            setMarkdownViewMode(editing ? .edit : .preview)
+            return
+        }
         guard isEditingMode != editing else { return }
         OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
             isEditingMode = editing
         }
-        if !editing && modality == .markdown {
-            refreshMarkdownPreviewBlocks(from: documentBox.text)
-        }
-        if editing && (modality == .code || modality == .markdown) {
+        if editing && modality == .code {
             scheduleSyntaxHighlight(immediate: true)
         }
     }
 
-    // MARK: - Focus Line / Range Jump
+    private func setMarkdownViewMode(_ mode: OrbitMarkdownViewMode) {
+        guard markdownViewMode != mode else { return }
+        OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
+            markdownViewMode = mode
+            isEditingMode = (mode == .edit || mode == .split)
+        }
+        if mode == .preview || mode == .split {
+            refreshMarkdownPreviewBlocks(from: documentBox.text)
+        }
+        if mode != .preview {
+            scheduleSyntaxHighlight(immediate: true)
+        }
+    }
+
+    private func toggleEditModeFromShortcut() {
+        let writable = activeFile?.writable == true
+        switch modality {
+        case .markdown:
+            if writable {
+                setMarkdownViewMode(markdownViewMode == .edit ? .preview : .edit)
+            } else {
+                setMarkdownViewMode(markdownViewMode == .preview ? .source : .preview)
+            }
+        case .code, .ansiLog:
+            if writable {
+                setEditingMode(!isEditingMode)
+            }
+        default:
+            break
+        }
+    }
+
+    private func handleInspectorFindShortcut() {
+        switch modality {
+        case .markdown:
+            if markdownViewMode == .preview {
+                isMarkdownFindBarOpen = true
+                markdownFindFieldFocused = true
+            } else {
+                findBarRequestNonce &+= 1
+            }
+        case .code, .ansiLog:
+            if isCodeCanvasVisible {
+                findBarRequestNonce &+= 1
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Focus Line / Range Jump, Go-to-Line (`⌃G`) & Symbol Outline (`⌘⇧O`)
 
     private func applyPendingFocusTargetIfNeeded() {
         guard let focus = effectiveFocusTarget else { return }
@@ -4363,8 +6892,19 @@ public struct OrbitMacCodeEditorView: View {
     }
 
     private func applyFocusTarget(line: Int, endLine: Int, col: Int) {
+        if modality == .markdown && markdownViewMode == .preview {
+            setMarkdownViewMode(activeFile?.writable == true ? .split : .source)
+        }
         let ns = documentBox.text as NSString
-        let offset = OrbitCodeEditorLogic.utf16Offset(in: ns, line: line, column: col)
+        let starts = documentBox.lineStartOffsets.isEmpty
+            ? OrbitCodeEditorLogic.computeLineStartOffsets(in: ns)
+            : documentBox.lineStartOffsets
+        let offset = OrbitCodeEditorLogic.utf16Offset(
+            line: line,
+            column: col,
+            lineStarts: starts,
+            textLength: ns.length
+        )
         requestCursorMove(to: offset, endOffset: nil, centerScroll: true)
 
         let lo = max(1, line)
@@ -4383,6 +6923,59 @@ public struct OrbitMacCodeEditorView: View {
         }
     }
 
+    private func openGoToLineBar() {
+        guard modality == .code || modality == .markdown || modality == .ansiLog else { return }
+        goToLineDraft = "\(cursorState.line)"
+        isGoToLineOpen = true
+        goToLineFieldFocused = true
+    }
+
+    private func commitGoToLine() {
+        let totalLines = max(1, documentBox.lineStartOffsets.count)
+        guard let parsed = OrbitCodeEditorLogic.parseGoToLineSpec(goToLineDraft, maxLine: totalLines) else {
+            return
+        }
+        isGoToLineOpen = false
+        applyFocusTarget(line: parsed.line, endLine: parsed.line, col: parsed.column)
+    }
+
+    private func openSymbolOutline() {
+        guard modality == .code || modality == .markdown else { return }
+        symbolOutlineQuery = ""
+        isSymbolOutlineOpen = true
+        symbolOutlineFieldFocused = true
+
+        // Instant pure-Swift fallback extraction so outline works immediately even without an LSP server.
+        let snapshotText = documentBox.text
+        let targetPath = path
+        let lang = resolvedLanguageIdentifier()
+        let fallback = OrbitCodeEditorSymbolOutlineLogic.extractFallbackSymbols(
+            from: snapshotText,
+            path: targetPath,
+            language: lang
+        )
+        symbolOutlineItems = fallback
+        symbolOutlineIsFromLsp = false
+
+        isLoadingSymbols = true
+        symbolOutlineTask?.cancel()
+        symbolOutlineTask = Task { @MainActor in
+            defer { isLoadingSymbols = false }
+            guard let json = await store.queryLspDocumentSymbolsJson(path: targetPath) else { return }
+            guard !Task.isCancelled, documentBox.activePath == targetPath else { return }
+            let lspSymbols = OrbitCodeEditorSymbolOutlineLogic.parseLspSymbols(fromJson: json, currentPath: targetPath)
+            if !lspSymbols.isEmpty {
+                symbolOutlineItems = lspSymbols
+                symbolOutlineIsFromLsp = true
+            }
+        }
+    }
+
+    private func jumpToDocumentSymbol(_ symbol: OrbitDocumentSymbolItem) {
+        isSymbolOutlineOpen = false
+        applyFocusTarget(line: symbol.line, endLine: symbol.endLine, col: symbol.col)
+    }
+
     private func requestCursorMove(to offset: Int, endOffset: Int? = nil, centerScroll: Bool = false) {
         let nextNonce = (cursorRequest?.nonce ?? 0) &+ 1
         cursorRequest = OrbitCodeEditorCursorRequest(
@@ -4398,6 +6991,7 @@ public struct OrbitMacCodeEditorView: View {
     private func applyUndoableProgrammaticEdit(_ nextText: String) {
         documentBox.preserveUndoOnNextReplace = true
         documentBox.text = nextText
+        documentBox.lineStartOffsets = OrbitCodeEditorLogic.computeLineStartOffsets(in: nextText as NSString)
         externalDocumentVersion &+= 1
     }
 
@@ -4413,6 +7007,24 @@ public struct OrbitMacCodeEditorView: View {
         scheduleDirtyDraftSync()
         scheduleSyntaxHighlight(immediate: false)
         scheduleDebouncedFimIfEnabled()
+        if modality == .markdown && markdownViewMode == .split {
+            scheduleDebouncedMarkdownPreviewRefresh()
+        }
+    }
+
+    private func scheduleDebouncedMarkdownPreviewRefresh() {
+        let snapshot = documentBox.text
+        let targetPath = path
+        markdownPreviewRefreshTask?.cancel()
+        markdownPreviewRefreshTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 180_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, documentBox.activePath == targetPath else { return }
+            refreshMarkdownPreviewBlocks(from: snapshot)
+        }
     }
 
     private func scheduleDirtyDraftSync() {
@@ -4556,7 +7168,7 @@ public struct OrbitMacCodeEditorView: View {
         }
     }
 
-    // MARK: - 7-Endpoint Interactive LSP Suite
+    // MARK: - Interactive LSP Suite (Diagnostics, Quick Fix, Servers, Hover, Def, Refs, Completions, Rename, Format)
 
     private func refreshDiagnostics() {
         let targetPath = path
@@ -4565,6 +7177,92 @@ public struct OrbitMacCodeEditorView: View {
             guard let json = await store.fetchLspDiagnosticsJson(path: targetPath) else { return }
             guard !Task.isCancelled, documentBox.activePath == targetPath else { return }
             diagnostics = OrbitEditorDiagnostic.parse(fromLspJson: json)
+        }
+    }
+
+    private func refreshLspServers() {
+        isLoadingLspServers = true
+        lspServersTask?.cancel()
+        lspServersTask = Task { @MainActor in
+            defer { isLoadingLspServers = false }
+            guard let json = await store.fetchLspServersJson() else { return }
+            guard !Task.isCancelled else { return }
+            lspServers = OrbitLspServerStatusItem.parse(fromJson: json)
+        }
+    }
+
+    private func restartLspServer(serverId: String) {
+        guard !restartingServerIds.contains(serverId) else { return }
+        restartingServerIds.insert(serverId)
+        Task { @MainActor in
+            defer { restartingServerIds.remove(serverId) }
+            let ok = await store.restartLspServerJson(serverId: serverId)
+            refreshLspServers()
+            if ok {
+                refreshDiagnostics()
+            }
+        }
+    }
+
+    private func triggerLspCodeActions(
+        line: Int,
+        col: Int,
+        endLine: Int? = nil,
+        endCol: Int? = nil,
+        diagnosticsForRange explicitDiags: [OrbitEditorDiagnostic]? = nil
+    ) {
+        let targetPath = path
+        let content = documentBox.text
+        let resolvedEndLine = max(line, endLine ?? line)
+        let resolvedEndCol = max(1, endCol ?? col)
+        let relevantDiags = explicitDiags ?? diagnostics.filter { $0.line <= resolvedEndLine && $0.endLine >= line }
+        let diagsJson = OrbitLspCodeActionItem.encodeDiagnosticsJson(relevantDiags, path: targetPath)
+
+        isLspBusy = true
+        lspActionTask?.cancel()
+        lspActionTask = Task { @MainActor in
+            defer { isLspBusy = false }
+            let json = await store.requestLspCodeActionsJson(
+                path: targetPath,
+                line: UInt32(max(1, line)),
+                col: UInt32(max(1, col)),
+                endLine: UInt32(max(1, resolvedEndLine)),
+                endCol: UInt32(max(1, resolvedEndCol)),
+                diagnosticsJson: diagsJson,
+                content: content
+            )
+            guard !Task.isCancelled, documentBox.activePath == targetPath else { return }
+            let actions = json.map(OrbitLspCodeActionItem.parse(fromJson:)) ?? []
+            lspCodeActions = actions
+            if actions.isEmpty {
+                isCodeActionsOpen = false
+                store.showToast(OrbitL10n.tr("No quick fixes available at cursor"), style: .info)
+            } else {
+                isCodeActionsOpen = true
+            }
+        }
+    }
+
+    private func applyLspCodeAction(_ action: OrbitLspCodeActionItem) {
+        guard let editJson = action.editJson, !isApplyingCodeAction else { return }
+        let targetPath = path
+        let targetDraftKey = draftKey
+        isApplyingCodeAction = true
+        Task { @MainActor in
+            defer { isApplyingCodeAction = false }
+            let ok = await store.applyLspWorkspaceEditJson(editJson)
+            guard documentBox.activePath == targetPath else { return }
+            if ok {
+                isCodeActionsOpen = false
+                lspCodeActions = []
+                store.ui.dirtyFileDraftsByKey.removeValue(forKey: targetDraftKey)
+                if let reloaded = await store.loadFilePreviewReturning(path: targetPath),
+                   documentBox.activePath == targetPath {
+                    loadedFile = reloaded
+                    hydrateFromLoadedFile(force: true)
+                }
+                refreshDiagnostics()
+            }
         }
     }
 
@@ -5023,6 +7721,18 @@ public struct OrbitMacCodeEditorView: View {
             clearFimGhost()
             return true
         }
+        if isGoToLineOpen {
+            isGoToLineOpen = false
+            return true
+        }
+        if isSymbolOutlineOpen {
+            isSymbolOutlineOpen = false
+            return true
+        }
+        if isCodeActionsOpen {
+            isCodeActionsOpen = false
+            return true
+        }
         if isCompletionsOverlayOpen {
             isCompletionsOverlayOpen = false
             return true
@@ -5041,6 +7751,11 @@ public struct OrbitMacCodeEditorView: View {
         }
         if isInlineAiEditOpen {
             closeInlineAiEdit()
+            return true
+        }
+        if isMarkdownFindBarOpen {
+            isMarkdownFindBarOpen = false
+            markdownFindQuery = ""
             return true
         }
         return false
@@ -5181,9 +7896,18 @@ public struct OrbitMacCodeEditorView: View {
     // MARK: - Secondary File Actions
 
     private func askSideQuestionAboutFile() {
-        let prompt = OrbitL10n.fmt("Explain `%@` and highlight anything important to watch out for.", path)
-        store.openInspectorTab(.sideQuestion, title: "/btw")
-        store.askSideQuestion(prompt)
+        let snippet = OrbitCodeEditorLogic.sideQuestionContextSnippet(
+            path: path,
+            text: documentBox.text,
+            selectionStart: cursorState.utf16Offset,
+            selectionLength: cursorState.selectionLength,
+            lineStarts: documentBox.lineStartOffsets
+        )
+        store.openSideQuestionWithContext(
+            title: OrbitL10n.tr("Side Question"),
+            contextSnippet: snippet,
+            seedQuestion: nil
+        )
     }
 
     private func saveFileAsWithPanel() {
@@ -5193,36 +7917,43 @@ public struct OrbitMacCodeEditorView: View {
         if let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
             panel.directoryURL = downloads
         }
-        guard panel.runModal() == .OK, let destinationURL = panel.url else { return }
-
+        guard let hostWindow = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: \.isVisible) else {
+            return
+        }
         let currentModality = modality
-        if currentModality == .code || currentModality == .markdown || currentModality == .ansiLog {
-            let content = OrbitCodeEditorLogic.applyLineEnding(documentBox.text, lineEnding: detectedLineEnding)
-            do {
-                try content.write(to: destinationURL, atomically: true, encoding: .utf8)
-                store.showToast(OrbitL10n.fmt("Saved to %@", destinationURL.lastPathComponent), style: .success)
-            } catch {
-                store.showToast(error.localizedDescription, style: .error)
-            }
-            return
-        }
-
-        guard let desktop = store.desktopBridge,
-              let hostId = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId else {
-            store.showToast(OrbitL10n.tr("Connect a host to download remote media"), style: .warning)
-            return
-        }
-        let cwd = store.activeCwd
+        let textSnapshot = documentBox.text
+        let lineEndingSnapshot = detectedLineEnding
         let targetPath = path
-        let destPath = destinationURL.path
-        Task { @MainActor in
-            do {
-                _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try desktop.saveMediaFile(hostId: hostId, cwd: cwd, path: targetPath, destinationPath: destPath)
+
+        panel.beginSheetModal(for: hostWindow) { response in
+            guard response == .OK, let destinationURL = panel.url else { return }
+            Task { @MainActor in
+                if currentModality == .code || currentModality == .markdown || currentModality == .ansiLog {
+                    let content = OrbitCodeEditorLogic.applyLineEnding(textSnapshot, lineEnding: lineEndingSnapshot)
+                    do {
+                        try content.write(to: destinationURL, atomically: true, encoding: .utf8)
+                        store.showToast(OrbitL10n.fmt("Saved to %@", destinationURL.lastPathComponent), style: .success)
+                    } catch {
+                        store.showToast(error.localizedDescription, style: .error)
+                    }
+                    return
                 }
-                store.showToast(OrbitL10n.fmt("Saved to %@", destinationURL.lastPathComponent), style: .success)
-            } catch {
-                store.showToast(error.localizedDescription, style: .error)
+
+                guard let desktop = store.desktopBridge,
+                      let hostId = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId else {
+                    store.showToast(OrbitL10n.tr("Connect a host to download remote media"), style: .warning)
+                    return
+                }
+                let cwd = store.activeCwd
+                let destPath = destinationURL.path
+                do {
+                    _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                        try desktop.saveMediaFile(hostId: hostId, cwd: cwd, path: targetPath, destinationPath: destPath)
+                    }
+                    store.showToast(OrbitL10n.fmt("Saved to %@", destinationURL.lastPathComponent), style: .success)
+                } catch {
+                    store.showToast(error.localizedDescription, style: .error)
+                }
             }
         }
     }
@@ -5276,20 +8007,36 @@ public struct OrbitMacCodeEditorView: View {
             alert.informativeText = OrbitL10n.fmt("Reloading %@ from disk will discard your unsaved edits.", OrbitPathLogic.basename(path))
             alert.addButton(withTitle: OrbitL10n.tr("Reload & Discard"))
             alert.addButton(withTitle: OrbitL10n.tr("Cancel"))
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            if let destructive = alert.buttons.first {
+                destructive.hasDestructiveAction = true
+            }
+            guard let hostWindow = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: \.isVisible) else {
+                return
+            }
+            alert.beginSheetModal(for: hostWindow) { response in
+                guard response == .alertFirstButtonReturn else { return }
+                Task { @MainActor in
+                    await performReloadFromDisk()
+                }
+            }
+            return
         }
+        Task { @MainActor in
+            await performReloadFromDisk()
+        }
+    }
+
+    private func performReloadFromDisk() async {
         let targetPath = path
         let targetDraftKey = draftKey
-        Task { @MainActor in
-            store.ui.dirtyFileDraftsByKey.removeValue(forKey: targetDraftKey)
-            let reloaded = await store.loadFilePreviewReturning(path: targetPath)
-            guard documentBox.activePath == targetPath else { return }
-            if let reloaded {
-                loadedFile = reloaded
-            }
-            hydrateFromLoadedFile(force: true)
-            refreshDiagnostics()
+        store.ui.dirtyFileDraftsByKey.removeValue(forKey: targetDraftKey)
+        let reloaded = await store.loadFilePreviewReturning(path: targetPath)
+        guard documentBox.activePath == targetPath else { return }
+        if let reloaded {
+            loadedFile = reloaded
         }
+        hydrateFromLoadedFile(force: true)
+        refreshDiagnostics()
     }
 
     private func cancelAllTasks() {
@@ -5302,5 +8049,8 @@ public struct OrbitMacCodeEditorView: View {
         inlineAiTask?.cancel()
         focusClearTask?.cancel()
         ansiTailTask?.cancel()
+        symbolOutlineTask?.cancel()
+        lspServersTask?.cancel()
+        markdownPreviewRefreshTask?.cancel()
     }
 }

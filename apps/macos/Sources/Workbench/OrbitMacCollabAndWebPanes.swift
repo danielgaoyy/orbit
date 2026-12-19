@@ -347,10 +347,19 @@ struct OrbitMacSubagentWorkbenchView: View {
             }
             return selection.managedCard?.isAwaitingPermission ?? false
         }()
+        let isFailed: Bool = {
+            if let desc = selection.providerDescriptor { return desc.status == .failed }
+            let lower = (selection.managedCard?.statusLabel ?? "").lowercased()
+            return lower.contains("err") || lower.contains("fail")
+        }()
+        let hostCard = store.fleet.hosts.first(where: { $0.hostId == hostId })
+        let statusDotColor: Color = isAwaiting
+            ? palette.warning
+            : (isFailed ? palette.danger : (isRunning ? palette.direct : palette.fgFaint))
         let avatarSeed = selection.providerSubagentId ?? selection.managedAgentId ?? "subagent"
 
         VStack(spacing: 0) {
-            // Semantic Header with Parent Breadcrumb, Lineage Popover, Sibling < 1/N > Stepper, Stop & Focus Main
+            // Standard 32pt Semantic Sub-Header: Parent Back, Status Dot, Lineage Popover, Worktree/Host Pills, < 1/N > Sibling Stepper
             HStack(spacing: 6) {
                 if let directParent = lineage.last {
                     Button {
@@ -363,7 +372,7 @@ struct OrbitMacSubagentWorkbenchView: View {
                         }
                     } label: {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(palette.fgMuted)
                             .frame(width: 20, height: 20)
                             .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -374,19 +383,22 @@ struct OrbitMacSubagentWorkbenchView: View {
 
                 OrbitSubagentAvatarView(
                     seed: avatarSeed,
-                    size: 20,
-                    statusDotColor: isAwaiting ? palette.warning : (isRunning ? palette.direct : nil)
+                    size: 18,
+                    statusDotColor: isAwaiting ? palette.warning : (isRunning ? palette.direct : (isFailed ? palette.danger : nil))
                 )
 
                 Button {
                     isLineagePopoverOpen.toggle()
                 } label: {
                     HStack(spacing: 5) {
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 6, height: 6)
                         if let provider = selection.managedCard?.provider {
-                            OrbitProviderIcon(provider: provider, size: 12)
+                            OrbitProviderIcon(provider: provider, size: 11.5)
                         }
                         Text(displayTitle)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
                         if selection.providerSubagentId != nil {
@@ -394,7 +406,7 @@ struct OrbitMacSubagentWorkbenchView: View {
                                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(palette.fgMuted)
                                 .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
+                                .padding(.vertical, 1)
                                 .background(palette.subtleFill, in: Capsule())
                         }
                         if isAwaiting {
@@ -402,15 +414,15 @@ struct OrbitMacSubagentWorkbenchView: View {
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(palette.warning)
                                 .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
+                                .padding(.vertical, 1)
                                 .background(palette.warning.opacity(0.14), in: Capsule())
                         } else if isRunning {
                             ProgressView()
                                 .controlSize(.mini)
-                                .scaleEffect(0.65)
+                                .scaleEffect(0.6)
                         }
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
+                            .font(.system(size: 8, weight: .semibold))
                             .foregroundStyle(palette.fgFaint)
                     }
                 }
@@ -427,24 +439,52 @@ struct OrbitMacSubagentWorkbenchView: View {
                     )
                 }
 
+                if let branch = selection.managedCard?.worktreeBranch, !branch.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 8.5))
+                        Text(branch)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(palette.subtleFill, in: Capsule())
+                }
+
+                if let hostCard, !hostCard.isLocal {
+                    HStack(spacing: 3) {
+                        Image(systemName: "server.rack")
+                            .font(.system(size: 8.5))
+                        Text(hostCard.displayName)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(palette.subtleFill, in: Capsule())
+                }
+
                 Spacer(minLength: 4)
 
                 // Sibling `< 1/N >` Stepper
                 if crew.count > 1, let idx = currentCrewIndex {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 2) {
                         Button {
                             let prevIdx = (idx - 1 + crew.count) % crew.count
                             switchToCrewMember(crew[prevIdx])
                         } label: {
                             Image(systemName: "chevron.left")
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(palette.fgMuted)
-                                .frame(width: 18, height: 20)
+                                .frame(width: 17, height: 18)
                         }
                         .buttonStyle(.plain)
 
                         Text("\(idx + 1)/\(crew.count)")
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(palette.fgSecondary)
 
@@ -453,13 +493,13 @@ struct OrbitMacSubagentWorkbenchView: View {
                             switchToCrewMember(crew[nextIdx])
                         } label: {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(palette.fgMuted)
-                                .frame(width: 18, height: 20)
+                                .frame(width: 17, height: 18)
                         }
                         .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 3)
                     .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .help(OrbitL10n.tr("Switch Between Sibling Subagents"))
                 }
@@ -469,10 +509,10 @@ struct OrbitMacSubagentWorkbenchView: View {
                         interruptAgent(scope: scope)
                     } label: {
                         Label(OrbitL10n.tr("Stop"), systemImage: "stop.fill")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                     }
                     .buttonStyle(.bordered)
-                    .tint(.red)
+                    .tint(palette.danger)
                     .controlSize(.mini)
                 }
 
@@ -481,7 +521,7 @@ struct OrbitMacSubagentWorkbenchView: View {
                         store.selectSession(hostId: scope.hostId, agentId: scope.agentId)
                     } label: {
                         Image(systemName: "arrow.up.left.square")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(palette.fgMuted)
                             .frame(width: 22, height: 22)
                     }
@@ -490,7 +530,7 @@ struct OrbitMacSubagentWorkbenchView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .frame(height: 32)
             .background(palette.drawer)
 
             OrbitMacHairline()
@@ -805,6 +845,8 @@ struct OrbitMacPeerSplitWorkbenchView: View {
 
     @State private var peerStageController = OrbitMacStageConversationController()
     @State private var pinOwnerId: String = "peer-split-\(UUID().uuidString)"
+    @State private var activeOverrideTarget: String? = nil
+    @State private var isPeersPopoverOpen: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     init(
@@ -819,7 +861,7 @@ struct OrbitMacPeerSplitWorkbenchView: View {
 
     private func resolvePeerScope() -> OrbitSessionScopeKey? {
         let fallbackHost = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId ?? ""
-        guard let raw = targetAgentId, !raw.isEmpty else { return nil }
+        guard let raw = (activeOverrideTarget ?? targetAgentId), !raw.isEmpty else { return nil }
         if let sep = raw.range(of: "::") {
             let h = String(raw[..<sep.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             let a = String(raw[sep.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -838,6 +880,17 @@ struct OrbitMacPeerSplitWorkbenchView: View {
             hostDetail?.agents.first(where: { $0.agentId == s.agentId })
                 ?? store.stagePool.existingStore(for: s)?.agentCard
         }
+        let workspacePeers: [FfiAgentCard] = {
+            guard let wsId = peerCard?.workspaceId ?? store.activeWorkspaceId,
+                  !wsId.isEmpty,
+                  let agents = hostDetail?.agents else {
+                return []
+            }
+            return agents
+                .filter { $0.archivedAtRfc3339 == nil && $0.workspaceId == wsId && $0.parentAgentId == nil }
+                .sorted { ($0.createdAtRfc3339 ?? "") < ($1.createdAtRfc3339 ?? "") }
+        }()
+        let currentPeerIdx = scope.flatMap { s in workspacePeers.firstIndex(where: { $0.agentId == s.agentId }) }
         let peerTitle: String = {
             if let handle = peerCard?.handle, !handle.isEmpty {
                 let custom = peerCard?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -847,91 +900,155 @@ struct OrbitMacPeerSplitWorkbenchView: View {
             return scope?.agentId ?? OrbitL10n.tr("Mission Peer")
         }()
         let isBusy = peerCard?.isForegroundRunning ?? peerCard?.isRunning ?? false
+        let isAwaiting = peerCard?.isAwaitingPermission ?? false
+        let isFailed: Bool = {
+            let lower = (peerCard?.statusLabel ?? "").lowercased()
+            return lower.contains("err") || lower.contains("fail")
+        }()
+        let statusDotColor: Color = isAwaiting
+            ? palette.warning
+            : (isFailed ? palette.danger : (isBusy ? palette.direct : palette.fgFaint))
 
         VStack(spacing: 0) {
-            // Peer Split Header: Semantic @handle, Provider Icon, Branch/Host Badges, Board & Focus Swap
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 7) {
-                    if let provider = peerCard?.provider {
-                        OrbitProviderIcon(provider: provider, size: 14)
-                    } else {
-                        Image(systemName: "person.2.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(palette.accentSky)
-                    }
+            // Standard 32pt Semantic Sub-Header: Status Dot, Peer Switcher Popover, Worktree/Host Pills, < 1/N > Sibling Stepper, Board & Focus Swap
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 6, height: 6)
 
-                    Text(peerTitle)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.fgPrimary)
-                        .lineLimit(1)
-
-                    if isBusy {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .scaleEffect(0.65)
-                    } else if peerCard?.isAwaitingPermission == true {
-                        Circle()
-                            .fill(palette.warning)
-                            .frame(width: 7, height: 7)
-                    }
-
-                    if let branch = peerCard?.worktreeBranch, !branch.isEmpty {
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.system(size: 9))
-                            Text(branch)
-                                .font(.system(size: 10, design: .monospaced))
-                                .lineLimit(1)
+                Button {
+                    isPeersPopoverOpen.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        if let provider = peerCard?.provider {
+                            OrbitProviderIcon(provider: provider, size: 12)
+                        } else {
+                            Image(systemName: "person.2.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(palette.accentSky)
                         }
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(palette.subtleFill, in: Capsule())
-                    }
 
-                    if let host = hostCard, !host.isLocal {
+                        Text(peerTitle)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.6)
+                        }
+
+                        if workspacePeers.count > 1 || (peerCard?.taskSummary?.isEmpty == false) {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(palette.fgFaint)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $isPeersPopoverOpen, arrowEdge: .bottom) {
+                    peerRosterPopover(
+                        palette: palette,
+                        hostId: scope?.hostId ?? "",
+                        activeAgentId: scope?.agentId,
+                        summary: peerCard?.taskSummary,
+                        branch: peerCard?.worktreeBranch,
+                        peers: workspacePeers
+                    )
+                }
+
+                if let branch = peerCard?.worktreeBranch, !branch.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 8.5))
+                        Text(branch)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(palette.subtleFill, in: Capsule())
+                }
+
+                if let host = hostCard, !host.isLocal {
+                    HStack(spacing: 3) {
+                        Image(systemName: "server.rack")
+                            .font(.system(size: 8.5))
                         Text(host.displayName)
                             .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(palette.subtleFill, in: Capsule())
+                            .lineLimit(1)
                     }
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(palette.subtleFill, in: Capsule())
+                }
 
-                    Spacer(minLength: 4)
+                Spacer(minLength: 4)
 
+                // Sibling Peer `< 1/N >` Stepper
+                if workspacePeers.count > 1, let idx = currentPeerIdx, let hostId = scope?.hostId {
+                    HStack(spacing: 2) {
+                        Button {
+                            let prev = workspacePeers[(idx - 1 + workspacePeers.count) % workspacePeers.count]
+                            activeOverrideTarget = "\(hostId)::\(prev.agentId)"
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                                .frame(width: 17, height: 18)
+                        }
+                        .buttonStyle(.plain)
+
+                        Text("\(idx + 1)/\(workspacePeers.count)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.fgSecondary)
+
+                        Button {
+                            let next = workspacePeers[(idx + 1) % workspacePeers.count]
+                            activeOverrideTarget = "\(hostId)::\(next.agentId)"
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                                .frame(width: 17, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 3)
+                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .help(OrbitL10n.tr("Switch Between Mission Peers"))
+                }
+
+                Button {
+                    store.openInspectorTab(.board, title: OrbitL10n.tr("Board"))
+                } label: {
+                    Image(systemName: "rectangle.3.group")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help(OrbitL10n.tr("Open Mission Board"))
+
+                if let scope {
                     Button {
-                        store.openInspectorTab(.board, title: OrbitL10n.tr("Board"))
+                        swapWithMainStage(peerScope: scope)
                     } label: {
-                        Image(systemName: "rectangle.3.group")
-                            .font(.system(size: 11))
+                        Image(systemName: "arrow.left.arrow.right.square")
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(palette.fgMuted)
                             .frame(width: 22, height: 22)
                     }
                     .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Open Mission Board"))
-
-                    if let scope {
-                        Button {
-                            swapWithMainStage(peerScope: scope)
-                        } label: {
-                            Label(OrbitL10n.tr("Focus in Main Stage"), systemImage: "arrow.left.arrow.right.square")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-                }
-
-                if let summary = peerCard?.taskSummary, !summary.isEmpty {
-                    Text(summary)
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.fgSecondary)
-                        .lineLimit(2)
+                    .help(OrbitL10n.tr("Focus in Main Stage"))
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
             .background(palette.drawer)
 
             OrbitMacHairline()
@@ -981,6 +1098,9 @@ struct OrbitMacPeerSplitWorkbenchView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .onChange(of: targetAgentId) { _, _ in
+            activeOverrideTarget = nil
+        }
         .task(id: "\(scope?.storageKey ?? "")::\(store.sidePanel.isActiveScopeOpen)") {
             guard store.sidePanel.isActiveScopeOpen, let scope else { return }
             let owner = pinOwnerId
@@ -996,6 +1116,101 @@ struct OrbitMacPeerSplitWorkbenchView: View {
         }
     }
 
+    @ViewBuilder
+    private func peerRosterPopover(
+        palette: OrbitPalette,
+        hostId: String,
+        activeAgentId: String?,
+        summary: String?,
+        branch: String?,
+        peers: [FfiAgentCard]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let summary, !summary.isEmpty {
+                Text(OrbitL10n.tr("Task Summary"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.fgMuted)
+                Text(summary)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.fgSecondary)
+                    .lineLimit(4)
+            }
+
+            if let branch, !branch.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 10))
+                        .foregroundStyle(palette.accentSky)
+                    Text(branch)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(palette.fgSecondary)
+                }
+            }
+
+            if !peers.isEmpty {
+                if summary?.isEmpty == false || branch?.isEmpty == false {
+                    OrbitMacHairline()
+                }
+                Text(OrbitL10n.fmt("Mission Peers (%d)", peers.count))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.fgMuted)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(peers, id: \.agentId) { peer in
+                            let isCurrent = peer.agentId == activeAgentId
+                            let label = peer.handle.map { "@\($0)" } ?? (peer.title.isEmpty ? peer.agentId : peer.title)
+                            Button {
+                                if !hostId.isEmpty {
+                                    activeOverrideTarget = "\(hostId)::\(peer.agentId)"
+                                }
+                                isPeersPopoverOpen = false
+                            } label: {
+                                HStack(spacing: 7) {
+                                    OrbitProviderIcon(provider: peer.provider, size: 12)
+                                    Circle()
+                                        .fill(
+                                            peer.isAwaitingPermission ? palette.warning
+                                            : (peer.isForegroundRunning ? palette.direct : palette.fgFaint)
+                                        )
+                                        .frame(width: 6, height: 6)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(label)
+                                            .font(.system(size: 11.5, weight: isCurrent ? .semibold : .medium))
+                                            .foregroundStyle(palette.fgPrimary)
+                                            .lineLimit(1)
+                                        if let peerBranch = peer.worktreeBranch, !peerBranch.isEmpty {
+                                            Text(peerBranch)
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(palette.fgMuted)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    if isCurrent {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(palette.accentSky)
+                                    }
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .background(
+                                    isCurrent ? palette.activeRowFill : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 200)
+            }
+        }
+        .padding(12)
+        .frame(width: 270)
+        .background(palette.drawer)
+    }
+
     private func swapWithMainStage(peerScope: OrbitSessionScopeKey) {
         let previousMain = store.activeScope
         store.selectSession(hostId: peerScope.hostId, agentId: peerScope.agentId)
@@ -1009,7 +1224,175 @@ struct OrbitMacPeerSplitWorkbenchView: View {
     }
 }
 
-// MARK: - 2. Scope-Isolated Multi-Thread `/btw` Side Question Workbench Pane
+// MARK: - 2. Scope-Isolated Multi-Thread `/btw` Side Question Workbench Pane (M8.1–M8.4)
+
+public enum OrbitSideQuestionSuggestionsLogic {
+    public enum SessionContextState: Equatable, Hashable, Sendable {
+        case running
+        case error
+        case dirtyGit
+        case idle
+    }
+
+    public static func resolveState(
+        isRunning: Bool,
+        hasError: Bool,
+        hasDirtyGit: Bool
+    ) -> SessionContextState {
+        if hasError && !isRunning {
+            return .error
+        }
+        if isRunning {
+            return .running
+        }
+        if hasDirtyGit {
+            return .dirtyGit
+        }
+        return .idle
+    }
+
+    public static func prompts(
+        isRunning: Bool,
+        hasError: Bool,
+        hasDirtyGit: Bool,
+        activeFile: String? = nil
+    ) -> [String] {
+        let state = resolveState(isRunning: isRunning, hasError: hasError, hasDirtyGit: hasDirtyGit)
+        let basename = activeFile
+            .map { OrbitPathLogic.basename($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+
+        switch state {
+        case .running:
+            return [
+                OrbitL10n.tr("Explain what the agent is currently changing and why"),
+                basename.map { OrbitL10n.fmt("What risks or edge cases should we watch for in %@?", $0) }
+                    ?? OrbitL10n.tr("What trade-offs or edge cases exist in this in-flight approach?"),
+                OrbitL10n.tr("Which files and tests will be affected by this turn?"),
+            ]
+        case .error:
+            return [
+                OrbitL10n.tr("Diagnose the root cause of the latest error"),
+                OrbitL10n.tr("What is the minimal safe fix without touching unrelated code?"),
+                basename.map { OrbitL10n.fmt("Walk through the failing path in %@", $0) }
+                    ?? OrbitL10n.tr("Which assumptions or preconditions failed here?"),
+            ]
+        case .dirtyGit:
+            return [
+                OrbitL10n.tr("Review the uncommitted diff for regressions or edge cases"),
+                basename.map { OrbitL10n.fmt("Check %@ for missing error handling or tests", $0) }
+                    ?? OrbitL10n.tr("Suggest missing test cases for the current changes"),
+                OrbitL10n.tr("Draft a concise summary of these uncommitted changes"),
+            ]
+        case .idle:
+            return [
+                basename.map { OrbitL10n.fmt("Explain how %@ fits into the surrounding module", $0) }
+                    ?? OrbitL10n.tr("Summarize the architecture of this module"),
+                OrbitL10n.tr("Identify the key invariants and contracts to preserve here"),
+                OrbitL10n.tr("What are the cleanest next steps for this workspace?"),
+            ]
+        }
+    }
+}
+
+public enum OrbitSideQuestionTracePathLogic {
+    public struct ParsedFileLocation: Equatable, Hashable, Sendable {
+        public let path: String
+        public let line: Int?
+        public let displayText: String
+
+        public init(path: String, line: Int?, displayText: String) {
+            self.path = path
+            self.line = line
+            self.displayText = displayText
+        }
+    }
+
+    private static let knownExtensions: Set<String> = [
+        "swift", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go",
+        "json", "jsonc", "toml", "yaml", "yml", "md", "mdx", "sh", "zsh",
+        "bash", "css", "scss", "html", "htm", "sql", "c", "h", "cc", "cpp",
+        "hpp", "mm", "m", "java", "kt", "kts", "rb", "xml", "plist", "pbxproj",
+        "txt", "lock", "env", "dockerfile",
+    ]
+
+    public static func extractLocations(from text: String) -> [ParsedFileLocation] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let rawTokens = trimmed.split(whereSeparator: { ch in
+            ch.isWhitespace || ch == "`" || ch == "\"" || ch == "'" || ch == "(" || ch == ")"
+                || ch == "[" || ch == "]" || ch == "<" || ch == ">" || ch == "," || ch == ";"
+        })
+
+        var results: [ParsedFileLocation] = []
+        var seen = Set<String>()
+
+        for rawToken in rawTokens {
+            var token = String(rawToken)
+            while let last = token.last, last == "." || last == ":" || last == "!" || last == "?" {
+                token.removeLast()
+            }
+            guard !token.isEmpty else { continue }
+            if token.contains("://") || token.hasPrefix("http:") || token.hasPrefix("https:") {
+                continue
+            }
+            if token.hasPrefix("-"), !token.contains("/") {
+                continue
+            }
+
+            // Parse optional `:line` / `:line-end` / `:line:col` suffix.
+            var candidatePath = token
+            var parsedLine: Int? = nil
+
+            let colonParts = token.split(separator: ":", omittingEmptySubsequences: false)
+            if colonParts.count >= 2 {
+                let firstPart = String(colonParts[0])
+                let secondPart = String(colonParts[1])
+                let lineDigits = secondPart.prefix(while: { $0.isNumber })
+                if !firstPart.isEmpty,
+                   !lineDigits.isEmpty,
+                   let lineNum = Int(lineDigits),
+                   lineNum > 0 {
+                    candidatePath = firstPart
+                    parsedLine = lineNum
+                }
+            }
+
+            let normalizedPath = candidatePath.hasPrefix("./")
+                ? String(candidatePath.dropFirst(2))
+                : candidatePath
+            guard !normalizedPath.isEmpty,
+                  !normalizedPath.hasSuffix("/"),
+                  normalizedPath != "." && normalizedPath != ".." else {
+                continue
+            }
+
+            let hasSlash = normalizedPath.contains("/")
+            let ext = (normalizedPath as NSString).pathExtension.lowercased()
+            let base = (normalizedPath as NSString).lastPathComponent
+            let isKnownExt = !ext.isEmpty && knownExtensions.contains(ext)
+            let isWellKnownName = base == "Makefile" || base == "Dockerfile" || base == "Podfile" || base == "Gemfile"
+
+            guard (hasSlash && !base.isEmpty && base.contains(".")) || isKnownExt || isWellKnownName else {
+                continue
+            }
+            // Reject pure version strings like `1.2.3` or `v1.0.0`.
+            if !hasSlash,
+               normalizedPath.allSatisfy({ $0.isNumber || $0 == "." || $0 == "v" || $0 == "V" }) {
+                continue
+            }
+
+            let display = parsedLine.map { "\(normalizedPath):\($0)" } ?? normalizedPath
+            let dedupKey = "\(normalizedPath)::\(parsedLine ?? 0)"
+            if seen.insert(dedupKey).inserted {
+                results.append(ParsedFileLocation(path: normalizedPath, line: parsedLine, displayText: display))
+                if results.count >= 8 { break }
+            }
+        }
+        return results
+    }
+}
 
 public final class OrbitSideQuestionStreamAdapter: SideQuestionListener, @unchecked Sendable {
     private let onEvent: @Sendable (FfiSideQuestionEvent) -> Void
@@ -1033,6 +1416,8 @@ struct OrbitMacSideQuestionWorkbenchView: View {
     @State private var localThreadKeysByScope: [String: [String]] = [:]
     @State private var expandedTraceByKey: [String: Bool] = [:]
     @State private var composerFocusNonce: Int = 0
+    @State private var isRefreshingSnapshot: Bool = false
+    @State private var pendingForceFreshForkByThreadKey: [String: Bool] = [:]
 
     init(
         store: OrbitMacAppStore,
@@ -1079,6 +1464,58 @@ struct OrbitMacSideQuestionWorkbenchView: View {
         return keys
     }
 
+    private func resolvedProviderAndModel(
+        storageKey: String,
+        meta: OrbitSideQuestionThreadMeta?
+    ) -> (providerKind: FfiProviderKind?, providerLabel: String, modelLabel: String) {
+        let override = store.workbench.sideQuestionModelOverrideByThreadKey[storageKey]
+        let activeAgent = store.activeAgent
+
+        if let override, !override.isInherit {
+            let provSlug = override.provider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let parsedKind = OrbitStageFailoverLogic.parseProviderKind(from: provSlug) ?? activeAgent?.provider ?? store.effectiveComposerProvider
+            let provLabel = provSlug.isEmpty
+                ? OrbitMacComposerLogic.providerDisplayName(parsedKind)
+                : OrbitStageFailoverLogic.displayProviderLabel(for: provSlug)
+            let modelLabel: String = {
+                if let explicit = override.model?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                    return explicit
+                }
+                return OrbitL10n.tr("Default")
+            }()
+            return (parsedKind, provLabel, modelLabel)
+        }
+
+        let providerKind: FfiProviderKind? = {
+            if let raw = meta?.effectiveProvider, let parsed = OrbitStageFailoverLogic.parseProviderKind(from: raw) {
+                return parsed
+            }
+            return activeAgent?.provider ?? store.effectiveComposerProvider
+        }()
+        let providerLabel: String = {
+            if let raw = meta?.effectiveProvider?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return OrbitStageFailoverLogic.displayProviderLabel(for: raw)
+            }
+            if let kind = providerKind {
+                return OrbitMacComposerLogic.providerDisplayName(kind)
+            }
+            return OrbitL10n.tr("Session")
+        }()
+        let modelLabel: String = {
+            if let raw = meta?.effectiveModel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw
+            }
+            if let agentModel = activeAgent?.model?.trimmingCharacters(in: .whitespacesAndNewlines), !agentModel.isEmpty {
+                return agentModel
+            }
+            if let composerModel = store.effectiveComposerModelId?.trimmingCharacters(in: .whitespacesAndNewlines), !composerModel.isEmpty {
+                return composerModel
+            }
+            return OrbitL10n.tr("Default")
+        }()
+        return (providerKind, providerLabel, modelLabel)
+    }
+
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
         let hostId = effectiveHostId
@@ -1088,9 +1525,13 @@ struct OrbitMacSideQuestionWorkbenchView: View {
         let traceSteps = store.ui.sideQuestionStepsByThreadKey[key] ?? []
         let isStreaming = store.ui.sideQuestionStreamingByThreadKey[key] ?? false
         let writeBlockedReason = store.ui.sideQuestionWriteBlockedByThreadKey[key]
+        let meta = store.workbench.sideQuestionMetaByThreadKey[key]
+        let isPendingFreshFork = pendingForceFreshForkByThreadKey[key] ?? false
+        let promotePromptText = messages.last(where: { $0.isUser })?.text
+            ?? messages.last(where: { !$0.isUser && !$0.text.isEmpty })?.text
 
         VStack(spacing: 0) {
-            // Header with Multi-Thread Switcher, `+ New /btw`, Promote & Reset
+            // Header with Multi-Thread Switcher, `+ New /btw`, Split Promote Menu & Reset
             HStack(spacing: 6) {
                 Image(systemName: "bubble.left.and.text.bubble.right")
                     .font(.system(size: 11, weight: .semibold))
@@ -1148,28 +1589,19 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                         )
                     }
                 } else {
-                    if let lastAssistant = messages.last(where: { !$0.isUser && !$0.text.isEmpty }) {
-                        Button {
-                            Task { @MainActor in
-                                await store.promoteSideQuestionToMainSession(
-                                    hostId: hostId,
-                                    agentId: agentId,
-                                    threadKey: activeThreadKey,
-                                    text: lastAssistant.text
-                                )
-                            }
-                        } label: {
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(palette.fgMuted)
-                                .frame(width: 22, height: 22)
-                        }
-                        .buttonStyle(.plain)
-                        .help(OrbitL10n.tr("Promote to Main Session"))
+                    if !messages.isEmpty {
+                        splitPromoteMenu(
+                            palette: palette,
+                            hostId: hostId,
+                            agentId: agentId,
+                            initialPrompt: promotePromptText,
+                            prominent: false
+                        )
                     }
 
                     Button {
                         Task { @MainActor in
+                            pendingForceFreshForkByThreadKey.removeValue(forKey: key)
                             await store.resetSideQuestionThread(
                                 hostId: hostId,
                                 agentId: agentId,
@@ -1188,12 +1620,25 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.vertical, 6)
             .background(palette.drawer)
 
             OrbitMacHairline()
 
-            // Write-Blocked Recovery Banner (`BTW-02`)
+            // M8.1 Standard 32pt Semantic Context Sub-Header
+            sideQuestionContextSubHeader(
+                palette: palette,
+                hostId: hostId,
+                agentId: agentId,
+                storageKey: key,
+                meta: meta,
+                isStreaming: isStreaming,
+                isPendingFreshFork: isPendingFreshFork
+            )
+
+            OrbitMacHairline()
+
+            // M8.2 Write-Blocked Recovery Banner with Split Promote Menu (`BTW-02`)
             if let blocked = writeBlockedReason, !blocked.isEmpty {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.shield.fill")
@@ -1209,21 +1654,13 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                             .foregroundStyle(palette.fgSecondary)
                     }
                     Spacer(minLength: 6)
-                    Button(OrbitL10n.tr("Promote to Main Session")) {
-                        let promptText = messages.last(where: { $0.isUser })?.text
-                            ?? messages.last?.text
-                            ?? blocked
-                        Task { @MainActor in
-                            await store.promoteSideQuestionToMainSession(
-                                hostId: hostId,
-                                agentId: agentId,
-                                threadKey: activeThreadKey,
-                                text: promptText
-                            )
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    splitPromoteMenu(
+                        palette: palette,
+                        hostId: hostId,
+                        agentId: agentId,
+                        initialPrompt: promotePromptText ?? blocked,
+                        prominent: true
+                    )
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -1236,14 +1673,12 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         if messages.isEmpty && traceSteps.isEmpty {
-                            emptySideQuestionPrompts(palette: palette, hostId: hostId, agentId: agentId)
+                            emptySideQuestionPrompts(palette: palette, hostId: hostId, agentId: agentId, storageKey: key)
                         } else {
                             ForEach(messages) { msg in
                                 sideQuestionMessageBubble(
                                     msg: msg,
-                                    palette: palette,
-                                    hostId: hostId,
-                                    agentId: agentId
+                                    palette: palette
                                 )
                                 .id(msg.id)
                             }
@@ -1271,60 +1706,23 @@ struct OrbitMacSideQuestionWorkbenchView: View {
 
             OrbitMacHairline()
 
-            if let pendingContext = store.workbench.pendingSideQuestionContextByThreadKey[key]?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !pendingContext.isEmpty {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "text.quote")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(palette.accentSky)
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(OrbitL10n.tr("Quoted Context"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(palette.fgMuted)
-                        Text(pendingContext)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(palette.fgSecondary)
-                            .lineLimit(3)
-                    }
-                    Spacer(minLength: 4)
-                    Button {
-                        store.workbench.pendingSideQuestionContextByThreadKey.removeValue(forKey: key)
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Remove Quoted Context"))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
-                .padding(.horizontal, 10)
-                .padding(.top, 8)
-                .background(palette.drawer)
-            }
-
-            OrbitMacMiniComposerView(
-                placeholder: OrbitL10n.tr("Ask /btw without interrupting the active turn…"),
+            // M8.3 Rich Liquid Glass Side Question Composer
+            OrbitSideQuestionRichComposerView(
+                store: store,
+                palette: palette,
+                hostId: hostId,
+                storageKey: key,
                 isBusy: isStreaming,
+                sendOnEnter: preferences.sendOnEnter,
+                fontSize: max(12, preferences.density.readingFontSize - 1),
+                focusNonce: composerFocusNonce,
                 onSubmit: { question in
-                    let contextSnippet = store.workbench.pendingSideQuestionContextByThreadKey.removeValue(forKey: key)
-                    Task { @MainActor in
-                        await store.askSideQuestionScoped(
-                            hostId: hostId,
-                            agentId: agentId,
-                            threadKey: activeThreadKey,
-                            question: question,
-                            contextSnippet: contextSnippet
-                        )
-                    }
+                    submitSideQuestion(
+                        question: question,
+                        hostId: hostId,
+                        agentId: agentId,
+                        storageKey: key
+                    )
                 },
                 onStop: {
                     store.cancelSideQuestionScoped(
@@ -1332,10 +1730,7 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                         agentId: effectiveAgentId,
                         threadKey: activeThreadKey
                     )
-                },
-                sendOnEnter: preferences.sendOnEnter,
-                fontSize: max(12, preferences.density.readingFontSize - 1),
-                focusNonce: composerFocusNonce
+                }
             )
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -1370,13 +1765,191 @@ struct OrbitMacSideQuestionWorkbenchView: View {
         }
     }
 
+    // MARK: - M8.1 Standard 32pt Semantic Context Sub-Header
+
     @ViewBuilder
-    private func emptySideQuestionPrompts(palette: OrbitPalette, hostId: String, agentId: String) -> some View {
-        let suggestions: [String] = [
-            OrbitL10n.tr("Explain what the agent is currently changing"),
-            OrbitL10n.tr("Check this diff for edge cases or regressions"),
-            OrbitL10n.tr("Summarize the architecture of this module"),
-        ]
+    private func sideQuestionContextSubHeader(
+        palette: OrbitPalette,
+        hostId: String,
+        agentId: String,
+        storageKey: String,
+        meta: OrbitSideQuestionThreadMeta?,
+        isStreaming: Bool,
+        isPendingFreshFork: Bool
+    ) -> some View {
+        let resolved = resolvedProviderAndModel(storageKey: storageKey, meta: meta)
+        let isWarm = meta?.warm == true
+        let behind = meta?.behindEvents ?? 0
+
+        HStack(spacing: 6) {
+            if let providerKind = resolved.providerKind {
+                OrbitProviderIcon(provider: providerKind, size: 11)
+            }
+
+            Text("\(resolved.providerLabel) · \(resolved.modelLabel) · \(OrbitL10n.tr("Read-only"))")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(palette.fgSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 4)
+
+            if behind > 0 && !isPendingFreshFork {
+                Button {
+                    refreshSideQuestionContext(hostId: hostId, agentId: agentId, storageKey: storageKey)
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(palette.warning)
+                            .frame(width: 5.5, height: 5.5)
+                        Text(
+                            behind == 1
+                                ? OrbitL10n.tr("1 new event · Sync")
+                                : OrbitL10n.fmt("%llu new events · Sync", behind)
+                        )
+                        .font(.system(size: 10, weight: .semibold))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.warning)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(palette.warning.opacity(0.13), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isRefreshingSnapshot || isStreaming)
+                .help(OrbitL10n.tr("Sync side session with latest main conversation events"))
+            } else {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(isWarm ? palette.direct : palette.fgFaint)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(
+                        isPendingFreshFork
+                            ? OrbitL10n.tr("Fresh fork queued")
+                            : (isWarm ? OrbitL10n.tr("Native fork · Cached") : OrbitL10n.tr("Snapshot"))
+                    )
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(isWarm ? palette.fgSecondary : palette.fgMuted)
+                    .lineLimit(1)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(palette.subtleFill, in: Capsule())
+            }
+
+            Button {
+                refreshSideQuestionContext(hostId: hostId, agentId: agentId, storageKey: storageKey)
+            } label: {
+                if isRefreshingSnapshot {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                        .frame(width: 20, height: 20)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 20, height: 20)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(isRefreshingSnapshot || isStreaming || hostId.isEmpty)
+            .help(OrbitL10n.tr("Refresh Snapshot"))
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(palette.elevated.opacity(0.55))
+    }
+
+    // MARK: - M8.2 Split Promote Menu
+
+    @ViewBuilder
+    private func splitPromoteMenu(
+        palette: OrbitPalette,
+        hostId: String,
+        agentId: String,
+        initialPrompt: String?,
+        prominent: Bool
+    ) -> some View {
+        Menu {
+            Button {
+                Task { @MainActor in
+                    await store.promoteSideQuestionToSession(
+                        hostId: hostId,
+                        agentId: agentId,
+                        threadKey: activeThreadKey,
+                        newWorktree: false,
+                        initialPrompt: initialPrompt
+                    )
+                }
+            } label: {
+                Label(OrbitL10n.tr("Promote in Same Directory"), systemImage: "folder")
+            }
+
+            Button {
+                Task { @MainActor in
+                    await store.promoteSideQuestionToSession(
+                        hostId: hostId,
+                        agentId: agentId,
+                        threadKey: activeThreadKey,
+                        newWorktree: true,
+                        initialPrompt: initialPrompt
+                    )
+                }
+            } label: {
+                Label(OrbitL10n.tr("Promote to New Git Worktree"), systemImage: "arrow.triangle.branch")
+            }
+        } label: {
+            if prominent {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(OrbitL10n.tr("Promote"))
+                        .font(.system(size: 11, weight: .semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                }
+                .foregroundStyle(palette.onPrimary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(palette.primary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            } else {
+                Image(systemName: "arrow.up.right.square")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .frame(width: 22, height: 22)
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(OrbitL10n.tr("Promote Side Question to Full Session"))
+    }
+
+    // MARK: - M8.4 Context-Aware Empty Prompts
+
+    @ViewBuilder
+    private func emptySideQuestionPrompts(
+        palette: OrbitPalette,
+        hostId: String,
+        agentId: String,
+        storageKey: String
+    ) -> some View {
+        let activeAgent = store.activeAgent
+        let isRunning = (activeAgent?.isForegroundRunning == true) || (activeAgent?.isRunning == true)
+        let statusLower = (activeAgent?.statusLabel ?? "").lowercased()
+        let hasError = (store.activeStageStore?.loadError?.isEmpty == false)
+            || statusLower.contains("err")
+            || statusLower.contains("fail")
+        let hasDirtyGit = !(store.activeGitReview?.changedFiles.isEmpty ?? true)
+        let activeFile = store.activeStageStore?.insights?.touchedFiles.first?.path
+        let suggestions = OrbitSideQuestionSuggestionsLogic.prompts(
+            isRunning: isRunning,
+            hasError: hasError,
+            hasDirtyGit: hasDirtyGit,
+            activeFile: activeFile
+        )
 
         VStack(alignment: .leading, spacing: 10) {
             Text(OrbitL10n.tr("Ask a read-only side question without interrupting the active turn."))
@@ -1386,17 +1959,12 @@ struct OrbitMacSideQuestionWorkbenchView: View {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(suggestions, id: \.self) { prompt in
                     Button {
-                        let storageKey = store.sideQuestionStorageKey(hostId: hostId, agentId: agentId, threadKey: activeThreadKey)
-                        let contextSnippet = store.workbench.pendingSideQuestionContextByThreadKey.removeValue(forKey: storageKey)
-                        Task { @MainActor in
-                            await store.askSideQuestionScoped(
-                                hostId: hostId,
-                                agentId: agentId,
-                                threadKey: activeThreadKey,
-                                question: prompt,
-                                contextSnippet: contextSnippet
-                            )
-                        }
+                        submitSideQuestion(
+                            question: prompt,
+                            hostId: hostId,
+                            agentId: agentId,
+                            storageKey: storageKey
+                        )
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "sparkle")
@@ -1427,9 +1995,7 @@ struct OrbitMacSideQuestionWorkbenchView: View {
     @ViewBuilder
     private func sideQuestionMessageBubble(
         msg: OrbitSideQuestionMessage,
-        palette: OrbitPalette,
-        hostId: String,
-        agentId: String
+        palette: OrbitPalette
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -1451,25 +2017,25 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                     .help(OrbitL10n.tr("Copy"))
 
                     Button {
-                        Task { @MainActor in
-                            await store.promoteSideQuestionToMainSession(
-                                hostId: hostId,
-                                agentId: agentId,
-                                threadKey: activeThreadKey,
-                                text: msg.text
-                            )
+                        let sendNow = NSEvent.modifierFlags.contains(.shift)
+                        if sendNow {
+                            Task { @MainActor in
+                                await store.sendImmediateMainPrompt(msg.text)
+                            }
+                        } else {
+                            store.sendPromptTextToComposer(msg.text, autoSubmit: false)
                         }
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "arrow.up.right.square")
                                 .font(.system(size: 9.5))
-                            Text(OrbitL10n.tr("Main"))
+                            Text(OrbitL10n.tr("Send to Main"))
                                 .font(.system(size: 10, weight: .medium))
                         }
                         .foregroundStyle(palette.fgMuted)
                     }
                     .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Send to Main Session"))
+                    .help(OrbitL10n.tr("Send to main (⇧-Click to send now)"))
                 }
             }
 
@@ -1543,18 +2109,64 @@ struct OrbitMacSideQuestionWorkbenchView: View {
             if isExpanded {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(steps) { step in
+                        let locations = step.detail.map { OrbitSideQuestionTracePathLogic.extractLocations(from: $0) } ?? []
                         HStack(alignment: .top, spacing: 6) {
                             stepIcon(for: step, palette: palette)
                                 .padding(.top, 2)
-                            VStack(alignment: .leading, spacing: 1) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text(step.label)
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(step.isError ? palette.danger : palette.fgPrimary)
                                 if let detail = step.detail, !detail.isEmpty {
-                                    Text(detail)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(palette.fgMuted)
-                                        .lineLimit(4)
+                                    let trimmedDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if locations.count == 1, locations[0].displayText == trimmedDetail || locations[0].path == trimmedDetail {
+                                        let loc = locations[0]
+                                        Button {
+                                            store.openFileAtLocation(path: loc.path, line: loc.line)
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "doc.text")
+                                                    .font(.system(size: 9))
+                                                Text(loc.displayText)
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .underline()
+                                                    .lineLimit(1)
+                                            }
+                                            .foregroundStyle(palette.accentSky)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(OrbitL10n.fmt("Open %@", loc.displayText))
+                                    } else {
+                                        Text(detail)
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(palette.fgMuted)
+                                            .lineLimit(4)
+                                        if !locations.isEmpty {
+                                            ScrollView(.horizontal, showsIndicators: false) {
+                                                HStack(spacing: 5) {
+                                                    ForEach(locations, id: \.self) { loc in
+                                                        Button {
+                                                            store.openFileAtLocation(path: loc.path, line: loc.line)
+                                                        } label: {
+                                                            HStack(spacing: 3) {
+                                                                Image(systemName: "arrow.up.right.doc")
+                                                                    .font(.system(size: 8.5))
+                                                                Text(loc.displayText)
+                                                                    .font(.system(size: 10, design: .monospaced))
+                                                                    .lineLimit(1)
+                                                            }
+                                                            .foregroundStyle(palette.accentSky)
+                                                            .padding(.horizontal, 6)
+                                                            .padding(.vertical, 2)
+                                                            .background(palette.accentSky.opacity(0.11), in: Capsule())
+                                                        }
+                                                        .buttonStyle(.plain)
+                                                        .help(OrbitL10n.fmt("Open %@", loc.displayText))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Spacer(minLength: 4)
@@ -1594,6 +2206,62 @@ struct OrbitMacSideQuestionWorkbenchView: View {
         }
     }
 
+    private func refreshSideQuestionContext(hostId: String, agentId: String, storageKey: String) {
+        guard !hostId.isEmpty else { return }
+        pendingForceFreshForkByThreadKey[storageKey] = true
+        isRefreshingSnapshot = true
+        Task { @MainActor in
+            defer { isRefreshingSnapshot = false }
+            await store.warmSideQuestionSession(hostId: hostId, agentId: agentId)
+            await store.loadSideQuestionThread(hostId: hostId, agentId: agentId, threadKey: activeThreadKey)
+            store.showToast(OrbitL10n.tr("Synced /btw context snapshot"), style: .info)
+        }
+    }
+
+    private func submitSideQuestion(
+        question: String,
+        hostId: String,
+        agentId: String,
+        storageKey: String
+    ) {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        // Drain quotes & attachments cleanly once before calling `askSideQuestionScoped` so nothing duplicates.
+        var drainedQuotes: [String] = []
+        if let legacy = store.workbench.pendingSideQuestionContextByThreadKey.removeValue(forKey: storageKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacy.isEmpty {
+            drainedQuotes.append(legacy)
+        }
+        if let multi = store.workbench.sideQuestionPendingQuotesByThreadKey.removeValue(forKey: storageKey) {
+            for q in multi {
+                let clean = q.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && !drainedQuotes.contains(clean) {
+                    drainedQuotes.append(clean)
+                }
+            }
+        }
+        let drainedAttachments = store.workbench.sideQuestionPendingAttachmentsByThreadKey.removeValue(forKey: storageKey) ?? []
+        let modelOverride = store.workbench.sideQuestionModelOverrideByThreadKey[storageKey]
+        let forceFresh = pendingForceFreshForkByThreadKey.removeValue(forKey: storageKey) ?? false
+
+        Task { @MainActor in
+            await store.askSideQuestionScoped(
+                hostId: hostId,
+                agentId: agentId,
+                threadKey: activeThreadKey,
+                question: trimmed,
+                contextSnippet: nil,
+                providerOverride: modelOverride?.provider,
+                modelOverride: modelOverride?.model,
+                attachments: drainedAttachments,
+                quotes: drainedQuotes,
+                forceFreshFork: forceFresh
+            )
+        }
+    }
+
     private func createNewThread() {
         var list = availableThreads
         let nextNum = list.count + 1
@@ -1605,7 +2273,862 @@ struct OrbitMacSideQuestionWorkbenchView: View {
     }
 }
 
-// MARK: - 3. Full Mission Board (`BOARD.md` Structured Cards, Inline Title/Goal, CAS Conflict, Reset, Conflicts, Peers, Activity)
+// MARK: - M8.3 Rich Liquid Glass Side Question Composer
+
+private struct OrbitSideQuestionRichComposerView: View {
+    @Bindable var store: OrbitMacAppStore
+    let palette: OrbitPalette
+    let hostId: String
+    let storageKey: String
+    let isBusy: Bool
+    let sendOnEnter: Bool
+    let fontSize: CGFloat
+    let focusNonce: Int
+    let onSubmit: (String) -> Void
+    let onStop: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var draftText: String = ""
+    @State private var hasMarkedText: Bool = false
+    @State private var measuredHeight: CGFloat = 28
+    @State private var isDropTargeted: Bool = false
+    @State private var isWorkspacePickerOpen: Bool = false
+    @State private var workspaceSearchQuery: String = ""
+    @State private var promptHistory: [String] = []
+    @State private var historyCursor: Int? = nil
+    @State private var savedDraftBeforeHistory: String? = nil
+
+    private let minHeight: CGFloat = 28
+    private let maxHeight: CGFloat = 132
+
+    private var combinedQuotes: [String] {
+        var out: [String] = []
+        if let legacy = store.workbench.pendingSideQuestionContextByThreadKey[storageKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacy.isEmpty {
+            out.append(legacy)
+        }
+        for q in store.workbench.sideQuestionPendingQuotesByThreadKey[storageKey] ?? [] {
+            let clean = q.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && !out.contains(clean) {
+                out.append(clean)
+            }
+        }
+        return out
+    }
+
+    private var pendingAttachments: [OrbitSideQuestionAttachmentDraft] {
+        store.workbench.sideQuestionPendingAttachmentsByThreadKey[storageKey] ?? []
+    }
+
+    private var activeOverride: OrbitSideQuestionModelOverride? {
+        store.workbench.sideQuestionModelOverrideByThreadKey[storageKey]
+    }
+
+    private var availableCatalogs: [FfiProviderModelCatalog] {
+        if let hostCatalogs = store.fleet.hostDetailsById[hostId]?.providerCatalogs, !hostCatalogs.isEmpty {
+            return hostCatalogs
+        }
+        if let activeHostCatalogs = store.fleet.activeHostDetail?.providerCatalogs, !activeHostCatalogs.isEmpty {
+            return activeHostCatalogs
+        }
+        if !store.activeProviderCatalogs.isEmpty {
+            return store.activeProviderCatalogs
+        }
+        let standard: [FfiProviderKind] = [.claudeCode, .codex, .geminiCli, .antigravity]
+        return standard.map { fallbackProviderCatalog(provider: $0) }
+    }
+
+    private var overridePillLabel: String {
+        guard let override = activeOverride, !override.isInherit else {
+            return OrbitL10n.tr("Inherit session")
+        }
+        let prov = override.provider.map { OrbitStageFailoverLogic.displayProviderLabel(for: $0) } ?? ""
+        if let model = override.model, !model.isEmpty {
+            return prov.isEmpty ? model : "\(prov) · \(model)"
+        }
+        return prov.isEmpty ? OrbitL10n.tr("Inherit session") : prov
+    }
+
+    var body: some View {
+        let quotes = combinedQuotes
+        let attachments = pendingAttachments
+        let canSend = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let showStop = isBusy && !canSend
+        let clampedHeight = clampHeight(draftText.isEmpty && !hasMarkedText ? minHeight : measuredHeight)
+        let sendHint = sendOnEnter
+            ? "↵ \(OrbitL10n.tr("Send")) · ⇧↵ \(OrbitL10n.tr("Newline")) · Esc \(OrbitL10n.tr("Main"))"
+            : "⌘↵ \(OrbitL10n.tr("Send")) · Esc \(OrbitL10n.tr("Main"))"
+
+        VStack(alignment: .leading, spacing: 6) {
+            // Removable Multi-Quote & Attachment Chips Strip
+            if !quotes.isEmpty || !attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(Array(quotes.enumerated()), id: \.offset) { _, snippet in
+                            HStack(spacing: 4) {
+                                Image(systemName: "text.quote")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(palette.accentSky)
+                                Text(snippet.replacingOccurrences(of: "\n", with: " "))
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(palette.fgSecondary)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 160, alignment: .leading)
+                                Button {
+                                    removeQuote(snippet)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(palette.fgMuted)
+                                }
+                                .buttonStyle(.plain)
+                                .help(OrbitL10n.tr("Remove Quote"))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(palette.elevated, in: Capsule())
+                            .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                        }
+
+                        ForEach(attachments) { item in
+                            let isImg = (item.mimeType ?? "").lowercased().hasPrefix("image/")
+                            HStack(spacing: 4) {
+                                Image(systemName: item.isWorkspaceFile ? "doc.text" : (isImg ? "photo" : "paperclip"))
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(palette.accentSky)
+                                Text(item.displayName)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 140, alignment: .leading)
+                                Button {
+                                    removeAttachment(id: item.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(palette.fgMuted)
+                                }
+                                .buttonStyle(.plain)
+                                .help(OrbitL10n.tr("Remove Attachment"))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(palette.subtleFill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                }
+                .padding(.top, 7)
+            }
+
+            // Text Input Area
+            ZStack(alignment: .topLeading) {
+                if draftText.isEmpty && !hasMarkedText {
+                    Text(OrbitL10n.tr("Ask /btw without interrupting the active turn…"))
+                        .font(.system(size: fontSize, weight: .regular))
+                        .foregroundStyle(Color(nsColor: .placeholderTextColor))
+                        .padding(.leading, OrbitMacComposerLogic.editorCaretClearancePadding)
+                        .padding(.top, 4)
+                        .lineLimit(1)
+                        .allowsHitTesting(false)
+                }
+
+                OrbitSideQuestionComposerTextViewBridge(
+                    text: $draftText,
+                    hasMarkedText: $hasMarkedText,
+                    measuredHeight: $measuredHeight,
+                    fontSize: fontSize,
+                    minHeight: minHeight,
+                    maxHeight: maxHeight,
+                    sendOnEnter: sendOnEnter,
+                    focusNonce: focusNonce,
+                    onTextEdited: {
+                        historyCursor = nil
+                        savedDraftBeforeHistory = nil
+                    },
+                    onSubmit: submitNow,
+                    onEscapeKey: returnFocusToMainStageComposer,
+                    onHistoryNavigate: handleHistoryNavigate,
+                    onDropFiles: attachLocalURLs,
+                    onDragTargetedChanged: { targeted in
+                        if isDropTargeted != targeted {
+                            isDropTargeted = targeted
+                        }
+                    }
+                )
+                .frame(height: clampedHeight)
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, (quotes.isEmpty && attachments.isEmpty) ? 6 : 0)
+
+            // Compact Control Bar: `+` Attach Menu, Model/Provider Override Picker, Send/Stop Button
+            HStack(spacing: 6) {
+                Menu {
+                    Button {
+                        presentLocalAttachmentPicker()
+                    } label: {
+                        Label(OrbitL10n.tr("Attach Local File or Image…"), systemImage: "paperclip")
+                    }
+
+                    Button {
+                        store.ensureWorkspaceFilesLoaded()
+                        workspaceSearchQuery = ""
+                        isWorkspacePickerOpen = true
+                    } label: {
+                        Label(OrbitL10n.tr("Attach Workspace File…"), systemImage: "folder.badge.plus")
+                    }
+
+                    let recentFiles = Array((store.activeStageStore?.insights?.touchedFiles ?? []).prefix(5))
+                    if !recentFiles.isEmpty {
+                        Divider()
+                        Section(OrbitL10n.tr("Recent Session Files")) {
+                            ForEach(recentFiles, id: \.path) { touched in
+                                Button {
+                                    attachWorkspaceFile(path: touched.path)
+                                } label: {
+                                    Label(OrbitPathLogic.basename(touched.path), systemImage: "doc.text")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(palette.subtleFill, in: Circle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(OrbitL10n.tr("Attach file, image, or workspace context"))
+                .popover(isPresented: $isWorkspacePickerOpen, arrowEdge: .top) {
+                    workspaceFilePickerPopover
+                }
+
+                // Model / Provider Override Picker
+                Menu {
+                    Button {
+                        store.workbench.sideQuestionModelOverrideByThreadKey.removeValue(forKey: storageKey)
+                    } label: {
+                        HStack {
+                            Text(OrbitL10n.tr("Inherit session"))
+                            if activeOverride == nil || activeOverride?.isInherit == true {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    ForEach(availableCatalogs, id: \.provider) { catalog in
+                        let provSlug = OrbitStageFailoverLogic.wireProviderSlug(for: catalog.provider)
+                        let provTitle = OrbitMacComposerLogic.providerDisplayName(catalog.provider)
+                        Menu(provTitle) {
+                            Button {
+                                store.workbench.sideQuestionModelOverrideByThreadKey[storageKey] =
+                                    OrbitSideQuestionModelOverride(provider: provSlug, model: nil)
+                            } label: {
+                                Text(OrbitL10n.tr("Provider Default"))
+                            }
+                            if !catalog.models.isEmpty {
+                                Divider()
+                                ForEach(catalog.models, id: \.id) { spec in
+                                    Button {
+                                        store.workbench.sideQuestionModelOverrideByThreadKey[storageKey] =
+                                            OrbitSideQuestionModelOverride(provider: provSlug, model: spec.id)
+                                    } label: {
+                                        Text(spec.label.isEmpty ? spec.id : spec.label)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "cpu")
+                            .font(.system(size: 9.5, weight: .medium))
+                        Text(overridePillLabel)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 7.5, weight: .semibold))
+                    }
+                    .foregroundStyle(
+                        (activeOverride == nil || activeOverride?.isInherit == true)
+                            ? palette.fgMuted
+                            : palette.accentSky
+                    )
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(palette.subtleFill.opacity(0.75), in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .frame(maxWidth: 180, alignment: .leading)
+                .help(OrbitL10n.tr("Override provider or model for this /btw thread"))
+
+                Spacer(minLength: 4)
+
+                Group {
+                    if showStop {
+                        Button(action: onStop) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .frame(width: 13, height: 13)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.circle)
+                        .controlSize(.small)
+                        .tint(palette.danger)
+                        .help(OrbitL10n.tr("Stop /btw"))
+                    } else {
+                        Button(action: submitNow) {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 11, weight: .semibold))
+                                .frame(width: 13, height: 13)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.circle)
+                        .controlSize(.small)
+                        .disabled(!canSend)
+                        .help("\(OrbitL10n.tr("Send")) (\(sendHint))")
+                    }
+                }
+                .contentTransition(.symbolEffect(.replace))
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 7)
+        }
+        .orbitLiquidGlassSurface(cornerRadius: 16)
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(palette.accentSky.opacity(0.8), lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            loadDroppedFileURLs(from: providers, onLoaded: attachLocalURLs)
+        }
+        .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: showStop)
+        .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isDropTargeted)
+    }
+
+    @ViewBuilder
+    private var workspaceFilePickerPopover: some View {
+        let query = workspaceSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered: [String] = {
+            let all = store.activeWorkspaceFiles
+            if query.isEmpty {
+                return Array(all.prefix(40))
+            }
+            return Array(all.filter { $0.lowercased().contains(query) }.prefix(40))
+        }()
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.fgMuted)
+                TextField(OrbitL10n.tr("Filter workspace files…"), text: $workspaceSearchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(palette.code, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            if filtered.isEmpty {
+                Text(
+                    store.activeWorkspaceFiles.isEmpty
+                        ? OrbitL10n.tr("Loading workspace files…")
+                        : OrbitL10n.tr("No matching workspace files")
+                )
+                .font(.system(size: 11))
+                .foregroundStyle(palette.fgMuted)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(filtered, id: \.self) { path in
+                            Button {
+                                attachWorkspaceFile(path: path)
+                                isWorkspacePickerOpen = false
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: OrbitFileTreeModel.sfSymbolName(forFilename: OrbitPathLogic.basename(path)))
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(palette.fgMuted)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(OrbitPathLogic.basename(path))
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(palette.fgPrimary)
+                                            .lineLimit(1)
+                                        Text(path)
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundStyle(palette.fgFaint)
+                                            .lineLimit(1)
+                                            .truncationMode(.head)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+        }
+        .padding(10)
+        .frame(width: 280)
+        .background(palette.drawer)
+    }
+
+    private func clampHeight(_ raw: CGFloat) -> CGFloat {
+        guard raw.isFinite, raw > 0 else { return minHeight }
+        return min(maxHeight, max(minHeight, ceil(raw)))
+    }
+
+    private func submitNow() {
+        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if promptHistory.last != trimmed {
+            promptHistory.append(trimmed)
+            if promptHistory.count > 32 {
+                promptHistory.removeFirst(promptHistory.count - 32)
+            }
+        }
+        historyCursor = nil
+        savedDraftBeforeHistory = nil
+        draftText = ""
+        measuredHeight = minHeight
+        onSubmit(trimmed)
+    }
+
+    private func returnFocusToMainStageComposer() -> Bool {
+        if let controller = (NSApp.keyWindow?.windowController as? MainWorkspaceWindowController)
+            ?? (NSApp.mainWindow?.windowController as? MainWorkspaceWindowController) {
+            controller.focusComposer()
+            return true
+        }
+        return false
+    }
+
+    private func handleHistoryNavigate(_ delta: Int) -> Bool {
+        guard delta != 0, !promptHistory.isEmpty else { return false }
+        if delta < 0 {
+            guard draftText.isEmpty || historyCursor != nil else { return false }
+            if let current = historyCursor {
+                guard current > 0 else { return false }
+                let next = max(0, current + delta)
+                historyCursor = next
+                draftText = promptHistory[next]
+                return true
+            } else {
+                savedDraftBeforeHistory = draftText
+                let next = max(0, promptHistory.count + delta)
+                historyCursor = next
+                draftText = promptHistory[next]
+                return true
+            }
+        } else {
+            guard let current = historyCursor else { return false }
+            let next = current + delta
+            if next >= promptHistory.count {
+                historyCursor = nil
+                draftText = savedDraftBeforeHistory ?? ""
+                savedDraftBeforeHistory = nil
+                return true
+            }
+            historyCursor = next
+            draftText = promptHistory[next]
+            return true
+        }
+    }
+
+    private func removeQuote(_ snippet: String) {
+        if let legacy = store.workbench.pendingSideQuestionContextByThreadKey[storageKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           legacy == snippet {
+            store.workbench.pendingSideQuestionContextByThreadKey.removeValue(forKey: storageKey)
+        }
+        if var list = store.workbench.sideQuestionPendingQuotesByThreadKey[storageKey] {
+            list.removeAll { $0.trimmingCharacters(in: .whitespacesAndNewlines) == snippet }
+            if list.isEmpty {
+                store.workbench.sideQuestionPendingQuotesByThreadKey.removeValue(forKey: storageKey)
+            } else {
+                store.workbench.sideQuestionPendingQuotesByThreadKey[storageKey] = list
+            }
+        }
+    }
+
+    private func removeAttachment(id: String) {
+        guard var list = store.workbench.sideQuestionPendingAttachmentsByThreadKey[storageKey] else { return }
+        list.removeAll { $0.id == id }
+        if list.isEmpty {
+            store.workbench.sideQuestionPendingAttachmentsByThreadKey.removeValue(forKey: storageKey)
+        } else {
+            store.workbench.sideQuestionPendingAttachmentsByThreadKey[storageKey] = list
+        }
+    }
+
+    private func attachWorkspaceFile(path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var list = store.workbench.sideQuestionPendingAttachmentsByThreadKey[storageKey] ?? []
+        guard !list.contains(where: { $0.path == trimmed && $0.isWorkspaceFile }) else { return }
+        let ext = (trimmed as NSString).pathExtension
+        let mime = ext.isEmpty ? nil : UTType(filenameExtension: ext)?.preferredMIMEType
+        list.append(
+            OrbitSideQuestionAttachmentDraft(
+                displayName: OrbitPathLogic.basename(trimmed),
+                path: trimmed,
+                mimeType: mime,
+                isWorkspaceFile: true
+            )
+        )
+        store.workbench.sideQuestionPendingAttachmentsByThreadKey[storageKey] = list
+    }
+
+    private func attachLocalURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        var list = store.workbench.sideQuestionPendingAttachmentsByThreadKey[storageKey] ?? []
+        for url in urls {
+            let path = url.path
+            guard !path.isEmpty, !list.contains(where: { $0.path == path && !$0.isWorkspaceFile }) else { continue }
+            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+            list.append(
+                OrbitSideQuestionAttachmentDraft(
+                    displayName: url.lastPathComponent,
+                    path: path,
+                    mimeType: mime,
+                    isWorkspaceFile: false
+                )
+            )
+        }
+        store.workbench.sideQuestionPendingAttachmentsByThreadKey[storageKey] = list
+    }
+
+    private func presentLocalAttachmentPicker() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = OrbitL10n.tr("Attach")
+        let handleSelection: @MainActor (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, !panel.urls.isEmpty else { return }
+            attachLocalURLs(panel.urls)
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            panel.beginSheetModal(for: window) { response in
+                Task { @MainActor in handleSelection(response) }
+            }
+        } else {
+            panel.begin { response in
+                Task { @MainActor in handleSelection(response) }
+            }
+        }
+    }
+
+    private func loadDroppedFileURLs(
+        from providers: [NSItemProvider],
+        onLoaded: @escaping ([URL]) -> Void
+    ) -> Bool {
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !fileProviders.isEmpty else { return false }
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in fileProviders {
+                let resolved: URL? = await withCheckedContinuation { continuation in
+                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                        if let data = item as? Data,
+                           let url = URL(dataRepresentation: data, relativeTo: nil) {
+                            continuation.resume(returning: url)
+                        } else if let url = item as? URL {
+                            continuation.resume(returning: url)
+                        } else if let nsurl = item as? NSURL {
+                            continuation.resume(returning: nsurl as URL)
+                        } else {
+                            continuation.resume(returning: nil)
+                        }
+                    }
+                }
+                if let resolved { urls.append(resolved) }
+            }
+            if !urls.isEmpty { onLoaded(urls) }
+        }
+        return true
+    }
+}
+
+private struct OrbitSideQuestionComposerTextViewBridge: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var hasMarkedText: Bool
+    @Binding var measuredHeight: CGFloat
+    let fontSize: CGFloat
+    let minHeight: CGFloat
+    let maxHeight: CGFloat
+    let sendOnEnter: Bool
+    let focusNonce: Int
+    let onTextEdited: () -> Void
+    let onSubmit: () -> Void
+    let onEscapeKey: () -> Bool
+    let onHistoryNavigate: (Int) -> Bool
+    let onDropFiles: ([URL]) -> Void
+    let onDragTargetedChanged: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = OrbitSideQuestionScrollView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+
+        let textView = OrbitMacComposerTextView()
+        let coordinator = context.coordinator
+        textView.delegate = coordinator
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        textView.minMeasuredHeight = minHeight
+        textView.maxMeasuredHeight = maxHeight
+        textView.minSize = NSSize(width: 0, height: minHeight)
+        textView.sendOnEnter = sendOnEnter
+        _ = textView.applyFontIfNeeded(fontSize)
+
+        textView.onSubmitRequested = { [weak coordinator] in
+            coordinator?.parent.onSubmit()
+        }
+        textView.onEscapeKey = { [weak coordinator] in
+            coordinator?.parent.onEscapeKey() ?? false
+        }
+        textView.onHistoryNavigate = { [weak coordinator] delta in
+            coordinator?.parent.onHistoryNavigate(delta) ?? false
+        }
+        textView.onFilesDropped = { [weak coordinator] urls in
+            coordinator?.parent.onDropFiles(urls)
+        }
+        textView.onDragTargetedChanged = { [weak coordinator] targeted in
+            coordinator?.parent.onDragTargetedChanged(targeted)
+        }
+        textView.onMarkedTextStateChanged = { [weak coordinator] marked in
+            coordinator?.handleMarkedTextChanged(marked)
+        }
+        textView.onMeasuredHeightChanged = { [weak coordinator] nextHeight in
+            guard let coordinator else { return }
+            if abs(coordinator.parent.measuredHeight - nextHeight) > 0.5 {
+                coordinator.parent.measuredHeight = nextHeight
+            }
+        }
+
+        coordinator.lastSyncedText = textView.string
+        scrollView.documentView = textView
+        coordinator.textView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.parent = self
+        guard let textView = scrollView.documentView as? OrbitMacComposerTextView else { return }
+
+        textView.sendOnEnter = sendOnEnter
+        textView.minMeasuredHeight = minHeight
+        textView.maxMeasuredHeight = maxHeight
+        let fontChanged = textView.applyFontIfNeeded(fontSize)
+
+        let storageLength = textView.textStorage?.length ?? 0
+        let matchesLastSynced = (text == coordinator.lastSyncedText && storageLength == text.utf16.count)
+        let needsTextReplace = !matchesLastSynced && !textView.hasMarkedText() && (textView.string != text)
+
+        if needsTextReplace {
+            textView.resetForProgrammaticReplacement()
+            let newLength = (text as NSString).length
+            coordinator.isApplyingUpdate = true
+            textView.string = text
+            coordinator.lastSyncedText = text
+            textView.setSelectedRange(NSRange(location: newLength, length: 0))
+            coordinator.isApplyingUpdate = false
+            textView.reportMeasuredHeightIfNeeded(
+                forAvailableWidth: scrollView.contentSize.width,
+                allowMaxHeightFastPath: false
+            )
+            if text.isEmpty {
+                scrollView.contentView.setBoundsOrigin(.zero)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            } else {
+                textView.scrollRangeToVisible(textView.selectedRange())
+            }
+        } else if fontChanged {
+            textView.reportMeasuredHeightIfNeeded(
+                forAvailableWidth: scrollView.contentSize.width,
+                allowMaxHeightFastPath: false
+            )
+        }
+
+        if coordinator.lastFocusNonce != focusNonce {
+            coordinator.lastFocusNonce = focusNonce
+            DispatchQueue.main.async {
+                textView.window?.makeFirstResponder(textView)
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: OrbitSideQuestionComposerTextViewBridge
+        weak var textView: OrbitMacComposerTextView?
+        var lastFocusNonce: Int = 0
+        var lastSyncedText: String = ""
+        var wasMarkedTextActive: Bool = false
+        var isApplyingUpdate: Bool = false
+
+        init(parent: OrbitSideQuestionComposerTextViewBridge) {
+            self.parent = parent
+        }
+
+        func handleMarkedTextChanged(_ marked: Bool) {
+            guard marked != wasMarkedTextActive else { return }
+            wasMarkedTextActive = marked
+            if parent.hasMarkedText != marked {
+                parent.hasMarkedText = marked
+            }
+            if !marked, let tv = textView {
+                let current = tv.string
+                lastSyncedText = current
+                if parent.text != current {
+                    parent.text = current
+                    parent.onTextEdited()
+                }
+            }
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard !isApplyingUpdate, let tv = textView else { return }
+            let marked = tv.hasMarkedText()
+            wasMarkedTextActive = marked
+            if parent.hasMarkedText != marked {
+                parent.hasMarkedText = marked
+            }
+            guard !marked else { return }
+            let currentText = tv.string
+            lastSyncedText = currentText
+            if parent.text != currentText {
+                parent.text = currentText
+                parent.onTextEdited()
+            }
+        }
+    }
+}
+
+@MainActor
+private final class OrbitSideQuestionScrollView: NSScrollView {
+    private var lastLaidOutWidth: CGFloat = 0
+
+    override func layout() {
+        super.layout()
+        let width = contentSize.width
+        guard width > 1, abs(width - lastLaidOutWidth) > 0.5 else { return }
+        lastLaidOutWidth = width
+        if let tv = documentView as? OrbitMacComposerTextView {
+            if abs(tv.frame.width - width) > 0.5 {
+                tv.setFrameSize(NSSize(width: width, height: max(tv.frame.height, contentSize.height)))
+            }
+            tv.reportMeasuredHeightIfNeeded(forAvailableWidth: width, allowMaxHeightFastPath: false)
+        }
+    }
+}
+
+// MARK: - 3. Full Mission Board (`BOARD.md` Structured Cards, Cached Parsing, Inline Title/Goal, CAS Conflict, Reset, Conflicts, Peers, Activity)
+
+public enum OrbitBoardDerivedStateLogic {
+    public struct Snapshot: Equatable, Sendable {
+        public let peers: [FfiAgentCard]
+        public let activeConflicts: [FfiWorkspaceEvent]
+        public let touchedFiles: [String]
+        public let sortedRecentEvents: [FfiWorkspaceEvent]
+
+        public init(
+            peers: [FfiAgentCard] = [],
+            activeConflicts: [FfiWorkspaceEvent] = [],
+            touchedFiles: [String] = [],
+            sortedRecentEvents: [FfiWorkspaceEvent] = []
+        ) {
+            self.peers = peers
+            self.activeConflicts = activeConflicts
+            self.touchedFiles = touchedFiles
+            self.sortedRecentEvents = sortedRecentEvents
+        }
+    }
+
+    public static func derive(
+        workspaceId: String,
+        agents: [FfiAgentCard],
+        events: [FfiWorkspaceEvent]
+    ) -> Snapshot {
+        guard !workspaceId.isEmpty else { return Snapshot() }
+
+        let peers = agents
+            .filter { $0.archivedAtRfc3339 == nil && $0.workspaceId == workspaceId }
+            .sorted { $0.updatedAtRfc3339 > $1.updatedAtRfc3339 }
+
+        var resolvedSeqByPath: [String: UInt64] = [:]
+        var latestWarningByPath: [String: FfiWorkspaceEvent] = [:]
+        for ev in events {
+            let key = OrbitPathLogic.normalizePath(ev.filePath ?? ev.summary)
+            switch ev.kind {
+            case .conflictResolved:
+                resolvedSeqByPath[key] = max(resolvedSeqByPath[key] ?? 0, ev.seq)
+            case .conflictWarning:
+                if let prev = latestWarningByPath[key], prev.seq > ev.seq {
+                    continue
+                }
+                latestWarningByPath[key] = ev
+            default:
+                break
+            }
+        }
+        let activeConflicts = latestWarningByPath.compactMap { key, ev in
+            let resolvedSeq = resolvedSeqByPath[key] ?? 0
+            return ev.seq > resolvedSeq ? ev : nil
+        }.sorted { $0.seq > $1.seq }
+
+        let sortedAll = events.sorted { $0.seq > $1.seq }
+        var seen = Set<String>()
+        var touchedFiles: [String] = []
+        for ev in sortedAll {
+            guard let path = ev.filePath, !path.isEmpty else { continue }
+            if seen.insert(path).inserted {
+                touchedFiles.append(path)
+                if touchedFiles.count >= 24 { break }
+            }
+        }
+
+        return Snapshot(
+            peers: peers,
+            activeConflicts: activeConflicts,
+            touchedFiles: touchedFiles,
+            sortedRecentEvents: Array(sortedAll.prefix(40))
+        )
+    }
+}
 
 private enum OrbitBoardViewMode: String, CaseIterable {
     case structured
@@ -1623,6 +3146,10 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
     @State private var hasCasConflict: Bool = false
     @State private var serverConflictRevision: UInt64? = nil
     @State private var isSavingBoard: Bool = false
+
+    // M9.4 Cached parsed BOARD.md + sorted peer/conflict/activity arrays (never re-parsed in `body`)
+    @State private var cachedParsedBoard = OrbitParsedBoardDocument(extractedGoal: nil, sections: [])
+    @State private var cachedDerived = OrbitBoardDerivedStateLogic.Snapshot()
 
     // Inline workspace title & goal editing
     @State private var isEditingTitle: Bool = false
@@ -1656,50 +3183,6 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
         return store.fleet.hostDetailsById[hostId]?.workspaceEvents[workspaceId] ?? []
     }
 
-    private var workspacePeers: [FfiAgentCard] {
-        guard !workspaceId.isEmpty else { return [] }
-        return (store.fleet.hostDetailsById[hostId]?.agents ?? [])
-            .filter { $0.archivedAtRfc3339 == nil && $0.workspaceId == workspaceId }
-            .sorted { $0.updatedAtRfc3339 > $1.updatedAtRfc3339 }
-    }
-
-    /// Active unresolved file conflicts derived from `.conflictWarning` vs `.conflictResolved` events.
-    private var activeConflicts: [FfiWorkspaceEvent] {
-        var resolvedSeqByPath: [String: UInt64] = [:]
-        var latestWarningByPath: [String: FfiWorkspaceEvent] = [:]
-        for ev in workspaceEvents {
-            let key = OrbitPathLogic.normalizePath(ev.filePath ?? ev.summary)
-            switch ev.kind {
-            case .conflictResolved:
-                resolvedSeqByPath[key] = max(resolvedSeqByPath[key] ?? 0, ev.seq)
-            case .conflictWarning:
-                if let prev = latestWarningByPath[key], prev.seq > ev.seq {
-                    continue
-                }
-                latestWarningByPath[key] = ev
-            default:
-                break
-            }
-        }
-        return latestWarningByPath.compactMap { key, ev in
-            let resolvedSeq = resolvedSeqByPath[key] ?? 0
-            return ev.seq > resolvedSeq ? ev : nil
-        }.sorted { $0.seq > $1.seq }
-    }
-
-    private var touchedFiles: [String] {
-        var seen = Set<String>()
-        var out: [String] = []
-        for ev in workspaceEvents.sorted(by: { $0.seq > $1.seq }) {
-            guard let path = ev.filePath, !path.isEmpty else { continue }
-            if seen.insert(path).inserted {
-                out.append(path)
-                if out.count >= 24 { break }
-            }
-        }
-        return out
-    }
-
     private var isBoardDirty: Bool {
         let serverContent = store.activeWorkspaceBoard?.content ?? ""
         return viewMode == .markdown && boardDraft != serverContent
@@ -1708,7 +3191,9 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
         let board = store.activeWorkspaceBoard
-        let parsedBoard = OrbitBoardParser.parse(board?.content ?? "")
+        let hostDetail = store.fleet.hostDetailsById[hostId]
+        let boardParseKey = "\(workspaceId)::\(board?.revision ?? 0)::\(board?.content.utf8.count ?? 0)::\(board?.content.hashValue ?? 0)"
+        let derivedStateKey = "\(hostId)::\(workspaceId)::\(hostDetail?.revision ?? 0)::\(workspaceEvents.count)"
 
         VStack(spacing: 0) {
             boardHeader(palette: palette, board: board)
@@ -1770,16 +3255,16 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                         // 1. Editable Mission Goal Card
                         missionGoalCard(
                             palette: palette,
-                            goal: activeWorkspace?.missionGoal ?? parsedBoard.extractedGoal ?? ""
+                            goal: activeWorkspace?.missionGoal ?? cachedParsedBoard.extractedGoal ?? ""
                         )
 
                         // 2. Active File Conflict Alerts
-                        if !activeConflicts.isEmpty {
-                            conflictAlertsSection(palette: palette, conflicts: activeConflicts)
+                        if !cachedDerived.activeConflicts.isEmpty {
+                            conflictAlertsSection(palette: palette, conflicts: cachedDerived.activeConflicts)
                         }
 
                         // 3. Structured Board Sections (Decisions / Tasks / Findings / Notes)
-                        if parsedBoard.sections.isEmpty {
+                        if cachedParsedBoard.sections.isEmpty {
                             OrbitMacSurfaceCard(cornerRadius: 10, fill: palette.elevated) {
                                 HStack(spacing: 8) {
                                     Text(OrbitL10n.tr("No structured BOARD.md entries yet."))
@@ -1797,7 +3282,7 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                                 .padding(12)
                             }
                         } else {
-                            ForEach(parsedBoard.sections) { section in
+                            ForEach(cachedParsedBoard.sections) { section in
                                 OrbitMacSurfaceCard(cornerRadius: 10, fill: palette.elevated) {
                                     VStack(alignment: .leading, spacing: 6) {
                                         HStack(spacing: 6) {
@@ -1823,15 +3308,19 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                         }
 
                         // 4. Active Peers Roster (+ Spawn Peer + Click to Peer Split)
-                        activePeersSection(palette: palette, peers: workspacePeers)
+                        activePeersSection(palette: palette, peers: cachedDerived.peers)
 
                         // 5. Touched Files Summary
-                        if !touchedFiles.isEmpty {
-                            touchedFilesSection(palette: palette, files: touchedFiles)
+                        if !cachedDerived.touchedFiles.isEmpty {
+                            touchedFilesSection(palette: palette, files: cachedDerived.touchedFiles)
                         }
 
                         // 6. Collapsible Workspace Activity Feed
-                        activityFeedSection(palette: palette, events: workspaceEvents)
+                        activityFeedSection(
+                            palette: palette,
+                            totalCount: workspaceEvents.count,
+                            sortedEvents: cachedDerived.sortedRecentEvents
+                        )
                     }
                     .padding(12)
                 }
@@ -1841,6 +3330,16 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
         .sheet(isPresented: $isResetSheetOpen) {
             resetBoardSheet(palette: palette)
         }
+        .onChange(of: boardParseKey, initial: true) { _, _ in
+            cachedParsedBoard = OrbitBoardParser.parse(store.activeWorkspaceBoard?.content ?? "")
+        }
+        .onChange(of: derivedStateKey, initial: true) { _, _ in
+            cachedDerived = OrbitBoardDerivedStateLogic.derive(
+                workspaceId: workspaceId,
+                agents: store.fleet.hostDetailsById[hostId]?.agents ?? [],
+                events: workspaceEvents
+            )
+        }
         .task(id: "\(hostId)::\(workspaceId)") {
             hasCasConflict = false
             isEditingTitle = false
@@ -1848,6 +3347,12 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
             await refreshBoardAndEvents()
             boardDraft = store.activeWorkspaceBoard?.content ?? ""
             loadedRevision = store.activeWorkspaceBoard?.revision
+            cachedParsedBoard = OrbitBoardParser.parse(store.activeWorkspaceBoard?.content ?? "")
+            cachedDerived = OrbitBoardDerivedStateLogic.derive(
+                workspaceId: workspaceId,
+                agents: store.fleet.hostDetailsById[hostId]?.agents ?? [],
+                events: workspaceEvents
+            )
         }
     }
 
@@ -1995,7 +3500,7 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                 }
             }
             .buttonStyle(.borderedProminent)
-            .tint(.orange)
+            .tint(palette.warning)
             .controlSize(.mini)
         }
         .padding(.horizontal, 12)
@@ -2239,8 +3744,11 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
     }
 
     @ViewBuilder
-    private func activityFeedSection(palette: OrbitPalette, events: [FfiWorkspaceEvent]) -> some View {
-        let sortedEvents = events.sorted { $0.seq > $1.seq }.prefix(40)
+    private func activityFeedSection(
+        palette: OrbitPalette,
+        totalCount: Int,
+        sortedEvents: [FfiWorkspaceEvent]
+    ) -> some View {
         OrbitMacSurfaceCard(cornerRadius: 10, fill: palette.elevated) {
             VStack(alignment: .leading, spacing: 6) {
                 Button {
@@ -2250,7 +3758,7 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                         Image(systemName: isActivityExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(palette.fgMuted)
-                        Text(OrbitL10n.fmt("Workspace Activity (%d)", events.count))
+                        Text(OrbitL10n.fmt("Workspace Activity (%d)", totalCount))
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.fgPrimary)
                         Spacer()
@@ -2265,7 +3773,7 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                             .foregroundStyle(palette.fgMuted)
                     } else {
                         VStack(alignment: .leading, spacing: 6) {
-                            ForEach(Array(sortedEvents), id: \.seq) { ev in
+                            ForEach(sortedEvents, id: \.seq) { ev in
                                 HStack(alignment: .top, spacing: 7) {
                                     Image(systemName: iconForWorkspaceEvent(ev.kind))
                                         .font(.system(size: 10.5))
@@ -2359,7 +3867,7 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.red)
+                .tint(palette.danger)
             }
         }
         .padding(18)
@@ -2734,6 +4242,7 @@ struct OrbitMacScriptsWorkbenchView: View {
 
                 if isLogExpanded, let tid = script.terminalId, !tid.isEmpty {
                     OrbitScriptAnsiLogTailView(
+                        store: store,
                         hostId: hostId,
                         terminalId: tid,
                         desktop: store.desktopBridge,
@@ -2787,6 +4296,7 @@ struct OrbitMacScriptsWorkbenchView: View {
 }
 
 private struct OrbitScriptAnsiLogTailView: View {
+    let store: OrbitMacAppStore
     let hostId: String
     let terminalId: String
     let desktop: OrbitDesktopCore?
@@ -2795,6 +4305,8 @@ private struct OrbitScriptAnsiLogTailView: View {
     @State private var parsedLines: [OrbitParsedAnsiLogLine] = []
 
     var body: some View {
+        let isAppVisible = OrbitMacAppVisibilityState.shared.isVisible
+
         VStack(alignment: .leading, spacing: 2) {
             if parsedLines.isEmpty {
                 Text(OrbitL10n.tr("No buffered output yet — open Terminal to stream live logs."))
@@ -2804,8 +4316,7 @@ private struct OrbitScriptAnsiLogTailView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
                         ForEach(Array(parsedLines.enumerated()), id: \.offset) { _, line in
-                            ansiLineText(line)
-                                .font(.system(size: 10.5, design: .monospaced))
+                            Text(ansiAttributedString(line))
                                 .textSelection(.enabled)
                         }
                     }
@@ -2816,40 +4327,75 @@ private struct OrbitScriptAnsiLogTailView: View {
         }
         .padding(8)
         .background(palette.code, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .task(id: "\(hostId)::\(terminalId)") {
-            refreshTail()
-            while !Task.isCancelled {
+        .task(id: "\(hostId)::\(terminalId)::\(isAppVisible)") {
+            guard isAppVisible else { return }
+            await refreshTail()
+            while !Task.isCancelled && OrbitMacAppVisibilityState.shared.isVisible {
                 do {
                     try await Task.sleep(nanoseconds: 1_500_000_000)
                 } catch {
                     break
                 }
-                refreshTail()
+                guard !Task.isCancelled && OrbitMacAppVisibilityState.shared.isVisible else { break }
+                await refreshTail()
             }
         }
     }
 
-    private func refreshTail() {
+    private func refreshTail() async {
         let surface = OrbitTerminalSurfaceRegistry.shared.existingSurface(hostId: hostId, terminalId: terminalId)
-        let raw = surface?.recentPlainTail(maxLines: 40) ?? ""
-        parsedLines = OrbitAnsiParser.parseLogLines(raw)
+        let localTail = surface?.recentPlainTail(maxLines: 40) ?? ""
+        let rawText: String
+        if !localTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawText = localTail
+        } else {
+            let remoteLines = await store.fetchHostTerminalScrollbackLines(hostId: hostId)
+            rawText = remoteLines.suffix(40).joined(separator: "\n")
+        }
+        guard !Task.isCancelled else { return }
+        let parsed = OrbitAnsiParser.parseLogLines(rawText)
+        if parsed != parsedLines {
+            parsedLines = parsed
+        }
     }
 
-    private func ansiLineText(_ line: OrbitParsedAnsiLogLine) -> Text {
+    private func ansiAttributedString(_ line: OrbitParsedAnsiLogLine) -> AttributedString {
         guard let spans = line.spans, !spans.isEmpty else {
-            return Text(line.plain).foregroundColor(palette.fgPrimary)
+            var plain = AttributedString(line.plain.isEmpty ? " " : line.plain)
+            plain.swiftUI.font = .system(size: 10.5, design: .monospaced)
+            plain.swiftUI.foregroundColor = palette.fgPrimary
+            return plain
         }
-        return spans.reduce(Text("")) { acc, span in
-            var seg = Text(span.text)
-            if let fg = span.style?.fg {
-                seg = seg.foregroundColor(Color(hex: OrbitAnsiParser.resolveColorHex(fg, isDark: palette.isDark)))
-            } else {
-                seg = seg.foregroundColor(palette.fgPrimary)
+        var combined = AttributedString()
+        for span in spans {
+            var segment = AttributedString(span.text)
+            var font = Font.system(size: 10.5, design: .monospaced)
+            if span.style?.bold == true {
+                font = font.bold()
             }
-            if span.style?.bold == true { seg = seg.bold() }
-            if span.style?.italic == true { seg = seg.italic() }
-            return acc + seg
+            if span.style?.italic == true {
+                font = font.italic()
+            }
+            segment.swiftUI.font = font
+
+            if let fg = span.style?.fg {
+                let color = Color(hex: OrbitAnsiParser.resolveColorHex(fg, isDark: palette.isDark))
+                segment.swiftUI.foregroundColor = span.style?.dim == true ? color.opacity(0.65) : color
+            } else {
+                segment.swiftUI.foregroundColor = span.style?.dim == true ? palette.fgMuted : palette.fgPrimary
+            }
+            if let bg = span.style?.bg {
+                segment.swiftUI.backgroundColor = Color(hex: OrbitAnsiParser.resolveColorHex(bg, isDark: palette.isDark))
+            }
+            if span.style?.underline == true {
+                segment.swiftUI.underlineStyle = .single
+            }
+            if span.style?.strike == true {
+                segment.swiftUI.strikethroughStyle = .single
+            }
+            combined.append(segment)
         }
+        return combined
     }
 }
 
@@ -2910,6 +4456,226 @@ public enum OrbitSandboxedWebPolicy {
 
 // MARK: - 6. SEP-1865 MCP Apps `WKScriptMessageHandler` Bridge (`OrbitMcpAppWebView`)
 
+public enum OrbitMcpUnboundErrorLogic {
+    public static func isUnboundServerError(_ message: String) -> Bool {
+        let lower = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return lower.contains("unbound")
+            || lower.contains("not bound")
+            || lower.contains("no owning mcp")
+            || lower.contains("owning mcp server")
+            || lower.contains("no mcp server")
+            || lower.contains("server not found")
+            || lower.contains("server is not enabled")
+    }
+}
+
+public struct OrbitArtifactDiffLine: Identifiable, Equatable, Hashable, Sendable {
+    public enum Kind: Equatable, Hashable, Sendable {
+        case unchanged
+        case added
+        case removed
+    }
+
+    public let id: Int
+    public let kind: Kind
+    public let oldLineNumber: Int?
+    public let newLineNumber: Int?
+    public let text: String
+
+    public init(
+        id: Int,
+        kind: Kind,
+        oldLineNumber: Int?,
+        newLineNumber: Int?,
+        text: String
+    ) {
+        self.id = id
+        self.kind = kind
+        self.oldLineNumber = oldLineNumber
+        self.newLineNumber = newLineNumber
+        self.text = text
+    }
+}
+
+public enum OrbitArtifactRevisionDiffLogic {
+    public struct DiffResult: Equatable, Sendable {
+        public let lines: [OrbitArtifactDiffLine]
+        public let additions: Int
+        public let deletions: Int
+        public let truncated: Bool
+
+        public init(lines: [OrbitArtifactDiffLine], additions: Int, deletions: Int, truncated: Bool) {
+            self.lines = lines
+            self.additions = additions
+            self.deletions = deletions
+            self.truncated = truncated
+        }
+    }
+
+    /// Computes a bounded line diff (LCS when within safe matrix budget, linear fallback for huge revisions).
+    public static func diff(oldText: String, newText: String, maxLinesPerSide: Int = 600) -> DiffResult {
+        let oldAll = oldText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        let newAll = newText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+
+        let truncated = oldAll.count > maxLinesPerSide || newAll.count > maxLinesPerSide
+        let oldLines = truncated ? Array(oldAll.prefix(maxLinesPerSide)) : oldAll
+        let newLines = truncated ? Array(newAll.prefix(maxLinesPerSide)) : newAll
+
+        let m = oldLines.count
+        let n = newLines.count
+
+        // Fast trim of common prefix & suffix so edits in big files stay ultra-fast.
+        var prefixLen = 0
+        while prefixLen < m && prefixLen < n && oldLines[prefixLen] == newLines[prefixLen] {
+            prefixLen += 1
+        }
+        var suffixLen = 0
+        while suffixLen < (m - prefixLen)
+                && suffixLen < (n - prefixLen)
+                && oldLines[m - 1 - suffixLen] == newLines[n - 1 - suffixLen] {
+            suffixLen += 1
+        }
+
+        let midOld = Array(oldLines[prefixLen..<(m - suffixLen)])
+        let midNew = Array(newLines[prefixLen..<(n - suffixLen)])
+
+        var output: [OrbitArtifactDiffLine] = []
+        var nextId = 0
+        var additions = 0
+        var deletions = 0
+
+        for idx in 0..<prefixLen {
+            output.append(
+                OrbitArtifactDiffLine(
+                    id: nextId,
+                    kind: .unchanged,
+                    oldLineNumber: idx + 1,
+                    newLineNumber: idx + 1,
+                    text: oldLines[idx]
+                )
+            )
+            nextId += 1
+        }
+
+        let mo = midOld.count
+        let mn = midNew.count
+        if mo == 0 && mn == 0 {
+            // Identical
+        } else if mo * mn <= 160_000 {
+            // Exact Myers/DP LCS over middle window
+            var dp = Array(repeating: Array(repeating: 0, count: mn + 1), count: mo + 1)
+            if mo > 0 && mn > 0 {
+                for i in stride(from: mo - 1, through: 0, by: -1) {
+                    for j in stride(from: mn - 1, through: 0, by: -1) {
+                        if midOld[i] == midNew[j] {
+                            dp[i][j] = dp[i + 1][j + 1] + 1
+                        } else {
+                            dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+                        }
+                    }
+                }
+            }
+
+            var i = 0
+            var j = 0
+            while i < mo || j < mn {
+                if i < mo && j < mn && midOld[i] == midNew[j] {
+                    output.append(
+                        OrbitArtifactDiffLine(
+                            id: nextId,
+                            kind: .unchanged,
+                            oldLineNumber: prefixLen + i + 1,
+                            newLineNumber: prefixLen + j + 1,
+                            text: midOld[i]
+                        )
+                    )
+                    nextId += 1
+                    i += 1
+                    j += 1
+                } else if j < mn && (i == mo || dp[i][j + 1] >= dp[i + 1][j]) {
+                    output.append(
+                        OrbitArtifactDiffLine(
+                            id: nextId,
+                            kind: .added,
+                            oldLineNumber: nil,
+                            newLineNumber: prefixLen + j + 1,
+                            text: midNew[j]
+                        )
+                    )
+                    additions += 1
+                    nextId += 1
+                    j += 1
+                } else {
+                    output.append(
+                        OrbitArtifactDiffLine(
+                            id: nextId,
+                            kind: .removed,
+                            oldLineNumber: prefixLen + i + 1,
+                            newLineNumber: nil,
+                            text: midOld[i]
+                        )
+                    )
+                    deletions += 1
+                    nextId += 1
+                    i += 1
+                }
+            }
+        } else {
+            // Linear fallback for massive diverged middle chunks
+            for i in 0..<mo {
+                output.append(
+                    OrbitArtifactDiffLine(
+                        id: nextId,
+                        kind: .removed,
+                        oldLineNumber: prefixLen + i + 1,
+                        newLineNumber: nil,
+                        text: midOld[i]
+                    )
+                )
+                deletions += 1
+                nextId += 1
+            }
+            for j in 0..<mn {
+                output.append(
+                    OrbitArtifactDiffLine(
+                        id: nextId,
+                        kind: .added,
+                        oldLineNumber: nil,
+                        newLineNumber: prefixLen + j + 1,
+                        text: midNew[j]
+                    )
+                )
+                additions += 1
+                nextId += 1
+            }
+        }
+
+        for s in 0..<suffixLen {
+            let oldIdx = m - suffixLen + s
+            let newIdx = n - suffixLen + s
+            output.append(
+                OrbitArtifactDiffLine(
+                    id: nextId,
+                    kind: .unchanged,
+                    oldLineNumber: oldIdx + 1,
+                    newLineNumber: newIdx + 1,
+                    text: oldLines[oldIdx]
+                )
+            )
+            nextId += 1
+        }
+
+        return DiffResult(lines: output, additions: additions, deletions: deletions, truncated: truncated)
+    }
+}
+
 private enum OrbitMcpPendingConfirmation: Equatable {
     case openLink(rpcId: String, url: URL)
     case message(rpcId: String, text: String)
@@ -2917,10 +4683,28 @@ private enum OrbitMcpPendingConfirmation: Equatable {
     case toolCall(rpcId: String, name: String, argumentsJson: String, preview: String)
 }
 
+private struct OrbitMcpUnboundToolFallback: Equatable {
+    let toolName: String
+    let argumentsJson: String
+    let errorMessage: String
+}
+
 @MainActor
 @Observable
 private final class OrbitMcpAppBridgeState {
-    var pendingConfirmation: OrbitMcpPendingConfirmation? = nil
+    static let clickjackLockDuration: TimeInterval = 0.30
+
+    var pendingConfirmation: OrbitMcpPendingConfirmation? = nil {
+        didSet {
+            if pendingConfirmation != nil && pendingConfirmation != oldValue {
+                confirmReadyAt = Date().addingTimeInterval(Self.clickjackLockDuration)
+            } else if pendingConfirmation == nil {
+                confirmReadyAt = .distantPast
+            }
+        }
+    }
+    var confirmReadyAt: Date = .distantPast
+    var unboundToolFallback: OrbitMcpUnboundToolFallback? = nil
     var requestedHeight: CGFloat? = nil
     var isInitialized: Bool = false
     var isExecutingTool: Bool = false
@@ -3142,6 +4926,7 @@ private struct OrbitMcpAppWebView: NSViewRepresentable {
         func clearPendingOnReload() {
             pendingRpcIdRaw = nil
             bridgeState.pendingConfirmation = nil
+            bridgeState.unboundToolFallback = nil
             bridgeState.isInitialized = false
             bridgeState.requestedHeight = nil
         }
@@ -3296,6 +5081,10 @@ private struct OrbitMcpAppWebView: NSViewRepresentable {
 
         func resolveActiveConfirmation(approved: Bool, sendImmediately: Bool) {
             guard let pending = bridgeState.pendingConfirmation else { return }
+            // Enforce strict 300ms clickjacking lock on all approval actions.
+            if approved && Date() < bridgeState.confirmReadyAt {
+                return
+            }
             let rawId = pendingRpcIdRaw
             pendingRpcIdRaw = nil
             bridgeState.pendingConfirmation = nil
@@ -3357,6 +5146,15 @@ private struct OrbitMcpAppWebView: NSViewRepresentable {
                     guard let self, self.navigationEpoch == epoch else { return }
                     if let data = resultJson.data(using: .utf8),
                        let obj = try? JSONSerialization.jsonObject(with: data) {
+                        if let dict = obj as? [String: Any],
+                           let errMsg = dict["error"] as? String,
+                           OrbitMcpUnboundErrorLogic.isUnboundServerError(errMsg) {
+                            self.bridgeState.unboundToolFallback = OrbitMcpUnboundToolFallback(
+                                toolName: toolName,
+                                argumentsJson: argumentsJson,
+                                errorMessage: errMsg
+                            )
+                        }
                         self.sendRpcResult(rawId: rawId, result: obj)
                     } else {
                         self.sendRpcResult(rawId: rawId, result: [
@@ -3366,7 +5164,15 @@ private struct OrbitMcpAppWebView: NSViewRepresentable {
                     }
                 } catch {
                     guard let self, self.navigationEpoch == epoch else { return }
-                    self.sendRpcError(rawId: rawId, code: -32000, message: error.localizedDescription)
+                    let message = error.localizedDescription
+                    if OrbitMcpUnboundErrorLogic.isUnboundServerError(message) {
+                        self.bridgeState.unboundToolFallback = OrbitMcpUnboundToolFallback(
+                            toolName: toolName,
+                            argumentsJson: argumentsJson,
+                            errorMessage: message
+                        )
+                    }
+                    self.sendRpcError(rawId: rawId, code: -32000, message: message)
                 }
             }
         }
@@ -3498,11 +5304,11 @@ private struct OrbitMcpAppWebView: NSViewRepresentable {
     }
 }
 
-/// Fast read-only AppKit `NSTextView` viewer for large non-HTML artifacts (>32 KB).
+/// Fast read-only AppKit `NSTextView` viewer for large non-HTML artifacts.
 private struct OrbitReadOnlyArtifactTextView: NSViewRepresentable {
     let content: String
     let contentKey: String
-    let isDark: Bool
+    let palette: OrbitPalette
     let fontSize: CGFloat
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -3538,10 +5344,10 @@ private struct OrbitReadOnlyArtifactTextView: NSViewRepresentable {
     }
 
     private func apply(to tv: NSTextView, scrollView: NSScrollView, coordinator: Coordinator) {
-        if coordinator.lastIsDark != isDark {
-            coordinator.lastIsDark = isDark
-            let bg = isDark ? NSColor.orbitHex("#0B0C10") : NSColor.orbitHex("#F5F6F8")
-            let fg = isDark ? NSColor.orbitHex("#E6E8F0") : NSColor.orbitHex("#14161D")
+        if coordinator.lastPalette != palette {
+            coordinator.lastPalette = palette
+            let bg = NSColor(palette.code)
+            let fg = NSColor(palette.fgPrimary)
             scrollView.backgroundColor = bg
             tv.backgroundColor = bg
             tv.textColor = fg
@@ -3561,17 +5367,23 @@ private struct OrbitReadOnlyArtifactTextView: NSViewRepresentable {
     @MainActor
     final class Coordinator {
         var lastContentKey: String = ""
-        var lastIsDark: Bool? = nil
+        var lastPalette: OrbitPalette? = nil
         var lastFontSize: CGFloat = 0
     }
 }
 
-// MARK: - 7. Upgraded Artifacts Workbench View (Preview | Source | History, Multi-Kind Renderers, MCP Apps, Line Comments)
+// MARK: - 7. Upgraded Artifacts Workbench View (Per-Tab Isolation, Revision Diff, Cached JSON/CSV, Large File Comments, MCP 300ms Lock)
 
 private enum OrbitArtifactViewMode: String, CaseIterable {
     case preview
     case source
     case history
+}
+
+private struct OrbitArtifactRevisionComparison: Equatable {
+    let baseVersion: UInt32
+    let targetVersion: UInt32
+    let diff: OrbitArtifactRevisionDiffLogic.DiffResult
 }
 
 struct OrbitMacArtifactsWorkbenchView: View {
@@ -3586,22 +5398,63 @@ struct OrbitMacArtifactsWorkbenchView: View {
     @State private var svgZoom: CGFloat = 1.0
     @State private var showDeleteConfirm: Bool = false
     @State private var mcpBridgeState = OrbitMcpAppBridgeState()
+    @State private var isMcpConfirmLocked: Bool = false
     @State private var highlightedCodeLines: [FfiHighlightedLine] = []
     @State private var highlightedCacheKey: String = ""
+
+    // Cached source lines + capped preview window for large >32 KB line-range commenting
+    @State private var cachedSourceLines: [String] = []
+    @State private var cachedSourceLinesKey: String = ""
+    @State private var largeSourceLineLimit: Int = 500
+    @State private var showFullRawLargeSource: Bool = false
 
     // Inline source line-commenting -> Send to Composer
     @State private var commentStartLine: Int? = nil
     @State private var commentEndLine: Int? = nil
     @State private var inlineCommentDraft: String = ""
 
+    // History revision diff comparison state
+    @State private var revisionComparison: OrbitArtifactRevisionComparison? = nil
+    @State private var isLoadingRevisionDiff: Bool = false
+
     private var hostId: String {
         store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId ?? ""
     }
 
+    private var effectiveArtifactId: String? {
+        if let selected = selectedArtifactId, !selected.isEmpty {
+            return selected
+        }
+        if let initial = initialArtifactId, !initial.isEmpty {
+            return initial
+        }
+        return store.activeArtifacts.first?.artifactId
+    }
+
+    private func tabLatestDetail(for artifactId: String?) -> FfiArtifactDetail? {
+        guard let artifactId, !artifactId.isEmpty else { return nil }
+        let cacheKey = "\(hostId)::\(artifactId)::latest"
+        if let cached = store.workbench.artifactDetailByCacheKey[cacheKey] {
+            return cached
+        }
+        if let global = store.activeArtifactDetail, global.summary.artifactId == artifactId {
+            return global
+        }
+        return nil
+    }
+
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
-        let activeDetail = viewingRevisionDetail ?? store.activeArtifactDetail
-        let latestVersion = store.activeArtifactDetail?.summary.version
+        let targetId = effectiveArtifactId
+        let latestDetail = tabLatestDetail(for: targetId)
+        let activeDetail: FfiArtifactDetail? = {
+            if let rev = viewingRevisionDetail, rev.summary.artifactId == targetId {
+                return rev
+            }
+            return latestDetail
+        }()
+        let latestVersion = latestDetail?.summary.version
+        let sourceKey = activeDetail.map { "\($0.summary.artifactId)::v\($0.summary.version)::\($0.content.utf8.count)" } ?? ""
 
         VStack(spacing: 0) {
             artifactsHeader(palette: palette, detail: activeDetail)
@@ -3640,6 +5493,11 @@ struct OrbitMacArtifactsWorkbenchView: View {
                 OrbitMacHairline()
             }
 
+            if let fallback = mcpBridgeState.unboundToolFallback, let detail = activeDetail {
+                mcpUnboundFallbackBanner(fallback: fallback, detail: detail, palette: palette)
+                OrbitMacHairline()
+            }
+
             if let detail = activeDetail {
                 switch viewMode {
                 case .preview:
@@ -3647,7 +5505,7 @@ struct OrbitMacArtifactsWorkbenchView: View {
                 case .source:
                     artifactSourceBody(detail: detail, palette: palette)
                 case .history:
-                    artifactHistoryBody(detail: detail, palette: palette)
+                    artifactHistoryBody(detail: detail, latestVersion: latestVersion, palette: palette)
                 }
             } else {
                 VStack(spacing: 8) {
@@ -3681,21 +5539,58 @@ struct OrbitMacArtifactsWorkbenchView: View {
         }
         .task(id: "\(hostId)::\(store.activeWorkspaceId ?? "")::\(store.activeScope?.agentId ?? "")::\(initialArtifactId ?? "")") {
             viewingRevisionDetail = nil
+            revisionComparison = nil
             mcpBridgeState.pendingConfirmation = nil
+            mcpBridgeState.unboundToolFallback = nil
             await store.refreshArtifacts()
             if let initialArtifactId, !initialArtifactId.isEmpty {
                 selectedArtifactId = initialArtifactId
-                await store.loadArtifactDetail(artifactId: initialArtifactId)
+                _ = await store.loadArtifactDetailForTab(artifactId: initialArtifactId, version: nil)
             } else if let first = store.activeArtifacts.first {
                 selectedArtifactId = first.artifactId
-                await store.loadArtifactDetail(artifactId: first.artifactId)
+                _ = await store.loadArtifactDetailForTab(artifactId: first.artifactId, version: nil)
+            }
+        }
+        .task(id: mcpBridgeState.pendingConfirmation) {
+            guard mcpBridgeState.pendingConfirmation != nil else {
+                isMcpConfirmLocked = false
+                return
+            }
+            let remaining = mcpBridgeState.confirmReadyAt.timeIntervalSinceNow
+            if remaining > 0 {
+                isMcpConfirmLocked = true
+                let delayNs = UInt64(ceil(remaining * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: delayNs)
+                if !Task.isCancelled {
+                    isMcpConfirmLocked = false
+                }
+            } else {
+                isMcpConfirmLocked = false
+            }
+        }
+        .onChange(of: sourceKey, initial: true) { _, nextKey in
+            guard nextKey != cachedSourceLinesKey else { return }
+            cachedSourceLinesKey = nextKey
+            largeSourceLineLimit = 500
+            showFullRawLargeSource = false
+            if let content = activeDetail?.content {
+                cachedSourceLines = content
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                    .split(separator: "\n", omittingEmptySubsequences: false)
+                    .map(String.init)
+            } else {
+                cachedSourceLines = []
             }
         }
         .onChange(of: selectedArtifactId) { _, _ in
             mcpBridgeState.pendingConfirmation = nil
+            mcpBridgeState.unboundToolFallback = nil
+            revisionComparison = nil
         }
         .onChange(of: activeDetail?.summary.artifactId) { _, _ in
             mcpBridgeState.pendingConfirmation = nil
+            mcpBridgeState.unboundToolFallback = nil
+            revisionComparison = nil
         }
         .onChange(of: viewMode) { _, _ in
             mcpBridgeState.pendingConfirmation = nil
@@ -3826,10 +5721,12 @@ struct OrbitMacArtifactsWorkbenchView: View {
                     Button {
                         selectedArtifactId = item.artifactId
                         viewingRevisionDetail = nil
+                        revisionComparison = nil
                         commentStartLine = nil
                         commentEndLine = nil
                         mcpBridgeState.pendingConfirmation = nil
-                        Task { @MainActor in await store.loadArtifactDetail(artifactId: item.artifactId) }
+                        mcpBridgeState.unboundToolFallback = nil
+                        Task { @MainActor in _ = await store.loadArtifactDetailForTab(artifactId: item.artifactId, version: nil) }
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: sfSymbolForArtifactKind(item.kind))
@@ -3909,6 +5806,7 @@ struct OrbitMacArtifactsWorkbenchView: View {
 
                 if case let .message(_, text) = pending {
                     Button(OrbitL10n.tr("Insert in Composer")) {
+                        guard !isMcpConfirmLocked, Date() >= mcpBridgeState.confirmReadyAt else { return }
                         guard let resolve = mcpBridgeState.resolveConfirmation else {
                             mcpBridgeState.pendingConfirmation = nil
                             return
@@ -3918,7 +5816,10 @@ struct OrbitMacArtifactsWorkbenchView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .disabled(isMcpConfirmLocked)
+
                     Button(OrbitL10n.tr("Send to Agent")) {
+                        guard !isMcpConfirmLocked, Date() >= mcpBridgeState.confirmReadyAt else { return }
                         guard let resolve = mcpBridgeState.resolveConfirmation else {
                             mcpBridgeState.pendingConfirmation = nil
                             return
@@ -3934,8 +5835,10 @@ struct OrbitMacArtifactsWorkbenchView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
+                    .disabled(isMcpConfirmLocked)
                 } else {
                     Button(OrbitL10n.tr("Allow")) {
+                        guard !isMcpConfirmLocked, Date() >= mcpBridgeState.confirmReadyAt else { return }
                         guard let resolve = mcpBridgeState.resolveConfirmation else {
                             mcpBridgeState.pendingConfirmation = nil
                             return
@@ -3947,12 +5850,63 @@ struct OrbitMacArtifactsWorkbenchView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
+                    .disabled(isMcpConfirmLocked)
                 }
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(palette.accentSky.opacity(0.09))
+    }
+
+    @ViewBuilder
+    private func mcpUnboundFallbackBanner(
+        fallback: OrbitMcpUnboundToolFallback,
+        detail: FfiArtifactDetail,
+        palette: OrbitPalette
+    ) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "bolt.slash.circle.fill")
+                .font(.system(size: 12.5))
+                .foregroundStyle(palette.warning)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(OrbitL10n.fmt("MCP server unbound for '%@'", fallback.toolName))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Text(fallback.errorMessage)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.fgSecondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 6)
+            Button(OrbitL10n.tr("Send Request to Composer")) {
+                let cleanTitle = detail.summary.title.replacingOccurrences(of: "\"", with: "'")
+                let prompt = """
+                Run MCP tool `\(fallback.toolName)` requested by Artifact "\(cleanTitle)" (v\(detail.summary.version)):
+                ```json
+                \(fallback.argumentsJson)
+                ```
+                """
+                store.sendPromptTextToComposer(prompt, autoSubmit: false)
+                mcpBridgeState.unboundToolFallback = nil
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+
+            Button {
+                mcpBridgeState.unboundToolFallback = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(palette.fgMuted)
+            }
+            .buttonStyle(.plain)
+            .help(OrbitL10n.tr("Dismiss"))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(palette.warning.opacity(0.11))
     }
 
     // MARK: - Kind-Specific Artifact Preview Renderers
@@ -4012,11 +5966,13 @@ struct OrbitMacArtifactsWorkbenchView: View {
             .background(palette.canvas)
 
         case .code:
+            let parseCacheKey = "\(detail.summary.artifactId)::v\(detail.summary.version)::\(detail.content.utf8.count)"
             if lang == "json" || mime.contains("json") {
-                OrbitArtifactJsonTreeView(rawJson: detail.content, palette: palette)
+                OrbitArtifactJsonTreeView(rawJson: detail.content, cacheKey: parseCacheKey, palette: palette)
             } else if lang == "csv" || lang == "tsv" || mime.contains("csv") {
                 OrbitArtifactCsvTableView(
                     rawCsv: detail.content,
+                    cacheKey: parseCacheKey,
                     delimiter: lang == "tsv" ? "\t" : ",",
                     palette: palette
                 )
@@ -4036,7 +5992,7 @@ struct OrbitMacArtifactsWorkbenchView: View {
                 OrbitReadOnlyArtifactTextView(
                     content: detail.content,
                     contentKey: contentKey,
-                    isDark: palette.isDark,
+                    palette: palette,
                     fontSize: preferences.density.codeFontSize
                 )
             } else {
@@ -4085,27 +6041,61 @@ struct OrbitMacArtifactsWorkbenchView: View {
         }
     }
 
-    // MARK: - Source Mode with Inline Line-Range Commenting -> Composer
+    // MARK: - Source Mode with Inline Line-Range Commenting -> Composer (Supports >32 KB via Capped Selectable Window)
 
     @ViewBuilder
     private func artifactSourceBody(detail: FfiArtifactDetail, palette: OrbitPalette) -> some View {
         let contentKey = "\(detail.summary.artifactId)::v\(detail.summary.version)::\(detail.content.utf8.count)"
-        if detail.content.utf8.count > 32_768 {
-            OrbitReadOnlyArtifactTextView(
-                content: detail.content,
-                contentKey: contentKey,
-                isDark: palette.isDark,
-                fontSize: preferences.density.codeFontSize
-            )
-        } else {
-            let lines = detail.content
-                .replacingOccurrences(of: "\r\n", with: "\n")
-                .split(separator: "\n", omittingEmptySubsequences: false)
-                .map(String.init)
-            VStack(spacing: 0) {
+        let isLargeFile = detail.content.utf8.count > 32_768
+        let allLines = cachedSourceLines
+        let visibleLimit = isLargeFile ? min(allLines.count, largeSourceLineLimit) : allLines.count
+        let visibleLines = isLargeFile ? Array(allLines.prefix(visibleLimit)) : allLines
+
+        VStack(spacing: 0) {
+            if isLargeFile {
+                HStack(spacing: 8) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.accentSky)
+                    Text(
+                        showFullRawLargeSource
+                            ? OrbitL10n.fmt("Full raw text (%@ · %d lines)", orbitFormatByteSize(UInt64(detail.content.utf8.count)), allLines.count)
+                            : OrbitL10n.fmt("Showing lines 1–%d of %d (%@) — click lines to comment", visibleLimit, allLines.count, orbitFormatByteSize(UInt64(detail.content.utf8.count)))
+                    )
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
+                    .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if !showFullRawLargeSource && visibleLimit < allLines.count {
+                        Button(OrbitL10n.tr("Load +500 lines")) {
+                            largeSourceLineLimit = min(allLines.count, largeSourceLineLimit + 500)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    Button(showFullRawLargeSource ? OrbitL10n.tr("Line Comments") : OrbitL10n.tr("Raw Full Text")) {
+                        showFullRawLargeSource.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(palette.elevated)
+                OrbitMacHairline()
+            }
+
+            if isLargeFile && showFullRawLargeSource {
+                OrbitReadOnlyArtifactTextView(
+                    content: detail.content,
+                    contentKey: contentKey,
+                    palette: palette,
+                    fontSize: preferences.density.codeFontSize
+                )
+            } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(lines.enumerated()), id: \.offset) { idx, lineText in
+                        ForEach(Array(visibleLines.enumerated()), id: \.offset) { idx, lineText in
                             let lineNum = idx + 1
                             let isSelected = isLineInSelection(lineNum)
                             HStack(alignment: .top, spacing: 8) {
@@ -4177,61 +6167,217 @@ struct OrbitMacArtifactsWorkbenchView: View {
         }
     }
 
-    // MARK: - History Mode
+    // MARK: - History Mode with Inline Revision Diff Comparison
 
     @ViewBuilder
-    private func artifactHistoryBody(detail: FfiArtifactDetail, palette: OrbitPalette) -> some View {
+    private func artifactHistoryBody(
+        detail: FfiArtifactDetail,
+        latestVersion: UInt32?,
+        palette: OrbitPalette
+    ) -> some View {
         let sorted = detail.revisions.sorted { $0.version > $1.version }
+        let resolvedLatest = latestVersion ?? sorted.first?.version ?? detail.summary.version
+
         ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
+                if isLoadingRevisionDiff {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(OrbitL10n.tr("Computing revision diff…"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else if let comp = revisionComparison {
+                    artifactRevisionDiffCard(comparison: comp, palette: palette)
+                }
+
                 if sorted.isEmpty {
                     Text(OrbitL10n.tr("Only one revision recorded."))
                         .font(.system(size: 12))
                         .foregroundStyle(palette.fgMuted)
                         .padding(12)
                 } else {
-                    ForEach(sorted, id: \.version) { rev in
+                    ForEach(Array(sorted.enumerated()), id: \.element.version) { idx, rev in
                         let isActive = detail.summary.version == rev.version
-                        Button {
-                            loadArtifactRevision(artifactId: detail.summary.artifactId, version: rev.version)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text("v\(rev.version)")
-                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(isActive ? palette.accentSky : palette.fgPrimary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(palette.subtleFill, in: Capsule())
+                        let previousRev = idx + 1 < sorted.count ? sorted[idx + 1] : nil
+                        HStack(spacing: 8) {
+                            Button {
+                                loadArtifactRevision(artifactId: detail.summary.artifactId, version: rev.version)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text("v\(rev.version)")
+                                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(isActive ? palette.accentSky : palette.fgPrimary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(palette.subtleFill, in: Capsule())
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(rev.summaryNote?.isEmpty == false ? (rev.summaryNote ?? "") : OrbitL10n.fmt("Revision %u", rev.version))
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(palette.fgPrimary)
-                                        .lineLimit(2)
-                                    Text("\(orbitFormatByteSize(rev.byteLen)) · \(OrbitMacSidebarPresentation.formatCompactRelativeTime(rfc3339: rev.createdAtRfc3339))")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(palette.fgMuted)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(rev.summaryNote?.isEmpty == false ? (rev.summaryNote ?? "") : OrbitL10n.fmt("Revision %u", rev.version))
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(palette.fgPrimary)
+                                            .lineLimit(2)
+                                        Text("\(orbitFormatByteSize(rev.byteLen)) · \(OrbitMacSidebarPresentation.formatCompactRelativeTime(rfc3339: rev.createdAtRfc3339))")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(palette.fgMuted)
+                                    }
+                                    Spacer(minLength: 4)
                                 }
-                                Spacer()
-                                if isActive {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(palette.accentSky)
-                                }
+                                .contentShape(Rectangle())
                             }
-                            .padding(10)
-                            .background(
-                                isActive ? palette.activeRowFill : palette.elevated,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            )
+                            .buttonStyle(.plain)
+
+                            if rev.version != resolvedLatest {
+                                Button(OrbitL10n.tr("Compare with Latest")) {
+                                    compareArtifactRevisions(
+                                        artifactId: detail.summary.artifactId,
+                                        baseVersion: rev.version,
+                                        targetVersion: resolvedLatest
+                                    )
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(isLoadingRevisionDiff)
+                            } else if let prev = previousRev {
+                                Button(OrbitL10n.fmt("Diff vs v%u", prev.version)) {
+                                    compareArtifactRevisions(
+                                        artifactId: detail.summary.artifactId,
+                                        baseVersion: prev.version,
+                                        targetVersion: rev.version
+                                    )
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(isLoadingRevisionDiff)
+                            }
+
+                            if isActive {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(palette.accentSky)
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .padding(10)
+                        .background(
+                            isActive ? palette.activeRowFill : palette.elevated,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
                     }
                 }
             }
             .padding(12)
         }
         .background(palette.drawer)
+    }
+
+    @ViewBuilder
+    private func artifactRevisionDiffCard(
+        comparison: OrbitArtifactRevisionComparison,
+        palette: OrbitPalette
+    ) -> some View {
+        OrbitMacSurfaceCard(cornerRadius: 9, fill: palette.elevated) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.accentSky)
+                    Text("v\(comparison.baseVersion) → v\(comparison.targetVersion)")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.fgPrimary)
+                    Text("+\(comparison.diff.additions)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.added)
+                    Text("-\(comparison.diff.deletions)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.removed)
+                    if comparison.diff.truncated {
+                        Text(OrbitL10n.tr("(truncated)"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    Spacer()
+                    Button {
+                        revisionComparison = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .help(OrbitL10n.tr("Close Revision Diff"))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(palette.drawer)
+
+                OrbitMacHairline()
+
+                if comparison.diff.additions == 0 && comparison.diff.deletions == 0 {
+                    Text(OrbitL10n.tr("No line differences between these revisions."))
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.fgMuted)
+                        .padding(10)
+                } else {
+                    ScrollView([.vertical, .horizontal]) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(comparison.diff.lines) { line in
+                                let bg: Color = {
+                                    switch line.kind {
+                                    case .added: return palette.added.opacity(0.14)
+                                    case .removed: return palette.removed.opacity(0.14)
+                                    case .unchanged: return Color.clear
+                                    }
+                                }()
+                                let prefix: String = {
+                                    switch line.kind {
+                                    case .added: return "+"
+                                    case .removed: return "-"
+                                    case .unchanged: return " "
+                                    }
+                                }()
+                                let prefixColor: Color = {
+                                    switch line.kind {
+                                    case .added: return palette.added
+                                    case .removed: return palette.removed
+                                    case .unchanged: return palette.fgFaint
+                                    }
+                                }()
+
+                                HStack(spacing: 6) {
+                                    Text(line.oldLineNumber.map(String.init) ?? "")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(palette.fgFaint)
+                                        .frame(width: 28, alignment: .trailing)
+                                    Text(line.newLineNumber.map(String.init) ?? "")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(palette.fgFaint)
+                                        .frame(width: 28, alignment: .trailing)
+                                    Text(prefix)
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(prefixColor)
+                                    Text(line.text.isEmpty ? " " : line.text)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(palette.fgPrimary)
+                                        .textSelection(.enabled)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(bg)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                    }
+                    .frame(maxHeight: 280)
+                    .background(palette.code)
+                }
+            }
+        }
     }
 
     // MARK: - Artifact Actions
@@ -4265,18 +6411,50 @@ struct OrbitMacArtifactsWorkbenchView: View {
     }
 
     private func loadArtifactRevision(artifactId: String, version: UInt32) {
-        guard let core = store.session?.core, !hostId.isEmpty else { return }
-        let hid = hostId
+        let cacheKey = "\(hostId)::\(artifactId)::v\(version)"
+        if let cached = store.workbench.artifactDetailByCacheKey[cacheKey] {
+            viewingRevisionDetail = cached
+            viewMode = .preview
+            return
+        }
         Task { @MainActor in
-            do {
-                let loaded = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.getArtifact(hostId: hid, artifactId: artifactId, version: version)
-                }
+            if let loaded = await store.loadArtifactDetailForTab(artifactId: artifactId, version: version) {
                 viewingRevisionDetail = loaded
                 viewMode = .preview
-            } catch {
-                store.showToast(error.localizedDescription, style: .error)
             }
+        }
+    }
+
+    private func compareArtifactRevisions(artifactId: String, baseVersion: UInt32, targetVersion: UInt32) {
+        isLoadingRevisionDiff = true
+        Task { @MainActor in
+            defer { isLoadingRevisionDiff = false }
+            let baseKey = "\(hostId)::\(artifactId)::v\(baseVersion)"
+            let targetKey = "\(hostId)::\(artifactId)::v\(targetVersion)"
+            let baseDetail: FfiArtifactDetail?
+            if let cached = store.workbench.artifactDetailByCacheKey[baseKey] {
+                baseDetail = cached
+            } else {
+                baseDetail = await store.loadArtifactDetailForTab(artifactId: artifactId, version: baseVersion)
+            }
+            let targetDetail: FfiArtifactDetail?
+            if let cached = store.workbench.artifactDetailByCacheKey[targetKey] {
+                targetDetail = cached
+            } else {
+                targetDetail = await store.loadArtifactDetailForTab(artifactId: artifactId, version: targetVersion)
+            }
+            guard let oldContent = baseDetail?.content, let newContent = targetDetail?.content else {
+                return
+            }
+            let diff = await Task.detached(priority: .userInitiated) {
+                OrbitArtifactRevisionDiffLogic.diff(oldText: oldContent, newText: newContent)
+            }.value
+            guard !Task.isCancelled else { return }
+            revisionComparison = OrbitArtifactRevisionComparison(
+                baseVersion: baseVersion,
+                targetVersion: targetVersion,
+                diff: diff
+            )
         }
     }
 
@@ -4288,12 +6466,16 @@ struct OrbitMacArtifactsWorkbenchView: View {
                 try core.deleteArtifact(hostId: hid, artifactId: artifactId)
             }
             viewingRevisionDetail = nil
-            store.activeArtifactDetail = nil
+            revisionComparison = nil
+            store.workbench.artifactDetailByCacheKey.removeValue(forKey: "\(hid)::\(artifactId)::latest")
+            if store.activeArtifactDetail?.summary.artifactId == artifactId {
+                store.activeArtifactDetail = nil
+            }
             selectedArtifactId = nil
             await store.refreshArtifacts()
             if let first = store.activeArtifacts.first {
                 selectedArtifactId = first.artifactId
-                await store.loadArtifactDetail(artifactId: first.artifactId)
+                _ = await store.loadArtifactDetailForTab(artifactId: first.artifactId, version: nil)
             }
             store.showToast(OrbitL10n.tr("Deleted artifact"), style: .success)
         } catch {
@@ -4322,17 +6504,22 @@ struct OrbitMacArtifactsWorkbenchView: View {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(baseName)-v\(detail.summary.version).\(ext)"
         panel.canCreateDirectories = true
-        panel.begin { response in
+        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let targetUrl = panel.url else { return }
             do {
                 try Data(detail.content.utf8).write(to: targetUrl, options: .atomic)
-                Task { @MainActor in
-                    store.showToast(OrbitL10n.fmt("Saved %@", targetUrl.lastPathComponent), style: .success)
-                }
+                store.showToast(OrbitL10n.fmt("Saved %@", targetUrl.lastPathComponent), style: .success)
             } catch {
-                Task { @MainActor in
-                    store.showToast(error.localizedDescription, style: .error)
-                }
+                store.showToast(error.localizedDescription, style: .error)
+            }
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            panel.beginSheetModal(for: window) { response in
+                Task { @MainActor in handleResponse(response) }
+            }
+        } else {
+            panel.begin { response in
+                Task { @MainActor in handleResponse(response) }
             }
         }
     }
@@ -4432,7 +6619,7 @@ private struct OrbitSafeSvgArtifactView: View {
     }
 }
 
-private indirect enum OrbitJsonTreeValue {
+private indirect enum OrbitJsonTreeValue: Sendable {
     case object([(String, OrbitJsonTreeValue)])
     case array([OrbitJsonTreeValue])
     case string(String)
@@ -4473,11 +6660,15 @@ private indirect enum OrbitJsonTreeValue {
 
 private struct OrbitArtifactJsonTreeView: View {
     let rawJson: String
+    let cacheKey: String
     let palette: OrbitPalette
+
+    @State private var parsedRoot: OrbitJsonTreeValue? = nil
+    @State private var lastParsedKey: String = ""
 
     var body: some View {
         ScrollView {
-            if let root = OrbitJsonTreeValue.parse(rawJson) {
+            if let root = parsedRoot {
                 OrbitJsonTreeNodeRow(key: nil, value: root, palette: palette, depth: 0)
                     .padding(12)
             } else {
@@ -4490,6 +6681,16 @@ private struct OrbitArtifactJsonTreeView: View {
             }
         }
         .background(palette.code)
+        .task(id: cacheKey) {
+            guard cacheKey != lastParsedKey else { return }
+            let raw = rawJson
+            let parsed = await Task.detached(priority: .userInitiated) {
+                OrbitJsonTreeValue.parse(raw)
+            }.value
+            guard !Task.isCancelled else { return }
+            parsedRoot = parsed
+            lastParsedKey = cacheKey
+        }
     }
 }
 
@@ -4580,21 +6781,54 @@ private struct OrbitJsonTreeNodeRow: View {
     }
 }
 
-private struct OrbitArtifactCsvTableView: View {
-    let rawCsv: String
-    let delimiter: Character
-    let palette: OrbitPalette
-
-    private var parsedRows: [[String]] {
+public enum OrbitArtifactCsvParserLogic {
+    public static func parseRows(rawCsv: String, delimiter: Character, maxRows: Int = 250) -> [[String]] {
         let lines = rawCsv
             .replacingOccurrences(of: "\r\n", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: true)
-            .prefix(250)
+            .prefix(maxRows)
         return lines.map { parseCsvRow(String($0), delimiter: delimiter) }
     }
 
+    public static func parseCsvRow(_ line: String, delimiter: Character) -> [String] {
+        var result: [String] = []
+        var field = ""
+        var inQuotes = false
+        let chars = Array(line)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if c == "\"" {
+                if inQuotes && i + 1 < chars.count && chars[i + 1] == "\"" {
+                    field.append("\"")
+                    i += 1
+                } else {
+                    inQuotes.toggle()
+                }
+            } else if c == delimiter && !inQuotes {
+                result.append(field)
+                field = ""
+            } else {
+                field.append(c)
+            }
+            i += 1
+        }
+        result.append(field)
+        return result
+    }
+}
+
+private struct OrbitArtifactCsvTableView: View {
+    let rawCsv: String
+    let cacheKey: String
+    let delimiter: Character
+    let palette: OrbitPalette
+
+    @State private var cachedRows: [[String]] = []
+    @State private var lastParsedKey: String = ""
+
     var body: some View {
-        let rows = parsedRows
+        let rows = cachedRows
         ScrollView([.vertical, .horizontal]) {
             if let header = rows.first {
                 VStack(alignment: .leading, spacing: 0) {
@@ -4635,45 +6869,86 @@ private struct OrbitArtifactCsvTableView: View {
             }
         }
         .background(palette.canvas)
-    }
-
-    private func parseCsvRow(_ line: String, delimiter: Character) -> [String] {
-        var result: [String] = []
-        var field = ""
-        var inQuotes = false
-        let chars = Array(line)
-        var i = 0
-        while i < chars.count {
-            let c = chars[i]
-            if c == "\"" {
-                if inQuotes && i + 1 < chars.count && chars[i + 1] == "\"" {
-                    field.append("\"")
-                    i += 1
-                } else {
-                    inQuotes.toggle()
-                }
-            } else if c == delimiter && !inQuotes {
-                result.append(field)
-                field = ""
-            } else {
-                field.append(c)
-            }
-            i += 1
+        .task(id: "\(cacheKey)::\(delimiter)") {
+            let fullKey = "\(cacheKey)::\(delimiter)"
+            guard fullKey != lastParsedKey else { return }
+            let raw = rawCsv
+            let sep = delimiter
+            let parsed: [[String]] = await Task.detached(priority: .userInitiated) {
+                OrbitArtifactCsvParserLogic.parseRows(rawCsv: raw, delimiter: sep)
+            }.value
+            guard !Task.isCancelled else { return }
+            cachedRows = parsed
+            lastParsedKey = fullKey
         }
-        result.append(field)
-        return result
     }
 }
 
-// MARK: - 8. Persistent Ephemeral Browser Surface Cache + Upgraded Browser & Live CDP Mode
+// MARK: - 8. Persistent Ephemeral Browser Surface Cache + True Popout Reparenting + Responsive Browser & Live CDP Mode (M9.2)
+
+public struct OrbitActivePreviewTunnelEntry: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let hostId: String
+    public let port: UInt16
+    public let localUrl: String
+
+    public init(id: String, hostId: String, port: UInt16, localUrl: String) {
+        self.id = id
+        self.hostId = hostId
+        self.port = port
+        self.localUrl = localUrl
+    }
+}
+
+public enum OrbitActivePreviewTunnelLogic {
+    public static func parseTunnels(from map: [String: String]) -> [OrbitActivePreviewTunnelEntry] {
+        map.compactMap { key, localUrl -> OrbitActivePreviewTunnelEntry? in
+            let cleanUrl = localUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanUrl.isEmpty, let sep = key.range(of: "::") else { return nil }
+            let hostId = String(key[..<sep.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let portStr = String(key[sep.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !hostId.isEmpty, let port = UInt16(portStr), port > 0 else { return nil }
+            return OrbitActivePreviewTunnelEntry(id: key, hostId: hostId, port: port, localUrl: cleanUrl)
+        }.sorted { lhs, rhs in
+            if lhs.hostId != rhs.hostId { return lhs.hostId < rhs.hostId }
+            return lhs.port < rhs.port
+        }
+    }
+}
 
 @MainActor
+@Observable
 public final class OrbitMacBrowserSurfaceRegistry {
+    public struct PersistedBrowserState: Equatable, Sendable {
+        public var urlInput: String
+        public var loadedURLString: String?
+        public var viewportPresetRaw: String
+        public var modeRaw: String
+
+        public init(
+            urlInput: String,
+            loadedURLString: String?,
+            viewportPresetRaw: String,
+            modeRaw: String
+        ) {
+            self.urlInput = urlInput
+            self.loadedURLString = loadedURLString
+            self.viewportPresetRaw = viewportPresetRaw
+            self.modeRaw = modeRaw
+        }
+    }
+
     public static let shared = OrbitMacBrowserSurfaceRegistry()
     private static let maxCachedWebViews = 6
 
-    private var webViews: [String: WKWebView] = [:]
-    private var order: [String] = []
+    public private(set) var detachedSurfaceKeys: Set<String> = []
+    public private(set) var reattachNonceBySurfaceKey: [String: UInt64] = [:]
+
+    @ObservationIgnored private var webViews: [String: WKWebView] = [:]
+    @ObservationIgnored private var order: [String] = []
+    @ObservationIgnored private var stateBySurfaceKey: [String: PersistedBrowserState] = [:]
+    @ObservationIgnored private var detachedPopouts: [String: OrbitReparentedBrowserPopoutWindowController] = [:]
+    @ObservationIgnored private var cascadeOffsetIndex: Int = 0
 
     private init() {}
 
@@ -4686,18 +6961,118 @@ public final class OrbitMacBrowserSurfaceRegistry {
         config.websiteDataStore = .nonPersistent()
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         let created = WKWebView(frame: .zero, configuration: config)
+        created.allowsBackForwardNavigationGestures = true
         webViews[key] = created
         touch(key)
-        while order.count > Self.maxCachedWebViews {
-            let oldest = order.removeFirst()
-            if let evicted = webViews.removeValue(forKey: oldest) {
-                teardown(evicted)
-            }
-        }
+        evictOldestIfNeeded(protecting: key)
         return created
     }
 
+    public func existingWebView(for key: String) -> WKWebView? {
+        webViews[key]
+    }
+
+    public func state(for surfaceKey: String) -> PersistedBrowserState? {
+        stateBySurfaceKey[surfaceKey]
+    }
+
+    public func saveState(_ state: PersistedBrowserState, for surfaceKey: String) {
+        stateBySurfaceKey[surfaceKey] = state
+    }
+
+    public func isDetached(surfaceKey: String) -> Bool {
+        detachedSurfaceKeys.contains(surfaceKey)
+    }
+
+    public func reattachNonce(for surfaceKey: String) -> UInt64 {
+        reattachNonceBySurfaceKey[surfaceKey] ?? 0
+    }
+
+    public func bringPopoutToFront(surfaceKey: String) {
+        guard let popout = detachedPopouts[surfaceKey] else { return }
+        popout.present()
+    }
+
+    /// Reparents the live `WKWebView` directly into a floating popout window with ZERO page reload
+    /// and ZERO login/scroll state loss, re-attaching seamlessly when the window closes or docks back.
+    public func detachToPopoutWindow(
+        surfaceKey: String,
+        initialURL: URL?,
+        title: String,
+        hostId: String?,
+        onDockBack: ((_ urlString: String, _ title: String, _ hostId: String?) -> Void)?
+    ) {
+        if let existing = detachedPopouts[surfaceKey] {
+            existing.present()
+            return
+        }
+        let liveWebView = webView(for: surfaceKey)
+        if liveWebView.url == nil,
+           let initialURL,
+           OrbitSandboxedWebPolicy.isAllowedNavigationURL(initialURL, isInlineHtmlMode: false) {
+            liveWebView.load(URLRequest(url: initialURL))
+        }
+        let resolvedURL = liveWebView.url ?? initialURL
+        let resolvedTitle = !title.isEmpty
+            ? title
+            : ((liveWebView.title?.isEmpty == false ? liveWebView.title : nil) ?? resolvedURL?.host ?? "Browser")
+
+        let controller = OrbitReparentedBrowserPopoutWindowController(
+            surfaceKey: surfaceKey,
+            webView: liveWebView,
+            initialURL: resolvedURL,
+            initialTitle: resolvedTitle,
+            hostId: hostId,
+            cascadeStep: cascadeOffsetIndex,
+            onURLChanged: { [weak self] nextURL in
+                guard let self, !nextURL.isEmpty else { return }
+                var saved = self.stateBySurfaceKey[surfaceKey] ?? PersistedBrowserState(
+                    urlInput: nextURL,
+                    loadedURLString: nextURL,
+                    viewportPresetRaw: OrbitBrowserViewportPreset.fluid.rawValue,
+                    modeRaw: OrbitBrowserMode.preview.rawValue
+                )
+                saved.urlInput = nextURL
+                saved.loadedURLString = nextURL
+                self.stateBySurfaceKey[surfaceKey] = saved
+            },
+            onReattach: { [weak self] finalURL, finalTitle, shouldNotifyDockBack in
+                guard let self else { return }
+                self.detachedPopouts.removeValue(forKey: surfaceKey)
+                self.detachedSurfaceKeys.remove(surfaceKey)
+                if !finalURL.isEmpty {
+                    var saved = self.stateBySurfaceKey[surfaceKey] ?? PersistedBrowserState(
+                        urlInput: finalURL,
+                        loadedURLString: finalURL,
+                        viewportPresetRaw: OrbitBrowserViewportPreset.fluid.rawValue,
+                        modeRaw: OrbitBrowserMode.preview.rawValue
+                    )
+                    saved.urlInput = finalURL
+                    saved.loadedURLString = finalURL
+                    self.stateBySurfaceKey[surfaceKey] = saved
+                }
+                self.reattachNonceBySurfaceKey[surfaceKey, default: 0] &+= 1
+                if shouldNotifyDockBack {
+                    onDockBack?(finalURL, finalTitle, hostId)
+                }
+            }
+        )
+        cascadeOffsetIndex = (cascadeOffsetIndex + 1) % 8
+        detachedPopouts[surfaceKey] = controller
+        detachedSurfaceKeys.insert(surfaceKey)
+        controller.present()
+    }
+
+    public func dockBack(surfaceKey: String) {
+        guard let popout = detachedPopouts[surfaceKey] else { return }
+        popout.performDockBack(notifyHostDockBack: false)
+    }
+
     public func evict(surfaceKey: String) {
+        detachedPopouts.removeValue(forKey: surfaceKey)?.closeWithoutReattach()
+        detachedSurfaceKeys.remove(surfaceKey)
+        reattachNonceBySurfaceKey.removeValue(forKey: surfaceKey)
+        stateBySurfaceKey.removeValue(forKey: surfaceKey)
         if let idx = order.firstIndex(of: surfaceKey) {
             order.remove(at: idx)
         }
@@ -4706,7 +7081,24 @@ public final class OrbitMacBrowserSurfaceRegistry {
         }
     }
 
+    public func evictScope(prefix: String) {
+        guard !prefix.isEmpty else { return }
+        let matchingKeys = Set(webViews.keys.filter { $0.hasPrefix(prefix) })
+            .union(stateBySurfaceKey.keys.filter { $0.hasPrefix(prefix) })
+            .union(detachedPopouts.keys.filter { $0.hasPrefix(prefix) })
+        for key in matchingKeys {
+            evict(surfaceKey: key)
+        }
+    }
+
     public func closeAll() {
+        for (_, popout) in detachedPopouts {
+            popout.closeWithoutReattach()
+        }
+        detachedPopouts.removeAll()
+        detachedSurfaceKeys.removeAll()
+        reattachNonceBySurfaceKey.removeAll()
+        stateBySurfaceKey.removeAll()
         let all = Array(webViews.values)
         webViews.removeAll()
         order.removeAll()
@@ -4715,15 +7107,418 @@ public final class OrbitMacBrowserSurfaceRegistry {
         }
     }
 
+    private func evictOldestIfNeeded(protecting protectedKey: String) {
+        var idx = 0
+        while order.count > Self.maxCachedWebViews && idx < order.count {
+            let candidate = order[idx]
+            if candidate == protectedKey || detachedPopouts[candidate] != nil {
+                idx += 1
+                continue
+            }
+            order.remove(at: idx)
+            if let evicted = webViews.removeValue(forKey: candidate) {
+                teardown(evicted)
+            }
+        }
+    }
+
     private func teardown(_ webView: WKWebView) {
         webView.stopLoading()
         webView.navigationDelegate = nil
+        webView.removeFromSuperview()
         webView.loadHTMLString("", baseURL: nil)
     }
 
     private func touch(_ key: String) {
         if let idx = order.firstIndex(of: key) { order.remove(at: idx) }
         order.append(key)
+    }
+}
+
+public extension OrbitBrowserPopoutWindowController {
+    /// Reparents the live `WKWebView` from `OrbitMacBrowserSurfaceRegistry` directly into a floating
+    /// browser window (ZERO page reload, ZERO login/scroll loss) and re-attaches seamlessly on close.
+    func openReparentedPopout(
+        surfaceKey: String,
+        urlString: String,
+        title: String,
+        hostId: String?
+    ) {
+        let validated = Self.validatedHTTPURL(urlString)
+        guard validated != nil || OrbitMacBrowserSurfaceRegistry.shared.existingWebView(for: surfaceKey)?.url != nil else {
+            NSSound.beep()
+            return
+        }
+        OrbitMacBrowserSurfaceRegistry.shared.detachToPopoutWindow(
+            surfaceKey: surfaceKey,
+            initialURL: validated,
+            title: title,
+            hostId: hostId,
+            onDockBack: { [weak self] finalURL, finalTitle, hostId in
+                self?.onDockBack?(finalURL, finalTitle, hostId)
+            }
+        )
+    }
+}
+
+@MainActor
+@Observable
+private final class OrbitReparentedPopoutModel {
+    var addressText: String
+    var pageTitle: String
+    var canGoBack: Bool = false
+    var canGoForward: Bool = false
+    var isLoading: Bool = false
+    var loadError: String? = nil
+
+    @ObservationIgnored weak var webView: WKWebView?
+
+    init(initialURL: URL?, initialTitle: String) {
+        self.addressText = initialURL?.absoluteString ?? ""
+        self.pageTitle = initialTitle
+    }
+
+    func navigate(to raw: String) {
+        guard let url = OrbitMacBrowserWorkbenchView.normalizeSmartURL(raw),
+              OrbitSandboxedWebPolicy.isAllowedNavigationURL(url, isInlineHtmlMode: false) else {
+            loadError = OrbitL10n.tr("Blocked URL — only HTTPS and loopback HTTP are allowed")
+            return
+        }
+        loadError = nil
+        addressText = url.absoluteString
+        webView?.load(URLRequest(url: url))
+    }
+
+    func goBack() { webView?.goBack() }
+    func goForward() { webView?.goForward() }
+    func reloadOrStop() {
+        if isLoading {
+            webView?.stopLoading()
+        } else {
+            webView?.reload()
+        }
+    }
+}
+
+@MainActor
+private final class OrbitReparentedBrowserPopoutWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate {
+    private let surfaceKey: String
+    private weak var webView: WKWebView?
+    private let hostId: String?
+    private let model: OrbitReparentedPopoutModel
+    private let webContainer = NSView()
+    private let onURLChanged: (String) -> Void
+    private let onReattach: (_ finalURL: String, _ finalTitle: String, _ notifyDockBack: Bool) -> Void
+    private var didFinish = false
+
+    init(
+        surfaceKey: String,
+        webView: WKWebView,
+        initialURL: URL?,
+        initialTitle: String,
+        hostId: String?,
+        cascadeStep: Int,
+        onURLChanged: @escaping (String) -> Void,
+        onReattach: @escaping (_ finalURL: String, _ finalTitle: String, _ notifyDockBack: Bool) -> Void
+    ) {
+        self.surfaceKey = surfaceKey
+        self.webView = webView
+        self.hostId = hostId
+        self.model = OrbitReparentedPopoutModel(initialURL: initialURL, initialTitle: initialTitle)
+        self.onURLChanged = onURLChanged
+        self.onReattach = onReattach
+
+        let rect = NSRect(x: 0, y: 0, width: 1120, height: 760)
+        let win = NSWindow(
+            contentRect: rect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = initialTitle
+        win.minSize = NSSize(width: 500, height: 380)
+        win.isReleasedWhenClosed = false
+
+        super.init(window: win)
+        win.delegate = self
+
+        let root = NSView(frame: rect)
+        root.translatesAutoresizingMaskIntoConstraints = true
+        root.autoresizingMask = [.width, .height]
+
+        let toolbarHosting = NSHostingView(
+            rootView: OrbitReparentedBrowserPopoutToolbarView(
+                model: model,
+                onDockBack: { [weak self] in
+                    self?.performDockBack(notifyHostDockBack: true)
+                }
+            )
+        )
+        toolbarHosting.translatesAutoresizingMaskIntoConstraints = false
+
+        let divider = NSBox()
+        divider.boxType = .separator
+        divider.translatesAutoresizingMaskIntoConstraints = false
+
+        webContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        root.addSubview(toolbarHosting)
+        root.addSubview(divider)
+        root.addSubview(webContainer)
+
+        NSLayoutConstraint.activate([
+            toolbarHosting.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            toolbarHosting.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            toolbarHosting.topAnchor.constraint(equalTo: root.topAnchor),
+
+            divider.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            divider.topAnchor.constraint(equalTo: toolbarHosting.bottomAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 1),
+
+            webContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            webContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            webContainer.topAnchor.constraint(equalTo: divider.bottomAnchor),
+            webContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+
+        win.contentView = root
+        mountLiveWebView(webView)
+
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let visible = screen.visibleFrame
+            let offset = CGFloat(cascadeStep) * 28
+            let x = min(max(visible.midX - rect.width * 0.5 + offset, visible.minX + 20), visible.maxX - rect.width - 20)
+            let y = min(max(visible.midY - rect.height * 0.5 - offset, visible.minY + 20), visible.maxY - rect.height - 20)
+            win.setFrameOrigin(NSPoint(x: x, y: y))
+        } else {
+            win.center()
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func mountLiveWebView(_ liveWebView: WKWebView) {
+        liveWebView.removeFromSuperview()
+        liveWebView.translatesAutoresizingMaskIntoConstraints = false
+        webContainer.addSubview(liveWebView)
+        NSLayoutConstraint.activate([
+            liveWebView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
+            liveWebView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
+            liveWebView.topAnchor.constraint(equalTo: webContainer.topAnchor),
+            liveWebView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
+        ])
+        liveWebView.navigationDelegate = self
+        model.webView = liveWebView
+        syncState(from: liveWebView)
+    }
+
+    func present() {
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func performDockBack(notifyHostDockBack: Bool) {
+        guard !didFinish else { return }
+        didFinish = true
+        let finalURL = webView?.url?.absoluteString ?? model.addressText
+        let finalTitle = model.pageTitle
+        detachWebViewCleanly()
+        window?.delegate = nil
+        window?.close()
+        onReattach(finalURL, finalTitle, notifyHostDockBack)
+    }
+
+    func closeWithoutReattach() {
+        guard !didFinish else { return }
+        didFinish = true
+        detachWebViewCleanly()
+        window?.delegate = nil
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard !didFinish else { return }
+        didFinish = true
+        let finalURL = webView?.url?.absoluteString ?? model.addressText
+        let finalTitle = model.pageTitle
+        detachWebViewCleanly()
+        window?.delegate = nil
+        onReattach(finalURL, finalTitle, false)
+    }
+
+    private func detachWebViewCleanly() {
+        if let webView {
+            if webView.navigationDelegate === self {
+                webView.navigationDelegate = nil
+            }
+            if webView.superview === webContainer {
+                webView.removeFromSuperview()
+            }
+        }
+        model.webView = nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let target = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        let allowed = OrbitSandboxedWebPolicy.isAllowedNavigationURL(target, isInlineHtmlMode: false)
+        decisionHandler(allowed ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        syncState(from: webView)
+        model.isLoading = true
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        syncState(from: webView)
+        model.isLoading = false
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        syncState(from: webView)
+        model.isLoading = false
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        syncState(from: webView)
+        model.isLoading = false
+    }
+
+    private func syncState(from webView: WKWebView) {
+        model.canGoBack = webView.canGoBack
+        model.canGoForward = webView.canGoForward
+        model.isLoading = webView.isLoading
+        if let url = webView.url?.absoluteString, !url.isEmpty {
+            model.addressText = url
+            onURLChanged(url)
+        }
+        if let title = webView.title, !title.isEmpty {
+            model.pageTitle = title
+            window?.title = title
+        }
+    }
+}
+
+private struct OrbitReparentedBrowserPopoutToolbarView: View {
+    @Bindable var model: OrbitReparentedPopoutModel
+    let onDockBack: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let palette: OrbitPalette = colorScheme == .dark ? .raycastObsidian : .light
+
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button(action: model.goBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(model.canGoBack ? palette.fgPrimary : palette.fgFaint)
+                        .frame(width: 26, height: 26)
+                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canGoBack)
+
+                Button(action: model.goForward) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(model.canGoForward ? palette.fgPrimary : palette.fgFaint)
+                        .frame(width: 26, height: 26)
+                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canGoForward)
+
+                Button(action: model.reloadOrStop) {
+                    Image(systemName: model.isLoading ? "xmark" : "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(palette.fgPrimary)
+                        .frame(width: 26, height: 26)
+                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                HStack(spacing: 6) {
+                    if model.isLoading {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "globe")
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.fgFaint)
+                    }
+                    TextField("https://…", text: $model.addressText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .onSubmit { model.navigate(to: model.addressText) }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(palette.code, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.hairline, lineWidth: 0.5))
+
+                Button {
+                    if let url = OrbitMacBrowserWorkbenchView.normalizeSmartURL(model.addressText),
+                       OrbitSandboxedWebPolicy.isAllowedNavigationURL(url, isInlineHtmlMode: false) {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(OrbitL10n.tr("Open in Default Browser"))
+
+                OrbitMacPillButton(
+                    title: OrbitL10n.tr("Dock Back"),
+                    systemImage: "rectangle.inset.bottomright.filled",
+                    action: onDockBack
+                )
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(palette.canvas)
+
+            if let loadError = model.loadError {
+                OrbitMacHairline()
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.danger)
+                    Text(loadError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.danger)
+                    Spacer()
+                    Button {
+                        model.loadError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(palette.danger.opacity(0.09))
+            }
+        }
+        .environment(\.orbitPalette, palette)
     }
 }
 
@@ -4743,38 +7538,65 @@ private final class OrbitBrowserNavController {
     func reload() { webView?.reload() }
 }
 
+@MainActor
+private final class OrbitBrowserHostContainerView: NSView {
+    func mountIfNeeded(_ webView: WKWebView) {
+        if webView.superview === self { return }
+        webView.removeFromSuperview()
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            webView.topAnchor.constraint(equalTo: topAnchor),
+            webView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+}
+
 private struct OrbitPersistentBrowserWebView: NSViewRepresentable {
     let surfaceKey: String
     let targetURL: URL
+    let isDetached: Bool
+    let reattachNonce: UInt64
     let navController: OrbitBrowserNavController
 
     func makeCoordinator() -> Coordinator {
         Coordinator(navController: navController)
     }
 
-    func makeNSView(context: Context) -> WKWebView {
+    func makeNSView(context: Context) -> OrbitBrowserHostContainerView {
+        let container = OrbitBrowserHostContainerView()
+        sync(container: container, coordinator: context.coordinator)
+        return container
+    }
+
+    func updateNSView(_ container: OrbitBrowserHostContainerView, context: Context) {
+        sync(container: container, coordinator: context.coordinator)
+    }
+
+    private func sync(container: OrbitBrowserHostContainerView, coordinator: Coordinator) {
+        guard !isDetached else { return }
         let webView = OrbitMacBrowserSurfaceRegistry.shared.webView(for: surfaceKey)
-        webView.navigationDelegate = context.coordinator
-        navController.webView = webView
-        loadIfNeeded(into: webView, coordinator: context.coordinator)
-        return webView
-    }
+        let didJustReattach = coordinator.lastReattachNonce != reattachNonce
+        coordinator.lastReattachNonce = reattachNonce
 
-    func updateNSView(_ webView: WKWebView, context: Context) {
-        webView.navigationDelegate = context.coordinator
+        container.mountIfNeeded(webView)
+        webView.navigationDelegate = coordinator
         navController.webView = webView
-        loadIfNeeded(into: webView, coordinator: context.coordinator)
-    }
+        coordinator.syncFromWebView(webView)
 
-    private func loadIfNeeded(into webView: WKWebView, coordinator: Coordinator) {
         guard OrbitSandboxedWebPolicy.isAllowedNavigationURL(targetURL, isInlineHtmlMode: false) else { return }
-        if coordinator.lastRequestedURL == nil, webView.url == targetURL {
+        // Preserve live DOM/scroll/login state after reparenting or Inspector collapse/expand.
+        if (coordinator.lastRequestedURL == nil || didJustReattach), webView.url != nil {
             coordinator.lastRequestedURL = targetURL
             return
         }
         if coordinator.lastRequestedURL != targetURL {
             coordinator.lastRequestedURL = targetURL
-            webView.load(URLRequest(url: targetURL))
+            if webView.url != targetURL {
+                webView.load(URLRequest(url: targetURL))
+            }
         }
     }
 
@@ -4782,6 +7604,7 @@ private struct OrbitPersistentBrowserWebView: NSViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         let navController: OrbitBrowserNavController
         var lastRequestedURL: URL?
+        var lastReattachNonce: UInt64 = 0
 
         init(navController: OrbitBrowserNavController) {
             self.navController = navController
@@ -4801,26 +7624,26 @@ private struct OrbitPersistentBrowserWebView: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            sync(webView)
+            syncFromWebView(webView)
             navController.isLoading = true
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            sync(webView)
+            syncFromWebView(webView)
             navController.isLoading = false
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            sync(webView)
+            syncFromWebView(webView)
             navController.isLoading = false
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            sync(webView)
+            syncFromWebView(webView)
             navController.isLoading = false
         }
 
-        private func sync(_ webView: WKWebView) {
+        func syncFromWebView(_ webView: WKWebView) {
             navController.canGoBack = webView.canGoBack
             navController.canGoForward = webView.canGoForward
             if let url = webView.url?.absoluteString, !url.isEmpty {
@@ -4830,6 +7653,94 @@ private struct OrbitPersistentBrowserWebView: NSViewRepresentable {
                 navController.pageTitle = title
             }
         }
+    }
+}
+
+/// Transparent AppKit interactive overlay for the Live CDP screenshot canvas that forwards both
+/// left clicks (normalized `0...1`) and coalesced trackpad/mouse wheel scroll deltas (`scroll` RPC).
+private struct OrbitCdpInteractiveCanvasOverlay: NSViewRepresentable {
+    let onNormalizedTap: (CGPoint) -> Void
+    let onScroll: (Double, Double) -> Void
+
+    func makeNSView(context: Context) -> InteractiveNSView {
+        let view = InteractiveNSView()
+        view.onNormalizedTap = onNormalizedTap
+        view.onScroll = onScroll
+        return view
+    }
+
+    func updateNSView(_ nsView: InteractiveNSView, context: Context) {
+        nsView.onNormalizedTap = onNormalizedTap
+        nsView.onScroll = onScroll
+    }
+
+    static func dismantleNSView(_ nsView: InteractiveNSView, coordinator: ()) {
+        nsView.cancelPendingScrollFlush()
+    }
+
+    @MainActor
+    final class InteractiveNSView: NSView {
+        var onNormalizedTap: ((CGPoint) -> Void)?
+        var onScroll: ((Double, Double) -> Void)?
+        private var pendingDeltaX: Double = 0
+        private var pendingDeltaY: Double = 0
+        private var flushTask: Task<Void, Never>? = nil
+
+        override var isFlipped: Bool { true }
+
+        func cancelPendingScrollFlush() {
+            flushTask?.cancel()
+            flushTask = nil
+            pendingDeltaX = 0
+            pendingDeltaY = 0
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                cancelPendingScrollFlush()
+            }
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            guard bounds.width > 1, bounds.height > 1 else { return }
+            let normX = max(0, min(1, point.x / bounds.width))
+            let normY = max(0, min(1, point.y / bounds.height))
+            onNormalizedTap?(CGPoint(x: normX, y: normY))
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            // Invert AppKit natural scrolling deltas to browser viewport scroll direction (`deltaY > 0` scrolls down).
+            let multiplier: Double = event.hasPreciseScrollingDeltas ? 1.4 : 24.0
+            pendingDeltaX += -Double(event.scrollingDeltaX) * multiplier
+            pendingDeltaY += -Double(event.scrollingDeltaY) * multiplier
+            guard flushTask == nil else { return }
+            flushTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: 140_000_000)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                let dx = self.pendingDeltaX
+                let dy = self.pendingDeltaY
+                self.pendingDeltaX = 0
+                self.pendingDeltaY = 0
+                self.flushTask = nil
+                if abs(dx) >= 1 || abs(dy) >= 1 {
+                    self.onScroll?(dx.rounded(), dy.rounded())
+                }
+            }
+        }
+    }
+}
+
+private struct OrbitBrowserWidthPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 520
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
     }
 }
 
@@ -4995,6 +7906,9 @@ public struct OrbitMacBrowserWorkbenchView: View {
     @State private var viewportPreset: OrbitBrowserViewportPreset = .fluid
     @State private var navController = OrbitBrowserNavController()
     @State private var isOpeningTunnel: Bool = false
+    @State private var isTunnelsPopoverOpen: Bool = false
+    @State private var toolbarWidth: CGFloat = 520
+    @State private var didRestoreSurfaceKey: String = ""
     @FocusState private var isAddressBarFocused: Bool
 
     // Live CDP mode state
@@ -5005,6 +7919,9 @@ public struct OrbitMacBrowserWorkbenchView: View {
     @State private var pickElementMode: Bool = false
     @State private var consoleDrawerOpen: Bool = false
     @State private var auditDrawerOpen: Bool = false
+    @State private var cdpTypeInput: String = ""
+    @State private var cdpTypeSubmitOnEnter: Bool = true
+    @State private var cdpAutoRefreshEnabled: Bool = false
     @State private var pickedHighlight: (box: OrbitCdpPickedElementBox, vw: Double, vh: Double)? = nil
     @State private var highlightClearTask: Task<Void, Never>? = nil
     @State private var cachedCdpScreenshotImage: NSImage? = nil
@@ -5031,11 +7948,53 @@ public struct OrbitMacBrowserWorkbenchView: View {
         "\(store.activeScope?.storageKey ?? hostId)::browser::\(tabId)"
     }
 
+    private func persistBrowserState() {
+        OrbitMacBrowserSurfaceRegistry.shared.saveState(
+            OrbitMacBrowserSurfaceRegistry.PersistedBrowserState(
+                urlInput: urlInput,
+                loadedURLString: loadedURL?.absoluteString,
+                viewportPresetRaw: viewportPreset.rawValue,
+                modeRaw: mode.rawValue
+            ),
+            for: browserSurfaceKey
+        )
+    }
+
+    private func restoreBrowserStateIfNeeded() {
+        let key = browserSurfaceKey
+        guard didRestoreSurfaceKey != key else { return }
+        didRestoreSurfaceKey = key
+        if let saved = OrbitMacBrowserSurfaceRegistry.shared.state(for: key) {
+            urlInput = saved.urlInput
+            if let loadedStr = saved.loadedURLString,
+               let url = Self.normalizeSmartURL(loadedStr),
+               OrbitSandboxedWebPolicy.isAllowedNavigationURL(url, isInlineHtmlMode: false) {
+                loadedURL = url
+            }
+            if let restoredPreset = OrbitBrowserViewportPreset(rawValue: saved.viewportPresetRaw) {
+                viewportPreset = restoredPreset
+            }
+            if let restoredMode = OrbitBrowserMode(rawValue: saved.modeRaw) {
+                mode = restoredMode
+            }
+            return
+        }
+        if let liveURL = OrbitMacBrowserSurfaceRegistry.shared.existingWebView(for: key)?.url {
+            urlInput = liveURL.absoluteString
+            loadedURL = liveURL
+            persistBrowserState()
+        }
+    }
+
     public var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
+        let activeTunnels = OrbitActivePreviewTunnelLogic.parseTunnels(from: store.workbench.activePreviewTunnelsByKey)
+        let isDetached = OrbitMacBrowserSurfaceRegistry.shared.isDetached(surfaceKey: browserSurfaceKey)
+        let reattachNonce = OrbitMacBrowserSurfaceRegistry.shared.reattachNonce(for: browserSurfaceKey)
+        let isAppVisible = OrbitMacAppVisibilityState.shared.isVisible
 
         VStack(spacing: 0) {
-            browserToolbar(palette: palette)
+            browserToolbar(palette: palette, activeTunnels: activeTunnels)
             OrbitMacHairline()
 
             // Remote loopback tunnel helper bar
@@ -5065,9 +8024,20 @@ public struct OrbitMacBrowserWorkbenchView: View {
             }
 
             if mode == .preview {
-                previewCanvas(palette: palette)
+                previewCanvas(palette: palette, isDetached: isDetached, reattachNonce: reattachNonce)
             } else {
                 liveCdpBody(palette: palette)
+            }
+        }
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .preference(key: OrbitBrowserWidthPreferenceKey.self, value: geo.size.width)
+            }
+        }
+        .onPreferenceChange(OrbitBrowserWidthPreferenceKey.self) { nextWidth in
+            if abs(toolbarWidth - nextWidth) > 2 {
+                toolbarWidth = nextWidth
             }
         }
         .background {
@@ -5076,23 +8046,39 @@ public struct OrbitMacBrowserWorkbenchView: View {
                 Group {
                     Button("") { isAddressBarFocused = true }
                         .keyboardShortcut("l", modifiers: .command)
-                    Button("") {
-                        if mode == .preview {
-                            navController.reload()
-                        } else if let session = activeCdpSession {
-                            Task { @MainActor in await executeCdpAction(sessionId: session.sessionId, action: ["kind": "reload"]) }
-                        }
-                    }
-                    .keyboardShortcut("r", modifiers: .command)
+                    Button("") { reloadActiveBrowser() }
+                        .keyboardShortcut("r", modifiers: .command)
                 }
                 .frame(width: 0, height: 0)
                 .opacity(0)
             }
         }
+        .onChange(of: store.workbench.browserReloadNonce) { _, _ in
+            guard isVisible else { return }
+            reloadActiveBrowser()
+        }
+        .onChange(of: reattachNonce) { _, _ in
+            if let liveURL = OrbitMacBrowserSurfaceRegistry.shared.existingWebView(for: browserSurfaceKey)?.url {
+                urlInput = liveURL.absoluteString
+                loadedURL = liveURL
+                persistBrowserState()
+            }
+        }
         .onChange(of: navController.currentURLString) { _, updated in
             if !updated.isEmpty && !isAddressBarFocused && mode == .preview {
                 urlInput = updated
+                if let parsed = Self.normalizeSmartURL(updated),
+                   OrbitSandboxedWebPolicy.isAllowedNavigationURL(parsed, isInlineHtmlMode: false) {
+                    loadedURL = parsed
+                }
+                persistBrowserState()
             }
+        }
+        .onChange(of: mode) { _, _ in
+            persistBrowserState()
+        }
+        .onChange(of: viewportPreset) { _, _ in
+            persistBrowserState()
         }
         .onChange(of: activeCdpSession?.lastScreenshotBase64, initial: true) { _, nextBase64 in
             cdpScreenshotDecodeTask?.cancel()
@@ -5129,36 +8115,103 @@ public struct OrbitMacBrowserWorkbenchView: View {
             cdpScreenshotDecodeTask?.cancel()
             cdpScreenshotDecodeTask = nil
         }
-        .task(id: initialUrl) {
-            guard let initialUrl, !initialUrl.isEmpty else { return }
-            urlInput = initialUrl
-            navigate()
+        .onAppear {
+            restoreBrowserStateIfNeeded()
+        }
+        .task(id: "\(browserSurfaceKey)::\(initialUrl ?? "")") {
+            restoreBrowserStateIfNeeded()
+            if loadedURL == nil, let initialUrl, !initialUrl.isEmpty {
+                urlInput = initialUrl
+                navigate()
+            }
         }
         .task(id: "\(mode.rawValue)::\(hostId)") {
             if mode == .liveCdp {
                 await refreshCdpSessions()
             }
         }
+        .task(id: "\(mode.rawValue)::\(activeCdpSession?.sessionId ?? "")::\(cdpAutoRefreshEnabled)::\(isVisible)::\(isAppVisible)") {
+            guard mode == .liveCdp,
+                  cdpAutoRefreshEnabled,
+                  isVisible,
+                  isAppVisible,
+                  let sessionId = activeCdpSession?.sessionId else {
+                return
+            }
+            while !Task.isCancelled && isVisible && OrbitMacAppVisibilityState.shared.isVisible {
+                do {
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled && isVisible && OrbitMacAppVisibilityState.shared.isVisible else { break }
+                if !cdpBusy {
+                    await executeCdpAction(sessionId: sessionId, action: ["kind": "screenshot", "full_page": false])
+                }
+            }
+        }
     }
 
-    // MARK: - Browser Toolbar
+    private func reloadActiveBrowser() {
+        if mode == .preview {
+            navController.reload()
+        } else if let session = activeCdpSession {
+            Task { @MainActor in
+                await executeCdpAction(sessionId: session.sessionId, action: ["kind": "reload"])
+            }
+        }
+    }
+
+    // MARK: - Responsive Browser Toolbar (Roomy URL Bar at 320–460pt)
 
     @ViewBuilder
-    private func browserToolbar(palette: OrbitPalette) -> some View {
+    private func browserToolbar(palette: OrbitPalette, activeTunnels: [OrbitActivePreviewTunnelEntry]) -> some View {
         let effectiveExternalURL = mode == .liveCdp ? (activeCdpSession?.url ?? urlInput) : (loadedURL?.absoluteString ?? urlInput)
+        let isNarrow = toolbarWidth < 460
+        let hasExternalURL = !effectiveExternalURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-        HStack(spacing: 6) {
-            // Preview | Live CDP Switcher
-            Picker("", selection: $mode) {
-                Text(OrbitL10n.tr("Preview")).tag(OrbitBrowserMode.preview)
-                Text(OrbitL10n.tr("Live CDP")).tag(OrbitBrowserMode.liveCdp)
+        HStack(spacing: isNarrow ? 4 : 6) {
+            // Preview | Live CDP Switcher (compact menu when narrow to keep URL bar roomy)
+            if isNarrow {
+                Menu {
+                    Button {
+                        mode = .preview
+                    } label: {
+                        Label(OrbitL10n.tr("Preview"), systemImage: "safari")
+                    }
+                    Button {
+                        mode = .liveCdp
+                    } label: {
+                        Label(OrbitL10n.tr("Live CDP"), systemImage: "display")
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: mode == .preview ? "safari" : "display")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 7.5, weight: .bold))
+                    }
+                    .foregroundStyle(palette.fgPrimary)
+                    .padding(.horizontal, 6)
+                    .frame(height: 22)
+                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(mode == .preview ? OrbitL10n.tr("Mode: Preview") : OrbitL10n.tr("Mode: Live CDP"))
+            } else {
+                Picker("", selection: $mode) {
+                    Text(OrbitL10n.tr("Preview")).tag(OrbitBrowserMode.preview)
+                    Text(OrbitL10n.tr("Live CDP")).tag(OrbitBrowserMode.liveCdp)
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .frame(width: 136)
             }
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .frame(width: 140)
 
             // Back / Forward / Reload
-            HStack(spacing: 2) {
+            HStack(spacing: 1) {
                 Button {
                     if mode == .preview {
                         navController.goBack()
@@ -5174,7 +8227,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
                 .foregroundStyle(palette.fgMuted)
                 .disabled(mode == .preview ? !navController.canGoBack : activeCdpSession == nil)
 
-                if mode == .preview {
+                if mode == .preview && !isNarrow {
                     Button {
                         navController.goForward()
                     } label: {
@@ -5187,13 +8240,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
                     .disabled(!navController.canGoForward)
                 }
 
-                Button {
-                    if mode == .preview {
-                        navController.reload()
-                    } else if let s = activeCdpSession {
-                        Task { @MainActor in await executeCdpAction(sessionId: s.sessionId, action: ["kind": "reload"]) }
-                    }
-                } label: {
+                Button(action: reloadActiveBrowser) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10.5, weight: .semibold))
                         .frame(width: 20, height: 22)
@@ -5209,73 +8256,280 @@ public struct OrbitMacBrowserWorkbenchView: View {
                 .font(.system(size: 11.5, design: .monospaced))
                 .focused($isAddressBarFocused)
                 .onSubmit { navigate() }
+                .frame(minWidth: 120)
 
-            // Viewport Presets (Preview mode)
-            if mode == .preview {
-                Menu {
-                    ForEach(OrbitBrowserViewportPreset.allCases) { preset in
-                        Button {
-                            viewportPreset = preset
-                        } label: {
-                            Label(preset.label, systemImage: preset.symbolName)
-                        }
-                    }
+            // Active Preview Tunnels Popover Trigger
+            if !activeTunnels.isEmpty {
+                Button {
+                    isTunnelsPopoverOpen.toggle()
                 } label: {
-                    Image(systemName: viewportPreset.symbolName)
-                        .font(.system(size: 11))
-                        .foregroundStyle(viewportPreset == .fluid ? palette.fgMuted : palette.accentSky)
+                    HStack(spacing: 3) {
+                        Image(systemName: "network.badge.shield.half.filled")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("\(activeTunnels.count)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(palette.accentSky)
+                    .padding(.horizontal, 6)
+                    .frame(height: 22)
+                    .background(palette.accentSky.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(OrbitL10n.tr("Active Remote Preview Tunnels"))
+                .popover(isPresented: $isTunnelsPopoverOpen, arrowEdge: .bottom) {
+                    activePreviewTunnelsPopover(tunnels: activeTunnels, palette: palette)
+                }
+            }
+
+            if isNarrow {
+                // Overflow `···` Menu for narrow width (`320–460pt`)
+                Menu {
+                    if mode == .preview {
+                        Button {
+                            navController.goForward()
+                        } label: {
+                            Label(OrbitL10n.tr("Forward"), systemImage: "chevron.right")
+                        }
+                        .disabled(!navController.canGoForward)
+
+                        Menu(OrbitL10n.fmt("Viewport (%@)", viewportPreset.label)) {
+                            ForEach(OrbitBrowserViewportPreset.allCases) { preset in
+                                Button {
+                                    viewportPreset = preset
+                                } label: {
+                                    Label(preset.label, systemImage: preset.symbolName)
+                                }
+                            }
+                        }
+                        Divider()
+                    }
+
+                    Button {
+                        popoutBrowser(effectiveExternalURL: effectiveExternalURL)
+                    } label: {
+                        Label(OrbitL10n.tr("Pop Out to Floating Window"), systemImage: "macwindow.badge.plus")
+                    }
+                    .disabled(!hasExternalURL)
+
+                    Button {
+                        openExternalBrowser(urlString: effectiveExternalURL)
+                    } label: {
+                        Label(OrbitL10n.tr("Open in Default Browser"), systemImage: "arrow.up.right.square")
+                    }
+                    .disabled(!hasExternalURL)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
                         .frame(width: 22, height: 22)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help(OrbitL10n.fmt("Viewport: %@", viewportPreset.label))
-            }
-
-            // Popout Window (`OrbitBrowserPopoutWindowController.shared.openPopout`)
-            Button {
-                let title = navController.pageTitle.isEmpty ? (loadedURL?.host ?? "Browser") : navController.pageTitle
-                OrbitBrowserPopoutWindowController.shared.openPopout(
-                    urlString: effectiveExternalURL,
-                    title: title,
-                    hostId: hostId
-                )
-            } label: {
-                Image(systemName: "macwindow.badge.plus")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(.plain)
-            .disabled(effectiveExternalURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .help(OrbitL10n.tr("Pop Out to Floating Browser Window"))
-
-            // Open in External System Browser
-            Button {
-                if let url = Self.normalizeSmartURL(effectiveExternalURL),
-                   OrbitSandboxedWebPolicy.isAllowedNavigationURL(url, isInlineHtmlMode: false) {
-                    NSWorkspace.shared.open(url)
+                .help(OrbitL10n.tr("More Browser Actions"))
+            } else {
+                // Viewport Presets (Preview mode)
+                if mode == .preview {
+                    Menu {
+                        ForEach(OrbitBrowserViewportPreset.allCases) { preset in
+                            Button {
+                                viewportPreset = preset
+                            } label: {
+                                Label(preset.label, systemImage: preset.symbolName)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: viewportPreset.symbolName)
+                            .font(.system(size: 11))
+                            .foregroundStyle(viewportPreset == .fluid ? palette.fgMuted : palette.accentSky)
+                            .frame(width: 22, height: 22)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help(OrbitL10n.fmt("Viewport: %@", viewportPreset.label))
                 }
-            } label: {
-                Image(systemName: "arrow.up.right.square")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 22, height: 22)
+
+                // True Reparented Popout Window (ZERO reload!)
+                Button {
+                    popoutBrowser(effectiveExternalURL: effectiveExternalURL)
+                } label: {
+                    Image(systemName: "macwindow.badge.plus")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasExternalURL)
+                .help(OrbitL10n.tr("Pop Out to Floating Browser Window"))
+
+                // Open in External System Browser
+                Button {
+                    openExternalBrowser(urlString: effectiveExternalURL)
+                } label: {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasExternalURL)
+                .help(OrbitL10n.tr("Open in Default Browser"))
             }
-            .buttonStyle(.plain)
-            .disabled(effectiveExternalURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .help(OrbitL10n.tr("Open in Default Browser"))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(palette.drawer)
     }
 
-    // MARK: - Preview Canvas (Responsive Presets + Quick Localhost Launcher)
+    @ViewBuilder
+    private func activePreviewTunnelsPopover(
+        tunnels: [OrbitActivePreviewTunnelEntry],
+        palette: OrbitPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "network.badge.shield.half.filled")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.accentSky)
+                Text(OrbitL10n.fmt("Active Preview Tunnels (%d)", tunnels.count))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Spacer()
+            }
+
+            OrbitMacHairline()
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(tunnels) { entry in
+                    let hostName = store.fleet.hosts.first(where: { $0.hostId == entry.hostId })?.displayName ?? entry.hostId
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(hostName) :\(entry.port)")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                                .lineLimit(1)
+                            Text(entry.localUrl)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(entry.localUrl, forType: .string)
+                            store.showToast(OrbitL10n.tr("Copied tunnel URL"), style: .info)
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.fgMuted)
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .help(OrbitL10n.tr("Copy URL"))
+
+                        Button {
+                            urlInput = entry.localUrl
+                            mode = .preview
+                            navigate()
+                            isTunnelsPopoverOpen = false
+                        } label: {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.accentSky)
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .help(OrbitL10n.tr("Open in Browser"))
+
+                        Button {
+                            Task { @MainActor in
+                                let closed = await store.closeRemotePreviewTunnel(hostId: entry.hostId, port: entry.port)
+                                if closed {
+                                    store.showToast(OrbitL10n.fmt("Closed tunnel :%u", entry.port), style: .info)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.danger)
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .help(OrbitL10n.tr("Close Tunnel"))
+                    }
+                    .padding(7)
+                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+            }
+        }
+        .padding(10)
+        .frame(width: 310)
+        .background(palette.drawer)
+    }
+
+    private func popoutBrowser(effectiveExternalURL: String) {
+        let title = navController.pageTitle.isEmpty ? (loadedURL?.host ?? "Browser") : navController.pageTitle
+        if mode == .preview {
+            OrbitBrowserPopoutWindowController.shared.openReparentedPopout(
+                surfaceKey: browserSurfaceKey,
+                urlString: effectiveExternalURL,
+                title: title,
+                hostId: hostId
+            )
+        } else {
+            OrbitBrowserPopoutWindowController.shared.openPopout(
+                urlString: effectiveExternalURL,
+                title: title,
+                hostId: hostId
+            )
+        }
+    }
+
+    private func openExternalBrowser(urlString: String) {
+        if let url = Self.normalizeSmartURL(urlString),
+           OrbitSandboxedWebPolicy.isAllowedNavigationURL(url, isInlineHtmlMode: false) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Preview Canvas (Responsive Presets + Reparented Popout State + Quick Localhost Launcher)
 
     @ViewBuilder
-    private func previewCanvas(palette: OrbitPalette) -> some View {
-        if let loadedURL {
+    private func previewCanvas(palette: OrbitPalette, isDetached: Bool, reattachNonce: UInt64) -> some View {
+        if isDetached {
+            VStack(spacing: 12) {
+                Image(systemName: "macwindow.on.rectangle")
+                    .font(.system(size: 26))
+                    .foregroundStyle(palette.accentSky)
+                Text(OrbitL10n.tr("Browser is Popped Out"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Text(OrbitL10n.tr("Live session state is preserved in the floating window. Close it or click Dock Back to re-attach without reloading."))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.fgMuted)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 300)
+                HStack(spacing: 8) {
+                    Button(OrbitL10n.tr("Bring to Front")) {
+                        OrbitMacBrowserSurfaceRegistry.shared.bringPopoutToFront(surfaceKey: browserSurfaceKey)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button(OrbitL10n.tr("Dock Back")) {
+                        OrbitMacBrowserSurfaceRegistry.shared.dockBack(surfaceKey: browserSurfaceKey)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.canvas)
+        } else if let loadedURL {
             GeometryReader { geo in
                 let fixedWidth = viewportPreset.targetWidth
                 let availableW = max(240, geo.size.width - 24)
@@ -5302,6 +8556,8 @@ public struct OrbitMacBrowserWorkbenchView: View {
                     OrbitPersistentBrowserWebView(
                         surfaceKey: browserSurfaceKey,
                         targetURL: loadedURL,
+                        isDetached: isDetached,
+                        reattachNonce: reattachNonce,
                         navController: navController
                     )
                     .id(browserSurfaceKey)
@@ -5384,7 +8640,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
         }
     }
 
-    // MARK: - Live CDP Mode Body
+    // MARK: - Live CDP Mode Body (Click + Scroll Forwarding, Keyboard Input Bar, Visibility-Gated Auto-Refresh)
 
     @ViewBuilder
     private func liveCdpBody(palette: OrbitPalette) -> some View {
@@ -5429,7 +8685,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "scope")
                                 .font(.system(size: 10.5, weight: .semibold))
-                            Text(OrbitL10n.tr("Pick Element"))
+                            Text(OrbitL10n.tr("Pick"))
                                 .font(.system(size: 10.5, weight: .semibold))
                         }
                         .foregroundStyle(pickElementMode ? palette.onPrimary : palette.fgPrimary)
@@ -5439,6 +8695,28 @@ public struct OrbitMacBrowserWorkbenchView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(cdpBusy)
+                    .help(OrbitL10n.tr("Pick DOM element to attach to Composer"))
+
+                    // Visibility-Gated Auto-Refresh Toggle
+                    Button {
+                        cdpAutoRefreshEnabled.toggle()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(OrbitL10n.tr("Auto"))
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(cdpAutoRefreshEnabled ? palette.direct : palette.fgMuted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            cdpAutoRefreshEnabled ? palette.direct.opacity(0.14) : palette.subtleFill,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(OrbitL10n.tr("Auto-refresh screenshot every 2s while visible"))
 
                     Button {
                         Task { @MainActor in
@@ -5536,8 +8814,76 @@ public struct OrbitMacBrowserWorkbenchView: View {
                     OrbitMacHairline()
                 }
 
-                // Interactive CDP Screenshot Canvas
+                // Interactive CDP Screenshot Canvas (Click + Scroll Wheel Forwarding)
                 cdpScreenshotCanvas(session: session, palette: palette)
+
+                OrbitMacHairline()
+
+                // Compact Keyboard Input Bar (`type` & `press_key` actions)
+                HStack(spacing: 6) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.fgMuted)
+
+                    TextField(OrbitL10n.tr("Type into active element…"), text: $cdpTypeInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                        .onSubmit { sendCdpTypedText(sessionId: session.sessionId) }
+
+                    Button {
+                        cdpTypeSubmitOnEnter.toggle()
+                    } label: {
+                        Text("↵")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(cdpTypeSubmitOnEnter ? palette.accentSky : palette.fgMuted)
+                            .frame(width: 22, height: 22)
+                            .background(
+                                cdpTypeSubmitOnEnter ? palette.accentSky.opacity(0.14) : palette.subtleFill,
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(OrbitL10n.tr("Submit Enter after typing"))
+
+                    Button(OrbitL10n.tr("Type")) {
+                        sendCdpTypedText(sessionId: session.sessionId)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .disabled(cdpBusy || cdpTypeInput.isEmpty)
+
+                    Menu {
+                        Button("Enter") { sendCdpPressKey(sessionId: session.sessionId, key: "Enter") }
+                        Button("Tab") { sendCdpPressKey(sessionId: session.sessionId, key: "Tab") }
+                        Button("Escape") { sendCdpPressKey(sessionId: session.sessionId, key: "Escape") }
+                        Button("Backspace") { sendCdpPressKey(sessionId: session.sessionId, key: "Backspace") }
+                        Divider()
+                        Button("Page Down") {
+                            Task { @MainActor in
+                                await executeCdpAction(sessionId: session.sessionId, action: ["kind": "scroll", "delta_x": 0.0, "delta_y": 480.0])
+                            }
+                        }
+                        Button("Page Up") {
+                            Task { @MainActor in
+                                await executeCdpAction(sessionId: session.sessionId, action: ["kind": "scroll", "delta_x": 0.0, "delta_y": -480.0])
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "command")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.fgMuted)
+                            .frame(width: 22, height: 22)
+                            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .disabled(cdpBusy)
+                    .help(OrbitL10n.tr("Send Special Key or Scroll"))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(palette.drawer)
 
                 if auditDrawerOpen {
                     OrbitMacHairline()
@@ -5572,7 +8918,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
                     Text(OrbitL10n.tr("Live CDP Browser Session"))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.fgPrimary)
-                    Text(OrbitL10n.tr("Launch an isolated Chromium CDP session with live click forwarding and DOM element picking."))
+                    Text(OrbitL10n.tr("Launch an isolated Chromium CDP session with live click, scroll, keyboard forwarding, and DOM element picking."))
                         .font(.system(size: 11.5))
                         .foregroundStyle(palette.fgMuted)
                         .multilineTextAlignment(.center)
@@ -5620,13 +8966,23 @@ public struct OrbitMacBrowserWorkbenchView: View {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(pickElementMode ? palette.accentSky : palette.borderDefault, lineWidth: pickElementMode ? 1.5 : 0.75)
                         )
-                        .contentShape(Rectangle())
-                        .onTapGesture { location in
-                            let normX = max(0, min(1, location.x / max(1, renderedW)))
-                            let normY = max(0, min(1, location.y / max(1, renderedH)))
-                            let vpX = normX * Double(max(1, session.viewportWidth))
-                            let vpY = normY * Double(max(1, session.viewportHeight))
-                            handleCdpCanvasTap(session: session, x: vpX, y: vpY)
+                        .overlay {
+                            OrbitCdpInteractiveCanvasOverlay(
+                                onNormalizedTap: { norm in
+                                    let vpX = Double(norm.x) * Double(max(1, session.viewportWidth))
+                                    let vpY = Double(norm.y) * Double(max(1, session.viewportHeight))
+                                    handleCdpCanvasTap(session: session, x: vpX, y: vpY)
+                                },
+                                onScroll: { dx, dy in
+                                    guard !cdpBusy else { return }
+                                    Task { @MainActor in
+                                        await executeCdpAction(
+                                            sessionId: session.sessionId,
+                                            action: ["kind": "scroll", "delta_x": dx, "delta_y": dy]
+                                        )
+                                    }
+                                }
+                            )
                         }
 
                     if let hl = pickedHighlight {
@@ -5664,6 +9020,29 @@ public struct OrbitMacBrowserWorkbenchView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.code)
+        }
+    }
+
+    private func sendCdpTypedText(sessionId: String) {
+        let text = cdpTypeInput
+        guard !text.isEmpty, !cdpBusy else { return }
+        cdpTypeInput = ""
+        let shouldSubmit = cdpTypeSubmitOnEnter
+        Task { @MainActor in
+            await executeCdpAction(
+                sessionId: sessionId,
+                action: ["kind": "type", "text": text, "submit": shouldSubmit]
+            )
+        }
+    }
+
+    private func sendCdpPressKey(sessionId: String, key: String) {
+        guard !cdpBusy else { return }
+        Task { @MainActor in
+            await executeCdpAction(
+                sessionId: sessionId,
+                action: ["kind": "press_key", "key": key]
+            )
         }
     }
 
@@ -5720,11 +9099,14 @@ public struct OrbitMacBrowserWorkbenchView: View {
         urlInput = parsed.absoluteString
         if mode == .preview {
             loadedURL = parsed
+            persistBrowserState()
         } else if let session = activeCdpSession {
+            persistBrowserState()
             Task { @MainActor in
                 await executeCdpAction(sessionId: session.sessionId, action: ["kind": "navigate", "url": parsed.absoluteString])
             }
         } else {
+            persistBrowserState()
             Task { @MainActor in await startNewCdpSession() }
         }
     }
@@ -5751,6 +9133,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
                OrbitSandboxedWebPolicy.isAllowedNavigationURL(parsed, isInlineHtmlMode: false) {
                 urlInput = parsed.absoluteString
                 loadedURL = parsed
+                persistBrowserState()
                 store.showToast(OrbitL10n.fmt("Tunneled remote :%u -> %@", port, localUrl), style: .success)
             }
         }

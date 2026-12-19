@@ -224,7 +224,8 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     }
 
     var currentSidebarWidth: CGFloat {
-        sidebarHostController.view.frame.width
+        splitViewController.splitView.arrangedSubviews.first?.frame.width
+            ?? sidebarHostController.view.frame.width
     }
 
     init(
@@ -442,7 +443,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
                 splitView.layoutSubtreeIfNeeded()
             }
             inspectorSplitItem.isCollapsed = !initialInspectorOpen
-            if sidebarHostController.view.frame.width >= Self.minSidebarWidth {
+            if currentSidebarWidth >= Self.minSidebarWidth {
                 hasAppliedInitialSidebarWidth = true
             }
             return
@@ -454,7 +455,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         splitView.autosaveName = splitViewAutosaveName
         splitView.layoutSubtreeIfNeeded()
         inspectorSplitItem.isCollapsed = !initialInspectorOpen
-        if sidebarHostController.view.frame.width >= Self.minSidebarWidth {
+        if currentSidebarWidth >= Self.minSidebarWidth {
             hasAppliedInitialSidebarWidth = true
         }
     }
@@ -465,7 +466,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         splitView.layoutSubtreeIfNeeded()
         splitView.setPosition(Self.defaultSidebarWidth, ofDividerAt: 0)
         splitView.layoutSubtreeIfNeeded()
-        if sidebarHostController.view.frame.width >= Self.minSidebarWidth {
+        if currentSidebarWidth >= Self.minSidebarWidth {
             hasAppliedInitialSidebarWidth = true
         }
     }
@@ -937,7 +938,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         let splitView = splitViewController.splitView
         let totalWidth = splitView.bounds.width
         guard totalWidth > 0 else { return }
-        let sidebarWidth = max(Self.minSidebarWidth, sidebarHostController.view.frame.width)
+        let sidebarWidth = max(Self.minSidebarWidth, currentSidebarWidth)
         let desiredInspector = CGFloat(OrbitSidePanelScopeModel.clampWidth(store.sidePanel.panelWidth))
         let remainingStage = totalWidth - sidebarWidth - min(desiredInspector, CGFloat(OrbitSidePanelScopeModel.defaultWidth))
         if remainingStage < Self.minStageWidth {

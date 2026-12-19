@@ -730,6 +730,7 @@ public struct OrbitSubagentAvatarView: View {
     public var status: OrbitSubagentAvatarStatus? = nil
     public var showStatusBadge: Bool = false
     public var statusDotColor: Color? = nil
+    public var reduceMotionOverride: Bool? = nil
 
     public init(
         seed: String,
@@ -737,7 +738,8 @@ public struct OrbitSubagentAvatarView: View {
         assetOverride: OrbitSubagentAvatarAsset? = nil,
         status: OrbitSubagentAvatarStatus? = nil,
         showStatusBadge: Bool = false,
-        statusDotColor: Color? = nil
+        statusDotColor: Color? = nil,
+        reduceMotionOverride: Bool? = nil
     ) {
         self.seed = seed
         self.size = size
@@ -745,6 +747,7 @@ public struct OrbitSubagentAvatarView: View {
         self.status = status
         self.showStatusBadge = showStatusBadge
         self.statusDotColor = statusDotColor
+        self.reduceMotionOverride = reduceMotionOverride
     }
 
     public var body: some View {
@@ -754,7 +757,8 @@ public struct OrbitSubagentAvatarView: View {
             assetOverride: assetOverride,
             status: status,
             showStatusBadge: showStatusBadge,
-            statusDotColor: statusDotColor
+            statusDotColor: statusDotColor,
+            reduceMotionOverride: reduceMotionOverride
         )
     }
 }

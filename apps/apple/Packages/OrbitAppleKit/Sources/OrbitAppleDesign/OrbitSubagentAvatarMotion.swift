@@ -792,6 +792,7 @@ public struct OrbitSubagentAvatarRendererView: View {
     public var status: OrbitSubagentAvatarStatus?
     public var showStatusBadge: Bool
     public var statusDotColor: Color?
+    public var reduceMotionOverride: Bool?
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.displayScale) private var displayScale
@@ -803,7 +804,8 @@ public struct OrbitSubagentAvatarRendererView: View {
         assetOverride: OrbitSubagentAvatarAsset? = nil,
         status: OrbitSubagentAvatarStatus? = nil,
         showStatusBadge: Bool = false,
-        statusDotColor: Color? = nil
+        statusDotColor: Color? = nil,
+        reduceMotionOverride: Bool? = nil
     ) {
         self.seed = seed
         self.size = size
@@ -811,6 +813,7 @@ public struct OrbitSubagentAvatarRendererView: View {
         self.status = status
         self.showStatusBadge = showStatusBadge
         self.statusDotColor = statusDotColor
+        self.reduceMotionOverride = reduceMotionOverride
     }
 
     private var resolvedAsset: OrbitSubagentAvatarAsset {
@@ -820,9 +823,10 @@ public struct OrbitSubagentAvatarRendererView: View {
     public var body: some View {
         let current = resolvedAsset
         let safeScale = max(displayScale, 1.0)
+        let effectiveReduceMotion = reduceMotionOverride ?? reduceMotion
         let motionMode = OrbitSubagentAvatarMotionSpec.motionMode(
             for: status,
-            reduceMotion: reduceMotion
+            reduceMotion: effectiveReduceMotion
         )
         let isAwaiting = status == .awaitingPermission
         let isCanceled = status == .canceled

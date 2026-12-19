@@ -6472,6 +6472,7 @@ final class OrbitMacTests: XCTestCase {
 
         final class AvatarState: ObservableObject {
             @Published var status: OrbitSubagentAvatarStatus = .running
+            @Published var reduceMotionOverride: Bool = false
         }
         struct AvatarProbeHost: View {
             @ObservedObject var state: AvatarState
@@ -6480,7 +6481,8 @@ final class OrbitMacTests: XCTestCase {
                     seed: "hello",
                     size: 24,
                     status: state.status,
-                    showStatusBadge: !state.status.isActive
+                    showStatusBadge: !state.status.isActive,
+                    reduceMotionOverride: state.reduceMotionOverride
                 )
                 .padding(8)
             }
@@ -6509,7 +6511,7 @@ final class OrbitMacTests: XCTestCase {
             runningRig?.hitTest(NSPoint(x: 12, y: 12)),
             "Animated avatar NSView must stay hit-test transparent to parent buttons"
         )
-        if win.occlusionState.contains(.visible) {
+        if win.occlusionState.contains(.visible) && !NSApp.isHidden {
             XCTAssertEqual(runningRig?.hasActiveRigAnimations, true)
         }
 
@@ -6525,9 +6527,20 @@ final class OrbitMacTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         let awaitingRig = findRigView(in: host)
         XCTAssertNotNil(awaitingRig, "Active .awaitingPermission avatar must mount GPU CALayer rig")
-        if win.occlusionState.contains(.visible) {
+        if win.occlusionState.contains(.visible) && !NSApp.isHidden {
             XCTAssertEqual(awaitingRig?.hasActiveRigAnimations, true)
         }
+
+        // Honoring Reduce Motion on an active avatar must unmount the GPU rig (static 1-blit fast path).
+        state.reduceMotionOverride = true
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertNil(
+            findRigView(in: host),
+            "Reduce-motion active avatar must fall back to static cached CGImage"
+        )
+        state.reduceMotionOverride = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertNotNil(findRigView(in: host))
 
         // Switching to .completed must completely unmount the NSView rig (static 1-blit fast path).
         state.status = .completed

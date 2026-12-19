@@ -5927,13 +5927,15 @@ final class OrbitMacTests: XCTestCase {
                 onOpenSettings: {}
             )
             defer { narrowed.close() }
-            XCTAssertEqual(narrowed.currentSidebarWidth, 240, accuracy: 2.0)
+            // macOS 26 clamps floating sidebar pane at 240pt; macOS 14/15 clamps wrapper pane at 248pt (240pt content + 8pt margin).
+            let narrowedDividerX = narrowed.currentSidebarWidth
+            XCTAssertEqual(narrowedDividerX, 244, accuracy: 6.0)
 
             // Double-clicking the sidebar split divider below the titlebar resets sidebar back to 280pt.
             if let window = narrowed.window,
                let splitEvent = NSEvent.mouseEvent(
                    with: .leftMouseDown,
-                   location: NSPoint(x: 240, y: window.contentLayoutRect.midY),
+                   location: NSPoint(x: narrowedDividerX, y: window.contentLayoutRect.midY),
                    modifierFlags: [],
                    timestamp: 0,
                    windowNumber: window.windowNumber,

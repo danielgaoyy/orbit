@@ -2536,15 +2536,24 @@ async fn zombie_fleet_upgrade_cleanup_on_migrate_sync_and_startup_preserves_acti
         .await
         .expect("create zombie idle agent");
         drop(master_zombie);
-        // Wait for the closed pre-upgrade session to exit so it is no longer tracked as live.
+        // Wait for the pre-upgrade mock turn to settle to Idle AND the closed pre-upgrade session
+        // to unregister so the test accurately models an idle historical zombie Fleet.
+        let ag_id_wait = ag.agent_id.clone();
         assert!(
-            wait_until(Duration::from_secs(4), || async {
-                !dev_rt
+            wait_until(Duration::from_secs(10), || async {
+                let settled = dev_rt
+                    .store
+                    .get_agent(&ag_id_wait)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| matches!(a.status, orbit_protocol::AgentStatus::Idle));
+                let session_gone = !dev_rt
                     .snapshot_active_session_meshes()
-                    .contains(fleet_zombie_pre_upgrade)
+                    .contains(fleet_zombie_pre_upgrade);
+                settled && session_gone
             })
             .await,
-            "dropped pre-upgrade zombie session must unregister promptly"
+            "pre-upgrade zombie agent must settle to Idle and its session must unregister"
         );
         ag
     };

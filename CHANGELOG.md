@@ -10,6 +10,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.2] - 2026-12-19
+
+### Fixed
+- **Mesh Broadcast Storm Suppression, Orphan Zombie Token Cleanup & Persistent Retired-Mesh Fence (`orbit-daemon`, `orbit-store`, `orbit-client-core`, `orbit-cli`)**: closed all remaining Relay / VPN traffic amplification and cross-host zombie Fleet resurrection paths after `v0.16.1` ([#344](https://github.com/danielgaoyy/orbit/pull/344)):
+  - **Daemon-to-Daemon Mesh Broadcast Filtering (>98% Idle Relay Egress Cut)**: suppressed ~25 UI-only daemon broadcasts (`WorkspaceFilesChanged`, `ArtifactUpdated`, `WorkspaceBoardUpdated`, `ComposerDraftUpdated`, `QuotasUpdated`, etc.) and `Hello` `ComposerDraftsSnapshot` on both Scoped `MeshToken` sessions and legacy Master-secret `daemon-mesh-*` peer links; added bounded `MeshAgentLifecycleFingerprint` deduplication for streaming `AgentUpdated` ticks while preserving immediate delivery of real lifecycle transitions (`Running`/`Idle`/`AwaitingPermission` per `request_id`/`Error`/`Closed`, `attention`, `has_pending_async_work`, `waiting_on`, `archived`); stopped tracking legacy `daemon-mesh-*` peer links in `active_session_meshes`.
+  - **Unified `connected_hosts ∪ mesh_tokens` Cleanup & Auth-Heal Ranking**: deduplicated active `mesh_tokens` per `(mesh_id, peer_host_id)` and revoked self-peer tokens; built a unified per-mesh peer inventory across both `connected_hosts` and active `mesh_tokens` so orphan inbound `fleet_*` token shells (0 `connected_hosts` rows) and auth-healed timestamp-inverted zombie subsets are retired into the active Fleet on startup and `SyncMeshMembers` while preserving multi-tenant isolation.
+  - **Persistent `retired_meshes` Fence & Client Auto-Convergence**: added SQLite `retired_meshes (from_mesh_id -> to_mesh_id)` persistence with chain resolution; rejected `IssueMeshToken`, `SyncMeshMembers`, and `AddConnectedHost` for retired meshes with `RpcError { code: "mesh_retired" }` (blocking resurrection even from un-updated clients); added `request_by_id_raw` / `correlated_host_rpc_raw` so upgraded clients encountering `mesh_retired` automatically adopt the canonical replacement mesh, invalidate stale cached tokens, re-send scoped `Hello`, and trigger Cloud Sync.
+  - **Fleet Mesh Health in `orbit doctor`**: added local `Fleet Mesh` diagnostics (distinct meshes, connected hosts, active mesh tokens, retired meshes, and duplicate-mesh warning) to `orbit doctor` and `orbit doctor --json` without creating files in uninitialized homes.
+
+---
+
 ## [0.16.1] - 2026-12-19
 
 ### Fixed

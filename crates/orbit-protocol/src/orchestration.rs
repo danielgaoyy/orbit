@@ -327,6 +327,18 @@ fn default_max_subagent_depth() -> u32 {
     4
 }
 
+fn default_subagent_stall_warn_secs() -> u64 {
+    300
+}
+
+fn default_subagent_stall_pause_secs() -> u64 {
+    1800
+}
+
+fn default_subagent_loop_warn_threshold() -> u32 {
+    5
+}
+
 fn default_resume_prompt() -> String {
     "Resume working.".to_string()
 }
@@ -476,6 +488,20 @@ pub struct OrchestrationConfig {
     /// Maximum nested subagent delegation depth allowed on this host (default: `4`, `0` = unlimited).
     #[serde(default = "default_max_subagent_depth")]
     pub max_subagent_depth: u32,
+    /// Inactivity window (seconds without progress events while actively running) before notifying
+    /// a parent agent that a subagent may be stalled (default: `300`, `0` = disabled).
+    #[serde(default = "default_subagent_stall_warn_secs")]
+    pub subagent_stall_warn_secs: u64,
+    /// Sustained inactivity window (seconds without progress events while actively running) before
+    /// interrupting a stuck subagent/workflow turn into a recoverable paused/error state
+    /// (default: `1800`, `0` = disabled). Never counts time spent in `AwaitingPermission`, `Waiting`,
+    /// `Initializing`, or parked inside `orbit_agent(action="wait")`.
+    #[serde(default = "default_subagent_stall_pause_secs")]
+    pub subagent_stall_pause_secs: u64,
+    /// Consecutive identical failing tool calls within a turn before emitting a soft loop advisory
+    /// to the parent agent (default: `5`, `0` = disabled).
+    #[serde(default = "default_subagent_loop_warn_threshold")]
+    pub subagent_loop_warn_threshold: u32,
 }
 
 impl Default for OrchestrationConfig {
@@ -493,6 +519,9 @@ impl Default for OrchestrationConfig {
             default_session_mode_updated_at_ms: 0,
             max_concurrent_subagents: default_max_concurrent_subagents(),
             max_subagent_depth: default_max_subagent_depth(),
+            subagent_stall_warn_secs: default_subagent_stall_warn_secs(),
+            subagent_stall_pause_secs: default_subagent_stall_pause_secs(),
+            subagent_loop_warn_threshold: default_subagent_loop_warn_threshold(),
         }
     }
 }

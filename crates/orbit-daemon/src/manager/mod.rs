@@ -1500,6 +1500,10 @@ impl AgentOrchestrator {
         &self.keep_awake
     }
 
+    pub(crate) fn orch_config(&self) -> Arc<RwLock<OrchestrationConfig>> {
+        Arc::clone(&self.orch_config)
+    }
+
     /// Return `true` when at least one in-memory live session belongs to `provider`.
     pub async fn has_live_provider_session(&self, provider: ProviderKind) -> bool {
         let live_ids: Vec<String> = self.live_agents.read().await.keys().cloned().collect();

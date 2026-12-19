@@ -2093,57 +2093,87 @@ impl AgentOrchestrator {
         reported_secs: u64,
         bcast_rx: &mut tokio::sync::broadcast::Receiver<DaemonBroadcast>,
     ) {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let mut remaining = timeout;
+        let mut active_since: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
         let mut saw_active = false;
+
+        let apply_status = |status: &AgentStatus,
+                            saw_active: &mut bool,
+                            remaining: &mut Duration,
+                            active_since: &mut Option<tokio::time::Instant>|
+         -> bool {
+            let now = tokio::time::Instant::now();
+            match status {
+                AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
+                    *saw_active = true;
+                    if active_since.is_none() {
+                        *active_since = Some(now);
+                    }
+                    false
+                }
+                AgentStatus::Waiting { .. } | AgentStatus::AwaitingPermission { .. } => {
+                    // Pause active-execution countdown while awaiting permission or subagent/timer waits.
+                    *saw_active = true;
+                    if let Some(started) = active_since.take() {
+                        *remaining =
+                            remaining.saturating_sub(now.saturating_duration_since(started));
+                    }
+                    false
+                }
+                AgentStatus::Idle if *saw_active => {
+                    // Initial turn settled cleanly; disarm so follow-up turns on the
+                    // reused driver are never killed by Turn 1's expired timer.
+                    true
+                }
+                AgentStatus::Initializing | AgentStatus::Idle => {
+                    if active_since.is_none() {
+                        *active_since = Some(now);
+                    }
+                    false
+                }
+                AgentStatus::Error { .. } | AgentStatus::Closed => true,
+            }
+        };
+
         let aid_init = agent_id.to_string();
         if let Ok(Some(ag)) = self
             .with_store(move |s| s.get_agent(&aid_init).ok().flatten())
             .await
+            && (ag.archived_at.is_some()
+                || apply_status(
+                    &ag.status,
+                    &mut saw_active,
+                    &mut remaining,
+                    &mut active_since,
+                ))
         {
-            if ag.archived_at.is_some()
-                || matches!(ag.status, AgentStatus::Error { .. } | AgentStatus::Closed)
-            {
-                return;
-            }
-            if matches!(
-                ag.status,
-                AgentStatus::Running { .. }
-                    | AgentStatus::AutonomousWakeup { .. }
-                    | AgentStatus::Waiting { .. }
-                    | AgentStatus::AwaitingPermission { .. }
-            ) {
-                saw_active = true;
-            }
+            return;
         }
         loop {
             if self.current_generation(agent_id).await != launch_gen {
                 return;
             }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            match tokio::time::timeout(deadline - now, bcast_rx.recv()).await {
+            let wait_dur = if let Some(started) = active_since {
+                let elapsed = tokio::time::Instant::now().saturating_duration_since(started);
+                if elapsed >= remaining {
+                    break;
+                }
+                remaining.saturating_sub(elapsed)
+            } else {
+                // Countdown paused (e.g. AwaitingPermission / Waiting): wait for state transitions.
+                Duration::from_secs(30)
+            };
+            match tokio::time::timeout(wait_dur, bcast_rx.recv()).await {
                 Ok(Ok(DaemonBroadcast::AgentUpdated(ag))) if ag.agent_id == agent_id => {
                     if ag.archived_at.is_some()
-                        || matches!(ag.status, AgentStatus::Error { .. } | AgentStatus::Closed)
+                        || apply_status(
+                            &ag.status,
+                            &mut saw_active,
+                            &mut remaining,
+                            &mut active_since,
+                        )
                     {
                         return;
-                    }
-                    match ag.status {
-                        AgentStatus::Running { .. }
-                        | AgentStatus::AutonomousWakeup { .. }
-                        | AgentStatus::Waiting { .. }
-                        | AgentStatus::AwaitingPermission { .. } => {
-                            saw_active = true;
-                        }
-                        AgentStatus::Idle if saw_active => {
-                            // Initial turn settled cleanly; disarm so follow-up turns on the
-                            // reused driver are never killed by Turn 1's expired wall-clock timer.
-                            return;
-                        }
-                        AgentStatus::Initializing | AgentStatus::Idle => {}
-                        AgentStatus::Error { .. } | AgentStatus::Closed => return,
                     }
                 }
                 Ok(Ok(DaemonBroadcast::AgentDeleted(deleted_id))) if deleted_id == agent_id => {
@@ -2158,27 +2188,15 @@ impl AgentOrchestrator {
                         .flatten();
                     match snap {
                         None => return,
-                        Some(ag) if ag.archived_at.is_some() => return,
                         Some(ag)
-                            if matches!(
-                                ag.status,
-                                AgentStatus::Error { .. } | AgentStatus::Closed
-                            ) =>
+                            if ag.archived_at.is_some()
+                                || apply_status(
+                                    &ag.status,
+                                    &mut saw_active,
+                                    &mut remaining,
+                                    &mut active_since,
+                                ) =>
                         {
-                            return;
-                        }
-                        Some(ag)
-                            if matches!(
-                                ag.status,
-                                AgentStatus::Running { .. }
-                                    | AgentStatus::AutonomousWakeup { .. }
-                                    | AgentStatus::Waiting { .. }
-                                    | AgentStatus::AwaitingPermission { .. }
-                            ) =>
-                        {
-                            saw_active = true;
-                        }
-                        Some(ag) if matches!(ag.status, AgentStatus::Idle) && saw_active => {
                             return;
                         }
                         Some(_) => {}
@@ -2186,7 +2204,11 @@ impl AgentOrchestrator {
                 }
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return,
                 Ok(Ok(_)) => {}
-                Err(_) => break,
+                Err(_) => {
+                    if active_since.is_some() {
+                        break;
+                    }
+                }
             }
         }
         self.enforce_subagent_max_duration(agent_id, launch_gen, reported_secs)
@@ -2207,7 +2229,6 @@ impl AgentOrchestrator {
                             AgentStatus::Initializing
                                 | AgentStatus::Running { .. }
                                 | AgentStatus::AutonomousWakeup { .. }
-                                | AgentStatus::AwaitingPermission { .. }
                         )
                 })
             })

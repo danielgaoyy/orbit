@@ -764,10 +764,10 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "spawn_workspace_peer",
-            "Spawn workspace peer (`@handle`, optional `worktree=true`; async notify default — end turn, never poll, or `wait=true`).",
+            "Spawn workspace peer (`@handle`, `worktree=true`; unbounded async notify — end turn, never poll, or `wait=true`).",
             req: ["initial_prompt"], strict: false,
             s: ["handle", "acp_agent_id", "model", "profile_id", "cwd", "branch", "base_ref", "title", "task_type", "initial_prompt", "workspace_id"],
-            b: ["fast_mode", "worktree", "wait"], i: ["timeout_seconds"],
+            b: ["fast_mode", "worktree", "wait"],
             x: { "provider": sd("Provider ID or `provider/model`."), "effort": p_effort(), "mode": p_spawn_mode(), "notify_on_finish": bd(true) }
         ),
         tool_def!(
@@ -784,26 +784,26 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "create_agent",
-            "Launch child/remote agent async (notify default — end turn for auto-wakeup, never poll, or `wait=true`).",
+            "Launch child/remote agent async (no wall-clock limit; auto stall watch + notify — end turn, never poll, or `wait=true`).",
             req: ["initial_prompt"], strict: false,
             s: ["provider", "acp_agent_id", "model", "profile_id", "workspace_id", "cwd", "base_ref", "branch", "title", "task_type", "initial_prompt", "host_id", "mesh_id", "idempotency_key"],
-            b: ["fast_mode", "worktree", "background", "auto_archive", "wait"], i: ["timeout_seconds", "max_duration_secs"],
+            b: ["fast_mode", "worktree", "background", "auto_archive", "wait"],
             x: { "effort": p_effort(), "mode": p_spawn_mode(), "notify_on_finish": bd(true) }
         ),
         tool_def!(
             Core, "send_agent_prompt",
             "Send follow-up prompt (`queue`|`steer`|`interrupt`; async notify — end turn, never poll, or `wait=true`).",
             req: ["agent_id", "prompt"], strict: false,
-            s: ["agent_id", "prompt", "host_id", "mesh_id", "message_id"], b: ["wait"], i: ["timeout_seconds"],
+            s: ["agent_id", "prompt", "host_id", "mesh_id", "message_id"], b: ["wait"],
             x: { "active_turn_behavior": p_turn_behavior(), "session_mode": p_runtime_mode(), "notify_on_finish": bd(true) }
         ),
         tool_def!(
             Core, "orbit_agent",
-            "Manage agents: list, status/activity (no poll loops), wait (<=1800s), fork, update, set_mode, move_workspace, cancel, harvest, archive (hides UI), kill.",
+            "Manage agents: list, status/activity (no poll loops), wait (activity-aware checkpoint <=1800s), fork, update, set_mode, move_workspace, cancel, harvest, archive (hides UI), kill.",
             req: ["action"], strict: false,
             s: ["agent_id", "workspace_id", "target_workspace_id", "new_workspace_title", "branch", "base_ref", "title", "task_type", "initial_prompt", "summary_note", "model", "effort", "host_id", "mesh_id"],
             b: ["break_on_permission", "break_on_error", "suppress_finish_notifications", "worktree", "notify_on_finish", "append_to_workspace_board", "fast_mode", "include_archived", "include_background"],
-            i: ["timeout_seconds", "max_response_chars", "since_seq", "limit", "up_to_seq"], arr: ["agent_ids"],
+            i: ["timeout_seconds", "idle_timeout_seconds", "max_response_chars", "since_seq", "limit", "up_to_seq"], arr: ["agent_ids"],
             x: {
                 "action": en(&["list", "status", "activity", "wait", "fork", "update", "set_mode", "move_workspace", "cancel", "harvest", "archive", "kill"]),
                 "wait_mode": en(&["all", "any"]), "mode": p_runtime_mode(),

@@ -11,12 +11,12 @@ use super::*;
 /// `developer_instructions`, or generic ACP first-turn prompts.
 pub(crate) const ORBIT_MCP_REACTIVE_WAKEUP_PROMPT: &str = "\
 <orbit_mcp_orchestration>\n\
-Orbit MCP tools (`create_agent`, `send_agent_prompt`, `spawn_workspace_peer`) run subagents and peers asynchronously with durable finish notifications (`notify_on_finish: true` by default).\n\
+Orbit MCP tools (`create_agent`, `send_agent_prompt`, `spawn_workspace_peer`) run subagents and peers asynchronously with no preset wall-clock timeout and durable finish notifications (`notify_on_finish: true` by default).\n\
 - Always spawn subagents via Orbit MCP `create_agent` rather than shelling out to `orbit run`; if a detached background script (`systemd-run`/`nohup`/`cron`) must invoke `orbit run`, pass `--parent \"$ORBIT_AGENT_ID\"` so it stays attached as a hidden Subagent.\n\
 - NEVER poll `orbit_agent(action=\"status\")`, `orbit_agent(action=\"activity\")`, `orbit_agent(action=\"list\")`, or `workspace_peers` in a loop while waiting.\n\
-- After launching subagent(s), continue independent work or simply end your turn (call no more tools). Orbit will automatically wake this session with an `<orbit-system>` notification containing each child's result (or any permission request) as soon as it finishes.\n\
+- After launching subagent(s), continue independent work or simply end your turn (call no more tools). Orbit monitors worker liveness automatically and wakes this session with an `<orbit-system>` notification on completion, permission requests, or stall/loop advisories.\n\
 - Finish notifications queue while your turn is active and deliver once your turn ends, so staying in a polling loop delays delivery.\n\
-- Only pass `wait=true` or call `orbit_agent(action=\"wait\")` when you explicitly need a blocking barrier inside the current turn.\n\
+- Only pass `wait=true` or call `orbit_agent(action=\"wait\")` when you explicitly need a blocking barrier inside the current turn; `outcome: \"still_running\"` means the worker is still alive (do not kill active workers).\n\
 - Leave finished subagents unarchived so the user can inspect them in Overview (Orbit reclaims idle runtimes automatically); only call `orbit_agent(action=\"archive\")` if the user asks to hide them, and reserve `kill` for force-stopping an active runaway turn.\n\
 </orbit_mcp_orchestration>";
 

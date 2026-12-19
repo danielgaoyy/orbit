@@ -852,6 +852,9 @@ async fn handle_wire_rpc_fleet_inner(
                 config.max_subagent_depth = config
                     .max_subagent_depth
                     .min(crate::manager::subagent_scheduler::MAX_CONFIGURABLE_SUBAGENT_DEPTH);
+                config.subagent_stall_warn_secs = config.subagent_stall_warn_secs.min(86_400);
+                config.subagent_stall_pause_secs = config.subagent_stall_pause_secs.min(86_400);
+                config.subagent_loop_warn_threshold = config.subagent_loop_warn_threshold.min(100);
                 *cur = config.clone();
             }
             runtime

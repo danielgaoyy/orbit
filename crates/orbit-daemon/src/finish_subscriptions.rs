@@ -24,7 +24,13 @@ use crate::connected_hosts::{ConnectedHostsManager, RemoteHostEvent};
 use crate::manager::{AgentOrchestrator, DaemonBroadcast};
 use crate::messaging::{AgentMessageDelivery, AgentPromptSource, QueuedAgentMessage};
 
+pub(crate) mod liveness;
 pub(crate) mod settlement;
+use liveness::{
+    LivenessPolicy, detect_repeated_tool_failure_loop, format_loop_warning_body,
+    format_stall_paused_body, format_stall_warning_body, inspect_agent_liveness,
+    is_progress_timeline_event, is_status_exempt_from_stall,
+};
 use settlement::{
     remote_finish_reason, timeline_has_prompt_after, timeline_ready_for_idle_settlement,
     timeline_ready_for_terminal_settlement,
@@ -63,6 +69,8 @@ pub struct FinishSubscriptionManager {
     connected_hosts: Arc<ConnectedHostsManager>,
     active_watches: Mutex<HashMap<WatchKey, (String, AbortHandle)>>,
     status_polls: Mutex<HashMap<WatchKey, StatusPollEntry>>,
+    #[cfg(test)]
+    liveness_policy_override: std::sync::Mutex<Option<LivenessPolicy>>,
 }
 
 impl FinishSubscriptionManager {
@@ -81,7 +89,27 @@ impl FinishSubscriptionManager {
             connected_hosts,
             active_watches: Mutex::new(HashMap::new()),
             status_polls: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            liveness_policy_override: std::sync::Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_liveness_policy_override(&self, policy: Option<LivenessPolicy>) {
+        if let Ok(mut guard) = self.liveness_policy_override.lock() {
+            *guard = policy;
+        }
+    }
+
+    async fn effective_liveness_policy(&self) -> LivenessPolicy {
+        #[cfg(test)]
+        if let Ok(guard) = self.liveness_policy_override.lock()
+            && let Some(policy) = *guard
+        {
+            return policy;
+        }
+        let cfg = self.orchestrator.orch_config().read().await.clone();
+        LivenessPolicy::from_orchestration_config(&cfg)
     }
 
     fn normalize_target_host(&self, target_host_id: Option<&str>) -> Option<String> {
@@ -691,10 +719,16 @@ impl FinishSubscriptionManager {
     ) {
         let mut rx = self.orchestrator.broadcast_tx.subscribe();
         let mut saw_active = false;
+        let mut last_progress_at = Instant::now();
+        let mut last_seen_seq = 0u64;
+        let mut soft_stall_warned = false;
+        let mut hard_stall_paused = false;
+        let mut last_loop_warn_seq = 0u64;
 
         // Subscribe before checking SQLite so startup cannot miss a fast child transition.
-        if let Ok(Some(child)) = self.store.get_agent(&sub.child_agent_id)
-            && self
+        if let Ok(Some(child)) = self.store.get_agent(&sub.child_agent_id) {
+            last_seen_seq = child.latest_seq;
+            if self
                 .observe_local_child(
                     &mut sub,
                     &child,
@@ -703,11 +737,26 @@ impl FinishSubscriptionManager {
                     LocalWatchSource::Startup,
                 )
                 .await
-        {
-            return;
+            {
+                return;
+            }
         }
 
         loop {
+            let policy = self.effective_liveness_policy().await;
+            let mut wait_dur = Duration::from_secs(30);
+            if saw_active {
+                let elapsed = last_progress_at.elapsed();
+                if !soft_stall_warned && let Some(warn) = policy.stall_warn_after {
+                    wait_dur =
+                        wait_dur.min(warn.saturating_sub(elapsed).max(Duration::from_millis(20)));
+                }
+                if !hard_stall_paused && let Some(pause) = policy.stall_pause_after {
+                    wait_dur =
+                        wait_dur.min(pause.saturating_sub(elapsed).max(Duration::from_millis(20)));
+                }
+            }
+
             tokio::select! {
                 ack_res = recv_delivery_ack(&mut delivery_ack) => {
                     if let Err(dispatch_err) = ack_res {
@@ -715,17 +764,73 @@ impl FinishSubscriptionManager {
                         return;
                     }
                 }
-                recv_res = tokio::time::timeout(Duration::from_secs(30), rx.recv()) => {
-                    let (child, source) = match recv_res {
-                        Ok(Ok(DaemonBroadcast::AgentUpdated(child))) if child.agent_id == sub.child_agent_id =>
-                            (child, LocalWatchSource::Broadcast),
+                recv_res = tokio::time::timeout(wait_dur, rx.recv()) => {
+                    let (child, source, check_stall) = match recv_res {
+                        Ok(Ok(DaemonBroadcast::TimelineLive(ev))) if ev.agent_id == sub.child_agent_id => {
+                            if ev.seq > last_seen_seq {
+                                last_seen_seq = ev.seq;
+                            }
+                            if is_progress_timeline_event(&ev.payload) {
+                                last_progress_at = Instant::now();
+                                soft_stall_warned = false;
+                                hard_stall_paused = false;
+                            }
+                            if policy.loop_warn_threshold > 0
+                                && matches!(
+                                    ev.payload,
+                                    TimelinePayload::ToolCall {
+                                        status: orbit_protocol::ToolCallStatus::Failed
+                                            | orbit_protocol::ToolCallStatus::Denied,
+                                        ..
+                                    }
+                                )
+                            {
+                                let events = self.local_tail_events(&sub.child_agent_id);
+                                let det = detect_repeated_tool_failure_loop(&events);
+                                if det.consecutive_failures >= policy.loop_warn_threshold
+                                    && det
+                                        .consecutive_failures
+                                        .is_multiple_of(policy.loop_warn_threshold)
+                                    && det.last_call_seq > last_loop_warn_seq
+                                    && let Ok(Some(child)) = self.store.get_agent(&sub.child_agent_id)
+                                    && self.caller_should_receive(&sub, Some(&child)).await
+                                {
+                                    last_loop_warn_seq = det.last_call_seq;
+                                    self.deliver_local_liveness_advisory(
+                                        &sub,
+                                        &child,
+                                        "subagent_loop_warning",
+                                        format_loop_warning_body(&child, &det),
+                                    )
+                                    .await;
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(Ok(DaemonBroadcast::AgentUpdated(child))) if child.agent_id == sub.child_agent_id => {
+                            if child.latest_seq > last_seen_seq {
+                                last_seen_seq = child.latest_seq;
+                                last_progress_at = Instant::now();
+                                soft_stall_warned = false;
+                                hard_stall_paused = false;
+                            }
+                            (child, LocalWatchSource::Broadcast, false)
+                        }
                         Ok(Ok(DaemonBroadcast::AgentDeleted(deleted_id))) if deleted_id == sub.child_agent_id => {
                             self.deliver_unavailable_and_delete(&sub, "is unavailable", None).await;
                             return;
                         }
                         Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => {
                             match self.store.get_agent(&sub.child_agent_id) {
-                                Ok(Some(child)) => (child, LocalWatchSource::Resync),
+                                Ok(Some(child)) => {
+                                    if child.latest_seq > last_seen_seq {
+                                        last_seen_seq = child.latest_seq;
+                                        last_progress_at = Instant::now();
+                                        soft_stall_warned = false;
+                                        hard_stall_paused = false;
+                                    }
+                                    (child, LocalWatchSource::Resync, true)
+                                }
                                 Ok(None) => {
                                     self.deliver_unavailable_and_delete(&sub, "is unavailable", None).await;
                                     return;
@@ -741,8 +846,122 @@ impl FinishSubscriptionManager {
                     ).await {
                         return;
                     }
+                    let has_pending = self
+                        .child_has_pending_async_work(&sub.caller_agent_id, &child)
+                        .await;
+                    let is_suspended = self
+                        .orchestrator
+                        .subagent_scheduler
+                        .is_suspended(&child.agent_id);
+                    if is_status_exempt_from_stall(&child.status, has_pending, is_suspended) {
+                        // Exempt states (permission gates, nested waits, initializing/queuing)
+                        // never burn stall time.
+                        last_progress_at = Instant::now();
+                        soft_stall_warned = false;
+                        continue;
+                    }
+                    if check_stall && saw_active && !hard_stall_paused {
+                        let silent = last_progress_at.elapsed();
+                        let should_pause = policy
+                            .stall_pause_after
+                            .is_some_and(|pause| silent >= pause);
+                        let should_warn = !soft_stall_warned
+                            && policy
+                                .stall_warn_after
+                                .is_some_and(|warn| silent >= warn);
+                        if should_pause || should_warn {
+                            let events = self.local_tail_events(&child.agent_id);
+                            let snap = inspect_agent_liveness(
+                                &child,
+                                &events,
+                                Utc::now(),
+                                is_suspended,
+                                &policy,
+                            );
+                            if should_pause {
+                                hard_stall_paused = true;
+                                soft_stall_warned = true;
+                                warn!(
+                                    caller = %sub.caller_agent_id,
+                                    child = %child.agent_id,
+                                    silent_secs = silent.as_secs(),
+                                    "Subagent sustained inactivity reached stall_pause_after; interrupting stuck turn cleanly"
+                                );
+                                let _ = self.orchestrator.interrupt_agent(&child.agent_id).await;
+                                self.deliver_local_liveness_advisory(
+                                    &sub,
+                                    &child,
+                                    "subagent_stall_paused",
+                                    format_stall_paused_body(
+                                        &child,
+                                        silent.as_secs(),
+                                        snap.active_tool_name.as_deref(),
+                                    ),
+                                )
+                                .await;
+                            } else if should_warn {
+                                soft_stall_warned = true;
+                                info!(
+                                    caller = %sub.caller_agent_id,
+                                    child = %child.agent_id,
+                                    silent_secs = silent.as_secs(),
+                                    "Subagent inactivity reached stall_warn_after; sending non-destructive advisory to parent"
+                                );
+                                self.deliver_local_liveness_advisory(
+                                    &sub,
+                                    &child,
+                                    "subagent_stall_warning",
+                                    format_stall_warning_body(
+                                        &child,
+                                        silent.as_secs(),
+                                        snap.active_tool_name.as_deref(),
+                                        policy.stall_pause_after.map(|d| d.as_secs()),
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    async fn deliver_local_liveness_advisory(
+        &self,
+        sub: &StoredFinishSubscription,
+        child: &AgentSummary,
+        event: &str,
+        body: String,
+    ) {
+        if !self.caller_should_receive(sub, Some(child)).await {
+            return;
+        }
+        let message_id = format!("live_{}", Uuid::new_v4().simple());
+        let msg = QueuedAgentMessage {
+            recipient_id: sub.caller_agent_id.clone(),
+            message_id: message_id.clone(),
+            source: AgentPromptSource {
+                kind: AgentMessageKind::FinishNotification,
+                source_agent_id: Some(child.agent_id.clone()),
+                source_host_id: Some(self.self_host_id.clone()),
+                source_title: Some(child.title.clone()),
+                event: Some(event.to_string()),
+                permission_context: None,
+            },
+            body,
+            active_turn_behavior: ActiveTurnBehavior::Queue,
+            session_mode: None,
+            unarchive: false,
+        };
+        if self.enqueue_with_retry(msg).await {
+            info!(
+                notification_id = %message_id,
+                caller = %sub.caller_agent_id,
+                child = %child.agent_id,
+                event = %event,
+                "Enqueued subagent liveness advisory for parent agent"
+            );
         }
     }
 

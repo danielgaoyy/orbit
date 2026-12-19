@@ -1136,6 +1136,9 @@ export interface OrchestrationConfig {
   default_session_mode_updated_at_ms?: number;
   max_concurrent_subagents?: number;
   max_subagent_depth?: number;
+  subagent_stall_warn_secs?: number;
+  subagent_stall_pause_secs?: number;
+  subagent_loop_warn_threshold?: number;
 }
 
 export interface KeepAwakeStatus {

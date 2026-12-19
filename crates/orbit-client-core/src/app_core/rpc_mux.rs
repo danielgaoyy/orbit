@@ -322,6 +322,29 @@ impl OrbitAppCore {
             .map_err(|e| format!("host RPC task failed: {e}"))?
     }
 
+    pub(super) async fn correlated_host_rpc_raw<F>(
+        &self,
+        host_id: &str,
+        request_id: Uuid,
+        msg: WireMessage,
+        timeout: Duration,
+        is_reply: F,
+    ) -> Result<WireMessage, String>
+    where
+        F: FnMut(&WireMessage) -> bool + Send + 'static,
+    {
+        let session = self.require_online_session(host_id)?;
+        self.runtime
+            .spawn(async move {
+                session
+                    .request_by_id_raw(request_id, msg, timeout, is_reply)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| format!("host RPC task failed: {e}"))?
+    }
+
     pub(super) async fn confirm_host_ack(
         &self,
         host_id: &str,

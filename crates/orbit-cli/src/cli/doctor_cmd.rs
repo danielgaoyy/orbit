@@ -1,5 +1,6 @@
 //! Host diagnostics (`doctor`), provider quotas (`quotas`), and PR Patrol (`review-pr`).
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,6 +12,7 @@ use orbit_providers::{
     set_snapshot_orbit_home, shell_snapshot_stats,
 };
 use orbit_relay_transport::redact_relay_url;
+use orbit_store::OrbitStore;
 use uuid::Uuid;
 
 use crate::cli::connection::{OrbitClient, read_local_host_identity, resolve_local_hostname};
@@ -207,6 +209,7 @@ pub async fn cmd_doctor(
         .relay_url
         .or_else(|| orbit_daemon::read_live_daemon_relay(home_dir));
     let redacted_relay = effective_relay.as_deref().map(redact_relay_url);
+    let fleet_mesh_diag = inspect_local_fleet_mesh(home_dir);
     let providers = discover_installed_providers();
     let ssh_hosts = discover_ssh_hosts();
 
@@ -253,6 +256,13 @@ pub async fn cmd_doctor(
             "daemon_addr": active_addr.to_string(),
             "daemon_port": active_port,
             "relay_url": redacted_relay,
+            "fleet_mesh": fleet_mesh_diag.as_ref().map(|d| serde_json::json!({
+                "distinct_meshes": d.distinct_meshes,
+                "connected_hosts": d.connected_hosts,
+                "active_mesh_tokens": d.active_mesh_tokens,
+                "retired_meshes": d.retired_meshes,
+                "duplicate_mesh_warning": d.distinct_meshes > 1,
+            })),
             "shell_cache": {
                 "shell": snap_stats.shell,
                 "warm": snap_stats.warm,
@@ -317,6 +327,17 @@ pub async fn cmd_doctor(
             "Relay Route  : (not configured — LAN/Tailscale only; run `orbit use-relay <HOST:PORT>`)"
         ),
     }
+    if let Some(ref fm) = fleet_mesh_diag {
+        let warn = if fm.distinct_meshes > 1 {
+            " [!] multiple active meshes detected — restart daemon or run SyncMeshMembers to retire stale duplicates"
+        } else {
+            ""
+        };
+        println!(
+            "Fleet Mesh   : {} mesh(es), {} connected host(s), {} active token(s), {} retired{}",
+            fm.distinct_meshes, fm.connected_hosts, fm.active_mesh_tokens, fm.retired_meshes, warn
+        );
+    }
     if snap_stats.warm {
         println!(
             "Shell Cache  : {} ({} vars, age {}s, hits {}, misses {})",
@@ -373,6 +394,40 @@ pub async fn cmd_doctor(
         println!("  orbit relay up --allow-pubkey {pk}");
     }
     Ok(())
+}
+
+struct FleetMeshDiag {
+    distinct_meshes: usize,
+    connected_hosts: usize,
+    active_mesh_tokens: usize,
+    retired_meshes: usize,
+}
+
+fn inspect_local_fleet_mesh(home_dir: &Path) -> Option<FleetMeshDiag> {
+    // Only inspect an already-existing `orbit.db` so `orbit doctor` never creates files in an
+    // uninitialized `--home`.
+    let db_path = home_dir.join("orbit.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let store = OrbitStore::open(&db_path).ok()?;
+    let now = chrono::Utc::now();
+    let hosts = store.list_connected_hosts().ok()?;
+    let active_tokens = store.list_active_mesh_tokens(now).ok()?;
+    let retired = store.list_retired_meshes().ok().unwrap_or_default();
+    let mut meshes: BTreeSet<String> = BTreeSet::new();
+    for h in &hosts {
+        meshes.insert(h.mesh_id.clone());
+    }
+    for t in &active_tokens {
+        meshes.insert(t.mesh_id.clone());
+    }
+    Some(FleetMeshDiag {
+        distinct_meshes: meshes.len(),
+        connected_hosts: hosts.len(),
+        active_mesh_tokens: active_tokens.len(),
+        retired_meshes: retired.len(),
+    })
 }
 
 pub async fn cmd_quotas(home_dir: &Path, json_mode: bool) -> anyhow::Result<()> {

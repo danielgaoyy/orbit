@@ -24529,3 +24529,162 @@ fn apply_relay_clear_prevents_resurrection_and_startup_prunes_bloated_relays_and
     }
     let _ = std::fs::remove_file(&tmp_db);
 }
+
+#[test]
+fn reconcile_fleet_mesh_converges_on_mesh_retired_rpc_error() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let kp_a = orbit_crypto::HostIdentityKeypair::generate().expect("kp_a");
+    let kp_b = orbit_crypto::HostIdentityKeypair::generate().expect("kp_b");
+    let h_a = kp_a.host_id().expect("h_a");
+    let h_b = kp_b.host_id().expect("h_b");
+
+    let closed_relay = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
+        l.local_addr().expect("addr")
+    };
+    for (hid, name, pk, sec, ep) in [
+        (
+            &h_a,
+            "host-a",
+            &kp_a.public_key_b64,
+            "sec_a",
+            "ws://192.168.50.30:6868/ws",
+        ),
+        (
+            &h_b,
+            "host-b",
+            &kp_b.public_key_b64,
+            "sec_b",
+            "ws://192.168.50.31:6868/ws",
+        ),
+    ] {
+        let offer = orbit_crypto::PairingOffer {
+            host_id: hid.clone(),
+            hostname: name.into(),
+            label: None,
+            daemon_pubkey_b64: pk.clone(),
+            direct_endpoints: vec![ep.into()],
+            relay_url: Some(format!("ws://{closed_relay}")),
+            pairing_secret: sec.into(),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("uri"))
+            .expect("pair");
+    }
+
+    let (s_a, mut out_a) = HostSessionHandle::new_test_channel();
+    let (s_b, mut out_b) = HostSessionHandle::new_test_channel();
+    {
+        let mut guard = core.hosts.write().expect("hosts");
+        for (hid, sess) in [(&h_a, s_a.clone()), (&h_b, s_b.clone())] {
+            let st = guard.get_mut(hid).expect("host state");
+            st.connect_attempt_gen = st.connect_attempt_gen.wrapping_add(1);
+            st.connecting_in_flight = false;
+            if let Some(abort) = st.connect_abort.take() {
+                abort.abort();
+            }
+            st.session = Some(sess);
+            st.daemon_version = Some("0.16.2".into());
+            st.daemon_protocol_version = Some(orbit_protocol::PROTOCOL_VERSION);
+            st.profile.state = HostConnectionState::OnlineRelay;
+        }
+    }
+
+    let stale_mesh = core.active_mesh_id();
+    let canonical_mesh = "fleet_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut cache = HashMap::new();
+    cache.insert(
+        OrbitAppCore::mesh_token_cache_key(&h_b, &stale_mesh, &h_a),
+        CachedMeshToken {
+            token_id: "mt_stale".into(),
+            secret: "stale_secret".into(),
+            updated_at_ms: 100,
+            allowed_host_ids: vec!["mismatch_forces_refresh".into()],
+        },
+    );
+    OrbitAppCore::save_mesh_token_cache(&core.store, &cache);
+
+    let (saw_hello_on_a, saw_stale_sync_on_a) = core.runtime.block_on(async {
+        let s_b_inj = s_b.clone();
+        let stale_for_b = stale_mesh.clone();
+        let b_task = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(payload)) =
+                    tokio::time::timeout(Duration::from_millis(50), out_b.recv()).await
+                {
+                    let wire = match payload {
+                        crate::OutboundPayload::Wire(w)
+                        | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                        crate::OutboundPayload::Terminal(_) => continue,
+                    };
+                    if let WireMessage::IssueMeshToken {
+                        request_id,
+                        mesh_id,
+                        ..
+                    } = wire
+                        && mesh_id == stale_for_b
+                    {
+                        s_b_inj.inject_test_wire(WireMessage::RpcError {
+                            request_id: Some(request_id),
+                            code: "mesh_retired".into(),
+                            message: format!(
+                                "mesh `{stale_for_b}` was retired in favor of `{canonical_mesh}`"
+                            ),
+                        });
+                        break;
+                    }
+                }
+            }
+            out_b
+        });
+
+        let synced = core.reconcile_fleet_mesh_async(Some(&h_a)).await;
+        assert_eq!(synced, 0);
+        let _out_b = b_task.await.expect("b_task");
+
+        let mut hello_canonical = false;
+        let mut stale_sync = false;
+        while let Ok(payload) = out_a.try_recv() {
+            let wire = match payload {
+                crate::OutboundPayload::Wire(w) | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                crate::OutboundPayload::Terminal(_) => continue,
+            };
+            match wire {
+                WireMessage::Hello { mesh_id, .. }
+                    if mesh_id.as_deref() == Some(canonical_mesh) =>
+                {
+                    hello_canonical = true;
+                }
+                WireMessage::SyncMeshMembers { mesh_id, .. } if mesh_id == stale_mesh => {
+                    stale_sync = true;
+                }
+                _ => {}
+            }
+        }
+        (hello_canonical, stale_sync)
+    });
+
+    assert_eq!(
+        core.active_mesh_id(),
+        canonical_mesh,
+        "client must automatically adopt canonical mesh when daemon returns mesh_retired"
+    );
+    assert!(
+        OrbitAppCore::load_mesh_token_cache(&core.store).is_empty(),
+        "stale retired-mesh cached tokens must be invalidated"
+    );
+    assert!(
+        OrbitAppCore::load_pending_mesh_migrations(&core.store)
+            .get(&h_a)
+            .is_some_and(|v| v.iter().any(|m| m == &stale_mesh)),
+        "pending mesh migration from retired -> canonical must be queued"
+    );
+    assert!(
+        saw_hello_on_a,
+        "online host session must immediately receive updated Hello for canonical mesh"
+    );
+    assert!(
+        !saw_stale_sync_on_a,
+        "reconcile must abort immediately and NOT send SyncMeshMembers for retired mesh"
+    );
+}

@@ -678,7 +678,7 @@ impl HostSessionHandle {
         recv_correlated_wire(&mut rx, deadline, correlation, matcher).await
     }
 
-    /// Perform a request correlated by `request_id`, matching `RpcError` only for that ID.
+    /// Perform a request correlated by `request_id`, converting `RpcError` into `Err`.
     /// Routes directly through the session's `rpc_mux` (zero `broadcast::channel` N+1 cloning
     /// and immune to PTY binary bursts).
     pub async fn request_by_id<F>(
@@ -691,13 +691,44 @@ impl HostSessionHandle {
     where
         F: FnMut(&WireMessage) -> bool + Send + 'static,
     {
+        self.request_by_id_inner(request_id, msg, timeout, false, is_reply)
+            .await
+    }
+
+    /// Like [`Self::request_by_id`], but returns `WireMessage::RpcError` as `Ok(...)` so callers
+    /// can inspect structured error codes such as `mesh_retired` or `unknown_request`.
+    pub async fn request_by_id_raw<F>(
+        &self,
+        request_id: Uuid,
+        msg: WireMessage,
+        timeout: Duration,
+        is_reply: F,
+    ) -> Result<WireMessage, ClientCoreError>
+    where
+        F: FnMut(&WireMessage) -> bool + Send + 'static,
+    {
+        self.request_by_id_inner(request_id, msg, timeout, true, is_reply)
+            .await
+    }
+
+    async fn request_by_id_inner<F>(
+        &self,
+        request_id: Uuid,
+        msg: WireMessage,
+        timeout: Duration,
+        raw_rpc_error: bool,
+        is_reply: F,
+    ) -> Result<WireMessage, ClientCoreError>
+    where
+        F: FnMut(&WireMessage) -> bool + Send + 'static,
+    {
         let rx = {
             let mut mux = self
                 .bus
                 .rpc_mux
                 .lock()
                 .map_err(|_| ClientCoreError::LockPoisoned)?;
-            mux.register(request_id, false, is_reply)
+            mux.register(request_id, raw_rpc_error, is_reply)
         };
         let deadline = tokio::time::Instant::now() + timeout;
         if let Err(err) = tokio::time::timeout_at(deadline, self.send_wire(msg))

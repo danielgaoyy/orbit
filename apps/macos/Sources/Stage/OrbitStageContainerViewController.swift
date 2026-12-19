@@ -193,6 +193,7 @@ final class OrbitStageContainerViewController: NSViewController {
 
     override func viewDidAppear() {
         super.viewDidAppear()
+        syncStageState()
         if !isObserving {
             isObserving = true
             observationGeneration &+= 1
@@ -200,7 +201,6 @@ final class OrbitStageContainerViewController: NSViewController {
             observeStateChanges(generation: gen)
             observeActiveOutlineTurn(generation: gen)
         }
-        syncStageState()
     }
 
     override func viewDidDisappear() {
@@ -345,14 +345,16 @@ final class OrbitStageContainerViewController: NSViewController {
         withObservationTracking {
             _ = conversationController.activeVisibleTurnKey
         } onChange: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.isObserving, self.observationGeneration == generation else { return }
-                let nextActive = self.conversationController.activeVisibleTurnKey
-                    ?? self.outlineRailModel.entries.last?.turnKey
-                if self.outlineRailModel.activeTurnKey != nextActive {
-                    self.outlineRailModel.activeTurnKey = nextActive
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.isObserving, self.observationGeneration == generation else { return }
+                    let nextActive = self.conversationController.activeVisibleTurnKey
+                        ?? self.outlineRailModel.entries.last?.turnKey
+                    if self.outlineRailModel.activeTurnKey != nextActive {
+                        self.outlineRailModel.activeTurnKey = nextActive
+                    }
+                    self.observeActiveOutlineTurn(generation: generation)
                 }
-                self.observeActiveOutlineTurn(generation: generation)
             }
         }
     }
@@ -360,6 +362,8 @@ final class OrbitStageContainerViewController: NSViewController {
     /// Structural Stage observation: subscribes strictly to `outlineVersion` (never `turns`, `revision`,
     /// or `latestSeq`) so 30Hz streaming text tokens fire ZERO container syncs while turn additions,
     /// removals, prompt edits, diffs, and errors still update the Outline Jump Rail immediately.
+    /// Uses `DispatchQueue.main.async` (zero cooperative-pool thread hop) so empty-state hide and
+    /// outline updates commit on the very next Main RunLoop turn without a 1-frame empty-state flash.
     private func observeStateChanges(generation: UInt64) {
         guard isObserving, observationGeneration == generation else { return }
         withObservationTracking {
@@ -379,10 +383,12 @@ final class OrbitStageContainerViewController: NSViewController {
             _ = store.ui.rewoundToZeroScopes
             _ = preferences.isOverviewPanelOpen
         } onChange: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.isObserving, self.observationGeneration == generation else { return }
-                self.syncStageState()
-                self.observeStateChanges(generation: generation)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.isObserving, self.observationGeneration == generation else { return }
+                    self.syncStageState()
+                    self.observeStateChanges(generation: generation)
+                }
             }
         }
     }

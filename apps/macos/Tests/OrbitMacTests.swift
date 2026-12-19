@@ -4806,7 +4806,7 @@ final class OrbitMacTests: XCTestCase {
             launchpadProjects: [],
             needsAttention: [],
             pinnedConversations: [],
-            sort: .updated,
+            sort: .recent,
             filter: .all
         )
         fleet.applySidebar(sidebar1)

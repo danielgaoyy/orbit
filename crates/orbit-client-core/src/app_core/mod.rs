@@ -1159,6 +1159,41 @@ impl OrbitAppCore {
                 && cfg.last_error_kind != Some(crate::cloud_sync::CloudSyncErrorKind::AuthExpired)
         };
 
+        // Post-upgrade client startup housekeeping:
+        // 1. If a prior local bootstrap `KV_LOCAL_FLEET_ID` drifted from canonical `net.fleet_id`,
+        //    queue `MigrateMeshScope(local_id -> fleet_id)` so daemons retire any leftover links.
+        // 2. Prune bloated historical `relay_urls` down to active relays so reconnects never dial
+        //    long-dead relays.
+        if let Some(mut net) = load_fleet_network_from_store(&store) {
+            let host_ids: Vec<String> = initial_hosts.keys().cloned().collect();
+            if let Some(canonical_fid) = net
+                .fleet_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                && let Ok(Some(prev_local)) = store.get_client_kv(KV_LOCAL_FLEET_ID)
+            {
+                let prev_clean = prev_local.trim();
+                if !prev_clean.is_empty() && prev_clean != canonical_fid {
+                    Self::record_pending_mesh_migration_for_hosts(
+                        &store,
+                        &host_ids,
+                        prev_clean,
+                        &canonical_fid,
+                    );
+                    let _ = store.set_client_kv(KV_LOCAL_FLEET_ID, &canonical_fid, now_unix_ms());
+                }
+            }
+            let active_host_relays: Vec<String> = initial_hosts
+                .values()
+                .filter_map(|h| h.profile.relay_url.clone())
+                .collect();
+            if crate::cloud_sync::prune_stale_fleet_relay_urls(&mut net, &active_host_relays) {
+                let _ = save_fleet_network_to_store(&store, &net);
+            }
+        }
+
         let core = Arc::new(Self {
             runtime,
             _runtime_guard: OwnedRuntime(Some(runtime_owned)),
@@ -2765,6 +2800,8 @@ impl OrbitAppCore {
                 if let Some(abort) = removed.connect_abort.take() {
                     abort.abort();
                 }
+                removed.replace_session(None);
+                self.media_server.invalidate_host_media_lanes(host_id);
                 fail_pending_host_requests(&mut removed, "Host removed before request completed");
             }
             let changed = recompute_mesh_labels(&mut guard);
@@ -2877,7 +2914,7 @@ impl OrbitAppCore {
                     abort.abort();
                 }
                 h.connect_attempt_gen = h.connect_attempt_gen.wrapping_add(1);
-                h.session = None;
+                h.replace_session(None);
                 h.rebinding_drop_slots.clear();
                 h.pending_workspace_scripts_requests.clear();
                 h.applied_workspace_scripts_request_ids.clear();
@@ -2949,6 +2986,9 @@ impl OrbitAppCore {
             host_id: host_id.to_string(),
         });
         if reconnect {
+            if let Ok(mut routes) = self.last_route_was_relay.write() {
+                routes.remove(host_id);
+            }
             self.connect_host_async_with_options(host_id.to_string(), true);
         }
         self.schedule_cloud_auto_sync(false);
@@ -3024,11 +3064,22 @@ impl OrbitAppCore {
 
         let now_ms = now_unix_ms();
         let mut net = load_fleet_network_from_store(&self.store).unwrap_or_default();
+        let prev_primary = net.primary_relay_url.clone();
         net.primary_relay_url = new_relay.clone();
         if let Some(ref relay) = new_relay {
-            net.relay_urls.retain(|u| u != relay);
-            net.relay_urls.insert(0, relay.clone());
-            net.relay_urls.truncate(8);
+            net.primary_relay_cleared_at_ms = 0;
+            let mut next_relays = vec![relay.clone()];
+            if let Some(prev) = prev_primary
+                && prev != *relay
+                && !is_legacy_ssh_relay_without_ft(&prev)
+            {
+                next_relays.push(prev);
+            }
+            net.relay_urls = next_relays;
+        } else {
+            net.primary_relay_host_id = None;
+            net.relay_urls.clear();
+            net.primary_relay_cleared_at_ms = now_ms;
         }
         net.updated_at_ms = now_ms;
         let _ = save_fleet_network_to_store(&self.store, &net);

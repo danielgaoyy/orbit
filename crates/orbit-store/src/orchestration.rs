@@ -15,6 +15,9 @@ mod schedules;
 mod schema;
 
 pub use finish_subscriptions::StoredFinishSubscription;
-pub use mesh::{DEFAULT_MESH_ID, StoredConnectedHost, StoredMeshToken};
+pub use mesh::{
+    DEFAULT_MESH_ID, MigrateMeshScopeOutcome, StoredConnectedHost, StoredMeshToken,
+    ZombieFleetCleanupReport, is_auto_generated_fleet_mesh_id,
+};
 pub use receipts::ReceiptOutcome;
 pub(crate) use schema::migrate_orchestration_schema;

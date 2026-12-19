@@ -1105,6 +1105,7 @@ async fn scoped_mesh_lww_tombstones_opt_out_and_reenable() {
             relay_urls: vec!["wss://relay.example.com".into()],
             primary_relay_host_id: None,
             updated_at_ms: 1_000,
+            primary_relay_cleared_at_ms: 0,
         }),
         require_manual_passphrase: false,
         require_manual_passphrase_updated_at_ms: 0,
@@ -1129,6 +1130,7 @@ async fn scoped_mesh_lww_tombstones_opt_out_and_reenable() {
         relay_urls: Vec::new(),
         primary_relay_host_id: None,
         updated_at_ms: 9_999,
+        primary_relay_cleared_at_ms: 0,
     };
     let merged = merge_cloud_vault_with_network(
         Some(&remote_vault),
@@ -2409,4 +2411,253 @@ async fn scoped_mesh_expansion_reuses_token_migrates_sessions_and_adopts_active_
         tok_sess_reconnected,
         tok_sess_shrunk,
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zombie_fleet_upgrade_cleanup_on_migrate_sync_and_startup_preserves_active_fleet() {
+    ensure_mock_claude_installed();
+
+    let d_dev = new_temp_dir("s9_dev");
+    let d_pa = new_temp_dir("s9_pa");
+    let d_pb = new_temp_dir("s9_pb");
+    let d_bob = new_temp_dir("s9_bob");
+    let repo_root = new_temp_dir("s9_repos");
+    let repo_dev = repo_root.join("s9-dev");
+    init_scoped_git_repo(&repo_dev, "S9_DEV");
+
+    let (dev_addr, dev_rt) = spawn_embedded_daemon(d_dev.to_path_buf(), None)
+        .await
+        .expect("spawn dev");
+    let (pa_addr, pa_rt) = spawn_embedded_daemon(d_pa.to_path_buf(), None)
+        .await
+        .expect("spawn pa");
+    let (pb_addr, pb_rt) = spawn_embedded_daemon(d_pb.to_path_buf(), None)
+        .await
+        .expect("spawn pb");
+    let (bob_addr, bob_rt) = spawn_embedded_daemon(d_bob.to_path_buf(), None)
+        .await
+        .expect("spawn bob");
+
+    let dev_secret = dev_rt.active_pairing_secret().expect("dev secret");
+    let pa_id = pa_rt.host_info.host_id.clone();
+    let pb_id = pb_rt.host_info.host_id.clone();
+    let bob_id = bob_rt.host_info.host_id.clone();
+
+    let fleet_old = "fleet_11111111111111111111111111111111";
+    let fleet_zombie_pre_upgrade = "fleet_22222222222222222222222222222222";
+    let fleet_active = "fleet_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let fleet_bob = "fleet_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Part A: `MigrateMeshScope` MUST delete old `connected_hosts`, abort links, revoke old tokens,
+    // and immediately disconnect live peer sessions authenticated with old mesh tokens.
+    let master_old = connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, Some(fleet_old)).await;
+    let (tok_old, sec_old) =
+        issue_mesh_token_rpc(&master_old, fleet_old, &pa_id, Some("PeerA".into()), None).await;
+    let tok_old_sess = connect_direct_scoped(&dev_rt, dev_addr, &sec_old, Some(fleet_old)).await;
+    let tok_old_sub = tok_old_sess.subscribe();
+
+    dev_rt
+        .connected_hosts
+        .sync_mesh_members(
+            fleet_old,
+            vec![member_spec_direct(&pa_rt, pa_addr, "PeerA", 1_000)],
+            HashMap::new(),
+        )
+        .await
+        .expect("sync fleet_old");
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            let rows = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh(fleet_old)
+                .await;
+            rows.len() == 1 && rows[0].status == ConnectedHostStatus::Online
+        })
+        .await,
+        "fleet_old peer must come online before migration"
+    );
+
+    let master_active =
+        connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, Some(fleet_active)).await;
+    let mig_req = Uuid::new_v4();
+    let mig_resp = master_active
+        .request(
+            WireMessage::MigrateMeshScope {
+                request_id: mig_req,
+                from_mesh_id: fleet_old.into(),
+                to_mesh_id: fleet_active.into(),
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::MeshScopeMigrated { request_id, .. } if *request_id == mig_req),
+        )
+        .await
+        .expect("MigrateMeshScope");
+    assert!(matches!(mig_resp, WireMessage::MeshScopeMigrated { .. }));
+    assert!(
+        dev_rt
+            .store
+            .list_connected_hosts_for_mesh(fleet_old)
+            .expect("list old")
+            .is_empty(),
+        "MigrateMeshScope MUST remove zombie connected_hosts under from_mesh_id"
+    );
+    assert!(
+        !dev_rt
+            .store
+            .is_mesh_token_active(&tok_old.token_id, &sec_old, chrono::Utc::now())
+            .expect("check old token revoked"),
+        "MigrateMeshScope MUST revoke old mesh tokens"
+    );
+    assert!(
+        wait_session_disconnected(tok_old_sub, Duration::from_secs(5)).await,
+        "live MeshToken session on retired mesh must disconnect immediately"
+    );
+    drop((master_old, tok_old_sess));
+
+    // Part B: Simulate pre-upgrade zombie Fleets already sitting in SQLite before upgrading:
+    // - legacy `"default"` shadow row pointing to `pa_id`
+    // - zombie `fleet_zombie_pre_upgrade` pointing to `pa_id` (older timestamp, with an old idle agent)
+    // - legitimate separate tenant `fleet_bob` pointing to `bob_id`
+    let ag_zombie_idle = {
+        let master_zombie = connect_direct_scoped(
+            &dev_rt,
+            dev_addr,
+            &dev_secret,
+            Some(fleet_zombie_pre_upgrade),
+        )
+        .await;
+        let ag = create_scoped_agent_via_wire(
+            &master_zombie,
+            &repo_dev,
+            "Old Pre-Upgrade Chat",
+            None,
+            MeshScope::new(fleet_zombie_pre_upgrade, Vec::<String>::new()),
+        )
+        .await
+        .expect("create zombie idle agent");
+        drop(master_zombie);
+        // Wait for the closed pre-upgrade session to exit so it is no longer tracked as live.
+        assert!(
+            wait_until(Duration::from_secs(4), || async {
+                !dev_rt
+                    .snapshot_active_session_meshes()
+                    .contains(fleet_zombie_pre_upgrade)
+            })
+            .await,
+            "dropped pre-upgrade zombie session must unregister promptly"
+        );
+        ag
+    };
+
+    dev_rt
+        .connected_hosts
+        .sync_mesh_members(
+            "default",
+            vec![member_spec_direct(&pa_rt, pa_addr, "LegacyShadowA", 1_000)],
+            HashMap::new(),
+        )
+        .await
+        .expect("seed default shadow");
+    dev_rt
+        .connected_hosts
+        .sync_mesh_members(
+            fleet_zombie_pre_upgrade,
+            vec![member_spec_direct(&pa_rt, pa_addr, "ZombiePeerA", 2_000)],
+            HashMap::new(),
+        )
+        .await
+        .expect("seed zombie pre-upgrade fleet");
+    dev_rt
+        .connected_hosts
+        .sync_mesh_members(
+            fleet_bob,
+            vec![member_spec_direct(&bob_rt, bob_addr, "BobMac", 2_500)],
+            HashMap::new(),
+        )
+        .await
+        .expect("seed bob fleet");
+
+    // Upgraded client sends SyncMeshMembers for `fleet_active` with newer timestamp covering {pa, pb}.
+    let active_ts = chrono::Utc::now().timestamp_millis() + 60_000;
+    let sync_req = Uuid::new_v4();
+    let _ = master_active
+        .request(
+            WireMessage::SyncMeshMembers {
+                request_id: sync_req,
+                mesh_id: fleet_active.into(),
+                members: vec![
+                    member_spec_direct(&pa_rt, pa_addr, "PeerA", active_ts),
+                    member_spec_direct(&pb_rt, pb_addr, "PeerB", active_ts),
+                ],
+                removed_hosts: HashMap::new(),
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::ConnectedHostsSnapshot { request_id, .. } if *request_id == sync_req),
+        )
+        .await
+        .expect("SyncMeshMembers fleet_active");
+
+    // Verify zombie Fleets and default shadow were wiped while active Fleet + Bob Fleet stay online!
+    assert!(
+        dev_rt
+            .store
+            .list_connected_hosts_for_mesh("default")
+            .expect("default shadow gone")
+            .is_empty(),
+        "duplicate default shadow row must be automatically cleaned up"
+    );
+    assert!(
+        dev_rt
+            .store
+            .list_connected_hosts_for_mesh(fleet_zombie_pre_upgrade)
+            .expect("zombie gone")
+            .is_empty(),
+        "pre-upgrade zombie fleet must be automatically cleaned up on SyncMeshMembers"
+    );
+    let migrated_idle = dev_rt
+        .store
+        .get_agent(&ag_zombie_idle.agent_id)
+        .expect("get idle agent")
+        .expect("exists");
+    assert_eq!(
+        migrated_idle.mesh_scope(),
+        MeshScope::new(fleet_active, Vec::<String>::new()),
+        "old idle conversation from retired zombie fleet must seamlessly move onto active fleet"
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            let active_rows = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh(fleet_active)
+                .await;
+            let bob_rows = dev_rt
+                .connected_hosts
+                .list_summaries_for_mesh(fleet_bob)
+                .await;
+            active_rows.len() == 2
+                && active_rows
+                    .iter()
+                    .all(|r| r.status == ConnectedHostStatus::Online)
+                && bob_rows.len() == 1
+                && bob_rows[0].host_id.as_deref() == Some(bob_id.as_str())
+                && bob_rows[0].status == ConnectedHostStatus::Online
+        })
+        .await,
+        "active fleet (PeerA + PeerB) and independent tenant Bob must stay online cleanly"
+    );
+
+    // Migrated agent immediately sees both PeerA and PeerB in active fleet via MCP!
+    let hosts_out = exec_tool_ok(
+        &dev_rt,
+        Some(&ag_zombie_idle.agent_id),
+        "orbit_control",
+        json!({"action": "list_hosts"}),
+    )
+    .await;
+    assert!(hosts_out.text.contains(&pa_id));
+    assert!(hosts_out.text.contains(&pb_id));
+    assert!(!hosts_out.text.contains(&bob_id));
+
+    drop(master_active);
 }

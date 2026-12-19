@@ -838,6 +838,7 @@ pub(crate) struct SessionCleanupGuard {
     active_peer_bridges: HashMap<Uuid, ActivePeerBridge>,
     active_preview_tunnels: HashMap<Uuid, ActivePreviewTunnel>,
     preview_session_queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    tracked_master_mesh: Option<(Arc<DaemonRuntime>, String)>,
 }
 
 impl SessionCleanupGuard {
@@ -848,6 +849,28 @@ impl SessionCleanupGuard {
             active_peer_bridges: HashMap::new(),
             active_preview_tunnels: HashMap::new(),
             preview_session_queued_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tracked_master_mesh: None,
+        }
+    }
+
+    pub(crate) fn set_tracked_master_mesh(
+        &mut self,
+        runtime: &Arc<DaemonRuntime>,
+        mesh_id: Option<&str>,
+    ) {
+        let next = mesh_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if self.tracked_master_mesh.as_ref().map(|(_, m)| m) == next.as_ref() {
+            return;
+        }
+        if let Some((prev_rt, prev_mesh)) = self.tracked_master_mesh.take() {
+            prev_rt.unregister_active_session_mesh(&prev_mesh);
+        }
+        if let Some(next_mesh) = next {
+            runtime.register_active_session_mesh(&next_mesh);
+            self.tracked_master_mesh = Some((Arc::clone(runtime), next_mesh));
         }
     }
 
@@ -872,6 +895,9 @@ impl Drop for SessionCleanupGuard {
         }
         for (_, tunnel) in self.active_preview_tunnels.drain() {
             tunnel.task.abort();
+        }
+        if let Some((rt, mesh_id)) = self.tracked_master_mesh.take() {
+            rt.unregister_active_session_mesh(&mesh_id);
         }
     }
 }
@@ -1046,6 +1072,10 @@ async fn run_client_session_loop(
         Arc::new(std::sync::Mutex::new(HashSet::new()));
     let mut subscribed_provider_subagents: HashSet<(String, String)> = HashSet::new();
     let mut cleanup = SessionCleanupGuard::new();
+    if !auth.is_mesh_token() {
+        cleanup
+            .set_tracked_master_mesh(&runtime, session_scope.as_ref().map(|s| s.mesh_id.as_str()));
+    }
     let session = cleanup.context_with_media(media);
     let initial_is_media_lane = initial_msg.as_ref().is_some_and(is_media_lane_hello);
     let mut bcast_rx =
@@ -1061,7 +1091,7 @@ async fn run_client_session_loop(
             return;
         }
         use_zstd = true;
-        if let Some(reply) = Box::pin(handle_wire_rpc(
+        let initial_reply = Box::pin(handle_wire_rpc(
             &runtime,
             session_id,
             &session,
@@ -1074,8 +1104,14 @@ async fn run_client_session_loop(
             &mut cleanup.slot_to_terminal,
             &out_tx,
         ))
-        .await
-        {
+        .await;
+        if !auth.is_mesh_token() {
+            cleanup.set_tracked_master_mesh(
+                &runtime,
+                session_scope.as_ref().map(|s| s.mesh_id.as_str()),
+            );
+        }
+        if let Some(reply) = initial_reply {
             if out_tx
                 .send(SessionFrame::Wire {
                     msg: reply,
@@ -1241,7 +1277,7 @@ async fn run_client_session_loop(
                                     bcast_rx = None;
                                     host_status_rx = None;
                                 }
-                                if let Some(reply) = Box::pin(handle_wire_rpc(
+                                let reply = Box::pin(handle_wire_rpc(
                                     &runtime,
                                     session_id,
                                     &session,
@@ -1254,8 +1290,14 @@ async fn run_client_session_loop(
                                     &mut cleanup.slot_to_terminal,
                                     &out_tx,
                                 ))
-                                .await
-                                {
+                                .await;
+                                if !auth.is_mesh_token() {
+                                    cleanup.set_tracked_master_mesh(
+                                        &runtime,
+                                        session_scope.as_ref().map(|s| s.mesh_id.as_str()),
+                                    );
+                                }
+                                if let Some(reply) = reply {
                                     if out_tx
                                         .send(SessionFrame::Wire {
                                             msg: reply,

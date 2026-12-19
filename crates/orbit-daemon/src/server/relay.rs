@@ -215,8 +215,8 @@ pub(crate) async fn outbound_relay_loop(runtime: Arc<DaemonRuntime>, relay_base:
     };
     let ctrl_path = format!("/v1/daemon/control?pubkey={pubkey}");
 
+    let mut backoff = Duration::from_secs(2);
     loop {
-        let mut backoff = Duration::from_secs(2);
         let primary_attempt: Result<(Arc<RelayConnector>, _, String), String> =
             match RelayConnector::connect(&relay_base).await {
                 Ok(connector) => {
@@ -265,6 +265,7 @@ pub(crate) async fn outbound_relay_loop(runtime: Arc<DaemonRuntime>, relay_base:
                 let (mut sink, mut stream) = ws.split();
                 match complete_relay_control_pop(&mut sink, &mut stream, &priv_bytes).await {
                     Ok(mut control_chan) => {
+                        let connected_at = tokio::time::Instant::now();
                         runtime
                             .relay_connected
                             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -355,28 +356,50 @@ pub(crate) async fn outbound_relay_loop(runtime: Arc<DaemonRuntime>, relay_base:
                         runtime
                             .relay_connected
                             .store(false, std::sync::atomic::Ordering::Relaxed);
-                        warn!(relay = %active_display, "Disconnected from Relay, reconnecting...");
+                        if connected_at.elapsed() >= Duration::from_secs(10) {
+                            backoff = Duration::from_secs(2);
+                        } else {
+                            backoff = (backoff * 2).min(Duration::from_secs(60));
+                        }
+                        warn!(
+                            relay = %active_display,
+                            retry_secs = backoff.as_secs(),
+                            "Disconnected from Relay, reconnecting..."
+                        );
                     }
                     Err(e) => {
                         warn!(
                             relay = %active_display,
                             error = %e,
-                            "Relay control Proof-of-Possession handshake failed, retrying in 2s..."
+                            retry_secs = backoff.as_secs(),
+                            "Relay control Proof-of-Possession handshake failed, retrying..."
                         );
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(60));
+                        continue;
                     }
                 }
             }
             Err(detail) => {
                 if detail.contains("403") {
-                    backoff = Duration::from_secs(10);
+                    backoff = backoff.max(Duration::from_secs(10));
                     warn!(
                         relay = %display_relay,
                         pubkey = %pubkey,
+                        retry_secs = backoff.as_secs(),
                         "Relay rejected host daemon public key (HTTP 403 Forbidden); authorize it with `orbit relay allow {pubkey}`"
                     );
                 } else {
-                    warn!(relay = %display_relay, error = %detail, "Relay connection failed, retrying in 2s...");
+                    warn!(
+                        relay = %display_relay,
+                        error = %detail,
+                        retry_secs = backoff.as_secs(),
+                        "Relay connection failed, retrying..."
+                    );
                 }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+                continue;
             }
         }
         tokio::time::sleep(backoff).await;

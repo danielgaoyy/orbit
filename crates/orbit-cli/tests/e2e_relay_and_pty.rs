@@ -1714,3 +1714,64 @@ async fn full_stack_e2ee_relay_media_preview_and_streaming() {
 
     drop_core(core).await;
 }
+
+#[tokio::test]
+async fn dropping_relay_session_handle_closes_daemon_session_without_zombie_leak() {
+    let temp_home = new_temp_dir("relay_drop_no_zombie");
+    let (relay_url, _relay_addr, relay_handle) =
+        start_fleet_token_relay("fl_e2e_drop_no_zombie_token").await;
+    let (_daemon_addr, rt) =
+        spawn_embedded_daemon(temp_home.to_path_buf(), Some(relay_url.clone()))
+            .await
+            .expect("spawn daemon");
+
+    let scoped_mesh = "fleet_e2e_drop_check_0000000000000000";
+    let sess =
+        connect_via_relay_retry(&relay_url, &rt.keypair.public_key_b64, &rt.pairing_secret).await;
+    sess.send_wire(WireMessage::Hello {
+        client_id: "e2e-drop-check".into(),
+        client_name: "e2e-drop-check".into(),
+        protocol_version: orbit_protocol::PROTOCOL_VERSION,
+        supports_zstd: true,
+        mesh_id: Some(scoped_mesh.into()),
+        mesh_hosts: None,
+    })
+    .await
+    .expect("send scoped Hello");
+
+    // Confirm live encrypted Ping/Pong and that daemon tracks the active Master session mesh.
+    let pong = sess
+        .request(
+            WireMessage::Ping { ts_ms: 555_111 },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::Pong { ts_ms: 555_111 }),
+        )
+        .await
+        .expect("live relay ping/pong");
+    assert!(matches!(pong, WireMessage::Pong { ts_ms: 555_111 }));
+    assert!(
+        rt.snapshot_active_session_meshes().contains(scoped_mesh),
+        "daemon must track active Master session over Relay"
+    );
+
+    // Drop the HostSessionHandle WITHOUT calling `close_gracefully()`:
+    // SessionShutdownGuard must immediately tear down the Relay WS tunnel so the daemon session exits!
+    drop(sess);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut cleaned = false;
+    while tokio::time::Instant::now() < deadline {
+        if !rt.snapshot_active_session_meshes().contains(scoped_mesh) {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        cleaned,
+        "dropping HostSessionHandle without close_gracefully() must immediately close the Relay tunnel on the daemon"
+    );
+
+    drop(rt);
+    relay_handle.abort();
+}

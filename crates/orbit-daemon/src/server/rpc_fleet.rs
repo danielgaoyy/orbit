@@ -415,14 +415,20 @@ async fn handle_wire_rpc_fleet_inner(
             {
                 return Ok(Some(err));
             }
+            let active_session_meshes = runtime.snapshot_active_session_meshes();
             rpc_map(
                 request_id,
                 "sync_mesh_members_failed",
                 runtime
                     .connected_hosts
-                    .sync_mesh_members(&clean_mesh_id, members, removed_hosts)
+                    .sync_mesh_members_with_cleanup(
+                        &clean_mesh_id,
+                        members,
+                        removed_hosts,
+                        &active_session_meshes,
+                    )
                     .await,
-                |(hosts, removed_reg_ids)| {
+                |(hosts, removed_reg_ids, cleanup)| {
                     for registration_id in removed_reg_ids {
                         let _ = runtime.orchestrator.broadcast_tx.send(
                             DaemonBroadcast::ConnectedHostRemoved {
@@ -430,6 +436,34 @@ async fn handle_wire_rpc_fleet_inner(
                                 registration_id,
                             },
                         );
+                    }
+                    for (removed_mesh_id, registration_id, _) in cleanup.removed_registrations {
+                        let _ = runtime.orchestrator.broadcast_tx.send(
+                            DaemonBroadcast::ConnectedHostRemoved {
+                                mesh_id: removed_mesh_id,
+                                registration_id,
+                            },
+                        );
+                    }
+                    for (retired_mesh_id, _) in cleanup.retired_meshes {
+                        runtime.notify_mesh_token_revoked(MeshTokenRevocationEvent::Scoped {
+                            token_id: None,
+                            mesh_id: Some(retired_mesh_id),
+                        });
+                    }
+                    for ag in cleanup.migrated_agents {
+                        if ag.archived_at.is_none() {
+                            let _ = runtime
+                                .orchestrator
+                                .broadcast_tx
+                                .send(DaemonBroadcast::AgentUpdated(ag));
+                        }
+                    }
+                    for sched in cleanup.migrated_schedules {
+                        let _ = runtime
+                            .orchestrator
+                            .broadcast_tx
+                            .send(DaemonBroadcast::ScheduleUpdated(sched));
                     }
                     WireMessage::ConnectedHostsSnapshot { request_id, hosts }
                 },
@@ -475,17 +509,31 @@ async fn handle_wire_rpc_fleet_inner(
             }
             let from_arg = from_clean.clone();
             let to_arg = to_clean.clone();
-            rpc_map(
-                request_id,
-                "migrate_mesh_scope_failed",
-                run_blocking_store(&runtime.store, move |s| {
-                    s.migrate_mesh_scope(&from_arg, &to_arg)
-                })
-                .await,
-                |(agents, schedules)| {
-                    let migrated_agents = agents.len() as u32;
-                    let migrated_schedules = schedules.len() as u32;
-                    for ag in agents {
+            match run_blocking_store(&runtime.store, move |s| {
+                s.migrate_mesh_scope_with_cleanup(&from_arg, &to_arg, chrono::Utc::now())
+            })
+            .await
+            {
+                Ok(outcome) => {
+                    runtime
+                        .connected_hosts
+                        .stop_retired_registrations(&outcome.retired_registrations)
+                        .await;
+                    for (retired_mesh_id, registration_id, _) in &outcome.retired_registrations {
+                        let _ = runtime.orchestrator.broadcast_tx.send(
+                            DaemonBroadcast::ConnectedHostRemoved {
+                                mesh_id: retired_mesh_id.clone(),
+                                registration_id: registration_id.clone(),
+                            },
+                        );
+                    }
+                    runtime.notify_mesh_token_revoked(MeshTokenRevocationEvent::Scoped {
+                        token_id: None,
+                        mesh_id: Some(from_clean.clone()),
+                    });
+                    let migrated_agents = outcome.migrated_agents.len() as u32;
+                    let migrated_schedules = outcome.migrated_schedules.len() as u32;
+                    for ag in outcome.migrated_agents {
                         if ag.archived_at.is_none() {
                             let _ = runtime
                                 .orchestrator
@@ -493,21 +541,22 @@ async fn handle_wire_rpc_fleet_inner(
                                 .send(DaemonBroadcast::AgentUpdated(ag));
                         }
                     }
-                    for sched in schedules {
+                    for sched in outcome.migrated_schedules {
                         let _ = runtime
                             .orchestrator
                             .broadcast_tx
                             .send(DaemonBroadcast::ScheduleUpdated(sched));
                     }
-                    WireMessage::MeshScopeMigrated {
+                    Some(WireMessage::MeshScopeMigrated {
                         request_id,
                         from_mesh_id: from_clean,
                         to_mesh_id: to_clean,
                         migrated_agents,
                         migrated_schedules,
-                    }
-                },
-            )
+                    })
+                }
+                Err(e) => Some(rpc_err(request_id, "migrate_mesh_scope_failed", e)),
+            }
         }
         WireMessage::IssueMeshToken {
             request_id,

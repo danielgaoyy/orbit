@@ -142,6 +142,11 @@ pub const KV_CLOUD_SYNC_PREFS: &str = "cloud_sync_prefs_v1";
 pub const KV_CLOUD_SYNC_FLEET_NET: &str = "cloud_sync_fleet_network_v1";
 
 const MAX_BRIDGE_HOSTS_PER_HOST: usize = 16;
+pub const MAX_SYNCED_RELAY_URLS: usize = 4;
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
 
 const USER_AGENT: &str = concat!("Orbit-CloudSync/", env!("CARGO_PKG_VERSION"));
 
@@ -391,6 +396,18 @@ pub struct SyncedFleetNetwork {
     pub primary_relay_host_id: Option<String>,
     #[serde(default)]
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub primary_relay_cleared_at_ms: i64,
+}
+
+impl SyncedFleetNetwork {
+    /// Returns `true` when the user explicitly cleared the fleet relay (and no newer relay has
+    /// been configured since), so background fabric adoption must not resurrect a defunct relay.
+    pub fn is_primary_relay_explicitly_cleared(&self) -> bool {
+        self.primary_relay_url.is_none()
+            && self.primary_relay_cleared_at_ms > 0
+            && self.primary_relay_cleared_at_ms >= self.updated_at_ms
+    }
 }
 
 /// Encrypted payload stored inside the Orbit Cloud Sync vault (serialized as JSON, compressed, AES-256-GCM encrypted).
@@ -959,8 +976,42 @@ fn push_unique_relay_url(list: &mut Vec<String>, candidate: &str) {
         }
         return;
     }
-    if list.len() < 16 {
+    if list.len() < MAX_SYNCED_RELAY_URLS {
         list.push(canon);
+    }
+}
+
+/// Prune historical/stale `relay_urls` in a persisted `SyncedFleetNetwork` (e.g. on startup after
+/// upgrading from older builds that accumulated up to 16 defunct relay URLs). Retains only the
+/// active `primary_relay_url` plus distinct modern relays currently configured on saved hosts.
+pub fn prune_stale_fleet_relay_urls(
+    net: &mut SyncedFleetNetwork,
+    active_host_relays: &[String],
+) -> bool {
+    let before = net.relay_urls.clone();
+    let mut pruned = Vec::new();
+    if let Some(ref primary) = net.primary_relay_url {
+        push_unique_relay_url(&mut pruned, primary);
+    }
+    let primary_is_modern = net
+        .primary_relay_url
+        .as_deref()
+        .is_some_and(|u| !is_legacy_ssh_relay_without_ft(u));
+    for raw in active_host_relays {
+        if primary_is_modern && is_legacy_ssh_relay_without_ft(raw) {
+            continue;
+        }
+        push_unique_relay_url(&mut pruned, raw);
+    }
+    if primary_is_modern {
+        pruned.retain(|u| !is_legacy_ssh_relay_without_ft(u));
+    }
+    pruned.truncate(MAX_SYNCED_RELAY_URLS);
+    if pruned != before {
+        net.relay_urls = pruned;
+        true
+    } else {
+        false
     }
 }
 
@@ -1424,7 +1475,7 @@ pub fn merge_cloud_vault_with_network(
     }
     let preferences_updated_count = updated_logical_prefs.len() as u32;
 
-    // 5. Merge Account Fleet Network Fabric (`fleet_id`, `primary_relay_url` + union of known relays)
+    // 5. Merge Account Fleet Network Fabric (`fleet_id`, `primary_relay_url` + bounded active relays)
     let clean_fleet = |opt: Option<&str>| -> Option<String> {
         opt.map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1449,82 +1500,128 @@ pub fn merge_cloud_vault_with_network(
     merged_net.fleet_id = r_net
         .and_then(|rn| clean_fleet(rn.fleet_id.as_deref()))
         .or_else(|| l_net.and_then(|ln| clean_fleet(ln.fleet_id.as_deref())));
-    let mut all_relays = Vec::new();
-    if let Some(ref primary) = merged_net.primary_relay_url {
-        push_unique_relay_url(&mut all_relays, primary);
-    }
-    if let Some(rn) = r_net {
-        if let Some(ref p) = rn.primary_relay_url {
-            push_unique_relay_url(&mut all_relays, p);
+
+    let effective_cleared_at = r_net
+        .map(|n| n.primary_relay_cleared_at_ms)
+        .unwrap_or(0)
+        .max(l_net.map(|n| n.primary_relay_cleared_at_ms).unwrap_or(0));
+    merged_net.primary_relay_cleared_at_ms = effective_cleared_at;
+    let latest_explicit_set_ts = [r_net, l_net]
+        .into_iter()
+        .flatten()
+        .filter(|n| n.primary_relay_url.is_some())
+        .map(|n| n.updated_at_ms)
+        .max()
+        .unwrap_or(0);
+    let relay_explicitly_cleared =
+        effective_cleared_at > 0 && effective_cleared_at >= latest_explicit_set_ts;
+
+    if relay_explicitly_cleared {
+        merged_net.primary_relay_url = None;
+        merged_net.primary_relay_host_id = None;
+        merged_net.relay_urls.clear();
+        merged_net.updated_at_ms = merged_net.updated_at_ms.max(effective_cleared_at);
+    } else {
+        // Collect ONLY active relays (winner primary, other side's primary if winner was an
+        // uninitialized bootstrap with `None`, and relays referenced by active non-deleted hosts).
+        // Never blindly union stale historical `relay_urls` lists that no active host uses.
+        let mut all_relays = Vec::new();
+        if let Some(ref primary) = merged_net.primary_relay_url {
+            push_unique_relay_url(&mut all_relays, primary);
+        } else {
+            if let Some(p) = r_net.and_then(|rn| rn.primary_relay_url.as_ref()) {
+                push_unique_relay_url(&mut all_relays, p);
+            }
+            if let Some(p) = l_net.and_then(|ln| ln.primary_relay_url.as_ref()) {
+                push_unique_relay_url(&mut all_relays, p);
+            }
         }
-        for u in &rn.relay_urls {
-            push_unique_relay_url(&mut all_relays, u);
+        let mut active_host_keys: Vec<&String> = merged.hosts.keys().collect();
+        active_host_keys.sort();
+        for hid in active_host_keys {
+            if let Some(host) = merged.hosts.get(hid)
+                && host.deleted_at_ms.is_none()
+                && let Some(ref u) = host.relay_url
+            {
+                push_unique_relay_url(&mut all_relays, u);
+            }
         }
-    }
-    if let Some(ln) = l_net {
-        if let Some(ref p) = ln.primary_relay_url {
-            push_unique_relay_url(&mut all_relays, p);
+        // Only inspect historical `relay_urls` when upgrading away from a legacy allowlist-only
+        // `ssh+relay://` primary or bootstrapping when neither side had a `primary_relay_url`.
+        let needs_legacy_upgrade = merged_net
+            .primary_relay_url
+            .as_deref()
+            .is_none_or(is_legacy_ssh_relay_without_ft);
+        if needs_legacy_upgrade {
+            for side in [r_net, l_net].into_iter().flatten() {
+                for u in &side.relay_urls {
+                    if !is_legacy_ssh_relay_without_ft(u) {
+                        push_unique_relay_url(&mut all_relays, u);
+                    }
+                }
+            }
         }
-        for u in &ln.relay_urls {
-            push_unique_relay_url(&mut all_relays, u);
-        }
-    }
-    let mut active_host_keys: Vec<&String> = merged.hosts.keys().collect();
-    active_host_keys.sort();
-    for hid in active_host_keys {
-        if let Some(host) = merged.hosts.get(hid)
-            && host.deleted_at_ms.is_none()
-            && let Some(ref u) = host.relay_url
-        {
-            push_unique_relay_url(&mut all_relays, u);
-        }
-    }
-    if let Some(ref cur_primary) = merged_net.primary_relay_url {
-        let cur_base = cur_primary.split('?').next().unwrap_or(cur_primary);
-        if let Some(upgraded) = all_relays
-            .iter()
-            .find(|u| u.split('?').next().unwrap_or(u) == cur_base && relay_has_fleet_token(u))
-            .cloned()
-        {
-            merged_net.primary_relay_url = Some(upgraded);
-        } else if is_legacy_ssh_relay_without_ft(cur_primary)
-            && let Some(modern) = all_relays
+
+        if let Some(ref cur_primary) = merged_net.primary_relay_url {
+            let cur_base = cur_primary.split('?').next().unwrap_or(cur_primary);
+            if let Some(upgraded) = all_relays
                 .iter()
-                .enumerate()
-                .filter(|(_, u)| !is_legacy_ssh_relay_without_ft(u))
-                .max_by_key(|(idx, u)| (relay_has_fleet_token(u), std::cmp::Reverse(*idx)))
-                .map(|(_, u)| u.clone())
+                .find(|u| u.split('?').next().unwrap_or(u) == cur_base && relay_has_fleet_token(u))
+                .cloned()
+            {
+                merged_net.primary_relay_url = Some(upgraded);
+            } else if is_legacy_ssh_relay_without_ft(cur_primary)
+                && let Some(modern) = all_relays
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, u)| !is_legacy_ssh_relay_without_ft(u))
+                    .max_by_key(|(idx, u)| (relay_has_fleet_token(u), std::cmp::Reverse(*idx)))
+                    .map(|(_, u)| u.clone())
+            {
+                merged_net.primary_relay_url = Some(modern.clone());
+                all_relays.retain(|u| u != &modern);
+                all_relays.insert(0, modern);
+                merged_net.updated_at_ms = now_ms.max(merged_net.updated_at_ms.saturating_add(1));
+            }
+        } else if let Some(best) = all_relays
+            .iter()
+            .enumerate()
+            .max_by_key(|(idx, u)| {
+                (
+                    relay_has_fleet_token(u),
+                    !is_legacy_ssh_relay_without_ft(u),
+                    std::cmp::Reverse(*idx),
+                )
+            })
+            .map(|(_, u)| u.clone())
         {
-            merged_net.primary_relay_url = Some(modern.clone());
-            all_relays.retain(|u| u != &modern);
-            all_relays.insert(0, modern);
-            merged_net.updated_at_ms = now_ms.max(merged_net.updated_at_ms.saturating_add(1));
+            merged_net.primary_relay_url = Some(best.clone());
+            all_relays.retain(|u| u != &best);
+            all_relays.insert(0, best);
+            if merged_net.updated_at_ms == 0 {
+                merged_net.updated_at_ms = now_ms;
+            }
         }
-    } else if let Some(best) = all_relays
-        .iter()
-        .enumerate()
-        .max_by_key(|(idx, u)| {
-            (
-                relay_has_fleet_token(u),
-                !is_legacy_ssh_relay_without_ft(u),
-                std::cmp::Reverse(*idx),
-            )
-        })
-        .map(|(_, u)| u.clone())
-    {
-        merged_net.primary_relay_url = Some(best.clone());
-        all_relays.retain(|u| u != &best);
-        all_relays.insert(0, best);
-        if merged_net.updated_at_ms == 0 {
-            merged_net.updated_at_ms = now_ms;
+        if merged_net
+            .primary_relay_url
+            .as_deref()
+            .is_some_and(|u| !is_legacy_ssh_relay_without_ft(u))
+        {
+            all_relays.retain(|u| !is_legacy_ssh_relay_without_ft(u));
         }
+        if let Some(ref primary) = merged_net.primary_relay_url {
+            all_relays.retain(|u| u != primary);
+            all_relays.insert(0, primary.clone());
+        }
+        all_relays.truncate(MAX_SYNCED_RELAY_URLS);
+        merged_net.relay_urls = all_relays;
     }
-    merged_net.relay_urls = all_relays;
 
     let merged_net_opt = if merged_net.fleet_id.is_some()
         || merged_net.primary_relay_url.is_some()
         || !merged_net.relay_urls.is_empty()
         || merged_net.primary_relay_host_id.is_some()
+        || merged_net.primary_relay_cleared_at_ms > 0
     {
         Some(merged_net)
     } else {
@@ -3009,6 +3106,7 @@ mod tests {
                 relay_urls: vec!["wss://relay.example.com?ft=tok_abc".into()],
                 primary_relay_host_id: Some("bridge_b".into()),
                 updated_at_ms: 2000,
+                primary_relay_cleared_at_ms: 0,
             }),
             ..Default::default()
         };
@@ -3145,6 +3243,7 @@ mod tests {
                 relay_urls: vec![legacy.into(), modern.into()],
                 primary_relay_host_id: Some("host_old".into()),
                 updated_at_ms: 5000,
+                primary_relay_cleared_at_ms: 0,
             }),
             ..Default::default()
         };
@@ -3257,6 +3356,7 @@ mod tests {
                 relay_urls: vec![],
                 primary_relay_host_id: None,
                 updated_at_ms: 1000,
+                primary_relay_cleared_at_ms: 0,
             }),
             ..Default::default()
         };
@@ -3266,6 +3366,7 @@ mod tests {
             relay_urls: vec![],
             primary_relay_host_id: None,
             updated_at_ms: 99_999,
+            primary_relay_cleared_at_ms: 0,
         };
         let mut local_host = sample_local_host("host_dev", "devbox", vec![], None, 5000);
         local_host.profile.mesh_participate = false;
@@ -3460,5 +3561,114 @@ mod tests {
         assert_eq!(me.login, "alice@gmail.com");
 
         let _ = server.await;
+    }
+
+    #[test]
+    fn merge_with_network_prunes_stale_historical_relays_and_respects_explicit_clear() {
+        let active_relay = "wss://active-relay.example.com?ft=tok_active";
+        let stale_relays: Vec<String> = (1..=12)
+            .map(|i| format!("wss://dead-quick-{i}.trycloudflare.com?ft=tok_old_{i}"))
+            .collect();
+        let mut remote_relays = vec![active_relay.to_string()];
+        remote_relays.extend(stale_relays.clone());
+
+        let mut remote = CloudVaultPayload {
+            schema_version: CLOUD_VAULT_SCHEMA_VERSION,
+            revision: 9,
+            updated_at_ms: 3000,
+            fleet_network: Some(SyncedFleetNetwork {
+                fleet_id: Some("fleet_canon".into()),
+                primary_relay_url: Some(active_relay.into()),
+                relay_urls: remote_relays,
+                primary_relay_host_id: Some("host_a".into()),
+                updated_at_ms: 3000,
+                primary_relay_cleared_at_ms: 0,
+            }),
+            ..Default::default()
+        };
+        let local_host = sample_local_host("host_a", "mac", vec![], Some(active_relay), 3000);
+        remote
+            .hosts
+            .insert("host_a".into(), synced_host_from_local(&local_host));
+
+        // 1. Stale historical relay_urls not referenced by any active host MUST be pruned on merge.
+        let outcome = merge_cloud_vault_with_network(
+            Some(&remote),
+            std::slice::from_ref(&local_host),
+            &[],
+            &[],
+            &HashMap::new(),
+            &CloudSyncLocalMeta::default(),
+            None,
+            4000,
+        );
+        let pruned_net = outcome.merged.fleet_network.as_ref().expect("fleet net");
+        assert_eq!(pruned_net.primary_relay_url.as_deref(), Some(active_relay));
+        assert_eq!(
+            pruned_net.relay_urls,
+            vec![active_relay.to_string()],
+            "dead historical relays must not survive Cloud Sync merge"
+        );
+        assert!(outcome.needs_push);
+
+        // 2. Explicit clear (`primary_relay_cleared_at_ms >= updated_at_ms`) MUST NOT resurrect old relay.
+        let cleared_local = SyncedFleetNetwork {
+            fleet_id: Some("fleet_canon".into()),
+            primary_relay_url: None,
+            relay_urls: Vec::new(),
+            primary_relay_host_id: None,
+            updated_at_ms: 5000,
+            primary_relay_cleared_at_ms: 5000,
+        };
+        let cleared_host = sample_local_host("host_a", "mac", vec![], None, 5000);
+        let cleared_outcome = merge_cloud_vault_with_network(
+            Some(&remote),
+            &[cleared_host],
+            &[],
+            &[],
+            &HashMap::new(),
+            &CloudSyncLocalMeta::default(),
+            Some(&cleared_local),
+            5000,
+        );
+        let cleared_net = cleared_outcome
+            .merged
+            .fleet_network
+            .as_ref()
+            .expect("cleared fleet net");
+        assert_eq!(cleared_net.primary_relay_url, None);
+        assert!(cleared_net.relay_urls.is_empty());
+        assert_eq!(cleared_net.primary_relay_cleared_at_ms, 5000);
+        assert!(cleared_net.is_primary_relay_explicitly_cleared());
+
+        // 3. Setting a brand-new relay with a newer timestamp overrides the prior explicit clear.
+        let fresh_relay = "wss://fresh-relay.example.com?ft=tok_fresh";
+        let reconfigured_local = SyncedFleetNetwork {
+            fleet_id: Some("fleet_canon".into()),
+            primary_relay_url: Some(fresh_relay.into()),
+            relay_urls: vec![fresh_relay.into()],
+            primary_relay_host_id: Some("host_a".into()),
+            updated_at_ms: 6000,
+            primary_relay_cleared_at_ms: 0,
+        };
+        let fresh_host = sample_local_host("host_a", "mac", vec![], Some(fresh_relay), 6000);
+        let fresh_outcome = merge_cloud_vault_with_network(
+            Some(&cleared_outcome.merged),
+            &[fresh_host],
+            &[],
+            &[],
+            &HashMap::new(),
+            &CloudSyncLocalMeta::default(),
+            Some(&reconfigured_local),
+            6000,
+        );
+        let fresh_net = fresh_outcome
+            .merged
+            .fleet_network
+            .as_ref()
+            .expect("fresh net");
+        assert_eq!(fresh_net.primary_relay_url.as_deref(), Some(fresh_relay));
+        assert_eq!(fresh_net.relay_urls, vec![fresh_relay.to_string()]);
+        assert!(!fresh_net.is_primary_relay_explicitly_cleared());
     }
 }

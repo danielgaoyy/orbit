@@ -9422,6 +9422,7 @@ fn welcome_upgrades_legacy_ssh_relay_to_modern_cloudflare_relay_and_promotes_fle
         primary_relay_host_id: Some(h2.clone()),
         relay_urls: vec![legacy_url.into()],
         updated_at_ms: 100,
+        primary_relay_cleared_at_ms: 0,
     };
     save_fleet_network_to_store(&core.store, &stale_net).expect("save fleet network");
 
@@ -9579,6 +9580,7 @@ fn ensure_fleet_relay_fabric_upgrades_legacy_primary_and_propagates_to_offline_h
                 primary_relay_host_id: Some(h1.clone()),
                 relay_urls: vec![legacy_url.into()],
                 updated_at_ms: 10,
+                primary_relay_cleared_at_ms: 0,
             },
         )
         .expect("seed legacy fleet net");
@@ -24349,4 +24351,181 @@ fn terminal_binary_chunk_flags_resync_on_snapshot_and_overflow() {
         .build()
         .expect("rt");
     assert_eq!(rt.block_on(rx.recv_chunk()), None);
+}
+
+#[test]
+fn session_teardown_paths_close_previous_session_handle_immediately() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+    let host_id = kp.host_id().expect("hid");
+    let offer = PairingOffer {
+        host_id: host_id.clone(),
+        hostname: "teardown-host".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: vec!["ws://127.0.0.1:6868/ws".into()],
+        relay_url: Some("wss://relay.example.com?ft=tok_1".into()),
+        pairing_secret: "sec_teardown_1234567890".into(),
+    };
+    core.pair_host(&offer.to_qr_uri().expect("uri"))
+        .expect("pair");
+
+    // 1. handle_unexpected_disconnect must close the previous session immediately.
+    let (sess1, _rx1) = crate::HostSessionHandle::new_test_channel();
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let h = hosts.get_mut(&host_id).expect("host");
+        h.session = Some(sess1.clone());
+        h.profile.state = HostConnectionState::OnlineRelay;
+    }
+    assert!(sess1.is_alive());
+    core.handle_unexpected_disconnect(&host_id, None);
+    assert!(
+        !sess1.is_alive(),
+        "handle_unexpected_disconnect must close old session handle"
+    );
+
+    // 2. update_host_config(..., reconnect=true) must close the previous session immediately.
+    let (sess2, _rx2) = crate::HostSessionHandle::new_test_channel();
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let h = hosts.get_mut(&host_id).expect("host");
+        h.session = Some(sess2.clone());
+        h.profile.state = HostConnectionState::OnlineRelay;
+    }
+    let _ = core
+        .update_host_config(
+            &host_id,
+            None,
+            Some(HostRouteMode::DirectOnly),
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("update_host_config");
+    assert!(
+        !sess2.is_alive(),
+        "update_host_config(reconnect=true) must close old session handle"
+    );
+
+    // 3. remove_host must close the previous session immediately.
+    let (sess3, _rx3) = crate::HostSessionHandle::new_test_channel();
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let h = hosts.get_mut(&host_id).expect("host");
+        h.session = Some(sess3.clone());
+        h.profile.state = HostConnectionState::OnlineRelay;
+    }
+    core.remove_host(&host_id).expect("remove_host");
+    assert!(
+        !sess3.is_alive(),
+        "remove_host must close old session handle"
+    );
+
+    // 4. cloud_sync_logout(clear_local_hosts=true) must close active sessions immediately.
+    core.pair_host(&offer.to_qr_uri().expect("uri"))
+        .expect("re-pair");
+    let (sess4, _rx4) = crate::HostSessionHandle::new_test_channel();
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let h = hosts.get_mut(&host_id).expect("host");
+        h.session = Some(sess4.clone());
+        h.profile.state = HostConnectionState::OnlineRelay;
+    }
+    core.cloud_sync_logout(true).expect("logout");
+    assert!(
+        !sess4.is_alive(),
+        "cloud_sync_logout(clear_local_hosts=true) must close old session handle"
+    );
+}
+
+#[test]
+fn apply_relay_clear_prevents_resurrection_and_startup_prunes_bloated_relays_and_drifted_fleet_id()
+{
+    let tmp_db = std::env::temp_dir().join(format!(
+        "orbit-upgrade-cleanup-{}.sqlite",
+        Uuid::new_v4().simple()
+    ));
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+    let host_id = kp.host_id().expect("hid");
+    let active_relay = "wss://active-fleet.example.com?ft=tok_active";
+
+    // Seed a pre-upgrade store with 8 bloated historical relay_urls and drifted KV_LOCAL_FLEET_ID.
+    {
+        let store = OrbitStore::open(&tmp_db).expect("open store");
+        let stored_host = StoredHostProfile {
+            host_id: host_id.clone(),
+            display_name: "mac-a".into(),
+            daemon_pubkey_b64: kp.public_key_b64.clone(),
+            direct_endpoints: vec![],
+            relay_url: Some(active_relay.into()),
+            pairing_secret: "sec_upgrade_1234567890".into(),
+            mesh_participate: true,
+            meta: StoredHostMeta::default(),
+        };
+        store.upsert_client_host(&stored_host).expect("upsert host");
+        store
+            .set_client_kv(
+                KV_LOCAL_FLEET_ID,
+                "fleet_11111111111111111111111111111111",
+                1000,
+            )
+            .expect("set drifted local fleet id");
+        let mut bloated = vec![active_relay.to_string()];
+        for i in 1..=8 {
+            bloated.push(format!("wss://old-dead-{i}.trycloudflare.com?ft=tok_{i}"));
+        }
+        save_fleet_network_to_store(
+            &store,
+            &crate::cloud_sync::SyncedFleetNetwork {
+                fleet_id: Some("fleet_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                primary_relay_url: Some(active_relay.into()),
+                relay_urls: bloated,
+                primary_relay_host_id: Some(host_id.clone()),
+                updated_at_ms: 2000,
+                primary_relay_cleared_at_ms: 0,
+            },
+        )
+        .expect("save bloated net");
+    }
+
+    // Re-opening OrbitAppCore after upgrade must prune stale relay_urls and queue fleet migration.
+    {
+        let core =
+            OrbitAppCore::open_with_options_and_key(&tmp_db, false, None).expect("open core");
+        let net = load_fleet_network_from_store(&core.store).expect("net");
+        assert_eq!(net.relay_urls, vec![active_relay.to_string()]);
+        assert_eq!(
+            core.store
+                .get_client_kv(KV_LOCAL_FLEET_ID)
+                .expect("kv")
+                .as_deref(),
+            Some("fleet_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        let pending = OrbitAppCore::load_pending_mesh_migrations(&core.store);
+        assert_eq!(
+            pending.get(&host_id).cloned().unwrap_or_default(),
+            vec!["fleet_11111111111111111111111111111111".to_string()],
+            "startup must queue MigrateMeshScope when local fleet id drifted from canonical fleet_id"
+        );
+
+        // Explicitly clearing the fleet relay must clear relay_urls and survive ensure_fleet_relay_fabric_async.
+        core.apply_relay_to_fleet("").expect("clear fleet relay");
+        let cleared = load_fleet_network_from_store(&core.store).expect("cleared net");
+        assert_eq!(cleared.primary_relay_url, None);
+        assert!(cleared.relay_urls.is_empty());
+        assert!(cleared.is_primary_relay_explicitly_cleared());
+
+        core.runtime
+            .block_on(core.ensure_fleet_relay_fabric_async());
+        let after_fabric = load_fleet_network_from_store(&core.store).expect("after fabric");
+        assert_eq!(
+            after_fabric.primary_relay_url, None,
+            "ensure_fleet_relay_fabric_async must NOT resurrect an explicitly cleared fleet relay"
+        );
+        assert!(after_fabric.relay_urls.is_empty());
+    }
+    let _ = std::fs::remove_file(&tmp_db);
 }

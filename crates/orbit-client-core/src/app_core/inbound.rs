@@ -2640,17 +2640,20 @@ impl OrbitAppCore {
         let mut promoted_fleet_relay: Option<String> = None;
         if let Some(modern) = adopted_modern_relay {
             let mut net = load_fleet_network_from_store(&self.store).unwrap_or_default();
-            if net
-                .primary_relay_url
-                .as_deref()
-                .is_none_or(is_legacy_ssh_relay_without_ft)
+            if !net.is_primary_relay_explicitly_cleared()
+                && net
+                    .primary_relay_url
+                    .as_deref()
+                    .is_none_or(is_legacy_ssh_relay_without_ft)
             {
                 let now_ms = now_unix_ms();
                 net.primary_relay_url = Some(modern.clone());
+                net.primary_relay_cleared_at_ms = 0;
                 net.primary_relay_host_id = Some(host_id.to_string());
                 net.relay_urls.retain(|u| u != &modern);
                 net.relay_urls.insert(0, modern.clone());
-                net.relay_urls.truncate(8);
+                net.relay_urls
+                    .truncate(crate::cloud_sync::MAX_SYNCED_RELAY_URLS);
                 net.updated_at_ms = now_ms.max(net.updated_at_ms.saturating_add(1));
                 let _ = save_fleet_network_to_store(&self.store, &net);
                 promoted_fleet_relay = Some(modern);

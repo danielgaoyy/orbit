@@ -56,7 +56,8 @@ const SESSION_LIVENESS_TIMEOUT: Duration = if IS_MOBILE_TARGET {
     Duration::from_secs(35)
 };
 const AUTO_DIRECT_HEAD_START: Duration = Duration::from_millis(220);
-const RELAY_CANDIDATE_STAGGER: Duration = Duration::from_millis(250);
+const RELAY_CANDIDATE_STAGGER: Duration = Duration::from_millis(1000);
+const MAX_RELAY_DIAL_CANDIDATES: usize = 3;
 
 /// Connection tuning options for `connect_smart_with_options`.
 #[derive(Debug, Clone, Default)]
@@ -365,6 +366,30 @@ impl SessionInboundBus {
     }
 }
 
+struct SessionShutdownGuard {
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl SessionShutdownGuard {
+    fn new(shutdown_tx: tokio::sync::watch::Sender<bool>) -> Self {
+        Self { shutdown_tx }
+    }
+
+    fn close(&self) {
+        let _ = self.shutdown_tx.send_replace(true);
+    }
+
+    fn is_closed(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+}
+
+impl Drop for SessionShutdownGuard {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send_replace(true);
+    }
+}
+
 /// Live bidirectional connection to one Orbit Host (Direct WS, SSH Tunnel WS, or Noise E2EE over Relay).
 #[derive(Clone)]
 pub struct HostSessionHandle {
@@ -373,7 +398,7 @@ pub struct HostSessionHandle {
     pub welcome_host: Option<HostInfo>,
     out_tx: mpsc::Sender<OutboundPayload>,
     bus: SessionInboundBus,
-    shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    shutdown_guard: Option<Arc<SessionShutdownGuard>>,
     fleet_workspace_mirror: Option<Arc<OrbitStore>>,
     _ssh_tunnel: Option<Arc<SshTunnelGuard>>,
 }
@@ -382,13 +407,14 @@ impl HostSessionHandle {
     #[cfg(test)]
     pub(crate) fn new_test_channel() -> (Self, mpsc::Receiver<OutboundPayload>) {
         let (out_tx, out_rx) = mpsc::channel(32);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let handle = Self {
             mode: HostConnectionState::OnlineDirect,
             via_ssh_tunnel: false,
             welcome_host: None,
             out_tx,
             bus: SessionInboundBus::new(16),
-            shutdown_tx: None,
+            shutdown_guard: Some(Arc::new(SessionShutdownGuard::new(shutdown_tx))),
             fleet_workspace_mirror: None,
             _ssh_tunnel: None,
         };
@@ -396,12 +422,16 @@ impl HostSessionHandle {
     }
 
     pub(crate) fn is_alive(&self) -> bool {
-        !self.out_tx.is_closed() && self.shutdown_tx.as_ref().is_none_or(|tx| !*tx.borrow())
+        !self.out_tx.is_closed()
+            && self
+                .shutdown_guard
+                .as_ref()
+                .is_none_or(|guard| !guard.is_closed())
     }
 
     pub(crate) fn close_gracefully(&self) {
-        if let Some(ref tx) = self.shutdown_tx {
-            let _ = tx.send(true);
+        if let Some(ref guard) = self.shutdown_guard {
+            guard.close();
         }
     }
 
@@ -1057,6 +1087,7 @@ async fn connect_direct_with_mesh_and_timeouts(
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundPayload>(256);
     let bus = SessionInboundBus::new(4096);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_guard = Arc::new(SessionShutdownGuard::new(shutdown_tx.clone()));
     let last_rx_ms = Arc::new(AtomicU64::new(unix_ms_now()));
     let _ = replica;
 
@@ -1151,6 +1182,7 @@ async fn connect_direct_with_mesh_and_timeouts(
                 }
             }
         }
+        let _ = tokio::time::timeout(Duration::from_millis(150), sink.close()).await;
     });
 
     let read_bus = bus.clone();
@@ -1229,7 +1261,7 @@ async fn connect_direct_with_mesh_and_timeouts(
         welcome_host,
         out_tx,
         bus,
-        shutdown_tx: Some(shutdown_tx),
+        shutdown_guard: Some(shutdown_guard),
         fleet_workspace_mirror: None,
         _ssh_tunnel: ssh_tunnel,
     })
@@ -1444,6 +1476,7 @@ async fn connect_via_relay_with_timeouts_and_client(
     let (ct_out_tx, mut ct_out_rx) = mpsc::channel::<CiphertextWrite>(256);
     let (ct_in_tx, ct_in_rx) = mpsc::channel::<Vec<u8>>(256);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_guard = Arc::new(SessionShutdownGuard::new(shutdown_tx.clone()));
 
     let writer_shutdown_tx = shutdown_tx.clone();
     let mut writer_shutdown_rx = shutdown_rx.clone();
@@ -1470,6 +1503,7 @@ async fn connect_via_relay_with_timeouts_and_client(
                 }
             }
         }
+        let _ = tokio::time::timeout(Duration::from_millis(150), sink.close()).await;
     });
 
     let mut reader_shutdown_rx = shutdown_rx.clone();
@@ -1506,6 +1540,7 @@ async fn connect_via_relay_with_timeouts_and_client(
         mesh_id.map(str::to_string),
         shutdown_tx,
         shutdown_rx,
+        shutdown_guard,
         ping_interval,
         liveness_timeout,
         app_in_background,
@@ -1598,6 +1633,35 @@ pub async fn connect_via_peer_bridge_with_mesh(
     .await
     .map_err(|_| ClientCoreError::Handshake("timed out opening peer bridge tunnel".into()))??;
 
+    struct PeerBridgeCancelGuard {
+        bridge_session: HostSessionHandle,
+        bridge_id: Uuid,
+        armed: bool,
+    }
+    impl Drop for PeerBridgeCancelGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let bridge = self.bridge_session.clone();
+                let bid = self.bridge_id;
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _ = bridge
+                            .send_wire(WireMessage::PeerBridgeClosed {
+                                bridge_id: bid,
+                                reason: None,
+                            })
+                            .await;
+                    });
+                }
+            }
+        }
+    }
+    let mut bridge_cancel_guard = PeerBridgeCancelGuard {
+        bridge_session: bridge_session.clone(),
+        bridge_id,
+        armed: true,
+    };
+
     // Send Noise_NKpsk0 msg1 directly to target Daemon
     bridge_session
         .send_wire(WireMessage::PeerBridgeData {
@@ -1658,6 +1722,7 @@ pub async fn connect_via_peer_bridge_with_mesh(
     let (ct_out_tx, mut ct_out_rx) = mpsc::channel::<CiphertextWrite>(256);
     let (ct_in_tx, ct_in_rx) = mpsc::channel::<Vec<u8>>(256);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_guard = Arc::new(SessionShutdownGuard::new(shutdown_tx.clone()));
 
     let writer_bridge = bridge_session.clone();
     let writer_shutdown_tx = shutdown_tx.clone();
@@ -1698,6 +1763,9 @@ pub async fn connect_via_peer_bridge_with_mesh(
             })
             .await;
     });
+    // Ownership of `PeerBridgeClosed` notification has now transferred to `peer_bridge_writer`
+    // via `shutdown_guard`.
+    bridge_cancel_guard.armed = false;
 
     let mut reader_shutdown_rx = shutdown_rx.clone();
     tokio::spawn(async move {
@@ -1744,6 +1812,7 @@ pub async fn connect_via_peer_bridge_with_mesh(
         mesh_id.map(str::to_string),
         shutdown_tx,
         shutdown_rx,
+        shutdown_guard,
         SESSION_PING_INTERVAL,
         SESSION_LIVENESS_TIMEOUT,
         None,
@@ -1763,6 +1832,7 @@ async fn complete_e2ee_session_tasks(
     mesh_id: Option<String>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_guard: Arc<SessionShutdownGuard>,
     ping_interval: Duration,
     liveness_timeout: Duration,
     app_in_background: Option<Arc<AtomicBool>>,
@@ -1962,7 +2032,7 @@ async fn complete_e2ee_session_tasks(
         welcome_host: None,
         out_tx,
         bus,
-        shutdown_tx: Some(shutdown_tx),
+        shutdown_guard: Some(shutdown_guard),
         fleet_workspace_mirror: None,
         _ssh_tunnel: None,
     })
@@ -2165,6 +2235,7 @@ fn build_relay_candidates(profile_relay: Option<&str>, fallback_relays: &[String
     } else {
         ordered.extend(modern_fallbacks);
     }
+    ordered.truncate(MAX_RELAY_DIAL_CANDIDATES);
     ordered
 }
 
@@ -2628,10 +2699,14 @@ impl MultiHostFleet {
                 h.state = handle.mode;
             }
         }
-        self.sessions
+        if let Some(prev) = self
+            .sessions
             .write()
             .map_err(|_| ClientCoreError::LockPoisoned)?
-            .insert(host_id.to_string(), handle.clone());
+            .insert(host_id.to_string(), handle.clone())
+        {
+            prev.close_gracefully();
+        }
         Ok(handle)
     }
 
@@ -3099,6 +3174,7 @@ mod direct_auth_tests {
             }
         });
 
+        let shutdown_guard = Arc::new(SessionShutdownGuard::new(shutdown_tx.clone()));
         let e2ee_handle = complete_e2ee_session_tasks(
             &host_id,
             write_chan,
@@ -3109,6 +3185,7 @@ mod direct_auth_tests {
             None,
             shutdown_tx,
             shutdown_rx,
+            shutdown_guard,
             Duration::from_millis(60),
             Duration::from_millis(220),
             None,
@@ -3318,5 +3395,94 @@ mod voice_rpc_tests {
             "PTY binary bursts must never lag or fail correlated in-flight RPCs"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_last_host_session_handle_signals_shutdown_without_zombie_leak() {
+        let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+        let host_id = kp.host_id().expect("host_id");
+        let secret = "orbit-drop-leak-guard-test-secret-0123456789";
+        let pk = orbit_crypto::decode_key_32(&kp.public_key_b64).expect("pk");
+        let priv_bytes = orbit_crypto::decode_key_32(&kp.private_key_b64).expect("priv");
+        let (client_hs, msg1) = orbit_crypto::ClientHandshake::new(&pk, secret).expect("client hs");
+        let (_server_chan, msg2) =
+            orbit_crypto::DaemonHandshake::accept(&priv_bytes, secret, &msg1)
+                .expect("daemon accept");
+        let write_chan = client_hs.finalize(&msg2).expect("finalize");
+
+        let (ct_out_tx, mut ct_out_rx) = mpsc::channel::<CiphertextWrite>(16);
+        let (_ct_in_tx, ct_in_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut watch_rx = shutdown_rx.clone();
+        let shutdown_guard = Arc::new(SessionShutdownGuard::new(shutdown_tx.clone()));
+
+        let handle = complete_e2ee_session_tasks(
+            &host_id,
+            write_chan,
+            ct_out_tx,
+            ct_in_rx,
+            None,
+            None,
+            None,
+            shutdown_tx,
+            shutdown_rx,
+            shutdown_guard,
+            Duration::from_millis(50),
+            Duration::from_secs(30),
+            None,
+            "orbit-leak-test",
+        )
+        .await
+        .expect("complete e2ee");
+
+        // Consume initial Hello + Ping so channel stays drained
+        let _ = tokio::time::timeout(Duration::from_secs(1), ct_out_rx.recv()).await;
+
+        // Dropping one clone while another clone still exists MUST keep the session alive.
+        let clone_a = handle.clone();
+        drop(clone_a);
+        assert!(handle.is_alive());
+        assert!(!*watch_rx.borrow());
+
+        // Dropping the last external HostSessionHandle WITHOUT calling `close_gracefully()`
+        // MUST immediately signal shutdown and terminate all background tasks (zero zombie loop).
+        drop(handle);
+        let closed = tokio::time::timeout(Duration::from_secs(1), async {
+            if *watch_rx.borrow() {
+                return true;
+            }
+            watch_rx.changed().await.is_ok() && *watch_rx.borrow()
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            closed,
+            "dropping last HostSessionHandle must trigger SessionShutdownGuard"
+        );
+
+        // Drain any buffered frame and verify ct_out_rx closes once e2ee_writer exits.
+        let channel_closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while ct_out_rx.recv().await.is_some() {}
+            true
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            channel_closed,
+            "background e2ee writer and ping tasks must exit cleanly after handle drop"
+        );
+    }
+
+    #[test]
+    fn build_relay_candidates_caps_candidates_and_prefers_modern_over_legacy() {
+        let fallbacks: Vec<String> = (1..=10)
+            .map(|i| format!("wss://relay-{i}.example.com?ft=tok_{i}"))
+            .collect();
+        let cands =
+            build_relay_candidates(Some("wss://primary.example.com?ft=tok_primary"), &fallbacks);
+        assert_eq!(cands.len(), MAX_RELAY_DIAL_CANDIDATES);
+        assert_eq!(cands[0], "wss://primary.example.com?ft=tok_primary");
+        assert_eq!(cands[1], "wss://relay-1.example.com?ft=tok_1");
+        assert_eq!(cands[2], "wss://relay-2.example.com?ft=tok_2");
     }
 }

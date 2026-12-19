@@ -358,7 +358,7 @@ impl OrbitAppCore {
             h.profile.state = initial_connecting_state(&h.profile);
             h.daemon_version = None;
             h.last_error = None;
-            h.session = None;
+            h.replace_session(None);
             h.supports_safe_queue_flush = false;
             h.board_cas_supported = false;
             h.supports_media_preview = false;
@@ -398,13 +398,21 @@ impl OrbitAppCore {
             dial_gen,
             active: true,
         };
-        let (profile, is_local_host, has_online_bridge) = {
+        let (profile, is_local_host, has_online_bridge, has_direct_bridge) = {
             let Ok(mut guard) = self.hosts.write() else {
                 return;
             };
-            let online_bridge = guard
-                .iter()
-                .any(|(hid, h)| hid.as_str() != host_id && h.session.is_some());
+            let mut online_bridge = false;
+            let mut direct_bridge = false;
+            for (hid, other) in guard.iter() {
+                if hid.as_str() != host_id && other.session.is_some() {
+                    online_bridge = true;
+                    if other.profile.state == HostConnectionState::OnlineDirect {
+                        direct_bridge = true;
+                        break;
+                    }
+                }
+            }
             let Some(h) = guard.get_mut(host_id) else {
                 attempt_guard.defuse();
                 return;
@@ -443,7 +451,7 @@ impl OrbitAppCore {
                 h.promote_pending_optimistic_prompts_to_catchup_check();
             }
             fail_pending_host_requests(h, "Host reconnecting before request completed");
-            (h.profile.clone(), h.is_local, online_bridge)
+            (h.profile.clone(), h.is_local, online_bridge, direct_bridge)
         };
 
         let fallback_relays: Vec<String> =
@@ -509,10 +517,22 @@ impl OrbitAppCore {
             app_in_background: Some(Arc::clone(&self.app_in_background)),
         };
 
+        let target_has_relay = profile
+            .relay_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || !fallback_relays.is_empty();
+        // Only race Peer-Bridge in parallel after 600ms when a direct LAN bridge is available OR
+        // the target has no direct Relay configured (genuinely LAN-isolated host). When the only
+        // online bridges are themselves over Relay and the target already has a Relay, never race
+        // a double-Relay Base64 hop in parallel — only fall back to it if direct+relay fails.
+        let race_peer_bridge = has_direct_bridge || !target_has_relay;
+
         let connect_fut = async {
             if !is_local_host
                 && profile.route_mode != HostRouteMode::DirectOnly
                 && has_online_bridge
+                && race_peer_bridge
             {
                 let smart_fut = crate::native::connect_smart_with_options(
                     &profile,
@@ -616,14 +636,17 @@ impl OrbitAppCore {
                 let welcome_host = handle.welcome_host.clone();
                 let (queued_outbox, subscriptions, resub_terminals, conn_gen) = {
                     let Ok(mut guard) = self.hosts.write() else {
+                        handle.close_gracefully();
                         return;
                     };
                     let Some(h) = guard.get_mut(host_id) else {
                         attempt_guard.defuse();
+                        handle.close_gracefully();
                         return;
                     };
                     if h.session_gen != dial_gen || h.connect_attempt_gen != attempt_gen {
                         attempt_guard.defuse();
+                        handle.close_gracefully();
                         return;
                     }
                     attempt_guard.defuse();
@@ -670,7 +693,7 @@ impl OrbitAppCore {
                         draft.revision = 0;
                     }
                     fail_pending_host_requests(h, "Host session replaced before request completed");
-                    h.session = Some(handle.clone());
+                    h.replace_session(Some(handle.clone()));
                     self.media_server.clear_host_legacy_fallback(host_id);
                     self.media_server.invalidate_host_media_lanes(host_id);
                     h.board_cas_supported = false;
@@ -1308,7 +1331,7 @@ impl OrbitAppCore {
             h.supports_media_preview = false;
             self.media_server.invalidate_host_media_lanes(host_id);
             reset_host_composer_draft_session_state(h);
-            h.session = None;
+            h.replace_session(None);
             let _ = h.session_gen_tx.send(h.session_gen);
             h.caught_up_agents.clear();
             h.timeline_loading_older.clear();
@@ -2085,7 +2108,8 @@ impl OrbitAppCore {
         target_profile: &SavedHostProfile,
     ) -> Option<HostSessionHandle> {
         let active_mesh = self.active_mesh_id();
-        let mut candidates: Vec<(String, HostSessionHandle)> = Vec::new();
+        let mut direct_candidates: Vec<(String, HostSessionHandle)> = Vec::new();
+        let mut relay_candidates: Vec<(String, HostSessionHandle)> = Vec::new();
         {
             let Ok(guard) = self.hosts.read() else {
                 return None;
@@ -2094,23 +2118,30 @@ impl OrbitAppCore {
                 .get(target_host_id)
                 .map(|h| h.bridge_host_ids.clone())
                 .unwrap_or_default();
-            for bridge_id in preferred_ids {
+            let mut seen = HashSet::new();
+            let mut push_bridge = |bridge_id: String, bridge: &HostMemoryState| {
                 if bridge_id != target_host_id
-                    && let Some(bridge) = guard.get(&bridge_id)
+                    && seen.insert(bridge_id.clone())
                     && let Some(ref session) = bridge.session
                 {
-                    candidates.push((bridge_id, session.clone()));
+                    if bridge.profile.state == HostConnectionState::OnlineDirect {
+                        direct_candidates.push((bridge_id, session.clone()));
+                    } else {
+                        relay_candidates.push((bridge_id, session.clone()));
+                    }
+                }
+            };
+            for bridge_id in preferred_ids {
+                if let Some(bridge) = guard.get(&bridge_id) {
+                    push_bridge(bridge_id, bridge);
                 }
             }
             for (hid, h) in guard.iter() {
-                if hid != target_host_id
-                    && !candidates.iter().any(|(existing, _)| existing == hid)
-                    && let Some(ref session) = h.session
-                {
-                    candidates.push((hid.clone(), session.clone()));
-                }
+                push_bridge(hid.clone(), h);
             }
         }
+        let mut candidates = direct_candidates;
+        candidates.extend(relay_candidates);
 
         for (bridge_host_id, bridge_session) in candidates {
             match connect_via_peer_bridge_with_mesh(
@@ -2353,6 +2384,11 @@ impl OrbitAppCore {
             return;
         }
         let bearer_changed = prev_cellular != is_cellular;
+        if (!is_cellular || bearer_changed)
+            && let Ok(mut routes) = self.last_route_was_relay.write()
+        {
+            routes.clear();
+        }
 
         let mut reconnect_ids: Vec<(String, bool)> = Vec::new();
         let mut connected: Vec<ConnectedNetRefresh> = Vec::new();

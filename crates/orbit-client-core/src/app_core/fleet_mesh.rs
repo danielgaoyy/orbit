@@ -1046,6 +1046,9 @@ impl OrbitAppCore {
         let _reset = ResetAtomicBoolGuard(&self.fleet_relay_fabric_in_flight);
 
         let mut net = load_fleet_network_from_store(&self.store).unwrap_or_default();
+        if net.is_primary_relay_explicitly_cleared() {
+            return;
+        }
         let primary_missing_or_legacy = net
             .primary_relay_url
             .as_deref()
@@ -1093,12 +1096,14 @@ impl OrbitAppCore {
                 && (!had_legacy_primary || non_legacy)
             {
                 net.primary_relay_url = Some(url.clone());
+                net.primary_relay_cleared_at_ms = 0;
                 if let Some(hid) = host_id {
                     net.primary_relay_host_id = Some(hid);
                 }
                 net.relay_urls.retain(|u| u != &url);
                 net.relay_urls.insert(0, url);
-                net.relay_urls.truncate(8);
+                net.relay_urls
+                    .truncate(crate::cloud_sync::MAX_SYNCED_RELAY_URLS);
                 net.updated_at_ms = now_unix_ms();
                 let _ = save_fleet_network_to_store(&self.store, &net);
                 self.schedule_cloud_auto_sync(false);
@@ -1159,10 +1164,12 @@ impl OrbitAppCore {
                 .unwrap_or_else(|e| Err(e.to_string()))
                 {
                     net.primary_relay_url = Some(relay_uri.clone());
+                    net.primary_relay_cleared_at_ms = 0;
                     net.primary_relay_host_id = Some(host_id);
-                    if !net.relay_urls.contains(&relay_uri) {
-                        net.relay_urls.push(relay_uri);
-                    }
+                    net.relay_urls.retain(|u| u != &relay_uri);
+                    net.relay_urls.insert(0, relay_uri);
+                    net.relay_urls
+                        .truncate(crate::cloud_sync::MAX_SYNCED_RELAY_URLS);
                     net.updated_at_ms = now_unix_ms();
                     let _ = save_fleet_network_to_store(&self.store, &net);
                 }
@@ -2250,11 +2257,12 @@ impl OrbitAppCore {
             && let Some(normalized) = normalize_relay_input(Some(relay_url))
         {
             let mut net = load_fleet_network_from_store(&self.store).unwrap_or_default();
-            if net.primary_relay_url.is_none() {
+            if net.primary_relay_url.is_none() && !net.is_primary_relay_explicitly_cleared() {
                 net.primary_relay_url = Some(normalized.clone());
-                if !net.relay_urls.contains(&normalized) {
-                    net.relay_urls.push(normalized);
-                }
+                net.relay_urls.retain(|u| u != &normalized);
+                net.relay_urls.insert(0, normalized);
+                net.relay_urls
+                    .truncate(crate::cloud_sync::MAX_SYNCED_RELAY_URLS);
                 // Use bootstrap timestamp `1` so remote vault's authoritative `fleet_network`
                 // wins without causing a spurious re-push on QR import.
                 net.updated_at_ms = net.updated_at_ms.max(1);
@@ -2707,9 +2715,17 @@ impl OrbitAppCore {
                 let _ = self.store.delete_client_host(&hid);
             }
             if let Ok(mut guard) = self.hosts.write() {
-                for (_, mut h) in guard.drain() {
+                for (hid, mut h) in guard.drain() {
+                    if let Some(abort) = h.connect_abort.take() {
+                        abort.abort();
+                    }
+                    h.replace_session(None);
+                    self.media_server.invalidate_host_media_lanes(&hid);
                     fail_pending_host_requests(&mut h, "Signed out of Cloud Sync");
                 }
+            }
+            if let Ok(mut routes) = self.last_route_was_relay.write() {
+                routes.clear();
             }
             if let Ok(mut projs) = self.projects.write() {
                 projs.clear();
@@ -3336,7 +3352,15 @@ impl OrbitAppCore {
             if let Ok(mut guard) = self.hosts.write()
                 && let Some(mut removed) = guard.remove(removed_hid)
             {
+                if let Some(abort) = removed.connect_abort.take() {
+                    abort.abort();
+                }
+                removed.replace_session(None);
+                self.media_server.invalidate_host_media_lanes(removed_hid);
                 fail_pending_host_requests(&mut removed, "Host removed via Cloud Sync");
+            }
+            if let Ok(mut routes) = self.last_route_was_relay.write() {
+                routes.remove(removed_hid);
             }
             if let Ok(mut projs) = self.projects.write() {
                 projs.retain(|_, p| p.host_id != *removed_hid);

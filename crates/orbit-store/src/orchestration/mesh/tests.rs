@@ -499,3 +499,460 @@ fn migrate_mesh_scope_and_token_scope_matching_preserve_unrelated_meshes() {
             .expect("expanded scope must match")
     );
 }
+
+#[test]
+fn migrate_mesh_scope_retires_old_connected_hosts_tombstones_and_tokens() {
+    let store = OrbitStore::open_in_memory().expect("open store");
+    let now = Utc::now();
+
+    store
+        .upsert_connected_host(&connected_host("reg_old", "fleet_old", "host_peer", "Peer"))
+        .expect("old connected host");
+    store
+        .upsert_connected_host(&connected_host("reg_new", "fleet_new", "host_peer", "Peer"))
+        .expect("new connected host");
+    store
+        .upsert_connected_host(&connected_host(
+            "reg_bob",
+            "mesh_bob",
+            "host_bob_mac",
+            "Bob Mac",
+        ))
+        .expect("bob connected host");
+    store
+        .upsert_mesh_tombstone("fleet_old", "host_removed", 1234)
+        .expect("old tombstone");
+    store
+        .upsert_mesh_tombstone("mesh_bob", "host_bob_removed", 1234)
+        .expect("bob tombstone");
+
+    let tok_old = StoredMeshToken {
+        token_id: "mt_old".into(),
+        mesh_id: "fleet_old".into(),
+        peer_host_id: "host_peer".into(),
+        label: "Peer".into(),
+        secret: "sec_old_tok_1234567890".into(),
+        allowed_host_ids: vec!["host_peer".into()],
+        created_at: now,
+        expires_at: None,
+        revoked_at: None,
+        last_used_at: None,
+    };
+    let tok_bob = StoredMeshToken {
+        token_id: "mt_bob".into(),
+        mesh_id: "mesh_bob".into(),
+        peer_host_id: "host_bob_mac".into(),
+        label: "Bob Mac".into(),
+        secret: "sec_bob_tok_1234567890".into(),
+        allowed_host_ids: vec!["host_bob_mac".into()],
+        created_at: now,
+        expires_at: None,
+        revoked_at: None,
+        last_used_at: None,
+    };
+    store.upsert_mesh_token(&tok_old).expect("tok_old");
+    store.upsert_mesh_token(&tok_bob).expect("tok_bob");
+
+    let outcome = store
+        .migrate_mesh_scope_with_cleanup("fleet_old", "fleet_new", now)
+        .expect("migrate_mesh_scope_with_cleanup");
+    assert_eq!(outcome.retired_registrations.len(), 1);
+    assert_eq!(outcome.retired_registrations[0].0, "fleet_old");
+    assert_eq!(outcome.retired_registrations[0].1, "reg_old");
+    assert_eq!(outcome.revoked_token_count, 1);
+
+    assert!(
+        store
+            .list_connected_hosts_for_mesh("fleet_old")
+            .expect("list old")
+            .is_empty(),
+        "migrated source mesh MUST NOT retain zombie connected_hosts"
+    );
+    assert!(
+        store
+            .list_mesh_tombstones("fleet_old")
+            .expect("old tombstones")
+            .is_empty()
+    );
+    assert!(
+        !store
+            .is_mesh_token_active("mt_old", &tok_old.secret, now)
+            .expect("old token revoked")
+    );
+
+    // Target mesh and unrelated Bob tenant remain completely intact
+    assert_eq!(
+        store
+            .list_connected_hosts_for_mesh("fleet_new")
+            .expect("list new")
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_connected_hosts_for_mesh("mesh_bob")
+            .expect("list bob")
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .is_mesh_token_active("mt_bob", &tok_bob.secret, now)
+            .expect("bob token intact")
+    );
+    assert_eq!(
+        store
+            .get_mesh_tombstone("mesh_bob", "host_bob_removed")
+            .expect("bob tombstone intact"),
+        Some(1234)
+    );
+}
+
+#[test]
+fn cleanup_duplicate_and_zombie_fleets_handles_upgrade_without_breaking_multitenant() {
+    let store = OrbitStore::open_in_memory().expect("open store");
+    let now = Utc::now();
+    let older_ts = now - chrono::Duration::hours(2);
+
+    let ws = orbit_protocol::WorkspaceSummary {
+        workspace_id: "ws_up".into(),
+        cwd: "/tmp/up".into(),
+        title: "up".into(),
+        project_root: Some("/tmp/up".into()),
+        git_branch: Some("main".into()),
+        is_worktree: false,
+        source_cwd: None,
+        base_ref: None,
+        parent_workspace_id: None,
+        archived_at: None,
+        background: false,
+        setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+        mission_goal: None,
+        board_revision: 0,
+        title_locked: false,
+        auto_clustered: false,
+        is_curated: false,
+        updated_at: older_ts,
+    };
+    store.upsert_workspace(&ws).expect("upsert ws");
+
+    let mk_row = |reg: &str, mesh: &str, hid: &str, pk: &str, ts_ms: i64, tok: Option<&str>| {
+        let mut r = connected_host(reg, mesh, hid, hid);
+        r.daemon_pubkey_b64 = pk.into();
+        r.updated_at_ms = ts_ms;
+        r.token_id = tok.map(ToOwned::to_owned);
+        r
+    };
+
+    let fleet_real = "fleet_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let fleet_zombie_empty = "fleet_11111111111111111111111111111111";
+    let fleet_zombie_idle = "fleet_22222222222222222222222222222222";
+    let fleet_bob = "fleet_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let fleet_carol_live = "fleet_cccccccccccccccccccccccccccccccc";
+
+    // Self-registration row (should be removed)
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_self",
+            fleet_real,
+            "host_self",
+            "pk_self",
+            5000,
+            None,
+        ))
+        .expect("self");
+
+    // Duplicate same-mesh rows for host_b inside fleet_real (keep freshest reg_real_b_new)
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_real_b_old",
+            fleet_real,
+            "host_b",
+            "pk_b",
+            4000,
+            None,
+        ))
+        .expect("dup old");
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_real_b_new",
+            fleet_real,
+            "host_b",
+            "pk_b",
+            9_000_000_000_000,
+            Some("mt_real_b"),
+        ))
+        .expect("dup new");
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_real_c",
+            fleet_real,
+            "host_c",
+            "pk_c",
+            9_000_000_000_000,
+            Some("mt_real_c"),
+        ))
+        .expect("real c");
+
+    // Legacy "default" has BOTH a duplicate shadow (host_b) AND a distinct legacy peer (host_legacy)
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_def_shadow",
+            DEFAULT_MESH_ID,
+            "host_b",
+            "pk_b",
+            1000,
+            None,
+        ))
+        .expect("def shadow");
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_def_distinct",
+            DEFAULT_MESH_ID,
+            "host_legacy",
+            "pk_legacy",
+            1000,
+            None,
+        ))
+        .expect("def distinct");
+
+    // Zombie empty shell shadowing {host_b, host_c}
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_z1_b",
+            fleet_zombie_empty,
+            "host_b",
+            "pk_b",
+            2000,
+            Some("mt_z1_b"),
+        ))
+        .expect("z1 b");
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_z1_c",
+            fleet_zombie_empty,
+            "host_c",
+            "pk_c",
+            2000,
+            Some("mt_z1_c"),
+        ))
+        .expect("z1 c");
+
+    // Zombie pre-PR#316 fleet shadowing {host_b} with an old idle conversation & active mesh token
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_z2_b",
+            fleet_zombie_idle,
+            "host_b",
+            "pk_b",
+            3000,
+            Some("mt_z2_b"),
+        ))
+        .expect("z2 b");
+    let tok_z2 = StoredMeshToken {
+        token_id: "mt_z2_tok".into(),
+        mesh_id: fleet_zombie_idle.into(),
+        peer_host_id: "host_b".into(),
+        label: "B".into(),
+        secret: "sec_z2_1234567890".into(),
+        allowed_host_ids: vec!["host_b".into()],
+        created_at: older_ts,
+        expires_at: None,
+        revoked_at: None,
+        last_used_at: None,
+    };
+    store.upsert_mesh_token(&tok_z2).expect("tok z2");
+
+    let mk_agent = |id: &str, mesh_id: &str, status: AgentStatus| {
+        let mut labels = HashMap::new();
+        labels.insert(orbit_protocol::LABEL_MESH_ID.to_string(), mesh_id.into());
+        orbit_protocol::AgentSummary {
+            agent_id: id.into(),
+            workspace_id: "ws_up".into(),
+            cwd: "/tmp/up".into(),
+            title: id.into(),
+            provider: orbit_protocol::ProviderKind::ClaudeCode,
+            acp_agent_id: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::FullAccess,
+            status,
+            attention: orbit_protocol::AttentionState::None,
+            parent_agent_id: None,
+            parent_host_id: None,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_phase: None,
+            foreground_started_at_ms: None,
+            last_activity_at: Some(older_ts),
+            last_human_prompt_at: Some(older_ts),
+            created_at: older_ts,
+            updated_at: older_ts,
+        }
+    };
+    store
+        .upsert_agent(
+            &mk_agent("ag_z2_idle", fleet_zombie_idle, AgentStatus::Idle),
+            None,
+        )
+        .expect("ag z2");
+
+    // Legitimate Tenant Bob: shares host_b BUT also has distinct host_bob_mac -> MUST survive
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_bob_b",
+            fleet_bob,
+            "host_b",
+            "pk_b",
+            2500,
+            Some("mt_bob_b"),
+        ))
+        .expect("bob b");
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_bob_mac",
+            fleet_bob,
+            "host_bob_mac",
+            "pk_bob_mac",
+            2500,
+            Some("mt_bob_mac"),
+        ))
+        .expect("bob mac");
+
+    // Legitimate Tenant Carol: subset {host_b} BUT has an actively connected Master session -> MUST survive
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_carol_b",
+            fleet_carol_live,
+            "host_b",
+            "pk_b",
+            2500,
+            Some("mt_carol_b"),
+        ))
+        .expect("carol b");
+
+    let active_sessions = HashSet::from([fleet_carol_live.to_string()]);
+    let report = store
+        .cleanup_duplicate_and_zombie_fleets(
+            "host_self",
+            None,
+            &HashSet::new(),
+            &active_sessions,
+            now,
+        )
+        .expect("cleanup startup");
+
+    assert!(report.has_changes());
+    assert_eq!(report.retired_meshes.len(), 2);
+    assert_eq!(report.revoked_token_count, 1);
+
+    // Self-row and duplicate inside fleet_real removed; fleet_real keeps exactly {host_b(new), host_c}
+    let real_rows = store
+        .list_connected_hosts_for_mesh(fleet_real)
+        .expect("real rows");
+    assert_eq!(real_rows.len(), 2);
+    assert!(
+        real_rows
+            .iter()
+            .any(|r| r.registration_id == "reg_real_b_new")
+    );
+    assert!(real_rows.iter().any(|r| r.registration_id == "reg_real_c"));
+
+    // Legacy default dropped host_b shadow, kept distinct host_legacy
+    let def_rows = store
+        .list_connected_hosts_for_mesh(DEFAULT_MESH_ID)
+        .expect("def rows");
+    assert_eq!(def_rows.len(), 1);
+    assert_eq!(def_rows[0].host_id.as_deref(), Some("host_legacy"));
+
+    // Both zombie meshes retired & z2 token revoked & z2 idle agent migrated cleanly to fleet_real
+    assert!(
+        store
+            .list_connected_hosts_for_mesh(fleet_zombie_empty)
+            .expect("z1")
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_connected_hosts_for_mesh(fleet_zombie_idle)
+            .expect("z2")
+            .is_empty()
+    );
+    assert!(
+        !store
+            .is_mesh_token_active("mt_z2_tok", &tok_z2.secret, now)
+            .expect("z2 tok revoked")
+    );
+    let migrated_ag = store
+        .get_agent("ag_z2_idle")
+        .expect("get ag")
+        .expect("ag exists");
+    assert_eq!(
+        migrated_ag.mesh_scope(),
+        MeshScope::new(fleet_real, Vec::<String>::new())
+    );
+
+    // Legitimate multi-tenant meshes Bob and Carol are 100% preserved
+    assert_eq!(
+        store
+            .list_connected_hosts_for_mesh(fleet_bob)
+            .expect("bob")
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .list_connected_hosts_for_mesh(fleet_carol_live)
+            .expect("carol")
+            .len(),
+        1
+    );
+
+    // SyncMeshMembers pass also cleans up a zombie fleet whose peer was previously removed from active fleet
+    let fleet_zombie_removed = "fleet_33333333333333333333333333333333";
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_z3_del",
+            fleet_zombie_removed,
+            "host_deleted_old",
+            "pk_del_old",
+            1500,
+            Some("mt_z3"),
+        ))
+        .expect("z3");
+    let removed_set = HashSet::from(["host_deleted_old".to_string()]);
+    let sync_report = store
+        .cleanup_duplicate_and_zombie_fleets(
+            "host_self",
+            Some(fleet_real),
+            &removed_set,
+            &active_sessions,
+            now,
+        )
+        .expect("cleanup sync");
+    assert_eq!(sync_report.retired_meshes.len(), 1);
+    assert_eq!(sync_report.retired_meshes[0].0, fleet_zombie_removed);
+    assert!(
+        store
+            .list_connected_hosts_for_mesh(fleet_zombie_removed)
+            .expect("z3 gone")
+            .is_empty()
+    );
+}

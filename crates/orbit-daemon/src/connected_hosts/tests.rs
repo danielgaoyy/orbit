@@ -582,3 +582,84 @@ async fn incomplete_add_cannot_undo_a_saved_or_simultaneous_removal() {
         );
     }
 }
+
+#[tokio::test]
+async fn start_all_cleans_up_pre_upgrade_zombie_fleets_and_default_shadows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(OrbitStore::open(dir.path().join("orbit.sqlite")).expect("open"));
+    let now = Utc::now();
+
+    let fleet_zombie = "fleet_11111111111111111111111111111111";
+    let fleet_active = "fleet_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let fleet_bob = "fleet_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let insert = |reg: &str, mesh: &str, hid: &str, pk: &str, ts_ms: i64| {
+        store
+            .upsert_connected_host(&StoredConnectedHost {
+                registration_id: reg.into(),
+                mesh_id: mesh.into(),
+                host_id: Some(hid.into()),
+                label: hid.into(),
+                daemon_pubkey_b64: pk.into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: "sec_test_1234567890".into(),
+                token_id: None,
+                ssh_alias: None,
+                remote_daemon_port: Some(6868),
+                cached_hostname: Some(hid.into()),
+                cached_providers: vec![],
+                updated_at_ms: ts_ms,
+                enabled: true,
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("insert");
+    };
+
+    // Pre-upgrade DB with default shadow, zombie fleet, active fleet, and distinct tenant Bob.
+    insert("reg_def_shadow", DEFAULT_MESH_ID, "peer_a", "pk_a", 100);
+    insert("reg_zombie_a", fleet_zombie, "peer_a", "pk_a", 200);
+    insert("reg_active_a", fleet_active, "peer_a", "pk_a", 500);
+    insert("reg_active_b", fleet_active, "peer_b", "pk_b", 500);
+    insert("reg_bob_mac", fleet_bob, "peer_bob", "pk_bob", 300);
+
+    let manager = ConnectedHostsManager::new("host_self".into(), Arc::clone(&store));
+    manager.start_all().await;
+
+    assert!(
+        store
+            .list_connected_hosts_for_mesh(DEFAULT_MESH_ID)
+            .expect("default")
+            .is_empty(),
+        "startup cleanup must drop default shadow rows"
+    );
+    assert!(
+        store
+            .list_connected_hosts_for_mesh(fleet_zombie)
+            .expect("zombie")
+            .is_empty(),
+        "startup cleanup must retire pre-upgrade zombie fleet before spawning link tasks"
+    );
+    assert_eq!(
+        store
+            .list_connected_hosts_for_mesh(fleet_active)
+            .expect("active")
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .list_connected_hosts_for_mesh(fleet_bob)
+            .expect("bob")
+            .len(),
+        1
+    );
+
+    // Only the 3 legitimate registrations (2 active + 1 bob) should have live link tasks!
+    let live_link_count = manager.links.read().await.len();
+    assert_eq!(
+        live_link_count, 3,
+        "only non-zombie registrations may spawn LiveHostLink tasks"
+    );
+}

@@ -5,7 +5,7 @@
 //! supports correlated single-hop `WireMessage` RPC forwarding, and broadcasts remote
 //! `AgentUpdated` / `TimelineLive` events for cross-host Finish Subscriptions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -14,9 +14,10 @@ use orbit_protocol::{
     AgentSummary, ConnectedHostStatus, ConnectedHostSummary, HostInfo, MeshMemberSpec, MeshScope,
     TimelineEvent, WireMessage,
 };
-use orbit_store::{DEFAULT_MESH_ID, OrbitStore, StoredConnectedHost};
+use orbit_store::{DEFAULT_MESH_ID, OrbitStore, StoredConnectedHost, ZombieFleetCleanupReport};
 use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio::task::AbortHandle;
+use tracing::info;
 use uuid::Uuid;
 
 mod link;
@@ -30,9 +31,9 @@ mod upgrade;
 
 use rpc::PendingRpcs;
 pub(crate) use transport::connect_peer_e2ee_ws;
-use transport::connect_to_peer_daemon;
 #[cfg(test)]
 use transport::prepare_direct_peer_endpoints;
+use transport::{connect_to_peer_daemon, is_peer_auth_rejection};
 pub use upgrade::{
     RemotePeerUpgradeOutcome, RemotePeerUpgradeReport, upgrade_all_saved_connected_hosts,
     upgrade_all_saved_connected_hosts_for_mesh,
@@ -147,13 +148,54 @@ impl ConnectedHostsManager {
         })
     }
 
-    /// Bootstrap all saved connected hosts from SQLite on daemon startup.
+    /// Bootstrap all saved connected hosts from SQLite on daemon startup after running
+    /// automatic duplicate/zombie Fleet cleanup so obsolete meshes from previous versions
+    /// never spawn redundant outbound Relay links.
     pub async fn start_all(self: &Arc<Self>) {
+        if let Ok(report) = self.store.cleanup_duplicate_and_zombie_fleets(
+            &self.self_host_id,
+            None,
+            &HashSet::new(),
+            &HashSet::new(),
+            Utc::now(),
+        ) && report.has_changes()
+        {
+            info!(
+                removed_registrations = report.removed_registrations.len(),
+                retired_meshes = report.retired_meshes.len(),
+                migrated_agents = report.migrated_agents.len(),
+                migrated_schedules = report.migrated_schedules.len(),
+                revoked_tokens = report.revoked_token_count,
+                "Cleaned up duplicate/zombie Fleet meshes on daemon startup"
+            );
+        }
         let Ok(saved) = self.store.list_connected_hosts() else {
             return;
         };
         for host in saved {
             self.restart_link_task(host).await;
+        }
+    }
+
+    /// Immediately abort and remove in-memory `LiveHostLink` tasks for retired or duplicate
+    /// registrations and emit `RemoteHostEvent::HostRemoved` so observers drop stale state.
+    pub async fn stop_retired_registrations(&self, removed: &[(String, String, Option<String>)]) {
+        if removed.is_empty() {
+            return;
+        }
+        {
+            let mut links = self.links.write().await;
+            for (_, registration_id, _) in removed {
+                links.remove(registration_id);
+            }
+        }
+        for (mesh_id, _, host_id) in removed {
+            if let Some(hid) = host_id {
+                let _ = self.remote_events_tx.send(RemoteHostEvent::HostRemoved {
+                    mesh_id: mesh_id.clone(),
+                    host_id: hid.clone(),
+                });
+            }
         }
     }
 
@@ -354,6 +396,33 @@ impl ConnectedHostsManager {
         self.store.upsert_connected_host(&record)?;
         self.restart_link_task(record.clone()).await;
 
+        // When adding a peer into a scoped Fleet mesh, prune any legacy `"default"` shadow row
+        // pointing to the exact same remote peer so it does not keep a duplicate Relay link alive.
+        if effective_mesh_id != DEFAULT_MESH_ID
+            && let Ok(default_rows) = self.store.list_connected_hosts_for_mesh(DEFAULT_MESH_ID)
+        {
+            let mut shadow_removed = Vec::new();
+            for def in default_rows {
+                let same_host = record
+                    .host_id
+                    .as_deref()
+                    .is_some_and(|hid| def.host_id.as_deref() == Some(hid));
+                let same_pk = !record.daemon_pubkey_b64.trim().is_empty()
+                    && def.daemon_pubkey_b64.trim() == record.daemon_pubkey_b64.trim();
+                if (same_host || same_pk)
+                    && self
+                        .store
+                        .delete_connected_host(&def.registration_id)
+                        .is_ok()
+                {
+                    shadow_removed.push((def.mesh_id, def.registration_id, def.host_id));
+                }
+            }
+            if !shadow_removed.is_empty() {
+                self.stop_retired_registrations(&shadow_removed).await;
+            }
+        }
+
         let links = self.links.read().await;
         let summary = build_summary(&record, links.get(&record.registration_id));
         let _ = self
@@ -457,8 +526,33 @@ impl ConnectedHostsManager {
         members: Vec<MeshMemberSpec>,
         removed_hosts: HashMap<String, i64>,
     ) -> anyhow::Result<(Vec<ConnectedHostSummary>, Vec<String>)> {
+        let (summaries, removed_reg_ids, _cleanup) = self
+            .sync_mesh_members_with_cleanup(mesh_id, members, removed_hosts, &HashSet::new())
+            .await?;
+        Ok((summaries, removed_reg_ids))
+    }
+
+    /// Full declarative mesh reconciliation that also cleans up duplicate rows, legacy `"default"`
+    /// shadows, and strictly older superseded zombie Fleet meshes while protecting any mesh that
+    /// currently has an active Master client session in `active_session_meshes`.
+    pub async fn sync_mesh_members_with_cleanup(
+        self: &Arc<Self>,
+        mesh_id: &str,
+        members: Vec<MeshMemberSpec>,
+        removed_hosts: HashMap<String, i64>,
+        active_session_meshes: &HashSet<String>,
+    ) -> anyhow::Result<(
+        Vec<ConnectedHostSummary>,
+        Vec<String>,
+        ZombieFleetCleanupReport,
+    )> {
         let effective_mesh_id = normalize_mesh_id_or_default(Some(mesh_id));
         let now = Utc::now();
+        let removed_host_id_set: HashSet<String> = removed_hosts
+            .keys()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty() && h != &self.self_host_id)
+            .collect();
 
         // Deduplicate incoming members by trimmed host_id keeping newest updated_at_ms
         let mut incoming_by_host: BTreeMap<String, MeshMemberSpec> = BTreeMap::new();
@@ -677,8 +771,31 @@ impl ConnectedHostsManager {
                 .send((effective_mesh_id.clone(), summary));
         }
 
+        let cleanup_report = self.store.cleanup_duplicate_and_zombie_fleets(
+            &self.self_host_id,
+            Some(&effective_mesh_id),
+            &removed_host_id_set,
+            active_session_meshes,
+            now,
+        )?;
+        if !cleanup_report.removed_registrations.is_empty() {
+            self.stop_retired_registrations(&cleanup_report.removed_registrations)
+                .await;
+        }
+        if cleanup_report.has_changes() {
+            info!(
+                active_mesh = %effective_mesh_id,
+                removed_registrations = cleanup_report.removed_registrations.len(),
+                retired_meshes = cleanup_report.retired_meshes.len(),
+                migrated_agents = cleanup_report.migrated_agents.len(),
+                migrated_schedules = cleanup_report.migrated_schedules.len(),
+                revoked_tokens = cleanup_report.revoked_token_count,
+                "Cleaned up duplicate/zombie Fleet meshes during SyncMeshMembers"
+            );
+        }
+
         let summaries = self.list_summaries_for_mesh(&effective_mesh_id).await;
-        Ok((summaries, removed_reg_ids))
+        Ok((summaries, removed_reg_ids, cleanup_report))
     }
 
     pub async fn is_host_registered(&self, host_id: &str) -> bool {

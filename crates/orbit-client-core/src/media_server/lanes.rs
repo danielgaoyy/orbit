@@ -236,7 +236,9 @@ impl MediaLanePool {
                 lane.dialing = false;
                 if lane.session_gen == target.session_gen {
                     if let Some(handle) = connected.take() {
-                        lane.session = Some(handle);
+                        if let Some(prev) = lane.session.replace(handle) {
+                            prev.close_gracefully();
+                        }
                         lane.last_used = Some(Instant::now());
                         lane.last_failed_at = None;
                         installed = true;

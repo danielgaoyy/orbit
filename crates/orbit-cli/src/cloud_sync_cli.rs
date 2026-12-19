@@ -241,17 +241,20 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
             && let Ok(store) = OrbitStore::open(home_dir.join("desktop-client.sqlite"))
         {
             let mut net = load_fleet_network_from_store(&store).unwrap_or_default();
-            if net.primary_relay_url.is_none()
-                || (net
-                    .primary_relay_url
-                    .as_deref()
-                    .is_some_and(is_legacy_ssh_relay_without_ft)
-                    && !is_legacy_ssh_relay_without_ft(&normalized))
+            if !net.is_primary_relay_explicitly_cleared()
+                && (net.primary_relay_url.is_none()
+                    || (net
+                        .primary_relay_url
+                        .as_deref()
+                        .is_some_and(is_legacy_ssh_relay_without_ft)
+                        && !is_legacy_ssh_relay_without_ft(&normalized)))
             {
                 net.primary_relay_url = Some(normalized.clone());
+                net.primary_relay_cleared_at_ms = 0;
                 net.relay_urls.retain(|u| u != &normalized);
                 net.relay_urls.insert(0, normalized);
-                net.relay_urls.truncate(8);
+                net.relay_urls
+                    .truncate(orbit_client_core::cloud_sync::MAX_SYNCED_RELAY_URLS);
                 net.updated_at_ms = now_unix_ms();
                 let _ = save_fleet_network_to_store(&store, &net);
             }

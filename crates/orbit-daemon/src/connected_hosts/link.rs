@@ -11,7 +11,7 @@ use tracing::{info, warn};
 
 use super::{
     ConnectedHostsManager, LiveHostLink, PendingRpcs, RemoteHostEvent, build_summary,
-    connect_to_peer_daemon, extract_response_request_id,
+    connect_to_peer_daemon, extract_response_request_id, is_peer_auth_rejection,
 };
 
 impl ConnectedHostsManager {
@@ -76,6 +76,7 @@ impl LinkTask {
             )
             .await;
 
+            let mut auth_rejected = false;
             match connect_to_peer_daemon(&row, &self.self_host_id).await {
                 Ok((host_info, tx, rx)) => {
                     // Verify pinned host_id identity to prevent silent MITM / identity swap
@@ -139,6 +140,7 @@ impl LinkTask {
                     .await;
                 }
                 Err(e) => {
+                    auth_rejected = is_peer_auth_rejection(&e);
                     self.set_link_state(
                         &row.registration_id,
                         ConnectedHostStatus::Error,
@@ -150,8 +152,21 @@ impl LinkTask {
                 }
             }
 
+            if auth_rejected {
+                // Auth rejections (revoked/expired scoped mesh token) will not self-heal until a
+                // client issues a fresh token via `SyncMeshMembers` (which immediately replaces
+                // this task). Back off aggressively (15s -> 60s -> 240s -> 900s) so stale links
+                // never burn Relay / VPN bandwidth in a tight retry loop.
+                backoff_secs = if backoff_secs < 15 {
+                    15
+                } else {
+                    backoff_secs.saturating_mul(4).min(900)
+                };
+            }
             tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-            backoff_secs = (backoff_secs * 2).min(15);
+            if !auth_rejected {
+                backoff_secs = backoff_secs.saturating_mul(2).min(60);
+            }
         }
     }
 

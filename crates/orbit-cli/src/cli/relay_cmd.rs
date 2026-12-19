@@ -504,6 +504,7 @@ pub async fn cmd_relay(home_dir: PathBuf, json_mode: bool, args: RelayArgs) -> a
             }
         }
         Some(RelayAction::Down) => {
+            stop_cloudflare_tunnel_service(&home_dir)?;
             stop_service(ServiceRole::Relay, &home_dir)?;
             print_out(
                 json_mode,
@@ -796,6 +797,32 @@ fn start_cloudflare_tunnel_service(
         return Err(e);
     }
     Ok("background process")
+}
+
+fn stop_cloudflare_tunnel_service(home_dir: &Path) -> anyhow::Result<()> {
+    if is_default_orbit_home(home_dir)
+        && cfg!(target_os = "linux")
+        && std::process::Command::new("systemctl")
+            .args(["--user", "status"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+    {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "stop", "orbit-relay-tunnel.service"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "disable", "orbit-relay-tunnel.service"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let pid_path = home_dir.join("cloudflared-tunnel.pid");
+    stop_pid_file_process(&pid_path)?;
+    Ok(())
 }
 
 async fn wait_for_trycloudflare_host(log_path: &Path) -> anyhow::Result<String> {

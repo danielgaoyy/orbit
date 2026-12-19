@@ -199,7 +199,7 @@ pub(crate) async fn connect_peer_e2ee_ws(
     Err(last_err)
 }
 
-fn is_peer_auth_rejection(err: &anyhow::Error) -> bool {
+pub(super) fn is_peer_auth_rejection(err: &anyhow::Error) -> bool {
     let lower = err.to_string().to_ascii_lowercase();
     lower.contains("unauthorized")
         || lower.contains("authentication rejected")

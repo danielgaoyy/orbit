@@ -1016,6 +1016,13 @@ pub(super) fn recompute_mesh_labels(hosts: &mut HashMap<String, HostMemoryState>
 }
 
 impl HostMemoryState {
+    pub(super) fn replace_session(&mut self, next: Option<HostSessionHandle>) {
+        if let Some(prev) = self.session.take() {
+            prev.close_gracefully();
+        }
+        self.session = next;
+    }
+
     pub(super) fn commit_workspace_scripts_snapshot(
         &mut self,
         workspace_id: String,

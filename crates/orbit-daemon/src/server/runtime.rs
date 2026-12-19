@@ -343,6 +343,7 @@ pub struct DaemonRuntime {
     pub pairing_secret_rotated_tx: broadcast::Sender<()>,
     pub(crate) mesh_token_revoked_tx: broadcast::Sender<MeshTokenRevocationEvent>,
     pub(crate) mesh_token_revocation_gen: std::sync::atomic::AtomicU64,
+    pub(crate) active_session_meshes: std::sync::RwLock<HashMap<String, usize>>,
     pub mcp_token: String,
     pub side_mcp_tokens: crate::mcp::SideMcpTokenRegistry,
     pub listen_port: Arc<RwLock<u16>>,
@@ -920,6 +921,7 @@ impl DaemonRuntime {
             pairing_secret_rotated_tx,
             mesh_token_revoked_tx,
             mesh_token_revocation_gen: std::sync::atomic::AtomicU64::new(0),
+            active_session_meshes: std::sync::RwLock::new(HashMap::new()),
             mcp_token,
             side_mcp_tokens,
             listen_port,
@@ -961,6 +963,39 @@ impl DaemonRuntime {
             upgrade_lock: AsyncMutex::new(()),
             graceful_shutdown: crate::server::GracefulShutdownTrigger::default(),
         }))
+    }
+
+    pub fn register_active_session_mesh(&self, mesh_id: &str) {
+        let clean = mesh_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.active_session_meshes.write() {
+            *guard.entry(clean.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    pub fn unregister_active_session_mesh(&self, mesh_id: &str) {
+        let clean = mesh_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.active_session_meshes.write()
+            && let Some(count) = guard.get_mut(clean)
+        {
+            if *count <= 1 {
+                guard.remove(clean);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub fn snapshot_active_session_meshes(&self) -> std::collections::HashSet<String> {
+        self.active_session_meshes
+            .read()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Record the active bound TCP socket address and activate all background orchestration loops.

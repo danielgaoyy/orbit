@@ -367,6 +367,7 @@ final class OrbitMacTests: XCTestCase {
         registry.closeSurface(hostId: "h1", terminalId: "t1")
     }
 
+    @MainActor
     func testAll16SettingsDestinationsAcrossFourGroupsAndSearchFilter() {
         XCTAssertEqual(OrbitMacSettingsSection.allCases.count, 16)
         XCTAssertEqual(OrbitMacSettingsGroup.allCases.count, 4)
@@ -374,6 +375,32 @@ final class OrbitMacTests: XCTestCase {
             let count = OrbitMacSettingsSection.allCases.filter { $0.group == group }.count
             XCTAssertEqual(count, 4, "Each canonical Settings group should hold 4 destinations")
         }
+        // Every Settings sidebar destination uses a unique, simple, valid macOS SF Symbol.
+        let symbols = OrbitMacSettingsSection.allCases.map(\.systemImage)
+        XCTAssertEqual(Set(symbols).count, 16, "Each Settings sidebar item must have a distinct SF Symbol")
+        for section in OrbitMacSettingsSection.allCases {
+            XCTAssertNotNil(
+                NSImage(systemSymbolName: section.systemImage, accessibilityDescription: nil),
+                "Expected valid macOS SF Symbol '\(section.systemImage)' for Settings section '\(section.rawValue)'"
+            )
+        }
+        XCTAssertEqual(OrbitMacSettingsSection.general.systemImage, "gearshape")
+        XCTAssertEqual(OrbitMacSettingsSection.appearance.systemImage, "paintbrush")
+        XCTAssertEqual(OrbitMacSettingsSection.voice.systemImage, "mic")
+        XCTAssertEqual(OrbitMacSettingsSection.quotas.systemImage, "chart.bar")
+        XCTAssertEqual(OrbitMacSettingsSection.routing.systemImage, "signpost.right")
+        XCTAssertEqual(OrbitMacSettingsSection.sandbox.systemImage, "shield")
+        XCTAssertEqual(OrbitMacSettingsSection.security.systemImage, "lock")
+        XCTAssertEqual(OrbitMacSettingsSection.plugins.systemImage, "puzzlepiece")
+        XCTAssertEqual(OrbitMacSettingsSection.skills.systemImage, "book.closed")
+        XCTAssertEqual(OrbitMacSettingsSection.automations.systemImage, "clock")
+        XCTAssertEqual(OrbitMacSettingsSection.migration.systemImage, "square.and.arrow.down")
+
+        // Settings sidebar rail aligns with Tauri Desktop's 240pt sidebar width.
+        XCTAssertEqual(OrbitMacSettingsWindowController.sidebarMinWidth, 240)
+        XCTAssertEqual(OrbitMacSettingsWindowController.sidebarIdealWidth, 240)
+        XCTAssertGreaterThanOrEqual(OrbitMacSettingsWindowController.sidebarMaxWidth, 240)
+
         let quotaMatches = OrbitMacSettingsSection.matching(query: "credits")
         XCTAssertEqual(quotaMatches, [.quotas])
         let hotkeyMatches = OrbitMacSettingsSection.matching(query: "hotkey")
@@ -2069,32 +2096,37 @@ final class OrbitMacTests: XCTestCase {
 
     @MainActor
     func testSettingsPresentsAsInWindowSheetWithAdaptiveSizeAndCleanDismissal() throws {
-        // 1. Adaptive sheet sizing scales cleanly across default, compact, narrow, and ultrawide parent windows.
+        // 1. Adaptive sheet sizing aligns with Tauri Desktop (`min(1180, 92vw) × min(820, 88vh)`)
+        // across default, compact, narrow, standalone, and ultrawide parent windows.
+        let standaloneSheet = OrbitMacSettingsWindowController.resolveSheetSize(forParentSize: nil)
+        XCTAssertEqual(standaloneSheet.width, 1180)
+        XCTAssertEqual(standaloneSheet.height, 820)
+
         let defaultSheet = OrbitMacSettingsWindowController.resolveSheetSize(
             forParentSize: NSSize(width: 1440, height: 880)
         )
-        XCTAssertEqual(defaultSheet.width, 920)
-        XCTAssertEqual(defaultSheet.height, 660)
+        XCTAssertEqual(defaultSheet.width, 1180)
+        XCTAssertEqual(defaultSheet.height, 774)
 
         let compactSheet = OrbitMacSettingsWindowController.resolveSheetSize(
             forParentSize: NSSize(width: 960, height: 600)
         )
-        XCTAssertEqual(compactSheet.width, 768)
-        XCTAssertEqual(compactSheet.height, 492)
+        XCTAssertEqual(compactSheet.width, 883)
+        XCTAssertEqual(compactSheet.height, 528)
         XCTAssertLessThan(compactSheet.width, 960)
         XCTAssertLessThan(compactSheet.height, 600)
 
         let narrowSheet = OrbitMacSettingsWindowController.resolveSheetSize(
             forParentSize: NSSize(width: 700, height: 500)
         )
-        XCTAssertLessThanOrEqual(narrowSheet.width, 700 - 48)
+        XCTAssertLessThanOrEqual(narrowSheet.width, 700 - 40)
         XCTAssertLessThanOrEqual(narrowSheet.height, 500 - 64)
 
         let ultrawideSheet = OrbitMacSettingsWindowController.resolveSheetSize(
             forParentSize: NSSize(width: 2200, height: 1200)
         )
-        XCTAssertEqual(ultrawideSheet.width, 920)
-        XCTAssertEqual(ultrawideSheet.height, 660)
+        XCTAssertEqual(ultrawideSheet.width, 1180)
+        XCTAssertEqual(ultrawideSheet.height, 820)
 
         // 2. Real AppKit sheet attachment & Esc / ⌘W dismissal without closing the parent workspace window.
         let suite = "dev.orbit.macos.tests.settingssheet.\(UUID().uuidString)"
@@ -4542,10 +4574,13 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertTrue(OrbitMacSettingsSection.matching(query: "Hermes").contains(.providers))
         XCTAssertTrue(OrbitMacSettingsSection.matching(query: "hotkey").contains(.shortcuts))
 
-        // 4. Settings modal sheet sizing preserves canonical 920x660 on desktop and clamps on compact windows.
+        // 4. Settings modal sheet sizing aligns with Tauri (`min(1180, 92%) × min(820, 88%)`) and clamps on compact windows.
         let generous = OrbitMacSettingsWindowController.resolveSheetSize(forParentSize: NSSize(width: 1440, height: 900))
-        XCTAssertEqual(generous.width, 920)
-        XCTAssertEqual(generous.height, 660)
+        XCTAssertEqual(generous.width, 1180)
+        XCTAssertEqual(generous.height, 792)
+        let fullCap = OrbitMacSettingsWindowController.resolveSheetSize(forParentSize: NSSize(width: 1600, height: 1000))
+        XCTAssertEqual(fullCap.width, 1180)
+        XCTAssertEqual(fullCap.height, 820)
         let compact = OrbitMacSettingsWindowController.resolveSheetSize(forParentSize: NSSize(width: 760, height: 520))
         XCTAssertLessThanOrEqual(compact.width, 760)
         XCTAssertLessThanOrEqual(compact.height, 520)

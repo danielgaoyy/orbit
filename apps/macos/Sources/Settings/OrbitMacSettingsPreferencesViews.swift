@@ -227,7 +227,7 @@ struct OrbitMacSettingsGeneralView: View {
                 Text("简体中文").tag("zh-Hans")
                 Text("日本語").tag("ja")
             }
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.language", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.language", accent: nil)
         }
     }
 
@@ -318,7 +318,7 @@ struct OrbitMacSettingsGeneralView: View {
                 }
                 .controlSize(.small)
             }
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.setupGuide", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.setupGuide", accent: nil)
         }
     }
 
@@ -327,7 +327,7 @@ struct OrbitMacSettingsGeneralView: View {
     private var updatesSection: some View {
         Section(OrbitL10n.tr("Updates (Sparkle 2)")) {
             LabeledContent(OrbitL10n.tr("App Version"), value: appVersionDisplay)
-                .orbitSettingsHighlight(active: highlightedSettingId == "settings.appVersion", accent: palette.accentSky)
+                .orbitSettingsHighlight(active: highlightedSettingId == "settings.appVersion", accent: nil)
             LabeledContent(OrbitL10n.tr("Channel"), value: store.updater.channel.rawValue.uppercased())
             LabeledContent(OrbitL10n.tr("Appcast Feed"), value: store.updater.feedURLString)
 
@@ -379,7 +379,7 @@ struct OrbitMacSettingsGeneralView: View {
                     set: { enabled in store.persistEnterToSend(enabled) }
                 )
             )
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.sendWithEnter", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.sendWithEnter", accent: nil)
 
             Picker(
                 OrbitL10n.tr("While Agent Is Running"),
@@ -391,7 +391,7 @@ struct OrbitMacSettingsGeneralView: View {
                 Text(OrbitL10n.tr("Queue Follow-Up")).tag(OrbitComposerDeliveryMode.queue)
                 Text(OrbitL10n.tr("Steer Active Turn")).tag(OrbitComposerDeliveryMode.steer)
             }
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.activeTurnSendBehavior", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.activeTurnSendBehavior", accent: nil)
 
             Picker(
                 OrbitL10n.tr("Default Permission Mode"),
@@ -410,7 +410,7 @@ struct OrbitMacSettingsGeneralView: View {
                 Text(OrbitL10n.tr("Auto (Guardian)")).tag("auto")
                 Text(OrbitL10n.tr("Full Access")).tag("full_access")
             }
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.defaultPermissionMode", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.defaultPermissionMode", accent: nil)
 
             Toggle(
                 OrbitL10n.tr("Isolate new agent sessions in Git Worktrees"),
@@ -424,7 +424,7 @@ struct OrbitMacSettingsGeneralView: View {
                     }
                 )
             )
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.isolateWorktrees", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.isolateWorktrees", accent: nil)
 
             Picker(
                 OrbitL10n.tr("Worktree Branch Prefix"),
@@ -455,7 +455,7 @@ struct OrbitMacSettingsGeneralView: View {
                 Text("chore/").tag("chore/")
                 Text(OrbitL10n.tr("Custom…")).tag("__custom__")
             }
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.branchPrefix", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.branchPrefix", accent: nil)
 
             if isCustomPrefix {
                 HStack(spacing: 8) {
@@ -500,7 +500,7 @@ struct OrbitMacSettingsGeneralView: View {
                 .controlSize(.small)
                 .help(OrbitL10n.tr("Re-scan installed macOS editors"))
             }
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.externalEditor", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.externalEditor", accent: nil)
         }
     }
 
@@ -599,7 +599,7 @@ struct OrbitMacSettingsGeneralView: View {
                 }
             }
         }
-        .orbitSettingsHighlight(active: highlightedSettingId == "settings.subTabLsp", accent: palette.accentSky)
+        .orbitSettingsHighlight(active: highlightedSettingId == "settings.subTabLsp", accent: nil)
     }
 
     // MARK: Notifications & Quiet Hours
@@ -629,7 +629,7 @@ struct OrbitMacSettingsGeneralView: View {
                 }
                 .controlSize(.small)
             }
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.desktopNotificationPermission", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.desktopNotificationPermission", accent: nil)
 
             Toggle(
                 OrbitL10n.tr("Approval Required"),
@@ -642,7 +642,7 @@ struct OrbitMacSettingsGeneralView: View {
                     }
                 )
             )
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notifyApproval", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notifyApproval", accent: nil)
 
             Toggle(
                 OrbitL10n.tr("Turn Completed"),
@@ -655,7 +655,7 @@ struct OrbitMacSettingsGeneralView: View {
                     }
                 )
             )
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notifyTurnComplete", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notifyTurnComplete", accent: nil)
 
             Toggle(
                 OrbitL10n.tr("Agent Error"),
@@ -668,7 +668,7 @@ struct OrbitMacSettingsGeneralView: View {
                     }
                 )
             )
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notifyAgentError", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notifyAgentError", accent: nil)
 
             Toggle(
                 OrbitL10n.tr("Goal Finished"),
@@ -681,7 +681,7 @@ struct OrbitMacSettingsGeneralView: View {
                     }
                 )
             )
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notifyGoalFinished", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notifyGoalFinished", accent: nil)
 
             Toggle(
                 OrbitL10n.tr("Notification Sound"),
@@ -694,7 +694,7 @@ struct OrbitMacSettingsGeneralView: View {
                     }
                 )
             )
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notificationSoundTitle", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notificationSoundTitle", accent: nil)
 
             HStack(spacing: 8) {
                 Text(OrbitL10n.tr("Preview Chimes"))
@@ -726,7 +726,7 @@ struct OrbitMacSettingsGeneralView: View {
                     }
                 )
             )
-            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notifyQuietHours", accent: palette.accentSky)
+            .orbitSettingsHighlight(active: highlightedSettingId == "settings.notifyQuietHours", accent: nil)
 
             if notifPrefs.quietHours.enabled {
                 HStack(spacing: 14) {
@@ -1196,7 +1196,7 @@ struct OrbitMacSettingsAppearanceView: View {
                     )
                 }
                 .padding(.vertical, 4)
-                .orbitSettingsHighlight(active: highlightedSettingId == "settings.groupTheme", accent: palette.accentSky)
+                .orbitSettingsHighlight(active: highlightedSettingId == "settings.groupTheme", accent: nil)
             }
 
             Section(OrbitL10n.tr("Interface Zoom & Orthogonal Typography")) {
@@ -1238,7 +1238,7 @@ struct OrbitMacSettingsAppearanceView: View {
                         .disabled(preferences.isDefaultZoom)
                     }
                 }
-                .orbitSettingsHighlight(active: highlightedSettingId == "settings.windowZoom", accent: palette.accentSky)
+                .orbitSettingsHighlight(active: highlightedSettingId == "settings.windowZoom", accent: nil)
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -1254,7 +1254,7 @@ struct OrbitMacSettingsAppearanceView: View {
                         step: 1
                     )
                 }
-                .orbitSettingsHighlight(active: highlightedSettingId == "settings.conversationTextSize", accent: palette.accentSky)
+                .orbitSettingsHighlight(active: highlightedSettingId == "settings.conversationTextSize", accent: nil)
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -1270,7 +1270,7 @@ struct OrbitMacSettingsAppearanceView: View {
                         step: 0.5
                     )
                 }
-                .orbitSettingsHighlight(active: highlightedSettingId == "settings.codeTextSize", accent: palette.accentSky)
+                .orbitSettingsHighlight(active: highlightedSettingId == "settings.codeTextSize", accent: nil)
             }
 
             Section(OrbitL10n.tr("Font Families")) {
@@ -1289,7 +1289,7 @@ struct OrbitMacSettingsAppearanceView: View {
                     previewSample: "Orbit Workspace · Command Palette ⌘K",
                     previewFont: preferences.density.uiFont(size: 13, scaled: false)
                 )
-                .orbitSettingsHighlight(active: highlightedSettingId == "settings.uiFont", accent: palette.accentSky)
+                .orbitSettingsHighlight(active: highlightedSettingId == "settings.uiFont", accent: nil)
 
                 fontFamilyPickerRow(
                     title: OrbitL10n.tr("Conversation Content Font"),
@@ -1306,7 +1306,7 @@ struct OrbitMacSettingsAppearanceView: View {
                     previewSample: "Refactored the scheduler to preserve zero-downtime shims.",
                     previewFont: preferences.density.contentFont(size: preferences.readingFontSize, scaled: false)
                 )
-                .orbitSettingsHighlight(active: highlightedSettingId == "settings.contentFont", accent: palette.accentSky)
+                .orbitSettingsHighlight(active: highlightedSettingId == "settings.contentFont", accent: nil)
 
                 fontFamilyPickerRow(
                     title: OrbitL10n.tr("Monospace Code Font"),
@@ -1323,7 +1323,7 @@ struct OrbitMacSettingsAppearanceView: View {
                     previewSample: "let route = OrbitTaskRoutingModel.buildPresetPolicy(policy, preset: .qualityFirst)",
                     previewFont: preferences.density.codeFont(size: preferences.codeFontSize, scaled: false)
                 )
-                .orbitSettingsHighlight(active: highlightedSettingId == "settings.codeFont", accent: palette.accentSky)
+                .orbitSettingsHighlight(active: highlightedSettingId == "settings.codeFont", accent: nil)
 
                 if preferences.fontFamilies != .systemDefault {
                     HStack {
@@ -1342,7 +1342,7 @@ struct OrbitMacSettingsAppearanceView: View {
                     Text(OrbitL10n.tr("Split")).tag(OrbitMacWindowPreferences.DiffLayoutMode.split)
                 }
                 .pickerStyle(.segmented)
-                .orbitSettingsHighlight(active: highlightedSettingId == "settings.diffLayout", accent: palette.accentSky)
+                .orbitSettingsHighlight(active: highlightedSettingId == "settings.diffLayout", accent: nil)
 
                 Picker(
                     OrbitL10n.tr("Step Display Mode"),
@@ -1355,7 +1355,7 @@ struct OrbitMacSettingsAppearanceView: View {
                     Text(OrbitL10n.tr("Expand Active")).tag(OrbitMacWindowPreferences.StepDisplayMode.expandActive)
                     Text(OrbitL10n.tr("Always Expanded")).tag(OrbitMacWindowPreferences.StepDisplayMode.alwaysExpanded)
                 }
-                .orbitSettingsHighlight(active: highlightedSettingId == "settings.stepDisplay", accent: palette.accentSky)
+                .orbitSettingsHighlight(active: highlightedSettingId == "settings.stepDisplay", accent: nil)
             }
         }
         .formStyle(.grouped)
@@ -1385,7 +1385,7 @@ struct OrbitMacSettingsAppearanceView: View {
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(
-                                isSelected ? palette.accentSky : palette.hairline,
+                                isSelected ? palette.primary : Color(nsColor: .separatorColor).opacity(0.65),
                                 lineWidth: isSelected ? 1.5 : 0.5
                             )
                     )
@@ -1394,17 +1394,18 @@ struct OrbitMacSettingsAppearanceView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(title)
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(palette.fgPrimary)
+                            .foregroundStyle(.primary)
                         Text(subtitle)
                             .font(.system(size: 10.5))
-                            .foregroundStyle(palette.fgMuted)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 4)
                     if isSelected {
                         Image(systemName: "checkmark.circle.fill")
+                            .symbolRenderingMode(.monochrome)
                             .font(.system(size: 13))
-                            .foregroundStyle(palette.accentSky)
+                            .foregroundStyle(.primary)
                     }
                 }
             }
@@ -1412,11 +1413,14 @@ struct OrbitMacSettingsAppearanceView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? palette.activeRowFill : palette.recessed.opacity(0.6))
+                    .fill(isSelected ? Color(nsColor: .tertiarySystemFill) : Color(nsColor: .quaternarySystemFill))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(isSelected ? palette.accentSky.opacity(0.55) : palette.hairline, lineWidth: 0.75)
+                    .strokeBorder(
+                        isSelected ? palette.primary.opacity(0.55) : Color(nsColor: .separatorColor).opacity(0.55),
+                        lineWidth: isSelected ? 1 : 0.5
+                    )
             )
         }
         .buttonStyle(.plain)
@@ -1803,7 +1807,7 @@ struct OrbitMacSettingsShortcutsView: View {
                 .help(OrbitL10n.fmt("Reset to default (%@)", def.defaultChord.macDisplayString))
             }
         }
-        .orbitSettingsHighlight(active: highlightedSettingId == def.labelKey, accent: palette.accentSky)
+        .orbitSettingsHighlight(active: highlightedSettingId == def.labelKey, accent: nil)
     }
 
     // MARK: AppKit NSEvent Keybinding Recorder

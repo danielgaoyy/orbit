@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import os
 import SwiftUI
 
@@ -109,12 +110,22 @@ struct OrbitMacSurfaceCard<Content: View>: View {
 }
 
 /// Converts `OrbitPalette` colors cleanly to `NSColor` for AppKit CoreText / CALayer surfaces,
-/// backed by a bounded thread-safe cache so syntax-highlighted tokens hit in O(1) with zero parsing.
+/// backed by a bounded thread-safe `NSCache` so syntax-highlighted tokens hit in O(1) with zero
+/// parsing and zero full-wipe cache cliff under pressure.
+private final class OrbitHexColorCacheBox: @unchecked Sendable {
+    let cache: NSCache<NSString, NSColor> = {
+        let c = NSCache<NSString, NSColor>()
+        c.countLimit = 512
+        return c
+    }()
+}
+
 private enum OrbitHexColorCache {
-    private static let lock = OSAllocatedUnfairLock<[String: NSColor]>(initialState: [:])
+    private static let box = OrbitHexColorCacheBox()
 
     static func baseColor(for hex: String) -> NSColor? {
-        if let cached = lock.withLock({ $0[hex] }) {
+        let key = hex as NSString
+        if let cached = box.cache.object(forKey: key) {
             return cached
         }
         guard let parsed = OrbitTimeLogic.parseHexColor(hex) else {
@@ -126,13 +137,89 @@ private enum OrbitHexColorCache {
             blue: CGFloat(parsed.blue),
             alpha: CGFloat(parsed.alpha)
         )
-        lock.withLock { dict in
-            if dict.count >= 256 {
-                dict.removeAll(keepingCapacity: true)
-            }
-            dict[hex] = color
-        }
+        box.cache.setObject(color, forKey: key)
         return color
+    }
+}
+
+/// Shared AppKit occlusion & app-hide tracker so periodic Stage timers (`OrbitStageRelativeClock`,
+/// `OrbitMacLiveElapsedLabel`, stall polling, failover polling, and `.pulse` animations) pause
+/// automatically whenever the app is hidden, minimized, or completely occluded by another Space.
+@MainActor
+@Observable
+final class OrbitMacAppVisibilityState {
+    static let shared = OrbitMacAppVisibilityState()
+
+    private(set) var isVisible: Bool = true
+
+    @ObservationIgnored private var observerTokens: [NSObjectProtocol] = []
+    @ObservationIgnored private var listeners: [ObjectIdentifier: @MainActor (Bool) -> Void] = [:]
+
+    private init() {
+        installObservers()
+        recompute()
+    }
+
+    func addListener(_ owner: AnyObject, handler: @escaping @MainActor (Bool) -> Void) {
+        listeners[ObjectIdentifier(owner)] = handler
+    }
+
+    func removeListener(_ owner: AnyObject) {
+        listeners.removeValue(forKey: ObjectIdentifier(owner))
+    }
+
+    private func installObservers() {
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSApplication.didHideNotification,
+            NSApplication.didUnhideNotification,
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.willCloseNotification,
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.recompute()
+                }
+            }
+            observerTokens.append(token)
+        }
+    }
+
+    func recompute() {
+        guard let app = NSApp else {
+            update(true)
+            return
+        }
+        if app.isHidden {
+            update(false)
+            return
+        }
+        // Exclude invisible offscreen helper windows (e.g. WebKit snapshotter at alphaValue 0.004).
+        let interactiveWindows = app.windows.filter { window in
+            window.alphaValue > 0.05 && (window.canBecomeKey || window.isMiniaturized)
+        }
+        if interactiveWindows.isEmpty {
+            update(true)
+            return
+        }
+        let anyVisible = interactiveWindows.contains { window in
+            window.isVisible
+                && !window.isMiniaturized
+                && window.occlusionState.contains(.visible)
+        }
+        update(anyVisible)
+    }
+
+    private func update(_ next: Bool) {
+        guard isVisible != next else { return }
+        isVisible = next
+        for handler in listeners.values {
+            handler(next)
+        }
     }
 }
 

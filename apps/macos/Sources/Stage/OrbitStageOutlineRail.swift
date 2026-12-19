@@ -579,6 +579,7 @@ final class OrbitStageOutlineRailModel {
         }
     }
 
+    private(set) var dismissTransientNonce: UInt64 = 0
     @ObservationIgnored var onTransientMonitorNeededChanged: ((Bool) -> Void)?
     @ObservationIgnored var onDismissTransientUI: (() -> Void)?
     @ObservationIgnored var onJumpToUnloadedSeq: ((UInt64) -> Void)?
@@ -643,6 +644,7 @@ final class OrbitStageOutlineRailModel {
         if isPreviewActive {
             isPreviewActive = false
         }
+        dismissTransientNonce &+= 1
         onDismissTransientUI?()
     }
 
@@ -1059,13 +1061,10 @@ struct OrbitStageOutlineRailView: View {
                 }
             }
         }
-        .onAppear {
-            model.onDismissTransientUI = {
-                dismissAllLocalHover()
-            }
+        .onChange(of: model.dismissTransientNonce) { _, _ in
+            dismissAllLocalHover()
         }
         .onDisappear {
-            model.onDismissTransientUI = nil
             dismissAllLocalHover()
             model.isEarlierPopoverOpen = false
         }

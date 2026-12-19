@@ -177,6 +177,24 @@ enum OrbitMacMainMenu {
             )
         )
         editMenu.addItem(
+            makeItem(
+                title: OrbitL10n.tr("Find Next"),
+                action: #selector(OrbitMacAppDelegate.findNextInStageAction(_:)),
+                keyEquivalent: "g",
+                modifiers: [.command],
+                target: delegate
+            )
+        )
+        editMenu.addItem(
+            makeItem(
+                title: OrbitL10n.tr("Find Previous"),
+                action: #selector(OrbitMacAppDelegate.findPreviousInStageAction(_:)),
+                keyEquivalent: "g",
+                modifiers: [.command, .shift],
+                target: delegate
+            )
+        )
+        editMenu.addItem(
             makeShortcutItem(
                 title: OrbitL10n.tr("Filter Sidebar…"),
                 action: #selector(OrbitMacAppDelegate.toggleSidebarFilterAction(_:)),

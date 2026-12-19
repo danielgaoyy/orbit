@@ -2,14 +2,6 @@ import AppKit
 import Observation
 import SwiftUI
 
-// MARK: - Non-Intercepting Hosting View for Passive Toasts
-
-private final class OrbitPassThroughHostingView<Content: View>: NSHostingView<Content> {
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-}
-
 // MARK: - AppKit Stage Container (Native macOS Conversation Stream + Floating Composer + Pending Decisions)
 
 @MainActor
@@ -30,12 +22,11 @@ final class OrbitStageContainerViewController: NSViewController {
     private(set) var outlineRailHostingView: OrbitOutlineRailHostingView?
     private var bottomDockHostingView: NSHostingView<OrbitStageBottomDockView>?
     private var overviewPanelHostingView: NSHostingView<OrbitMacStageOverviewPanel>?
-    private var toastHostingView: OrbitPassThroughHostingView<OrbitStageToastView>?
     private weak var cachedConversationScrollView: NSScrollView?
     private var emptyStateCenterXConstraint: NSLayoutConstraint?
-    private var toastTrailingConstraint: NSLayoutConstraint?
     private var lastOverviewCanDock: Bool = true
     private var currentOverviewReserveWidth: CGFloat = 0
+    private var lastAppliedOverviewLayout: OrbitOverviewDockLayout? = nil
     private var lastOutlineScopeKey: String = ""
     private var lastOutlineFingerprint: String = ""
     private var isObserving = false
@@ -198,18 +189,6 @@ final class OrbitStageContainerViewController: NSViewController {
             panelHost.bottomAnchor.constraint(equalTo: root.bottomAnchor),
         ])
         workspacePanelHostingView = panelHost
-
-        // 4. Passive Top-Trailing Toast Pill (never intercepts clicks!)
-        let toastHost = OrbitPassThroughHostingView(rootView: OrbitStageToastView(store: store, preferences: preferences))
-        toastHost.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(toastHost)
-        let toastTrailing = toastHost.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20)
-        toastTrailingConstraint = toastTrailing
-        NSLayoutConstraint.activate([
-            toastHost.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 12),
-            toastTrailing,
-        ])
-        toastHostingView = toastHost
     }
 
     override func viewDidAppear() {
@@ -263,6 +242,14 @@ final class OrbitStageContainerViewController: NSViewController {
         conversationController.openFindBar()
     }
 
+    func performFindNextAction() {
+        conversationController.requestStepFindMatch(delta: 1)
+    }
+
+    func performFindPreviousAction() {
+        conversationController.requestStepFindMatch(delta: -1)
+    }
+
     var renderedDocumentEntriesCount: Int {
         OrbitMacStageLogic.countRenderedEntries(turns: store.activeStageStore?.turns ?? [])
     }
@@ -291,6 +278,9 @@ final class OrbitStageContainerViewController: NSViewController {
         )
         lastOverviewCanDock = layout.canDock
         if deferStoreMutations {
+            if lastAppliedOverviewLayout == layout && pendingOverviewLayout == nil {
+                return false
+            }
             // Coalesce ALL @Observable host updates & constraint constant writes off `viewDidLayout()`
             // into a single async main-queue pass so window resize never triggers re-entrant layout loops.
             let needsSchedule = pendingOverviewLayout == nil
@@ -310,6 +300,7 @@ final class OrbitStageContainerViewController: NSViewController {
 
     @discardableResult
     private func applyOverviewLayout(_ layout: OrbitOverviewDockLayout) -> Bool {
+        lastAppliedOverviewLayout = layout
         let shouldUpdateSharedCanDock = view.window?.isKeyWindow == true || NSApp.keyWindow == nil
         if shouldUpdateSharedCanDock && store.stageCanDockOverview != layout.canDock {
             store.stageCanDockOverview = layout.canDock
@@ -332,12 +323,6 @@ final class OrbitStageContainerViewController: NSViewController {
         let targetEmptyX = -layout.reserveWidth * 0.5
         if emptyStateCenterXConstraint?.constant != targetEmptyX {
             emptyStateCenterXConstraint?.constant = targetEmptyX
-        }
-        let targetToastTrailing: CGFloat = layout.isVisible
-            ? -(OrbitMacStageOverviewLogic.panelWidth + OrbitMacStageOverviewLogic.rightInset + 12)
-            : -20
-        if toastTrailingConstraint?.constant != targetToastTrailing {
-            toastTrailingConstraint?.constant = targetToastTrailing
         }
 
         let reserveChanged = abs(currentOverviewReserveWidth - layout.reserveWidth) > 0.5
@@ -388,6 +373,7 @@ final class OrbitStageContainerViewController: NSViewController {
             _ = store.activeStageStore
             _ = store.activeStageStore?.hasTurns
             _ = store.activeStageStore?.outlineVersion
+            _ = store.activeStageStore?.auxRevision
             _ = store.activeStageStore?.prependCommitVersion
             _ = store.activeStageStore?.isHydrating
             _ = store.ui.rewoundToZeroScopes
@@ -431,7 +417,9 @@ final class OrbitStageContainerViewController: NSViewController {
         }
         let outlineVer = stageStore?.outlineVersion ?? 0
         let outlinePrompts = stageStore?.insights?.outlinePrompts ?? []
-        let fingerprint = "\(scopeKey):\(outlineVer):\(turns.count):\(outlinePrompts.count)"
+        let firstPromptSeq = outlinePrompts.first?.seq ?? 0
+        let lastPromptSeq = outlinePrompts.last?.seq ?? 0
+        let fingerprint = "\(scopeKey):\(outlineVer):\(turns.count):\(outlinePrompts.count):\(firstPromptSeq):\(lastPromptSeq)"
         if fingerprint != lastOutlineFingerprint {
             lastOutlineFingerprint = fingerprint
             let nextOutline = OrbitStageOutlineBuilder.build(
@@ -613,34 +601,5 @@ private struct OrbitStageBottomDockView: View {
         .environment(\.orbitPalette, palette)
         .environment(\.orbitDensity, preferences.density)
         .environment(\.orbitStageDockMetrics, dockMetrics)
-    }
-}
-
-private struct OrbitStageToastView: View {
-    @Bindable var store: OrbitMacAppStore
-    @Bindable var preferences: OrbitMacWindowPreferences
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        if let toast = store.toastBanner {
-            let palette = preferences.resolvedPalette(for: colorScheme)
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(palette.direct)
-                    .frame(width: 6, height: 6)
-                Text(toast)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.fgPrimary)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(
-                Capsule()
-                    .fill(palette.overlay)
-                    .shadow(color: Color.black.opacity(0.25), radius: 10, x: 0, y: 4)
-            )
-            .overlay(Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5))
-            .environment(\.orbitPalette, palette)
-        }
     }
 }

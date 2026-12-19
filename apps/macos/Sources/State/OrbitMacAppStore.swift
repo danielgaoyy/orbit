@@ -161,6 +161,8 @@ public final class OrbitMacAppStore {
     @ObservationIgnored
     private var invalidationDrainToken: UInt64 = 0
     @ObservationIgnored
+    private var timelineDrainToken: UInt64 = 0
+    @ObservationIgnored
     private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     public var draftProvider: FfiProviderKind = .claudeCode
@@ -199,6 +201,12 @@ public final class OrbitMacAppStore {
     private var pendingInvalidationBatch = OrbitCoreInvalidationBatch()
     @ObservationIgnored
     private var invalidationDrainTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var pendingTimelineInvalidations: [OrbitCoreInvalidationBatch.TimelineKey: UInt64] = [:]
+    @ObservationIgnored
+    private var timelineDrainTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var lastObservedActiveStagePermissionCount: Int = 0
     @ObservationIgnored
     private var selectSessionTask: Task<Void, Never>?
     @ObservationIgnored
@@ -243,6 +251,24 @@ public final class OrbitMacAppStore {
     public var activeScope: OrbitSessionScopeKey? {
         guard workspacePanel == .conversation, !isDraftNewSession else { return nil }
         return fleet.activeScope
+    }
+
+    /// Lightweight O(1) active-stage scalar sync used on the 32ms streaming timeline fast path
+    /// (zero fleet-wide host/agent iterations, zero dictionary allocations).
+    private func syncActiveStageScalarsOnly() {
+        let nextBusy = isActiveAgentBusy
+        if activeAgentBusy != nextBusy {
+            activeAgentBusy = nextBusy
+        }
+        let nextAwaiting = isActiveAgentAwaitingDecision
+        if composer.isAwaitingDecision != nextAwaiting {
+            composer.isAwaitingDecision = nextAwaiting
+        }
+        let permCount = activeStageStore?.pendingPermissions.count ?? 0
+        if permCount > lastObservedActiveStagePermissionCount {
+            dispatchNewApprovalNotificationsIfNeeded()
+        }
+        lastObservedActiveStagePermissionCount = permCount
     }
 
     /// Synchronizes narrow derived scalar observables (`activeStageStore`, `activeRepoIsGit`,
@@ -863,6 +889,11 @@ public final class OrbitMacAppStore {
         invalidationDrainTask?.cancel()
         invalidationDrainTask = nil
         pendingInvalidationBatch = OrbitCoreInvalidationBatch()
+        timelineDrainToken &+= 1
+        timelineDrainTask?.cancel()
+        timelineDrainTask = nil
+        pendingTimelineInvalidations.removeAll()
+        lastObservedActiveStagePermissionCount = 0
         selectSessionTask?.cancel()
         selectSessionTask = nil
         sidebarSearchTask?.cancel()
@@ -1167,12 +1198,16 @@ public final class OrbitMacAppStore {
         fleet.selectSession(hostId: hostId, agentId: agentId, cwd: nextKnownCwd)
         if let prevScope, prevScope != nextScope {
             stagePool.unpin(prevScope)
+            if !stagePool.isPinned(prevScope) {
+                stagePool.existingStoreUntracked(for: prevScope)?.invalidateScopeGeneration()
+            }
         }
         let stageStore = stagePool.store(for: nextScope)
         stagePool.pin(nextScope)
         if activeStageStore !== stageStore {
             activeStageStore = stageStore
         }
+        lastObservedActiveStagePermissionCount = stageStore.pendingPermissions.count
         sidePanel.setActiveScope(hostId: hostId, agentId: agentId)
         revealSessionInSidebar(hostId: hostId, agentId: agentId)
 
@@ -1207,25 +1242,34 @@ public final class OrbitMacAppStore {
         let shouldConnectHost = fleet.hosts.first(where: { $0.hostId == hostId })?.connectionState == .disconnected
         selectSessionTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // Switch composer scope FIRST so `activeDraftKey` and draft text match the selected
-            // session immediately before any network/timeline awaits.
-            await self.composer.switchScope(to: targetDraftKey, core: core)
-            guard !Task.isCancelled, self.activeScope == nextScope else { return }
-            self.hydrateComposerScopeStateAfterSwitch(forDraftKey: targetDraftKey)
-
-            // Prioritize opening/subscribing the agent timeline so local SQLite prehydrates
-            // and the daemon immediately streams catchup turns + live deltas for the Stage.
-            guard await OrbitCoreExecutor.shared.runCancellable(lane: .userInteractive, {
-                if shouldConnectHost {
-                    core.connectHost(hostId: hostId)
+            // Run composer scope switch and `.userInteractive` timeline hydration concurrently so
+            // slow `.utility` RPCs never head-of-line block Stage conversation switching.
+            var timelineReady = false
+            await withTaskGroup(of: Bool.self) { group in
+                group.addTask { @MainActor in
+                    await self.composer.switchScope(to: targetDraftKey, core: core)
+                    guard !Task.isCancelled, self.activeScope == nextScope else { return false }
+                    self.hydrateComposerScopeStateAfterSwitch(forDraftKey: targetDraftKey)
+                    return false
                 }
-                core.openAgentTimeline(hostId: hostId, agentId: agentId)
-                return true
-            }) != nil else { return }
-            guard !Task.isCancelled, self.activeScope == nextScope else { return }
-            let targetStageStore = self.stagePool.store(for: nextScope)
-            await targetStageStore.refreshDelta(core: core)
-            guard !Task.isCancelled, self.activeScope == nextScope else { return }
+                group.addTask { @MainActor in
+                    guard await OrbitCoreExecutor.shared.runCancellable(lane: .userInteractive, {
+                        if shouldConnectHost {
+                            core.connectHost(hostId: hostId)
+                        }
+                        core.openAgentTimeline(hostId: hostId, agentId: agentId)
+                        return true
+                    }) != nil else { return false }
+                    guard !Task.isCancelled, self.activeScope == nextScope else { return false }
+                    let targetStageStore = self.stagePool.store(for: nextScope)
+                    await targetStageStore.refreshDelta(core: core)
+                    return !Task.isCancelled && self.activeScope == nextScope
+                }
+                for await result in group {
+                    if result { timelineReady = true }
+                }
+            }
+            guard timelineReady, !Task.isCancelled, self.activeScope == nextScope else { return }
             self.syncDerivedActiveState()
 
             // Run secondary metadata pulls concurrently off `.userInteractive`.
@@ -2440,37 +2484,77 @@ public final class OrbitMacAppStore {
         }
     }
 
-    // MARK: - Serialized Coalescing Event Drain (Zero 32ms Task Storm!)
+    // MARK: - Decoupled Coalescing Event Drains (Dedicated `.userInteractive` Streaming Lane + Metadata Lane)
 
     private func enqueueInvalidationBatch(_ batch: OrbitCoreInvalidationBatch) {
         guard session != nil else { return }
+
+        // 1. Route timeline deltas to an isolated fast-path drain loop so slow `.utility` RPCs
+        //    (git status, draft sync, account slots, remote file reads) can NEVER head-of-line
+        //    block 30Hz Stage streaming.
+        if !batch.timelines.isEmpty {
+            for (k, v) in batch.timelines {
+                pendingTimelineInvalidations[k] = max(pendingTimelineInvalidations[k] ?? 0, v)
+            }
+            if timelineDrainTask == nil {
+                timelineDrainToken &+= 1
+                let token = timelineDrainToken
+                timelineDrainTask = Task { @MainActor [weak self] in
+                    await self?.drainPendingTimelineInvalidationsLoop(token: token)
+                }
+            }
+        }
+
+        // 2. Route Fleet / Host / UI Prefs / Git / Terminal / Draft invalidations to metadata drain.
+        var hasMetadataWork = false
         if let fleetRev = batch.fleetRevision {
             pendingInvalidationBatch.fleetRevision = max(pendingInvalidationBatch.fleetRevision ?? 0, fleetRev)
+            hasMetadataWork = true
         }
         if let prefsRev = batch.uiPreferencesRevision {
             pendingInvalidationBatch.uiPreferencesRevision = max(pendingInvalidationBatch.uiPreferencesRevision ?? 0, prefsRev)
+            hasMetadataWork = true
         }
         for (k, v) in batch.hosts {
             pendingInvalidationBatch.hosts[k] = max(pendingInvalidationBatch.hosts[k] ?? 0, v)
-        }
-        for (k, v) in batch.timelines {
-            pendingInvalidationBatch.timelines[k] = max(pendingInvalidationBatch.timelines[k] ?? 0, v)
+            hasMetadataWork = true
         }
         for (k, v) in batch.gitWorkspaces {
             pendingInvalidationBatch.gitWorkspaces[k] = max(pendingInvalidationBatch.gitWorkspaces[k] ?? 0, v)
+            hasMetadataWork = true
         }
         for (k, v) in batch.terminals {
             pendingInvalidationBatch.terminals[k] = max(pendingInvalidationBatch.terminals[k] ?? 0, v)
+            hasMetadataWork = true
         }
         for (k, v) in batch.composerDrafts {
             pendingInvalidationBatch.composerDrafts[k] = max(pendingInvalidationBatch.composerDrafts[k] ?? 0, v)
+            hasMetadataWork = true
         }
 
-        guard invalidationDrainTask == nil else { return }
+        guard hasMetadataWork, invalidationDrainTask == nil else { return }
         invalidationDrainToken &+= 1
         let token = invalidationDrainToken
         invalidationDrainTask = Task { @MainActor [weak self] in
             await self?.drainPendingInvalidationsLoop(token: token)
+        }
+    }
+
+    private func drainPendingTimelineInvalidationsLoop(token: UInt64) async {
+        defer {
+            if timelineDrainToken == token {
+                timelineDrainTask = nil
+            }
+        }
+        while !Task.isCancelled, let core = session?.core, !pendingTimelineInvalidations.isEmpty {
+            let timelines = pendingTimelineInvalidations
+            pendingTimelineInvalidations.removeAll(keepingCapacity: true)
+
+            var timelineBatch = OrbitCoreInvalidationBatch()
+            timelineBatch.timelines = timelines
+            await stagePool.applyInvalidation(timelineBatch, core: core, primaryScope: activeScope)
+            guard !Task.isCancelled, session != nil else { return }
+            syncActiveStageScalarsOnly()
         }
     }
 
@@ -2484,16 +2568,9 @@ public final class OrbitMacAppStore {
             let batch = pendingInvalidationBatch
             pendingInvalidationBatch = OrbitCoreInvalidationBatch()
 
-            let currentScope = activeScope
             let fleetTouched = batch.fleetRevision != nil || !batch.hosts.isEmpty
 
-            // 1. Prioritize pinned visible Stages FIRST (zero waterfall behind fleet/sidebar pulls!).
-            if !batch.timelines.isEmpty {
-                await stagePool.applyInvalidation(batch, core: core, primaryScope: currentScope)
-                guard !Task.isCancelled, session != nil else { return }
-            }
-
-            // 2. Hydrate UI preferences BEFORE `fleet.applyInvalidation` so `fleet.refreshSidebar`
+            // 1. Hydrate UI preferences BEFORE `fleet.applyInvalidation` so `fleet.refreshSidebar`
             //    always snapshots the newly synced `sort` / `filter` instead of stale values.
             var sidebarQueryParamsChanged = false
             if batch.uiPreferencesRevision != nil {
@@ -2501,7 +2578,7 @@ public final class OrbitMacAppStore {
                 guard !Task.isCancelled, session != nil else { return }
             }
 
-            // 3. Run fleet overview/sidebar/hostDetail refreshes concurrently with draft sync.
+            // 2. Run fleet overview/sidebar/hostDetail refreshes concurrently with draft sync.
             await withTaskGroup(of: Void.self) { group in
                 if fleetTouched {
                     group.addTask { @MainActor in
@@ -2549,13 +2626,13 @@ public final class OrbitMacAppStore {
             }
 
             // When `HostChanged` arrives for the active host, only refresh the active stage store
-            // if the embedded `agentCard` actually differs (never trigger no-op stage pulls!).
+            // if structural agent fields actually changed (ignore pure per-token `latestSeq` echoes).
             if let scope = activeScope,
                batch.hosts[scope.hostId] != nil,
-               batch.timelines[OrbitCoreInvalidationBatch.TimelineKey(hostId: scope.hostId, agentId: scope.agentId)] == nil,
-               let activeStage = stagePool.existingStore(for: scope) {
+               pendingTimelineInvalidations[OrbitCoreInvalidationBatch.TimelineKey(hostId: scope.hostId, agentId: scope.agentId)] == nil,
+               let activeStage = stagePool.existingStoreUntracked(for: scope) {
                 let latestHostAgent = fleet.hostDetailsById[scope.hostId]?.agents.first(where: { $0.agentId == scope.agentId })
-                if let latestHostAgent, latestHostAgent != activeStage.agentCard {
+                if let latestHostAgent, !OrbitStageStore.agentCardEqualsStructurally(latestHostAgent, activeStage.agentCard) {
                     await activeStage.refreshDelta(core: core)
                     guard !Task.isCancelled, session != nil else { return }
                 }
@@ -2563,13 +2640,11 @@ public final class OrbitMacAppStore {
 
             syncDerivedActiveState()
 
-            // Gate approval notifications strictly to batches that can introduce new approvals,
-            // and scan turn-complete / error / goal transitions on fleet/timeline updates.
-            if (fleetTouched || !batch.timelines.isEmpty)
-                && (fleet.totalPendingApprovals > 0 || activeStageStore?.pendingPermissions.isEmpty == false) {
+            // Gate approval & non-approval notification scans strictly to fleet/host metadata batches.
+            if fleetTouched && (fleet.totalPendingApprovals > 0 || activeStageStore?.pendingPermissions.isEmpty == false) {
                 dispatchNewApprovalNotificationsIfNeeded()
             }
-            if fleetTouched || !batch.timelines.isEmpty {
+            if fleetTouched {
                 scanNonApprovalNotificationTransitions()
             }
 

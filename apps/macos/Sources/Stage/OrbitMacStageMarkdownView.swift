@@ -26,6 +26,8 @@ final class OrbitMacStageActionRouter {
     var onRunCodeInTerminal: ((String, Bool) -> Void)?
     var onCiteMediaTimestamp: ((String, Double) -> Void)?
     var onRenderDiagram: ((FfiRenderDiagramRequest) async -> FfiRenderDiagramView?)?
+    var onAskSideQuestion: ((String) -> Void)?
+    var onResolvePermissionCheckpoint: ((String, String, String, String) async -> Bool)?
     var subagentMatcher: OrbitSubagentNameMatcher?
 
     init(
@@ -45,6 +47,8 @@ final class OrbitMacStageActionRouter {
         onRunCodeInTerminal: ((String, Bool) -> Void)? = nil,
         onCiteMediaTimestamp: ((String, Double) -> Void)? = nil,
         onRenderDiagram: ((FfiRenderDiagramRequest) async -> FfiRenderDiagramView?)? = nil,
+        onAskSideQuestion: ((String) -> Void)? = nil,
+        onResolvePermissionCheckpoint: ((String, String, String, String) async -> Bool)? = nil,
         subagentMatcher: OrbitSubagentNameMatcher? = nil
     ) {
         self.onOpenFile = onOpenFile
@@ -63,6 +67,8 @@ final class OrbitMacStageActionRouter {
         self.onRunCodeInTerminal = onRunCodeInTerminal
         self.onCiteMediaTimestamp = onCiteMediaTimestamp
         self.onRenderDiagram = onRenderDiagram
+        self.onAskSideQuestion = onAskSideQuestion
+        self.onResolvePermissionCheckpoint = onResolvePermissionCheckpoint
         self.subagentMatcher = subagentMatcher
     }
 
@@ -83,6 +89,11 @@ final class OrbitStageCodeBlockExpansionStore {
 
     init(capacity: Int = 256) {
         self.capacity = max(1, capacity)
+    }
+
+    /// Side-effect-free O(1) read safe inside `View.init` / `body` (no LRU array mutation).
+    func peek(for key: String) -> Bool? {
+        values[key]
     }
 
     func value(for key: String) -> Bool? {
@@ -136,39 +147,89 @@ enum OrbitStageMarkdownCache {
     }
 
     private final class CodeCacheEntry: NSObject {
-        let rawCode: String
+        let rawCode: String?
+        let rawCodeLength: Int
         let lineCount: Int
         let lines: [FfiHighlightedLine]?
         let attributed: AttributedString
-        init(rawCode: String, lineCount: Int, lines: [FfiHighlightedLine]?, attributed: AttributedString) {
+        init(
+            rawCode: String?,
+            rawCodeLength: Int,
+            lineCount: Int,
+            lines: [FfiHighlightedLine]?,
+            attributed: AttributedString
+        ) {
             self.rawCode = rawCode
+            self.rawCodeLength = rawCodeLength
             self.lineCount = lineCount
             self.lines = lines
             self.attributed = attributed
         }
     }
 
+    private final class WrappedCodeCacheEntry: NSObject {
+        let rawCode: String?
+        let rawCodeLength: Int
+        let lineCount: Int
+        let rows: [AttributedString]
+        init(rawCode: String?, rawCodeLength: Int, lineCount: Int, rows: [AttributedString]) {
+            self.rawCode = rawCode
+            self.rawCodeLength = rawCodeLength
+            self.lineCount = lineCount
+            self.rows = rows
+        }
+    }
+
     private static let spansCache: NSCache<NSString, SpansCacheEntry> = {
         let c = NSCache<NSString, SpansCacheEntry>()
         c.countLimit = 1_500
+        c.totalCostLimit = 8 * 1024 * 1024
         return c
     }()
 
     private static let plainCache: NSCache<NSString, PlainCacheEntry> = {
         let c = NSCache<NSString, PlainCacheEntry>()
         c.countLimit = 512
+        c.totalCostLimit = 2 * 1024 * 1024
         return c
     }()
 
     private static let codeCache: NSCache<NSString, CodeCacheEntry> = {
         let c = NSCache<NSString, CodeCacheEntry>()
         c.countLimit = 384
+        c.totalCostLimit = 16 * 1024 * 1024
         return c
     }()
 
-    private static var monoFontsByKey: [Int: NSFont] = [:]
-    private static var cachedSubagentMatcherKey: Int = 0
-    private static var cachedSubagentMatcher: OrbitSubagentNameMatcher?
+    private static let wrappedCodeCache: NSCache<NSString, WrappedCodeCacheEntry> = {
+        let c = NSCache<NSString, WrappedCodeCacheEntry>()
+        c.countLimit = 128
+        c.totalCostLimit = 8 * 1024 * 1024
+        return c
+    }()
+
+    private static let gutterCache: NSCache<NSNumber, NSString> = {
+        let c = NSCache<NSNumber, NSString>()
+        c.countLimit = 256
+        return c
+    }()
+
+    private static let monoFontsCache: NSCache<NSNumber, NSFont> = {
+        let c = NSCache<NSNumber, NSFont>()
+        c.countLimit = 64
+        return c
+    }()
+
+    // Dedicated single-slot caches for the actively streaming tail block so 30Hz streaming tokens
+    // never evict settled historical markdown / code entries from the bounded NSCaches above.
+    private static var tailSpansSlot: (key: String, entry: SpansCacheEntry)?
+    private static var tailPlainSlot: (key: String, entry: PlainCacheEntry)?
+    private static var tailCodeSlot: (key: String, entry: CodeCacheEntry)?
+    private static var tailWrappedCodeSlot: (key: String, entry: WrappedCodeCacheEntry)?
+
+    // Multi-scope 8-entry LRU cache so Main Stage and Subagent/Peer panes never thrash each other.
+    private static var subagentMatchersByKey: [Int: OrbitSubagentNameMatcher] = [:]
+    private static var subagentMatcherOrder: [Int] = []
     private static var focusNonceCounter: UInt64 = 1
 
     static func nextFocusNonce() -> UInt64 {
@@ -180,26 +241,47 @@ enum OrbitStageMarkdownCache {
         spansCache.removeAllObjects()
         plainCache.removeAllObjects()
         codeCache.removeAllObjects()
-        cachedSubagentMatcherKey = 0
-        cachedSubagentMatcher = nil
+        wrappedCodeCache.removeAllObjects()
+        gutterCache.removeAllObjects()
+        tailSpansSlot = nil
+        tailPlainSlot = nil
+        tailCodeSlot = nil
+        tailWrappedCodeSlot = nil
+        subagentMatchersByKey.removeAll()
+        subagentMatcherOrder.removeAll()
         OrbitMacDiagramCache.shared.clear()
         OrbitMathLatexRenderer.shared.clearCache()
         OrbitStageCodeBlockExpansionStore.shared.clear()
+        OrbitStageImageCache.shared.clear()
+        OrbitOffscreenWebKitSnapshotter.shared.reclaimResources()
+    }
+
+    static func gutterText(lineCount: Int) -> String {
+        guard lineCount > 0 else { return "" }
+        let key = NSNumber(value: lineCount)
+        if let hit = gutterCache.object(forKey: key) {
+            return hit as String
+        }
+        var out = ""
+        out.reserveCapacity(lineCount * 4)
+        for i in 1...lineCount {
+            if i > 1 { out.append("\n") }
+            out.append(String(i))
+        }
+        gutterCache.setObject(out as NSString, forKey: key)
+        return out
     }
 
     static func monospacedFont(size: CGFloat, bold: Bool, italic: Bool) -> NSFont {
-        let key = Int((size * 10).rounded()) * 4 + (bold ? 2 : 0) + (italic ? 1 : 0)
-        if let existing = monoFontsByKey[key] {
+        let key = NSNumber(value: Int((size * 10).rounded()) * 4 + (bold ? 2 : 0) + (italic ? 1 : 0))
+        if let existing = monoFontsCache.object(forKey: key) {
             return existing
         }
         var font = NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .semibold : .regular)
         if italic {
             font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
         }
-        if monoFontsByKey.count > 64 {
-            monoFontsByKey.removeAll(keepingCapacity: true)
-        }
-        monoFontsByKey[key] = font
+        monoFontsCache.setObject(font, forKey: key)
         return font
     }
 
@@ -215,7 +297,7 @@ enum OrbitStageMarkdownCache {
             hasher.combine(entry.childAgentId)
         }
         let key = hasher.finalize()
-        if key == cachedSubagentMatcherKey, let cached = cachedSubagentMatcher {
+        if let cached = subagentMatchersByKey[key] {
             return (cached, key)
         }
         let nodes: [OrbitSubagentTreeNode] = entries.map { entry in
@@ -231,10 +313,16 @@ enum OrbitStageMarkdownCache {
                 depth: max(1, Int(entry.depth))
             )
         }
-        let matcher = OrbitSubagentTreeLogic.buildSubagentNameMatcher(subagents: nodes)
-        cachedSubagentMatcherKey = key
-        cachedSubagentMatcher = matcher
-        return (matcher, matcher != nil ? key : 0)
+        guard let matcher = OrbitSubagentTreeLogic.buildSubagentNameMatcher(subagents: nodes) else {
+            return (nil, 0)
+        }
+        if subagentMatchersByKey.count >= 8, !subagentMatcherOrder.isEmpty {
+            let evicted = subagentMatcherOrder.removeFirst()
+            subagentMatchersByKey.removeValue(forKey: evicted)
+        }
+        subagentMatchersByKey[key] = matcher
+        subagentMatcherOrder.append(key)
+        return (matcher, key)
     }
 
     static func cachedSpans(
@@ -245,14 +333,28 @@ enum OrbitStageMarkdownCache {
         isDark: Bool,
         highlightQuery: String,
         subagentKeyTag: Int = 0,
+        skipCacheWrite: Bool = false,
         build: () -> AttributedString
     ) -> AttributedString {
-        let key = "\(spans.hashValue):\(spans.count):\(Int((baseSize * 10).rounded())):\(weightTag):\(Int((codeSize * 10).rounded())):\(isDark ? 1 : 0):\(subagentKeyTag):\(highlightQuery)" as NSString
+        let keyStr = "\(spans.hashValue):\(spans.count):\(Int((baseSize * 10).rounded())):\(weightTag):\(Int((codeSize * 10).rounded())):\(isDark ? 1 : 0):\(subagentKeyTag):\(highlightQuery)"
+        if skipCacheWrite,
+           let slot = tailSpansSlot,
+           slot.key == keyStr,
+           slot.entry.spans == spans {
+            return slot.entry.attributed
+        }
+        let key = keyStr as NSString
         if let hit = spansCache.object(forKey: key), hit.spans == spans {
             return hit.attributed
         }
         let built = build()
-        spansCache.setObject(SpansCacheEntry(spans: spans, attributed: built), forKey: key)
+        let entry = SpansCacheEntry(spans: spans, attributed: built)
+        if skipCacheWrite {
+            tailSpansSlot = (keyStr, entry)
+        } else {
+            let cost = max(64, built.characters.count * 4)
+            spansCache.setObject(entry, forKey: key, cost: cost)
+        }
         return built
     }
 
@@ -260,14 +362,28 @@ enum OrbitStageMarkdownCache {
         text: String,
         fontSize: CGFloat,
         highlightQuery: String,
+        skipCacheWrite: Bool = false,
         build: () -> AttributedString
     ) -> AttributedString {
-        let key = "\(text.hashValue):\(text.utf8.count):\(Int((fontSize * 10).rounded())):\(highlightQuery)" as NSString
+        let keyStr = "\(text.hashValue):\(text.utf8.count):\(Int((fontSize * 10).rounded())):\(highlightQuery)"
+        if skipCacheWrite,
+           let slot = tailPlainSlot,
+           slot.key == keyStr,
+           slot.entry.text == text {
+            return slot.entry.attributed
+        }
+        let key = keyStr as NSString
         if let hit = plainCache.object(forKey: key), hit.text == text {
             return hit.attributed
         }
         let built = build()
-        plainCache.setObject(PlainCacheEntry(text: text, attributed: built), forKey: key)
+        let entry = PlainCacheEntry(text: text, attributed: built)
+        if skipCacheWrite {
+            tailPlainSlot = (keyStr, entry)
+        } else {
+            let cost = max(64, text.utf8.count * 2)
+            plainCache.setObject(entry, forKey: key, cost: cost)
+        }
         return built
     }
 
@@ -279,26 +395,87 @@ enum OrbitStageMarkdownCache {
         codeFontSize: CGFloat,
         isDark: Bool,
         highlightQuery: String,
+        skipCacheWrite: Bool = false,
         build: () -> AttributedString
     ) -> AttributedString {
-        let unhashedTag = contentHash.isEmpty ? ":\(lines.hashValue)" : ""
-        let key = "\(contentHash)\(unhashedTag):\(rawCode.utf8.count):\(lineCount):\(Int((codeFontSize * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)" as NSString
+        let hasHash = !contentHash.isEmpty
+        let rawLen = rawCode.utf8.count
+        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue):\(lines.hashValue)"
+        let keyStr = "\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
+        if skipCacheWrite,
+           let slot = tailCodeSlot,
+           slot.key == keyStr,
+           slot.entry.rawCodeLength == rawLen,
+           slot.entry.lineCount == lineCount,
+           (hasHash || (slot.entry.rawCode == rawCode && slot.entry.lines == lines)) {
+            return slot.entry.attributed
+        }
+        let key = keyStr as NSString
         if let hit = codeCache.object(forKey: key),
-           hit.rawCode == rawCode,
+           hit.rawCodeLength == rawLen,
            hit.lineCount == lineCount,
-           (!contentHash.isEmpty || hit.lines == lines) {
+           (hasHash || (hit.rawCode == rawCode && hit.lines == lines)) {
             return hit.attributed
         }
         let built = build()
-        codeCache.setObject(
-            CodeCacheEntry(
-                rawCode: rawCode,
-                lineCount: lineCount,
-                lines: contentHash.isEmpty ? lines : nil,
-                attributed: built
-            ),
-            forKey: key
+        let entry = CodeCacheEntry(
+            rawCode: hasHash ? nil : rawCode,
+            rawCodeLength: rawLen,
+            lineCount: lineCount,
+            lines: hasHash ? nil : lines,
+            attributed: built
         )
+        if skipCacheWrite {
+            tailCodeSlot = (keyStr, entry)
+        } else {
+            let cost = max(128, rawLen * 4)
+            codeCache.setObject(entry, forKey: key, cost: cost)
+        }
+        return built
+    }
+
+    static func cachedWrappedCode(
+        contentHash: String,
+        rawCode: String,
+        limit: Int,
+        codeFontSize: CGFloat,
+        isDark: Bool,
+        highlightQuery: String,
+        skipCacheWrite: Bool = false,
+        build: () -> [AttributedString]
+    ) -> [AttributedString] {
+        let hasHash = !contentHash.isEmpty
+        let rawLen = rawCode.utf8.count
+        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue)"
+        let keyStr = "w:\(contentHash)\(unhashedTag):\(rawLen):\(limit):\(Int((codeFontSize * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
+        if skipCacheWrite,
+           let slot = tailWrappedCodeSlot,
+           slot.key == keyStr,
+           slot.entry.rawCodeLength == rawLen,
+           slot.entry.lineCount == limit,
+           (hasHash || slot.entry.rawCode == rawCode) {
+            return slot.entry.rows
+        }
+        let key = keyStr as NSString
+        if let hit = wrappedCodeCache.object(forKey: key),
+           hit.rawCodeLength == rawLen,
+           hit.lineCount == limit,
+           (hasHash || hit.rawCode == rawCode) {
+            return hit.rows
+        }
+        let built = build()
+        let entry = WrappedCodeCacheEntry(
+            rawCode: hasHash ? nil : rawCode,
+            rawCodeLength: rawLen,
+            lineCount: limit,
+            rows: built
+        )
+        if skipCacheWrite {
+            tailWrappedCodeSlot = (keyStr, entry)
+        } else {
+            let cost = max(128, rawLen * 4)
+            wrappedCodeCache.setObject(entry, forKey: key, cost: cost)
+        }
         return built
     }
 }
@@ -368,6 +545,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     let density: OrbitPlatformDensity
     var compact: Bool = false
     var highlightQuery: String = ""
+    var isStreaming: Bool = false
+    var subagentEntries: [FfiSessionSubagentEntry] = []
     let router: OrbitMacStageActionRouter
 
     @Environment(\.colorScheme) private var colorScheme
@@ -376,8 +555,10 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     static func == (lhs: OrbitMacStageMarkdownView, rhs: OrbitMacStageMarkdownView) -> Bool {
         lhs.router === rhs.router
             && lhs.compact == rhs.compact
+            && lhs.isStreaming == rhs.isStreaming
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.density == rhs.density
+            && lhs.subagentEntries == rhs.subagentEntries
             && lhs.fallbackText == rhs.fallbackText
             && lhs.blocks == rhs.blocks
     }
@@ -400,10 +581,10 @@ struct OrbitMacStageMarkdownView: View, Equatable {
 
     private var activeSubagentMatcher: (matcher: OrbitSubagentNameMatcher?, tag: Int) {
         if let explicit = router.subagentMatcher {
-            return (explicit, 1)
+            return (explicit, explicit.signature)
         }
-        if let entries = router.resolvedStore?.activeStageStore?.insights?.subagents, !entries.isEmpty {
-            return OrbitStageMarkdownCache.subagentMatcher(for: entries)
+        if !subagentEntries.isEmpty {
+            return OrbitStageMarkdownCache.subagentMatcher(for: subagentEntries)
         }
         return (nil, 0)
     }
@@ -431,12 +612,14 @@ struct OrbitMacStageMarkdownView: View, Equatable {
             if blocks.isEmpty {
                 fallbackProseView(palette: palette)
             } else {
+                let lastBlockIndex = blocks.count - 1
                 ForEach(blocks.indices, id: \.self) { idx in
                     blockView(
                         blocks[idx],
                         palette: palette,
                         subagentMatcher: subagentLookup.matcher,
-                        subagentKeyTag: subagentLookup.tag
+                        subagentKeyTag: subagentLookup.tag,
+                        isStreamingTail: isStreaming && idx == lastBlockIndex
                     )
                 }
             }
@@ -596,13 +779,15 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     latex: displayLatex,
                     isDisplay: true,
                     fontSize: baseFontSize,
-                    palette: palette
+                    palette: palette,
+                    isStreaming: isStreaming
                 )
             } else {
                 let attributed = Self.highlightedPlainAttributedString(
                     stripped,
                     fontSize: baseFontSize,
-                    highlightQuery: highlightQuery
+                    highlightQuery: highlightQuery,
+                    skipCacheWrite: isStreaming
                 )
                 Text(attributed)
                     .lineSpacing(compact ? 3 : 4.5)
@@ -618,7 +803,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         _ block: FfiRichBlock,
         palette: OrbitPalette,
         subagentMatcher: OrbitSubagentNameMatcher?,
-        subagentKeyTag: Int
+        subagentKeyTag: Int,
+        isStreamingTail: Bool
     ) -> some View {
         switch block {
         case let .heading(level, spans):
@@ -640,8 +826,10 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 palette: palette,
                 highlightQuery: highlightQuery,
                 subagentMatcher: subagentMatcher,
-                subagentKeyTag: subagentKeyTag
+                subagentKeyTag: subagentKeyTag,
+                isStreamingTail: isStreamingTail
             )
+            .equatable()
             .padding(.top, level <= 2 ? 6 : 3)
 
         case let .paragraph(spans):
@@ -665,7 +853,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     latex: standaloneLatex,
                     isDisplay: true,
                     fontSize: baseFontSize,
-                    palette: palette
+                    palette: palette,
+                    isStreaming: isStreamingTail
                 )
             } else {
                 VStack(alignment: .leading, spacing: 6) {
@@ -680,8 +869,10 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                             palette: palette,
                             highlightQuery: highlightQuery,
                             subagentMatcher: subagentMatcher,
-                            subagentKeyTag: subagentKeyTag
+                            subagentKeyTag: subagentKeyTag,
+                            isStreamingTail: isStreamingTail
                         )
+                        .equatable()
                     }
                     ForEach(mediaLinks.indices, id: \.self) { idx in
                         let item = mediaLinks[idx]
@@ -715,8 +906,10 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     palette: palette,
                     highlightQuery: highlightQuery,
                     subagentMatcher: subagentMatcher,
-                    subagentKeyTag: subagentKeyTag
+                    subagentKeyTag: subagentKeyTag,
+                    isStreamingTail: isStreamingTail
                 )
+                .equatable()
             }
             .padding(.leading, indent)
 
@@ -737,8 +930,10 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     palette: palette,
                     highlightQuery: highlightQuery,
                     subagentMatcher: subagentMatcher,
-                    subagentKeyTag: subagentKeyTag
+                    subagentKeyTag: subagentKeyTag,
+                    isStreamingTail: isStreamingTail
                 )
+                .equatable()
             }
             .padding(.vertical, 2)
 
@@ -760,6 +955,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     contentHash: contentHash,
                     codeFontSize: codeFontSize,
                     highlightQuery: highlightQuery,
+                    isStreaming: isStreamingTail,
                     onRenderDiagram: router.onRenderDiagram
                 )
             } else {
@@ -772,6 +968,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     isDark: palette.isDark,
                     highlightQuery: highlightQuery,
                     compact: compact,
+                    isStreamingTail: isStreamingTail,
                     router: router
                 )
                 .equatable()
@@ -798,7 +995,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 fontSize: baseFontSize,
                 palette: palette,
                 mathMl: mathMl.isEmpty ? nil : mathMl,
-                unicodeFallback: unicodeFallback
+                unicodeFallback: unicodeFallback,
+                isStreaming: isStreamingTail
             )
 
         case let .media(url, alt, mediaKind, _):
@@ -855,7 +1053,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         isDark: Bool,
         highlightQuery: String,
         subagentMatcher: OrbitSubagentNameMatcher? = nil,
-        subagentKeyTag: Int = 0
+        subagentKeyTag: Int = 0,
+        skipCacheWrite: Bool = false
     ) -> AttributedString {
         let weightTag = (baseWeight == .semibold || baseWeight == .bold) ? 1 : 0
         return OrbitStageMarkdownCache.cachedSpans(
@@ -865,7 +1064,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
             codeSize: codeSize,
             isDark: isDark,
             highlightQuery: highlightQuery,
-            subagentKeyTag: subagentKeyTag
+            subagentKeyTag: subagentKeyTag,
+            skipCacheWrite: skipCacheWrite
         ) {
             var result = AttributedString()
             for span in spans {
@@ -1107,12 +1307,14 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     static func highlightedPlainAttributedString(
         _ text: String,
         fontSize: CGFloat,
-        highlightQuery: String
+        highlightQuery: String,
+        skipCacheWrite: Bool = false
     ) -> AttributedString {
         OrbitStageMarkdownCache.cachedPlain(
             text: text,
             fontSize: fontSize,
-            highlightQuery: highlightQuery
+            highlightQuery: highlightQuery,
+            skipCacheWrite: skipCacheWrite
         ) {
             var attr = AttributedString(text)
             attr.font = .system(size: fontSize, weight: .regular)
@@ -1303,7 +1505,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
 
 // MARK: - Inline Rich Text with Native WebKit MathML Image Embedding (`$...$`)
 
-private struct OrbitMacRichInlineTextView: View {
+struct OrbitMacRichInlineTextView: View, Equatable {
     let spans: [FfiInlineSpan]
     let baseSize: CGFloat
     let baseWeight: Font.Weight
@@ -1314,45 +1516,37 @@ private struct OrbitMacRichInlineTextView: View {
     let highlightQuery: String
     let subagentMatcher: OrbitSubagentNameMatcher?
     let subagentKeyTag: Int
+    var isStreamingTail: Bool = false
 
     @State private var mathSnapshotVersion: UInt64 = 0
+
+    static func == (lhs: OrbitMacRichInlineTextView, rhs: OrbitMacRichInlineTextView) -> Bool {
+        lhs.baseSize == rhs.baseSize
+            && lhs.baseWeight == rhs.baseWeight
+            && lhs.codeSize == rhs.codeSize
+            && lhs.lineSpacing == rhs.lineSpacing
+            && lhs.palette.isDark == rhs.palette.isDark
+            && lhs.highlightQuery == rhs.highlightQuery
+            && lhs.subagentKeyTag == rhs.subagentKeyTag
+            && lhs.isStreamingTail == rhs.isStreamingTail
+            && lhs.spans == rhs.spans
+    }
 
     private enum InlineSegment {
         case spans([FfiInlineSpan])
         case math(latex: String, mathMl: String?, unicodeFallback: String?)
     }
 
-    private var hasInlineMath: Bool {
+    private var mightContainInlineMath: Bool {
         spans.contains { span in
             if span.mathMl?.isEmpty == false { return true }
-            if !span.inlineCode && span.linkUrl == nil && span.text.contains("$") {
-                return Self.containsInlineDollarMath(span.text)
-            }
-            return false
+            return !span.inlineCode && span.linkUrl == nil && span.text.contains("$")
         }
     }
 
     var body: some View {
-        if !hasInlineMath {
-            let attr = OrbitMacStageMarkdownView.buildAttributedString(
-                from: spans,
-                baseSize: baseSize,
-                baseWeight: baseWeight,
-                codeSize: codeSize,
-                isDark: palette.isDark,
-                highlightQuery: highlightQuery,
-                subagentMatcher: subagentMatcher,
-                subagentKeyTag: subagentKeyTag
-            )
-            if !attr.characters.isEmpty {
-                Text(attr)
-                    .lineSpacing(lineSpacing)
-                    .foregroundStyle(foregroundColor)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
-        } else {
-            let segments = buildSegments()
+        let parsedSegments: [InlineSegment]? = mightContainInlineMath ? buildSegmentsIfHasMath() : nil
+        if let segments = parsedSegments {
             let _ = mathSnapshotVersion
             buildCombinedText(segments: segments)
                 .lineSpacing(lineSpacing)
@@ -1362,6 +1556,25 @@ private struct OrbitMacRichInlineTextView: View {
                 .task(id: mathTaskKey(for: segments)) {
                     await populateInlineMathCache(for: segments)
                 }
+        } else {
+            let attr = OrbitMacStageMarkdownView.buildAttributedString(
+                from: spans,
+                baseSize: baseSize,
+                baseWeight: baseWeight,
+                codeSize: codeSize,
+                isDark: palette.isDark,
+                highlightQuery: highlightQuery,
+                subagentMatcher: subagentMatcher,
+                subagentKeyTag: subagentKeyTag,
+                skipCacheWrite: isStreamingTail
+            )
+            if !attr.characters.isEmpty {
+                Text(attr)
+                    .lineSpacing(lineSpacing)
+                    .foregroundStyle(foregroundColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
         }
     }
 
@@ -1378,34 +1591,38 @@ private struct OrbitMacRichInlineTextView: View {
                     isDark: palette.isDark,
                     highlightQuery: highlightQuery,
                     subagentMatcher: subagentMatcher,
-                    subagentKeyTag: subagentKeyTag
+                    subagentKeyTag: subagentKeyTag,
+                    skipCacheWrite: isStreamingTail
                 )
-                combined = combined + Text(attr)
+                combined = Text("\(combined)\(Text(attr))")
 
             case let .math(latex, _, unicodeFallback):
-                if let cached = OrbitMathLatexRenderer.shared.cached(
+                if let cached = OrbitMathLatexRenderer.shared.peekCached(
                     latex: latex,
                     isDisplay: false,
                     isDark: palette.isDark,
                     fontSize: baseSize
                 ) {
                     let offset = -max(1.5, (cached.logicalSize.height - baseSize) * 0.35)
-                    combined = combined + Text(Image(nsImage: cached.image)).baselineOffset(offset)
+                    let imgText = Text(Image(nsImage: cached.image)).baselineOffset(offset)
+                    combined = Text("\(combined)\(imgText)")
                 } else {
                     let fallback = (unicodeFallback?.isEmpty == false ? unicodeFallback : nil)
                         ?? OrbitMathLatexRenderer.latexToUnicodeFallback(latex)
                     var piece = AttributedString(fallback.isEmpty ? latex : fallback)
                     piece.font = .system(size: baseSize, weight: baseWeight, design: .serif).italic()
-                    combined = combined + Text(piece)
+                    combined = Text("\(combined)\(Text(piece))")
                 }
             }
         }
         return combined
     }
 
-    private func buildSegments() -> [InlineSegment] {
+    /// Single-pass segment builder returning `nil` if no real math segments exist (avoids double regex scan).
+    private func buildSegmentsIfHasMath() -> [InlineSegment]? {
         var out: [InlineSegment] = []
         var buffer: [FfiInlineSpan] = []
+        var foundMath = false
 
         func flushBuffer() {
             if !buffer.isEmpty {
@@ -1418,11 +1635,13 @@ private struct OrbitMacRichInlineTextView: View {
             if let mml = span.mathMl, !mml.isEmpty {
                 flushBuffer()
                 out.append(.math(latex: span.text, mathMl: mml, unicodeFallback: span.mathUnicode))
+                foundMath = true
                 continue
             }
             if !span.inlineCode && span.linkUrl == nil && span.text.contains("$") {
                 let parts = Self.splitInlineDollarMath(span.text)
-                if parts.count > 1 || (parts.count == 1 && parts[0].isMath) {
+                if parts.contains(where: { $0.isMath }) {
+                    foundMath = true
                     for part in parts {
                         if part.isMath {
                             flushBuffer()
@@ -1438,6 +1657,7 @@ private struct OrbitMacRichInlineTextView: View {
             }
             buffer.append(span)
         }
+        guard foundMath else { return nil }
         flushBuffer()
         return out
     }
@@ -1446,6 +1666,7 @@ private struct OrbitMacRichInlineTextView: View {
         var hasher = Hasher()
         hasher.combine(palette.isDark)
         hasher.combine(Int((baseSize * 10).rounded()))
+        hasher.combine(isStreamingTail)
         for seg in segments {
             if case let .math(latex, _, _) = seg {
                 hasher.combine(latex)
@@ -1455,11 +1676,19 @@ private struct OrbitMacRichInlineTextView: View {
     }
 
     private func populateInlineMathCache(for segments: [InlineSegment]) async {
+        if isStreamingTail {
+            do {
+                try await Task.sleep(nanoseconds: 280_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+        }
         var didUpdate = false
         for seg in segments {
             guard !Task.isCancelled else { return }
             if case let .math(latex, mathMl, _) = seg {
-                if OrbitMathLatexRenderer.shared.cached(
+                if OrbitMathLatexRenderer.shared.peekCached(
                     latex: latex,
                     isDisplay: false,
                     isDark: palette.isDark,
@@ -1482,17 +1711,30 @@ private struct OrbitMacRichInlineTextView: View {
         }
     }
 
+    /// Rejects shell env vars (`$HOME/$USER`), currency ranges (`$10-$20`), and escaped dollars (`\$`),
+    /// while matching genuine inline LaTeX (`$x^2 + y^2$`, `$\alpha_i$`, `$x$的平方`).
     private static let inlineDollarRegex = try? NSRegularExpression(
-        pattern: #"(?<!\\)\$(?!\s|\$)([^\n$]+?)(?<!\s|\\)\$(?!\$)"#
+        pattern: #"(?<![\\A-Za-z0-9_])\$(?!\s|\$)([^\n$]+?)(?<!\s|\\)\$(?![\$A-Za-z0-9_])"#
     )
 
-    private static func containsInlineDollarMath(_ text: String) -> Bool {
-        guard let regex = inlineDollarRegex else { return false }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.firstMatch(in: text, options: [], range: range) != nil
+    private static func isPlausibleInlineMath(_ inner: String) -> Bool {
+        let trimmed = inner.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed.count <= 240 else { return false }
+        // Reject currency amounts like `$100` / `$1,200.50` / `$50%` unless they contain math syntax.
+        if let first = trimmed.first, first.isNumber {
+            let hasMathSyntax = trimmed.contains { ch in
+                ch == "\\" || ch == "^" || ch == "_" || ch == "=" || ch == "<" || ch == ">"
+                    || ch == "+" || ch == "*" || ch == "/" || ch == "(" || ch == ")" || ch == "{"
+                    || ch == "}"
+            }
+            if !hasMathSyntax {
+                return false
+            }
+        }
+        return true
     }
 
-    private static func splitInlineDollarMath(_ text: String) -> [(text: String, isMath: Bool)] {
+    static func splitInlineDollarMath(_ text: String) -> [(text: String, isMath: Bool)] {
         guard let regex = inlineDollarRegex else { return [(text, false)] }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         let matches = regex.matches(in: text, options: [], range: range)
@@ -1500,18 +1742,23 @@ private struct OrbitMacRichInlineTextView: View {
 
         var parts: [(String, Bool)] = []
         var cursor = text.startIndex
+        var matchedAny = false
         for match in matches {
             guard let fullRange = Range(match.range, in: text),
                   let innerRange = Range(match.range(at: 1), in: text),
                   fullRange.lowerBound >= cursor else {
                 continue
             }
+            let inner = String(text[innerRange])
+            guard isPlausibleInlineMath(inner) else { continue }
             if fullRange.lowerBound > cursor {
                 parts.append((String(text[cursor..<fullRange.lowerBound]), false))
             }
-            parts.append((String(text[innerRange]), true))
+            parts.append((inner, true))
             cursor = fullRange.upperBound
+            matchedAny = true
         }
+        guard matchedAny else { return [(text, false)] }
         if cursor < text.endIndex {
             parts.append((String(text[cursor..<text.endIndex]), false))
         }
@@ -1533,11 +1780,12 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
     let isDark: Bool
     let highlightQuery: String
     let compact: Bool
+    let isStreamingTail: Bool
     let router: OrbitMacStageActionRouter
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var wrapLines: Bool = false
-    @State private var showLineNumbers: Bool
+    @State private var userLineNumbersOverride: Bool? = nil
     @State private var userExpandedOverride: Bool?
     @State private var terminalFeedback: String?
     @State private var feedbackResetTask: Task<Void, Never>?
@@ -1551,6 +1799,7 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
         isDark: Bool,
         highlightQuery: String,
         compact: Bool = false,
+        isStreamingTail: Bool = false,
         router: OrbitMacStageActionRouter
     ) {
         self.language = language
@@ -1561,25 +1810,34 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
         self.isDark = isDark
         self.highlightQuery = highlightQuery
         self.compact = compact
+        self.isStreamingTail = isStreamingTail
         self.router = router
 
-        let count = Self.computeLineCount(rawCode: rawCode, lines: lines)
-        _showLineNumbers = State(initialValue: count > 2)
         let key = Self.expansionStorageKey(contentHash: contentHash, language: language, rawCode: rawCode)
-        _userExpandedOverride = State(initialValue: OrbitStageCodeBlockExpansionStore.shared.value(for: key))
+        _userExpandedOverride = State(initialValue: OrbitStageCodeBlockExpansionStore.shared.peek(for: key))
     }
 
     static func == (lhs: OrbitMacStageCodeBlockView, rhs: OrbitMacStageCodeBlockView) -> Bool {
-        lhs.router === rhs.router
+        guard lhs.router === rhs.router
             && lhs.contentHash == rhs.contentHash
             && lhs.language == rhs.language
             && lhs.codeFontSize == rhs.codeFontSize
             && lhs.isDark == rhs.isDark
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.compact == rhs.compact
+            && lhs.isStreamingTail == rhs.isStreamingTail
             && lhs.lines.count == rhs.lines.count
-            && lhs.rawCode == rhs.rawCode
-            && (!lhs.contentHash.isEmpty || lhs.lines == rhs.lines)
+            && lhs.rawCode.utf8.count == rhs.rawCode.utf8.count else {
+            return false
+        }
+        if !lhs.contentHash.isEmpty {
+            return true
+        }
+        return lhs.rawCode == rhs.rawCode && lhs.lines == rhs.lines
+    }
+
+    private var showLineNumbers: Bool {
+        userLineNumbersOverride ?? (totalLineCount > 2)
     }
 
     private static func computeLineCount(rawCode: String, lines: [FfiHighlightedLine]) -> Int {
@@ -1797,7 +2055,7 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
             }
 
             Button {
-                showLineNumbers.toggle()
+                userLineNumbersOverride = !showLineNumbers
             } label: {
                 Image(systemName: "list.number")
                     .font(.system(size: 11, weight: .medium))
@@ -1867,7 +2125,7 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
     }
 
     private func lineNumberGutter(lineCount: Int) -> some View {
-        let numbers = (1...lineCount).map(String.init).joined(separator: "\n")
+        let numbers = OrbitStageMarkdownCache.gutterText(lineCount: lineCount)
         return Text(numbers)
             .font(.system(size: codeFontSize, design: .monospaced).monospacedDigit())
             .lineSpacing(3.5)
@@ -1931,38 +2189,48 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
     }
 
     private func buildPerLineAttributedRows(limit: Int) -> [AttributedString] {
-        let baseFont = OrbitStageMarkdownCache.monospacedFont(size: codeFontSize, bold: false, italic: false)
-        if !lines.isEmpty {
-            let sliced = lines.prefix(limit)
-            return sliced.map { line in
-                let mutable = NSMutableAttributedString()
-                mutable.beginEditing()
-                for token in line.tokens {
-                    let font = (token.bold || token.italic)
-                        ? OrbitStageMarkdownCache.monospacedFont(size: codeFontSize, bold: token.bold, italic: token.italic)
-                        : baseFont
-                    let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
-                    mutable.append(NSAttributedString(
-                        string: token.text,
-                        attributes: [.font: font, .foregroundColor: NSColor.orbitHex(hex)]
-                    ))
+        OrbitStageMarkdownCache.cachedWrappedCode(
+            contentHash: contentHash,
+            rawCode: rawCode,
+            limit: limit,
+            codeFontSize: codeFontSize,
+            isDark: isDark,
+            highlightQuery: highlightQuery,
+            skipCacheWrite: isStreamingTail
+        ) {
+            let baseFont = OrbitStageMarkdownCache.monospacedFont(size: codeFontSize, bold: false, italic: false)
+            if !lines.isEmpty {
+                let sliced = lines.prefix(limit)
+                return sliced.map { line in
+                    let mutable = NSMutableAttributedString()
+                    mutable.beginEditing()
+                    for token in line.tokens {
+                        let font = (token.bold || token.italic)
+                            ? OrbitStageMarkdownCache.monospacedFont(size: codeFontSize, bold: token.bold, italic: token.italic)
+                            : baseFont
+                        let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
+                        mutable.append(NSAttributedString(
+                            string: token.text,
+                            attributes: [.font: font, .foregroundColor: NSColor.orbitHex(hex)]
+                        ))
+                    }
+                    if mutable.length == 0 {
+                        mutable.append(NSAttributedString(string: " ", attributes: [.font: baseFont]))
+                    }
+                    mutable.endEditing()
+                    var out = AttributedString(mutable)
+                    OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &out)
+                    return out
                 }
-                if mutable.length == 0 {
-                    mutable.append(NSAttributedString(string: " ", attributes: [.font: baseFont]))
-                }
-                mutable.endEditing()
-                var out = AttributedString(mutable)
-                OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &out)
-                return out
             }
-        }
-        let rawLines = rawCode.split(separator: "\n", omittingEmptySubsequences: false).prefix(limit)
-        return rawLines.map { sub in
-            var plain = AttributedString(sub.isEmpty ? " " : String(sub))
-            plain.font = .system(size: codeFontSize, design: .monospaced)
-            plain.foregroundColor = Color(nsColor: .labelColor)
-            OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &plain)
-            return plain
+            let rawLines = rawCode.split(separator: "\n", omittingEmptySubsequences: false).prefix(limit)
+            return rawLines.map { sub in
+                var plain = AttributedString(sub.isEmpty ? " " : String(sub))
+                plain.font = .system(size: codeFontSize, design: .monospaced)
+                plain.foregroundColor = Color(nsColor: .labelColor)
+                OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &plain)
+                return plain
+            }
         }
     }
 
@@ -1988,7 +2256,8 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
             lineCount: sliceLines.count,
             codeFontSize: codeFontSize,
             isDark: isDark,
-            highlightQuery: highlightQuery
+            highlightQuery: highlightQuery,
+            skipCacheWrite: isStreamingTail
         ) {
             if sliceLines.isEmpty {
                 var plain = AttributedString(sliceRaw)
@@ -2143,7 +2412,8 @@ private struct OrbitMacStageInlineMediaCard: View {
     let router: OrbitMacStageActionRouter
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var resolvedURL: URL?
+    @State private var loadedImage: NSImage?
+    @State private var didFailLoading: Bool = false
     @State private var didFinishResolving: Bool = false
     @State private var isHovered: Bool = false
     @State private var retryNonce: UInt64 = 0
@@ -2160,11 +2430,6 @@ private struct OrbitMacStageInlineMediaCard: View {
         return name.isEmpty ? pathOrUrl : name
     }
 
-    private var inlinePreviewImageURL: URL? {
-        guard let resolvedURL else { return nil }
-        return OrbitMacMediaURLHelper.imagePreviewURL(from: resolvedURL, maxEdge: 1280, quality: 82) ?? resolvedURL
-    }
-
     private var captionText: String? {
         let trimmedAlt = alt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAlt.isEmpty else { return nil }
@@ -2174,32 +2439,21 @@ private struct OrbitMacStageInlineMediaCard: View {
 
     var body: some View {
         Group {
-            if modality == .image, let imageURL = inlinePreviewImageURL {
+            if modality == .image, let loadedImage {
                 VStack(alignment: .leading, spacing: 5) {
                     ZStack(alignment: .topTrailing) {
                         Button {
                             router.onOpenMedia(pathOrUrl, displayTitle, mediaKind)
                         } label: {
-                            AsyncImage(url: imageURL) { phase in
-                                switch phase {
-                                case let .success(image):
-                                    image
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fit)
-                                        .frame(maxWidth: 460, maxHeight: 280)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 0.5)
-                                        )
-                                case .failure:
-                                    imageFailureCard
-                                case .empty:
-                                    imageLoadingPlaceholder
-                                @unknown default:
-                                    attachmentCardFallback
-                                }
-                            }
+                            Image(nsImage: loadedImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(maxWidth: 460, maxHeight: 280)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 0.5)
+                                )
                         }
                         .buttonStyle(.plain)
                         .help(OrbitL10n.fmt("Preview %@", displayTitle))
@@ -2233,6 +2487,8 @@ private struct OrbitMacStageInlineMediaCard: View {
                             .lineLimit(2)
                     }
                 }
+            } else if modality == .image && didFailLoading {
+                imageFailureCard
             } else if modality == .image && !didFinishResolving {
                 imageLoadingPlaceholder
             } else {
@@ -2241,14 +2497,34 @@ private struct OrbitMacStageInlineMediaCard: View {
         }
         .task(id: "\(pathOrUrl)::\(retryNonce)") {
             guard modality == .image else { return }
+            didFailLoading = false
             didFinishResolving = false
+            let resolvedURL: URL?
             if let direct = OrbitMacAppStore.isAllowedDirectRemoteMediaURL(pathOrUrl) {
                 resolvedURL = direct
             } else if let onResolveMediaURL = router.onResolveMediaURL {
                 resolvedURL = await onResolveMediaURL(pathOrUrl)
             } else if let store = router.resolvedStore {
                 resolvedURL = await store.resolveMediaURLAsync(pathOrUrl: pathOrUrl)
+            } else {
+                resolvedURL = nil
             }
+            guard !Task.isCancelled else { return }
+            guard let resolvedURL else {
+                loadedImage = nil
+                didFinishResolving = true
+                return
+            }
+            let previewURL = OrbitMacMediaURLHelper.imagePreviewURL(from: resolvedURL, maxEdge: 1280, quality: 82) ?? resolvedURL
+            if let cached = OrbitStageImageCache.shared.cachedImage(for: previewURL, maxPixelDimension: 1024) {
+                loadedImage = cached
+                didFinishResolving = true
+                return
+            }
+            let image = await OrbitStageImageCache.shared.loadImage(url: previewURL, maxPixelDimension: 1024)
+            guard !Task.isCancelled else { return }
+            loadedImage = image
+            didFailLoading = (image == nil)
             didFinishResolving = true
         }
     }

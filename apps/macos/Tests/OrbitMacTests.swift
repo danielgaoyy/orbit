@@ -4585,4 +4585,314 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertLessThanOrEqual(compact.width, 760)
         XCTAssertLessThanOrEqual(compact.height, 520)
     }
+
+    @MainActor
+    func testStagePerformanceInvariantsAndRegressionFixes() throws {
+        func makePerfCard(
+            agentId: String,
+            title: String,
+            latestSeq: UInt64,
+            updatedAtRfc3339: String,
+            isForegroundRunning: Bool
+        ) -> FfiAgentCard {
+            FfiAgentCard(
+                agentId: agentId,
+                workspaceId: "ws1",
+                cwd: "/Users/jess/Code/orbit",
+                title: title,
+                provider: .claudeCode,
+                providerLabel: "Claude Code",
+                model: "claude-opus-4-6",
+                effort: .medium,
+                fastMode: false,
+                mode: .acceptEdits,
+                statusLabel: isForegroundRunning ? "Running" : "Idle",
+                isRunning: isForegroundRunning,
+                hasBackgroundTasks: false,
+                hasArmedTimers: false,
+                hasRunningSubagents: false,
+                hasPendingAsyncWork: false,
+                isAwaitingPermission: false,
+                parentAgentId: nil,
+                parentHostId: nil,
+                archivedAtRfc3339: nil,
+                handle: nil,
+                clusterSuggestion: nil,
+                worktreeBranch: nil,
+                taskSummary: nil,
+                forkedFromAgentId: nil,
+                forkedAtSeq: nil,
+                acpAgentId: nil,
+                attentionLabel: nil,
+                latestSeq: latestSeq,
+                createdAtRfc3339: "2026-12-19T00:00:00Z",
+                lastHumanPromptAtRfc3339: "2026-12-19T00:00:00Z",
+                updatedAtRfc3339: updatedAtRfc3339,
+                isPinned: false,
+                seenSeq: latestSeq,
+                isUnread: false,
+                queuedPrompts: [],
+                labels: [:],
+                isPersonalRouter: false,
+                isForegroundRunning: isForegroundRunning
+            )
+        }
+
+        func makePerfTurn(key: String, turnIndex: UInt32, anchorSeq: UInt64, prompt: String, reply: String) -> FfiStageTurn {
+            let promptItem = FfiTimelineItem.userPrompt(
+                seq: anchorSeq,
+                messageId: "u-\(key)",
+                text: prompt,
+                displayText: prompt,
+                slashDirective: nil,
+                badges: [],
+                inferredBadges: [],
+                blocks: [],
+                timestampMs: 1_700_000_000_000
+            )
+            let replyItem = FfiTimelineItem.assistantMessage(
+                seq: anchorSeq + 1,
+                itemId: "a-\(key)",
+                text: reply,
+                streaming: false,
+                blocks: [],
+                timestampMs: 1_700_000_001_000
+            )
+            let replySeg = FfiTurnLiveSegment.assistantMessage(key: "\(key):reply", item: replyItem)
+            return FfiStageTurn(
+                key: key,
+                turnIndex: turnIndex,
+                anchorSeq: anchorSeq,
+                userPrompt: promptItem,
+                agentMessage: nil,
+                isCompactionCommand: false,
+                foldedSteps: [],
+                workCounts: FfiTurnWorkCounts(
+                    editedFileCount: 0,
+                    createdFileCount: 0,
+                    commandCount: 0,
+                    readFileCount: 0,
+                    searchCount: 0,
+                    subagentCount: 0,
+                    mcpServerCount: 0,
+                    otherToolCount: 0,
+                    thoughtCount: 0,
+                    narrationCount: 0,
+                    actionSteps: 0,
+                    totalSteps: 0,
+                    failedCount: 0,
+                    deniedCount: 0,
+                    unrecoveredFailureCount: 0,
+                    additions: 0,
+                    deletions: 0
+                ),
+                workSummaryLabel: "",
+                workSummaryLiveLabel: "",
+                workSummaryLiveDetail: nil,
+                workSummaryIncludesFailure: false,
+                thoughtDurationMs: nil,
+                workDurationMs: nil,
+                turnDurationMs: nil,
+                terminalReply: replyItem,
+                lastAssistantReply: replyItem,
+                notices: [],
+                compactions: [],
+                liveSegments: [replySeg],
+                turnDiffs: [],
+                hasError: false,
+                hasUnrecoveredError: false,
+                hasActiveItem: false,
+                startedAtMs: 1_700_000_000_000,
+                completedAtMs: 1_700_000_001_000,
+                latestActivityMs: 1_700_000_001_000,
+                latestVisibleProgressMs: 1_700_000_001_000,
+                foldHint: nil,
+                displaySegments: [replySeg],
+                hasVisibleBody: true,
+                forkUpToSeq: nil,
+                footerReplyText: reply,
+                effectiveWorkDurationMs: nil,
+                trailingActivityStartedAtMs: nil
+            )
+        }
+
+        // 1. OrbitStageStore O(1) turnVersion stability & structural agentCard comparison
+        let scope = OrbitSessionScopeKey(hostId: "h1", agentId: "ag1")
+        let stageStore = OrbitStageStore(scope: scope, defaultTurnLimit: 40)
+        let card1 = makePerfCard(
+            agentId: "ag1",
+            title: "Perf Test",
+            latestSeq: 10,
+            updatedAtRfc3339: "2026-12-19T00:00:01Z",
+            isForegroundRunning: true
+        )
+        var card1SeqOnly = card1
+        card1SeqOnly.latestSeq = 99
+        card1SeqOnly.updatedAtRfc3339 = "2026-12-19T00:00:09Z"
+        XCTAssertTrue(
+            OrbitStageStore.agentCardEqualsStructurally(card1, card1SeqOnly),
+            "Pure per-token latestSeq/updatedAt bumps must not invalidate agentCard observers"
+        )
+        var card1StatusChanged = card1SeqOnly
+        card1StatusChanged.isForegroundRunning = false
+        XCTAssertFalse(
+            OrbitStageStore.agentCardEqualsStructurally(card1, card1StatusChanged),
+            "Structural agent state changes must still invalidate agentCard observers"
+        )
+
+        let emptyInsights = FfiSessionInsights(touchedFiles: [], backgroundTasks: [], subagents: [], detectedLocalUrls: [])
+        let turn1 = makePerfTurn(key: "t1", turnIndex: 0, anchorSeq: 1, prompt: "hello", reply: "world")
+        let turn2v1 = makePerfTurn(key: "t2", turnIndex: 1, anchorSeq: 5, prompt: "build", reply: "streaming...")
+        let initialStage = FfiAgentStage(
+            revision: 1,
+            hostId: "h1",
+            agent: card1,
+            turns: [turn1, turn2v1],
+            pendingPermissions: [],
+            pendingQuestions: [],
+            sessionTurnDiffs: [],
+            insights: emptyInsights,
+            latestSeq: 10,
+            pendingPlanApproval: nil
+        )
+        stageStore.applyFullStage(initialStage)
+        let v1Before = stageStore.turnVersion(for: "t1")
+        let v2Before = stageStore.turnVersion(for: "t2")
+        XCTAssertGreaterThan(v1Before, 0)
+        XCTAssertGreaterThan(v2Before, 0)
+        XCTAssertEqual(stageStore.cachedOrderedTurnKeys, ["t1", "t2"])
+
+        // Incremental tail delta mutating ONLY turn 2 must preserve turn 1's O(1) version!
+        let turn2v2 = makePerfTurn(key: "t2", turnIndex: 1, anchorSeq: 5, prompt: "build", reply: "streaming... done")
+        let delta = FfiAgentStageDelta(
+            revision: 2,
+            hostId: "h1",
+            agent: card1SeqOnly,
+            replaceFromTurnIndex: 1,
+            changedTurns: [turn2v2],
+            totalTurnCount: 2,
+            pendingPermissions: [],
+            pendingQuestions: [],
+            sessionTurnDiffs: [],
+            insights: emptyInsights,
+            latestSeq: 11,
+            reset: false,
+            auxRevision: 0,
+            auxUnchanged: true,
+            windowStartTurnIndex: 0,
+            hasOlderTurns: false,
+            oldestLoadedSeq: 1,
+            hasOlderHistory: false,
+            activeTurnKey: "t2",
+            pendingPlanApproval: nil
+        )
+        XCTAssertTrue(stageStore.applyDelta(delta))
+        XCTAssertEqual(stageStore.turnVersion(for: "t1"), v1Before, "Historical turn version must remain stable")
+        XCTAssertGreaterThan(stageStore.turnVersion(for: "t2"), v2Before, "Mutated tail turn must bump version")
+        XCTAssertEqual(stageStore.cachedOrderedTurnKeys, ["t1", "t2"])
+
+        // 2. OrbitStageStorePool untracked lookup matches tracked store and clears cleanly on eviction
+        let pool = OrbitStageStorePool(maxActiveStores: 4)
+        let pooled = pool.store(for: scope)
+        XCTAssertTrue(pool.existingStoreUntracked(for: scope) === pooled)
+        pool.evict(scope)
+        XCTAssertNil(pool.existingStoreUntracked(for: scope))
+
+        // 3. OrbitFleetStore revision-only bumps do not trigger false sidebarSnapshotVersion churn
+        let fleet = OrbitFleetStore()
+        let sidebar1 = FfiFleetSidebar(
+            revision: 10,
+            projects: [],
+            launchpadProjects: [],
+            needsAttention: [],
+            pinnedConversations: [],
+            sort: .updated,
+            filter: .all
+        )
+        fleet.applySidebar(sidebar1)
+        let verAfterFirst = fleet.sidebarSnapshotVersion
+        var sidebarRevOnly = sidebar1
+        sidebarRevOnly.revision = 11
+        fleet.applySidebar(sidebarRevOnly)
+        XCTAssertEqual(
+            fleet.sidebarSnapshotVersion,
+            verAfterFirst,
+            "Revision-only sidebar snapshot must not trigger false Sidebar re-renders"
+        )
+
+        // 4. OrbitSubagentNameMatcher precompiled regex & signature + ASCII directive fast path
+        let nodes = [
+            OrbitSubagentTreeNode(
+                key: "sub-1",
+                callId: "c1",
+                title: "Codebase Researcher",
+                status: .running,
+                childHostId: "h1",
+                childAgentId: "ag-sub-1",
+                parentHostId: "h1",
+                parentAgentId: "ag1",
+                depth: 1
+            ),
+        ]
+        let matcher = try XCTUnwrap(OrbitSubagentTreeLogic.buildSubagentNameMatcher(subagents: nodes))
+        XCTAssertNotEqual(matcher.signature, 0)
+        XCTAssertNotNil(matcher.matchExact("Codebase Researcher"))
+        let directives = OrbitInlineArtifactDirectives.extract(
+            from: "Check <ORBIT-ARTIFACT id=\"art-1\" title=\"Report\" /> now."
+        )
+        XCTAssertEqual(directives.count, 1)
+        XCTAssertEqual(directives.first?.id, "art-1")
+        XCTAssertTrue(OrbitInlineArtifactDirectives.extract(from: "Plain streaming text without tags").isEmpty)
+
+        // 5. parseWaitAgentsToolCall fast-path rejects unrelated tools before JSON parsing
+        XCTAssertNil(OrbitStageParityLogic.parseWaitAgentsToolCall(toolName: "read_file", argumentsJson: "{invalid-json"))
+        XCTAssertEqual(
+            OrbitStageParityLogic.parseWaitAgentsToolCall(
+                toolName: "wait_agents",
+                argumentsJson: #"{"agent_ids":["a","b"]}"#
+            ),
+            2
+        )
+
+        // 6. OrbitMacStageLogic single-pass findMatchesWithOccurrences + >64KB diff cache + unflipped originYForTurn
+        let findTurns = [
+            makePerfTurn(key: "ft-1", turnIndex: 0, anchorSeq: 10, prompt: "alpha beta alpha", reply: "alpha again"),
+            makePerfTurn(key: "ft-2", turnIndex: 1, anchorSeq: 20, prompt: "unrelated", reply: "nothing here"),
+        ]
+        let findSummaries = OrbitMacStageLogic.findMatchesWithOccurrences(
+            query: "alpha",
+            in: findTurns,
+            maxOccurrencesPerTurn: 25
+        )
+        XCTAssertEqual(findSummaries.count, 1)
+        XCTAssertEqual(findSummaries.first?.turnKey, "ft-1")
+        XCTAssertEqual(findSummaries.first?.occurrenceCount, 3)
+
+        let largeDiff = "@@ -1,2 +1,2 @@\n" + String(repeating: "+let line = 12345678901234567890\n", count: 2_500)
+        XCTAssertGreaterThan(largeDiff.utf8.count, 65_536)
+        let parsedLarge1 = OrbitMacStageLogic.parseUnifiedDiffFallback(largeDiff)
+        let parsedLarge2 = OrbitMacStageLogic.parseUnifiedDiffFallback(largeDiff)
+        XCTAssertEqual(parsedLarge1.count, parsedLarge2.count)
+        XCTAssertGreaterThan(parsedLarge1.count, 2_000)
+
+        let unflipped = OrbitMacStageScrollGeometry(
+            documentHeight: 2000,
+            visibleHeight: 500,
+            contentOriginY: 0,
+            topInset: 40,
+            bottomInset: 20,
+            isFlipped: false
+        )
+        // maxOriginY = 2000 + 20 - 500 = 1520; at frameMinY = 300, topPadding = 16 -> 1520 - 284 = 1236
+        XCTAssertEqual(unflipped.originYForTurn(frameMinY: 300, topPadding: 16), 1236)
+
+        // 7. Inline `$...$` math splitter rejects currency ranges & env vars while matching real LaTeX
+        let currencyParts = OrbitMacRichInlineTextView.splitInlineDollarMath("Budget is $10-$20 or $5 to $10.")
+        XCTAssertFalse(currencyParts.contains(where: \.isMath), "Currency ranges must not trigger inline math")
+        let envParts = OrbitMacRichInlineTextView.splitInlineDollarMath("Path is $HOME/$USER/bin.")
+        XCTAssertFalse(envParts.contains(where: \.isMath), "Shell env vars must not trigger inline math")
+        let latexParts = OrbitMacRichInlineTextView.splitInlineDollarMath("Formula $x^2 + y^2$ and $x$的平方.")
+        let mathChunks = latexParts.filter(\.isMath).map(\.text)
+        XCTAssertEqual(mathChunks, ["x^2 + y^2", "x"])
+    }
 }

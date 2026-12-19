@@ -663,6 +663,14 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         stageController.performFindBarAction()
     }
 
+    func performStageFindNext() {
+        stageController.performFindNextAction()
+    }
+
+    func performStageFindPrevious() {
+        stageController.performFindPreviousAction()
+    }
+
     func focusSidebarSearch() {
         onOpenCommandPalette()
     }

@@ -959,6 +959,30 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         activeWorkspaceController?.performStageFind()
     }
 
+    @objc func findNextInStageAction(_ sender: Any?) {
+        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
+           textView.usesFindBar,
+           !(textView is OrbitMacComposerTextView) {
+            let findItem = NSMenuItem()
+            findItem.tag = Int(NSTextFinder.Action.nextMatch.rawValue)
+            textView.performFindPanelAction(findItem)
+            return
+        }
+        activeWorkspaceController?.performStageFindNext()
+    }
+
+    @objc func findPreviousInStageAction(_ sender: Any?) {
+        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
+           textView.usesFindBar,
+           !(textView is OrbitMacComposerTextView) {
+            let findItem = NSMenuItem()
+            findItem.tag = Int(NSTextFinder.Action.previousMatch.rawValue)
+            textView.performFindPanelAction(findItem)
+            return
+        }
+        activeWorkspaceController?.performStageFindPrevious()
+    }
+
     @objc func focusSidebarSearchAction(_ sender: Any?) {
         activeWorkspaceController?.focusSidebarSearch()
     }

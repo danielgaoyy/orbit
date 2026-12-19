@@ -494,6 +494,45 @@ mod tests {
         assert!(
             matches!(run_mode.command, Commands::Run(ref o) if o.auto_approve && o.mode == Some(CliMode::FullAccess))
         );
+        let run_parent = Cli::try_parse_from(["orbit", "run", "--parent", "ag_p1", "hello"])
+            .expect("run --parent");
+        assert!(
+            matches!(run_parent.command, Commands::Run(ref o) if o.parent.as_deref() == Some("ag_p1") && !o.conversation)
+        );
+        let run_conv = Cli::try_parse_from(["orbit", "run", "--conversation", "hello"])
+            .expect("run --conversation");
+        assert!(matches!(run_conv.command, Commands::Run(ref o) if o.conversation));
+        assert!(
+            Cli::try_parse_from(["orbit", "run", "--conversation", "--background", "hello"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "orbit",
+                "run",
+                "--conversation",
+                "--parent",
+                "ag_p1",
+                "hello"
+            ])
+            .is_err()
+        );
+        let fork_parent = Cli::try_parse_from(["orbit", "fork", "ag_src", "--parent", "ag_p1"])
+            .expect("fork --parent");
+        assert!(
+            matches!(fork_parent.command, Commands::Fork(ref f) if f.parent.as_deref() == Some("ag_p1"))
+        );
+        assert!(
+            Cli::try_parse_from([
+                "orbit",
+                "fork",
+                "ag_src",
+                "--conversation",
+                "--parent",
+                "ag_p1"
+            ])
+            .is_err()
+        );
         let send_short =
             Cli::try_parse_from(["orbit", "send", "-y", "ag_1", "go"]).expect("send short");
         assert!(matches!(send_short.command, Commands::Send(ref s) if s.auto_approve));

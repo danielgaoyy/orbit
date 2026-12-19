@@ -13,7 +13,7 @@ import type {
   SidebarConversationView,
   SidebarProjectGroupView,
 } from "../../lib/orbit-ipc.ts";
-import { isSubagentCard } from "../../lib/session-tier.ts";
+import { isHiddenFromSidebarCard, isSubagentCard } from "../../lib/session-tier.ts";
 import type {
   ArchivedThreadEntry,
   SidebarProjectSort,
@@ -157,7 +157,7 @@ export function sortWorkspaceGroupsByRecentHumanPrompt<
 ): W[] {
   const maxByWs = new Map<string, number>();
   for (const ag of agents) {
-    if (ag.archived_at_rfc3339 || ag.background || isSubagentCard(ag)) continue;
+    if (ag.archived_at_rfc3339 || ag.background || isHiddenFromSidebarCard(ag)) continue;
     const ts = effectiveHumanPromptSortMs(ag);
     const prev = maxByWs.get(ag.workspace_id) ?? 0;
     if (ts > prev) maxByWs.set(ag.workspace_id, ts);
@@ -591,7 +591,7 @@ export function buildSidebarDisplayModel(input: BuildSidebarModelInput): Sidebar
   const filteredAttentionItems: SidebarAttentionItem[] = [];
   const attentionThreadKeySet = new Set<string>();
   for (const conv of sidebarView?.needs_attention ?? []) {
-    if (isSubagentCard(conv.agent) || isSidebarAgentArchived(conv.host_id, conv.agent, archivedThreads)) continue;
+    if (isHiddenFromSidebarCard(conv.agent) || isSidebarAgentArchived(conv.host_id, conv.agent, archivedThreads)) continue;
     const host = hostById.get(conv.host_id);
     if (!host) continue;
     const tKey = threadKey(conv.host_id, conv.agent.agent_id);
@@ -630,7 +630,7 @@ export function buildSidebarDisplayModel(input: BuildSidebarModelInput): Sidebar
   const filteredPinnedEntries: SidebarPinnedEntry[] = [];
   const pinnedThreadKeySet = new Set<string>();
   for (const conv of sidebarView?.pinned_conversations ?? []) {
-    if (isSubagentCard(conv.agent) || isSidebarAgentArchived(conv.host_id, conv.agent, archivedThreads)) continue;
+    if (isHiddenFromSidebarCard(conv.agent) || isSidebarAgentArchived(conv.host_id, conv.agent, archivedThreads)) continue;
     const host = hostById.get(conv.host_id);
     if (!host) continue;
     const tKey = threadKey(conv.host_id, conv.agent.agent_id);
@@ -699,7 +699,7 @@ export function buildSidebarDisplayModel(input: BuildSidebarModelInput): Sidebar
     const hasCuratedWorkspaces = (proj.workspaces ?? []).some((w) => w.is_curated !== false);
 
     const visibleConversations = proj.conversations.filter((c) => {
-      if (c.agent.background || isSubagentCard(c.agent)) return false;
+      if (c.agent.background || isHiddenFromSidebarCard(c.agent)) return false;
       if (isSidebarAgentArchived(proj.host_id, c.agent, archivedThreads)) return false;
       return true;
     });

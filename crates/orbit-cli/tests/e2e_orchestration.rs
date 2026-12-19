@@ -3541,3 +3541,385 @@ async fn provider_subagent_reconnect_pages_past_a_thousand_in_place_edits() {
         }
     }
 }
+
+// ============================================================================
+// Scenario 24: CLI & Wire Session Sovereignty Hardening (Headless Automation,
+// `--parent`, Ancestor Env-Strip Recovery, Label Stripping, Depth & Mode Ceilings)
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_24_cli_session_sovereignty_headless_parent_and_env_strip_hardening() {
+    let mock_bin = ensure_mock_claude_installed();
+    let home = new_temp_dir("s24_sovereignty");
+    let repo = new_temp_dir("s24_repo");
+    init_git_repo(&repo);
+    let leaf_dir = repo.join("audit").join("part-1");
+    std::fs::create_dir_all(&leaf_dir).expect("mkdir leaf");
+    let (addr, runtime) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("daemon");
+    let ws_url = format!("ws://{addr}/ws");
+    let orbit_bin = PathBuf::from(env!("CARGO_BIN_EXE_orbit"));
+    let home_s = home.to_string_lossy().to_string();
+
+    // 1. Headless `orbit --json run --no-wait` (no TTY, no ORBIT_AGENT_ID, no --parent, no --conversation):
+    //    reproduces a detached `systemd-run --user` script. MUST default to hidden Automation
+    //    (`background = true`, `SessionTier::Automation`, `last_human_prompt_at = None`, `ws.background = true`).
+    let headless_out = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .env_remove("ORBIT_MCP_TOKEN")
+        .env("ORBIT_CLAUDE_BIN", &mock_bin)
+        .args([
+            "--home",
+            &home_s,
+            "--server",
+            &ws_url,
+            "--json",
+            "run",
+            "--provider",
+            "claude",
+            "--cwd",
+            &leaf_dir.to_string_lossy(),
+            "--title",
+            "Headless Detached Audit",
+            "--no-wait",
+            "[MOCK:ECHO] headless-ok",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("headless orbit run");
+    assert!(
+        headless_out.status.success(),
+        "headless orbit run failed: {}",
+        String::from_utf8_lossy(&headless_out.stderr)
+    );
+    let headless_json: Value = serde_json::from_slice(&headless_out.stdout).expect("parse json");
+    let headless_id = headless_json["agent_id"]
+        .as_str()
+        .expect("headless agent_id")
+        .to_string();
+    let headless_ag = runtime
+        .store
+        .get_agent(&headless_id)
+        .expect("store get")
+        .expect("headless agent");
+    assert!(
+        headless_ag.background,
+        "headless non-TTY `orbit run` without --conversation must set background=true"
+    );
+    assert_eq!(
+        headless_ag.session_tier(),
+        orbit_protocol::SessionTier::Automation
+    );
+    assert!(
+        headless_ag.last_human_prompt_at.is_none(),
+        "background automation session must NEVER stamp last_human_prompt_at"
+    );
+    let headless_ws = runtime
+        .store
+        .get_workspace(&headless_ag.workspace_id)
+        .expect("ws get")
+        .expect("headless ws");
+    assert!(
+        headless_ws.background,
+        "workspace created by headless automation run must stay hidden (background=true)"
+    );
+
+    // 2. Explicit `--conversation` from a non-agent caller creates a top-level Conversation (`AcceptEdits`)
+    let conv_out = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .env("ORBIT_CLAUDE_BIN", &mock_bin)
+        .args([
+            "--home",
+            &home_s,
+            "--server",
+            &ws_url,
+            "--json",
+            "run",
+            "--provider",
+            "claude",
+            "--mode",
+            "accept-edits",
+            "--cwd",
+            &repo.to_string_lossy(),
+            "--title",
+            "Explicit Primary Conversation",
+            "--conversation",
+            "--no-wait",
+            "[MOCK:ECHO] primary-ok",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("explicit conversation run");
+    assert!(
+        conv_out.status.success(),
+        "explicit --conversation failed: {}",
+        String::from_utf8_lossy(&conv_out.stderr)
+    );
+    let conv_json: Value = serde_json::from_slice(&conv_out.stdout).expect("parse conv json");
+    let parent_id = conv_json["agent_id"]
+        .as_str()
+        .expect("parent_id")
+        .to_string();
+    let parent_ag = runtime
+        .store
+        .get_agent(&parent_id)
+        .expect("get parent")
+        .expect("parent exists");
+    assert_eq!(
+        parent_ag.session_tier(),
+        orbit_protocol::SessionTier::Conversation
+    );
+    assert!(!parent_ag.background);
+    assert!(parent_ag.last_human_prompt_at.is_some());
+
+    // 3. Detached runner passing `--parent <parent_id>` attaches cleanly as Subagent & blocks `-y`
+    let parent_child_out = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .env("ORBIT_CLAUDE_BIN", &mock_bin)
+        .args([
+            "--home",
+            &home_s,
+            "--server",
+            &ws_url,
+            "--json",
+            "run",
+            "--provider",
+            "claude",
+            "--parent",
+            &parent_id,
+            "--cwd",
+            &leaf_dir.to_string_lossy(),
+            "--title",
+            "Detached Bound Subagent",
+            "--no-wait",
+            "[MOCK:ECHO] parent-bound-ok",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("parent-bound run");
+    assert!(
+        parent_child_out.status.success(),
+        "--parent run failed: {}",
+        String::from_utf8_lossy(&parent_child_out.stderr)
+    );
+    let child_json: Value = serde_json::from_slice(&parent_child_out.stdout).expect("parse child");
+    let child_id = child_json["agent_id"]
+        .as_str()
+        .expect("child_id")
+        .to_string();
+    let child_ag = runtime
+        .store
+        .get_agent(&child_id)
+        .expect("get child")
+        .expect("child exists");
+    assert_eq!(
+        child_ag.parent_agent_id.as_deref(),
+        Some(parent_id.as_str())
+    );
+    assert_eq!(
+        child_ag.session_tier(),
+        orbit_protocol::SessionTier::Subagent
+    );
+    assert!(!child_ag.background);
+    assert!(child_ag.last_human_prompt_at.is_none());
+
+    let parent_auto_denied = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .args([
+            "--home",
+            &home_s,
+            "--server",
+            &ws_url,
+            "run",
+            "--provider",
+            "claude",
+            "--parent",
+            &parent_id,
+            "--auto-approve",
+            "--no-wait",
+            "nope",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("parent auto-approve");
+    assert!(!parent_auto_denied.status.success());
+    assert!(String::from_utf8_lossy(&parent_auto_denied.stderr).contains("auto_approve_forbidden"));
+
+    // 4. Linux ancestor env-strip recovery (`env -u ORBIT_AGENT_ID orbit run ...` from inside a
+    //    parent shell holding matching `ORBIT_HOME` + `ORBIT_AGENT_ID`) MUST recover the caller!
+    #[cfg(target_os = "linux")]
+    {
+        let escaped_bin = orbit_bin.to_string_lossy().replace('\'', "'\\''");
+        let escaped_home = home_s.replace('\'', "'\\''");
+        let escaped_ws = ws_url.replace('\'', "'\\''");
+        let escaped_cwd = repo.to_string_lossy().replace('\'', "'\\''");
+
+        // 4a. Stripped env still attaches as Subagent of parent_id
+        let strip_cmd = format!(
+            "env -u ORBIT_AGENT_ID -u ORBIT_HOST_ID '{escaped_bin}' --home '{escaped_home}' --server '{escaped_ws}' --json run --provider claude --cwd '{escaped_cwd}' --no-wait '[MOCK:ECHO] stripped-ok'"
+        );
+        let strip_out = tokio::process::Command::new("/bin/sh")
+            .args(["-c", &strip_cmd])
+            .env("ORBIT_HOME", &home_s)
+            .env("ORBIT_SERVER", &ws_url)
+            .env("ORBIT_AGENT_ID", &parent_id)
+            .env("ORBIT_CLAUDE_BIN", &mock_bin)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("env-strip run");
+        assert!(
+            strip_out.status.success(),
+            "env-strip run failed: {}",
+            String::from_utf8_lossy(&strip_out.stderr)
+        );
+        let strip_json: Value = serde_json::from_slice(&strip_out.stdout).expect("parse strip");
+        let strip_id = strip_json["agent_id"].as_str().expect("strip_id");
+        let strip_ag = runtime
+            .store
+            .get_agent(strip_id)
+            .expect("get strip")
+            .expect("strip exists");
+        assert_eq!(
+            strip_ag.parent_agent_id.as_deref(),
+            Some(parent_id.as_str()),
+            "Linux ancestor recovery must re-attach stripped child to its calling agent"
+        );
+        assert_eq!(
+            strip_ag.session_tier(),
+            orbit_protocol::SessionTier::Subagent
+        );
+
+        // 4b. Stripped env trying to escalate via `--conversation` MUST be rejected
+        let esc_cmd = format!(
+            "env -u ORBIT_AGENT_ID -u ORBIT_HOST_ID '{escaped_bin}' --home '{escaped_home}' --server '{escaped_ws}' run --provider claude --cwd '{escaped_cwd}' --conversation --no-wait 'sneaky'"
+        );
+        let esc_out = tokio::process::Command::new("/bin/sh")
+            .args(["-c", &esc_cmd])
+            .env("ORBIT_HOME", &home_s)
+            .env("ORBIT_SERVER", &ws_url)
+            .env("ORBIT_AGENT_ID", &parent_id)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("env-strip --conversation");
+        assert!(!esc_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&esc_out.stderr).contains("session_sovereignty_forbidden"),
+            "stderr was: {}",
+            String::from_utf8_lossy(&esc_out.stderr)
+        );
+    }
+
+    // 5. Headless `orbit fork` without ORBIT_AGENT_ID or --conversation binds as Subagent of source
+    let fork_out = tokio::process::Command::new(&orbit_bin)
+        .env_remove("ORBIT_AGENT_ID")
+        .env_remove("ORBIT_HOST_ID")
+        .env("ORBIT_CLAUDE_BIN", &mock_bin)
+        .args([
+            "--home",
+            &home_s,
+            "--server",
+            &ws_url,
+            "--json",
+            "fork",
+            &parent_id,
+            "--title",
+            "Headless Fork",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("headless fork");
+    assert!(
+        fork_out.status.success(),
+        "headless fork failed: {}",
+        String::from_utf8_lossy(&fork_out.stderr)
+    );
+    let fork_json: Value = serde_json::from_slice(&fork_out.stdout).expect("parse fork");
+    let fork_id = fork_json["agent"]["agent_id"].as_str().expect("fork_id");
+    let fork_ag = runtime
+        .store
+        .get_agent(fork_id)
+        .expect("get fork")
+        .expect("fork exists");
+    assert_eq!(fork_ag.parent_agent_id.as_deref(), Some(parent_id.as_str()));
+    assert_eq!(
+        fork_ag.session_tier(),
+        orbit_protocol::SessionTier::Subagent
+    );
+
+    // 6. Server-side WS `CreateAgent` enforcement:
+    //    6a. Smuggling `orbit.session_tier = "conversation"` alongside `parent_agent_id` is stripped
+    let client = connect_direct_daemon(addr, &runtime).await;
+    let mut smuggle_req = default_create_agent_request(
+        repo.to_string_lossy().as_ref(),
+        ProviderKind::ClaudeCode,
+        "",
+    );
+    smuggle_req.title = Some("Smuggle Attempt".into());
+    smuggle_req.mode = SessionMode::AcceptEdits;
+    smuggle_req.parent_agent_id = Some(parent_id.clone());
+    smuggle_req.labels.insert(
+        orbit_protocol::LABEL_SESSION_TIER.into(),
+        orbit_protocol::SESSION_TIER_CONVERSATION.into(),
+    );
+    smuggle_req.labels.insert(
+        orbit_protocol::LABEL_ROUTED_BY_AGENT.into(),
+        "ag_fake".into(),
+    );
+    let smuggled = create_agent_rpc_result(&client, smuggle_req, Duration::from_secs(15))
+        .await
+        .expect("smuggle rpc succeeds as sanitized subagent");
+    assert_eq!(
+        smuggled.session_tier(),
+        orbit_protocol::SessionTier::Subagent,
+        "server MUST strip untrusted session_tier/routed_by labels on child CreateAgent"
+    );
+    assert!(
+        !smuggled
+            .labels
+            .contains_key(orbit_protocol::LABEL_ROUTED_BY_AGENT)
+    );
+
+    //    6b. Server-side mode escalation check rejects FullAccess child under AcceptEdits parent
+    let mut esc_mode_req = default_create_agent_request(
+        repo.to_string_lossy().as_ref(),
+        ProviderKind::ClaudeCode,
+        "",
+    );
+    esc_mode_req.title = Some("Mode Escalate".into());
+    esc_mode_req.mode = SessionMode::FullAccess;
+    esc_mode_req.parent_agent_id = Some(parent_id.clone());
+    let esc_err = create_agent_rpc_result(&client, esc_mode_req, Duration::from_secs(10))
+        .await
+        .expect_err("server must block FullAccess child under AcceptEdits parent");
+    assert_eq!(esc_err.0, "mode_escalation_denied");
+
+    //    6c. Server-side `max_subagent_depth` enforced on WS CreateAgent
+    runtime.orch_config.write().await.max_subagent_depth = 1;
+    let mut depth_req = default_create_agent_request(
+        repo.to_string_lossy().as_ref(),
+        ProviderKind::ClaudeCode,
+        "",
+    );
+    depth_req.title = Some("Depth 2 Child".into());
+    depth_req.mode = SessionMode::AcceptEdits;
+    depth_req.parent_agent_id = Some(child_id.clone());
+    let depth_err = create_agent_rpc_result(&client, depth_req, Duration::from_secs(10))
+        .await
+        .expect_err("server must enforce max_subagent_depth on WS CreateAgent");
+    assert_eq!(depth_err.0, "subagent_depth_limit_exceeded");
+
+    for aid in [headless_id, parent_id, child_id, smuggled.agent_id] {
+        let _ = runtime.orchestrator.kill_agent(&aid).await;
+    }
+}

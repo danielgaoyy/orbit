@@ -501,11 +501,12 @@ pub fn build_fleet_sidebar_with_ui_prefs(
             host_groups.push(group);
         }
 
-        // 2. Group active primary conversations (strictly excluding background tasks and subagents)
+        // 2. Group active primary conversations (strictly excluding background/automation tasks and subagents)
         for (raw_agent, pinned_order) in &host.agents {
             if raw_agent.background
                 || raw_agent.archived_at_rfc3339.is_some()
                 || raw_agent.is_subagent()
+                || raw_agent.session_tier() == orbit_protocol::SessionTier::Automation
             {
                 continue;
             }

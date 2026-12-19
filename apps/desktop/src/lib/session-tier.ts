@@ -33,6 +33,19 @@ export function isSubagentCard(
   return resolveAgentSessionTier(agent) === "subagent";
 }
 
+export function isAutomationCard(
+  agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels">,
+): boolean {
+  return resolveAgentSessionTier(agent) === "automation";
+}
+
+export function isHiddenFromSidebarCard(
+  agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels">,
+): boolean {
+  const tier = resolveAgentSessionTier(agent);
+  return tier === "subagent" || tier === "automation";
+}
+
 export function isRoutedConversationCard(
   agent: Pick<AgentCardView, "labels">,
 ): boolean {

@@ -15,7 +15,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::cli::connection::{
-    OrbitClient, ensure_exact_default_mode_supported, resolve_cli_session_mode,
+    OrbitClient, ensure_exact_default_mode_supported, resolve_cli_caller_context,
+    resolve_cli_session_mode,
 };
 use crate::cli::output::{
     format_permission_summary, format_status, print_out, print_timeline_payload, summarize_tool,
@@ -90,7 +91,7 @@ pub struct RunOptions {
     /// ACP registry agent ID when `--provider acp` is selected (e.g. `opencode`, `gemini-cli`, or custom ID).
     #[arg(long)]
     pub acp_agent: Option<String>,
-    /// Permission mode override (inherits calling parent session's mode when `ORBIT_AGENT_ID` is set; defaults to `accept-edits`).
+    /// Permission mode override (inherits calling parent session's mode when `$ORBIT_AGENT_ID` or `--parent` is set; defaults to `accept-edits`).
     #[arg(short, long, value_enum)]
     pub mode: Option<CliMode>,
     /// Optional provider model ID override.
@@ -114,6 +115,9 @@ pub struct RunOptions {
     /// Existing workspace ID to attach this agent to.
     #[arg(long)]
     pub workspace: Option<String>,
+    /// Attach this run as a hidden Subagent of an existing parent agent ID (required for detached runners like `systemd-run`/`nohup` that strip `$ORBIT_AGENT_ID`).
+    #[arg(long, conflicts_with = "conversation")]
+    pub parent: Option<String>,
     /// Optional scoped mesh ID to bind this agent session to.
     #[arg(long)]
     pub mesh_id: Option<String>,
@@ -132,16 +136,19 @@ pub struct RunOptions {
     /// Return immediately with the created agent_id instead of streaming stdout.
     #[arg(long)]
     pub no_wait: bool,
-    /// Mark this session as a background worker agent.
-    #[arg(long)]
+    /// Mark this session as a hidden background Automation worker (automatic for non-interactive headless `orbit run` without `--parent`/`$ORBIT_AGENT_ID`/`--conversation`).
+    #[arg(long, conflicts_with = "conversation")]
     pub background: bool,
+    /// Explicitly opt into creating a sidebar-visible top-level Conversation from a non-interactive CLI invocation (forbidden inside non-router agent sessions).
+    #[arg(long, conflicts_with_all = ["background", "parent"])]
+    pub conversation: bool,
     /// Soft-archive the agent automatically once its run finishes.
     #[arg(long)]
     pub auto_archive: bool,
-    /// Notify parent agent automatically when the child finishes (defaults on if `ORBIT_AGENT_ID` is set).
+    /// Notify parent agent automatically when the child finishes (defaults on if `$ORBIT_AGENT_ID` or `--parent` is set).
     #[arg(long)]
     pub notify_on_finish: Option<bool>,
-    /// Automatically approve tool permission requests during streaming execution.
+    /// Automatically approve tool permission requests during streaming execution (forbidden for agent/parent-bound runs).
     #[arg(short = 'y', long = "auto-approve")]
     pub auto_approve: bool,
     /// Initial prompt to send to the agent.
@@ -190,6 +197,97 @@ pub struct ForkArgs {
     /// Optional initial follow-up prompt on the forked branch.
     #[arg(long)]
     pub prompt: Option<String>,
+    /// Explicitly attach the forked session as a Subagent of this parent agent ID.
+    #[arg(long, conflicts_with = "conversation")]
+    pub parent: Option<String>,
+    /// Explicitly opt into creating a sidebar-visible Conversation from a non-interactive CLI fork (forbidden inside non-router agent sessions).
+    #[arg(long, conflicts_with = "parent")]
+    pub conversation: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedCliRunSovereignty {
+    pub parent_agent_id: Option<String>,
+    pub parent_host_id: Option<String>,
+    pub background: bool,
+    pub forced_headless_automation: bool,
+}
+
+/// Pure Session Sovereignty policy for `orbit run`.
+///
+/// Enforces:
+/// 1. Active agent callers cannot spoof a different `--parent` or opt into `--conversation`
+///    (unless the caller is a `PersonalRouter`).
+/// 2. Any agent/parent-bound run cannot pass `--auto-approve`.
+/// 3. Headless non-interactive CLI invocations (`!is_interactive_tty`) without a parent or
+///    explicit `--conversation` default to `background = true` (`SessionTier::Automation`) so
+///    detached runners (e.g. `systemd-run`, `nohup`, `cron`) never pollute the human Sidebar.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_cli_run_sovereignty_pure(
+    caller_agent_id: Option<&str>,
+    caller_host_id: Option<&str>,
+    caller_is_personal_router: bool,
+    explicit_parent: Option<&str>,
+    explicit_background: bool,
+    explicit_conversation: bool,
+    auto_approve: bool,
+    is_interactive_tty: bool,
+) -> anyhow::Result<ResolvedCliRunSovereignty> {
+    let clean_caller = caller_agent_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_parent = explicit_parent.map(str::trim).filter(|s| !s.is_empty());
+
+    if let (Some(cid), Some(pid)) = (clean_caller, clean_parent)
+        && cid != pid
+    {
+        anyhow::bail!(
+            "caller_parent_mismatch: active Orbit agent session `{cid}` cannot spoof `--parent {pid}`; omit `--parent` or pass `--parent {cid}`"
+        );
+    }
+
+    if explicit_conversation {
+        if clean_parent.is_some() {
+            anyhow::bail!(
+                "session_sovereignty_forbidden: `--conversation` cannot be combined with `--parent`"
+            );
+        }
+        if let Some(cid) = clean_caller
+            && !caller_is_personal_router
+        {
+            anyhow::bail!(
+                "session_sovereignty_forbidden: agent-originated `orbit run` (`{cid}`) cannot use `--conversation`; only humans and PersonalRouter may create sidebar-visible Conversations"
+            );
+        }
+    }
+
+    let parent_agent_id = clean_caller.or(clean_parent).map(ToOwned::to_owned);
+    let parent_host_id = if clean_caller.is_some() {
+        caller_host_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+
+    if let Some(ref pid) = parent_agent_id
+        && auto_approve
+    {
+        anyhow::bail!(
+            "auto_approve_forbidden: agent/parent-bound `orbit run` (`{pid}`) cannot use `--auto-approve`; use Orbit MCP `orbit_control(action=\"respond_permission\")` so daemon ownership, ceiling, and human-only policies are enforced"
+        );
+    }
+
+    let forced_headless_automation = parent_agent_id.is_none()
+        && !explicit_background
+        && !explicit_conversation
+        && !is_interactive_tty;
+
+    Ok(ResolvedCliRunSovereignty {
+        parent_agent_id,
+        parent_host_id,
+        background: explicit_background || forced_headless_automation,
+        forced_headless_automation,
+    })
 }
 
 pub async fn cmd_run(
@@ -203,22 +301,22 @@ pub async fn cmd_run(
         .cwd
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let env_caller = std::env::var("ORBIT_AGENT_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    if let Some(ref cid) = env_caller
-        && opts.auto_approve
-    {
-        anyhow::bail!(
-            "auto_approve_forbidden: agent-originated `orbit run` (`$ORBIT_AGENT_ID={cid}`) cannot use `--auto-approve`; use Orbit MCP `orbit_control(action=\"respond_permission\")` so daemon ownership, ceiling, and human-only policies are enforced"
-        );
-    }
-    let env_host = std::env::var("ORBIT_HOST_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let effective_notify = opts
-        .notify_on_finish
-        .or_else(|| env_caller.as_ref().map(|_| true));
+    let caller_ctx = resolve_cli_caller_context(home_dir, server);
+    let is_interactive_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+
+    // Fail fast on obvious sovereignty / auto-approve violations before connecting; if an active
+    // caller explicitly passed `--conversation`, verify whether it is a PersonalRouter after connect.
+    let prelim = resolve_cli_run_sovereignty_pure(
+        caller_ctx.agent_id.as_deref(),
+        caller_ctx.host_id.as_deref(),
+        true,
+        opts.parent.as_deref(),
+        opts.background,
+        opts.conversation,
+        opts.auto_approve,
+        is_interactive_tty,
+    )?;
+
     let effective_provider = if opts.acp_agent.is_some() {
         ProviderKind::Acp
     } else {
@@ -228,11 +326,58 @@ pub async fn cmd_run(
     let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     let mut sub_rx = client.subscribe();
 
+    let caller_is_router = if let Some(ref cid) = caller_ctx.agent_id
+        && opts.conversation
+    {
+        let req_id = Uuid::new_v4();
+        let resp = client
+            .rpc(
+                req_id,
+                WireMessage::ListAgents {
+                    request_id: req_id,
+                    workspace_id: None,
+                    include_archived: true,
+                    include_background: true,
+                    parent_agent_id: None,
+                },
+                Duration::from_secs(5),
+            )
+            .await?;
+        match resp {
+            WireMessage::AgentsSnapshot { agents, .. } => agents
+                .into_iter()
+                .find(|a| a.agent_id == *cid)
+                .is_some_and(|a| a.is_personal_router()),
+            _ => false,
+        }
+    } else {
+        false
+    };
+
+    let sovereignty = if opts.conversation && caller_ctx.agent_id.is_some() {
+        resolve_cli_run_sovereignty_pure(
+            caller_ctx.agent_id.as_deref(),
+            caller_ctx.host_id.as_deref(),
+            caller_is_router,
+            opts.parent.as_deref(),
+            opts.background,
+            opts.conversation,
+            opts.auto_approve,
+            is_interactive_tty,
+        )?
+    } else {
+        prelim
+    };
+
+    let effective_notify = opts
+        .notify_on_finish
+        .or_else(|| sovereignty.parent_agent_id.as_ref().map(|_| true));
+
     let effective_mode = resolve_cli_session_mode(
         &client,
         opts.mode,
         opts.profile.as_deref(),
-        env_caller.as_deref(),
+        sovereignty.parent_agent_id.as_deref(),
     )
     .await?;
     ensure_exact_default_mode_supported(&client, &effective_mode, opts.profile.is_some(), "")?;
@@ -262,11 +407,11 @@ pub async fn cmd_run(
                 initial_badges: Vec::new(),
                 worktree: opts.worktree,
                 workspace_id: opts.workspace,
-                parent_agent_id: env_caller,
-                parent_host_id: env_host,
+                parent_agent_id: sovereignty.parent_agent_id,
+                parent_host_id: sovereignty.parent_host_id,
                 parent_title: None,
                 profile_id: opts.profile,
-                background: opts.background,
+                background: sovereignty.background,
                 auto_archive: opts.auto_archive,
                 notify_on_finish: effective_notify,
                 idempotency_key: None,
@@ -347,9 +492,8 @@ pub async fn cmd_send(ctx: &crate::cli::CliCtx, args: SendArgs) -> anyhow::Resul
     let server = ctx.server.as_str();
     let via_relay = ctx.via_relay;
     let json_mode = ctx.json;
-    let env_caller = std::env::var("ORBIT_AGENT_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let caller_ctx = resolve_cli_caller_context(home_dir, server);
+    let env_caller = caller_ctx.agent_id;
     if let Some(ref cid) = env_caller
         && auto_approve
     {
@@ -1780,5 +1924,104 @@ mod tests {
             resolve_cli_send_behavior(Some(CliBehavior::Interrupt), false),
             ActiveTurnBehavior::Interrupt
         );
+    }
+
+    #[test]
+    fn resolve_cli_run_sovereignty_enforces_headless_automation_parent_and_router_rules() {
+        // 1. Headless non-TTY script without parent or --conversation -> hidden Automation
+        let headless =
+            resolve_cli_run_sovereignty_pure(None, None, false, None, false, false, false, false)
+                .expect("headless automation");
+        assert_eq!(headless.parent_agent_id, None);
+        assert!(headless.background);
+        assert!(headless.forced_headless_automation);
+
+        // 2. Interactive human TTY without parent -> top-level Conversation
+        let interactive =
+            resolve_cli_run_sovereignty_pure(None, None, false, None, false, false, false, true)
+                .expect("interactive conversation");
+        assert_eq!(interactive.parent_agent_id, None);
+        assert!(!interactive.background);
+        assert!(!interactive.forced_headless_automation);
+
+        // 3. Explicit --conversation from non-agent headless script -> top-level Conversation
+        let opt_in =
+            resolve_cli_run_sovereignty_pure(None, None, false, None, false, true, false, false)
+                .expect("explicit conversation");
+        assert_eq!(opt_in.parent_agent_id, None);
+        assert!(!opt_in.background);
+
+        // 4. Detached script with --parent attaches as Subagent (not background) and blocks -y
+        let with_parent = resolve_cli_run_sovereignty_pure(
+            None,
+            None,
+            false,
+            Some("ag_parent"),
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("explicit parent");
+        assert_eq!(with_parent.parent_agent_id.as_deref(), Some("ag_parent"));
+        assert!(!with_parent.background);
+        let parent_auto = resolve_cli_run_sovereignty_pure(
+            None,
+            None,
+            false,
+            Some("ag_parent"),
+            false,
+            false,
+            true,
+            false,
+        )
+        .expect_err("parent-bound run must forbid --auto-approve");
+        assert!(parent_auto.to_string().contains("auto_approve_forbidden"));
+
+        // 5. Active non-router agent cannot spoof a different --parent or opt into --conversation
+        let spoof = resolve_cli_run_sovereignty_pure(
+            Some("ag_me"),
+            Some("host_1"),
+            false,
+            Some("ag_other"),
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect_err("must reject parent spoofing");
+        assert!(spoof.to_string().contains("caller_parent_mismatch"));
+
+        let conv_denied = resolve_cli_run_sovereignty_pure(
+            Some("ag_me"),
+            Some("host_1"),
+            false,
+            None,
+            false,
+            true,
+            false,
+            false,
+        )
+        .expect_err("non-router agent cannot request --conversation");
+        assert!(
+            conv_denied
+                .to_string()
+                .contains("session_sovereignty_forbidden")
+        );
+
+        // 6. PersonalRouter agent IS permitted to pass --conversation
+        let router_ok = resolve_cli_run_sovereignty_pure(
+            Some("ag_router"),
+            Some("host_1"),
+            true,
+            None,
+            false,
+            true,
+            false,
+            false,
+        )
+        .expect("router may pass --conversation");
+        assert_eq!(router_ok.parent_agent_id.as_deref(), Some("ag_router"));
+        assert!(!router_ok.background);
     }
 }

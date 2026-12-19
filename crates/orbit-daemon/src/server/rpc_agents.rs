@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use orbit_protocol::{AgentMessageKind, AgentSummary, MeshScope, WireMessage};
+use orbit_protocol::{AgentMessageKind, AgentSummary, MeshScope, SessionTier, WireMessage};
 use uuid::Uuid;
 
 use crate::DaemonRuntime;
@@ -22,6 +22,40 @@ fn subscribe_agent(subs: &std::sync::Mutex<HashSet<String>>, agent_id: &str) {
     subs.lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(agent_id.to_string());
+}
+
+/// Strip server-owned sovereignty & routing labels from untrusted wire `CreateAgent` payloads.
+///
+/// - `orbit.role` is strictly server-owned and NEVER assignable over wire RPC.
+/// - Child sessions (`has_parent == true`) can NEVER smuggle `orbit.session_tier` or
+///   `orbit.routed_by_*` to promote themselves into sidebar-visible `Conversation` threads
+///   (local `PersonalRouter` dispatch is promoted strictly server-side in `lifecycle.rs`).
+/// - Top-level sessions (`has_parent == false`) may narrow to `SessionTier::Automation` or carry
+///   remote router `Conversation` provenance (`orbit.routed_by_agent`), but may never forge
+///   `PersonalRouter` or arbitrary tiers.
+pub(crate) fn sanitize_wire_create_agent_labels(
+    labels: &mut HashMap<String, String>,
+    has_parent: bool,
+) {
+    labels.remove(orbit_protocol::LABEL_AGENT_ROLE);
+    if has_parent {
+        labels.remove(orbit_protocol::LABEL_SESSION_TIER);
+        labels.remove(orbit_protocol::LABEL_ROUTED_BY_AGENT);
+        labels.remove(orbit_protocol::LABEL_ROUTED_BY_HOST);
+        return;
+    }
+    if let Some(raw_tier) = labels.get(orbit_protocol::LABEL_SESSION_TIER) {
+        let allowed = match SessionTier::from_slug(raw_tier) {
+            Some(SessionTier::Automation) => true,
+            Some(SessionTier::Conversation) => labels
+                .get(orbit_protocol::LABEL_ROUTED_BY_AGENT)
+                .is_some_and(|v| !v.trim().is_empty()),
+            _ => false,
+        };
+        if !allowed {
+            labels.remove(orbit_protocol::LABEL_SESSION_TIER);
+        }
+    }
 }
 
 async fn cleanup_removed_agent(
@@ -133,11 +167,12 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
         WireMessage::CreateAgent(boxed) => {
             let r = *boxed;
             let request_id = r.request_id;
-            if let Some(ref pid) = r.parent_agent_id
+            let local_parent = if let Some(ref pid) = r.parent_agent_id
                 && r.parent_host_id
                     .as_deref()
                     .is_none_or(|h| h == runtime.host_info.host_id)
-                && let Err(err) = ensure_local_agent_visible(
+            {
+                if let Err(err) = ensure_local_agent_visible(
                     runtime,
                     auth,
                     session_scope,
@@ -146,9 +181,82 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                     "parent agent",
                 )
                 .await
-            {
-                return Ok(Some(err));
-            }
+                {
+                    return Ok(Some(err));
+                }
+                let lookup_pid = pid.clone();
+                let parent_opt =
+                    run_blocking_store(&runtime.store, move |s| s.get_agent(&lookup_pid))
+                        .await
+                        .ok()
+                        .flatten();
+                if let Some(ref parent) = parent_opt {
+                    if let Err(err) = crate::tools::enforce_subagent_depth_limit_for_caller(
+                        &runtime.store,
+                        &runtime.orch_config,
+                        pid,
+                        parent.is_personal_router(),
+                    )
+                    .await
+                    {
+                        return Ok(Some(rpc_err(
+                            request_id,
+                            "subagent_depth_limit_exceeded",
+                            err,
+                        )));
+                    }
+                    let account_default = runtime
+                        .orch_config
+                        .read()
+                        .await
+                        .default_session_mode
+                        .clone();
+                    let ceiling = match crate::tools::resolve_caller_authority_ceiling(
+                        Some(pid.as_str()),
+                        Some(parent),
+                        account_default,
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            return Ok(Some(rpc_err(request_id, "mode_escalation_denied", err)));
+                        }
+                    };
+                    let exact_mode_label = r
+                        .labels
+                        .get(crate::manager::LABEL_MODE_EXACT)
+                        .is_some_and(|v| v == "1");
+                    let effective_requested_mode = if !exact_mode_label
+                        && matches!(r.mode, orbit_protocol::SessionMode::Default)
+                        && let Some(ref profile_id) = r.profile_id
+                    {
+                        let pid_lookup = profile_id.clone();
+                        run_blocking_store(&runtime.store, move |s| {
+                            Ok::<_, anyhow::Error>(
+                                s.get_profile(&pid_lookup)?
+                                    .or_else(|| s.get_profile_by_name(&pid_lookup).ok().flatten())
+                                    .map(|p| p.mode),
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| r.mode.clone())
+                    } else {
+                        r.mode.clone()
+                    };
+                    if let Err(err) = crate::tools::enforce_spawn_mode_authority(
+                        &crate::tools::SpawnModeRequest::Explicit(effective_requested_mode.clone()),
+                        effective_requested_mode,
+                        ceiling.as_ref(),
+                    ) {
+                        return Ok(Some(rpc_err(request_id, "mode_escalation_denied", err)));
+                    }
+                }
+                parent_opt
+            } else {
+                None
+            };
+            let _ = local_parent;
             let labels_scope = MeshScope::from_labels(&r.labels);
             let scope_step =
                 match crate::manager::attenuate_mesh_scope(session_scope, r.mesh_scope.as_ref()) {
@@ -201,7 +309,16 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 &r.initial_prompt,
             );
             ctx.spawn_wire(async move {
-                let is_human_create = r.parent_agent_id.is_none();
+                // SECURITY: Sanitize server-owned sovereignty & routing labels before evaluating
+                // session tier or `initial_prompt_from_human`.
+                let mut labels = r.labels;
+                sanitize_wire_create_agent_labels(&mut labels, r.parent_agent_id.is_some());
+                let is_automation = r.background
+                    || labels
+                        .get(orbit_protocol::LABEL_SESSION_TIER)
+                        .and_then(|v| SessionTier::from_slug(v))
+                        == Some(SessionTier::Automation);
+                let is_human_create = r.parent_agent_id.is_none() && !is_automation;
                 let parent_id_for_watch = r.parent_agent_id.clone();
                 let parent_host_for_watch = r.parent_host_id.clone();
                 let initial_prompt_source = r.parent_agent_id.as_ref().map(|pid| {
@@ -230,9 +347,6 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                         permission_context: None,
                     }
                 });
-                // SECURITY: `orbit.role` is strictly server-owned, never assignable via wire RPC.
-                let mut labels = r.labels;
-                labels.remove(orbit_protocol::LABEL_AGENT_ROLE);
                 if initial_goal_objective.is_some()
                     && !labels.contains_key(crate::tools::LABEL_MCP_PACKS)
                 {
@@ -341,7 +455,8 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 && r.parent_host_id
                     .as_deref()
                     .is_none_or(|h| h == runtime.host_info.host_id)
-                && let Err(err) = ensure_local_agent_visible(
+            {
+                if let Err(err) = ensure_local_agent_visible(
                     runtime,
                     auth,
                     session_scope,
@@ -350,8 +465,26 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                     "parent agent",
                 )
                 .await
-            {
-                return Ok(Some(err));
+                {
+                    return Ok(Some(err));
+                }
+                let lookup_pid = pid.clone();
+                if let Ok(Some(parent)) =
+                    run_blocking_store(&runtime.store, move |s| s.get_agent(&lookup_pid)).await
+                    && let Err(err) = crate::tools::enforce_subagent_depth_limit_for_caller(
+                        &runtime.store,
+                        &runtime.orch_config,
+                        pid,
+                        parent.is_personal_router(),
+                    )
+                    .await
+                {
+                    return Ok(Some(rpc_err(
+                        r.request_id,
+                        "subagent_depth_limit_exceeded",
+                        err,
+                    )));
+                }
             }
             match orch
                 .fork_agent_with_parent(

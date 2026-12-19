@@ -413,45 +413,13 @@ impl<'a> ToolCtx<'a> {
         let Some(cid) = self.caller_id else {
             return Ok(());
         };
-        if self.is_router() {
-            return Ok(());
-        }
-        let max_depth = self.rt.orch_config.read().await.max_subagent_depth;
-        if max_depth == 0 {
-            return Ok(());
-        }
-        let store = Arc::clone(&self.rt.store);
-        let start_id = cid.to_string();
-        let caller_depth = tokio::task::spawn_blocking(move || -> u32 {
-            let mut depth: u32 = 0;
-            let mut visited = HashSet::new();
-            let mut cur_id = start_id;
-            while visited.insert(cur_id.clone()) && depth < 16 {
-                let Ok(Some(ag)) = store.get_agent(&cur_id) else {
-                    break;
-                };
-                match ag.parent_agent_id {
-                    Some(pid) if !pid.trim().is_empty() => {
-                        depth = depth.saturating_add(1);
-                        if ag.parent_host_id.is_some() {
-                            break;
-                        }
-                        cur_id = pid;
-                    }
-                    _ => break,
-                }
-            }
-            depth
-        })
+        enforce_subagent_depth_limit_for_caller(
+            &self.rt.store,
+            &self.rt.orch_config,
+            cid,
+            self.is_router(),
+        )
         .await
-        .unwrap_or(0);
-        let child_depth = caller_depth.saturating_add(1);
-        if child_depth > max_depth {
-            anyhow::bail!(
-                "subagent_depth_limit_exceeded: spawning a subagent from `{cid}` would reach depth {child_depth}, exceeding max_subagent_depth ({max_depth}); complete the task directly or report findings back to your parent agent"
-            );
-        }
-        Ok(())
     }
 
     pub(super) async fn resolve_spawn_config(
@@ -1556,6 +1524,55 @@ fn parse_runtime_session_mode(raw: &str) -> anyhow::Result<SessionMode> {
         "`mode: \"inherit\"` is only supported when spawning new sessions/schedules/workflows; omit `mode`/`session_mode` to preserve the target agent's existing mode"
     );
     Ok(parse_concrete_session_mode(&lower))
+}
+
+/// Enforce host-configured `max_subagent_depth` for any local non-router parent agent
+/// (shared across Orbit MCP `create_agent`/`spawn_workspace_peer` and WS `CreateAgent`/`ForkAgent`).
+pub(crate) async fn enforce_subagent_depth_limit_for_caller(
+    store: &Arc<orbit_store::OrbitStore>,
+    orch_config: &Arc<tokio::sync::RwLock<orbit_protocol::OrchestrationConfig>>,
+    caller_id: &str,
+    caller_is_router: bool,
+) -> anyhow::Result<()> {
+    if caller_is_router {
+        return Ok(());
+    }
+    let max_depth = orch_config.read().await.max_subagent_depth;
+    if max_depth == 0 {
+        return Ok(());
+    }
+    let store = Arc::clone(store);
+    let start_id = caller_id.to_string();
+    let caller_depth = tokio::task::spawn_blocking(move || -> u32 {
+        let mut depth: u32 = 0;
+        let mut visited = HashSet::new();
+        let mut cur_id = start_id;
+        while visited.insert(cur_id.clone()) && depth < 16 {
+            let Ok(Some(ag)) = store.get_agent(&cur_id) else {
+                break;
+            };
+            match ag.parent_agent_id {
+                Some(pid) if !pid.trim().is_empty() => {
+                    depth = depth.saturating_add(1);
+                    if ag.parent_host_id.is_some() {
+                        break;
+                    }
+                    cur_id = pid;
+                }
+                _ => break,
+            }
+        }
+        depth
+    })
+    .await
+    .unwrap_or(0);
+    let child_depth = caller_depth.saturating_add(1);
+    if child_depth > max_depth {
+        anyhow::bail!(
+            "subagent_depth_limit_exceeded: spawning a subagent from `{caller_id}` would reach depth {child_depth}, exceeding max_subagent_depth ({max_depth}); complete the task directly or report findings back to your parent agent"
+        );
+    }
+    Ok(())
 }
 
 /// Resolve the maximum `SessionMode` authority ceiling for an MCP tool caller.

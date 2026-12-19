@@ -568,4 +568,58 @@ describe("sidebar-model pure derivation & invariants", () => {
     assert.equal(runningKeys.has("h1::parent_arch"), false);
     assert.equal(runningKeys.has("h1::parent_err"), false);
   });
+
+  it("excludes automation-tier sessions from Sidebar projects, Needs Attention, and Pinned lists even when background is false", () => {
+    const primary = makeAgent("ag_primary", "Primary Conversation");
+    const autoTier = makeAgent("ag_auto", "Detached Automation", {
+      background: false,
+      labels: { "orbit.session_tier": "automation" },
+    });
+    const cPrimary = makeConv(primary);
+    const cAuto = makeConv(autoTier);
+
+    const sidebarView: FleetSidebarView = {
+      needs_attention: [cAuto],
+      pinned_conversations: [cAuto],
+      projects: [
+        {
+          id: "proj_1",
+          host_id: "h1",
+          name: "Orbit",
+          primary_cwd: "/repo/orbit",
+          directories: ["/repo/orbit"],
+          conversations: [cPrimary, cAuto],
+          unclassified_conversations: [cPrimary, cAuto],
+          workspaces: [],
+        },
+      ],
+    } as unknown as FleetSidebarView;
+
+    const model = buildSidebarDisplayModel({
+      hosts: [makeHost()],
+      sidebarView,
+      hostDetails: {},
+      archivedThreads: {},
+      hiddenProjectKeys: {},
+      threadCustomTitles: {},
+      collapsedProjectIds: {},
+      collapsedWorkspaceIds: {},
+      sidebarProjectSort: "recent",
+      threadManualOrder: {},
+      workspacePanel: "conversation",
+      isDraftNewSession: false,
+      selectedHostId: null,
+      selectedAgentId: null,
+      selectedWorkspaceCwd: null,
+      expandedMoreProjects: {},
+      filterQuery: "",
+    });
+
+    assert.equal(model.filteredAttentionItems.length, 0);
+    assert.equal(model.filteredPinnedEntries.length, 0);
+    assert.deepEqual(
+      model.projectRenderModels[0].unclassifiedConversations.map((c) => c.agent.agent_id),
+      ["ag_primary"],
+    );
+  });
 });

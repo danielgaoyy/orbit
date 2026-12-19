@@ -4517,4 +4517,76 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
         server_handle.abort();
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn sanitize_wire_create_agent_labels_enforces_session_sovereignty() {
+        use orbit_protocol::{
+            AGENT_ROLE_PERSONAL_ROUTER, LABEL_AGENT_ROLE, LABEL_ROUTED_BY_AGENT,
+            LABEL_ROUTED_BY_HOST, LABEL_SESSION_TIER, SESSION_TIER_AUTOMATION,
+            SESSION_TIER_CONVERSATION, SESSION_TIER_PERSONAL_ROUTER,
+        };
+
+        // Child spawn (`has_parent = true`) MUST strip role, session_tier, and routed_by_*
+        let mut child_labels = HashMap::from([
+            (
+                LABEL_AGENT_ROLE.to_string(),
+                AGENT_ROLE_PERSONAL_ROUTER.to_string(),
+            ),
+            (
+                LABEL_SESSION_TIER.to_string(),
+                SESSION_TIER_CONVERSATION.to_string(),
+            ),
+            (LABEL_ROUTED_BY_AGENT.to_string(), "ag_fake".to_string()),
+            (LABEL_ROUTED_BY_HOST.to_string(), "host_fake".to_string()),
+            ("custom.keep".to_string(), "ok".to_string()),
+        ]);
+        crate::server::rpc_agents::sanitize_wire_create_agent_labels(&mut child_labels, true);
+        assert!(!child_labels.contains_key(LABEL_AGENT_ROLE));
+        assert!(!child_labels.contains_key(LABEL_SESSION_TIER));
+        assert!(!child_labels.contains_key(LABEL_ROUTED_BY_AGENT));
+        assert!(!child_labels.contains_key(LABEL_ROUTED_BY_HOST));
+        assert_eq!(
+            child_labels.get("custom.keep").map(String::as_str),
+            Some("ok")
+        );
+
+        // Top-level spawn allows narrowing to Automation, forbids forging PersonalRouter
+        let mut top_auto = HashMap::from([(
+            LABEL_SESSION_TIER.to_string(),
+            SESSION_TIER_AUTOMATION.to_string(),
+        )]);
+        crate::server::rpc_agents::sanitize_wire_create_agent_labels(&mut top_auto, false);
+        assert_eq!(
+            top_auto.get(LABEL_SESSION_TIER).map(String::as_str),
+            Some(SESSION_TIER_AUTOMATION)
+        );
+
+        let mut forged_router = HashMap::from([
+            (
+                LABEL_AGENT_ROLE.to_string(),
+                AGENT_ROLE_PERSONAL_ROUTER.to_string(),
+            ),
+            (
+                LABEL_SESSION_TIER.to_string(),
+                SESSION_TIER_PERSONAL_ROUTER.to_string(),
+            ),
+        ]);
+        crate::server::rpc_agents::sanitize_wire_create_agent_labels(&mut forged_router, false);
+        assert!(!forged_router.contains_key(LABEL_AGENT_ROLE));
+        assert!(!forged_router.contains_key(LABEL_SESSION_TIER));
+
+        // Remote PersonalRouter dispatch (`has_parent = false` + `routed_by_agent`) keeps Conversation
+        let mut remote_routed = HashMap::from([
+            (LABEL_ROUTED_BY_AGENT.to_string(), "ag_router".to_string()),
+            (
+                LABEL_SESSION_TIER.to_string(),
+                SESSION_TIER_CONVERSATION.to_string(),
+            ),
+        ]);
+        crate::server::rpc_agents::sanitize_wire_create_agent_labels(&mut remote_routed, false);
+        assert_eq!(
+            remote_routed.get(LABEL_SESSION_TIER).map(String::as_str),
+            Some(SESSION_TIER_CONVERSATION)
+        );
+    }
 }

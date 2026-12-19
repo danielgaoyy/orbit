@@ -1820,6 +1820,8 @@ impl AgentOrchestrator {
             let initial_prompt_source = spec.initial_prompt_source;
             let record_initial_human_prompt = spec.initial_prompt_from_human
                 && summary.parent_agent_id.is_none()
+                && !summary.background
+                && summary.is_primary_conversation()
                 && initial_prompt_source.is_none();
             let mark_read = summary.parent_agent_id.is_none() && initial_prompt_source.is_none();
             let dispatched_ms = Utc::now().timestamp_millis();
@@ -2786,7 +2788,10 @@ impl AgentOrchestrator {
                         },
                     )?;
                     let prompt_seq = ev.seq;
-                    if initial_prompt_from_human_db && initial_summary_db.parent_agent_id.is_none()
+                    if initial_prompt_from_human_db
+                        && initial_summary_db.parent_agent_id.is_none()
+                        && !initial_summary_db.background
+                        && initial_summary_db.is_primary_conversation()
                     {
                         let _ = s.touch_agent_human_prompt_at(&new_agent_id_db, ev.timestamp);
                     }

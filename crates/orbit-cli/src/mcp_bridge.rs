@@ -402,8 +402,11 @@ pub async fn run_mcp_stdio_bridge(
         .unwrap_or_else(|| resolve_default_mcp_url(home_dir));
 
     let effective_caller = caller_agent_id
-        .or_else(|| std::env::var("ORBIT_AGENT_ID").ok())
-        .filter(|s| !s.trim().is_empty());
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            crate::cli::connection::resolve_cli_caller_context(home_dir, &base_url).agent_id
+        });
 
     let endpoint = if let Some(ref cid) = effective_caller {
         if base_url.contains("caller_agent_id=") || base_url.contains("callerAgentId=") {

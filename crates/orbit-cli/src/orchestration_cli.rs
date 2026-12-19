@@ -2,7 +2,7 @@
 //! `schedule`, `heartbeat`, `profile`, `host`, `permit`, `config`, `skill`, plus `wait`,
 //! `stop`, `inspect`, `archive`, `unarchive`, `detach`, `delete`, `mode`).
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,7 +21,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::cli::connection::{
-    OrbitClient, ensure_exact_default_mode_supported, resolve_cli_session_mode,
+    OrbitClient, ensure_exact_default_mode_supported, resolve_cli_caller_context,
+    resolve_cli_session_mode,
 };
 use crate::cli::output::{
     format_attention, format_opt_str, format_status, print_out, print_timeline_payload,
@@ -150,6 +151,12 @@ pub enum AgentAction {
         /// Optional initial follow-up prompt to dispatch immediately on the forked branch.
         #[arg(long)]
         prompt: Option<String>,
+        /// Explicitly attach the forked session as a Subagent of this parent agent ID.
+        #[arg(long, conflicts_with = "conversation")]
+        parent: Option<String>,
+        /// Explicitly opt into creating a sidebar-visible Conversation from a non-interactive CLI fork (forbidden inside non-router agent sessions).
+        #[arg(long, conflicts_with = "parent")]
+        conversation: bool,
     },
 }
 
@@ -1501,9 +1508,7 @@ pub async fn cmd_schedule(
             max_runs,
             mesh_id,
         } => {
-            let env_caller = std::env::var("ORBIT_AGENT_ID")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
+            let env_caller = resolve_cli_caller_context(home_dir, server).agent_id;
             let effective_mode =
                 resolve_cli_session_mode(&client, mode, profile.as_deref(), env_caller.as_deref())
                     .await?;
@@ -1830,7 +1835,7 @@ pub async fn cmd_heartbeat(
                     target: ScheduleTarget::ExistingAgent { agent_id },
                     max_runs,
                     expires_at: None,
-                    created_by_agent: std::env::var("ORBIT_AGENT_ID").ok(),
+                    created_by_agent: resolve_cli_caller_context(home_dir, server).agent_id,
                     mesh_scope: None,
                 })),
                 15,
@@ -1937,7 +1942,9 @@ pub async fn cmd_profile(
             disabled_tools,
             disable_mcp,
         } => {
-            let effective_mode = resolve_cli_session_mode(&client, mode, None, None).await?;
+            let env_caller = resolve_cli_caller_context(home_dir, server).agent_id;
+            let effective_mode =
+                resolve_cli_session_mode(&client, mode, None, env_caller.as_deref()).await?;
             let now = chrono::Utc::now();
             let profile = AgentProfile {
                 profile_id: id.unwrap_or_else(|| {
@@ -2432,10 +2439,23 @@ pub async fn cmd_agent(
             base_ref,
             title,
             prompt,
+            parent,
+            conversation,
         } => {
             cmd_fork_agent(
-                home_dir, server, via_relay, json_mode, agent_id, at_seq, worktree, branch,
-                base_ref, title, prompt,
+                home_dir,
+                server,
+                via_relay,
+                json_mode,
+                agent_id,
+                at_seq,
+                worktree,
+                branch,
+                base_ref,
+                title,
+                prompt,
+                parent,
+                conversation,
             )
             .await
         }
@@ -2458,6 +2478,8 @@ pub async fn cmd_fork_args(
         args.base_ref,
         args.title,
         args.prompt,
+        args.parent,
+        args.conversation,
     )
     .await
 }
@@ -2475,20 +2497,72 @@ pub async fn cmd_fork_agent(
     base_ref: Option<String>,
     title: Option<String>,
     initial_prompt: Option<String>,
+    explicit_parent: Option<String>,
+    explicit_conversation: bool,
 ) -> anyhow::Result<()> {
+    let caller_ctx = resolve_cli_caller_context(home_dir, server);
+    let clean_parent = explicit_parent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(cid), Some(pid)) = (caller_ctx.agent_id.as_deref(), clean_parent)
+        && cid != pid
+    {
+        anyhow::bail!(
+            "caller_parent_mismatch: active Orbit agent session `{cid}` cannot spoof `--parent {pid}` on `orbit fork`"
+        );
+    }
+    if explicit_conversation && clean_parent.is_some() {
+        anyhow::bail!(
+            "session_sovereignty_forbidden: `--conversation` cannot be combined with `--parent` on `orbit fork`"
+        );
+    }
     let client = OrbitClient::connect(home_dir, server, via_relay).await?;
+    if explicit_conversation && let Some(ref cid) = caller_ctx.agent_id {
+        let check_id = Uuid::new_v4();
+        let resp = rpc(
+            &client,
+            check_id,
+            WireMessage::ListAgents {
+                request_id: check_id,
+                workspace_id: None,
+                include_archived: true,
+                include_background: true,
+                parent_agent_id: None,
+            },
+            5,
+        )
+        .await?;
+        let is_router = matches!(
+            resp,
+            WireMessage::AgentsSnapshot { agents, .. }
+                if agents.iter().any(|a| a.agent_id == *cid && a.is_personal_router())
+        );
+        if !is_router {
+            anyhow::bail!(
+                "session_sovereignty_forbidden: agent-originated `orbit fork` (`{cid}`) cannot use `--conversation`; only humans and PersonalRouter may create sidebar-visible Conversations"
+            );
+        }
+    }
+    let is_interactive_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let effective_parent = caller_ctx
+        .agent_id
+        .clone()
+        .or_else(|| clean_parent.map(ToOwned::to_owned))
+        .or_else(|| {
+            (!explicit_conversation && !is_interactive_tty).then(|| source_agent_id.clone())
+        });
+    let effective_parent_host = if caller_ctx.agent_id.is_some() {
+        caller_ctx.host_id
+    } else {
+        None
+    };
     let req_id = Uuid::new_v4();
     let target = if worktree || branch.is_some() || base_ref.is_some() {
         ForkTarget::NewWorktree { branch, base_ref }
     } else {
         ForkTarget::SameDirectory
     };
-    let env_caller = std::env::var("ORBIT_AGENT_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_host = std::env::var("ORBIT_HOST_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
     let resp = rpc(
         &client,
         req_id,
@@ -2499,8 +2573,8 @@ pub async fn cmd_fork_agent(
             target,
             title,
             initial_prompt,
-            parent_agent_id: env_caller,
-            parent_host_id: env_host,
+            parent_agent_id: effective_parent,
+            parent_host_id: effective_parent_host,
         })),
         60,
     )

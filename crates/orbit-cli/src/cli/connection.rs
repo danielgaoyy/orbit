@@ -437,6 +437,151 @@ pub async fn resolve_cli_direct_secret(
     Ok((secret, Some(local_host_id)))
 }
 
+// ==================== CALLER LINEAGE RESOLUTION (ANTI-ENV-STRIP) ====================
+
+/// Resolved Orbit agent caller identity for local CLI commands (`run`, `send`, `fork`, `schedule`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CliCallerContext {
+    pub agent_id: Option<String>,
+    pub host_id: Option<String>,
+    /// `true` when `agent_id` was recovered from an ancestor process after `$ORBIT_AGENT_ID`
+    /// was stripped from the child process environment (e.g. `env -u ORBIT_AGENT_ID`).
+    pub recovered_from_ancestor: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn normalized_home_key(path: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_ppid_from_proc_stat(stat_contents: &str) -> Option<u32> {
+    // `/proc/<pid>/stat` format: `<pid> (<comm>) <state> <ppid> ...`
+    // `<comm>` may contain spaces or `)`, so anchor strictly on the LAST `)`.
+    let after_comm = stat_contents.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_whitespace();
+    let _state = fields.next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    (ppid > 0).then_some(ppid)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_orbit_env_from_nul_bytes(
+    raw: &[u8],
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let mut agent_id = None;
+    let mut host_id = None;
+    let mut orbit_home = None;
+    let mut orbit_server = None;
+    for entry in raw.split(|&b| b == 0) {
+        let Ok(s) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((k, v)) = s.split_once('=') else {
+            continue;
+        };
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match k {
+            "ORBIT_AGENT_ID" => agent_id = Some(trimmed.to_string()),
+            "ORBIT_HOST_ID" => host_id = Some(trimmed.to_string()),
+            "ORBIT_HOME" => orbit_home = Some(trimmed.to_string()),
+            "ORBIT_SERVER" => orbit_server = Some(trimmed.to_string()),
+            _ => {}
+        }
+    }
+    (agent_id, host_id, orbit_home, orbit_server)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ancestor_matches_target_daemon(
+    anc_home: Option<&str>,
+    anc_server: Option<&str>,
+    target_home: &Path,
+    target_server: &str,
+) -> bool {
+    let home_matches = anc_home
+        .map(Path::new)
+        .is_some_and(|h| normalized_home_key(h) == normalized_home_key(target_home));
+    let server_matches = anc_server.is_some_and(|s| {
+        !s.trim().is_empty() && s.trim().eq_ignore_ascii_case(target_server.trim())
+    });
+    home_matches || server_matches
+}
+
+#[cfg(target_os = "linux")]
+fn recover_caller_from_linux_ancestors(home_dir: &Path, server: &str) -> Option<CliCallerContext> {
+    let mut visited = std::collections::HashSet::new();
+    let mut cur_pid = std::process::id();
+    for _ in 0..64 {
+        let stat_path = format!("/proc/{cur_pid}/stat");
+        let stat_raw = std::fs::read_to_string(&stat_path).ok()?;
+        let ppid = parse_ppid_from_proc_stat(&stat_raw)?;
+        if ppid <= 1 || !visited.insert(ppid) {
+            break;
+        }
+        if let Ok(env_bytes) = std::fs::read(format!("/proc/{ppid}/environ")) {
+            let (aid, hid, anc_home, anc_server) = parse_orbit_env_from_nul_bytes(&env_bytes);
+            if let Some(agent_id) = aid
+                && ancestor_matches_target_daemon(
+                    anc_home.as_deref(),
+                    anc_server.as_deref(),
+                    home_dir,
+                    server,
+                )
+            {
+                return Some(CliCallerContext {
+                    agent_id: Some(agent_id),
+                    host_id: hid,
+                    recovered_from_ancestor: true,
+                });
+            }
+        }
+        cur_pid = ppid;
+    }
+    None
+}
+
+/// Resolve the active Orbit agent caller from `$ORBIT_AGENT_ID` / `$ORBIT_HOST_ID`, falling back
+/// on Linux to home/server-scoped ancestor `/proc/<ppid>/environ` inspection so child processes
+/// that strip `$ORBIT_AGENT_ID` (`env -u ORBIT_AGENT_ID`) cannot bypass Session Sovereignty,
+/// mode ceilings, or `--auto-approve` prohibitions against the same Orbit daemon.
+pub fn resolve_cli_caller_context(home_dir: &Path, server: &str) -> CliCallerContext {
+    let env_agent = std::env::var("ORBIT_AGENT_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_host = std::env::var("ORBIT_HOST_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if env_agent.is_some() {
+        return CliCallerContext {
+            agent_id: env_agent,
+            host_id: env_host,
+            recovered_from_ancestor: false,
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(recovered) = recover_caller_from_linux_ancestors(home_dir, server) {
+        return recovered;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (home_dir, server);
+    CliCallerContext {
+        agent_id: None,
+        host_id: env_host,
+        recovered_from_ancestor: false,
+    }
+}
+
 // ==================== SHARED SESSION-MODE RESOLUTION ====================
 
 /// Pure session-mode resolution and caller authority ceiling enforcement.
@@ -870,5 +1015,44 @@ mod tests {
         assert_eq!(parse_bracketed_rpc_error("channel closed"), None);
         assert_eq!(parse_bracketed_rpc_error("[] empty"), None);
         assert_eq!(parse_bracketed_rpc_error("[bad code] msg"), None);
+    }
+
+    #[test]
+    fn proc_stat_and_environ_helpers_recover_home_scoped_ancestor_caller() {
+        // comm containing spaces AND nested closing parens must still parse exact ppid
+        assert_eq!(
+            parse_ppid_from_proc_stat("4242 (my (weird) proc) S 1337 1337 1337 0 -1"),
+            Some(1337)
+        );
+        assert_eq!(parse_ppid_from_proc_stat("1 (systemd) S 0 0 0"), None);
+
+        let raw = b"PATH=/usr/bin\0ORBIT_AGENT_ID=ag_parent_99\0ORBIT_HOST_ID=host_abc\0ORBIT_HOME=/home/test/.orbit\0ORBIT_SERVER=ws://127.0.0.1:6869/ws\0";
+        let (aid, hid, home, srv) = parse_orbit_env_from_nul_bytes(raw);
+        assert_eq!(aid.as_deref(), Some("ag_parent_99"));
+        assert_eq!(hid.as_deref(), Some("host_abc"));
+        assert_eq!(home.as_deref(), Some("/home/test/.orbit"));
+        assert_eq!(srv.as_deref(), Some("ws://127.0.0.1:6869/ws"));
+
+        // Same home matches even with different server string
+        assert!(ancestor_matches_target_daemon(
+            home.as_deref(),
+            srv.as_deref(),
+            Path::new("/home/test/.orbit"),
+            "ws://127.0.0.1:9999/ws"
+        ));
+        // Same server matches even if caller passes a decoy --home
+        assert!(ancestor_matches_target_daemon(
+            home.as_deref(),
+            srv.as_deref(),
+            Path::new("/tmp/decoy-home"),
+            "ws://127.0.0.1:6869/ws"
+        ));
+        // Different home AND different server (e.g. isolated test daemon) MUST NOT match
+        assert!(!ancestor_matches_target_daemon(
+            home.as_deref(),
+            srv.as_deref(),
+            Path::new("/tmp/test-daemon-home"),
+            "ws://127.0.0.1:41234/ws"
+        ));
     }
 }

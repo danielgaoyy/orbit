@@ -354,6 +354,18 @@ async fn handle_wire_rpc_fleet_inner(
                 Ok(m) => m,
                 Err(e) => return Ok(Some(rpc_err(request_id, "mesh_id_required", e))),
             };
+            let retired_check_mesh = eff_mesh.clone();
+            if let Ok(Some(to_mesh_id)) = run_blocking_store(&runtime.store, move |s| {
+                s.get_retired_mesh_target(&retired_check_mesh)
+            })
+            .await
+            {
+                return Ok(Some(rpc_err(
+                    request_id,
+                    "mesh_retired",
+                    format!("mesh `{eff_mesh}` was retired in favor of `{to_mesh_id}`"),
+                )));
+            }
             rpc_map(
                 request_id,
                 "add_connected_host_failed",
@@ -415,6 +427,18 @@ async fn handle_wire_rpc_fleet_inner(
             {
                 return Ok(Some(err));
             }
+            let retired_check_mesh = clean_mesh_id.clone();
+            if let Ok(Some(to_mesh_id)) = run_blocking_store(&runtime.store, move |s| {
+                s.get_retired_mesh_target(&retired_check_mesh)
+            })
+            .await
+            {
+                return Ok(Some(rpc_err(
+                    request_id,
+                    "mesh_retired",
+                    format!("mesh `{clean_mesh_id}` was retired in favor of `{to_mesh_id}`"),
+                )));
+            }
             let active_session_meshes = runtime.snapshot_active_session_meshes();
             rpc_map(
                 request_id,
@@ -445,10 +469,17 @@ async fn handle_wire_rpc_fleet_inner(
                             },
                         );
                     }
+                    let mut revoked_meshes: HashSet<String> = HashSet::new();
                     for (retired_mesh_id, _) in cleanup.retired_meshes {
+                        revoked_meshes.insert(retired_mesh_id);
+                    }
+                    for revoked_mesh_id in cleanup.revoked_token_meshes {
+                        revoked_meshes.insert(revoked_mesh_id);
+                    }
+                    for mesh_id in revoked_meshes {
                         runtime.notify_mesh_token_revoked(MeshTokenRevocationEvent::Scoped {
                             token_id: None,
-                            mesh_id: Some(retired_mesh_id),
+                            mesh_id: Some(mesh_id),
                         });
                     }
                     for ag in cleanup.migrated_agents {
@@ -601,6 +632,17 @@ async fn handle_wire_rpc_fleet_inner(
             let store = Arc::clone(&runtime.store);
             match tokio::task::spawn_blocking(move || {
                 let _ = store.prune_expired_mesh_tokens(now);
+                if let Ok(Some(to_mesh_id)) = store.get_retired_mesh_target(&clean_mesh_id) {
+                    return (
+                        None,
+                        Err((
+                            "mesh_retired",
+                            format!(
+                                "mesh `{clean_mesh_id}` was retired in favor of `{to_mesh_id}`"
+                            ),
+                        )),
+                    );
+                }
                 // Reuse or expand an existing active token for `(mesh_id, peer_host_id)` in place
                 // so multi-device clients and fleet host additions converge on the same valid
                 // secret instead of gratuitously revoking each other's cached tokens. Shrinking

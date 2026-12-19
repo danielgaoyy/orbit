@@ -42,6 +42,8 @@ pub struct ZombieFleetCleanupReport {
     pub removed_registrations: Vec<(String, String, Option<String>)>,
     /// Retired zombie meshes: `(from_mesh_id, to_mesh_id)`.
     pub retired_meshes: Vec<(String, String)>,
+    /// Any mesh_ids whose active `mesh_tokens` were revoked (including duplicate token dedup).
+    pub revoked_token_meshes: Vec<String>,
     pub migrated_agents: Vec<AgentSummary>,
     pub migrated_schedules: Vec<ScheduleSpec>,
     pub revoked_token_count: usize,
@@ -51,6 +53,7 @@ impl ZombieFleetCleanupReport {
     pub fn has_changes(&self) -> bool {
         !self.removed_registrations.is_empty()
             || !self.retired_meshes.is_empty()
+            || !self.revoked_token_meshes.is_empty()
             || !self.migrated_agents.is_empty()
             || !self.migrated_schedules.is_empty()
             || self.revoked_token_count > 0
@@ -608,12 +611,58 @@ impl OrbitStore {
         })
     }
 
-    /// Automatic, zero-regression cleanup of duplicate `connected_hosts` rows, legacy `"default"`
-    /// shadow rows, and superseded zombie Fleet meshes (both on daemon startup after an upgrade
-    /// and on declarative `SyncMeshMembers`).
+    /// Look up whether `mesh_id` was previously retired/migrated onto a canonical replacement
+    /// mesh (following chained retirements up to 8 hops). Used to block stale/un-updated clients
+    /// from resurrecting retired zombie Fleets via `IssueMeshToken` / `SyncMeshMembers`.
+    pub fn get_retired_mesh_target(&self, mesh_id: &str) -> Result<Option<String>, StoreError> {
+        let start = mesh_id.trim();
+        if start.is_empty() || start == DEFAULT_MESH_ID {
+            return Ok(None);
+        }
+        let conn = self.read_conn()?;
+        let mut current = start.to_string();
+        let mut hops = 0u8;
+        let mut resolved: Option<String> = None;
+        while hops < 8 {
+            let next: Option<String> = conn
+                .query_row(
+                    "SELECT to_mesh_id FROM retired_meshes WHERE from_mesh_id = ?1",
+                    params![current],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(target) = next.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+                break;
+            };
+            if target == start || target == current {
+                break;
+            }
+            resolved = Some(target.clone());
+            current = target;
+            hops += 1;
+        }
+        Ok(resolved)
+    }
+
+    pub fn list_retired_meshes(&self) -> Result<HashMap<String, String>, StoreError> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare("SELECT from_mesh_id, to_mesh_id FROM retired_meshes")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (from, to) = row?;
+            out.insert(from, to);
+        }
+        Ok(out)
+    }
+
+    /// Automatic, zero-regression cleanup of duplicate `connected_hosts` rows, duplicate or orphan
+    /// inbound `mesh_tokens`, legacy `"default"` shadow rows, and superseded zombie Fleet meshes
+    /// (both on daemon startup after an upgrade and on declarative `SyncMeshMembers`).
     ///
     /// Legitimate multi-tenant meshes on a shared host (e.g., Alice's mesh and Bob's mesh with
-    /// distinct peers or an actively connected Master session) are strictly preserved.
+    /// distinct peers, running agents, or an actively connected human Master session) are strictly
+    /// preserved.
     pub fn cleanup_duplicate_and_zombie_fleets(
         &self,
         self_host_id: &str,
@@ -626,10 +675,12 @@ impl OrbitStore {
         let clean_auth = authoritative_mesh_id
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let now_ms = now.timestamp_millis().max(1);
 
         let (
             removed_registrations,
             retired_meshes,
+            revoked_token_meshes,
             migrated_agent_ids,
             migrated_schedule_ids,
             revoked_token_count,
@@ -646,8 +697,10 @@ impl OrbitStore {
 
             let mut removed_regs: Vec<(String, String, Option<String>)> = Vec::new();
             let mut by_mesh: BTreeMap<String, Vec<StoredConnectedHost>> = BTreeMap::new();
+            let mut revoked_token_mesh_set: HashSet<String> = HashSet::new();
+            let mut revoked_tokens_total = 0usize;
 
-            // Step A: drop self-registrations and deduplicate within each mesh_id.
+            // Step A1: drop self-registrations and deduplicate connected_hosts within each mesh_id.
             for row in all_rows {
                 if !clean_self.is_empty()
                     && row.host_id.as_deref().map(str::trim) == Some(clean_self)
@@ -713,7 +766,47 @@ impl OrbitStore {
                 }
             }
 
-            // Step B: remove legacy `"default"` shadow rows for any peer already present in an
+            // Step A2: load all active `mesh_tokens`, drop self-peer tokens, and deduplicate
+            // multiple active tokens for the exact same `(mesh_id, peer_host_id)` (keeping newest).
+            let all_active_tokens: Vec<StoredMeshToken> = {
+                let mut stmt = tx.prepare(&format!(
+                    "{SELECT_MESH_TOKEN} WHERE revoked_at IS NULL ORDER BY created_at DESC, token_id ASC"
+                ))?;
+                let rows = stmt.query_map([], map_mesh_token_row)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let tok = row?;
+                    if tok.is_active_at(now) {
+                        out.push(tok);
+                    }
+                }
+                out
+            };
+            let mut active_tokens_by_mesh: BTreeMap<String, Vec<StoredMeshToken>> = BTreeMap::new();
+            let mut seen_tok_key: HashSet<(String, String)> = HashSet::new();
+            for tok in all_active_tokens {
+                let peer_clean = tok.peer_host_id.trim().to_string();
+                let mesh_clean = tok.mesh_id.trim().to_string();
+                let is_self_tok = !clean_self.is_empty() && peer_clean == clean_self;
+                let is_dup_tok = !seen_tok_key.insert((mesh_clean.clone(), peer_clean));
+                if is_self_tok || is_dup_tok {
+                    let affected = tx.execute(
+                        "UPDATE mesh_tokens SET revoked_at = ?1 WHERE token_id = ?2 AND revoked_at IS NULL",
+                        params![now.to_rfc3339(), tok.token_id],
+                    )?;
+                    if affected > 0 {
+                        revoked_tokens_total += affected;
+                        revoked_token_mesh_set.insert(mesh_clean);
+                    }
+                } else {
+                    active_tokens_by_mesh
+                        .entry(mesh_clean)
+                        .or_default()
+                        .push(tok);
+                }
+            }
+
+            // Step B1: remove legacy `"default"` shadow rows for any peer already present in an
             // enabled scoped mesh (`mesh_id != "default"`). Distinct legacy peers are untouched.
             let mut scoped_host_ids: HashSet<String> = HashSet::new();
             let mut scoped_pubkeys: HashSet<String> = HashSet::new();
@@ -760,92 +853,217 @@ impl OrbitStore {
                 *default_rows = surviving;
             }
 
-            // Step C: retire strictly older, peer-subset zombie scoped meshes.
-            let scoped_mesh_ids: Vec<String> = kept_by_mesh
-                .keys()
-                .filter(|m| m.as_str() != DEFAULT_MESH_ID)
-                .cloned()
-                .collect();
-
+            // Step B2: enforce previously persisted `retired_meshes` tombstones on any lingering
+            // connected_hosts or active mesh_tokens.
             let mut retired_meshes: Vec<(String, String)> = Vec::new();
             let mut migrated_agent_ids: Vec<String> = Vec::new();
             let mut migrated_schedule_ids: Vec<String> = Vec::new();
-            let mut revoked_tokens_total = 0usize;
+            let existing_retired = collect_retired_meshes_in_tx(&tx)?;
+            let mut already_retired_to_enforce: Vec<(String, String)> = Vec::new();
+            for (from_m, to_m) in &existing_retired {
+                let has_rows = kept_by_mesh.get(from_m).is_some_and(|v| !v.is_empty());
+                let has_toks = active_tokens_by_mesh
+                    .get(from_m)
+                    .is_some_and(|v| !v.is_empty());
+                if has_rows || has_toks {
+                    already_retired_to_enforce.push((from_m.clone(), to_m.clone()));
+                }
+            }
+            for (from_m, to_m) in already_retired_to_enforce {
+                let (ag_ids, sc_ids, retired_regs, revoked) =
+                    retire_mesh_in_tx(&tx, &from_m, &to_m, now)?;
+                kept_by_mesh.remove(&from_m);
+                active_tokens_by_mesh.remove(&from_m);
+                migrated_agent_ids.extend(ag_ids);
+                migrated_schedule_ids.extend(sc_ids);
+                removed_regs.extend(retired_regs);
+                if revoked > 0 {
+                    revoked_tokens_total += revoked;
+                    revoked_token_mesh_set.insert(from_m.clone());
+                }
+                retired_meshes.push((from_m, to_m));
+            }
+
+            // Step C: build unified per-mesh peer inventory from BOTH `connected_hosts` AND active
+            // `mesh_tokens` so orphan inbound zombie tokens (even with 0 connected_hosts rows on
+            // this daemon) and auth-heal-bumped zombie subsets are cleanly retired.
+            let mut scoped_mesh_set: HashSet<String> = HashSet::new();
+            for m in kept_by_mesh.keys() {
+                if m != DEFAULT_MESH_ID {
+                    scoped_mesh_set.insert(m.clone());
+                }
+            }
+            for m in active_tokens_by_mesh.keys() {
+                if m != DEFAULT_MESH_ID {
+                    scoped_mesh_set.insert(m.clone());
+                }
+            }
+            let mut scoped_mesh_ids: Vec<String> = scoped_mesh_set.into_iter().collect();
+            scoped_mesh_ids.sort();
 
             let candidate_pairs: Vec<(String, String)> = if scoped_mesh_ids.len() >= 2
                 || (clean_auth.is_some_and(|a| a != DEFAULT_MESH_ID) && !scoped_mesh_ids.is_empty())
             {
                 let usage_by_mesh = collect_mesh_usage_stats_in_tx(&tx)?;
                 let tombstones_by_mesh = collect_mesh_tombstones_in_tx(&tx)?;
-                let mut pairs: Vec<(String, String)> = Vec::new();
 
+                struct MeshInventory {
+                    host_ids: HashSet<String>,
+                    pubkeys: HashSet<String>,
+                    has_connected_hosts: bool,
+                    has_active_tokens: bool,
+                    max_updated_at_ms: i64,
+                    max_db_ts_ms: i64,
+                    peer_count: usize,
+                }
+
+                let mut inventories: HashMap<String, MeshInventory> = HashMap::new();
+                for mid in &scoped_mesh_ids {
+                    let rows = kept_by_mesh.get(mid).map(Vec::as_slice).unwrap_or(&[]);
+                    let toks = active_tokens_by_mesh
+                        .get(mid)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let mut host_ids: HashSet<String> = HashSet::new();
+                    let mut pubkeys: HashSet<String> = HashSet::new();
+                    let mut max_updated_at_ms = 0i64;
+                    let mut max_db_ts_ms = 0i64;
+                    let mut enabled_rows = 0usize;
+                    for r in rows {
+                        max_updated_at_ms = max_updated_at_ms.max(r.updated_at_ms);
+                        max_db_ts_ms = max_db_ts_ms.max(r.updated_at.timestamp_millis());
+                        if r.enabled {
+                            enabled_rows += 1;
+                            if let Some(hid) = r
+                                .host_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                host_ids.insert(hid.to_string());
+                            }
+                            let pk = r.daemon_pubkey_b64.trim();
+                            if !pk.is_empty() {
+                                pubkeys.insert(pk.to_string());
+                            }
+                        }
+                    }
+                    for tok in toks {
+                        max_db_ts_ms = max_db_ts_ms.max(tok.created_at.timestamp_millis());
+                        let pid = tok.peer_host_id.trim();
+                        if !pid.is_empty() {
+                            host_ids.insert(pid.to_string());
+                        }
+                    }
+                    let peer_count = host_ids.len().max(pubkeys.len());
+                    inventories.insert(
+                        mid.clone(),
+                        MeshInventory {
+                            host_ids,
+                            pubkeys,
+                            has_connected_hosts: enabled_rows > 0,
+                            has_active_tokens: !toks.is_empty(),
+                            max_updated_at_ms,
+                            max_db_ts_ms,
+                            peer_count,
+                        },
+                    );
+                }
+
+                let mut pairs: Vec<(String, String)> = Vec::new();
                 let can_retire_into = |other_mesh: &str,
-                                       other_rows: &[StoredConnectedHost],
+                                       other_inv: &MeshInventory,
                                        winner_mesh: &str,
+                                       winner_inv: &MeshInventory,
                                        winner_max_ts: i64,
                                        covered_hosts: &HashSet<String>,
-                                       covered_pks: &HashSet<String>|
+                                       covered_pks: &HashSet<String>,
+                                       is_authoritative_sync: bool|
                  -> bool {
                     if other_mesh == winner_mesh
                         || other_mesh == DEFAULT_MESH_ID
                         || active_session_meshes.contains(other_mesh)
-                        || other_rows.is_empty()
+                        || other_inv.peer_count == 0
                     {
                         return false;
                     }
-                    let other_max_ts = other_rows
+                    // Every connected_host row AND every active inbound mesh_token in `other_mesh`
+                    // must be covered by `winner_mesh` (or its explicit tombstones / removed_hosts).
+                    let rows_covered = kept_by_mesh
+                        .get(other_mesh)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
                         .iter()
-                        .map(|r| r.updated_at_ms)
-                        .max()
-                        .unwrap_or(0);
-                    if other_max_ts >= winner_max_ts {
+                        .all(|r| {
+                            let hid_hit = r
+                                .host_id
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|hid| covered_hosts.contains(hid));
+                            let pk_hit = covered_pks.contains(r.daemon_pubkey_b64.trim());
+                            hid_hit || pk_hit
+                        });
+                    let toks_covered = active_tokens_by_mesh
+                        .get(other_mesh)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                        .iter()
+                        .all(|tok| covered_hosts.contains(tok.peer_host_id.trim()));
+                    if !rows_covered || !toks_covered {
                         return false;
                     }
-                    let all_peers_covered = other_rows.iter().all(|r| {
-                        let hid_hit = r
-                            .host_id
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|hid| covered_hosts.contains(hid));
-                        let pk_hit = covered_pks.contains(r.daemon_pubkey_b64.trim());
-                        hid_hit || pk_hit
-                    });
-                    if !all_peers_covered {
-                        return false;
-                    }
+
                     let stats = usage_by_mesh.get(other_mesh).copied().unwrap_or_default();
+                    if stats.running_agents > 0 {
+                        return false;
+                    }
+                    let winner_stats = usage_by_mesh.get(winner_mesh).copied().unwrap_or_default();
                     let empty_zombie_shell =
                         stats.non_archived_agents == 0 && stats.active_schedules == 0;
-                    let idle_auto_fleet_zombie = is_auto_generated_fleet_mesh_id(other_mesh)
-                        && is_auto_generated_fleet_mesh_id(winner_mesh)
-                        && stats.running_agents == 0
-                        && stats.latest_agent_updated_ms <= winner_max_ts;
-                    empty_zombie_shell || idle_auto_fleet_zombie
+                    let winner_has_state =
+                        winner_stats.non_archived_agents > 0 || winner_stats.active_schedules > 0;
+                    let both_auto_fleet = is_auto_generated_fleet_mesh_id(other_mesh)
+                        && is_auto_generated_fleet_mesh_id(winner_mesh);
+                    if !both_auto_fleet {
+                        return empty_zombie_shell
+                            && other_inv.has_connected_hosts
+                            && other_inv.max_updated_at_ms < winner_max_ts;
+                    }
+
+                    let other_is_orphan_tokens_only = !other_inv.has_connected_hosts
+                        && other_inv.has_active_tokens
+                        && winner_inv.has_connected_hosts;
+                    let winner_is_strict_superset = winner_inv.peer_count > other_inv.peer_count;
+
+                    if other_is_orphan_tokens_only {
+                        return true;
+                    }
+                    if winner_is_strict_superset
+                        && (empty_zombie_shell
+                            || winner_has_state
+                            || other_inv.max_updated_at_ms <= winner_max_ts)
+                    {
+                        return true;
+                    }
+                    if other_inv.max_updated_at_ms < winner_max_ts {
+                        return true;
+                    }
+                    if empty_zombie_shell && winner_has_state {
+                        return true;
+                    }
+                    let _ = is_authoritative_sync;
+                    empty_zombie_shell
+                        && other_inv.max_updated_at_ms == winner_max_ts
+                        && other_inv.max_db_ts_ms < winner_inv.max_db_ts_ms
                 };
 
                 if let Some(auth_mesh) = clean_auth.filter(|m| *m != DEFAULT_MESH_ID) {
-                    let auth_rows = kept_by_mesh
-                        .get(auth_mesh)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let mut covered_hosts: HashSet<String> = HashSet::new();
-                    let mut covered_pks: HashSet<String> = HashSet::new();
-                    let mut auth_max_ts = 0i64;
-                    for r in auth_rows.iter().filter(|r| r.enabled) {
-                        auth_max_ts = auth_max_ts.max(r.updated_at_ms);
-                        if let Some(hid) = r
-                            .host_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            covered_hosts.insert(hid.to_string());
-                        }
-                        let pk = r.daemon_pubkey_b64.trim();
-                        if !pk.is_empty() {
-                            covered_pks.insert(pk.to_string());
-                        }
-                    }
+                    let auth_inv = inventories.get(auth_mesh);
+                    let mut covered_hosts: HashSet<String> =
+                        auth_inv.map(|inv| inv.host_ids.clone()).unwrap_or_default();
+                    let covered_pks: HashSet<String> =
+                        auth_inv.map(|inv| inv.pubkeys.clone()).unwrap_or_default();
+                    let mut auth_max_ts = auth_inv.map(|inv| inv.max_updated_at_ms).unwrap_or(0);
                     for hid in removed_host_ids {
                         let clean = hid.trim();
                         if !clean.is_empty() {
@@ -858,16 +1076,30 @@ impl OrbitStore {
                             auth_max_ts = auth_max_ts.max(*ts);
                         }
                     }
-                    if auth_max_ts > 0 && (!covered_hosts.is_empty() || !covered_pks.is_empty()) {
+                    let fallback_inv = MeshInventory {
+                        host_ids: covered_hosts.clone(),
+                        pubkeys: covered_pks.clone(),
+                        has_connected_hosts: auth_inv.is_some_and(|i| i.has_connected_hosts),
+                        has_active_tokens: auth_inv.is_some_and(|i| i.has_active_tokens),
+                        max_updated_at_ms: auth_max_ts,
+                        max_db_ts_ms: now_ms,
+                        peer_count: covered_hosts.len().max(covered_pks.len()),
+                    };
+                    let winner_ref = auth_inv.unwrap_or(&fallback_inv);
+                    if (auth_max_ts > 0 || !covered_hosts.is_empty())
+                        && (!covered_hosts.is_empty() || !covered_pks.is_empty())
+                    {
                         for other_mesh in &scoped_mesh_ids {
-                            if let Some(other_rows) = kept_by_mesh.get(other_mesh)
+                            if let Some(other_inv) = inventories.get(other_mesh)
                                 && can_retire_into(
                                     other_mesh,
-                                    other_rows,
+                                    other_inv,
                                     auth_mesh,
+                                    winner_ref,
                                     auth_max_ts,
                                     &covered_hosts,
                                     &covered_pks,
+                                    true,
                                 )
                             {
                                 pairs.push((other_mesh.clone(), auth_mesh.to_string()));
@@ -875,62 +1107,57 @@ impl OrbitStore {
                         }
                     }
                 } else {
-                    // Startup pass: sort scoped meshes newest-first and retire any strictly older
-                    // peer-subset zombie mesh into its freshest covering mesh.
-                    let mut ranked: Vec<(String, i64, usize)> = scoped_mesh_ids
+                    // Startup pass: rank meshes by (has_connected_hosts, peer_count, active_agents,
+                    // max_updated_at_ms, max_db_ts_ms) so full active Fleets ALWAYS outrank
+                    // partial zombie subsets or orphan inbound token shells even if an old client
+                    // auth-healed the zombie recently.
+                    let mut ranked: Vec<(String, bool, usize, bool, i64, i64)> = scoped_mesh_ids
                         .iter()
                         .filter_map(|mid| {
-                            let rows = kept_by_mesh.get(mid)?;
-                            let enabled_count = rows.iter().filter(|r| r.enabled).count();
-                            let max_ts = rows
-                                .iter()
-                                .filter(|r| r.enabled)
-                                .map(|r| r.updated_at_ms)
-                                .max()
-                                .unwrap_or(0);
-                            Some((mid.clone(), max_ts, enabled_count))
+                            let inv = inventories.get(mid)?;
+                            let has_agents = usage_by_mesh
+                                .get(mid)
+                                .is_some_and(|s| s.non_archived_agents > 0);
+                            Some((
+                                mid.clone(),
+                                inv.has_connected_hosts,
+                                inv.peer_count,
+                                has_agents,
+                                inv.max_updated_at_ms,
+                                inv.max_db_ts_ms,
+                            ))
                         })
                         .collect();
                     ranked.sort_by(|a, b| {
                         b.1.cmp(&a.1)
                             .then_with(|| b.2.cmp(&a.2))
+                            .then_with(|| b.3.cmp(&a.3))
+                            .then_with(|| b.4.cmp(&a.4))
+                            .then_with(|| b.5.cmp(&a.5))
                             .then_with(|| a.0.cmp(&b.0))
                     });
                     let mut retired_set: HashSet<String> = HashSet::new();
-                    for (other_mesh, _, _) in ranked.iter().rev() {
+                    for (other_mesh, _, _, _, _, _) in ranked.iter().rev() {
                         if retired_set.contains(other_mesh) {
                             continue;
                         }
-                        let Some(other_rows) = kept_by_mesh.get(other_mesh) else {
+                        let Some(other_inv) = inventories.get(other_mesh) else {
                             continue;
                         };
-                        for (winner_mesh, winner_max_ts, winner_enabled) in &ranked {
+                        for (winner_mesh, winner_has_hosts, winner_peers, _, winner_max_ts, _) in
+                            &ranked
+                        {
                             if winner_mesh == other_mesh
                                 || retired_set.contains(winner_mesh)
-                                || *winner_enabled == 0
-                                || *winner_max_ts <= 0
+                                || (!*winner_has_hosts && *winner_peers == 0)
                             {
                                 continue;
                             }
-                            let Some(winner_rows) = kept_by_mesh.get(winner_mesh) else {
+                            let Some(winner_inv) = inventories.get(winner_mesh) else {
                                 continue;
                             };
-                            let mut covered_hosts: HashSet<String> = HashSet::new();
-                            let mut covered_pks: HashSet<String> = HashSet::new();
-                            for r in winner_rows.iter().filter(|r| r.enabled) {
-                                if let Some(hid) = r
-                                    .host_id
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    covered_hosts.insert(hid.to_string());
-                                }
-                                let pk = r.daemon_pubkey_b64.trim();
-                                if !pk.is_empty() {
-                                    covered_pks.insert(pk.to_string());
-                                }
-                            }
+                            let mut covered_hosts = winner_inv.host_ids.clone();
+                            let covered_pks = winner_inv.pubkeys.clone();
                             if let Some(tomb_map) = tombstones_by_mesh.get(winner_mesh) {
                                 for hid in tomb_map.keys() {
                                     covered_hosts.insert(hid.clone());
@@ -938,11 +1165,13 @@ impl OrbitStore {
                             }
                             if can_retire_into(
                                 other_mesh,
-                                other_rows,
+                                other_inv,
                                 winner_mesh,
+                                winner_inv,
                                 *winner_max_ts,
                                 &covered_hosts,
                                 &covered_pks,
+                                false,
                             ) {
                                 retired_set.insert(other_mesh.clone());
                                 pairs.push((other_mesh.clone(), winner_mesh.clone()));
@@ -962,14 +1191,20 @@ impl OrbitStore {
                 migrated_agent_ids.extend(ag_ids);
                 migrated_schedule_ids.extend(sc_ids);
                 removed_regs.extend(retired_regs);
-                revoked_tokens_total += revoked;
+                if revoked > 0 {
+                    revoked_tokens_total += revoked;
+                    revoked_token_mesh_set.insert(from_mesh.clone());
+                }
                 retired_meshes.push((from_mesh, to_mesh));
             }
 
             tx.commit()?;
+            let mut revoked_meshes: Vec<String> = revoked_token_mesh_set.into_iter().collect();
+            revoked_meshes.sort();
             (
                 removed_regs,
                 retired_meshes,
+                revoked_meshes,
                 migrated_agent_ids,
                 migrated_schedule_ids,
                 revoked_tokens_total,
@@ -1000,6 +1235,7 @@ impl OrbitStore {
         Ok(ZombieFleetCleanupReport {
             removed_registrations,
             retired_meshes,
+            revoked_token_meshes,
             migrated_agents,
             migrated_schedules,
             revoked_token_count,
@@ -1256,6 +1492,23 @@ fn collect_mesh_tombstones_in_tx(
     Ok(map)
 }
 
+fn collect_retired_meshes_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<HashMap<String, String>, StoreError> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut stmt = tx.prepare("SELECT from_mesh_id, to_mesh_id FROM retired_meshes")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (from, to) = row?;
+        let f = from.trim();
+        let t = to.trim();
+        if !f.is_empty() && !t.is_empty() && f != t {
+            map.insert(f.to_string(), t.to_string());
+        }
+    }
+    Ok(map)
+}
+
 #[allow(clippy::type_complexity)]
 fn retire_mesh_in_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -1271,6 +1524,27 @@ fn retire_mesh_in_tx(
     ),
     StoreError,
 > {
+    // Resolve any chained retirement target (e.g. A -> B -> C) without looping.
+    let mut canonical_to = to_clean.to_string();
+    let mut hops = 0u8;
+    while hops < 8 {
+        let next: Option<String> = tx
+            .query_row(
+                "SELECT to_mesh_id FROM retired_meshes WHERE from_mesh_id = ?1",
+                params![canonical_to],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(target) = next.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            break;
+        };
+        if target == from_clean || target == canonical_to {
+            break;
+        }
+        canonical_to = target;
+        hops += 1;
+    }
+
     let mut migrated_agent_ids: Vec<String> = Vec::new();
     let mut migrated_schedule_ids: Vec<String> = Vec::new();
 
@@ -1286,7 +1560,7 @@ fn retire_mesh_in_tx(
         if labels.get(orbit_protocol::LABEL_MESH_ID).map(|v| v.trim()) == Some(from_clean) {
             labels.insert(
                 orbit_protocol::LABEL_MESH_ID.to_string(),
-                to_clean.to_string(),
+                canonical_to.clone(),
             );
             let next_json = serde_json::to_string(&labels)?;
             tx.execute(
@@ -1314,7 +1588,7 @@ fn retire_mesh_in_tx(
             continue;
         };
         if scope.mesh_id.trim() == from_clean {
-            scope.mesh_id = to_clean.to_string();
+            scope.mesh_id = canonical_to.clone();
             let next_json = serde_json::to_string(&scope)?;
             tx.execute(
                 "UPDATE schedules SET mesh_scope_json = ?1 WHERE schedule_id = ?2",
@@ -1349,6 +1623,26 @@ fn retire_mesh_in_tx(
         "UPDATE mesh_tokens SET revoked_at = ?1 WHERE mesh_id = ?2 AND revoked_at IS NULL",
         params![now.to_rfc3339(), from_clean],
     )?;
+
+    // Record persistent retirement fence so stale/un-updated clients cannot resurrect `from_clean`.
+    if from_clean != DEFAULT_MESH_ID && from_clean != canonical_to {
+        tx.execute(
+            "DELETE FROM retired_meshes WHERE from_mesh_id = ?1",
+            params![canonical_to],
+        )?;
+        tx.execute(
+            "UPDATE retired_meshes SET to_mesh_id = ?1 WHERE to_mesh_id = ?2 AND from_mesh_id != ?1",
+            params![canonical_to, from_clean],
+        )?;
+        tx.execute(
+            "INSERT INTO retired_meshes (from_mesh_id, to_mesh_id, retired_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(from_mesh_id) DO UPDATE SET
+                to_mesh_id = excluded.to_mesh_id,
+                retired_at = excluded.retired_at",
+            params![from_clean, canonical_to, now.to_rfc3339()],
+        )?;
+    }
 
     Ok((
         migrated_agent_ids,

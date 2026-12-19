@@ -2670,3 +2670,391 @@ async fn zombie_fleet_upgrade_cleanup_on_migrate_sync_and_startup_preserves_acti
 
     drop(master_active);
 }
+
+async fn connect_direct_daemon_mesh_peer(
+    rt: &Arc<DaemonRuntime>,
+    addr: std::net::SocketAddr,
+    secret: &str,
+    mesh_id: Option<&str>,
+) -> HostSessionHandle {
+    let sess = connect_direct_scoped(rt, addr, secret, None).await;
+    let _ = sess
+        .request(
+            WireMessage::Hello {
+                client_id: format!("daemon-mesh-legacy-{}", Uuid::new_v4().simple()),
+                client_name: "Orbit Daemon Mesh (legacy-test)".into(),
+                protocol_version: orbit_protocol::PROTOCOL_VERSION,
+                supports_zstd: false,
+                mesh_id: mesh_id.map(ToOwned::to_owned),
+                mesh_hosts: None,
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::Welcome { .. }),
+        )
+        .await
+        .expect("daemon-mesh Hello -> Welcome");
+    sess
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_broadcast_storm_suppressed_and_retired_mesh_fence_blocks_resurrection() {
+    let d_dev = new_temp_dir("s10_dev");
+    let d_pa = new_temp_dir("s10_pa");
+
+    let (dev_addr, dev_rt) = spawn_embedded_daemon(d_dev.to_path_buf(), None)
+        .await
+        .expect("spawn dev");
+    let (pa_addr, pa_rt) = spawn_embedded_daemon(d_pa.to_path_buf(), None)
+        .await
+        .expect("spawn pa");
+
+    let dev_secret = dev_rt.active_pairing_secret().expect("dev secret");
+    let pa_id = pa_rt.host_info.host_id.clone();
+
+    let fleet_active = "fleet_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let fleet_retired = "fleet_d7630000000000000000000000000000";
+
+    // Connect Master human session in `fleet_active` and issue a scoped MeshToken for `pa_id`
+    let human_sess =
+        connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, Some(fleet_active)).await;
+    let (_tok, sec_active) = issue_mesh_token_rpc(
+        &human_sess,
+        fleet_active,
+        &pa_id,
+        Some("PeerA".into()),
+        None,
+    )
+    .await;
+    let mesh_tok_sess =
+        connect_direct_scoped(&dev_rt, dev_addr, &sec_active, Some(fleet_active)).await;
+
+    // Also connect a legacy Master-secret daemon-to-daemon peer (`daemon-mesh-*` Hello)
+    let legacy_peer_sess =
+        connect_direct_daemon_mesh_peer(&dev_rt, dev_addr, &dev_secret, Some(fleet_retired)).await;
+
+    // Legacy daemon mesh peer MUST NOT be tracked in `active_session_meshes`
+    assert!(
+        !dev_rt
+            .snapshot_active_session_meshes()
+            .contains(fleet_retired),
+        "daemon-mesh-* peer sessions must never protect zombie meshes as human Master sessions"
+    );
+
+    let human_rx = human_sess.subscribe();
+    let mesh_tok_rx = mesh_tok_sess.subscribe();
+    let legacy_rx = legacy_peer_sess.subscribe();
+
+    // Emit heavy UI broadcasts + streaming AgentUpdated ticks + real lifecycle transitions
+    let _ = dev_rt.orchestrator.broadcast_tx.send(
+        orbit_daemon::manager::DaemonBroadcast::WorkspaceFilesChanged {
+            workspace_id: "ws_storm".into(),
+            cwd: "/tmp/storm".into(),
+            changed_paths: vec!["src/main.rs".into()],
+            git_changed: true,
+            skills_or_rules_changed: false,
+        },
+    );
+    let _ = dev_rt.orchestrator.broadcast_tx.send(
+        orbit_daemon::manager::DaemonBroadcast::WorkspaceBoardUpdated(
+            orbit_protocol::WorkspaceBoardSnapshot {
+                workspace_id: "ws_storm".into(),
+                content: "# Huge Mission Board".into(),
+                revision: 1,
+                updated_by: None,
+                updated_at: chrono::Utc::now(),
+                board_path: None,
+            },
+        ),
+    );
+    let _ = dev_rt.orchestrator.broadcast_tx.send(
+        orbit_daemon::manager::DaemonBroadcast::ComposerDraftUpdated {
+            origin_session_id: Uuid::new_v4(),
+            draft: orbit_protocol::ComposerDraftState {
+                scope_key: "scope_storm".into(),
+                text: "draft body".into(),
+                config: None,
+                revision: 1,
+                updated_at_ms: 1234,
+                origin_client_id: None,
+            },
+        },
+    );
+
+    let mut labels = HashMap::new();
+    labels.insert(
+        orbit_protocol::LABEL_MESH_ID.to_string(),
+        fleet_active.into(),
+    );
+    let now = chrono::Utc::now();
+    let base_agent = |seq: u64, status: orbit_protocol::AgentStatus| orbit_protocol::AgentSummary {
+        agent_id: "ag_storm_1".into(),
+        workspace_id: "ws_storm".into(),
+        cwd: "/tmp/storm".into(),
+        title: format!("Tick {seq}"),
+        provider: orbit_protocol::ProviderKind::ClaudeCode,
+        acp_agent_id: None,
+        model: None,
+        effort: None,
+        fast_mode: false,
+        mode: orbit_protocol::SessionMode::FullAccess,
+        status,
+        attention: orbit_protocol::AttentionState::None,
+        parent_agent_id: None,
+        parent_host_id: None,
+        archived_at: None,
+        background: false,
+        auto_archive: false,
+        profile_id: None,
+        labels: labels.clone(),
+        latest_seq: seq,
+        timeline_epoch: 0,
+        queued_prompts: Vec::new(),
+        read_seq: 0,
+        is_pinned: false,
+        pinned_order: 0,
+        handle: None,
+        cluster_suggestion: None,
+        task_summary: Some(format!("step {seq}")),
+        forked_from_agent_id: None,
+        forked_at_seq: None,
+        has_pending_async_work: false,
+        waiting_on: None,
+        foreground_phase: Some(orbit_protocol::ForegroundTurnPhase::Responding),
+        foreground_started_at_ms: Some(1000),
+        last_activity_at: Some(now),
+        last_human_prompt_at: Some(now),
+        created_at: now,
+        updated_at: now,
+    };
+
+    // Three identical-lifecycle Running ticks (only latest_seq / task_summary changes) ->
+    // mesh peers should only receive the FIRST one; human receives all 3.
+    for seq in 1..=3 {
+        let _ = dev_rt.orchestrator.broadcast_tx.send(
+            orbit_daemon::manager::DaemonBroadcast::AgentUpdated(base_agent(
+                seq,
+                orbit_protocol::AgentStatus::Running {
+                    turn_id: "turn_1".into(),
+                },
+            )),
+        );
+    }
+    // Distinct permission requests + Idle transition MUST reach mesh peers!
+    let _ = dev_rt.orchestrator.broadcast_tx.send(
+        orbit_daemon::manager::DaemonBroadcast::AgentUpdated(base_agent(
+            4,
+            orbit_protocol::AgentStatus::AwaitingPermission {
+                turn_id: "turn_1".into(),
+                request_id: "perm_1".into(),
+            },
+        )),
+    );
+    let _ = dev_rt.orchestrator.broadcast_tx.send(
+        orbit_daemon::manager::DaemonBroadcast::AgentUpdated(base_agent(
+            5,
+            orbit_protocol::AgentStatus::AwaitingPermission {
+                turn_id: "turn_1".into(),
+                request_id: "perm_2".into(),
+            },
+        )),
+    );
+    let _ = dev_rt.orchestrator.broadcast_tx.send(
+        orbit_daemon::manager::DaemonBroadcast::AgentUpdated(base_agent(
+            6,
+            orbit_protocol::AgentStatus::Idle,
+        )),
+    );
+
+    let collect_frames = |mut rx: tokio::sync::broadcast::Receiver<ClientInboundEvent>| async move {
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(120), rx.recv()).await {
+                Ok(Ok(ClientInboundEvent::Wire(msg))) => out.push(msg),
+                Ok(Ok(_)) => {}
+                _ => {
+                    if !out.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let (human_frames, mesh_frames, legacy_frames) = tokio::join!(
+        collect_frames(human_rx),
+        collect_frames(mesh_tok_rx),
+        collect_frames(legacy_rx),
+    );
+
+    assert!(
+        human_frames
+            .iter()
+            .any(|m| matches!(m, WireMessage::WorkspaceFilesChanged { .. })),
+        "human Master client must still receive WorkspaceFilesChanged"
+    );
+    assert!(
+        human_frames
+            .iter()
+            .any(|m| matches!(m, WireMessage::WorkspaceBoardUpdated { .. })),
+        "human Master client must still receive WorkspaceBoardUpdated"
+    );
+    assert!(
+        human_frames
+            .iter()
+            .any(|m| matches!(m, WireMessage::ComposerDraftUpdated { .. })),
+        "human Master client must still receive ComposerDraftUpdated"
+    );
+
+    for (label, frames) in [("mesh_tok", &mesh_frames), ("legacy_peer", &legacy_frames)] {
+        assert!(
+            !frames.iter().any(|m| matches!(
+                m,
+                WireMessage::WorkspaceFilesChanged { .. }
+                    | WireMessage::WorkspaceBoardUpdated { .. }
+                    | WireMessage::ComposerDraftUpdated { .. }
+                    | WireMessage::QuotaReport { .. }
+            )),
+            "{label} peer session must NOT receive heavy UI broadcasts"
+        );
+    }
+
+    let mesh_agent_updates: Vec<&orbit_protocol::AgentSummary> = mesh_frames
+        .iter()
+        .filter_map(|m| match m {
+            WireMessage::AgentUpdated { agent } if agent.agent_id == "ag_storm_1" => {
+                Some(agent.as_ref())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mesh_agent_updates.len(),
+        4,
+        "mesh peer must deduplicate streaming ticks (1st Running + perm_1 + perm_2 + Idle = 4), got {mesh_agent_updates:?}"
+    );
+    assert_eq!(mesh_agent_updates[0].latest_seq, 1);
+    assert_eq!(mesh_agent_updates[1].latest_seq, 4);
+    assert_eq!(mesh_agent_updates[2].latest_seq, 5);
+    assert_eq!(mesh_agent_updates[3].latest_seq, 6);
+
+    // Part B: Retire `fleet_retired -> fleet_active`, then verify IssueMeshToken, SyncMeshMembers,
+    // and AddConnectedHost for `fleet_retired` are ALL hard-rejected with `mesh_retired`!
+    let mig_req = Uuid::new_v4();
+    let mig_resp = human_sess
+        .request(
+            WireMessage::MigrateMeshScope {
+                request_id: mig_req,
+                from_mesh_id: fleet_retired.into(),
+                to_mesh_id: fleet_active.into(),
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::MeshScopeMigrated { request_id, .. } if *request_id == mig_req),
+        )
+        .await
+        .expect("migrate fleet_retired");
+    assert!(matches!(mig_resp, WireMessage::MeshScopeMigrated { .. }));
+
+    let stale_client =
+        connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, Some(fleet_retired)).await;
+
+    // 1. IssueMeshToken must fail with `mesh_retired`
+    let req_tok = Uuid::new_v4();
+    let resp_tok = stale_client
+        .request(
+            WireMessage::IssueMeshToken {
+                request_id: req_tok,
+                mesh_id: fleet_retired.into(),
+                peer_host_id: pa_id.clone(),
+                label: Some("PeerA".into()),
+                allowed_host_ids: vec![pa_id.clone()],
+                ttl_secs: None,
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::MeshTokenIssued { request_id, .. } | WireMessage::RpcError { request_id: Some(request_id), .. } if *request_id == req_tok),
+        )
+        .await
+        .expect("IssueMeshToken retired");
+    match resp_tok {
+        WireMessage::RpcError { code, message, .. } => {
+            assert_eq!(code, "mesh_retired");
+            assert!(
+                message.contains(fleet_active),
+                "mesh_retired message must name canonical replacement mesh: {message}"
+            );
+        }
+        other => panic!("expected RpcError(mesh_retired), got {other:?}"),
+    }
+
+    // 2. SyncMeshMembers must fail with `mesh_retired`
+    let req_sync = Uuid::new_v4();
+    let resp_sync = stale_client
+        .request(
+            WireMessage::SyncMeshMembers {
+                request_id: req_sync,
+                mesh_id: fleet_retired.into(),
+                members: vec![member_spec_direct(&pa_rt, pa_addr, "PeerA", 9_999_999)],
+                removed_hosts: HashMap::new(),
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::ConnectedHostsSnapshot { request_id, .. } | WireMessage::RpcError { request_id: Some(request_id), .. } if *request_id == req_sync),
+        )
+        .await
+        .expect("SyncMeshMembers retired");
+    assert!(matches!(
+        resp_sync,
+        WireMessage::RpcError { ref code, .. } if code == "mesh_retired"
+    ));
+
+    // 3. AddConnectedHost must fail with `mesh_retired`
+    let offer_pa = orbit_crypto::PairingOffer {
+        host_id: pa_id.clone(),
+        hostname: "pa".into(),
+        label: Some("PeerA".into()),
+        daemon_pubkey_b64: pa_rt.host_info.public_key_b64.clone(),
+        direct_endpoints: vec![format!("ws://{pa_addr}/ws")],
+        relay_url: None,
+        pairing_secret: pa_rt.active_pairing_secret().expect("pa secret"),
+    };
+    let req_add = Uuid::new_v4();
+    let resp_add = stale_client
+        .request(
+            WireMessage::AddConnectedHost {
+                request_id: req_add,
+                label: Some("PeerA".into()),
+                pairing_uri: offer_pa.to_qr_uri().expect("uri"),
+                ssh_alias: None,
+                remote_daemon_port: None,
+                mesh_id: Some(fleet_retired.into()),
+                token_id: None,
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::ConnectedHostAdded { request_id, .. } | WireMessage::RpcError { request_id: Some(request_id), .. } if *request_id == req_add),
+        )
+        .await
+        .expect("AddConnectedHost retired");
+    assert!(matches!(
+        resp_add,
+        WireMessage::RpcError { ref code, .. } if code == "mesh_retired"
+    ));
+
+    // Verify zero resurrection in SQLite
+    assert!(
+        dev_rt
+            .store
+            .list_connected_hosts_for_mesh(fleet_retired)
+            .expect("list retired hosts")
+            .is_empty()
+    );
+    assert!(
+        dev_rt
+            .store
+            .list_active_mesh_tokens(chrono::Utc::now())
+            .expect("list active tokens")
+            .iter()
+            .all(|t| t.mesh_id != fleet_retired)
+    );
+
+    drop((human_sess, mesh_tok_sess, legacy_peer_sess, stale_client));
+}

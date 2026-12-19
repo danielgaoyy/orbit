@@ -956,3 +956,227 @@ fn cleanup_duplicate_and_zombie_fleets_handles_upgrade_without_breaking_multiten
             .is_empty()
     );
 }
+
+#[test]
+fn cleanup_retires_orphan_mesh_tokens_fixes_auth_heal_timestamp_inversion_and_records_retired_meshes()
+ {
+    let store = OrbitStore::open_in_memory().expect("store");
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis();
+    let older_ts = now - chrono::Duration::hours(6);
+    let newer_tok_ts = now - chrono::Duration::seconds(30);
+
+    let fleet_real = "fleet_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let fleet_d763 = "fleet_d7630000000000000000000000000000";
+    let fleet_ea83 = "fleet_ea830000000000000000000000000000";
+    let fleet_bob = "fleet_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let fleet_next = "fleet_ffffffffffffffffffffffffffffffff";
+    let named_tenant = "mesh_named_tenant";
+
+    let mk_row = |reg: &str, mesh: &str, hid: &str, pk: &str, ts_ms: i64| {
+        let mut r = connected_host(reg, mesh, hid, hid);
+        r.daemon_pubkey_b64 = pk.into();
+        r.updated_at_ms = ts_ms;
+        r.token_id = Some(format!("mt_{reg}"));
+        r
+    };
+    let mk_tok =
+        |tid: &str, mesh: &str, peer: &str, created: chrono::DateTime<Utc>| StoredMeshToken {
+            token_id: tid.into(),
+            mesh_id: mesh.into(),
+            peer_host_id: peer.into(),
+            label: peer.into(),
+            secret: format!("sec_{tid}_abcdef123456"),
+            allowed_host_ids: vec![peer.into()],
+            created_at: created,
+            expires_at: None,
+            revoked_at: None,
+            last_used_at: None,
+        };
+
+    // 1. Real 5-peer Fleet paired weeks ago (old updated_at_ms = 1_000) + 5 active tokens
+    //    plus 1 stale duplicate token for `(fleet_real, gj)` and 1 bogus self-peer token.
+    for (hid, pk) in [
+        ("gj", "pk_gj"),
+        ("devbox", "pk_devbox"),
+        ("ip-172-31-33-74", "pk_aws"),
+        ("mac-mini", "pk_mini"),
+        ("studio", "pk_studio"),
+    ] {
+        store
+            .upsert_connected_host(&mk_row(
+                &format!("reg_real_{hid}"),
+                fleet_real,
+                hid,
+                pk,
+                1_000,
+            ))
+            .expect("real host");
+        store
+            .upsert_mesh_token(&mk_tok(
+                &format!("mt_real_{hid}"),
+                fleet_real,
+                hid,
+                older_ts,
+            ))
+            .expect("real tok");
+    }
+    store
+        .upsert_mesh_token(&mk_tok(
+            "mt_real_gj_dup_old",
+            fleet_real,
+            "gj",
+            older_ts - chrono::Duration::hours(2),
+        ))
+        .expect("dup tok");
+    store
+        .upsert_mesh_token(&mk_tok("mt_real_self", fleet_real, "host_self", older_ts))
+        .expect("self tok");
+
+    // 2. Orphan inbound zombie `fleet_d763`: 0 connected_hosts rows, 3 newer inbound tokens!
+    for peer in ["gj", "devbox", "ip-172-31-33-74"] {
+        store
+            .upsert_mesh_token(&mk_tok(
+                &format!("mt_d763_{peer}"),
+                fleet_d763,
+                peer,
+                newer_tok_ts,
+            ))
+            .expect("d763 tok");
+    }
+
+    // 3. Auth-healed 1-peer zombie subset `fleet_ea83`: updated_at_ms bumped to `now_ms + 60_000`
+    //    (timestamp inversion!) plus 1 active inbound token.
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_ea83_aws",
+            fleet_ea83,
+            "ip-172-31-33-74",
+            "pk_aws",
+            now_ms + 60_000,
+        ))
+        .expect("ea83 host");
+    store
+        .upsert_mesh_token(&mk_tok(
+            "mt_ea83_aws",
+            fleet_ea83,
+            "ip-172-31-33-74",
+            newer_tok_ts,
+        ))
+        .expect("ea83 tok");
+
+    // 4. Legitimate separate tenant `fleet_bob` (distinct peer) + named tenant inbound-only token
+    store
+        .upsert_connected_host(&mk_row(
+            "reg_bob_only",
+            fleet_bob,
+            "host_bob_only",
+            "pk_bob_only",
+            500,
+        ))
+        .expect("bob host");
+    store
+        .upsert_mesh_token(&mk_tok("mt_bob_only", fleet_bob, "host_bob_only", older_ts))
+        .expect("bob tok");
+    store
+        .upsert_mesh_token(&mk_tok("mt_named_gj", named_tenant, "gj", older_ts))
+        .expect("named tenant tok");
+
+    // Startup cleanup (no active sessions) must retire BOTH `fleet_d763` and `fleet_ea83` into
+    // `fleet_real`, dedupe `(fleet_real, gj)`, revoke self token, and keep `fleet_bob` + `named_tenant`.
+    let report = store
+        .cleanup_duplicate_and_zombie_fleets(
+            "host_self",
+            None,
+            &HashSet::new(),
+            &HashSet::new(),
+            now,
+        )
+        .expect("startup cleanup");
+
+    assert!(report.has_changes());
+    assert_eq!(report.retired_meshes.len(), 2);
+    assert!(
+        report
+            .retired_meshes
+            .contains(&(fleet_d763.to_string(), fleet_real.to_string()))
+    );
+    assert!(
+        report
+            .retired_meshes
+            .contains(&(fleet_ea83.to_string(), fleet_real.to_string()))
+    );
+    assert_eq!(
+        store.get_retired_mesh_target(fleet_d763).expect("ret d763"),
+        Some(fleet_real.to_string())
+    );
+    assert_eq!(
+        store.get_retired_mesh_target(fleet_ea83).expect("ret ea83"),
+        Some(fleet_real.to_string())
+    );
+    assert_eq!(
+        store.get_retired_mesh_target(fleet_real).expect("ret real"),
+        None
+    );
+
+    // Remaining active tokens: 5 (fleet_real) + 1 (fleet_bob) + 1 (named_tenant) = 7
+    let active_tokens = store.list_active_mesh_tokens(now).expect("active tokens");
+    assert_eq!(active_tokens.len(), 7);
+    assert_eq!(
+        active_tokens
+            .iter()
+            .filter(|t| t.mesh_id == fleet_real)
+            .count(),
+        5
+    );
+    assert!(
+        !active_tokens
+            .iter()
+            .any(|t| t.mesh_id == fleet_d763 || t.mesh_id == fleet_ea83)
+    );
+    assert!(active_tokens.iter().any(|t| t.token_id == "mt_bob_only"));
+    assert!(active_tokens.iter().any(|t| t.token_id == "mt_named_gj"));
+    assert!(
+        store
+            .list_connected_hosts_for_mesh(fleet_ea83)
+            .expect("ea83 rows")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .list_connected_hosts_for_mesh(fleet_real)
+            .expect("real rows")
+            .len(),
+        5
+    );
+    assert_eq!(
+        store
+            .list_connected_hosts_for_mesh(fleet_bob)
+            .expect("bob rows")
+            .len(),
+        1
+    );
+
+    // Chained retirement: migrating `fleet_real -> fleet_next` rewrites `fleet_d763 -> fleet_next`
+    let _ = store
+        .migrate_mesh_scope_with_cleanup(fleet_real, fleet_next, now)
+        .expect("chain migrate");
+    assert_eq!(
+        store
+            .get_retired_mesh_target(fleet_d763)
+            .expect("chained d763"),
+        Some(fleet_next.to_string())
+    );
+    assert_eq!(
+        store
+            .get_retired_mesh_target(fleet_real)
+            .expect("chained real"),
+        Some(fleet_next.to_string())
+    );
+    assert_eq!(
+        store
+            .get_retired_mesh_target(fleet_next)
+            .expect("next active"),
+        None
+    );
+}

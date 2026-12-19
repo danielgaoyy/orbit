@@ -269,6 +269,7 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
     out_tx: &mpsc::Sender<SessionFrame>,
 ) -> Result<Option<WireMessage>, Box<WireMessage>> {
     if let WireMessage::Hello {
+        client_id,
         client_name,
         supports_zstd,
         mesh_id,
@@ -278,6 +279,8 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
     {
         *use_zstd = supports_zstd;
         let is_media_lane = client_name == orbit_protocol::MEDIA_LANE_CLIENT_NAME;
+        let is_daemon_mesh_peer =
+            client_id.starts_with("daemon-mesh-") || client_name.starts_with("Orbit Daemon Mesh (");
         match auth {
             SessionAuth::MeshToken { scope, .. } => {
                 let req_scope = mesh_id
@@ -305,7 +308,7 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
             }
         }
         let host_info = runtime.effective_host_info().await;
-        if !auth.is_mesh_token() && !is_media_lane {
+        if !auth.is_mesh_token() && !is_media_lane && !is_daemon_mesh_peer {
             let drafts = runtime.orchestrator.snapshot_live_composer_drafts();
             if out_tx
                 .send(SessionFrame::Wire {

@@ -214,6 +214,96 @@ impl OrbitAppCore {
         }
     }
 
+    pub(super) fn invalidate_cached_mesh_tokens_for_mesh(store: &OrbitStore, mesh_id: &str) {
+        let mut cache = Self::load_mesh_token_cache(store);
+        let needle = format!("|{mesh_id}|");
+        let before = cache.len();
+        cache.retain(|k, _| !k.contains(&needle));
+        if cache.len() != before {
+            Self::save_mesh_token_cache(store, &cache);
+        }
+    }
+
+    pub(super) fn parse_retired_mesh_target(message: &str) -> Option<String> {
+        let marker = "was retired in favor of `";
+        let rest = message.split_once(marker)?.1;
+        let target = rest.split_once('`')?.0.trim();
+        if target.is_empty()
+            || target.len() > 128
+            || target.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        Some(target.to_string())
+    }
+
+    async fn handle_retired_mesh_error(self: &Arc<Self>, retired_mesh_id: &str, message: &str) {
+        Self::invalidate_cached_mesh_tokens_for_mesh(&self.store, retired_mesh_id);
+        if crate::cloud_sync::load_sync_config_from_store(&self.store).is_signed_in() {
+            self.schedule_cloud_auto_sync(true);
+        }
+        let Some(canonical_mesh) = Self::parse_retired_mesh_target(message) else {
+            return;
+        };
+        if canonical_mesh == retired_mesh_id || self.active_mesh_id() != retired_mesh_id {
+            return;
+        }
+        let now_ms = now_unix_ms();
+        let mut net = load_fleet_network_from_store(&self.store).unwrap_or_default();
+        let net_matches_retired = net
+            .fleet_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|fid| fid == retired_mesh_id);
+        if !net_matches_retired {
+            return;
+        }
+        let _ = self
+            .store
+            .set_client_kv(KV_LOCAL_FLEET_ID, &canonical_mesh, now_ms);
+        if net.fleet_id.is_some() {
+            net.fleet_id = Some(canonical_mesh.clone());
+            net.updated_at_ms = net.updated_at_ms.max(now_ms);
+            let _ = save_fleet_network_to_store(&self.store, &net);
+        }
+        let (all_host_ids, online_sessions): (Vec<String>, Vec<HostSessionHandle>) = self
+            .hosts
+            .read()
+            .map(|g| {
+                let ids = g.keys().cloned().collect();
+                let sessions = g.values().filter_map(|h| h.session.clone()).collect();
+                (ids, sessions)
+            })
+            .unwrap_or_default();
+        Self::record_pending_mesh_migration_for_hosts(
+            &self.store,
+            &all_host_ids,
+            retired_mesh_id,
+            &canonical_mesh,
+        );
+        for sess in online_sessions {
+            let _ = sess
+                .send_wire(WireMessage::Hello {
+                    client_id: Uuid::new_v4().to_string(),
+                    client_name: "orbit-client".into(),
+                    protocol_version: orbit_protocol::PROTOCOL_VERSION,
+                    supports_zstd: true,
+                    mesh_id: Some(canonical_mesh.clone()),
+                    mesh_hosts: None,
+                })
+                .await;
+            let _ = sess
+                .send_wire(WireMessage::ListConnectedHosts {
+                    request_id: Uuid::new_v4(),
+                    mesh_id: Some(canonical_mesh.clone()),
+                })
+                .await;
+        }
+        self.schedule_fleet_mesh_reconcile();
+        self.emit(|revision| CoreNotification::FleetChanged { revision });
+    }
+
     pub(super) fn is_mesh_auth_error(err: Option<&str>) -> bool {
         let Some(raw) = err else {
             return false;
@@ -637,7 +727,7 @@ impl OrbitAppCore {
                     to_mesh_id: mesh_id.clone(),
                 };
                 match self
-                    .correlated_host_rpc(
+                    .correlated_host_rpc_raw(
                         &target.host_id,
                         req_id,
                         mig_msg,
@@ -758,7 +848,7 @@ impl OrbitAppCore {
                             ttl_secs: None,
                         };
                         match self
-                            .correlated_host_rpc(
+                            .correlated_host_rpc_raw(
                                 &peer.host_id,
                                 req_id,
                                 issue_msg,
@@ -787,6 +877,12 @@ impl OrbitAppCore {
                                 cache_dirty = true;
                                 refreshed_token = true;
                                 Some((Some(token.token_id), secret))
+                            }
+                            Ok(WireMessage::RpcError { code, message, .. })
+                                if code == "mesh_retired" =>
+                            {
+                                self.handle_retired_mesh_error(&mesh_id, &message).await;
+                                return total_synced;
                             }
                             Ok(WireMessage::RpcError { code, .. })
                                 if code == "unknown_request" || code == "unsupported" =>
@@ -919,8 +1015,8 @@ impl OrbitAppCore {
                 members,
                 removed_hosts: removed_hosts.clone(),
             };
-            if let Ok(WireMessage::ConnectedHostsSnapshot { hosts, .. }) = self
-                .correlated_host_rpc(
+            match self
+                .correlated_host_rpc_raw(
                     &target.host_id,
                     req_id,
                     sync_msg,
@@ -936,29 +1032,36 @@ impl OrbitAppCore {
                 )
                 .await
             {
-                let mut mesh_label_changed: Vec<String> = Vec::new();
-                if let Ok(mut guard) = self.hosts.write() {
-                    if let Some(h) = guard.get_mut(&target.host_id) {
-                        h.connected_hosts = hosts;
+                Ok(WireMessage::ConnectedHostsSnapshot { hosts, .. }) => {
+                    let mut mesh_label_changed: Vec<String> = Vec::new();
+                    if let Ok(mut guard) = self.hosts.write() {
+                        if let Some(h) = guard.get_mut(&target.host_id) {
+                            h.connected_hosts = hosts;
+                        }
+                        mesh_label_changed = recompute_mesh_labels(&mut guard);
                     }
-                    mesh_label_changed = recompute_mesh_labels(&mut guard);
-                }
-                if !mesh_label_changed.is_empty() {
-                    self.emit(|revision| CoreNotification::FleetChanged { revision });
-                }
-                self.emit(|revision| CoreNotification::HostChanged {
-                    revision,
-                    host_id: target.host_id.clone(),
-                });
-                for changed_hid in mesh_label_changed {
-                    if changed_hid != target.host_id {
-                        self.emit(|revision| CoreNotification::HostChanged {
-                            revision,
-                            host_id: changed_hid,
-                        });
+                    if !mesh_label_changed.is_empty() {
+                        self.emit(|revision| CoreNotification::FleetChanged { revision });
                     }
+                    self.emit(|revision| CoreNotification::HostChanged {
+                        revision,
+                        host_id: target.host_id.clone(),
+                    });
+                    for changed_hid in mesh_label_changed {
+                        if changed_hid != target.host_id {
+                            self.emit(|revision| CoreNotification::HostChanged {
+                                revision,
+                                host_id: changed_hid,
+                            });
+                        }
+                    }
+                    total_synced = total_synced.saturating_add(member_count);
                 }
-                total_synced = total_synced.saturating_add(member_count);
+                Ok(WireMessage::RpcError { code, message, .. }) if code == "mesh_retired" => {
+                    self.handle_retired_mesh_error(&mesh_id, &message).await;
+                    return total_synced;
+                }
+                Ok(_) | Err(_) => {}
             }
         }
 

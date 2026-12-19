@@ -1056,6 +1056,55 @@ fn is_media_lane_hello(msg: &WireMessage) -> bool {
     )
 }
 
+fn is_daemon_mesh_peer_hello(msg: &WireMessage) -> bool {
+    matches!(
+        msg,
+        WireMessage::Hello {
+            client_id,
+            client_name,
+            ..
+        } if client_id.starts_with("daemon-mesh-")
+            || client_name.starts_with("Orbit Daemon Mesh (")
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MeshAgentLifecycleFingerprint {
+    status_kind: u8,
+    turn_or_perm_key: Option<String>,
+    attention: orbit_protocol::AttentionState,
+    has_pending_async_work: bool,
+    has_waiting_on: bool,
+    archived: bool,
+}
+
+impl MeshAgentLifecycleFingerprint {
+    fn from_agent(agent: &orbit_protocol::AgentSummary) -> Self {
+        use orbit_protocol::AgentStatus;
+        let (status_kind, turn_or_perm_key) = match &agent.status {
+            AgentStatus::Initializing => (0, None),
+            AgentStatus::Idle => (1, None),
+            AgentStatus::Running { turn_id } => (2, Some(turn_id.clone())),
+            AgentStatus::AutonomousWakeup { turn_id, .. } => (3, Some(turn_id.clone())),
+            AgentStatus::Waiting { turn_id, .. } => (4, turn_id.clone()),
+            AgentStatus::AwaitingPermission {
+                turn_id,
+                request_id,
+            } => (5, Some(format!("{turn_id}:{request_id}"))),
+            AgentStatus::Error { .. } => (6, None),
+            AgentStatus::Closed => (7, None),
+        };
+        Self {
+            status_kind,
+            turn_or_perm_key,
+            attention: agent.attention,
+            has_pending_async_work: agent.has_pending_async_work,
+            has_waiting_on: agent.waiting_on.as_ref().is_some_and(|w| !w.is_empty()),
+            archived: agent.archived_at.is_some(),
+        }
+    }
+}
+
 async fn run_client_session_loop(
     runtime: Arc<DaemonRuntime>,
     session_id: Uuid,
@@ -1071,8 +1120,11 @@ async fn run_client_session_loop(
     let subscribed_agents: Arc<std::sync::Mutex<HashSet<String>>> =
         Arc::new(std::sync::Mutex::new(HashSet::new()));
     let mut subscribed_provider_subagents: HashSet<(String, String)> = HashSet::new();
+    let mut is_daemon_mesh_peer = initial_msg.as_ref().is_some_and(is_daemon_mesh_peer_hello);
+    let mut mesh_agent_fingerprints: HashMap<String, MeshAgentLifecycleFingerprint> =
+        HashMap::new();
     let mut cleanup = SessionCleanupGuard::new();
-    if !auth.is_mesh_token() {
+    if !auth.is_mesh_token() && !is_daemon_mesh_peer {
         cleanup
             .set_tracked_master_mesh(&runtime, session_scope.as_ref().map(|s| s.mesh_id.as_str()));
     }
@@ -1081,7 +1133,8 @@ async fn run_client_session_loop(
     let mut bcast_rx =
         (!initial_is_media_lane).then(|| runtime.orchestrator.broadcast_tx.subscribe());
     let mut host_status_rx =
-        (!initial_is_media_lane).then(|| runtime.connected_hosts.status_updates_tx.subscribe());
+        (!initial_is_media_lane && !auth.is_mesh_token() && !is_daemon_mesh_peer)
+            .then(|| runtime.connected_hosts.status_updates_tx.subscribe());
 
     if let Some(msg) = initial_msg {
         if !auth
@@ -1105,7 +1158,7 @@ async fn run_client_session_loop(
             &out_tx,
         ))
         .await;
-        if !auth.is_mesh_token() {
+        if !auth.is_mesh_token() && !is_daemon_mesh_peer {
             cleanup.set_tracked_master_mesh(
                 &runtime,
                 session_scope.as_ref().map(|s| s.mesh_id.as_str()),
@@ -1277,6 +1330,11 @@ async fn run_client_session_loop(
                                     bcast_rx = None;
                                     host_status_rx = None;
                                 }
+                                if is_daemon_mesh_peer_hello(&other) {
+                                    is_daemon_mesh_peer = true;
+                                    host_status_rx = None;
+                                    cleanup.set_tracked_master_mesh(&runtime, None);
+                                }
                                 let reply = Box::pin(handle_wire_rpc(
                                     &runtime,
                                     session_id,
@@ -1291,7 +1349,7 @@ async fn run_client_session_loop(
                                     &out_tx,
                                 ))
                                 .await;
-                                if !auth.is_mesh_token() {
+                                if !auth.is_mesh_token() && !is_daemon_mesh_peer {
                                     cleanup.set_tracked_master_mesh(
                                         &runtime,
                                         session_scope.as_ref().map(|s| s.mesh_id.as_str()),
@@ -1330,141 +1388,291 @@ async fn run_client_session_loop(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
-                let is_mesh = auth.is_mesh_token();
+                let is_mesh = auth.is_mesh_token() || is_daemon_mesh_peer;
                 let maybe_msg = match bcast {
                     DaemonBroadcast::AgentUpdated(mut agent) => {
                         if is_agent_visible_to_session(&auth, session_scope.as_ref(), &agent) {
-                            if let Some(live_slot) =
-                                runtime.orchestrator.live_account_slot_id(&agent.agent_id).await
-                            {
-                                agent.labels.insert(
-                                    orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
-                                    live_slot,
-                                );
-                            }
-                            if agent.waiting_on.is_none() {
-                                let (pending, waiting_on) = runtime.orchestrator.cached_async_work_snapshot(&agent);
-                                if !agent.has_pending_async_work {
-                                    agent.has_pending_async_work = pending;
+                            if is_mesh {
+                                // Daemon-to-daemon mesh links (`run_online_link`) only observe
+                                // lifecycle transitions (finish subscriptions & wait barriers).
+                                // Suppress high-frequency streaming ticks (`latest_seq`, `read_seq`,
+                                // `foreground_phase`, `title`) so Relay/VPN bandwidth stays near zero.
+                                if agent.waiting_on.is_none() {
+                                    let (pending, waiting_on) =
+                                        runtime.orchestrator.cached_async_work_snapshot(&agent);
+                                    if !agent.has_pending_async_work {
+                                        agent.has_pending_async_work = pending;
+                                    }
+                                    agent.waiting_on = waiting_on;
+                                } else if agent.waiting_on.as_ref().is_some_and(|w| !w.is_empty()) {
+                                    agent.has_pending_async_work = true;
                                 }
-                                agent.waiting_on = waiting_on;
-                            } else if agent.waiting_on.as_ref().is_some_and(|w| !w.is_empty()) {
-                                agent.has_pending_async_work = true;
+                                let fp = MeshAgentLifecycleFingerprint::from_agent(&agent);
+                                if mesh_agent_fingerprints.get(&agent.agent_id) == Some(&fp) {
+                                    None
+                                } else {
+                                    if mesh_agent_fingerprints.len() >= 2048 {
+                                        mesh_agent_fingerprints.clear();
+                                    }
+                                    mesh_agent_fingerprints.insert(agent.agent_id.clone(), fp);
+                                    Some(WireMessage::AgentUpdated {
+                                        agent: Box::new(agent),
+                                    })
+                                }
+                            } else {
+                                if let Some(live_slot) =
+                                    runtime.orchestrator.live_account_slot_id(&agent.agent_id).await
+                                {
+                                    agent.labels.insert(
+                                        orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+                                        live_slot,
+                                    );
+                                }
+                                if agent.waiting_on.is_none() {
+                                    let (pending, waiting_on) =
+                                        runtime.orchestrator.cached_async_work_snapshot(&agent);
+                                    if !agent.has_pending_async_work {
+                                        agent.has_pending_async_work = pending;
+                                    }
+                                    agent.waiting_on = waiting_on;
+                                } else if agent.waiting_on.as_ref().is_some_and(|w| !w.is_empty()) {
+                                    agent.has_pending_async_work = true;
+                                }
+                                if agent.foreground_phase.is_none()
+                                    && agent.status.is_foreground_busy()
+                                {
+                                    agent.foreground_phase =
+                                        runtime.orchestrator.cached_foreground_phase(&agent);
+                                } else if !agent.status.is_foreground_busy() {
+                                    agent.foreground_phase = None;
+                                }
+                                Some(WireMessage::AgentUpdated {
+                                    agent: Box::new(agent),
+                                })
                             }
-                            if agent.foreground_phase.is_none() && agent.status.is_foreground_busy() {
-                                agent.foreground_phase =
-                                    runtime.orchestrator.cached_foreground_phase(&agent);
-                            } else if !agent.status.is_foreground_busy() {
-                                agent.foreground_phase = None;
-                            }
-                            Some(WireMessage::AgentUpdated { agent: Box::new(agent) })
                         } else {
                             None
                         }
                     }
                     DaemonBroadcast::SessionSettled { .. } => None,
-                    DaemonBroadcast::PendingPermissionsChanged(mut permissions) => {
-                        if is_mesh {
-                            let mut visible = Vec::with_capacity(permissions.len());
-                            for p in permissions {
-                                if is_agent_id_visible_to_session_async(&runtime, &auth, session_scope.as_ref(), &p.agent_id).await {
-                                    visible.push(p);
-                                }
-                            }
-                            permissions = visible;
-                        }
-                        (!(is_mesh && permissions.is_empty())).then_some(WireMessage::PendingPermissionsSnapshot {
+                    DaemonBroadcast::PendingPermissionsChanged(permissions) => {
+                        (!is_mesh).then_some(WireMessage::PendingPermissionsSnapshot {
                             request_id: Uuid::nil(),
                             permissions,
                         })
                     }
                     DaemonBroadcast::AgentDeleted(agent_id) => {
-                        let was_sub = subscribed_agents.lock().unwrap_or_else(|p| p.into_inner()).remove(&agent_id);
+                        mesh_agent_fingerprints.remove(&agent_id);
+                        let was_sub = subscribed_agents
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&agent_id);
                         (!is_mesh || was_sub).then_some(WireMessage::AgentDeleted { agent_id })
                     }
                     DaemonBroadcast::TimelineLive(event) => subscribed_agents
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .contains(&event.agent_id)
-                        .then_some(WireMessage::TimelineLive { event: Box::new(event) }),
-                    DaemonBroadcast::WorkspaceUpdated(workspace) => Some(WireMessage::WorkspaceUpdated { workspace: Box::new(workspace) }),
-                    DaemonBroadcast::WorkspaceFilesChanged { workspace_id, cwd, changed_paths, git_changed, skills_or_rules_changed } => {
-                        Some(WireMessage::WorkspaceFilesChanged { workspace_id, cwd, changed_paths, git_changed, skills_or_rules_changed })
+                        .then_some(WireMessage::TimelineLive {
+                            event: Box::new(event),
+                        }),
+                    DaemonBroadcast::WorkspaceUpdated(workspace) => {
+                        (!is_mesh).then_some(WireMessage::WorkspaceUpdated {
+                            workspace: Box::new(workspace),
+                        })
                     }
-                    DaemonBroadcast::WorkspaceSetupProgress(progress) => Some(WireMessage::WorkspaceSetupProgress { progress }),
-                    DaemonBroadcast::WorkspaceScriptUpdated(script) => Some(WireMessage::WorkspaceScriptUpdated { script }),
-                    DaemonBroadcast::ScheduleUpdated(schedule) => is_schedule_visible_to_session(&auth, session_scope.as_ref(), &schedule)
-                        .then_some(WireMessage::ScheduleUpdated { schedule: Box::new(schedule) }),
-                    DaemonBroadcast::ScheduleDeleted(schedule_id) => (!is_mesh).then_some(WireMessage::ScheduleDeleted { schedule_id }),
-                    DaemonBroadcast::ConnectedHostRemoved { mesh_id, registration_id } => {
-                        (!is_mesh && session_scope.as_ref().is_none_or(|s| s.mesh_id == mesh_id))
-                            .then_some(WireMessage::ConnectedHostRemoved { registration_id })
+                    DaemonBroadcast::WorkspaceFilesChanged {
+                        workspace_id,
+                        cwd,
+                        changed_paths,
+                        git_changed,
+                        skills_or_rules_changed,
+                    } => (!is_mesh).then_some(WireMessage::WorkspaceFilesChanged {
+                        workspace_id,
+                        cwd,
+                        changed_paths,
+                        git_changed,
+                        skills_or_rules_changed,
+                    }),
+                    DaemonBroadcast::WorkspaceSetupProgress(progress) => {
+                        (!is_mesh).then_some(WireMessage::WorkspaceSetupProgress { progress })
                     }
-                    DaemonBroadcast::ProviderSubagentUpdated(subagent) => {
-                        is_agent_id_visible_to_session_async(&runtime, &auth, session_scope.as_ref(), &subagent.parent_agent_id)
-                            .await
-                            .then_some(WireMessage::ProviderSubagentUpdated { subagent: Box::new(subagent) })
+                    DaemonBroadcast::WorkspaceScriptUpdated(script) => {
+                        (!is_mesh).then_some(WireMessage::WorkspaceScriptUpdated { script })
                     }
-                    DaemonBroadcast::ProviderSubagentTimelineLive(event) => subscribed_provider_subagents
-                        .contains(&(event.parent_agent_id.clone(), event.subagent_id.clone()))
-                        .then_some(WireMessage::ProviderSubagentTimelineLive { event: Box::new(event) }),
-                    DaemonBroadcast::AgentRewound { origin_session_id, outcome } => {
-                        (origin_session_id != session_id
-                            && subscribed_agents.lock().unwrap_or_else(|p| p.into_inner()).contains(&outcome.agent.agent_id))
-                            .then_some(WireMessage::AgentRewound {
-                                request_id: None,
-                                agent: Box::new(outcome.agent),
-                                to_before_seq: outcome.to_before_seq,
-                                events: outcome.events,
-                                restored_files: outcome.restored_files,
-                                restored_prompt: outcome.restored_prompt,
-                                notice: outcome.notice,
+                    DaemonBroadcast::ScheduleUpdated(schedule) => {
+                        (!is_mesh && is_schedule_visible_to_session(&auth, session_scope.as_ref(), &schedule))
+                            .then_some(WireMessage::ScheduleUpdated {
+                                schedule: Box::new(schedule),
                             })
                     }
-                    DaemonBroadcast::HostSyncStateUpdated(state) => (!is_mesh).then_some(WireMessage::HostSyncStateUpdated { state: Box::new(state) }),
-                    DaemonBroadcast::WorkspaceBoardUpdated(board) => Some(WireMessage::WorkspaceBoardUpdated { board }),
-                    DaemonBroadcast::WorkspaceEventRecorded(event) => Some(WireMessage::WorkspaceEventRecorded { event }),
-                    DaemonBroadcast::WorkspaceOrganizeProgress(event) => Some(WireMessage::WorkspaceOrganizeProgress { event }),
-                    DaemonBroadcast::KeepAwakeStatusUpdated(status) => (!is_mesh).then_some(WireMessage::KeepAwakeStatusUpdated { status }),
-                    DaemonBroadcast::AcpAgentsUpdated(agents) => (!is_mesh).then_some(WireMessage::AcpAgentsSnapshot {
-                        request_id: Uuid::nil(),
-                        agents,
-                        warning: None,
-                    }),
-                    DaemonBroadcast::ArtifactUpdated(artifact) => Some(WireMessage::ArtifactUpdated { request_id: None, artifact: Box::new(artifact) }),
-                    DaemonBroadcast::ArtifactDeleted(artifact_id) => Some(WireMessage::ArtifactDeleted { request_id: None, artifact_id }),
-                    DaemonBroadcast::ConditionalTimerEvent(timer) => Some(WireMessage::ConditionalTimerEvent { timer: Box::new(timer) }),
-                    DaemonBroadcast::GoalRunEvent(goal) => {
-                        is_agent_id_visible_to_session_async(&runtime, &auth, session_scope.as_ref(), &goal.agent_id)
+                    DaemonBroadcast::ScheduleDeleted(schedule_id) => {
+                        (!is_mesh).then_some(WireMessage::ScheduleDeleted { schedule_id })
+                    }
+                    DaemonBroadcast::ConnectedHostRemoved {
+                        mesh_id,
+                        registration_id,
+                    } => (!is_mesh
+                        && session_scope.as_ref().is_none_or(|s| s.mesh_id == mesh_id))
+                    .then_some(WireMessage::ConnectedHostRemoved { registration_id }),
+                    DaemonBroadcast::ProviderSubagentUpdated(subagent) => {
+                        if is_mesh {
+                            None
+                        } else {
+                            is_agent_id_visible_to_session_async(
+                                &runtime,
+                                &auth,
+                                session_scope.as_ref(),
+                                &subagent.parent_agent_id,
+                            )
                             .await
-                            .then_some(WireMessage::GoalRunEvent { goal: Box::new(goal) })
+                            .then_some(WireMessage::ProviderSubagentUpdated {
+                                subagent: Box::new(subagent),
+                            })
+                        }
+                    }
+                    DaemonBroadcast::ProviderSubagentTimelineLive(event) => (!is_mesh
+                        && subscribed_provider_subagents
+                            .contains(&(event.parent_agent_id.clone(), event.subagent_id.clone())))
+                    .then_some(WireMessage::ProviderSubagentTimelineLive {
+                        event: Box::new(event),
+                    }),
+                    DaemonBroadcast::AgentRewound {
+                        origin_session_id,
+                        outcome,
+                    } => (!is_mesh
+                        && origin_session_id != session_id
+                        && subscribed_agents
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .contains(&outcome.agent.agent_id))
+                    .then_some(WireMessage::AgentRewound {
+                        request_id: None,
+                        agent: Box::new(outcome.agent),
+                        to_before_seq: outcome.to_before_seq,
+                        events: outcome.events,
+                        restored_files: outcome.restored_files,
+                        restored_prompt: outcome.restored_prompt,
+                        notice: outcome.notice,
+                    }),
+                    DaemonBroadcast::HostSyncStateUpdated(state) => {
+                        (!is_mesh).then_some(WireMessage::HostSyncStateUpdated {
+                            state: Box::new(state),
+                        })
+                    }
+                    DaemonBroadcast::WorkspaceBoardUpdated(board) => {
+                        (!is_mesh).then_some(WireMessage::WorkspaceBoardUpdated { board })
+                    }
+                    DaemonBroadcast::WorkspaceEventRecorded(event) => {
+                        (!is_mesh).then_some(WireMessage::WorkspaceEventRecorded { event })
+                    }
+                    DaemonBroadcast::WorkspaceOrganizeProgress(event) => {
+                        (!is_mesh).then_some(WireMessage::WorkspaceOrganizeProgress { event })
+                    }
+                    DaemonBroadcast::KeepAwakeStatusUpdated(status) => {
+                        (!is_mesh).then_some(WireMessage::KeepAwakeStatusUpdated { status })
+                    }
+                    DaemonBroadcast::AcpAgentsUpdated(agents) => {
+                        (!is_mesh).then_some(WireMessage::AcpAgentsSnapshot {
+                            request_id: Uuid::nil(),
+                            agents,
+                            warning: None,
+                        })
+                    }
+                    DaemonBroadcast::ArtifactUpdated(artifact) => {
+                        (!is_mesh).then_some(WireMessage::ArtifactUpdated {
+                            request_id: None,
+                            artifact: Box::new(artifact),
+                        })
+                    }
+                    DaemonBroadcast::ArtifactDeleted(artifact_id) => {
+                        (!is_mesh).then_some(WireMessage::ArtifactDeleted {
+                            request_id: None,
+                            artifact_id,
+                        })
+                    }
+                    DaemonBroadcast::ConditionalTimerEvent(timer) => {
+                        (!is_mesh).then_some(WireMessage::ConditionalTimerEvent {
+                            timer: Box::new(timer),
+                        })
+                    }
+                    DaemonBroadcast::GoalRunEvent(goal) => {
+                        if is_mesh {
+                            None
+                        } else {
+                            is_agent_id_visible_to_session_async(
+                                &runtime,
+                                &auth,
+                                session_scope.as_ref(),
+                                &goal.agent_id,
+                            )
+                            .await
+                            .then_some(WireMessage::GoalRunEvent {
+                                goal: Box::new(goal),
+                            })
+                        }
                     }
                     DaemonBroadcast::MonitorWatchEvent(monitor) => {
-                        is_agent_id_visible_to_session_async(&runtime, &auth, session_scope.as_ref(), &monitor.agent_id)
+                        if is_mesh {
+                            None
+                        } else {
+                            is_agent_id_visible_to_session_async(
+                                &runtime,
+                                &auth,
+                                session_scope.as_ref(),
+                                &monitor.agent_id,
+                            )
                             .await
-                            .then_some(WireMessage::MonitorWatchEvent { monitor: Box::new(monitor) })
+                            .then_some(WireMessage::MonitorWatchEvent {
+                                monitor: Box::new(monitor),
+                            })
+                        }
                     }
                     DaemonBroadcast::WorkflowRunEvent(run) => {
-                        let visible = match run.owner_agent_id.as_deref() {
-                            Some(aid) => is_agent_id_visible_to_session_async(&runtime, &auth, session_scope.as_ref(), aid).await,
-                            None => !is_mesh,
-                        };
-                        visible.then_some(WireMessage::WorkflowRunEvent { run: Box::new(run) })
+                        if is_mesh {
+                            None
+                        } else {
+                            let visible = match run.owner_agent_id.as_deref() {
+                                Some(aid) => {
+                                    is_agent_id_visible_to_session_async(
+                                        &runtime,
+                                        &auth,
+                                        session_scope.as_ref(),
+                                        aid,
+                                    )
+                                    .await
+                                }
+                                None => true,
+                            };
+                            visible.then_some(WireMessage::WorkflowRunEvent {
+                                run: Box::new(run),
+                            })
+                        }
                     }
-                    DaemonBroadcast::FleetVaultChanged { origin_session_id, vault_fingerprint, revision } => {
-                        (!is_mesh && origin_session_id != session_id).then_some(WireMessage::FleetVaultChanged { vault_fingerprint, revision })
+                    DaemonBroadcast::FleetVaultChanged {
+                        origin_session_id,
+                        vault_fingerprint,
+                        revision,
+                    } => (!is_mesh && origin_session_id != session_id).then_some(
+                        WireMessage::FleetVaultChanged {
+                            vault_fingerprint,
+                            revision,
+                        },
+                    ),
+                    DaemonBroadcast::ComposerDraftUpdated {
+                        origin_session_id,
+                        draft,
+                    } => (!is_mesh && origin_session_id != session_id).then_some(
+                        WireMessage::ComposerDraftUpdated {
+                            draft: Box::new(draft),
+                        },
+                    ),
+                    DaemonBroadcast::OrchestrationConfigUpdated(config) => {
+                        (!is_mesh).then_some(WireMessage::OrchestrationConfigSnapshot {
+                            request_id: Uuid::nil(),
+                            config,
+                        })
                     }
-                    DaemonBroadcast::ComposerDraftUpdated { origin_session_id, draft } => {
-                        let visible = origin_session_id != session_id
-                            && (!is_mesh
-                                || (draft.scope_key != orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE
-                                    && is_agent_id_visible_to_session_async(&runtime, &auth, session_scope.as_ref(), &draft.scope_key).await));
-                        visible.then_some(WireMessage::ComposerDraftUpdated { draft: Box::new(draft) })
-                    }
-                    DaemonBroadcast::OrchestrationConfigUpdated(config) => (!is_mesh).then_some(WireMessage::OrchestrationConfigSnapshot {
-                        request_id: Uuid::nil(),
-                        config,
-                    }),
                     DaemonBroadcast::AccountSlotsUpdated => {
                         if !is_mesh {
                             Some(runtime.build_account_slots_snapshot_cached(None).await)
@@ -1473,19 +1681,28 @@ async fn run_client_session_loop(
                         }
                     }
                     DaemonBroadcast::ConversationFailoverUpdated(state) => {
-                        is_agent_id_visible_to_session_async(&runtime, &auth, session_scope.as_ref(), &state.agent_id)
+                        if is_mesh {
+                            None
+                        } else {
+                            is_agent_id_visible_to_session_async(
+                                &runtime,
+                                &auth,
+                                session_scope.as_ref(),
+                                &state.agent_id,
+                            )
                             .await
                             .then_some(WireMessage::ConversationFailoverUpdated {
                                 request_id: None,
                                 state: Box::new(state),
                             })
+                        }
                     }
-                    DaemonBroadcast::AccountLoginSessionUpdated(session) => {
-                        (!is_mesh).then_some(WireMessage::AccountLoginSessionUpdated {
+                    DaemonBroadcast::AccountLoginSessionUpdated(session) => (!is_mesh).then_some(
+                        WireMessage::AccountLoginSessionUpdated {
                             request_id: None,
                             session: Box::new(session),
-                        })
-                    }
+                        },
+                    ),
                     DaemonBroadcast::QuotasUpdated {
                         origin_session_id,
                         snapshots,
@@ -1501,13 +1718,14 @@ async fn run_client_session_loop(
                             catalogs,
                         })
                     }
-                    DaemonBroadcast::SessionTelemetryUpdated(telemetry) => subscribed_agents
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .contains(&telemetry.agent_id)
-                        .then_some(WireMessage::SessionTelemetryUpdated {
-                            telemetry: Box::new(telemetry),
-                        }),
+                    DaemonBroadcast::SessionTelemetryUpdated(telemetry) => (!is_mesh
+                        && subscribed_agents
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .contains(&telemetry.agent_id))
+                    .then_some(WireMessage::SessionTelemetryUpdated {
+                        telemetry: Box::new(telemetry),
+                    }),
                 };
                 if let Some(msg) = maybe_msg
                     && out_tx
@@ -1521,6 +1739,7 @@ async fn run_client_session_loop(
 
             Ok((event_mesh_id, host)) = recv_optional_broadcast(&mut host_status_rx) => {
                 if !auth.is_mesh_token()
+                    && !is_daemon_mesh_peer
                     && session_scope
                         .as_ref()
                         .is_none_or(|s| s.mesh_id == event_mesh_id)

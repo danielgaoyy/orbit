@@ -129,6 +129,12 @@ pub(crate) fn migrate_orchestration_schema(
             last_used_at          TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS retired_meshes (
+            from_mesh_id TEXT PRIMARY KEY,
+            to_mesh_id   TEXT NOT NULL,
+            retired_at   TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS request_receipts (
             scope           TEXT NOT NULL,
             idempotency_key TEXT NOT NULL,

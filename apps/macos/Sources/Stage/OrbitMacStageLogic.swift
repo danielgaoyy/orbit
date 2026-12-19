@@ -420,6 +420,81 @@ public enum OrbitMacStageLogic {
         return OrbitStageStepListVisibility(hiddenCount: hidden, visibleStartIndex: hidden)
     }
 
+    /// Mirrors Tauri's `needsTrailingActivity` (`stage-turn-card.tsx:676`):
+    /// While a turn is actively running, a trailing `.stepGroup` OWNS the live status indicator
+    /// even between tool calls (`hasRunning == false`) so `isTrailingLatest` never flaps and the
+    /// active step fold never collapses mid-turn or spawns a duplicate `"Thinking…"` spinner.
+    public static func resolveNeedsTrailingActivity(
+        isTurnActive: Bool,
+        isWaitingOnlyOnBackgroundTasks: Bool,
+        lastSegment: FfiTurnLiveSegment?
+    ) -> Bool {
+        guard isTurnActive, !isWaitingOnlyOnBackgroundTasks else { return false }
+        guard let last = lastSegment else { return true }
+        switch last {
+        case let .assistantMessage(_, item):
+            if case let .assistantMessage(_, _, _, streaming, _, _) = item {
+                return !streaming
+            }
+            return true
+        case let .stepGroup(_, _, _, _, _, _, _, _, hasFollowing, _, _, _):
+            return hasFollowing
+        case let .compaction(_, label):
+            let lowered = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !(lowered.contains("compacting") || lowered.hasSuffix("…"))
+        case .notice, .wakeup, .agentMessage:
+            return true
+        }
+    }
+
+    /// Returns the first index of the trailing unrecovered failure streak in `items`, or
+    /// `items.count` when every failed/denied tool call was later recovered by a completed call.
+    /// Mirrors Tauri `findTrailingUnrecoveredFailureStartIndex` (`stage-step-group.tsx`).
+    public static func findTrailingUnrecoveredFailureStartIndex(
+        items: [FfiTimelineItem],
+        foldHint: FfiTurnFoldHint?
+    ) -> Int {
+        if let hint = foldHint {
+            if let start = hint.trailingFailureStart {
+                return min(items.count, Int(start))
+            }
+            return items.count
+        }
+        var trailingFailureStartIdx = items.count
+        for (idx, item) in items.enumerated() {
+            guard case let .toolCall(_, _, status, _, _, _, _, _, _) = item else { continue }
+            if status == .failed || status == .denied {
+                if trailingFailureStartIdx == items.count {
+                    trailingFailureStartIdx = idx
+                }
+            } else if status == .completed {
+                trailingFailureStartIdx = items.count
+            }
+        }
+        return trailingFailureStartIdx
+    }
+
+    /// Evaluates whether a disclosure/rail identity update represents the SAME turn scope
+    /// (preserving live open/cooldown/reveal state across optimistic `anchorSeq == 0 -> > 0`
+    /// daemon confirmation) vs. a new turn, agent switch, or rewind (`oldConfirmed > 0 && next != old`).
+    public static func resolveDisclosureScopeTransition(
+        previousStructuralKey: String,
+        previousConfirmedAnchorSeq: Int64,
+        nextStructuralKey: String,
+        nextAnchorSeq: Int64
+    ) -> (isSameScope: Bool, nextConfirmedAnchorSeq: Int64) {
+        guard previousStructuralKey == nextStructuralKey else {
+            return (false, nextAnchorSeq)
+        }
+        if previousConfirmedAnchorSeq == nextAnchorSeq {
+            return (true, previousConfirmedAnchorSeq)
+        }
+        if previousConfirmedAnchorSeq == 0 && nextAnchorSeq > 0 {
+            return (true, nextAnchorSeq)
+        }
+        return (false, nextAnchorSeq)
+    }
+
     // MARK: - User Prompt Bubble Presentation
 
     public static func extractPromptPresentation(from item: FfiTimelineItem) -> OrbitStagePromptPresentation {
@@ -792,6 +867,25 @@ public enum OrbitMacStageLogic {
         }
     }
 
+    /// Canonical Lucide glyph mapping for Stage conversation step traces (1:1 with Tauri Desktop `stage-tool-renderers.tsx`).
+    public static func lucideGlyph(for iconKind: FfiToolIconKind) -> OrbitLucideGlyph {
+        switch iconKind {
+        case .shell: return .terminal
+        case .fileRead: return .fileText
+        case .fileCreate: return .filePlus2
+        case .fileEdit: return .filePenLine
+        case .searchText: return .search
+        case .searchFiles: return .fileSearch
+        case .web: return .globe
+        case .subagent: return .gitBranch
+        case .timer: return .timer
+        case .message: return .messageSquareText
+        case .plan: return .scrollText
+        case .mcp: return .blocks
+        case .generic: return .wrench
+        }
+    }
+
     public static func sfSymbol(for badgeKind: OrbitStagePromptBadgeKind) -> String {
         switch badgeKind {
         case .image: return "photo"
@@ -810,6 +904,32 @@ public enum OrbitMacStageLogic {
         case .paste: return "doc.on.clipboard"
         case .element: return "scope"
         case .other: return "paperclip"
+        }
+    }
+
+    /// Canonical Lucide glyph mapping for Prompt attachment badges (1:1 with Tauri Desktop `stage-prompt-controls.tsx`).
+    public static func lucideGlyph(
+        for badgeKind: OrbitStagePromptBadgeKind,
+        label: String = ""
+    ) -> OrbitLucideGlyph {
+        switch badgeKind {
+        case .image: return .fileImage
+        case .video: return .film
+        case .audio: return .music
+        case .pdf: return .fileText
+        case .file: return .fileText
+        case .folder: return .folder
+        case .gitDiff:
+            return label.localizedCaseInsensitiveContains("staged") ? .gitCompareArrows : .fileDiff
+        case .slash: return .command
+        case .skill: return .sparkles
+        case .command, .terminal: return .squareTerminal
+        case .pr: return .gitPullRequest
+        case .web: return .globe
+        case .quote: return .quote
+        case .paste: return .fileText
+        case .element: return .crosshair
+        case .other: return .paperclip
         }
     }
 

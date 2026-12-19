@@ -274,7 +274,7 @@ final class OrbitSharedParityLogicTests: XCTestCase {
 
     // MARK: - 4. OrbitComposerShelvesLogic
 
-    func testPlanShelfGoalShelfSlashCommandsMentionsAndModels() {
+    func testPlanShelfGoalShelfSlashCommandsMentionsAndModels() throws {
         // Plan Shelf: 5 activity modes, previous-turn, cold-open hide, auto-collapse, 128-LRU
         XCTAssertEqual(
             OrbitPlanShelfModel.resolveActivityMode(OrbitPlanActivityInput(isForegroundRunning: false, hasArmedTimers: true)),
@@ -297,6 +297,90 @@ final class OrbitSharedParityLogicTests: XCTestCase {
         let coldPref = OrbitPlanShelfModel.reconcile(previous: nil, plan: stoppedDesc, sourceTurn: 5)
         XCTAssertEqual(coldPref?.dismissed, true)
         XCTAssertEqual(coldPref?.open, false)
+
+        // Manual expand of an auto-collapsed settled or stopped plan MUST survive immediate `reconcile`
+        // (regression test for clearing `autoCollapsed = false` on click, which snapped it shut).
+        if let activeDesc, let stoppedDesc {
+            let livePref = OrbitPlanShelfModel.reconcile(previous: nil, plan: activeDesc, sourceTurn: 5)
+            XCTAssertEqual(livePref?.open, true)
+            XCTAssertEqual(livePref?.autoCollapsed, false)
+
+            // 1. Live active -> settled (all completed) -> auto-collapses -> user clicks to expand.
+            let settledSteps = [
+                OrbitPlanStepItem(id: "s1", title: "Analyze", status: .completed, updatedSeq: 12),
+                OrbitPlanStepItem(id: "s2", title: "Implement", status: .completed, updatedSeq: 12),
+            ]
+            let settledRunningDesc = try XCTUnwrap(
+                OrbitPlanShelfModel.describePlan(steps: settledSteps, activityMode: .foreground, latestTurnAnchorSeq: 5)
+            )
+            let settledIdleDesc = try XCTUnwrap(
+                OrbitPlanShelfModel.describePlan(steps: settledSteps, activityMode: .stopped, latestTurnAnchorSeq: 5)
+            )
+            let autoCollapsedSettled = try XCTUnwrap(
+                OrbitPlanShelfModel.reconcile(previous: livePref, plan: settledRunningDesc, sourceTurn: 5)
+            )
+            XCTAssertEqual(autoCollapsedSettled.open, false)
+            XCTAssertEqual(autoCollapsedSettled.autoCollapsed, true)
+            XCTAssertEqual(autoCollapsedSettled.dismissed, false)
+
+            let expandedSettled = OrbitPlanShelfModel.toggledOpen(preference: autoCollapsedSettled, plan: settledRunningDesc)
+            let reconciledExpandedStreaming = OrbitPlanShelfModel.reconcile(
+                previous: expandedSettled,
+                plan: settledRunningDesc,
+                sourceTurn: 5
+            )
+            XCTAssertEqual(reconciledExpandedStreaming?.open, true)
+            let reconciledExpandedIdle = OrbitPlanShelfModel.reconcile(
+                previous: reconciledExpandedStreaming,
+                plan: settledIdleDesc,
+                sourceTurn: 5
+            )
+            XCTAssertEqual(reconciledExpandedIdle?.open, true)
+
+            let recollapsedSettled = OrbitPlanShelfModel.toggledOpen(
+                preference: try XCTUnwrap(reconciledExpandedIdle),
+                plan: settledIdleDesc
+            )
+            let reconciledRecollapsed = OrbitPlanShelfModel.reconcile(
+                previous: recollapsedSettled,
+                plan: settledIdleDesc,
+                sourceTurn: 5
+            )
+            XCTAssertEqual(reconciledRecollapsed?.open, false)
+            XCTAssertEqual(reconciledRecollapsed?.dismissed, false)
+
+            // 2. Live unfinished -> stopped -> auto-collapses -> user clicks to expand.
+            let autoCollapsedStopped = try XCTUnwrap(
+                OrbitPlanShelfModel.reconcile(previous: livePref, plan: stoppedDesc, sourceTurn: 5)
+            )
+            XCTAssertEqual(autoCollapsedStopped.open, false)
+            XCTAssertEqual(autoCollapsedStopped.autoCollapsed, true)
+            let expandedStopped = OrbitPlanShelfModel.toggledOpen(preference: autoCollapsedStopped, plan: stoppedDesc)
+            let reconciledExpandedStopped = OrbitPlanShelfModel.reconcile(
+                previous: expandedStopped,
+                plan: stoppedDesc,
+                sourceTurn: 5
+            )
+            XCTAssertEqual(reconciledExpandedStopped?.open, true)
+
+            // 3. Manually collapsed while running -> plan settles -> first click expands immediately (no double-click).
+            let collapsedWhileRunning = OrbitPlanShelfModel.toggledOpen(preference: try XCTUnwrap(livePref), plan: activeDesc)
+            XCTAssertEqual(collapsedWhileRunning.open, false)
+            XCTAssertEqual(collapsedWhileRunning.autoCollapsed, false)
+            let settledAfterManualCollapse = try XCTUnwrap(
+                OrbitPlanShelfModel.reconcile(previous: collapsedWhileRunning, plan: settledIdleDesc, sourceTurn: 5)
+            )
+            let expandedOnFirstClick = OrbitPlanShelfModel.toggledOpen(
+                preference: settledAfterManualCollapse,
+                plan: settledIdleDesc
+            )
+            let reconciledFirstClick = OrbitPlanShelfModel.reconcile(
+                previous: expandedOnFirstClick,
+                plan: settledIdleDesc,
+                sourceTurn: 5
+            )
+            XCTAssertEqual(reconciledFirstClick?.open, true)
+        }
 
         // Plan from previous turn retires on optimistic new turn (anchorSeq == 0)
         let prevTurnDesc = OrbitPlanShelfModel.describePlan(steps: steps, activityMode: .foreground, latestTurnAnchorSeq: 0)

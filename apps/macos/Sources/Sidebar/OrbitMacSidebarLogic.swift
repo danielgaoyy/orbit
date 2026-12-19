@@ -1006,6 +1006,7 @@ public struct OrbitSidebarConversationRowModel: Equatable, Sendable {
     public let isWorktree: Bool
     public let isProjectGitRepo: Bool
     public let isSubagent: Bool
+    public let isRoutedConversation: Bool
     public let isForegroundRunning: Bool
     public let hasUnsentDraft: Bool
     public let isKeyboardFocused: Bool
@@ -1428,6 +1429,7 @@ public final class OrbitMacSidebarStructuralIndex {
                 isWorktree: item.isWorktree || (item.agent.worktreeBranch?.isEmpty == false),
                 isProjectGitRepo: isProjectGitRepo,
                 isSubagent: item.agent.parentAgentId != nil && !item.agent.isRoutedConversation,
+                isRoutedConversation: item.agent.isRoutedConversation,
                 isForegroundRunning: item.agent.isForegroundRunning,
                 hasUnsentDraft: hasUnsentDraft,
                 isKeyboardFocused: keyboardFocusedKey == parsed.threadKey,

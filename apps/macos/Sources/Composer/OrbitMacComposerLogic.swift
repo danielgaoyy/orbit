@@ -40,6 +40,14 @@ enum OrbitMacComposerLogic {
         return min(maxEditorHeight, max(minEditorHeight, ceil(measuredHeight)))
     }
 
+    static func scaledEditorHeightBounds(forReadingFontSize readingFontSize: CGFloat) -> (min: CGFloat, max: CGFloat) {
+        let fontScale = max(0.85, min(1.35, readingFontSize / 14.0))
+        return (
+            min: ceil(minEditorHeight * fontScale),
+            max: ceil(maxEditorHeight * fontScale)
+        )
+    }
+
     static func clampedEditorHeight(measuredHeight: CGFloat, fontScale: CGFloat) -> CGFloat {
         let clampedScale = min(1.35, max(0.85, fontScale.isFinite ? fontScale : 1.0))
         let scaledMin = ceil(minEditorHeight * clampedScale)
@@ -327,6 +335,36 @@ enum OrbitMacComposerLogic {
 
     static func alternateSendShortcutLabel(sendOnEnter: Bool) -> String {
         sendOnEnter ? "⌘↵" : "⌘⇧↵"
+    }
+
+    // MARK: - Canonical Active-Turn Prompt Dispatch Mode (1:1 Parity with Tauri `resolvePromptDispatchMode`)
+
+    public enum OrbitPromptDispatchMode: Equatable, Sendable {
+        case sendIdle
+        case steer
+        case enqueueServer
+        case sendQueueFallback
+    }
+
+    /// Resolves whether a submitted prompt should dispatch immediately to an idle session,
+    /// steer an active turn, enqueue into the daemon's editable/reorderable server queue shelf,
+    /// or fall back to wire `ActiveTurnBehavior.queue` on older daemons without server queues.
+    /// Enforces Option A (never steer while awaiting permission/question/plan approval) and keeps
+    /// Personal Router follow-ups non-destructively queued while busy.
+    public static func resolvePromptDispatchMode(
+        isForegroundRunning: Bool,
+        isAwaitingPermission: Bool,
+        isPersonalRouter: Bool,
+        supportsServerQueue: Bool,
+        wantsSteer: Bool
+    ) -> OrbitPromptDispatchMode {
+        if !isForegroundRunning && !isAwaitingPermission {
+            return .sendIdle
+        }
+        if wantsSteer && !isAwaitingPermission && !isPersonalRouter {
+            return .steer
+        }
+        return supportsServerQueue ? .enqueueServer : .sendQueueFallback
     }
 
     static func resolvePlaceholderState(

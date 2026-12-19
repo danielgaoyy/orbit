@@ -322,10 +322,30 @@ function buildIosSwift(roster) {
     '// Do not edit manually; run `node scripts/gen-mobile-avatars.mjs` to update.',
     'import SwiftUI',
     '',
+    'public enum OrbitAvatarLayerGroup: String, Sendable, Hashable {',
+    '    case back',
+    '    case head',
+    '    case face',
+    '    case eyes',
+    '}',
+    '',
     'public struct OrbitAvatarLayerPath: Sendable, Hashable {',
+    '    public let group: OrbitAvatarLayerGroup',
     '    public let pathData: String',
     '    public let fillHex: String',
     '    public let opacity: Double',
+    '',
+    '    public init(',
+    '        group: OrbitAvatarLayerGroup = .head,',
+    '        pathData: String,',
+    '        fillHex: String,',
+    '        opacity: Double',
+    '    ) {',
+    '        self.group = group',
+    '        self.pathData = pathData',
+    '        self.fillHex = fillHex',
+    '        self.opacity = opacity',
+    '    }',
     '}',
     '',
     'public struct OrbitSubagentAvatarAsset: Identifiable, Sendable, Hashable {',
@@ -348,11 +368,16 @@ function buildIosSwift(roster) {
     lines.push(`            lightBgHex: "${ch.lightBg.toUpperCase()}",`);
     lines.push(`            darkBgHex: "${ch.darkBg.toUpperCase()}",`);
     lines.push('            layers: [');
-    for (const layer of [ch.back, ch.head, ch.face, ch.eyes]) {
+    for (const [groupName, layer] of [
+      ['back', ch.back],
+      ['head', ch.head],
+      ['face', ch.face],
+      ['eyes', ch.eyes],
+    ]) {
       for (const entry of layer) {
         const c = cssHexToSwiftColor(entry.fill);
         lines.push(
-          `                OrbitAvatarLayerPath(pathData: "${entry.d}", fillHex: "${c.hex}", opacity: ${c.alpha}),`
+          `                OrbitAvatarLayerPath(group: .${groupName}, pathData: "${entry.d}", fillHex: "${c.hex}", opacity: ${c.alpha}),`
         );
       }
     }
@@ -631,66 +656,39 @@ function buildIosSwift(roster) {
   lines.push('    public let seed: String');
   lines.push('    public var size: CGFloat = 24');
   lines.push('    public var assetOverride: OrbitSubagentAvatarAsset? = nil');
+  lines.push('    public var status: OrbitSubagentAvatarStatus? = nil');
+  lines.push('    public var showStatusBadge: Bool = false');
   lines.push('    public var statusDotColor: Color? = nil');
-  lines.push('    @Environment(\\.orbitPalette) private var palette');
-  lines.push('    @Environment(\\.displayScale) private var displayScale');
+  lines.push('    public var reduceMotionOverride: Bool? = nil');
   lines.push('');
   lines.push('    public init(');
   lines.push('        seed: String,');
   lines.push('        size: CGFloat = 24,');
   lines.push('        assetOverride: OrbitSubagentAvatarAsset? = nil,');
-  lines.push('        statusDotColor: Color? = nil');
+  lines.push('        status: OrbitSubagentAvatarStatus? = nil,');
+  lines.push('        showStatusBadge: Bool = false,');
+  lines.push('        statusDotColor: Color? = nil,');
+  lines.push('        reduceMotionOverride: Bool? = nil');
   lines.push('    ) {');
   lines.push('        self.seed = seed');
   lines.push('        self.size = size');
   lines.push('        self.assetOverride = assetOverride');
+  lines.push('        self.status = status');
+  lines.push('        self.showStatusBadge = showStatusBadge');
   lines.push('        self.statusDotColor = statusDotColor');
-  lines.push('    }');
-  lines.push('');
-  lines.push('    private var asset: OrbitSubagentAvatarAsset {');
-  lines.push('        assetOverride ?? OrbitSubagentAvatarRoster.asset(forSeed: seed)');
+  lines.push('        self.reduceMotionOverride = reduceMotionOverride');
   lines.push('    }');
   lines.push('');
   lines.push('    public var body: some View {');
-  lines.push('        let current = asset');
-  lines.push('        let safeScale = max(displayScale, 1.0)');
-  lines.push('        ZStack(alignment: .bottomTrailing) {');
-  lines.push('            if let cgImage = OrbitAvatarRasterizer.shared.cgImage(');
-  lines.push('                for: current,');
-  lines.push('                size: size,');
-  lines.push('                displayScale: safeScale,');
-  lines.push('                isDark: palette.isDark');
-  lines.push('            ) {');
-  lines.push('                Image(decorative: cgImage, scale: safeScale)');
-  lines.push('                    .resizable()');
-  lines.push('                    .frame(width: size, height: size)');
-  lines.push('                    .overlay(Circle().stroke(palette.hairline, lineWidth: 0.75))');
-  lines.push('            } else {');
-  lines.push('                let bgHex = palette.isDark ? current.darkBgHex : current.lightBgHex');
-  lines.push('                let cachedPaths = OrbitAvatarRasterizer.shared.cachedPaths(for: current)');
-  lines.push('                Canvas { context, canvasSize in');
-  lines.push('                    let scale = min(canvasSize.width, canvasSize.height) / 64.0');
-  lines.push('                    context.scaleBy(x: scale, y: scale)');
-  lines.push('                    for (layer, cgPath) in zip(current.layers, cachedPaths) {');
-  lines.push('                        context.fill(Path(cgPath), with: .color(Color(hex: layer.fillHex).opacity(layer.opacity)))');
-  lines.push('                    }');
-  lines.push('                }');
-  lines.push('                .frame(width: size, height: size)');
-  lines.push('                .background(Color(hex: bgHex), in: Circle())');
-  lines.push('                .clipShape(Circle())');
-  lines.push('                .overlay(Circle().stroke(palette.hairline, lineWidth: 0.75))');
-  lines.push('            }');
-  lines.push('');
-  lines.push('            if let dotColor = statusDotColor {');
-  lines.push('                let dotSize = max(7, size * 0.34)');
-  lines.push('                Circle()');
-  lines.push('                    .fill(dotColor)');
-  lines.push('                    .frame(width: dotSize, height: dotSize)');
-  lines.push('                    .overlay(Circle().stroke(palette.canvas, lineWidth: 1.25))');
-  lines.push('            }');
-  lines.push('        }');
-  lines.push('        .frame(width: size, height: size)');
-  lines.push('        .accessibilityLabel(current.name)');
+  lines.push('        OrbitSubagentAvatarRendererView(');
+  lines.push('            seed: seed,');
+  lines.push('            size: size,');
+  lines.push('            assetOverride: assetOverride,');
+  lines.push('            status: status,');
+  lines.push('            showStatusBadge: showStatusBadge,');
+  lines.push('            statusDotColor: statusDotColor,');
+  lines.push('            reduceMotionOverride: reduceMotionOverride');
+  lines.push('        )');
   lines.push('    }');
   lines.push('}');
   lines.push('');

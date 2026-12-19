@@ -81,6 +81,7 @@ struct OrbitMacStageConversationView: View {
     let compactMode: Bool
     let mountsInlineDecisionsDeck: Bool
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var rewindState: OrbitStageRewindSheetState
     @State private var actionRouter: OrbitMacStageActionRouter
     @State private var clearHighlightTask: Task<Void, Never>? = nil
@@ -205,6 +206,7 @@ struct OrbitMacStageConversationView: View {
     }
 
     var body: some View {
+        let palette = preferences.resolvedPalette(for: colorScheme)
         let density = preferences.density
         let maxColumnWidth = compactMode ? 680.0 : density.stageMaxReadingWidth
         let trailingReserve = compactMode ? 0.0 : controller.overviewReserveWidth
@@ -237,7 +239,7 @@ struct OrbitMacStageConversationView: View {
 
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
-                Color(nsColor: .textBackgroundColor)
+                palette.canvas
                     .ignoresSafeArea()
 
                 ScrollViewReader { proxy in
@@ -292,7 +294,7 @@ struct OrbitMacStageConversationView: View {
                             // Deterministic VStack with exact-height viewport windowing (>48 turns):
                             // zero LazyVStack height-estimation jitter, zero scroll bounce, pixel-exact
                             // prepend compensation, and O(1) versioned Equatable skipping for historical turns.
-                            VStack(alignment: .leading, spacing: compactMode ? 16 : 22) {
+                            VStack(alignment: .leading, spacing: compactMode ? 18 : 26) {
                                 if !compactMode,
                                    let scope = effectiveScope,
                                    let sourceId = effectiveAgent?.forkedFromAgentId,
@@ -425,9 +427,9 @@ struct OrbitMacStageConversationView: View {
                     }
                 }
 
-                // 24pt non-hit-testing bottom scroll fade mask above floating Composer dock.
+                // 24pt bottom fade mask above floating Composer dock (no top fade bar under transparent titlebar).
                 if !compactMode && !currentTurns.isEmpty {
-                    OrbitMacStageBottomFadeMaskOverlay(controller: controller)
+                    OrbitMacStageBottomFadeMaskOverlay(controller: controller, canvasColor: palette.canvas)
                 }
 
                 // Rewound-to-zero dedicated empty state when user rewound all turns back to beginning.
@@ -436,7 +438,8 @@ struct OrbitMacStageConversationView: View {
                         store: store,
                         scopeKey: scope.storageKey,
                         cwd: effectiveCwd,
-                        trailingReserve: trailingReserve
+                        trailingReserve: trailingReserve,
+                        palette: palette
                     )
                 }
 
@@ -526,6 +529,7 @@ struct OrbitMacStageConversationView: View {
                 )
             }
         }
+        .environment(\.orbitPalette, palette)
         .overlay {
             if !compactMode {
                 OrbitMacRewindSheetPresenter(
@@ -957,6 +961,7 @@ private struct OrbitMacStageTopPaginationOverlay: View {
 /// 24pt non-hit-testing bottom scroll fade mask so scrolling turns soften cleanly behind the floating Composer.
 private struct OrbitMacStageBottomFadeMaskOverlay: View {
     @Bindable var controller: OrbitMacStageConversationController
+    let canvasColor: Color
 
     var body: some View {
         if !controller.isNearBottom {
@@ -964,8 +969,8 @@ private struct OrbitMacStageBottomFadeMaskOverlay: View {
                 Spacer(minLength: 0)
                 LinearGradient(
                     colors: [
-                        Color(nsColor: .textBackgroundColor).opacity(0),
-                        Color(nsColor: .textBackgroundColor),
+                        canvasColor.opacity(0),
+                        canvasColor,
                     ],
                     startPoint: .top,
                     endPoint: .bottom
@@ -984,34 +989,52 @@ private struct OrbitMacStageRewoundEmptyOverlay: View {
     let scopeKey: String
     let cwd: String
     let trailingReserve: CGFloat
+    let palette: OrbitPalette
 
     var body: some View {
         if store.ui.rewoundToZeroScopes.contains(scopeKey) {
             ZStack {
-                Color(nsColor: .textBackgroundColor)
+                palette.canvas
                     .ignoresSafeArea()
-                VStack(spacing: 10) {
+                VStack(spacing: 12) {
                     Image(systemName: "arrow.uturn.backward.circle")
-                        .font(.system(size: 26, weight: .light))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .font(.system(size: 24, weight: .light))
+                        .foregroundStyle(palette.fgFaint)
                     Text(OrbitL10n.tr("Conversation rewound to beginning — edit prompt below to continue"))
                         .font(.system(size: 14.5, weight: .medium))
-                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .foregroundStyle(palette.fgPrimary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 440)
                     if !cwd.isEmpty {
                         Text(OrbitPathLogic.shortPath(cwd))
                             .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            .foregroundStyle(palette.fgMuted)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 3)
-                            .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
+                            .padding(.vertical, 3.5)
+                            .background(palette.elevated, in: Capsule())
+                            .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
                     }
+                    HStack(spacing: 14) {
+                        HStack(spacing: 5) {
+                            OrbitMacKbdBadge("↵", compact: true)
+                            Text(OrbitL10n.tr("Send"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.fgFaint)
+                        }
+                        HStack(spacing: 5) {
+                            OrbitMacKbdBadge("⌘K", compact: true)
+                            Text(OrbitL10n.tr("Commands"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.fgFaint)
+                        }
+                    }
+                    .padding(.top, 2)
                 }
                 .padding(24)
                 .padding(.bottom, 64)
                 .padding(.trailing, trailingReserve)
             }
+            .environment(\.orbitPalette, palette)
             .allowsHitTesting(false)
         }
     }

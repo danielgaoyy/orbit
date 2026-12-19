@@ -269,13 +269,7 @@ private struct OrbitMacMiniComposerTextViewBridge: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = OrbitMacMiniComposerScrollView()
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
+        let scrollView = OrbitMacComposerScrollView()
 
         let textView = OrbitMacComposerTextView()
         let coordinator = context.coordinator
@@ -285,9 +279,7 @@ private struct OrbitMacMiniComposerTextViewBridge: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        textView.minMeasuredHeight = minHeight
-        textView.maxMeasuredHeight = maxHeight
-        textView.minSize = NSSize(width: 0, height: minHeight)
+        _ = textView.updateHeightBounds(minHeight: minHeight, maxHeight: maxHeight)
         textView.sendOnEnter = sendOnEnter
         _ = textView.applyFontIfNeeded(fontSize)
 
@@ -328,8 +320,7 @@ private struct OrbitMacMiniComposerTextViewBridge: NSViewRepresentable {
         guard let textView = scrollView.documentView as? OrbitMacComposerTextView else { return }
 
         textView.sendOnEnter = sendOnEnter
-        textView.minMeasuredHeight = minHeight
-        textView.maxMeasuredHeight = maxHeight
+        let boundsChanged = textView.updateHeightBounds(minHeight: minHeight, maxHeight: maxHeight)
         if onDropFiles == nil {
             textView.onFilesDropped = nil
         } else if textView.onFilesDropped == nil {
@@ -351,17 +342,23 @@ private struct OrbitMacMiniComposerTextViewBridge: NSViewRepresentable {
             coordinator.lastSyncedText = text
             textView.setSelectedRange(NSRange(location: newLength, length: 0))
             coordinator.isApplyingUpdate = false
-            textView.reportMeasuredHeightIfNeeded(
+            let measurement = textView.reportMeasuredHeightIfNeeded(
                 forAvailableWidth: scrollView.contentSize.width,
                 allowMaxHeightFastPath: false
             )
-            if text.isEmpty {
+            if let composerScroll = scrollView as? OrbitMacComposerScrollView {
+                composerScroll.syncAfterTextChange(
+                    targetHeight: measurement.clampedHeight,
+                    rawContentHeight: measurement.rawHeight,
+                    isEmpty: text.isEmpty
+                )
+            } else if text.isEmpty {
                 scrollView.contentView.setBoundsOrigin(.zero)
                 scrollView.reflectScrolledClipView(scrollView.contentView)
             } else {
                 textView.scrollRangeToVisible(textView.selectedRange())
             }
-        } else if fontChanged {
+        } else if fontChanged || boundsChanged {
             textView.reportMeasuredHeightIfNeeded(
                 forAvailableWidth: scrollView.contentSize.width,
                 allowMaxHeightFastPath: false
@@ -419,24 +416,6 @@ private struct OrbitMacMiniComposerTextViewBridge: NSViewRepresentable {
                 parent.text = currentText
                 parent.onTextEdited()
             }
-        }
-    }
-}
-
-@MainActor
-private final class OrbitMacMiniComposerScrollView: NSScrollView {
-    private var lastLaidOutWidth: CGFloat = 0
-
-    override func layout() {
-        super.layout()
-        let width = contentSize.width
-        guard width > 1, abs(width - lastLaidOutWidth) > 0.5 else { return }
-        lastLaidOutWidth = width
-        if let tv = documentView as? OrbitMacComposerTextView {
-            if abs(tv.frame.width - width) > 0.5 {
-                tv.setFrameSize(NSSize(width: width, height: max(tv.frame.height, contentSize.height)))
-            }
-            tv.reportMeasuredHeightIfNeeded(forAvailableWidth: width, allowMaxHeightFastPath: false)
         }
     }
 }

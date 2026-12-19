@@ -527,6 +527,10 @@ final class OrbitMacSidebarActionRouter {
         store?.openExportTranscriptSheet(hostId: hostId, agentId: agentId)
     }
 
+    func copyConversationTranscript(hostId: String, agentId: String) {
+        store?.copyConversationTranscript(hostId: hostId, agentId: agentId)
+    }
+
     func openCopyCodeBlocks(hostId: String, agentId: String) {
         store?.openCopyCodeBlocksSheet(hostId: hostId, agentId: agentId)
     }
@@ -984,7 +988,7 @@ final class OrbitMacSidebarActionRouter {
 /// Keeps zero idle `NSMenu`s on non-hovered rows while decoupling popup tracking completely from
 /// SwiftUI `isHovered` so moving the pointer onto a menu item never unmounts/drops the action.
 @MainActor
-private final class OrbitMacSidebarNativeMenuController: NSObject {
+final class OrbitMacSidebarNativeMenuController: NSObject {
     static let shared = OrbitMacSidebarNativeMenuController()
 
     private final class MenuActionBox: NSObject {
@@ -1217,10 +1221,48 @@ private final class OrbitMacSidebarNativeMenuController: NSObject {
     }
 
     func presentConversationMenu(model: OrbitSidebarConversationRowModel, router: OrbitMacSidebarActionRouter) {
+        popUpAtCurrentEvent(buildConversationMenu(model: model, router: router))
+    }
+
+    /// Builds the Tauri-aligned sidebar conversation menu (`Rename`, `Pin`, `Mark Read/Unread`,
+    /// `Open in Peer Split`, `Fork`, worktree-only `Apply to Local…`, `More ▸ [Export, Copy Transcript, Copy ID]`,
+    /// subagent-only `Detach`, PA-routed-only `Reclaim Conversation`, `Archive`, `Delete`).
+    func buildConversationMenu(model: OrbitSidebarConversationRowModel, router: OrbitMacSidebarActionRouter) -> NSMenu {
         let menu = NSMenu(title: model.title)
         menu.autoenablesItems = false
 
-        // 1. Open in Peer Split
+        // Group 1: Rename, Pin / Unpin, Mark Read / Unread
+        menu.addItem(
+            makeItem(
+                title: OrbitL10n.tr("Rename"),
+                symbol: "pencil",
+                keyEquivalent: "r",
+                modifiers: [.command, .shift],
+                action: { router.beginInlineRenameConversation(model: model) }
+            )
+        )
+        menu.addItem(
+            makeItem(
+                title: model.isPinned ? OrbitL10n.tr("Unpin") : OrbitL10n.tr("Pin"),
+                symbol: model.isPinned ? "pin.slash" : "pin",
+                keyEquivalent: "p",
+                modifiers: [.command, .option],
+                action: { router.setPinned(hostId: model.hostId, agentId: model.agentId, pinned: !model.isPinned) }
+            )
+        )
+        if !model.isForegroundRunning {
+            menu.addItem(
+                makeItem(
+                    title: model.isUnread ? OrbitL10n.tr("Mark Read") : OrbitL10n.tr("Mark Unread"),
+                    symbol: model.isUnread ? "checkmark.circle" : "circle",
+                    action: { router.setUnread(hostId: model.hostId, agentId: model.agentId, unread: !model.isUnread) }
+                )
+            )
+        }
+
+        menu.addItem(.separator())
+
+        // Group 2: Open in Split, Fork, Apply to Local (worktree-only), More submenu
         if router.canOpenInPeerSplit(hostId: model.hostId, agentId: model.agentId) {
             menu.addItem(
                 makeItem(
@@ -1230,38 +1272,9 @@ private final class OrbitMacSidebarNativeMenuController: NSObject {
                 )
             )
         }
-        // 2. Pin / Unpin
-        menu.addItem(
-            makeItem(
-                title: model.isPinned ? OrbitL10n.tr("Unpin") : OrbitL10n.tr("Pin"),
-                symbol: model.isPinned ? "pin.slash" : "pin",
-                action: { router.setPinned(hostId: model.hostId, agentId: model.agentId, pinned: !model.isPinned) }
-            )
-        )
-        // 3. Mark Read / Unread (suppressed while actively foreground-running)
-        if !model.isForegroundRunning {
-            menu.addItem(
-                makeItem(
-                    title: model.isUnread ? OrbitL10n.tr("Mark Read") : OrbitL10n.tr("Mark Unread"),
-                    symbol: model.isUnread ? "checkmark.circle" : "envelope.badge",
-                    action: { router.setUnread(hostId: model.hostId, agentId: model.agentId, unread: !model.isUnread) }
-                )
-            )
-        }
-        // 4. Rename (inline)
-        menu.addItem(
-            makeItem(
-                title: OrbitL10n.tr("Rename"),
-                symbol: "pencil",
-                action: { router.beginInlineRenameConversation(model: model) }
-            )
-        )
 
-        menu.addItem(.separator())
-
-        // 5. Fork Conversation
         if model.isProjectGitRepo {
-            let forkSub = NSMenu(title: OrbitL10n.tr("Fork Conversation"))
+            let forkSub = NSMenu(title: OrbitL10n.tr("Fork"))
             forkSub.autoenablesItems = false
             forkSub.addItem(
                 makeItem(
@@ -1279,7 +1292,7 @@ private final class OrbitMacSidebarNativeMenuController: NSObject {
             )
             menu.addItem(
                 makeSubmenuItem(
-                    title: OrbitL10n.tr("Fork Conversation"),
+                    title: OrbitL10n.tr("Fork"),
                     symbol: "arrow.triangle.branch",
                     submenu: forkSub
                 )
@@ -1287,174 +1300,99 @@ private final class OrbitMacSidebarNativeMenuController: NSObject {
         } else {
             menu.addItem(
                 makeItem(
-                    title: OrbitL10n.tr("Fork Conversation"),
+                    title: OrbitL10n.tr("Fork"),
                     symbol: "arrow.triangle.branch",
                     action: { router.forkConversation(hostId: model.hostId, agentId: model.agentId, worktree: false) }
                 )
             )
         }
 
-        // 6. Move to Group submenu
-        let projectWorkspaces = router.curatedWorkspaces(forProjectId: model.projectId)
-        let isInCuratedGroup = projectWorkspaces.contains { $0.workspaceId == model.workspaceId }
-        let moveSub = NSMenu(title: OrbitL10n.tr("Move to Group"))
-        moveSub.autoenablesItems = false
-        for ws in projectWorkspaces where ws.workspaceId != model.workspaceId {
-            moveSub.addItem(
-                makeItem(
-                    title: ws.title,
-                    symbol: "square.stack.3d.up",
-                    action: {
-                        router.moveConversationToWorkspace(
-                            hostId: model.hostId,
-                            agentId: model.agentId,
-                            targetWorkspaceId: ws.workspaceId
-                        )
-                    }
-                )
-            )
-        }
-        if let projectId = model.projectId,
-           let project = router.structuralIndex?.projectById[projectId] {
-            if !moveSub.items.isEmpty {
-                moveSub.addItem(.separator())
-            }
-            moveSub.addItem(
-                makeItem(
-                    title: OrbitL10n.tr("New Group…"),
-                    symbol: "plus",
-                    action: {
-                        router.beginInlineCreateGroup(
-                            projectId: project.id,
-                            hostId: project.hostId,
-                            projectRoot: project.primaryCwd,
-                            moveAgentId: model.agentId
-                        )
-                    }
-                )
-            )
-        }
-        if isInCuratedGroup {
-            moveSub.addItem(.separator())
-            moveSub.addItem(
-                makeItem(
-                    title: OrbitL10n.tr("Remove from Group"),
-                    symbol: "folder.badge.minus",
-                    action: {
-                        router.moveConversationToWorkspace(
-                            hostId: model.hostId,
-                            agentId: model.agentId,
-                            targetWorkspaceId: nil,
-                            makeUnclassified: true
-                        )
-                    }
-                )
-            )
-        }
-        if !moveSub.items.isEmpty {
-            menu.addItem(
-                makeSubmenuItem(
-                    title: OrbitL10n.tr("Move to Group"),
-                    symbol: "square.stack.3d.up",
-                    submenu: moveSub
-                )
-            )
-        }
-
-        // 10. Worktree Handoff (when worktree / git repo)
-        if model.isWorktree || model.isProjectGitRepo {
-            let direction: FfiWorktreeHandoffDirection = model.isWorktree ? .worktreeToLocal : .localToWorktree
+        if model.isWorktree {
             menu.addItem(
                 makeItem(
-                    title: model.isWorktree
-                        ? OrbitL10n.tr("Worktree Handoff (Apply to Local)…")
-                        : OrbitL10n.tr("Worktree Handoff (Move to Worktree)…"),
+                    title: OrbitL10n.tr("Apply to Local…"),
                     symbol: "arrow.left.arrow.right",
                     action: {
                         router.openWorktreeHandoff(
                             hostId: model.hostId,
                             agentId: model.agentId,
-                            direction: direction
+                            direction: .worktreeToLocal
                         )
                     }
                 )
             )
         }
 
-        menu.addItem(.separator())
-
-        // 7. Summarize
-        menu.addItem(
+        let moreSub = NSMenu(title: OrbitL10n.tr("More"))
+        moreSub.autoenablesItems = false
+        moreSub.addItem(
             makeItem(
-                title: OrbitL10n.tr("Summarize"),
-                symbol: "doc.text",
-                action: { router.summarizeConversation(hostId: model.hostId, agentId: model.agentId) }
-            )
-        )
-        // 8. Export Transcript…
-        menu.addItem(
-            makeItem(
-                title: OrbitL10n.tr("Export Transcript…"),
+                title: OrbitL10n.tr("Export Transcript"),
                 symbol: "square.and.arrow.up",
                 action: { router.openExportTranscript(hostId: model.hostId, agentId: model.agentId) }
             )
         )
-        // 9. Copy Code Blocks…
-        menu.addItem(
+        moreSub.addItem(
             makeItem(
-                title: OrbitL10n.tr("Copy Code Blocks…"),
-                symbol: "chevron.left.forwardslash.chevron.right",
-                action: { router.openCopyCodeBlocks(hostId: model.hostId, agentId: model.agentId) }
+                title: OrbitL10n.tr("Copy Transcript"),
+                symbol: "doc.on.doc",
+                action: { router.copyConversationTranscript(hostId: model.hostId, agentId: model.agentId) }
             )
         )
-        // 11. Copy Session ID
-        menu.addItem(
+        moreSub.addItem(
             makeItem(
                 title: OrbitL10n.tr("Copy Session ID"),
-                symbol: "doc.on.doc",
+                symbol: "number",
                 action: { router.copyText(model.agentId, toastMessage: OrbitL10n.tr("Copied session ID")) }
             )
         )
-
-        menu.addItem(.separator())
-
-        // 12. Detach Runtime
         menu.addItem(
-            makeItem(
-                title: OrbitL10n.tr("Detach Runtime"),
-                symbol: "bolt.slash",
-                action: { router.detachConversation(hostId: model.hostId, agentId: model.agentId) }
+            makeSubmenuItem(
+                title: OrbitL10n.tr("More"),
+                symbol: "ellipsis",
+                submenu: moreSub
             )
         )
-        // 13. Reclaim Conversation
-        let reclaimItem = makeItem(
-            title: OrbitL10n.tr("Reclaim Conversation"),
-            symbol: "tray.and.arrow.down",
-            action: { router.reclaimConversation(hostId: model.hostId, agentId: model.agentId) }
-        )
-        reclaimItem.isEnabled = !model.isForegroundRunning
-        menu.addItem(reclaimItem)
 
         menu.addItem(.separator())
 
-        // 14. Archive (⌘⌫ / Undoable)
+        // Group 3: Detach (subagent-only), Reclaim (PA-routed & settled only), Archive, Delete
+        if model.isSubagent {
+            menu.addItem(
+                makeItem(
+                    title: OrbitL10n.tr("Detach"),
+                    symbol: "bolt.slash",
+                    action: { router.detachConversation(hostId: model.hostId, agentId: model.agentId) }
+                )
+            )
+        }
+        if model.isRoutedConversation && !model.isForegroundRunning {
+            menu.addItem(
+                makeItem(
+                    title: OrbitL10n.tr("Reclaim Conversation"),
+                    symbol: "tray.and.arrow.down",
+                    action: { router.reclaimConversation(hostId: model.hostId, agentId: model.agentId) }
+                )
+            )
+        }
         menu.addItem(
             makeItem(
                 title: OrbitL10n.tr("Archive"),
                 symbol: "archivebox",
+                keyEquivalent: "e",
+                modifiers: [.command, .shift],
                 action: { router.archiveConversation(hostId: model.hostId, agentId: model.agentId) }
             )
         )
-        // 15. Delete Permanently (NSAlert confirmation)
         menu.addItem(
             makeItem(
-                title: OrbitL10n.tr("Delete Permanently…"),
+                title: OrbitL10n.tr("Delete"),
                 symbol: "trash",
                 action: { router.confirmDeleteConversation(model: model) }
             )
         )
 
-        popUpAtCurrentEvent(menu)
+        return menu
     }
 
     private func makeExternalEditorSubmenu(
@@ -1490,8 +1428,17 @@ private final class OrbitMacSidebarNativeMenuController: NSObject {
         return sub
     }
 
-    private func makeItem(title: String, symbol: String, action: @escaping @MainActor () -> Void) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: #selector(handleMenuItem(_:)), keyEquivalent: "")
+    private func makeItem(
+        title: String,
+        symbol: String,
+        keyEquivalent: String = "",
+        modifiers: NSEvent.ModifierFlags = [.command],
+        action: @escaping @MainActor () -> Void
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(handleMenuItem(_:)), keyEquivalent: keyEquivalent)
+        if !keyEquivalent.isEmpty {
+            item.keyEquivalentModifierMask = modifiers
+        }
         item.target = self
         item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
         item.representedObject = MenuActionBox(action)
@@ -1697,12 +1644,17 @@ struct OrbitMacSidebarView: View {
                         scrollProxy.scrollTo(focusedKey, anchor: .center)
                     }
                 }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    // 3. Floating Liquid Glass Sidebar Footer: Settings (Left) + Hosts Status Menu (Right)
+                    sidebarNativeFooter(palette: palette, sizing: sizing)
+                }
             }
-
-            OrbitMacNativeSidebarSeparator()
-
-            // 3. Pure Native macOS Sidebar Footer: Settings + Archived + Native Hosts Status Menu
-            sidebarNativeFooter(palette: palette, sizing: sizing, archivedCount: archivedCount)
+        }
+        .background {
+            if palette.isDark {
+                Color(hex: "#0F1015").opacity(0.28)
+                    .ignoresSafeArea()
+            }
         }
         .animation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion), value: store.ui.isSidebarFilterOpen)
         .environment(\.orbitPalette, palette)
@@ -2111,26 +2063,7 @@ struct OrbitMacSidebarView: View {
 
             Spacer(minLength: 4)
 
-            // 1. Inline Sidebar Filter Toggle (⌘⇧F)
-            Button {
-                if store.ui.isSidebarFilterOpen {
-                    store.ui.isSidebarFilterOpen = false
-                    store.ui.sidebarFilterQuery = ""
-                    store.ui.sidebarKeyboardFocusedKey = nil
-                } else {
-                    store.ui.isSidebarFilterOpen = true
-                    store.ui.sidebarFilterFocusNonce &+= 1
-                }
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(store.ui.isSidebarFilterOpen ? palette.fgPrimary : palette.fgMuted)
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(OrbitMacSidebarIconButtonStyle(isActive: store.ui.isSidebarFilterOpen, cornerRadius: 6))
-            .help("\(OrbitL10n.tr("Filter sidebar")) (⇧⌘F)")
-
-            // 2. Sort & Filter Menu (pure Apple HIG native NSMenu: Section headers + Toggle checkmarks)
+            // 1. Sort & Filter Menu (pure Apple HIG native NSMenu: Section headers + Toggle checkmarks)
             Menu {
                 Section(OrbitL10n.tr("Sort by")) {
                     Toggle(
@@ -2307,8 +2240,7 @@ struct OrbitMacSidebarView: View {
     @ViewBuilder
     private func sidebarNativeFooter(
         palette: OrbitPalette,
-        sizing: OrbitMacNativeSidebarSizing,
-        archivedCount: Int
+        sizing: OrbitMacNativeSidebarSizing
     ) -> some View {
         let hosts = store.fleet.hosts
         let phases: [OrbitHostConnectionPhase] = hosts.map { host in
@@ -2328,133 +2260,93 @@ struct OrbitMacSidebarView: View {
             }
         }()
         let hasUpdateReady = store.updater.status == .readyToRelaunch
+        let pillHeight: CGFloat = max(32, sizing.rowHeight + 2)
 
-        HStack(spacing: 4) {
-            OrbitMacSidebarNavRow(
-                title: OrbitL10n.tr("Settings"),
-                systemImage: "gearshape",
-                shortcutHint: "⌘,",
-                isSelected: false,
-                showTrailingSpinner: isUpdaterBusy,
-                showUpdateDot: hasUpdateReady,
-                sizing: sizing,
-                action: {
+        OrbitLiquidGlassGroup(spacing: 8) {
+            HStack(spacing: 8) {
+                // Left: Liquid Glass Settings pill button
+                Button {
                     store.requestedSettingsSection = nil
                     onOpenSettings()
-                }
-            )
-
-            // Dedicated Archived Conversations button with live cross-host count badge
-            Button {
-                store.ui.isArchivedSheetPresented = true
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "archivebox")
-                        .font(.system(size: max(11.5, sizing.iconFontSize - 1.5), weight: .medium))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    if archivedCount > 0 {
-                        Text("\(archivedCount)")
-                            .font(.system(size: sizing.metaFontSize, weight: .medium))
-                            .monospacedDigit()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: max(12, sizing.iconFontSize - 0.5), weight: .medium))
                             .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    }
-                }
-                .padding(.horizontal, 8)
-                .frame(height: sizing.rowHeight)
-            }
-            .buttonStyle(OrbitMacSidebarIconButtonStyle(isActive: store.ui.isArchivedSheetPresented, cornerRadius: sizing.rowCornerRadius))
-            .fixedSize()
-            .help(
-                archivedCount > 0
-                    ? OrbitL10n.fmt("Archived Conversations (%d)", archivedCount)
-                    : OrbitL10n.tr("Archived Conversations")
-            )
-            .accessibilityLabel(OrbitL10n.tr("Archived Conversations"))
-            .accessibilityValue(archivedCount > 0 ? "\(archivedCount)" : "")
 
-            // Pure native macOS Hosts status Menu pill
-            Menu {
-                if hosts.isEmpty {
-                    Text(
-                        store.bootState == .ready
-                            ? OrbitL10n.tr("No host connected")
-                            : OrbitL10n.tr("Connecting…")
-                    )
-                } else {
-                    Section(
-                        OrbitL10n.fmt("%d of %d hosts online", health.online, health.total)
-                    ) {
-                        ForEach(hosts, id: \.hostId) { host in
-                            let stateText: String = {
-                                switch host.connectionState {
-                                case .onlineDirect:
-                                    return OrbitL10n.tr("Online (Direct)")
-                                case .onlineRelay:
-                                    return OrbitL10n.tr("Online (Relay)")
-                                case .connectingDirect, .connectingRelay:
-                                    return OrbitL10n.tr("Connecting")
-                                case .disconnected:
-                                    return OrbitL10n.tr("Offline")
-                                }
-                            }()
-                            Button {
-                                if host.connectionState == .disconnected {
-                                    store.reconnectHost(hostId: host.hostId)
-                                } else {
-                                    store.requestedSettingsSection = .hosts
-                                    onOpenSettings()
-                                }
-                            } label: {
-                                Text("\(host.displayName) · \(stateText)")
-                            }
+                        Text(OrbitL10n.tr("Settings"))
+                            .font(.system(size: sizing.titleFontSize, weight: .medium))
+                            .foregroundStyle(Color(nsColor: .labelColor))
+                            .lineLimit(1)
+
+                        if isUpdaterBusy {
+                            OrbitMacSidebarSpinner(size: 10.5)
+                        } else if hasUpdateReady {
+                            Circle()
+                                .fill(palette.direct)
+                                .frame(width: 6, height: 6)
                         }
                     }
+                    .padding(.horizontal, 12)
+                    .frame(height: pillHeight)
+                    .orbitLiquidGlassCapsule(interactive: true)
                 }
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .fixedSize()
+                .orbitPointingHandCursor()
+                .orbitKbdTooltip(OrbitL10n.tr("Settings"), shortcut: "⌘,")
+                .accessibilityLabel(OrbitL10n.tr("Settings"))
 
-                Section {
-                    Button(OrbitL10n.tr("Manage Hosts")) {
-                        store.requestedSettingsSection = .hosts
-                        onOpenSettings()
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    if hosts.isEmpty && store.bootState != .ready {
-                        OrbitMacSidebarSpinner(size: 10.5)
-                    } else if health.connecting > 0 {
-                        OrbitMacSidebarSpinner(size: 10.5)
-                    } else {
-                        Circle()
-                            .fill(
-                                hosts.isEmpty
-                                    ? Color(nsColor: .tertiaryLabelColor)
-                                    : health.online == health.total
-                                        ? palette.direct
-                                        : health.online > 0
-                                            ? palette.warning
-                                            : Color(nsColor: .tertiaryLabelColor)
-                            )
-                            .frame(width: 6, height: 6)
-                    }
+                Spacer(minLength: 6)
 
-                    Text(footerHostsPillText(hostsEmpty: hosts.isEmpty, health: health))
-                        .font(.system(size: sizing.secondaryFontSize, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                        .lineLimit(1)
+                // Right: Liquid Glass Hosts status button (opens Settings → Hosts directly, matching Tauri)
+                Button {
+                    store.requestedSettingsSection = .hosts
+                    onOpenSettings()
+                } label: {
+                    HStack(spacing: 6) {
+                        if hosts.isEmpty && store.bootState != .ready {
+                            OrbitMacSidebarSpinner(size: 10.5)
+                        } else if health.connecting > 0 {
+                            OrbitMacSidebarSpinner(size: 10.5)
+                        } else {
+                            Circle()
+                                .fill(
+                                    hosts.isEmpty
+                                        ? Color(nsColor: .tertiaryLabelColor)
+                                        : health.online == health.total
+                                            ? palette.direct
+                                            : health.online > 0
+                                                ? palette.warning
+                                                : Color(nsColor: .tertiaryLabelColor)
+                                )
+                                .frame(width: 6.5, height: 6.5)
+                        }
+
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+
+                        Text(footerHostsPillText(hostsEmpty: hosts.isEmpty, health: health))
+                            .font(.system(size: sizing.secondaryFontSize, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(Color(nsColor: .labelColor))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: pillHeight)
+                    .orbitLiquidGlassCapsule(interactive: true)
                 }
-                .padding(.horizontal, 8)
-                .frame(height: sizing.rowHeight)
-                .orbitNativeSidebarMenuIconSurface(isActive: false, cornerRadius: sizing.rowCornerRadius)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .fixedSize()
+                .orbitPointingHandCursor()
+                .help(footerHostsTooltip(hostsEmpty: hosts.isEmpty, health: health))
+                .accessibilityLabel(OrbitL10n.tr("Manage Hosts"))
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(footerHostsTooltip(hostsEmpty: hosts.isEmpty, health: health))
-            .accessibilityLabel(OrbitL10n.tr("Manage Hosts"))
         }
-        .padding(.horizontal, sizing.horizontalOuterPadding)
-        .padding(.vertical, 6)
+        .padding(.horizontal, sizing.horizontalOuterPadding + 2)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
     }
 
     private func footerHostsPillText(hostsEmpty: Bool, health: OrbitFleetHealthSummary) -> String {
@@ -3716,7 +3608,7 @@ private struct OrbitMacConversationRow: View, Equatable {
         let baseWeight: Font.Weight = isEmphasized ? .medium : .regular
         let foreground: Color = (isEmphasized || model.isAlertOrActive || isHovered)
             ? palette.fgPrimary
-            : palette.fgSecondary
+            : palette.fgSecondary.opacity(palette.isDark ? 0.84 : 0.88)
 
         if let indices = model.matchedTitleIndices, !indices.isEmpty {
             let segments = OrbitFuzzyMatcher.splitHighlightSegments(model.title, indices: indices)
@@ -3746,16 +3638,13 @@ private struct OrbitMacConversationRow: View, Equatable {
 
     @ViewBuilder
     private func conversationMenuItems() -> some View {
-        // 1. Open in Peer Split
-        if router.canOpenInPeerSplit(hostId: model.hostId, agentId: model.agentId) {
-            Button {
-                router.openInPeerSplit(hostId: model.hostId, agentId: model.agentId, title: model.title)
-            } label: {
-                Label(OrbitL10n.tr("Open in Peer Split"), systemImage: "rectangle.split.2x1")
-            }
+        // Group 1: Rename, Pin / Unpin, Mark Read / Unread
+        Button {
+            router.beginInlineRenameConversation(model: model)
+        } label: {
+            Label(OrbitL10n.tr("Rename"), systemImage: "pencil")
         }
 
-        // 2. Pin / Unpin
         Button {
             router.setPinned(hostId: model.hostId, agentId: model.agentId, pinned: !model.isPinned)
         } label: {
@@ -3765,28 +3654,28 @@ private struct OrbitMacConversationRow: View, Equatable {
             )
         }
 
-        // 3. Mark Read / Unread
         if !model.isForegroundRunning {
             Button {
                 router.setUnread(hostId: model.hostId, agentId: model.agentId, unread: !model.isUnread)
             } label: {
                 Label(
                     model.isUnread ? OrbitL10n.tr("Mark Read") : OrbitL10n.tr("Mark Unread"),
-                    systemImage: model.isUnread ? "checkmark.circle" : "envelope.badge"
+                    systemImage: model.isUnread ? "checkmark.circle" : "circle"
                 )
             }
         }
 
-        // 4. Rename
-        Button {
-            router.beginInlineRenameConversation(model: model)
-        } label: {
-            Label(OrbitL10n.tr("Rename"), systemImage: "pencil")
-        }
-
         Divider()
 
-        // 5. Fork Conversation
+        // Group 2: Open in Split, Fork, Apply to Local (worktree-only), More submenu
+        if router.canOpenInPeerSplit(hostId: model.hostId, agentId: model.agentId) {
+            Button {
+                router.openInPeerSplit(hostId: model.hostId, agentId: model.agentId, title: model.title)
+            } label: {
+                Label(OrbitL10n.tr("Open in Peer Split"), systemImage: "rectangle.split.2x1")
+            }
+        }
+
         if model.isProjectGitRepo {
             Menu {
                 Button {
@@ -3800,144 +3689,73 @@ private struct OrbitMacConversationRow: View, Equatable {
                     Label(OrbitL10n.tr("Fork in New Worktree"), systemImage: "plus.square.on.square")
                 }
             } label: {
-                Label(OrbitL10n.tr("Fork Conversation"), systemImage: "arrow.triangle.branch")
+                Label(OrbitL10n.tr("Fork"), systemImage: "arrow.triangle.branch")
             }
         } else {
             Button {
                 router.forkConversation(hostId: model.hostId, agentId: model.agentId, worktree: false)
             } label: {
-                Label(OrbitL10n.tr("Fork Conversation"), systemImage: "arrow.triangle.branch")
+                Label(OrbitL10n.tr("Fork"), systemImage: "arrow.triangle.branch")
             }
         }
 
-        // 6. Move to Group
-        let projectWorkspaces = router.curatedWorkspaces(forProjectId: model.projectId)
-        let isInCuratedGroup = projectWorkspaces.contains { $0.workspaceId == model.workspaceId }
-        if model.projectId != nil {
-            Menu {
-                ForEach(projectWorkspaces.filter { $0.workspaceId != model.workspaceId }, id: \.workspaceId) { ws in
-                    Button {
-                        router.moveConversationToWorkspace(
-                            hostId: model.hostId,
-                            agentId: model.agentId,
-                            targetWorkspaceId: ws.workspaceId
-                        )
-                    } label: {
-                        Label(ws.title, systemImage: "square.stack.3d.up")
-                    }
-                }
-
-                if let projectId = model.projectId,
-                   let project = router.structuralIndex?.projectById[projectId] {
-                    if !projectWorkspaces.filter({ $0.workspaceId != model.workspaceId }).isEmpty {
-                        Divider()
-                    }
-                    Button {
-                        router.beginInlineCreateGroup(
-                            projectId: project.id,
-                            hostId: project.hostId,
-                            projectRoot: project.primaryCwd,
-                            moveAgentId: model.agentId
-                        )
-                    } label: {
-                        Label(OrbitL10n.tr("New Group…"), systemImage: "plus")
-                    }
-                }
-
-                if isInCuratedGroup {
-                    Divider()
-                    Button {
-                        router.moveConversationToWorkspace(
-                            hostId: model.hostId,
-                            agentId: model.agentId,
-                            targetWorkspaceId: nil,
-                            makeUnclassified: true
-                        )
-                    } label: {
-                        Label(OrbitL10n.tr("Remove from Group"), systemImage: "folder.badge.minus")
-                    }
-                }
-            } label: {
-                Label(OrbitL10n.tr("Move to Group"), systemImage: "square.stack.3d.up")
-            }
-        }
-
-        // 10. Worktree Handoff
-        if model.isWorktree || model.isProjectGitRepo {
-            let direction: FfiWorktreeHandoffDirection = model.isWorktree ? .worktreeToLocal : .localToWorktree
+        if model.isWorktree {
             Button {
-                router.openWorktreeHandoff(hostId: model.hostId, agentId: model.agentId, direction: direction)
+                router.openWorktreeHandoff(hostId: model.hostId, agentId: model.agentId, direction: .worktreeToLocal)
             } label: {
-                Label(
-                    model.isWorktree
-                        ? OrbitL10n.tr("Worktree Handoff (Apply to Local)…")
-                        : OrbitL10n.tr("Worktree Handoff (Move to Worktree)…"),
-                    systemImage: "arrow.left.arrow.right"
-                )
+                Label(OrbitL10n.tr("Apply to Local…"), systemImage: "arrow.left.arrow.right")
             }
         }
 
-        Divider()
-
-        // 7. Summarize
-        Button {
-            router.summarizeConversation(hostId: model.hostId, agentId: model.agentId)
+        Menu {
+            Button {
+                router.openExportTranscript(hostId: model.hostId, agentId: model.agentId)
+            } label: {
+                Label(OrbitL10n.tr("Export Transcript"), systemImage: "square.and.arrow.up")
+            }
+            Button {
+                router.copyConversationTranscript(hostId: model.hostId, agentId: model.agentId)
+            } label: {
+                Label(OrbitL10n.tr("Copy Transcript"), systemImage: "doc.on.doc")
+            }
+            Button {
+                router.copyText(model.agentId, toastMessage: OrbitL10n.tr("Copied session ID"))
+            } label: {
+                Label(OrbitL10n.tr("Copy Session ID"), systemImage: "number")
+            }
         } label: {
-            Label(OrbitL10n.tr("Summarize"), systemImage: "doc.text")
-        }
-
-        // 8. Export Transcript…
-        Button {
-            router.openExportTranscript(hostId: model.hostId, agentId: model.agentId)
-        } label: {
-            Label(OrbitL10n.tr("Export Transcript…"), systemImage: "square.and.arrow.up")
-        }
-
-        // 9. Copy Code Blocks…
-        Button {
-            router.openCopyCodeBlocks(hostId: model.hostId, agentId: model.agentId)
-        } label: {
-            Label(OrbitL10n.tr("Copy Code Blocks…"), systemImage: "chevron.left.forwardslash.chevron.right")
-        }
-
-        // 11. Copy Session ID
-        Button {
-            router.copyText(model.agentId, toastMessage: OrbitL10n.tr("Copied session ID"))
-        } label: {
-            Label(OrbitL10n.tr("Copy Session ID"), systemImage: "doc.on.doc")
+            Label(OrbitL10n.tr("More"), systemImage: "ellipsis")
         }
 
         Divider()
 
-        // 12. Detach Runtime
-        Button {
-            router.detachConversation(hostId: model.hostId, agentId: model.agentId)
-        } label: {
-            Label(OrbitL10n.tr("Detach Runtime"), systemImage: "bolt.slash")
+        // Group 3: Detach (subagent-only), Reclaim (PA-routed & settled only), Archive, Delete
+        if model.isSubagent {
+            Button {
+                router.detachConversation(hostId: model.hostId, agentId: model.agentId)
+            } label: {
+                Label(OrbitL10n.tr("Detach"), systemImage: "bolt.slash")
+            }
         }
 
-        // 13. Reclaim Conversation
-        Button {
-            router.reclaimConversation(hostId: model.hostId, agentId: model.agentId)
-        } label: {
-            Label(OrbitL10n.tr("Reclaim Conversation"), systemImage: "tray.and.arrow.down")
+        if model.isRoutedConversation && !model.isForegroundRunning {
+            Button {
+                router.reclaimConversation(hostId: model.hostId, agentId: model.agentId)
+            } label: {
+                Label(OrbitL10n.tr("Reclaim Conversation"), systemImage: "tray.and.arrow.down")
+            }
         }
-        .disabled(model.isForegroundRunning)
 
-        Divider()
-
-        // 14. Archive
         Button {
             router.archiveConversation(hostId: model.hostId, agentId: model.agentId)
         } label: {
             Label(OrbitL10n.tr("Archive"), systemImage: "archivebox")
         }
 
-        // 15. Delete Permanently
         Button(role: .destructive) {
             router.confirmDeleteConversation(model: model)
         } label: {
-            Label(OrbitL10n.tr("Delete Permanently…"), systemImage: "trash")
+            Label(OrbitL10n.tr("Delete"), systemImage: "trash")
         }
     }
 }
@@ -4015,12 +3833,20 @@ private struct OrbitMacSidebarNavRow: View {
                 Image(systemName: systemImage)
                     .font(.system(size: sizing.iconFontSize, weight: .medium))
                     .symbolRenderingMode(.monochrome)
-                    .foregroundStyle(isSelected || isHovered ? palette.fgPrimary : palette.fgMuted)
+                    .foregroundStyle(
+                        isSelected || isHovered
+                            ? palette.fgPrimary
+                            : palette.fgMuted.opacity(palette.isDark ? 0.84 : 0.90)
+                    )
                     .frame(width: 16, height: 16)
 
                 Text(title)
                     .font(.system(size: sizing.titleFontSize, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected || isHovered ? palette.fgPrimary : palette.fgSecondary)
+                    .foregroundStyle(
+                        isSelected || isHovered
+                            ? palette.fgPrimary
+                            : palette.fgSecondary.opacity(palette.isDark ? 0.86 : 0.90)
+                    )
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -4037,9 +3863,7 @@ private struct OrbitMacSidebarNavRow: View {
                         .monospacedDigit()
                         .foregroundStyle(badgeTint ?? palette.fgMuted)
                 } else if let shortcutHint, isHovered {
-                    Text(shortcutHint)
-                        .font(.system(size: sizing.metaFontSize, weight: .medium, design: .monospaced))
-                        .foregroundStyle(palette.fgFaint)
+                    OrbitMacKbdBadge(shortcutHint, compact: true)
                         .transition(.opacity)
                 }
             }
@@ -4205,6 +4029,7 @@ private struct OrbitMacSidebarIconButtonBody: View {
                 isPressed: configuration.isPressed,
                 cornerRadius: cornerRadius
             )
+            .orbitPointingHandCursor()
             .onHover { hovering in
                 isHovered = hovering
             }
@@ -4224,6 +4049,7 @@ private struct OrbitMacNativeSidebarMenuIconModifier: ViewModifier {
                 isPressed: false,
                 cornerRadius: cornerRadius
             )
+            .orbitPointingHandCursor()
             .onHover { hovering in
                 isHovered = hovering
             }

@@ -168,6 +168,7 @@ public struct OrbitMacMediaPreviewItem: Equatable, Identifiable, Sendable {
     public let hostId: String?
     public let cwd: String?
     public let previewURL: URL?
+    public let inMemoryImageData: Data?
     public let galleryItems: [OrbitMacMediaPreviewItem]
     public let initialIndex: Int
 
@@ -181,6 +182,7 @@ public struct OrbitMacMediaPreviewItem: Equatable, Identifiable, Sendable {
         hostId: String?,
         cwd: String?,
         previewURL: URL? = nil,
+        inMemoryImageData: Data? = nil,
         galleryItems: [OrbitMacMediaPreviewItem] = [],
         initialIndex: Int = 0
     ) {
@@ -193,6 +195,7 @@ public struct OrbitMacMediaPreviewItem: Equatable, Identifiable, Sendable {
         self.hostId = hostId
         self.cwd = cwd
         self.previewURL = previewURL
+        self.inMemoryImageData = inMemoryImageData
         self.galleryItems = galleryItems
         self.initialIndex = initialIndex
     }
@@ -212,7 +215,7 @@ public struct OrbitMacMediaPreviewItem: Equatable, Identifiable, Sendable {
 
 @MainActor
 @Observable
-private final class OrbitMacMediaPreviewControllerState {
+final class OrbitMacMediaPreviewControllerState {
     var gallery: [OrbitMacMediaPreviewItem] = []
     var currentIndex: Int = 0
     var keyCommandNonce: UInt64 = 0
@@ -225,6 +228,8 @@ private final class OrbitMacMediaPreviewControllerState {
         case zoomOut
         case resetZoom
         case togglePlayPause
+        case copyImage
+        case saveAs
     }
 
     var activeItem: OrbitMacMediaPreviewItem? {
@@ -490,6 +495,280 @@ final class OrbitMacMediaPreviewWindowController: NSWindowController, NSWindowDe
     }
 }
 
+// MARK: - Native In-Window Lightbox Controller (Zero Separate NSWindow — Apple Photos / Linear Craft)
+
+@MainActor
+@Observable
+final class OrbitMacInWindowMediaLightboxController {
+    private(set) var isPresented: Bool = false
+    private(set) var presentationNonce: UInt64 = 0
+    let previewState = OrbitMacMediaPreviewControllerState()
+
+    @ObservationIgnored weak var hostWindow: NSWindow?
+    @ObservationIgnored private let onSaveItem: (OrbitMacMediaPreviewItem, URL) -> Void
+    @ObservationIgnored private var activePlayer: AVPlayer?
+    @ObservationIgnored private var currentItem: OrbitMacMediaPreviewItem?
+    @ObservationIgnored nonisolated(unsafe) private var keyEventMonitor: Any?
+
+    init(
+        hostWindow: NSWindow? = nil,
+        onSaveItem: @escaping (OrbitMacMediaPreviewItem, URL) -> Void
+    ) {
+        self.hostWindow = hostWindow
+        self.onSaveItem = onSaveItem
+    }
+
+    deinit {
+        if let monitor = keyEventMonitor {
+            let box = OrbitMediaSendableTransferBox(value: monitor)
+            if Thread.isMainThread {
+                NSEvent.removeMonitor(box.value)
+            } else {
+                DispatchQueue.main.async {
+                    NSEvent.removeMonitor(box.value)
+                }
+            }
+        }
+    }
+
+    var currentInitialPlayer: AVPlayer? { activePlayer }
+
+    func present(item: OrbitMacMediaPreviewItem) {
+        teardownActiveMedia()
+        removeKeyMonitor()
+
+        let gallery = item.effectiveGalleryItems
+        let initialIdx = item.clampedInitialIndex
+        let active = gallery[initialIdx]
+
+        previewState.gallery = gallery
+        previewState.currentIndex = initialIdx
+        currentItem = active
+
+        if active.modality == .video || active.modality == .audio {
+            let avPlayer = AVPlayer(url: active.resolvedURL)
+            activePlayer = avPlayer
+            avPlayer.play()
+        } else {
+            activePlayer = nil
+        }
+
+        presentationNonce &+= 1
+        isPresented = true
+        installKeyMonitor()
+    }
+
+    func dismiss() {
+        guard isPresented else { return }
+        removeKeyMonitor()
+        teardownActiveMedia()
+        isPresented = false
+        currentItem = nil
+        previewState.gallery = []
+        previewState.currentIndex = 0
+    }
+
+    func handleActiveItemChanged(_ nextItem: OrbitMacMediaPreviewItem) {
+        currentItem = nextItem
+    }
+
+    func handlePlayerReplaced(_ nextPlayer: AVPlayer?) {
+        activePlayer = nextPlayer
+    }
+
+    func promptSaveAs() {
+        guard let item = currentItem else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = item.displayTitle
+        panel.canCreateDirectories = true
+        if let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+            panel.directoryURL = downloads
+        }
+        let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .OK, let destURL = panel.url else { return }
+            Task { @MainActor [weak self] in
+                if let inMemory = item.inMemoryImageData {
+                    do {
+                        try inMemory.write(to: destURL, options: .atomic)
+                        (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore.showToast(
+                            OrbitL10n.fmt("Saved %@", destURL.lastPathComponent),
+                            style: .success
+                        )
+                    } catch {
+                        (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore.showToast(
+                            error.localizedDescription,
+                            style: .error
+                        )
+                    }
+                } else {
+                    self?.onSaveItem(item, destURL)
+                }
+            }
+        }
+        if let targetWindow = hostWindow ?? NSApp.keyWindow {
+            panel.beginSheetModal(for: targetWindow, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
+        }
+    }
+
+    func openCurrentExternally() {
+        guard let target = currentItem else { return }
+        let scheme = target.resolvedURL.scheme?.lowercased()
+        if scheme == "http" || scheme == "https" {
+            NSWorkspace.shared.open(target.resolvedURL)
+        } else if target.resolvedURL.isFileURL {
+            NSWorkspace.shared.activateFileViewerSelecting([target.resolvedURL])
+        }
+    }
+
+    private func teardownActiveMedia() {
+        activePlayer?.pause()
+        activePlayer?.replaceCurrentItem(with: nil)
+        activePlayer = nil
+    }
+
+    private func installKeyMonitor() {
+        removeKeyMonitor()
+        keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.isPresented else { return event }
+            if let hostWindow = self.hostWindow, event.window != nil, event.window !== hostWindow {
+                return event
+            }
+            let mods = event.modifierFlags.intersection([.command, .control, .option])
+
+            // Command-modified shortcuts (`⌘C` Copy Image, `⌘S` Save, `⌘+`/`⌘-`/`⌘0` Zoom)
+            if mods == [.command], let chars = event.charactersIgnoringModifiers?.lowercased() {
+                switch chars {
+                case "c" where self.currentItem?.modality == .image:
+                    self.previewState.send(.copyImage)
+                    return nil
+                case "s":
+                    self.previewState.send(.saveAs)
+                    return nil
+                case "+", "=":
+                    if self.currentItem?.modality == .image {
+                        self.previewState.send(.zoomIn)
+                        return nil
+                    }
+                    return event
+                case "-", "_":
+                    if self.currentItem?.modality == .image {
+                        self.previewState.send(.zoomOut)
+                        return nil
+                    }
+                    return event
+                case "0" where self.currentItem?.modality == .image:
+                    self.previewState.send(.resetZoom)
+                    return nil
+                default:
+                    return event
+                }
+            }
+
+            guard mods.isEmpty else { return event }
+            switch event.keyCode {
+            case 53: // Escape
+                self.dismiss()
+                return nil
+            case 49: // Space: Quick Look convention — dismisses image lightbox or toggles video/audio play/pause
+                if let modality = self.currentItem?.modality, modality == .video || modality == .audio {
+                    self.previewState.send(.togglePlayPause)
+                } else {
+                    self.dismiss()
+                }
+                return nil
+            case 123: // Left arrow
+                if self.previewState.gallery.count > 1 {
+                    self.previewState.send(.previousItem)
+                    return nil
+                }
+            case 124: // Right arrow
+                if self.previewState.gallery.count > 1 {
+                    self.previewState.send(.nextItem)
+                    return nil
+                }
+            default:
+                break
+            }
+
+            if self.currentItem?.modality == .image, let chars = event.charactersIgnoringModifiers {
+                switch chars {
+                case "+", "=":
+                    self.previewState.send(.zoomIn)
+                    return nil
+                case "-", "_":
+                    self.previewState.send(.zoomOut)
+                    return nil
+                case "0":
+                    self.previewState.send(.resetZoom)
+                    return nil
+                default:
+                    break
+                }
+            }
+            return event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyEventMonitor {
+            NSEvent.removeMonitor(keyEventMonitor)
+            self.keyEventMonitor = nil
+        }
+    }
+}
+
+struct OrbitMacInWindowMediaLightboxOverlayView: View {
+    @Bindable var controller: OrbitMacInWindowMediaLightboxController
+    @Bindable var preferences: OrbitMacWindowPreferences
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let palette = preferences.resolvedPalette(for: colorScheme)
+        ZStack {
+            if controller.isPresented {
+                OrbitMacMediaPreviewSheetView(
+                    state: controller.previewState,
+                    initialPlayer: controller.currentInitialPlayer,
+                    preferences: preferences,
+                    presentationStyle: .inWindowLightbox,
+                    onActiveItemChanged: { controller.handleActiveItemChanged($0) },
+                    onPlayerReplaced: { controller.handlePlayerReplaced($0) },
+                    onCiteTimestamp: { path, seconds in
+                        if let store = (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore {
+                            store.citeMediaTimestampInComposer(path: path, timestampSeconds: seconds)
+                        }
+                    },
+                    onCitePdfPage: { path, pageNumber in
+                        if let store = (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore {
+                            store.citePdfPageInComposer(path: path, pageNumber: pageNumber)
+                        }
+                    },
+                    onOpenInSidePanel: { targetItem in
+                        if let store = (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore {
+                            let path = targetItem.sourcePathOrUrl
+                            let title = targetItem.displayTitle.isEmpty ? OrbitPathLogic.basename(path) : targetItem.displayTitle
+                            store.openInspectorTab(.fileViewer, title: title, targetId: path)
+                        }
+                        controller.dismiss()
+                    },
+                    onSaveAs: { controller.promptSaveAs() },
+                    onOpenExternal: { controller.openCurrentExternally() },
+                    onClose: { controller.dismiss() }
+                )
+                .id(controller.presentationNonce)
+                .transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1.0 : 0.97)))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(OrbitMotion.resolve(OrbitMotion.overlay, reduceMotion: reduceMotion), value: controller.isPresented)
+        .environment(\.orbitPalette, palette)
+    }
+}
+
 // MARK: - Bounded Filmstrip Thumbnail Cache
 
 @MainActor
@@ -512,10 +791,16 @@ private final class OrbitMediaThumbnailCache {
 
 // MARK: - Native Image / PDFKit / AVKit Content Views
 
+private enum OrbitMacMediaPresentationStyle {
+    case window
+    case inWindowLightbox
+}
+
 private struct OrbitMacMediaPreviewSheetView: View {
     @Bindable var state: OrbitMacMediaPreviewControllerState
     let initialPlayer: AVPlayer?
     @Bindable var preferences: OrbitMacWindowPreferences
+    var presentationStyle: OrbitMacMediaPresentationStyle = .window
     let onActiveItemChanged: (OrbitMacMediaPreviewItem) -> Void
     let onPlayerReplaced: (AVPlayer?) -> Void
     let onCiteTimestamp: (String, Double) -> Void
@@ -601,28 +886,34 @@ private struct OrbitMacMediaPreviewSheetView: View {
         let palette = preferences.resolvedPalette(for: colorScheme)
         let item = activeItem
 
-        VStack(spacing: 0) {
-            toolbarHeader(item: item, palette: palette)
+        Group {
+            if presentationStyle == .inWindowLightbox {
+                inWindowLightboxBody(item: item, palette: palette)
+            } else {
+                VStack(spacing: 0) {
+                    toolbarHeader(item: item, palette: palette)
 
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(height: 0.5)
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(height: 0.5)
 
-            ZStack {
-                palette.canvas.ignoresSafeArea()
-                mediaBody(item: item, palette: palette)
+                    ZStack {
+                        palette.canvas.ignoresSafeArea()
+                        mediaBody(item: item, palette: palette)
 
-                if state.gallery.count > 1 && item.modality == .image {
-                    galleryEdgeArrows(palette: palette)
+                        if state.gallery.count > 1 && item.modality == .image {
+                            galleryEdgeArrows(palette: palette)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if state.gallery.count > 1 {
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.5)
+                        galleryFilmstrip(palette: palette)
+                    }
                 }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if state.gallery.count > 1 {
-                Rectangle()
-                    .fill(palette.hairline)
-                    .frame(height: 0.5)
-                galleryFilmstrip(palette: palette)
             }
         }
         .environment(\.orbitPalette, palette)
@@ -653,10 +944,303 @@ private struct OrbitMacMediaPreviewSheetView: View {
         }
     }
 
+    // MARK: - In-Window Full-Stage Native Lightbox Layout (Linear / Apple Photos Craft)
+
+    @ViewBuilder
+    private func inWindowLightboxBody(item: OrbitMacMediaPreviewItem, palette: OrbitPalette) -> some View {
+        ZStack {
+            // Frosted dimmed backdrop — single click anywhere outside image / card dismisses smoothly.
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .overlay(Color.black.opacity(palette.isDark ? 0.68 : 0.56))
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onClose()
+                }
+
+            if item.modality == .image {
+                inWindowImageLightboxStage(item: item, palette: palette)
+            } else {
+                // Non-image media (PDF, Video, Audio): crisp framed in-window card over dimmed backdrop.
+                VStack(spacing: 0) {
+                    toolbarHeader(item: item, palette: palette, showCloseButton: true)
+
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(height: 0.5)
+
+                    ZStack {
+                        palette.canvas
+                        mediaBody(item: item, palette: palette)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if state.gallery.count > 1 {
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.5)
+                        galleryFilmstrip(palette: palette)
+                    }
+                }
+                .frame(maxWidth: 1080, maxHeight: 820)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+                )
+                .shadow(color: Color.black.opacity(0.45), radius: 32, y: 12)
+                .padding(36)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func inWindowImageLightboxStage(item: OrbitMacMediaPreviewItem, palette: OrbitPalette) -> some View {
+        let displayImage = loadedImage ?? progressivePreviewImage
+        let topClearance: CGFloat = 56
+        let bottomClearance: CGFloat = state.gallery.count > 1 ? 148 : 84
+
+        ZStack {
+            // Centered interactive image canvas; backdrop taps around image dismiss cleanly.
+            if let displayImage {
+                GeometryReader { proxy in
+                    let avail = CGSize(
+                        width: max(160, proxy.size.width - 72),
+                        height: max(140, proxy.size.height - topClearance - bottomClearance)
+                    )
+                    let fitSize = Self.fittedSize(imageSize: displayImage.size, in: avail, padding: 0)
+
+                    ZStack {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                onClose()
+                            }
+
+                        Image(nsImage: displayImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: fitSize.width, height: fitSize.height)
+                            .clipShape(RoundedRectangle(cornerRadius: effectiveZoom > 1.02 ? 2 : 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: effectiveZoom > 1.02 ? 2 : 10, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                            )
+                            .shadow(color: Color.black.opacity(0.55), radius: 28, y: 12)
+                            .scaleEffect(effectiveZoom)
+                            .offset(effectivePan)
+                            .offset(y: (topClearance - bottomClearance) * 0.35)
+                            .contentShape(Rectangle())
+                            .gesture(imageMagnificationGesture)
+                            .simultaneousGesture(imagePanGesture(viewportSize: proxy.size, fitSize: fitSize))
+                            .onTapGesture(count: 2) {
+                                toggleDoubleClickZoom()
+                            }
+                            .onTapGesture {
+                                // Swallow single tap directly on image so only backdrop taps dismiss.
+                            }
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .clipped()
+                }
+            } else if isLoading {
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.regular)
+                    Text(OrbitL10n.tr("Loading image…"))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.75))
+                }
+            } else {
+                errorPlaceholder(palette: palette)
+                    .padding(20)
+                    .orbitLiquidGlassSurface(cornerRadius: 16)
+            }
+
+            // Multi-image left/right floating Liquid Glass arrows
+            if state.gallery.count > 1 {
+                galleryEdgeArrows(palette: palette)
+            }
+
+            // Top floating HUD: Centered filename pill (clears macOS traffic lights) + Close circle (top-right)
+            VStack(spacing: 0) {
+                ZStack {
+                    HStack(spacing: 8) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.fgMuted)
+
+                        Text(item.displayTitle)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        if state.gallery.count > 1 {
+                            Text("\(state.currentIndex + 1) / \(state.gallery.count)")
+                                .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
+                                .foregroundStyle(palette.fgMuted)
+                        }
+
+                        if isUpgradingFullRes {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text(OrbitL10n.tr("HD…"))
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(palette.fgMuted)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 13)
+                    .frame(height: 32)
+                    .frame(maxWidth: 440)
+                    .orbitLiquidGlassCapsule(interactive: false)
+
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button(action: onClose) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                                .frame(width: 32, height: 32)
+                                .orbitLiquidGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                        .orbitPointingHandCursor()
+                        .orbitKbdTooltip(OrbitL10n.tr("Close"), shortcut: "Esc")
+                        .accessibilityLabel(OrbitL10n.tr("Close preview"))
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
+
+                Spacer(minLength: 0)
+
+                // Bottom floating Liquid Glass Action Dock + Optional Filmstrip
+                VStack(spacing: 10) {
+                    inWindowImageActionDock(item: item, palette: palette)
+
+                    if state.gallery.count > 1 {
+                        galleryFilmstrip(palette: palette, isFloatingLightbox: true)
+                    }
+                }
+                .padding(.bottom, 18)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func inWindowImageActionDock(item: OrbitMacMediaPreviewItem, palette: OrbitPalette) -> some View {
+        let canCopy = (loadedImage ?? progressivePreviewImage) != nil
+        let canOpenExt = item.inMemoryImageData == nil
+
+        OrbitLiquidGlassGroup(spacing: 8) {
+            HStack(spacing: 4) {
+                OrbitMacGhostActionButton(horizontalPadding: 5, minSize: CGSize(width: 26, height: 26)) {
+                    adjustZoom(by: -0.25)
+                } label: { isHovered in
+                    Image(systemName: "minus.magnifyingglass")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgSecondary)
+                }
+                .orbitKbdTooltip(OrbitL10n.tr("Zoom Out"), shortcut: "-")
+
+                OrbitMacGhostActionButton(horizontalPadding: 6, minSize: CGSize(width: 44, height: 26)) {
+                    resetImageTransform(animated: true)
+                } label: { isHovered in
+                    Text("\(Int((effectiveZoom * 100).rounded()))%")
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced).monospacedDigit())
+                        .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgSecondary)
+                }
+                .orbitKbdTooltip(OrbitL10n.tr("Fit to Window"), shortcut: "0")
+
+                OrbitMacGhostActionButton(horizontalPadding: 5, minSize: CGSize(width: 26, height: 26)) {
+                    adjustZoom(by: 0.25)
+                } label: { isHovered in
+                    Image(systemName: "plus.magnifyingglass")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgSecondary)
+                }
+                .orbitKbdTooltip(OrbitL10n.tr("Zoom In"), shortcut: "+")
+
+                OrbitMacHairline(axis: .vertical)
+                    .frame(height: 14)
+                    .padding(.horizontal, 4)
+
+                if canCopy {
+                    OrbitMacGhostActionButton(horizontalPadding: 8, minSize: CGSize(width: 26, height: 26)) {
+                        copyActiveImageToPasteboard()
+                    } label: { isHovered in
+                        HStack(spacing: 5) {
+                            OrbitLucideIcon(copiedImage ? .check : .copy, size: 12.5)
+                            Text(copiedImage ? OrbitL10n.tr("Copied") : OrbitL10n.tr("Copy"))
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(copiedImage ? palette.added : (isHovered ? palette.fgPrimary : palette.fgSecondary))
+                    }
+                    .orbitKbdTooltip(OrbitL10n.tr("Copy Image"), shortcut: "⌘C")
+                }
+
+                OrbitMacGhostActionButton(horizontalPadding: 8, minSize: CGSize(width: 26, height: 26)) {
+                    onSaveAs()
+                } label: { isHovered in
+                    HStack(spacing: 5) {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Text(OrbitL10n.tr("Save…"))
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgSecondary)
+                }
+                .orbitKbdTooltip(OrbitL10n.tr("Save Image…"), shortcut: "⌘S")
+
+                if canOpenInSidePanel {
+                    OrbitMacGhostActionButton(horizontalPadding: 6, minSize: CGSize(width: 26, height: 26)) {
+                        onOpenInSidePanel(item)
+                    } label: { isHovered in
+                        Image(systemName: "sidebar.right")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgSecondary)
+                    }
+                    .help(OrbitL10n.tr("Open in Side Panel"))
+                }
+
+                if canOpenExt {
+                    OrbitMacGhostActionButton(horizontalPadding: 6, minSize: CGSize(width: 26, height: 26)) {
+                        onOpenExternal()
+                    } label: { isHovered in
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgSecondary)
+                    }
+                    .help(OrbitL10n.tr("Open Externally"))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .orbitLiquidGlassCapsule(interactive: true)
+        }
+    }
+
+    private func copyActiveImageToPasteboard() {
+        guard let copySource = loadedImage ?? progressivePreviewImage else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([copySource])
+        copiedImage = true
+        scheduleFeedbackReset { copiedImage = false }
+    }
+
     // MARK: - Header Toolbar
 
     @ViewBuilder
-    private func toolbarHeader(item: OrbitMacMediaPreviewItem, palette: OrbitPalette) -> some View {
+    private func toolbarHeader(
+        item: OrbitMacMediaPreviewItem,
+        palette: OrbitPalette,
+        showCloseButton: Bool = false
+    ) -> some View {
         HStack(spacing: 8) {
             Image(systemName: item.modality.symbolName)
                 .font(.system(size: 12, weight: .semibold))
@@ -738,6 +1322,17 @@ private struct OrbitMacMediaPreviewSheetView: View {
             }
             .buttonStyle(.borderless)
             .help(OrbitL10n.tr("Open Externally"))
+
+            if showCloseButton {
+                OrbitMacGhostActionButton(horizontalPadding: 4, minSize: CGSize(width: 24, height: 24)) {
+                    onClose()
+                } label: { isHovered in
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
+                }
+                .orbitKbdTooltip(OrbitL10n.tr("Close"), shortcut: "Esc")
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -1012,11 +1607,12 @@ private struct OrbitMacMediaPreviewSheetView: View {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(palette.fgPrimary)
-                        .frame(width: 34, height: 34)
-                        .orbitLiquidGlassSurface(cornerRadius: 17, interactive: true)
+                        .frame(width: 36, height: 36)
+                        .orbitLiquidGlassCapsule(interactive: true)
                 }
-                .buttonStyle(.plain)
-                .padding(.leading, 14)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
+                .padding(.leading, 18)
             }
             Spacer()
             if state.currentIndex < state.gallery.count - 1 {
@@ -1024,17 +1620,18 @@ private struct OrbitMacMediaPreviewSheetView: View {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(palette.fgPrimary)
-                        .frame(width: 34, height: 34)
-                        .orbitLiquidGlassSurface(cornerRadius: 17, interactive: true)
+                        .frame(width: 36, height: 36)
+                        .orbitLiquidGlassCapsule(interactive: true)
                 }
-                .buttonStyle(.plain)
-                .padding(.trailing, 14)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
+                .padding(.trailing, 18)
             }
         }
     }
 
     @ViewBuilder
-    private func galleryFilmstrip(palette: OrbitPalette) -> some View {
+    private func galleryFilmstrip(palette: OrbitPalette, isFloatingLightbox: Bool = false) -> some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -1046,26 +1643,34 @@ private struct OrbitMacMediaPreviewSheetView: View {
                             }
                         } label: {
                             OrbitGalleryFilmstripThumb(item: thumbItem, palette: palette)
-                                .frame(width: 52, height: 52)
+                                .frame(width: isFloatingLightbox ? 46 : 52, height: isFloatingLightbox ? 46 : 52)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .strokeBorder(
-                                            isSelected ? palette.fgPrimary : palette.hairline,
+                                            isSelected ? Color.white.opacity(0.92) : palette.hairline,
                                             lineWidth: isSelected ? 2 : 0.5
                                         )
                                 )
-                                .opacity(isSelected ? 1.0 : 0.65)
+                                .opacity(isSelected ? 1.0 : 0.62)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                        .orbitPointingHandCursor()
                         .id(idx)
                         .help(thumbItem.displayTitle)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.horizontal, isFloatingLightbox ? 10 : 14)
+                .padding(.vertical, isFloatingLightbox ? 7 : 8)
             }
-            .background(palette.drawer)
+            .frame(maxWidth: isFloatingLightbox ? 520 : .infinity)
+            .background {
+                if isFloatingLightbox {
+                    Color.clear.orbitLiquidGlassSurface(cornerRadius: 13)
+                } else {
+                    palette.drawer
+                }
+            }
             .onChange(of: state.currentIndex) { _, nextIdx in
                 withAnimation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion)) {
                     proxy.scrollTo(nextIdx, anchor: .center)
@@ -1201,6 +1806,10 @@ private struct OrbitMacMediaPreviewSheetView: View {
             } else {
                 player.play()
             }
+        case .copyImage:
+            copyActiveImageToPasteboard()
+        case .saveAs:
+            onSaveAs()
         }
     }
 
@@ -1335,6 +1944,25 @@ private struct OrbitMacMediaPreviewSheetView: View {
         let modality = item.modality
 
         if modality == .image {
+            if let inlineBytes = item.inMemoryImageData, !inlineBytes.isEmpty {
+                let decodedCG: CGImage? = try? await Self.runCancellableDetached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    return Self.eagerlyDecodeCGImage(from: inlineBytes)
+                }
+                guard !Task.isCancelled else { return }
+                if let decodedCG {
+                    loadedImage = NSImage(
+                        cgImage: decodedCG,
+                        size: NSSize(width: decodedCG.width, height: decodedCG.height)
+                    )
+                } else if let directImg = NSImage(data: inlineBytes) {
+                    loadedImage = directImg
+                } else {
+                    loadError = OrbitL10n.tr("Invalid image data")
+                }
+                return
+            }
+
             let fastPreviewURL = item.previewURL ?? OrbitMacMediaURLHelper.imagePreviewURL(from: resolvedURL, maxEdge: 1280, quality: 82)
             if let fastPreviewURL, fastPreviewURL != resolvedURL {
                 // Progressive load: show fast preview quickly while full-resolution decodes concurrently.

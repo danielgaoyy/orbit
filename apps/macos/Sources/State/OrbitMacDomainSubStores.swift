@@ -642,6 +642,7 @@ public final class OrbitMacSidebarExtraPrefs {
     public var expandedWorkspaceIds: Set<String> = []
     public var dismissedGoalIds: Set<String> = []
     public var paLastVisitMs: UInt64 = 0
+    public var paLastVisitMsByHost: [String: UInt64] = [:]
     public var primaryRouterHostId: String?
     public var activeWorkspaceDirectoryCount: Int = 0
 }

@@ -132,7 +132,9 @@ public enum OrbitStageRichTextBuilder {
             self.mutedTextColor = isDark ? .orbitHex("#83889C") : .orbitHex("#6E7487")
             self.codeBgColor = isDark ? .orbitHex("#0B0C10") : .orbitHex("#F5F6F8")
             self.inlineCodeBgColor = isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.06)
-            self.linkColor = isDark ? .orbitHex("#6FA8FF") : .orbitHex("#2563EB")
+            self.linkColor = isDark
+                ? .orbitHex(OrbitPalette.darkLinkHex)
+                : .orbitHex(OrbitPalette.lightLinkHex)
             self.readingFont = .systemFont(ofSize: readingSize, weight: .regular)
             let mono = NSFont.monospacedSystemFont(ofSize: codeSize, weight: .regular)
             self.codeFont = mono
@@ -537,6 +539,10 @@ public enum OrbitStageRichTextBuilder {
             }
             if let link = span.linkUrl, let url = URL(string: link) {
                 attrs[.link] = url
+                if !span.inlineCode {
+                    attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    attrs[.underlineColor] = style.linkColor.withAlphaComponent(style.isDark ? 0.34 : 0.30)
+                }
             }
             out.append(NSAttributedString(string: text, attributes: attrs))
         }

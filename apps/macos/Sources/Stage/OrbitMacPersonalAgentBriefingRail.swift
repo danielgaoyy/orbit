@@ -592,7 +592,7 @@ public struct OrbitPersonalAgentSetupCard: View {
                             if target.hermesHasExistingMemory {
                                 capabilityChip(
                                     OrbitL10n.tr("Memory Ready"),
-                                    icon: "brain",
+                                    lucide: .brain,
                                     palette: palette
                                 )
                             }
@@ -726,13 +726,18 @@ public struct OrbitPersonalAgentSetupCard: View {
     @ViewBuilder
     private func capabilityChip(
         _ label: String,
-        icon: String,
+        icon: String? = nil,
+        lucide: OrbitLucideGlyph? = nil,
         accent: Color? = nil,
         palette: OrbitPalette
     ) -> some View {
         HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 9.5, weight: .medium))
+            if let lucide {
+                OrbitLucideIcon(lucide, size: 10.5)
+            } else if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 9.5, weight: .medium))
+            }
             Text(label)
                 .font(.system(size: 10.5, weight: .medium))
                 .lineLimit(1)
@@ -939,9 +944,26 @@ public struct OrbitPersonalAgentAwayBanner: View {
         self.onDismiss = onDismiss
     }
 
+    private var resolvedTargetHostId: String {
+        store.resolvedPersonalAgentRef?.hostId
+            ?? store.sidebarPrefs.primaryRouterHostId
+            ?? store.fleet.selectedHostId
+            ?? store.fleet.hosts.first?.hostId
+            ?? "fleet"
+    }
+
+    private var effectiveLastVisitMs: UInt64 {
+        let targetHost = resolvedTargetHostId
+        if let perHost = store.sidebarPrefs.paLastVisitMsByHost[targetHost], perHost > 0 {
+            return perHost
+        }
+        return store.sidebarPrefs.paLastVisitMs
+    }
+
     private var summaryMetrics: (completed: Int, needsYou: Int, autoHandled: Int, shouldShow: Bool) {
         let briefing = store.personalAgentBriefing
-        let lastVisitMs = Int64(store.sidebarPrefs.paLastVisitMs)
+        let lastVisitU64 = effectiveLastVisitMs
+        let lastVisitMs = Int64(lastVisitU64)
         let sinceSummary = OrbitPersonalAgentBriefingModel.computeSinceLastVisitSummary(
             coreCompleted: Int(briefing?.sinceLastVisit.completed ?? 0),
             coreAutoHandled: Int(briefing?.sinceLastVisit.autoHandled ?? 0),
@@ -960,7 +982,7 @@ public struct OrbitPersonalAgentAwayBanner: View {
         }
         let completed = max(sinceSummary.completed, recentCompletedFromLive)
         let hasRecentActivity = completed > 0 || sinceSummary.autoHandled > 0 || needsYou > 0
-        let isDismissed = dismissedForVisitMs == store.sidebarPrefs.paLastVisitMs
+        let isDismissed = dismissedForVisitMs == lastVisitU64
         return (completed, needsYou, sinceSummary.autoHandled, hasRecentActivity && !isDismissed)
     }
 
@@ -969,11 +991,7 @@ public struct OrbitPersonalAgentAwayBanner: View {
         let metrics = summaryMetrics
 
         if metrics.shouldShow {
-            let targetHostId = store.resolvedPersonalAgentRef?.hostId
-                ?? store.sidebarPrefs.primaryRouterHostId
-                ?? store.fleet.selectedHostId
-                ?? store.fleet.hosts.first?.hostId
-                ?? "fleet"
+            let targetHostId = resolvedTargetHostId
 
             HStack(alignment: .center, spacing: 10) {
                 Image(systemName: "clock.badge.checkmark")
@@ -995,7 +1013,7 @@ public struct OrbitPersonalAgentAwayBanner: View {
                 ) {
                     OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
                         store.recordPersonalAgentVisit(hostId: targetHostId)
-                        dismissedForVisitMs = store.sidebarPrefs.paLastVisitMs
+                        dismissedForVisitMs = effectiveLastVisitMs
                         onDismiss?()
                     }
                 }
@@ -1150,6 +1168,20 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
         let lowRiskBatchByHost = computeLowRiskBatchByHost(decisions: decisions)
         let lowRiskBatchTotal = lowRiskBatchByHost.values.reduce(0) { $0 + $1.count }
 
+        // Collision-free animal avatar assignment across all briefing decisions & workers
+        // (exact parity with Tauri `personal-agent-briefing-rail.tsx` `characterByAgentKey`).
+        let avatarsByAgentId: [String: OrbitSubagentAvatarAsset] = {
+            var seeds: [String] = []
+            seeds.reserveCapacity(decisions.count + workerMetaByKey.count)
+            for decision in decisions {
+                seeds.append(decision.agentId)
+            }
+            for worker in workerMetaByKey.values {
+                seeds.append(worker.agentId)
+            }
+            return OrbitSubagentAvatarRoster.assign(seeds: seeds)
+        }()
+
         let waitingItems = briefing?.waiting ?? []
         let activeMonitors: [(hostId: String, monitor: FfiMonitorWatchRecord)] = {
             var list: [(String, FfiMonitorWatchRecord)] = []
@@ -1280,6 +1312,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                 ForEach(decisions, id: \.key) { decision in
                                     OrbitBriefingDecisionCard(
                                         decision: decision,
+                                        avatarAsset: avatarsByAgentId[decision.agentId],
                                         palette: palette,
                                         onApprove: { token in
                                             guard let reqId = decision.requestId, !reqId.isEmpty else { return }
@@ -1327,6 +1360,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                     let card = liveIndex.cardsByKey[item.key]
                                     OrbitBriefingWorkerRow(
                                         item: item,
+                                        avatarAsset: avatarsByAgentId[item.worker.agentId],
                                         provider: card?.provider ?? meta?.provider ?? .claudeCode,
                                         model: card?.model,
                                         stepPreview: meta?.stepPreview ?? card?.statusLabel ?? "",
@@ -1425,6 +1459,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                     let isTopLevel = card?.parentAgentId == nil
                                     OrbitBriefingWorkerRow(
                                         item: item,
+                                        avatarAsset: avatarsByAgentId[item.worker.agentId],
                                         provider: card?.provider ?? meta?.provider ?? .claudeCode,
                                         model: card?.model,
                                         stepPreview: meta?.stepPreview ?? "",
@@ -1767,24 +1802,24 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
         accent: Color?,
         palette: OrbitPalette,
         @ViewBuilder headerTrailing: () -> Trailing = { EmptyView() },
-        @ViewBuilder content: () -> Content
+        @ViewBuilder content: @escaping () -> Content
     ) -> some View {
         let isCollapsed = collapsedSections.contains(id)
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 5) {
                 Button {
-                    OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
-                        if isCollapsed {
-                            collapsedSections.remove(id)
-                        } else {
-                            collapsedSections.insert(id)
-                        }
+                    if isCollapsed {
+                        collapsedSections.remove(id)
+                    } else {
+                        collapsedSections.insert(id)
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        Image(systemName: "chevron.right")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(palette.fgFaint)
+                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                            .animation(OrbitMotion.resolve(OrbitMacDisclosureMotion.curve, reduceMotion: reduceMotion), value: isCollapsed)
                             .frame(width: 10)
                         Text(title.uppercased())
                             .font(.system(size: 10.5, weight: .semibold))
@@ -1804,8 +1839,9 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
             }
             .padding(.horizontal, 2)
 
-            if !isCollapsed {
+            OrbitMacCollapsibleRegion(isExpanded: !isCollapsed) {
                 content()
+                    .padding(.top, 6)
             }
         }
     }
@@ -1991,6 +2027,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
 
 private struct OrbitBriefingDecisionCard: View {
     let decision: FfiBriefingDecision
+    let avatarAsset: OrbitSubagentAvatarAsset?
     let palette: OrbitPalette
     let onApprove: (String) -> Void
     let onDeny: (String) -> Void
@@ -2021,10 +2058,14 @@ private struct OrbitBriefingDecisionCard: View {
 
         VStack(alignment: .leading, spacing: 6) {
             // Top Header
-            HStack(alignment: .center, spacing: 5) {
-                Circle()
-                    .fill(isHighRisk || decision.kind == .error ? palette.danger : palette.warning)
-                    .frame(width: 6, height: 6)
+            HStack(alignment: .center, spacing: 7) {
+                OrbitSubagentAvatarView(
+                    seed: decision.agentId,
+                    size: 20,
+                    assetOverride: avatarAsset,
+                    status: decision.kind == .error ? .failed : .awaitingPermission,
+                    showStatusBadge: decision.kind == .error
+                )
                 Text(decision.agentTitle.isEmpty ? decision.agentId : decision.agentTitle)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(palette.fgPrimary)
@@ -2192,6 +2233,7 @@ private struct OrbitBriefingDecisionCard: View {
 
 private struct OrbitBriefingWorkerRow: View {
     let item: OrbitPartitionedBriefingWorker
+    let avatarAsset: OrbitSubagentAvatarAsset?
     let provider: FfiProviderKind
     let model: String?
     let stepPreview: String
@@ -2203,21 +2245,31 @@ private struct OrbitBriefingWorkerRow: View {
 
     @State private var isHovered: Bool = false
 
+    private var avatarStatus: OrbitSubagentAvatarStatus {
+        switch item.status {
+        case .running: return .running
+        case .awaitingPermission: return .awaitingPermission
+        case .completed: return .completed
+        case .failed: return .failed
+        case .canceled: return .canceled
+        case .idle: return .idle
+        }
+    }
+
     var body: some View {
-        let isRunning = item.status == .running
         let indent = CGFloat(min(item.indentLevel, 2)) * 12
+        let avatarSize: CGFloat = item.indentLevel > 0 ? 20 : 24
+        let status = avatarStatus
 
         VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .center, spacing: 7) {
-                if isRunning {
-                    OrbitBriefingPulseDot(color: palette.direct, reduceMotion: reduceMotion)
-                } else {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 6, height: 6)
-                }
-
-                OrbitProviderIcon(provider: provider, size: 13)
+            HStack(alignment: .center, spacing: 8) {
+                OrbitSubagentAvatarView(
+                    seed: item.worker.agentId,
+                    size: avatarSize,
+                    assetOverride: avatarAsset,
+                    status: status,
+                    showStatusBadge: !status.isActive
+                )
 
                 VStack(alignment: .leading, spacing: 1.5) {
                     Text(item.worker.title.isEmpty ? item.worker.agentId : item.worker.title)
@@ -2225,21 +2277,24 @@ private struct OrbitBriefingWorkerRow: View {
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
 
-                    if let lineage = item.lineage, !lineage.isEmpty {
-                        Text(lineage)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(palette.fgMuted)
-                            .lineLimit(1)
-                    } else if !stepPreview.isEmpty {
-                        Text(stepPreview)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(palette.fgMuted)
-                            .lineLimit(1)
-                    } else if let model, !model.isEmpty {
-                        Text(model)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(palette.fgFaint)
-                            .lineLimit(1)
+                    HStack(spacing: 4) {
+                        OrbitProviderIcon(provider: provider, size: 11)
+                        if let lineage = item.lineage, !lineage.isEmpty {
+                            Text(lineage)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                        } else if !stepPreview.isEmpty {
+                            Text(stepPreview)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                        } else if let model, !model.isEmpty {
+                            Text(model)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(palette.fgFaint)
+                                .lineLimit(1)
+                        }
                     }
                 }
 
@@ -2284,16 +2339,6 @@ private struct OrbitBriefingWorkerRow: View {
         .onHover { isHovered = $0 }
         .onTapGesture(perform: onOpen)
         .help(item.lineage ?? item.worker.title)
-    }
-
-    private var statusColor: Color {
-        switch item.status {
-        case .running: return palette.direct
-        case .awaitingPermission: return palette.warning
-        case .failed: return palette.danger
-        case .completed: return palette.fgMuted
-        case .canceled, .idle: return palette.fgFaint
-        }
     }
 }
 
@@ -2362,7 +2407,7 @@ private struct OrbitBriefingActivityRow: View {
             nowMs: nowMs
         )
 
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 0) {
             Button(action: onToggleExpand) {
                 HStack(alignment: .center, spacing: 6) {
                     Text(entry.decision.capitalized)
@@ -2390,7 +2435,7 @@ private struct OrbitBriefingActivityRow: View {
             }
             .buttonStyle(.plain)
 
-            if isExpanded {
+            OrbitMacCollapsibleRegion(isExpanded: isExpanded) {
                 VStack(alignment: .leading, spacing: 4) {
                     if !entry.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(entry.reason)
@@ -2412,7 +2457,7 @@ private struct OrbitBriefingActivityRow: View {
                         }
                     }
                 }
-                .padding(.top, 2)
+                .padding(.top, 6)
             }
         }
         .padding(.horizontal, 8)

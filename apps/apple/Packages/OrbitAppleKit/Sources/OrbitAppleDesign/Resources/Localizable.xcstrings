@@ -103385,6 +103385,292 @@
           }
         }
       }
+    },
+    "Immediately redirects the running turn (%@ queues instead; synced across devices).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Immediately redirects the running turn (%@ queues instead; synced across devices)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即引导当前运行中的轮次（按 %@ 改为排队发送；已多端同步）。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行中のターンへ即座に指示します（%@ でキュー送信・端末間で同期）。"
+          }
+        }
+      }
+    },
+    "Waits for the current turn to finish before sending (%@ steers immediately; synced across devices).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waits for the current turn to finish before sending (%@ steers immediately; synced across devices)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待当前轮次完成后按顺序发送（按 %@ 立即引导；已多端同步）。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のターン完了後に送信します（%@ で即座に割り込み指示・端末間で同期）。"
+          }
+        }
+      }
+    },
+    "Queued follow-up for main conversation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queued follow-up for main conversation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已加入主对话排队发送"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メイン会話のキューに追加しました"
+          }
+        }
+      }
+    },
+    "Composer Send Shortcuts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Composer Send Shortcuts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送快捷键"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信ショートカット"
+          }
+        }
+      }
+    },
+    "Send or Steer Running Agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send or Steer Running Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送消息或引导运行中的代理"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロンプトを送信または実行中へ指示"
+          }
+        }
+      }
+    },
+    "Send or Queue Prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send or Queue Prompt"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送或排队消息"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロンプトを送信またはキューに追加"
+          }
+        }
+      }
+    },
+    "Insert New Line": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Insert New Line"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "换行"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改行を挿入"
+          }
+        }
+      }
+    },
+    "Queue Follow-Up While Running": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queue Follow-Up While Running"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行时排队发送消息"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行中にフォローアップをキューに追加"
+          }
+        }
+      }
+    },
+    "Steer Running Agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steer Running Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引导运行中的代理"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行中のエージェントへ指示"
+          }
+        }
+      }
+    },
+    "Active Only (Default)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active Only (Default)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅展开当前（默认）"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行中のみ（デフォルト）"
+          }
+        }
+      }
+    },
+    "Keeps all step groups collapsed unless an unrecovered error occurs (synced across devices).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keeps all step groups collapsed unless an unrecovered error occurs (synced across devices)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有步骤组默认折叠，仅在出现未恢复错误时自动展开（已多端同步）。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未回復のエラーがある場合を除き、すべてのステップグループを折りたたみます（端末間で同期）。"
+          }
+        }
+      }
+    },
+    "Automatically expands the active step group while working and collapses once settled or replying (synced across devices).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically expands the active step group while working and collapses once settled or replying (synced across devices)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行中持续展开最新步骤组外层，完成或开始输出正文后自动收起（已多端同步）。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行中は最新のステップグループを展開し、完了または応答開始時に自動で折りたたみます（端末間で同期）。"
+          }
+        }
+      }
+    },
+    "Keeps outer step groups expanded for all turns; earlier steps (>12) and step details remain collapsed by default (synced across devices).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keeps outer step groups expanded for all turns; earlier steps (>12) and step details remain collapsed by default (synced across devices)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有回合默认展开外层步骤组；更早历史步骤（>12）与单步详情默认保持折叠（已多端同步）。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべてのターンで外枠のステップグループを展開します（12件超の過去ステップと詳細は折りたたみ・端末間で同期）。"
+          }
+        }
+      }
     }
   }
 }

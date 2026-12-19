@@ -297,4 +297,155 @@ final class OrbitAppleDesignTests: XCTestCase {
         XCTAssertGreaterThan(nsAttr.length, 0)
         #endif
     }
+
+    func testSubagentAvatarLayerGroupsSpritesAndEyesAnchorCoverAll24Animals() {
+        XCTAssertEqual(OrbitSubagentAvatarRoster.all.count, 24)
+        for asset in OrbitSubagentAvatarRoster.all {
+            let groups = Set(asset.layers.map(\.group))
+            XCTAssertTrue(groups.contains(.head), "Expected .head group for \(asset.id)")
+            XCTAssertTrue(groups.contains(.face), "Expected .face group for \(asset.id)")
+            XCTAssertTrue(groups.contains(.eyes), "Expected .eyes group for \(asset.id)")
+
+            let sprites = OrbitAvatarRasterizer.shared.layerSprites(for: asset, size: 24, displayScale: 2.0)
+            XCTAssertEqual(sprites.pixelSize, 48)
+            XCTAssertNotNil(sprites.head, "Expected cached head sprite for \(asset.id)")
+            XCTAssertNotNil(sprites.face, "Expected cached face sprite for \(asset.id)")
+            XCTAssertNotNil(sprites.eyes, "Expected cached eyes sprite for \(asset.id)")
+            if groups.contains(.back) {
+                XCTAssertNotNil(sprites.back, "Expected cached back sprite for \(asset.id)")
+            }
+            XCTAssertGreaterThan(sprites.eyesCenterTopDown.x, 0.2)
+            XCTAssertLessThan(sprites.eyesCenterTopDown.x, 0.8)
+            XCTAssertGreaterThan(sprites.eyesCenterTopDown.y, 0.25)
+            XCTAssertLessThan(sprites.eyesCenterTopDown.y, 0.8)
+
+            // Second lookup hits NSCache and returns the exact cached CGImage instance.
+            let cached = OrbitAvatarRasterizer.shared.layerSprites(for: asset, size: 24, displayScale: 2.0)
+            XCTAssertTrue(sprites.head === cached.head)
+            XCTAssertTrue(sprites.eyes === cached.eyes)
+        }
+    }
+
+    func testSubagentAvatarRosterCollisionFreeOrderIndependentAssignment() {
+        // Known cross-client FNV-1a parity anchors (matching Rust `orbit-client-core` & Tauri Desktop).
+        XCTAssertEqual(OrbitSubagentAvatarRoster.asset(forSeed: "hello").id, "giant-panda")
+        XCTAssertEqual(OrbitSubagentAvatarRoster.asset(forSeed: "   ").id, "emperor-penguin")
+
+        let seeds = (1...24).map { "subagent-worker-\($0)" }
+        let forward = OrbitSubagentAvatarRoster.assign(seeds: seeds)
+        let reversed = OrbitSubagentAvatarRoster.assign(seeds: seeds.reversed())
+
+        XCTAssertEqual(forward.count, 24)
+        XCTAssertEqual(Set(forward.values.map(\.id)).count, 24, "First 24 concurrent siblings must receive 24 unique animals")
+        XCTAssertEqual(forward, reversed, "Avatar assignment must remain invariant across sibling reorder")
+
+        // Priority chain: authoritative slug > sibling assigned > seed hash.
+        let redFox = OrbitSubagentAvatarRoster.asset(forSlug: "red-fox")
+        let husky = OrbitSubagentAvatarRoster.asset(forSlug: "husky")
+        XCTAssertNotNil(redFox)
+        XCTAssertNotNil(husky)
+        XCTAssertEqual(
+            OrbitSubagentAvatarRoster.resolve(slug: "red-fox", assigned: husky, seed: "hello").id,
+            "red-fox"
+        )
+        XCTAssertEqual(
+            OrbitSubagentAvatarRoster.resolve(slug: nil, assigned: husky, seed: "hello").id,
+            "husky"
+        )
+        XCTAssertEqual(
+            OrbitSubagentAvatarRoster.resolve(slug: "nonexistent-animal", assigned: nil, seed: "hello").id,
+            "giant-panda"
+        )
+    }
+
+    func testSubagentAvatarMotionSpecMatchesTauriKeyframesAndGating() {
+        XCTAssertEqual(OrbitSubagentAvatarMotionSpec.workingDuration, 1.16, accuracy: 0.0001)
+        XCTAssertEqual(OrbitSubagentAvatarMotionSpec.awaitingDuration, 1.56, accuracy: 0.0001)
+        XCTAssertEqual(OrbitSubagentAvatarMotionSpec.blinkDuration, 3.40, accuracy: 0.0001)
+
+        // Active vs calm status gating + OS Reduce Motion gating.
+        XCTAssertEqual(OrbitSubagentAvatarMotionSpec.motionMode(for: .running, reduceMotion: false), .working)
+        XCTAssertEqual(OrbitSubagentAvatarMotionSpec.motionMode(for: .awaitingPermission, reduceMotion: false), .awaiting)
+        XCTAssertNil(OrbitSubagentAvatarMotionSpec.motionMode(for: .completed, reduceMotion: false))
+        XCTAssertNil(OrbitSubagentAvatarMotionSpec.motionMode(for: .failed, reduceMotion: false))
+        XCTAssertNil(OrbitSubagentAvatarMotionSpec.motionMode(for: .canceled, reduceMotion: false))
+        XCTAssertNil(OrbitSubagentAvatarMotionSpec.motionMode(for: .idle, reduceMotion: false))
+        XCTAssertNil(OrbitSubagentAvatarMotionSpec.motionMode(for: .running, reduceMotion: true))
+        XCTAssertNil(OrbitSubagentAvatarMotionSpec.motionMode(for: .awaitingPermission, reduceMotion: true))
+
+        // Verify AppKit bottom-up (isTopDown: false) vs UIKit top-down (isTopDown: true) sign conversions.
+        let macHopRight = OrbitSubagentAvatarMotionSpec.transform(
+            tx: 0.8,
+            ty: -3.8,
+            degrees: 5.0,
+            size: 64,
+            isTopDown: false
+        )
+        XCTAssertEqual(macHopRight.m41, 0.8, accuracy: 0.001)
+        XCTAssertEqual(macHopRight.m42, 3.8, accuracy: 0.001, "CSS upward -3.8px must map to +3.8 in AppKit bottom-up CALayer")
+        XCTAssertLessThan(macHopRight.m12, 0, "CSS clockwise +5deg must rotate clockwise (negative Z angle) in AppKit")
+
+        let iosHopRight = OrbitSubagentAvatarMotionSpec.transform(
+            tx: 0.8,
+            ty: -3.8,
+            degrees: 5.0,
+            size: 64,
+            isTopDown: true
+        )
+        XCTAssertEqual(iosHopRight.m41, 0.8, accuracy: 0.001)
+        XCTAssertEqual(iosHopRight.m42, -3.8, accuracy: 0.001)
+        XCTAssertGreaterThan(iosHopRight.m12, 0)
+
+        let rigWorking = OrbitSubagentAvatarMotionSpec.rigAnimation(mode: .working, size: 24, isTopDown: false)
+        XCTAssertEqual(rigWorking.duration, 1.16, accuracy: 0.0001)
+        XCTAssertEqual(rigWorking.keyTimes, [0.0, 0.24, 0.50, 0.76, 1.0])
+        XCTAssertEqual(rigWorking.values?.count, 5)
+        XCTAssertEqual(rigWorking.repeatCount, .infinity)
+
+        let rigAwaiting = OrbitSubagentAvatarMotionSpec.rigAnimation(mode: .awaiting, size: 24, isTopDown: false)
+        XCTAssertEqual(rigAwaiting.duration, 1.56, accuracy: 0.0001)
+        XCTAssertEqual(rigAwaiting.keyTimes, [0.0, 0.42, 0.58, 1.0])
+        XCTAssertEqual(rigAwaiting.values?.count, 4)
+
+        let blink = OrbitSubagentAvatarMotionSpec.blinkAnimation()
+        XCTAssertEqual(blink.duration, 3.40, accuracy: 0.0001)
+        XCTAssertEqual(blink.keyTimes, [0.0, 0.90, 0.925, 0.95, 1.0])
+        XCTAssertEqual(blink.values?.count, 5)
+        XCTAssertEqual(blink.repeatCount, .infinity)
+    }
+
+    func testLucideIconRendererCoversAllStageGlyphsWithCompactArcPathsAndCaching() {
+        XCTAssertGreaterThanOrEqual(OrbitLucideGlyph.allCases.count, 40)
+
+        for glyph in OrbitLucideGlyph.allCases {
+            let path = OrbitLucideIconRenderer.shared.cgPath(for: glyph)
+            let box = path.boundingBoxOfPath
+            XCTAssertFalse(box.isNull || box.isEmpty, "Expected non-empty geometry for Lucide glyph \(glyph.rawValue)")
+            // All Lucide icons live within the 24×24 viewBox (allowing minor stroke overhang tolerance).
+            XCTAssertGreaterThanOrEqual(box.minX, -0.5, "Glyph \(glyph.rawValue) minX out of viewBox")
+            XCTAssertGreaterThanOrEqual(box.minY, -0.5, "Glyph \(glyph.rawValue) minY out of viewBox")
+            XCTAssertLessThanOrEqual(box.maxX, 24.5, "Glyph \(glyph.rawValue) maxX out of viewBox")
+            XCTAssertLessThanOrEqual(box.maxY, 24.5, "Glyph \(glyph.rawValue) maxY out of viewBox")
+
+            let img = OrbitLucideIconRenderer.shared.cgImage(for: glyph, size: 13, displayScale: 2.0)
+            XCTAssertNotNil(img, "Expected Retina template CGImage for Lucide glyph \(glyph.rawValue)")
+            XCTAssertEqual(img?.width, 26)
+            XCTAssertEqual(img?.height, 26)
+
+            // Repeat lookup hits NSCache and returns the exact CGImage instance.
+            let cached = OrbitLucideIconRenderer.shared.cgImage(for: glyph, size: 13, displayScale: 2.0)
+            XCTAssertTrue(img === cached, "Expected NSCache hit for Lucide glyph \(glyph.rawValue)")
+        }
+
+        // Verify symmetric two-lobe Brain geometry (compact SVG arc flags like `A3 3 0 1012 5` parsed symmetrically).
+        let brainBox = OrbitLucideIconRenderer.shared.cgPath(for: .brain).boundingBoxOfPath
+        XCTAssertEqual(brainBox.midX, 12.0, accuracy: 0.2, "Lucide Brain must be horizontally symmetric around x=12")
+        XCTAssertGreaterThan(brainBox.width, 14.0)
+        XCTAssertGreaterThan(brainBox.height, 14.0)
+
+        // Verify elliptical arc (`rx != ry`) in `messageCircleQuestion` compiles cleanly inside 24×24.
+        let questionBox = OrbitLucideIconRenderer.shared.cgPath(for: .messageCircleQuestion).boundingBoxOfPath
+        XCTAssertGreaterThan(questionBox.width, 18.0)
+        XCTAssertGreaterThan(questionBox.height, 18.0)
+    }
 }

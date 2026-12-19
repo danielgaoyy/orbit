@@ -123,7 +123,33 @@ private struct OrbitSubagentCrewEntry: Identifiable, Equatable {
     let isRunning: Bool
     let isAwaitingPermission: Bool
     let isFailed: Bool
+    let isCanceled: Bool
+    let avatarSlug: String?
     let worktreeBranch: String?
+
+    var avatarSeed: String {
+        if let managed = managedAgentId, !managed.isEmpty { return managed }
+        if let providerSub = providerSubagentId, !providerSub.isEmpty { return providerSub }
+        return id
+    }
+
+    var avatarStatus: OrbitSubagentAvatarStatus {
+        if isAwaitingPermission { return .awaitingPermission }
+        if isRunning { return .running }
+        if isFailed { return .failed }
+        if isCanceled { return .canceled }
+        return .completed
+    }
+}
+
+private func orbitPeerAvatarStatus(for card: FfiAgentCard?) -> OrbitSubagentAvatarStatus {
+    guard let card else { return .idle }
+    if card.isAwaitingPermission { return .awaitingPermission }
+    if card.isForegroundRunning || card.isRunning { return .running }
+    let lower = card.statusLabel.lowercased()
+    if lower.contains("err") || lower.contains("fail") { return .failed }
+    if lower.contains("cancel") || lower.contains("stop") { return .canceled }
+    return .idle
 }
 
 struct OrbitMacSubagentWorkbenchView: View {
@@ -243,12 +269,24 @@ struct OrbitMacSubagentWorkbenchView: View {
         guard let parentId, !parentId.isEmpty, let detail = store.fleet.hostDetailsById[hostId] else {
             return []
         }
+        let parentInsights = store.stagePool.existingStore(
+            for: OrbitSessionScopeKey(hostId: hostId, agentId: parentId)
+        )?.insights?.subagents ?? []
+        var slugById: [String: String] = [:]
+        for entry in parentInsights {
+            guard let slug = entry.avatarSlug, !slug.isEmpty else { continue }
+            if let cid = entry.childAgentId, !cid.isEmpty { slugById[cid] = slug }
+            if let pid = entry.providerSubagentId, !pid.isEmpty { slugById[pid] = slug }
+            slugById[entry.id] = slug
+        }
+
         var items: [OrbitSubagentCrewEntry] = []
         let managedSiblings = detail.agents
             .filter { $0.archivedAtRfc3339 == nil && $0.parentAgentId == parentId }
             .sorted { ($0.createdAtRfc3339 ?? "") < ($1.createdAtRfc3339 ?? "") }
         for card in managedSiblings {
             let title = !card.title.isEmpty ? card.title : (card.handle.map { "@\($0)" } ?? card.agentId)
+            let statusLower = card.statusLabel.lowercased()
             items.append(
                 OrbitSubagentCrewEntry(
                     id: "managed::\(card.agentId)",
@@ -261,7 +299,9 @@ struct OrbitMacSubagentWorkbenchView: View {
                     provider: card.provider,
                     isRunning: card.isForegroundRunning || card.isRunning,
                     isAwaitingPermission: card.isAwaitingPermission,
-                    isFailed: card.statusLabel.lowercased().contains("err") || card.statusLabel.lowercased().contains("fail"),
+                    isFailed: statusLower.contains("err") || statusLower.contains("fail"),
+                    isCanceled: statusLower.contains("cancel") || statusLower.contains("stop"),
+                    avatarSlug: slugById[card.agentId],
                     worktreeBranch: card.worktreeBranch
                 )
             )
@@ -282,6 +322,8 @@ struct OrbitMacSubagentWorkbenchView: View {
                         isRunning: desc.status == .running,
                         isAwaitingPermission: false,
                         isFailed: desc.status == .failed,
+                        isCanceled: desc.status == .canceled,
+                        avatarSlug: slugById[desc.subagentId],
                         worktreeBranch: nil
                     )
                 )
@@ -353,10 +395,25 @@ struct OrbitMacSubagentWorkbenchView: View {
             return lower.contains("err") || lower.contains("fail")
         }()
         let hostCard = store.fleet.hosts.first(where: { $0.hostId == hostId })
+        let isCanceled: Bool = {
+            if let desc = selection.providerDescriptor { return desc.status == .canceled }
+            let lower = (selection.managedCard?.statusLabel ?? "").lowercased()
+            return lower.contains("cancel") || lower.contains("stop")
+        }()
+        let currentAvatarStatus: OrbitSubagentAvatarStatus = isAwaiting
+            ? .awaitingPermission
+            : (isRunning ? .running : (isFailed ? .failed : (isCanceled ? .canceled : .completed)))
         let statusDotColor: Color = isAwaiting
             ? palette.warning
             : (isFailed ? palette.danger : (isRunning ? palette.direct : palette.fgFaint))
-        let avatarSeed = selection.providerSubagentId ?? selection.managedAgentId ?? "subagent"
+        let avatarSeed = selection.managedAgentId ?? selection.providerSubagentId ?? "subagent"
+        let crewAvatarsBySeed = OrbitSubagentAvatarRoster.assign(seeds: crew.map(\.avatarSeed))
+        let currentCrewMember = currentCrewIndex.flatMap { crew.indices.contains($0) ? crew[$0] : nil }
+        let currentAvatarAsset = OrbitSubagentAvatarRoster.resolve(
+            slug: currentCrewMember?.avatarSlug,
+            assigned: crewAvatarsBySeed[avatarSeed],
+            seed: avatarSeed
+        )
 
         VStack(spacing: 0) {
             // Standard 32pt Semantic Sub-Header: Parent Back, Status Dot, Lineage Popover, Worktree/Host Pills, < 1/N > Sibling Stepper
@@ -383,8 +440,10 @@ struct OrbitMacSubagentWorkbenchView: View {
 
                 OrbitSubagentAvatarView(
                     seed: avatarSeed,
-                    size: 18,
-                    statusDotColor: isAwaiting ? palette.warning : (isRunning ? palette.direct : (isFailed ? palette.danger : nil))
+                    size: 20,
+                    assetOverride: currentAvatarAsset,
+                    status: currentAvatarStatus,
+                    showStatusBadge: !currentAvatarStatus.isActive
                 )
 
                 Button {
@@ -678,6 +737,7 @@ struct OrbitMacSubagentWorkbenchView: View {
                                 highlightQuery: "",
                                 router: router,
                                 agentId: parentAgentId,
+                                stepDisplayMode: preferences.stepDisplayMode,
                                 hasParentAgent: true
                             )
                         }
@@ -757,6 +817,7 @@ struct OrbitMacSubagentWorkbenchView: View {
             }
 
             if !crew.isEmpty {
+                let crewAvatarsBySeed = OrbitSubagentAvatarRoster.assign(seeds: crew.map(\.avatarSeed))
                 OrbitMacHairline()
                 Text(OrbitL10n.fmt("Sibling Crew (%d)", crew.count))
                     .font(.system(size: 10.5, weight: .semibold))
@@ -766,15 +827,22 @@ struct OrbitMacSubagentWorkbenchView: View {
                         ForEach(crew) { member in
                             let isCurrent = (member.managedAgentId != nil && member.managedAgentId == activeManagedId)
                                 || (member.providerSubagentId != nil && member.providerSubagentId == activeProviderId)
+                            let memberAsset = OrbitSubagentAvatarRoster.resolve(
+                                slug: member.avatarSlug,
+                                assigned: crewAvatarsBySeed[member.avatarSeed],
+                                seed: member.avatarSeed
+                            )
                             Button {
                                 switchToCrewMember(member)
                                 isLineagePopoverOpen = false
                             } label: {
                                 HStack(spacing: 7) {
                                     OrbitSubagentAvatarView(
-                                        seed: member.providerSubagentId ?? member.managedAgentId ?? member.id,
-                                        size: 18,
-                                        statusDotColor: member.isAwaitingPermission ? palette.warning : (member.isRunning ? palette.direct : nil)
+                                        seed: member.avatarSeed,
+                                        size: 20,
+                                        assetOverride: memberAsset,
+                                        status: member.avatarStatus,
+                                        showStatusBadge: !member.avatarStatus.isActive
                                     )
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(member.title)
@@ -900,21 +968,20 @@ struct OrbitMacPeerSplitWorkbenchView: View {
             return scope?.agentId ?? OrbitL10n.tr("Mission Peer")
         }()
         let isBusy = peerCard?.isForegroundRunning ?? peerCard?.isRunning ?? false
-        let isAwaiting = peerCard?.isAwaitingPermission ?? false
-        let isFailed: Bool = {
-            let lower = (peerCard?.statusLabel ?? "").lowercased()
-            return lower.contains("err") || lower.contains("fail")
-        }()
-        let statusDotColor: Color = isAwaiting
-            ? palette.warning
-            : (isFailed ? palette.danger : (isBusy ? palette.direct : palette.fgFaint))
+        let peerAvatarsById = OrbitSubagentAvatarRoster.assign(seeds: workspacePeers.map(\.agentId))
+        let currentPeerSeed = scope?.agentId ?? peerTitle
+        let currentPeerAvatarStatus = orbitPeerAvatarStatus(for: peerCard)
 
         VStack(spacing: 0) {
-            // Standard 32pt Semantic Sub-Header: Status Dot, Peer Switcher Popover, Worktree/Host Pills, < 1/N > Sibling Stepper, Board & Focus Swap
+            // Standard 32pt Semantic Sub-Header: Avatar, Peer Switcher Popover, Worktree/Host Pills, < 1/N > Sibling Stepper, Board & Focus Swap
             HStack(spacing: 6) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 6, height: 6)
+                OrbitSubagentAvatarView(
+                    seed: currentPeerSeed,
+                    size: 20,
+                    assetOverride: peerAvatarsById[currentPeerSeed],
+                    status: currentPeerAvatarStatus,
+                    showStatusBadge: currentPeerAvatarStatus.isTerminal
+                )
 
                 Button {
                     isPeersPopoverOpen.toggle()
@@ -932,12 +999,6 @@ struct OrbitMacPeerSplitWorkbenchView: View {
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
-
-                        if isBusy {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.6)
-                        }
 
                         if workspacePeers.count > 1 || (peerCard?.taskSummary?.isEmpty == false) {
                             Image(systemName: "chevron.down")
@@ -1148,6 +1209,7 @@ struct OrbitMacPeerSplitWorkbenchView: View {
             }
 
             if !peers.isEmpty {
+                let peerAvatars = OrbitSubagentAvatarRoster.assign(seeds: peers.map(\.agentId))
                 if summary?.isEmpty == false || branch?.isEmpty == false {
                     OrbitMacHairline()
                 }
@@ -1159,6 +1221,7 @@ struct OrbitMacPeerSplitWorkbenchView: View {
                         ForEach(peers, id: \.agentId) { peer in
                             let isCurrent = peer.agentId == activeAgentId
                             let label = peer.handle.map { "@\($0)" } ?? (peer.title.isEmpty ? peer.agentId : peer.title)
+                            let peerStatus = orbitPeerAvatarStatus(for: peer)
                             Button {
                                 if !hostId.isEmpty {
                                     activeOverrideTarget = "\(hostId)::\(peer.agentId)"
@@ -1166,23 +1229,26 @@ struct OrbitMacPeerSplitWorkbenchView: View {
                                 isPeersPopoverOpen = false
                             } label: {
                                 HStack(spacing: 7) {
-                                    OrbitProviderIcon(provider: peer.provider, size: 12)
-                                    Circle()
-                                        .fill(
-                                            peer.isAwaitingPermission ? palette.warning
-                                            : (peer.isForegroundRunning ? palette.direct : palette.fgFaint)
-                                        )
-                                        .frame(width: 6, height: 6)
+                                    OrbitSubagentAvatarView(
+                                        seed: peer.agentId,
+                                        size: 20,
+                                        assetOverride: peerAvatars[peer.agentId],
+                                        status: peerStatus,
+                                        showStatusBadge: peerStatus.isTerminal
+                                    )
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(label)
                                             .font(.system(size: 11.5, weight: isCurrent ? .semibold : .medium))
                                             .foregroundStyle(palette.fgPrimary)
                                             .lineLimit(1)
-                                        if let peerBranch = peer.worktreeBranch, !peerBranch.isEmpty {
-                                            Text(peerBranch)
-                                                .font(.system(size: 10, design: .monospaced))
-                                                .foregroundStyle(palette.fgMuted)
-                                                .lineLimit(1)
+                                        HStack(spacing: 4) {
+                                            OrbitProviderIcon(provider: peer.provider, size: 10.5)
+                                            if let peerBranch = peer.worktreeBranch, !peerBranch.isEmpty {
+                                                Text(peerBranch)
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundStyle(palette.fgMuted)
+                                                    .lineLimit(1)
+                                            }
                                         }
                                     }
                                     Spacer()
@@ -2090,8 +2156,7 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(palette.fgMuted)
-                    Image(systemName: "brain.head.profile")
-                        .font(.system(size: 10.5))
+                    OrbitLucideIcon(.brain, size: 12)
                         .foregroundStyle(palette.accentSky)
                     Text(OrbitL10n.fmt("Thinking & Tool Trace (%d)", steps.count))
                         .font(.system(size: 11, weight: .semibold))
@@ -2891,13 +2956,7 @@ private struct OrbitSideQuestionComposerTextViewBridge: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = OrbitSideQuestionScrollView()
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
+        let scrollView = OrbitMacComposerScrollView()
 
         let textView = OrbitMacComposerTextView()
         let coordinator = context.coordinator
@@ -2907,9 +2966,7 @@ private struct OrbitSideQuestionComposerTextViewBridge: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        textView.minMeasuredHeight = minHeight
-        textView.maxMeasuredHeight = maxHeight
-        textView.minSize = NSSize(width: 0, height: minHeight)
+        _ = textView.updateHeightBounds(minHeight: minHeight, maxHeight: maxHeight)
         textView.sendOnEnter = sendOnEnter
         _ = textView.applyFontIfNeeded(fontSize)
 
@@ -2950,8 +3007,7 @@ private struct OrbitSideQuestionComposerTextViewBridge: NSViewRepresentable {
         guard let textView = scrollView.documentView as? OrbitMacComposerTextView else { return }
 
         textView.sendOnEnter = sendOnEnter
-        textView.minMeasuredHeight = minHeight
-        textView.maxMeasuredHeight = maxHeight
+        let boundsChanged = textView.updateHeightBounds(minHeight: minHeight, maxHeight: maxHeight)
         let fontChanged = textView.applyFontIfNeeded(fontSize)
 
         let storageLength = textView.textStorage?.length ?? 0
@@ -2966,17 +3022,23 @@ private struct OrbitSideQuestionComposerTextViewBridge: NSViewRepresentable {
             coordinator.lastSyncedText = text
             textView.setSelectedRange(NSRange(location: newLength, length: 0))
             coordinator.isApplyingUpdate = false
-            textView.reportMeasuredHeightIfNeeded(
+            let measurement = textView.reportMeasuredHeightIfNeeded(
                 forAvailableWidth: scrollView.contentSize.width,
                 allowMaxHeightFastPath: false
             )
-            if text.isEmpty {
+            if let composerScroll = scrollView as? OrbitMacComposerScrollView {
+                composerScroll.syncAfterTextChange(
+                    targetHeight: measurement.clampedHeight,
+                    rawContentHeight: measurement.rawHeight,
+                    isEmpty: text.isEmpty
+                )
+            } else if text.isEmpty {
                 scrollView.contentView.setBoundsOrigin(.zero)
                 scrollView.reflectScrolledClipView(scrollView.contentView)
             } else {
                 textView.scrollRangeToVisible(textView.selectedRange())
             }
-        } else if fontChanged {
+        } else if fontChanged || boundsChanged {
             textView.reportMeasuredHeightIfNeeded(
                 forAvailableWidth: scrollView.contentSize.width,
                 allowMaxHeightFastPath: false
@@ -3034,24 +3096,6 @@ private struct OrbitSideQuestionComposerTextViewBridge: NSViewRepresentable {
                 parent.text = currentText
                 parent.onTextEdited()
             }
-        }
-    }
-}
-
-@MainActor
-private final class OrbitSideQuestionScrollView: NSScrollView {
-    private var lastLaidOutWidth: CGFloat = 0
-
-    override func layout() {
-        super.layout()
-        let width = contentSize.width
-        guard width > 1, abs(width - lastLaidOutWidth) > 0.5 else { return }
-        lastLaidOutWidth = width
-        if let tv = documentView as? OrbitMacComposerTextView {
-            if abs(tv.frame.width - width) > 0.5 {
-                tv.setFrameSize(NSSize(width: width, height: max(tv.frame.height, contentSize.height)))
-            }
-            tv.reportMeasuredHeightIfNeeded(forAvailableWidth: width, allowMaxHeightFastPath: false)
         }
     }
 }
@@ -3639,28 +3683,33 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(palette.fgMuted)
                 } else {
+                    let peerAvatars = OrbitSubagentAvatarRoster.assign(seeds: peers.map(\.agentId))
                     VStack(spacing: 4) {
                         ForEach(peers, id: \.agentId) { peer in
                             let label = peer.handle.map { "@\($0)" } ?? (peer.title.isEmpty ? peer.agentId : peer.title)
                             let isCurrentMain = store.activeScope?.agentId == peer.agentId && store.activeScope?.hostId == hostId
-                            HStack(spacing: 7) {
-                                OrbitProviderIcon(provider: peer.provider, size: 13)
-                                Circle()
-                                    .fill(
-                                        peer.isAwaitingPermission ? palette.warning
-                                        : (peer.isForegroundRunning ? palette.direct : palette.fgFaint)
-                                    )
-                                    .frame(width: 6, height: 6)
-                                VStack(alignment: .leading, spacing: 1) {
+                            let peerStatus = orbitPeerAvatarStatus(for: peer)
+                            HStack(spacing: 8) {
+                                OrbitSubagentAvatarView(
+                                    seed: peer.agentId,
+                                    size: 22,
+                                    assetOverride: peerAvatars[peer.agentId],
+                                    status: peerStatus,
+                                    showStatusBadge: peerStatus.isTerminal
+                                )
+                                VStack(alignment: .leading, spacing: 1.5) {
                                     Text(label)
                                         .font(.system(size: 11.5, weight: .medium))
                                         .foregroundStyle(palette.fgPrimary)
                                         .lineLimit(1)
-                                    if let branch = peer.worktreeBranch, !branch.isEmpty {
-                                        Text(branch)
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundStyle(palette.fgMuted)
-                                            .lineLimit(1)
+                                    HStack(spacing: 4) {
+                                        OrbitProviderIcon(provider: peer.provider, size: 11)
+                                        if let branch = peer.worktreeBranch, !branch.isEmpty {
+                                            Text(branch)
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(palette.fgMuted)
+                                                .lineLimit(1)
+                                        }
                                     }
                                 }
                                 Spacer(minLength: 4)

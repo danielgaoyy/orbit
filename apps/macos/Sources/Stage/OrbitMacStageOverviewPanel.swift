@@ -98,7 +98,7 @@ struct OrbitMacStageOverviewPanel: View {
             archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
             backgroundTasks: backgroundTasks
         )
-        let subagentAvatarsById = OrbitSubagentAvatarRoster.assign(seeds: subagents.map(\.id))
+        let subagentAvatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(subagents)
         let activeSubagentCount = subagents.filter { $0.status == .running }.count
         let awaitingSubagentCount = subagents.filter { $0.status == .awaitingPermission }.count
         let settledManagedSubagents = subagents.filter { $0.isSettled && $0.isManaged && $0.childAgentId != nil }
@@ -320,11 +320,9 @@ struct OrbitMacStageOverviewPanel: View {
                                 ) {
                                     VStack(spacing: 2) {
                                         ForEach(visibleSubagents) { item in
-                                            let avatarAsset = OrbitSubagentAvatarRoster.asset(forSlug: item.avatarSlug)
-                                                ?? subagentAvatarsById[item.id]
                                             OrbitOverviewSubagentRow(
                                                 item: item,
-                                                avatarAsset: avatarAsset,
+                                                avatarAsset: subagentAvatarsById[item.id],
                                                 isSelected: activeSideTab?.kind == .subagent
                                                     && activeSideTab?.targetId == item.childAgentId,
                                                 palette: palette,
@@ -957,6 +955,7 @@ private struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
     @ViewBuilder var headerAction: () -> HeaderAction
     @ViewBuilder let content: () -> Content
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHeaderHovered: Bool = false
 
     init(
@@ -984,7 +983,7 @@ private struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 4) {
                 Button(action: onToggle) {
                     HStack(spacing: 5) {
@@ -992,6 +991,7 @@ private struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
                             .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                            .animation(OrbitMotion.resolve(OrbitMacDisclosureMotion.curve, reduceMotion: reduceMotion), value: isCollapsed)
                             .frame(width: 12, height: 12)
 
                         Text(title)
@@ -1029,8 +1029,9 @@ private struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
             )
             .onHover { isHeaderHovered = $0 }
 
-            if !isCollapsed {
+            OrbitMacCollapsibleRegion(isExpanded: !isCollapsed) {
                 content()
+                    .padding(.top, 2)
             }
         }
     }
@@ -1116,15 +1117,6 @@ private struct OrbitOverviewSubagentRow: View {
         return item.role.isEmpty ? item.title : "\(item.title) — \(item.role)"
     }
 
-    private var statusDotColor: Color? {
-        switch item.status {
-        case .running: return palette.direct
-        case .awaitingPermission: return palette.warning
-        case .failed, .denied: return palette.danger
-        case .completed, .idle: return nil
-        }
-    }
-
     var body: some View {
         HStack(spacing: 0) {
             if indentLevel > 0 {
@@ -1141,23 +1133,14 @@ private struct OrbitOverviewSubagentRow: View {
 
             Button(action: onSelect) {
                 HStack(alignment: .center, spacing: 8) {
-                    ZStack(alignment: .bottomTrailing) {
-                        OrbitSubagentAvatarView(
-                            seed: item.id,
-                            size: 22,
-                            assetOverride: avatarAsset,
-                            statusDotColor: item.status == .running ? nil : statusDotColor
-                        )
-                        if item.status == .running {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.55)
-                                .frame(width: 10, height: 10)
-                                .background(palette.elevated, in: Circle())
-                                .offset(x: 2, y: 2)
-                        }
-                    }
-                    .frame(width: 22, height: 22)
+                    let avatarSize: CGFloat = indentLevel > 0 ? 20 : 24
+                    OrbitSubagentAvatarView(
+                        seed: item.avatarSeed,
+                        size: avatarSize,
+                        assetOverride: avatarAsset,
+                        status: item.avatarStatus,
+                        showStatusBadge: !item.isActive
+                    )
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title)

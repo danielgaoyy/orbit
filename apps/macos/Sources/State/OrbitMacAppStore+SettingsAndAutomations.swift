@@ -49,19 +49,14 @@ extension OrbitMacAppStore {
 
         guard let scope = activeScope else { return }
         do {
-            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.sendPromptWithBehavior(
-                    req: FfiSendPromptWithBehaviorRequest(
-                        hostId: scope.hostId,
-                        agentId: scope.agentId,
-                        prompt: trimmed,
-                        displayPrompt: trimmed,
-                        badges: [],
-                        behavior: .queue,
-                        messageId: UUID().uuidString
-                    )
-                )
-            }
+            _ = try await dispatchPromptRespectingActiveTurnBehavior(
+                to: scope,
+                prompt: trimmed,
+                displayPrompt: trimmed,
+                badges: [],
+                steerOverride: nil,
+                core: core
+            )
         } catch {
             lastActionError = error.localizedDescription
             showToast(error.localizedDescription)
@@ -391,9 +386,7 @@ extension OrbitMacAppStore {
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.cloudSyncNow()
             }
-            cloudSyncStatus = await OrbitCoreExecutor.shared.run(lane: .utility) {
-                core.cloudSyncStatus()
-            }
+            await reconcileAfterCloudSyncCompletion()
             showToast(OrbitL10n.tr("Cloud Sync completed"))
         } catch {
             showToast(error.localizedDescription)
@@ -498,16 +491,37 @@ extension OrbitMacAppStore {
     /// Returns `true` if `fleet.sort` or `fleet.filter` changed during hydration.
     @discardableResult
     func hydrateSidebarUiPreferences(core: OrbitMobileCore) async -> Bool {
-        let genBefore = uiPreferencesMutationGeneration
-        let fetched: (prefs: FfiClientUiPreferences, rawJson: String) = await OrbitCoreExecutor.shared.run(lane: .utility) {
-            (core.uiPreferences(), core.uiPreferencesJson())
-        }
-        guard session != nil,
-              inFlightUiPreferenceWrites == 0,
-              uiPreferencesMutationGeneration == genBefore else {
+        if inFlightUiPreferenceWrites > 0 {
+            pendingUiPreferencesHydrationAfterWrite = true
             return false
         }
+        let genBefore = uiPreferencesMutationGeneration
+        let fetched: (
+            prefs: FfiClientUiPreferences,
+            rawJson: String,
+            primaryRouter: FfiPrimaryRouterSelection?
+        ) = await OrbitCoreExecutor.shared.run(lane: .utility) {
+            (core.uiPreferences(), core.uiPreferencesJson(), core.getPrimaryRouterSelection())
+        }
+        guard session != nil else { return false }
+        if inFlightUiPreferenceWrites > 0 || uiPreferencesMutationGeneration != genBefore {
+            pendingUiPreferencesHydrationAfterWrite = true
+            return false
+        }
+
+        // Hydrate APP-level primary router selection (`primary_router_selection` in client_kv / Cloud Vault).
+        let syncedPrimaryHostId = fetched.primaryRouter?.hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedPrimaryHostId = (syncedPrimaryHostId?.isEmpty == false) ? syncedPrimaryHostId : nil
+        if sidebarPrefs.primaryRouterHostId != normalizedPrimaryHostId {
+            sidebarPrefs.primaryRouterHostId = normalizedPrimaryHostId
+        }
+
         let prefs = fetched.prefs
+        // Never clobber existing local `UserDefaults` with empty uninitialized core defaults (`updatedAtMs == 0`).
+        guard prefs.updatedAtMs > 0 else {
+            return false
+        }
+
         var queryParamsChanged = false
         if fleet.sort != prefs.sidebarSortMode {
             fleet.sort = prefs.sidebarSortMode
@@ -555,9 +569,16 @@ extension OrbitMacAppStore {
             self.inFlightUiPreferenceWrites = max(0, self.inFlightUiPreferenceWrites - 1)
             if self.inFlightUiPreferenceWrites == 0 {
                 self.uiPreferencesWriteTailTask = nil
-                if self.pendingSidebarRefreshAfterUiPrefsWrite,
-                   self.session != nil {
-                    self.pendingSidebarRefreshAfterUiPrefsWrite = false
+                var shouldRefreshSidebar = self.pendingSidebarRefreshAfterUiPrefsWrite
+                self.pendingSidebarRefreshAfterUiPrefsWrite = false
+                if self.pendingUiPreferencesHydrationAfterWrite, self.session != nil {
+                    self.pendingUiPreferencesHydrationAfterWrite = false
+                    let queryChanged = await self.hydrateSidebarUiPreferences(core: core)
+                    if queryChanged {
+                        shouldRefreshSidebar = true
+                    }
+                }
+                if shouldRefreshSidebar, self.session != nil {
                     await self.fleet.refreshSidebar(core: core)
                 }
             }

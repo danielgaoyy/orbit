@@ -131,6 +131,25 @@ public struct OrbitOverviewSubagentItem: Identifiable, Equatable, Hashable, Send
     public var isSettled: Bool {
         !isActive
     }
+
+    /// Canonical seed matching Tauri Desktop `session-selectors.ts` (`childAgentId || providerSubagentId || callId || key`).
+    public var avatarSeed: String {
+        if let child = childAgentId, !child.isEmpty { return child }
+        if let providerSub = providerSubagentId, !providerSub.isEmpty { return providerSub }
+        if !rawEntryId.isEmpty { return rawEntryId }
+        return id
+    }
+
+    public var avatarStatus: OrbitSubagentAvatarStatus {
+        switch status {
+        case .running: return .running
+        case .awaitingPermission: return .awaitingPermission
+        case .completed: return .completed
+        case .failed: return .failed
+        case .denied: return .canceled
+        case .idle: return .idle
+        }
+    }
 }
 
 /// Aggregate diff statistics for the Overview panel's Modified / Touched Files section.
@@ -329,6 +348,25 @@ public enum OrbitMacStageOverviewLogic {
         return hostDetail.conditionalTimers
             .filter { $0.agentId == agentId && $0.state == .armed }
             .sorted { $0.fireAtMs < $1.fireAtMs }
+    }
+
+    /// Canonical collision-free avatar assignment for a session's subagent roster (matches Tauri
+    /// Desktop `assignSubagentCharacters`, preferring authoritative `avatarSlug` from Rust core).
+    public static func assignSubagentAvatars(
+        _ items: [OrbitOverviewSubagentItem]
+    ) -> [String: OrbitSubagentAvatarAsset] {
+        guard !items.isEmpty else { return [:] }
+        let bySeed = OrbitSubagentAvatarRoster.assign(seeds: items.map(\.avatarSeed))
+        var out: [String: OrbitSubagentAvatarAsset] = [:]
+        out.reserveCapacity(items.count)
+        for item in items {
+            out[item.id] = OrbitSubagentAvatarRoster.resolve(
+                slug: item.avatarSlug,
+                assigned: bySeed[item.avatarSeed],
+                seed: item.avatarSeed
+            )
+        }
+        return out
     }
 
     /// Canonical local archive key for provider-native subagents stored in `store.ui.archivedProviderSubagentKeys`.

@@ -784,6 +784,7 @@ private struct OrbitEscalatedSubagentContext: Equatable {
     let agentId: String
     let title: String
     let avatarSeed: String
+    let avatarAsset: OrbitSubagentAvatarAsset?
     let cwd: String
 }
 
@@ -890,6 +891,26 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
         guard store.fleet.totalPendingApprovals > 0 else {
             return []
         }
+        let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
+        let allSubagents = OrbitMacStageOverviewLogic.collectSubagents(
+            hostId: hostId,
+            parentAgentId: agentId,
+            hostDetailsById: store.fleet.hostDetailsById,
+            hostsById: hostsById,
+            insightsSubagents: stageStore.insights?.subagents ?? []
+        )
+        let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(allSubagents)
+        var avatarsByCompositeKey: [String: OrbitSubagentAvatarAsset] = [:]
+        avatarsByCompositeKey.reserveCapacity(allSubagents.count)
+        for item in allSubagents {
+            if let asset = avatarsById[item.id] {
+                avatarsByCompositeKey[item.id] = asset
+                if let childId = item.childAgentId, !childId.isEmpty {
+                    avatarsByCompositeKey["\(item.hostId)::\(childId)"] = asset
+                }
+            }
+        }
+
         var descendants: [OrbitEscalatedSubagentContext] = []
         var visited: Set<String> = ["\(hostId)::\(agentId)"]
         var frontier: [(hostId: String, agentId: String)] = [(hostId, agentId)]
@@ -917,6 +938,7 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
                                     agentId: agent.agentId,
                                     title: resolvedTitle,
                                     avatarSeed: agent.agentId,
+                                    avatarAsset: avatarsByCompositeKey[compositeKey],
                                     cwd: agent.cwd.isEmpty ? sessionCwd : agent.cwd
                                 )
                             )
@@ -1488,7 +1510,7 @@ private struct OrbitDecisionPermissionCard: View {
 
     private struct TargetPresentation {
         let kindLabel: String
-        let systemImage: String
+        let glyph: OrbitLucideGlyph
         let preview: String
         let secondaryMeta: String?
         let isShell: Bool
@@ -1585,7 +1607,8 @@ private struct OrbitDecisionPermissionCard: View {
                     OrbitSubagentAvatarView(
                         seed: subagent.avatarSeed,
                         size: 20,
-                        statusDotColor: Color(nsColor: .systemOrange)
+                        assetOverride: subagent.avatarAsset,
+                        status: .awaitingPermission
                     )
                 } else {
                     Circle()
@@ -1597,8 +1620,7 @@ private struct OrbitDecisionPermissionCard: View {
                         .frame(width: 7, height: 7)
                 }
 
-                Image(systemName: target.systemImage)
-                    .font(.system(size: 12, weight: .semibold))
+                OrbitLucideIcon(target.glyph, size: 13.5)
                     .foregroundStyle(Color(nsColor: .secondaryLabelColor))
 
                 if let subagent {
@@ -1734,8 +1756,7 @@ private struct OrbitDecisionPermissionCard: View {
                                     }
                                 }
                             } label: {
-                                Image(systemName: copiedPreview ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 11.5))
+                                OrbitLucideIcon(copiedPreview ? .check : .copy, size: 12)
                                     .frame(width: 22, height: 22)
                                     .foregroundStyle(
                                         copiedPreview
@@ -1937,9 +1958,8 @@ private struct OrbitDecisionPermissionCard: View {
         let signals = guardian.signals.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(3)
 
         VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Image(systemName: guardian.riskLevel == .low ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                    .font(.system(size: 12, weight: .semibold))
+            HStack(alignment: .center, spacing: 6) {
+                OrbitLucideIcon(guardian.riskLevel == .low ? .shieldCheck : .shieldAlert, size: 13)
                     .foregroundStyle(riskTint)
 
                 Text(riskLabel)
@@ -2004,8 +2024,7 @@ private struct OrbitDecisionPermissionCard: View {
     private var heuristicHighRiskBanner: some View {
         let tint = Color(nsColor: .systemRed)
         return HStack(spacing: 6) {
-            Image(systemName: "exclamationmark.shield.fill")
-                .font(.system(size: 12, weight: .semibold))
+            OrbitLucideIcon(.shieldAlert, size: 13)
                 .foregroundStyle(tint)
             Text(
                 effectiveRisk == .critical
@@ -2064,7 +2083,7 @@ private struct OrbitDecisionPermissionCard: View {
             let needsExpand = clean.contains("\n") || clean.count > 72
             return TargetPresentation(
                 kindLabel: OrbitL10n.tr("Shell"),
-                systemImage: "terminal",
+                glyph: .terminal,
                 preview: clean.isEmpty ? commandOrPath : clean,
                 secondaryMeta: cwdHint,
                 isShell: true,
@@ -2103,7 +2122,7 @@ private struct OrbitDecisionPermissionCard: View {
             let isCreate = (unifiedDiff?.contains("--- /dev/null") ?? false)
             return TargetPresentation(
                 kindLabel: isCreate ? OrbitL10n.tr("Create") : OrbitL10n.tr("Edit"),
-                systemImage: isCreate ? "doc.badge.plus" : "pencil.line",
+                glyph: isCreate ? .filePlus2 : .filePenLine,
                 preview: rel.isEmpty ? path : rel,
                 secondaryMeta: nil,
                 isShell: false,
@@ -2124,7 +2143,7 @@ private struct OrbitDecisionPermissionCard: View {
             }()
             return TargetPresentation(
                 kindLabel: OrbitL10n.tr("Read"),
-                systemImage: "doc.text",
+                glyph: .fileText,
                 preview: rel.isEmpty ? path : rel,
                 secondaryMeta: rangeLabel,
                 isShell: false,
@@ -2140,7 +2159,7 @@ private struct OrbitDecisionPermissionCard: View {
             let relScope = scope.map { OrbitMacStageLogic.stripWorkspacePrefix($0, cwd: targetCwd) }
             return TargetPresentation(
                 kindLabel: OrbitL10n.tr("Search"),
-                systemImage: "magnifyingglass",
+                glyph: .search,
                 preview: query.isEmpty ? commandOrPath : query,
                 secondaryMeta: relScope.flatMap { $0.isEmpty ? nil : "in \($0)" },
                 isShell: false,
@@ -2161,7 +2180,7 @@ private struct OrbitDecisionPermissionCard: View {
                 : "\(cleanRole.isEmpty ? OrbitL10n.tr("Subagent") : cleanRole) — \(firstLine)"
             return TargetPresentation(
                 kindLabel: OrbitL10n.tr("Subagent"),
-                systemImage: "arrow.triangle.branch",
+                glyph: .gitBranch,
                 preview: preview,
                 secondaryMeta: nil,
                 isShell: false,
@@ -2187,7 +2206,7 @@ private struct OrbitDecisionPermissionCard: View {
             }()
             return TargetPresentation(
                 kindLabel: parsed.serverName ?? OrbitL10n.tr("MCP / Tool"),
-                systemImage: parsed.serverName != nil ? "puzzlepiece.extension" : "wrench.and.screwdriver",
+                glyph: parsed.serverName != nil ? .blocks : .wrench,
                 preview: previewText,
                 secondaryMeta: nil,
                 isShell: false,
@@ -2408,8 +2427,7 @@ private struct OrbitDecisionQuestionCard: View {
                 Circle()
                     .fill(Color(nsColor: .systemOrange))
                     .frame(width: 7, height: 7)
-                Image(systemName: "questionmark.circle.fill")
-                    .font(.system(size: 12.5, weight: .semibold))
+                OrbitLucideIcon(.messageCircleQuestion, size: 13.5)
                     .foregroundStyle(Color.accentColor)
                 Text(OrbitL10n.tr("Clarification Needed"))
                     .font(.system(size: 12.5, weight: .semibold))
@@ -2918,8 +2936,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                     .fill(Color(nsColor: .systemOrange))
                     .frame(width: 7, height: 7)
 
-                Image(systemName: "list.bullet.clipboard")
-                    .font(.system(size: 12.5, weight: .semibold))
+                OrbitLucideIcon(.scrollText, size: 13.5)
                     .foregroundStyle(Color.accentColor)
 
                 Text(headerTitle)
@@ -2943,14 +2960,12 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                         store.openStageLink(fullPath)
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "doc.text")
-                                .font(.system(size: 10.5))
+                            OrbitLucideIcon(.fileText, size: 11.5)
                             Text(relPath)
                                 .font(.system(size: 11, design: .monospaced))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 9, weight: .semibold))
+                            OrbitLucideIcon(.arrowUpRight, size: 10)
                                 .opacity(0.75)
                         }
                         .foregroundStyle(Color(nsColor: .secondaryLabelColor))
@@ -2977,8 +2992,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                     Button {
                         draft.markdown = planPayload.planMarkdown
                     } label: {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 11.5, weight: .medium))
+                        OrbitLucideIcon(.rotateCw, size: 12)
                             .frame(width: 22, height: 22)
                     }
                     .buttonStyle(.plain)
@@ -2992,8 +3006,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                         draft.isExpanded.toggle()
                     }
                 } label: {
-                    Image(systemName: draft.isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 11, weight: .semibold))
+                    OrbitLucideIcon(draft.isExpanded ? .minimize2 : .maximize2, size: 12)
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)

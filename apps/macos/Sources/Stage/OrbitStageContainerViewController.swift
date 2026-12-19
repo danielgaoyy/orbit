@@ -544,21 +544,48 @@ private struct OrbitStageEmptyStateView: View {
                             .controlSize(.small)
                         Text(OrbitL10n.tr("Loading conversation…"))
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            .foregroundStyle(palette.fgMuted)
                     } else {
                         Image(systemName: "sparkles")
-                            .font(.system(size: 22, weight: .light))
-                            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                            .font(.system(size: 20, weight: .light))
+                            .foregroundStyle(palette.fgFaint)
                         Text(
                             store.isDraftNewSession
                                 ? OrbitL10n.tr("Start a new conversation")
                                 : OrbitL10n.tr("Ready — send a message to continue")
                         )
                         .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(Color(nsColor: .labelColor))
-                        Text(OrbitPathLogic.shortPath(store.activeCwd))
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .foregroundStyle(palette.fgPrimary)
+                        if !store.activeCwd.isEmpty {
+                            Text(OrbitPathLogic.shortPath(store.activeCwd))
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3.5)
+                                .background(palette.elevated, in: Capsule())
+                                .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                        }
+                        HStack(spacing: 14) {
+                            HStack(spacing: 5) {
+                                OrbitMacKbdBadge("⌘K", compact: true)
+                                Text(OrbitL10n.tr("Commands"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.fgFaint)
+                            }
+                            HStack(spacing: 5) {
+                                OrbitMacKbdBadge("/", compact: true)
+                                Text(OrbitL10n.tr("Directives"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.fgFaint)
+                            }
+                            HStack(spacing: 5) {
+                                OrbitMacKbdBadge("@", compact: true)
+                                Text(OrbitL10n.tr("Context"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.fgFaint)
+                            }
+                        }
+                        .padding(.top, 4)
                     }
                 }
             }

@@ -1508,7 +1508,19 @@ private struct OrbitOutlineEarlierPopover: View {
     let height: CGFloat
     let onSelect: (OrbitStageOutlineEntry) -> Void
 
+    private var indexColumnWidth: CGFloat {
+        let maxIndex = max(earlier.count, earlier.last?.index ?? 1)
+        let digits = max(1, String(maxIndex).count)
+        switch digits {
+        case 1: return 10
+        case 2: return 17
+        default: return CGFloat(digits) * 7.2 + 2
+        }
+    }
+
     var body: some View {
+        let numWidth = indexColumnWidth
+        let alignTrailing = earlier.count >= 10 || (earlier.last?.index ?? 0) >= 10
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text(OrbitL10n.tr("Earlier"))
@@ -1520,7 +1532,7 @@ private struct OrbitOutlineEarlierPopover: View {
                     .monospacedDigit()
                     .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 12)
             .frame(height: OrbitStageOutlineLayout.popoverHeaderHeight)
 
             Rectangle()
@@ -1533,6 +1545,8 @@ private struct OrbitOutlineEarlierPopover: View {
                         ForEach(earlier) { entry in
                             OrbitOutlineEarlierRow(
                                 entry: entry,
+                                indexColumnWidth: numWidth,
+                                alignIndexTrailing: alignTrailing,
                                 isActive: entry.turnKey == activeTurnKey,
                                 isJumping: entry.turnKey == jumpingTurnKey,
                                 onSelect: { onSelect(entry) }
@@ -1558,14 +1572,19 @@ private struct OrbitOutlineEarlierPopover: View {
 
 private struct OrbitOutlineEarlierRow: View, Equatable {
     let entry: OrbitStageOutlineEntry
+    let indexColumnWidth: CGFloat
+    let alignIndexTrailing: Bool
     let isActive: Bool
     let isJumping: Bool
     let onSelect: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered: Bool = false
 
     static func == (lhs: OrbitOutlineEarlierRow, rhs: OrbitOutlineEarlierRow) -> Bool {
         lhs.entry == rhs.entry
+            && lhs.indexColumnWidth == rhs.indexColumnWidth
+            && lhs.alignIndexTrailing == rhs.alignIndexTrailing
             && lhs.isActive == rhs.isActive
             && lhs.isJumping == rhs.isJumping
     }
@@ -1581,7 +1600,7 @@ private struct OrbitOutlineEarlierRow: View, Equatable {
                             ? Color(nsColor: .labelColor).opacity(0.80)
                             : Color(nsColor: .tertiaryLabelColor)
                     )
-                    .frame(width: 24, alignment: .trailing)
+                    .frame(width: indexColumnWidth, alignment: alignIndexTrailing ? .trailing : .leading)
 
                 Text(entry.title)
                     .font(.system(size: 12, weight: isActive ? .medium : .regular))
@@ -1609,15 +1628,17 @@ private struct OrbitOutlineEarlierRow: View, Equatable {
                         .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 7)
             .frame(height: OrbitStageOutlineLayout.popoverRowHeight)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(rowBackgroundColor)
             )
+            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor()
         .onHover { hovering in
             if isHovered != hovering {
                 isHovered = hovering

@@ -399,6 +399,20 @@ public enum OrbitPlanShelfModel {
             dismissed: dismissed
         )
     }
+
+    /// Toggles manual Plan Shelf expansion without losing the `autoCollapsed` latch on
+    /// settled or stopped plans (otherwise the immediate `reconcile` pass re-collapses it).
+    public static func toggledOpen(
+        preference: OrbitPlanShelfPreference,
+        plan: OrbitPlanDescription
+    ) -> OrbitPlanShelfPreference {
+        var next = preference
+        next.open.toggle()
+        if next.open && (plan.allSettled || plan.activityMode == .stopped) {
+            next.autoCollapsed = true
+        }
+        return next
+    }
 }
 
 // MARK: - Goal Shelf Model (`apps/desktop/src/components/composer/composer-goal-shelf-model.ts`)

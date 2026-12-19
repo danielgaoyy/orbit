@@ -309,41 +309,29 @@ struct OrbitMacInspectorView: View {
 
             // Split Toggle Button (`SP-04`)
             if openTabs.count > 1 {
-                Button {
+                OrbitMacGhostActionButton(isActive: secondaryTab != nil, horizontalPadding: 0, minSize: CGSize(width: 22, height: 22)) {
                     toggleSplitPane(openTabs: openTabs, activeTab: activeTab, secondaryTab: secondaryTab)
-                } label: {
+                } label: { isHovered in
                     Image(systemName: secondaryTab != nil ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(secondaryTab != nil ? palette.fgPrimary : palette.fgMuted)
-                        .frame(width: 22, height: 22)
-                        .background(
-                            secondaryTab != nil ? palette.activeRowFill : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        )
+                        .foregroundStyle(secondaryTab != nil || isHovered ? palette.fgPrimary : palette.fgMuted)
                 }
-                .buttonStyle(.plain)
                 .help(secondaryTab != nil ? OrbitL10n.tr("Close Split Pane") : OrbitL10n.tr("Split Active Tab (⌥-Click Tab)"))
             }
 
             // `+` Launchpad Button (`⌘T`) + Quick Catalog Menu
             HStack(spacing: 1) {
-                Button {
+                OrbitMacGhostActionButton(isActive: isLaunchpadVisible, horizontalPadding: 0, minSize: CGSize(width: 22, height: 22)) {
                     OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
                         let next = !(store.workbench.isLaunchpadActiveByScopeKey[scopeKey] ?? false)
                         store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = openTabs.isEmpty ? true : next
                     }
-                } label: {
+                } label: { isHovered in
                     Image(systemName: "plus")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isLaunchpadVisible ? palette.fgPrimary : palette.fgMuted)
-                        .frame(width: 22, height: 22)
-                        .background(
-                            isLaunchpadVisible ? palette.activeRowFill : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        )
+                        .foregroundStyle(isLaunchpadVisible || isHovered ? palette.fgPrimary : palette.fgMuted)
                 }
-                .buttonStyle(.plain)
-                .help(OrbitL10n.tr("New Tab Launchpad (⌘T)"))
+                .orbitKbdTooltip(OrbitL10n.tr("New Tab Launchpad"), shortcut: "⌘T")
 
                 Menu {
                     ForEach(catalogTabs, id: \.kind) { entry in
@@ -378,17 +366,17 @@ struct OrbitMacInspectorView: View {
                 .help(OrbitL10n.tr("Open Specific Workbench Tab"))
             }
 
-            Button(action: onClose) {
+            OrbitMacGhostActionButton(horizontalPadding: 0, minSize: CGSize(width: 22, height: 22)) {
+                onClose()
+            } label: { isHovered in
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 22, height: 22)
+                    .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
             }
-            .buttonStyle(.plain)
-            .help(OrbitL10n.tr("Close Side Panel (⌘\\)"))
+            .orbitKbdTooltip(OrbitL10n.tr("Close Side Panel"), shortcut: "⌘\\")
         }
         .padding(.horizontal, 10)
-        .frame(height: 38)
+        .frame(height: 36)
         .background(.bar)
     }
 
@@ -405,78 +393,98 @@ struct OrbitMacInspectorView: View {
         let isDirty = isFileTabDirty(tab)
         let isDropTarget = dropTargetTabId == tab.id && draggedTabId != tab.id
 
-        HStack(spacing: 4) {
-            Button {
-                let optionHeld = NSEvent.modifierFlags.contains(.option)
-                if optionHeld && openTabCount > 1 {
-                    store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
-                    if isSplit {
-                        store.sidePanel.setSplitSecondaryTab(id: nil)
-                    } else if !isSelected {
-                        store.sidePanel.setSplitSecondaryTab(id: tab.id)
-                    } else {
-                        store.sidePanel.setSplitSecondaryTab(id: nil)
-                    }
-                } else {
-                    store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
-                    store.sidePanel.selectTab(id: tab.id)
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    if tab.isPinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    Image(systemName: iconName(for: tab))
-                        .font(.system(size: 11, weight: .medium))
-                    Text(tab.title)
-                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                        .lineLimit(1)
-
-                    if isDirty {
-                        Circle()
-                            .fill(palette.warning)
-                            .frame(width: 6, height: 6)
-                            .help(OrbitL10n.tr("Unsaved changes"))
-                    } else {
-                        OrbitInspectorTabLiveDot(
-                            store: store,
-                            tab: tab,
-                            isUnseen: isUnseen,
-                            palette: palette
-                        )
-                    }
-
-                    if tab.kind == .artifacts {
-                        OrbitInspectorArtifactCountPill(store: store, palette: palette)
-                    }
-
-                    if isSplit {
-                        Image(systemName: "rectangle.split.2x1")
-                            .font(.system(size: 9))
-                            .foregroundStyle(palette.fgSecondary)
-                    }
-                }
-                .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
-            }
-            .buttonStyle(.plain)
-
-            if !tab.isPinned {
+        OrbitInspectorCompactTabPill(
+            isSelected: isSelected,
+            isSplit: isSplit,
+            isPinned: tab.isPinned,
+            palette: palette
+        ) { isHovered in
+            HStack(spacing: 4) {
                 Button {
-                    confirmAndCloseWorkbenchTab(tab)
+                    let optionHeld = NSEvent.modifierFlags.contains(.option)
+                    if optionHeld && openTabCount > 1 {
+                        store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
+                        if isSplit {
+                            store.sidePanel.setSplitSecondaryTab(id: nil)
+                        } else if !isSelected {
+                            store.sidePanel.setSplitSecondaryTab(id: tab.id)
+                        } else {
+                            store.sidePanel.setSplitSecondaryTab(id: nil)
+                        }
+                    } else {
+                        store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
+                        store.sidePanel.selectTab(id: tab.id)
+                    }
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(palette.fgFaint)
-                        .frame(width: 14, height: 14)
+                    HStack(spacing: 4) {
+                        if tab.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                        if let avatarInfo = subagentTabAvatarInfo(for: tab) {
+                            OrbitSubagentAvatarView(
+                                seed: avatarInfo.seed,
+                                size: 16,
+                                assetOverride: avatarInfo.asset,
+                                status: avatarInfo.status
+                            )
+                        } else {
+                            Image(systemName: iconName(for: tab))
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        Text(tab.title)
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+
+                        if isDirty {
+                            Circle()
+                                .fill(palette.warning)
+                                .frame(width: 6, height: 6)
+                                .help(OrbitL10n.tr("Unsaved changes"))
+                        } else {
+                            OrbitInspectorTabLiveDot(
+                                store: store,
+                                tab: tab,
+                                isUnseen: isUnseen,
+                                palette: palette
+                            )
+                        }
+
+                        if tab.kind == .artifacts {
+                            OrbitInspectorArtifactCountPill(store: store, palette: palette)
+                        }
+
+                        if isSplit {
+                            Image(systemName: "rectangle.split.2x1")
+                                .font(.system(size: 9))
+                                .foregroundStyle(palette.fgSecondary)
+                        }
+                    }
+                    .foregroundStyle(isSelected || isHovered ? palette.fgPrimary : palette.fgMuted)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
+
+                if !tab.isPinned {
+                    let showClose = isSelected || isHovered
+                    Button {
+                        confirmAndCloseWorkbenchTab(tab)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(isHovered ? palette.fgSecondary : palette.fgFaint)
+                            .frame(width: 14, height: 14)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .orbitPointingHandCursor()
+                    .opacity(showClose ? 1 : 0)
+                    .allowsHitTesting(showClose)
+                    .accessibilityHidden(!showClose)
+                }
             }
         }
-        .padding(.leading, 8)
-        .padding(.trailing, tab.isPinned ? 8 : 5)
-        .frame(height: 25)
         .background(
             GeometryReader { geo in
                 Color.clear
@@ -484,23 +492,10 @@ struct OrbitMacInspectorView: View {
                     .onChange(of: geo.size.width) { _, w in tabWidthsById[tab.id] = w }
             }
         )
-        .background(
-            isSelected ? palette.elevated : Color.clear,
-            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(
-                    isSelected
-                        ? palette.borderDefault
-                        : (isSplit ? palette.borderStrong : Color.clear),
-                    lineWidth: 0.5
-                )
-        )
         .overlay(alignment: dropInsertAfter ? .trailing : .leading) {
             if isDropTarget {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(palette.accentSky)
+                    .fill(palette.link)
                     .frame(width: 2.5, height: 18)
                     .offset(x: dropInsertAfter ? 2 : -2)
             }
@@ -1200,6 +1195,86 @@ struct OrbitMacInspectorView: View {
         case .denied: return OrbitL10n.tr("Denied")
         case .idle: return OrbitL10n.tr("Idle")
         }
+    }
+
+    private func subagentTabAvatarInfo(
+        for tab: OrbitSidePanelTab
+    ) -> (seed: String, asset: OrbitSubagentAvatarAsset?, status: OrbitSubagentAvatarStatus)? {
+        guard tab.kind == .subagent || tab.kind == .peerSplit else { return nil }
+
+        let parsedTarget: (hostId: String?, agentId: String?) = {
+            guard let raw = tab.targetId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return (nil, nil)
+            }
+            if let range = raw.range(of: "::") {
+                return (String(raw[..<range.lowerBound]), String(raw[range.upperBound...]))
+            }
+            return (nil, raw)
+        }()
+
+        let resolvedHostId = parsedTarget.hostId
+            ?? tab.hostId
+            ?? store.activeScope?.hostId
+            ?? store.fleet.selectedHostId
+            ?? store.fleet.hosts.first?.hostId
+            ?? ""
+        let targetAgentId = parsedTarget.agentId
+        let providerSubId = tab.providerSubagentId?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if tab.kind == .subagent {
+            let parentId = tab.parentAgentId ?? store.activeScope?.agentId ?? ""
+            let parentHostId = tab.parentHostId ?? store.activeScope?.hostId ?? resolvedHostId
+            if !parentId.isEmpty, !parentHostId.isEmpty {
+                let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
+                let insights = store.stagePool.existingStore(
+                    for: OrbitSessionScopeKey(hostId: parentHostId, agentId: parentId)
+                )?.insights?.subagents ?? []
+                let subagents = OrbitMacStageOverviewLogic.collectSubagents(
+                    hostId: parentHostId,
+                    parentAgentId: parentId,
+                    hostDetailsById: store.fleet.hostDetailsById,
+                    hostsById: hostsById,
+                    insightsSubagents: insights
+                )
+                let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(subagents)
+                if let match = subagents.first(where: { item in
+                    if let targetAgentId, !targetAgentId.isEmpty,
+                       item.childAgentId == targetAgentId || item.rawEntryId == targetAgentId {
+                        return true
+                    }
+                    if let providerSubId, !providerSubId.isEmpty,
+                       item.providerSubagentId == providerSubId || item.rawEntryId == providerSubId {
+                        return true
+                    }
+                    return false
+                }) {
+                    return (match.avatarSeed, avatarsById[match.id], match.avatarStatus)
+                }
+            }
+        }
+
+        if let detail = store.fleet.hostDetailsById[resolvedHostId],
+           let targetAgentId, !targetAgentId.isEmpty,
+           let card = detail.agents.first(where: { $0.agentId == targetAgentId }) {
+            let status: OrbitSubagentAvatarStatus = {
+                if card.isAwaitingPermission { return .awaitingPermission }
+                if card.isForegroundRunning || card.isRunning { return .running }
+                let lower = card.statusLabel.lowercased()
+                if lower.contains("err") || lower.contains("fail") { return .failed }
+                if lower.contains("cancel") || lower.contains("stop") { return .canceled }
+                return tab.kind == .peerSplit ? .idle : .completed
+            }()
+            var assignedAsset: OrbitSubagentAvatarAsset? = nil
+            if tab.kind == .peerSplit, !card.workspaceId.isEmpty {
+                let wsId = card.workspaceId
+                let peers = detail.agents.filter { $0.workspaceId == wsId && $0.archivedAtRfc3339 == nil }
+                assignedAsset = OrbitSubagentAvatarRoster.assign(seeds: peers.map(\.agentId))[card.agentId]
+            }
+            return (card.agentId, assignedAsset, status)
+        }
+
+        let fallbackSeed = targetAgentId ?? providerSubId ?? tab.title
+        return (fallbackSeed, nil, tab.kind == .peerSplit ? .idle : .completed)
     }
 
     private func iconName(for tab: OrbitSidePanelTab) -> String {
@@ -2269,6 +2344,43 @@ private struct OrbitMacInspectorServicesPopover: View {
         } else {
             store.openInspectorTab(.browser, title: script.name, targetId: fallbackUrl)
         }
+    }
+}
+
+/// Isolated hover chrome for Inspector tabs so hovering a single tab reveals its close button
+/// and subtle surface lift at 120Hz without re-evaluating sibling tabs or the Inspector body.
+private struct OrbitInspectorCompactTabPill<Content: View>: View {
+    let isSelected: Bool
+    let isSplit: Bool
+    let isPinned: Bool
+    let palette: OrbitPalette
+    @ViewBuilder let content: (_ isHovered: Bool) -> Content
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        content(isHovered)
+            .padding(.leading, 8)
+            .padding(.trailing, isPinned ? 8 : 5)
+            .frame(height: 24)
+            .background(
+                isSelected ? palette.elevated : (isHovered ? palette.subtleFill : Color.clear),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(
+                        isSelected
+                            ? palette.hairline
+                            : (isSplit ? palette.borderStrong : Color.clear),
+                        lineWidth: 0.5
+                    )
+            )
+            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
+            .onHover { hovering in
+                isHovered = hovering
+            }
     }
 }
 

@@ -121,19 +121,35 @@ extension OrbitMacAppStore {
         var patchObj: [String: Any] = [:]
         if providerChanged {
             patchObj["default_provider"] = providerKey
+            lastHydratedUiDefaultProvider = providerKey
         }
         if modelChanged {
             let value: Any = draftModel ?? NSNull()
             patchObj["default_model_by_provider"] = [providerKey: value]
+            if let draftModel, !draftModel.isEmpty {
+                lastHydratedUiModelByProvider[providerKey] = draftModel
+            } else {
+                lastHydratedUiModelByProvider.removeValue(forKey: providerKey)
+            }
         }
-        if effortChanged, let effort = draftEffort {
-            patchObj["default_effort_by_provider"] = [providerKey: Self.wireEffortKey(effort)]
+        if effortChanged {
+            if let effort = draftEffort {
+                let wire = Self.wireEffortKey(effort)
+                patchObj["default_effort_by_provider"] = [providerKey: wire]
+                lastHydratedUiEffortByProvider[providerKey] = wire
+            } else {
+                patchObj["default_effort_by_provider"] = [providerKey: NSNull()]
+                lastHydratedUiEffortByProvider.removeValue(forKey: providerKey)
+            }
         }
         if fastModeChanged {
             patchObj["default_fast_mode_by_provider"] = [providerKey: draftFastMode]
+            lastHydratedUiFastModeByProvider[providerKey] = draftFastMode
         }
         if modeChanged, draftMode != .plan {
-            patchObj["default_session_mode"] = Self.wireSessionModeKey(draftMode)
+            let wireMode = Self.wireSessionModeKey(draftMode)
+            patchObj["default_session_mode"] = wireMode
+            lastHydratedUiDefaultSessionMode = wireMode
         }
         guard !patchObj.isEmpty else { return }
         enqueueUiPreferencesJsonPatch(patchObj, refreshSidebarAfter: false)
@@ -380,44 +396,71 @@ extension OrbitMacAppStore {
 
         composer.applyRemoteDeliveryMode(OrbitComposerDeliveryMode.fromFfi(prefs.activeTurnSendBehavior))
 
+        // Rebuild per-provider default maps cleanly so clearing a model/effort back to `"default"`
+        // on another device removes stale entries here instead of retaining orphaned values.
+        var nextModels: [FfiProviderKind: String] = [:]
         for (rawProvider, rawModel) in prefs.defaultModelByProvider {
             if let provider = Self.parseProviderKind(rawProvider) {
                 let clean = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty {
-                    draftModelsByProvider[provider] = clean
+                    nextModels[provider] = clean
                 }
             }
         }
+        var nextEfforts: [FfiProviderKind: FfiReasoningEffort] = [:]
         for (rawProvider, rawEffort) in prefs.defaultEffortByProvider {
             if let provider = Self.parseProviderKind(rawProvider),
                let effort = Self.parseReasoningEffort(rawEffort) {
-                draftEffortsByProvider[provider] = effort
+                nextEfforts[provider] = effort
             }
         }
+        var nextFast: [FfiProviderKind: Bool] = [:]
         for (rawProvider, enabled) in prefs.defaultFastModeByProvider {
             if let provider = Self.parseProviderKind(rawProvider) {
-                draftFastModeByProvider[provider] = enabled
+                nextFast[provider] = enabled
             }
         }
 
-        // Only overwrite live draft selectors if no live `"__draft__"` session config has superseded defaults.
-        if !hasHydratedLiveDraftConfig {
+        let modeChangedRemotely = lastHydratedUiDefaultSessionMode != prefs.defaultSessionMode
+        let providerChangedRemotely = lastHydratedUiDefaultProvider != prefs.defaultProvider
+        let modelsChangedRemotely = lastHydratedUiModelByProvider != prefs.defaultModelByProvider
+        let effortsChangedRemotely = lastHydratedUiEffortByProvider != prefs.defaultEffortByProvider
+        let fastChangedRemotely = lastHydratedUiFastModeByProvider != prefs.defaultFastModeByProvider
+
+        draftModelsByProvider = nextModels
+        draftEffortsByProvider = nextEfforts
+        draftFastModeByProvider = nextFast
+
+        lastHydratedUiDefaultSessionMode = prefs.defaultSessionMode
+        lastHydratedUiDefaultProvider = prefs.defaultProvider
+        lastHydratedUiModelByProvider = prefs.defaultModelByProvider
+        lastHydratedUiEffortByProvider = prefs.defaultEffortByProvider
+        lastHydratedUiFastModeByProvider = prefs.defaultFastModeByProvider
+
+        // Always converge explicit remote `defaultSessionMode` updates (e.g. Tauri Settings or
+        // Cloud Sync pull) so Settings → Default Permission Mode stays strictly in sync.
+        if (!hasHydratedLiveDraftConfig || modeChangedRemotely),
+           let parsedMode = Self.parseSessionMode(prefs.defaultSessionMode) {
+            draftMode = parsedMode
+        }
+
+        // Converge provider/model/effort/fast defaults on initial hydration OR whenever another
+        // device explicitly updates those synced defaults (without letting unrelated UI pref
+        // changes like collapsing a sidebar project clobber an active live `"__draft__"` config).
+        if !hasHydratedLiveDraftConfig || providerChangedRemotely {
             if let rawProvider = prefs.defaultProvider,
                let parsedProvider = Self.parseProviderKind(rawProvider) {
                 draftProvider = parsedProvider
             }
-            if let savedModel = draftModelsByProvider[draftProvider] {
-                draftModel = savedModel
-            }
-            if let savedEffort = draftEffortsByProvider[draftProvider] {
-                draftEffort = savedEffort
-            }
-            if let savedFast = draftFastModeByProvider[draftProvider] {
-                draftFastMode = savedFast
-            }
-            if let parsedMode = Self.parseSessionMode(prefs.defaultSessionMode) {
-                draftMode = parsedMode
-            }
+        }
+        if !hasHydratedLiveDraftConfig || providerChangedRemotely || modelsChangedRemotely {
+            draftModel = draftModelsByProvider[draftProvider]
+        }
+        if !hasHydratedLiveDraftConfig || providerChangedRemotely || effortsChangedRemotely {
+            draftEffort = draftEffortsByProvider[draftProvider]
+        }
+        if !hasHydratedLiveDraftConfig || providerChangedRemotely || fastChangedRemotely {
+            draftFastMode = draftFastModeByProvider[draftProvider] ?? false
         }
     }
 

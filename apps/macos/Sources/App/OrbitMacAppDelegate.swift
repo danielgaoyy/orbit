@@ -705,6 +705,10 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     private func presentMediaPreview(item: OrbitMacMediaPreviewItem) {
+        if let workspace = activeWorkspaceController {
+            workspace.presentMediaLightbox(item: item)
+            return
+        }
         let controller = mediaPreviewWindowController ?? OrbitMacMediaPreviewWindowController(
             preferences: preferences,
             onSaveItem: { [weak self] mediaItem, destURL in

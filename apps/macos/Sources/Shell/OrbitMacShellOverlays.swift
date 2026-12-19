@@ -691,7 +691,8 @@ public struct OrbitMacToastBannerView: View {
                                 .padding(.vertical, 3.5)
                                 .background(pal.primary, in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                        .orbitPointingHandCursor()
                     }
 
                     Button {
@@ -703,12 +704,19 @@ public struct OrbitMacToastBannerView: View {
                             .frame(width: 18, height: 18)
                             .background(pal.subtleFill, in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .orbitPointingHandCursor()
                     .accessibilityLabel(OrbitL10n.tr("Dismiss notification"))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .orbitLiquidGlassSurface(cornerRadius: 14, interactive: true)
+                .onHover { hovering in
+                    store.setToastHoverPaused(hovering)
+                }
+                .onDisappear {
+                    store.setToastHoverPaused(false)
+                }
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
@@ -1149,7 +1157,7 @@ public struct OrbitMacSubagentCrewMiniDock: View {
         return store.isOverviewPopoverOpen
     }
 
-    private var activeSubagents: [OrbitOverviewSubagentItem] {
+    private var allSubagents: [OrbitOverviewSubagentItem] {
         guard !isOverviewVisible,
               store.workspacePanel == .conversation,
               !store.isDraftNewSession,
@@ -1158,19 +1166,20 @@ public struct OrbitMacSubagentCrewMiniDock: View {
         }
         let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
         let insightsSubagents = store.activeStageStore?.insights?.subagents ?? []
-        let all = OrbitMacStageOverviewLogic.collectSubagents(
+        return OrbitMacStageOverviewLogic.collectSubagents(
             hostId: scope.hostId,
             parentAgentId: scope.agentId,
             hostDetailsById: store.fleet.hostDetailsById,
             hostsById: hostsById,
             insightsSubagents: insightsSubagents
         )
-        return all.filter(\.isActive)
     }
 
     public var body: some View {
         let pal = palette
-        let active = activeSubagents
+        let all = allSubagents
+        let active = all.filter(\.isActive)
+        let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(all)
 
         Group {
             if !active.isEmpty {
@@ -1183,9 +1192,10 @@ public struct OrbitMacSubagentCrewMiniDock: View {
                             } label: {
                                 HStack(spacing: 6) {
                                     OrbitSubagentAvatarView(
-                                        seed: item.id,
+                                        seed: item.avatarSeed,
                                         size: 20,
-                                        statusDotColor: dotColor
+                                        assetOverride: avatarsById[item.id],
+                                        status: item.avatarStatus
                                     )
                                     Text(item.title)
                                         .font(.system(size: 11.5, weight: .medium))

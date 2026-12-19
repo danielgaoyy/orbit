@@ -133,6 +133,18 @@ public final class OrbitMacAppStore {
     @ObservationIgnored
     var pendingSidebarRefreshAfterUiPrefsWrite: Bool = false
     @ObservationIgnored
+    var pendingUiPreferencesHydrationAfterWrite: Bool = false
+    @ObservationIgnored
+    var lastHydratedUiDefaultSessionMode: String? = nil
+    @ObservationIgnored
+    var lastHydratedUiDefaultProvider: String? = nil
+    @ObservationIgnored
+    var lastHydratedUiModelByProvider: [String: String] = [:]
+    @ObservationIgnored
+    var lastHydratedUiEffortByProvider: [String: String] = [:]
+    @ObservationIgnored
+    var lastHydratedUiFastModeByProvider: [String: Bool] = [:]
+    @ObservationIgnored
     var uiPreferencesWriteTailTask: Task<Void, Never>?
     @ObservationIgnored
     var settingsRefreshGeneration: UInt64 = 0
@@ -213,6 +225,9 @@ public final class OrbitMacAppStore {
     private var sidebarSearchTask: Task<Void, Never>?
     @ObservationIgnored
     private var toastClearTask: Task<Void, Never>?
+    private var toastRemainingDuration: TimeInterval = 3.5
+    private var toastScheduledAt: Date?
+    public private(set) var isToastHoverPaused: Bool = false
     @ObservationIgnored
     private var inspectorRefreshGeneration: UInt64 = 0
     @ObservationIgnored
@@ -435,10 +450,10 @@ public final class OrbitMacAppStore {
         fleet.selectedHostId ?? fleet.hosts.first?.hostId
     }
 
-    /// Whether the currently active host is the local Mac daemon. Fails closed (`false`)
+    /// Whether the specified host is the local Mac daemon. Fails closed (`false`)
     /// when unknown so remote host paths are never read off the local Mac filesystem.
-    public var isActiveHostLocal: Bool {
-        guard let hostId = activeComposerHostId else { return false }
+    public func isHostLocal(_ hostId: String) -> Bool {
+        guard !hostId.isEmpty else { return false }
         if let card = fleet.hostDetailsById[hostId]?.host {
             return card.isLocal
         }
@@ -446,6 +461,13 @@ public final class OrbitMacAppStore {
             return card.isLocal
         }
         return false
+    }
+
+    /// Whether the currently active host is the local Mac daemon. Fails closed (`false`)
+    /// when unknown so remote host paths are never read off the local Mac filesystem.
+    public var isActiveHostLocal: Bool {
+        guard let hostId = activeComposerHostId else { return false }
+        return isHostLocal(hostId)
     }
 
     public var activeProviderCatalogs: [FfiProviderModelCatalog] {
@@ -747,9 +769,10 @@ public final class OrbitMacAppStore {
             self.eventBridge = bridge
 
             let core = opened.session.core
-            // Hydrate persisted sidebar sort/filter/collapse preferences BEFORE subscribing live
-            // events or connecting hosts so cold-launch auto-selection never races with stale
-            // defaults and gets retroactively collapsed or filtered out.
+            // Seed any unset local macOS preferences at timestamp `1` (strictly `only_if_unset`,
+            // never overwriting newer synced values from daemon/Cloud Vault), then hydrate the
+            // merged cross-device preferences BEFORE subscribing live events or connecting hosts.
+            await seedLocalUiPreferencesIfUnset(core: core)
             _ = await hydrateSidebarUiPreferences(core: core)
 
             await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
@@ -930,6 +953,12 @@ public final class OrbitMacAppStore {
         uiPreferencesWriteTailTask = nil
         inFlightUiPreferenceWrites = 0
         pendingSidebarRefreshAfterUiPrefsWrite = false
+        pendingUiPreferencesHydrationAfterWrite = false
+        lastHydratedUiDefaultSessionMode = nil
+        lastHydratedUiDefaultProvider = nil
+        lastHydratedUiModelByProvider.removeAll()
+        lastHydratedUiEffortByProvider.removeAll()
+        lastHydratedUiFastModeByProvider.removeAll()
         sideQuestionFlushTask?.cancel()
         sideQuestionFlushTask = nil
         sideQuestionFlushToken &+= 1
@@ -1630,7 +1659,15 @@ public final class OrbitMacAppStore {
         let targetDraftKey = composer.activeDraftKey
         Task { @MainActor [weak self] in
             let png: Data? = await Task.detached(priority: .userInitiated) {
-                NSBitmapImageRep(data: tiffData)?.representation(using: .png, properties: [:])
+                if let direct = NSBitmapImageRep(data: tiffData)?.representation(using: .png, properties: [:]) {
+                    return direct
+                }
+                if let nsImage = NSImage(data: tiffData),
+                   let tiff = nsImage.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff) {
+                    return rep.representation(using: .png, properties: [:])
+                }
+                return nil
             }.value
             guard let self else {
                 onSettled?(false)
@@ -1656,7 +1693,7 @@ public final class OrbitMacAppStore {
         }
     }
 
-    /// Stages real PNG bytes onto the target host via Rust `stageHostAttachmentBytes` (never drops
+    /// Stages real image bytes onto the target host via Rust `stageHostAttachmentBytes` (never drops
     /// image bytes or invents nonexistent `@clipboard-image-*` paths!).
     public func stageClipboardImageAttachment(
         pngData: Data,
@@ -1668,33 +1705,55 @@ public final class OrbitMacAppStore {
             onSettled?(false)
             return
         }
-        let targetDraftKey = expectedDraftKey ?? composer.activeDraftKey
-        guard !targetDraftKey.isEmpty,
-              let desktop = session?.desktop,
+        guard let desktop = session?.desktop,
               let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else {
             showToast(OrbitL10n.tr("Connect a host before pasting images"))
             onSettled?(false)
             return
         }
+        let resolvedDraftKey: String = {
+            if let expectedDraftKey, !expectedDraftKey.isEmpty { return expectedDraftKey }
+            if !composer.activeDraftKey.isEmpty { return composer.activeDraftKey }
+            return OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: activeScope?.agentId)
+        }()
+        guard !resolvedDraftKey.isEmpty else {
+            onSettled?(false)
+            return
+        }
         Task { @MainActor [weak self] in
             do {
+                async let thumbTask: (image: NSImage?, jpegData: Data?) = Task.detached(priority: .utility) {
+                    let img = OrbitMacComposerThumbnailCache.downsampleThumbnail(from: pngData)
+                    let data = img?.tiffRepresentation
+                        .flatMap { NSBitmapImageRep(data: $0) }?
+                        .representation(using: .jpeg, properties: [.compressionFactor: 0.82])
+                    return (img, data)
+                }.value
+
                 let staged: FfiStagedAttachmentInfo = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     try desktop.stageHostAttachmentBytes(hostId: hostId, filename: filename, bytes: pngData)
+                }
+                let thumbResult = await thumbTask
+                if let thumbImg = thumbResult.image {
+                    OrbitMacComposerThumbnailCache.shared.store(thumbImg, forKey: "\(hostId)::\(staged.path)")
                 }
                 guard let self else {
                     onSettled?(false)
                     return
                 }
-                var list = self.attachmentsByDraftKey[targetDraftKey] ?? []
-                list.append(
-                    OrbitMacComposerAttachment(
-                        displayName: filename,
-                        referencePath: staged.path,
-                        isImage: true
-                    )
+                if !self.composer.activeDraftKey.isEmpty, self.composer.activeDraftKey != resolvedDraftKey {
+                    onSettled?(false)
+                    return
+                }
+                let rich = OrbitMacRichAttachment(
+                    kind: .image(thumbnailData: thumbResult.jpegData),
+                    displayName: filename,
+                    referencePath: staged.path,
+                    sizeBytes: staged.sizeBytes,
+                    wasStagedToHost: true,
+                    isUploading: false
                 )
-                self.attachmentsByDraftKey[targetDraftKey] = list
-                self.syncRichAttachmentsToDraftStore(forDraftKey: targetDraftKey)
+                self.addRichAttachment(rich, forDraftKey: resolvedDraftKey)
                 self.showToast(OrbitL10n.fmt("Attached %@", filename))
                 onSettled?(true)
             } catch {
@@ -1775,28 +1834,22 @@ public final class OrbitMacAppStore {
         }
 
         guard let scope = activeScope else { return }
-        let behavior = composer.effectiveDeliveryMode.ffiBehavior
 
         do {
-            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.sendPromptWithBehavior(
-                    req: FfiSendPromptWithBehaviorRequest(
-                        hostId: scope.hostId,
-                        agentId: scope.agentId,
-                        prompt: composedPrompt,
-                        displayPrompt: rawText.isEmpty ? nil : rawText,
-                        badges: [],
-                        behavior: behavior,
-                        messageId: UUID().uuidString
-                    )
-                )
-            }
+            let dispatchMode = try await dispatchPromptRespectingActiveTurnBehavior(
+                to: scope,
+                prompt: composedPrompt,
+                displayPrompt: rawText.isEmpty ? nil : rawText,
+                badges: [],
+                steerOverride: nil,
+                core: core
+            )
             // Clear only the submitted draftKey post-await so switching sessions mid-send
             // never wipes the newly focused session's draft.
             composer.clearDraft(forKey: draftKey, core: core)
             publishLiveComposerDraft(forDraftKey: draftKey, text: "", immediate: true)
             attachmentsByDraftKey.removeValue(forKey: draftKey)
-            if activeScope == scope {
+            if activeScope == scope && dispatchMode != .enqueueServer {
                 stageScrollToBottomNonce &+= 1
             }
         } catch {
@@ -2523,6 +2576,92 @@ public final class OrbitMacAppStore {
         }
     }
 
+    /// Resolves a multi-image attachment group off-main and presents all items together in the
+    /// in-window Lightbox gallery so `←` / `→` arrows and the filmstrip glide seamlessly across them.
+    public func openMediaGallery(
+        entries: [(pathOrUrl: String, alt: String, mediaKind: String)],
+        initialIndex: Int
+    ) {
+        guard !entries.isEmpty else { return }
+        let clampedIndex = min(max(0, initialIndex), entries.count - 1)
+        if entries.count == 1 {
+            let single = entries[0]
+            openMediaPreview(pathOrUrl: single.pathOrUrl, alt: single.alt, mediaKind: single.mediaKind)
+            return
+        }
+
+        let core = session?.core
+        let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId
+        let cwd = activeCwd
+
+        Task { @MainActor [weak self] in
+            var resolvedItems: [OrbitMacMediaPreviewItem] = []
+            var mappedInitialIndex = 0
+            for (idx, entry) in entries.enumerated() {
+                let trimmed = entry.pathOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, !Self.isFileSchemeURL(trimmed) else { continue }
+                if let direct = Self.isAllowedDirectRemoteMediaURL(trimmed) {
+                    let modality = OrbitMacMediaModality.classify(mediaKind: entry.mediaKind, mimeType: "", pathOrUrl: trimmed)
+                    let title = entry.alt.isEmpty ? (direct.lastPathComponent.isEmpty ? trimmed : direct.lastPathComponent) : entry.alt
+                    if idx == clampedIndex { mappedInitialIndex = resolvedItems.count }
+                    resolvedItems.append(
+                        OrbitMacMediaPreviewItem(
+                            sourcePathOrUrl: trimmed,
+                            resolvedURL: direct,
+                            displayTitle: title,
+                            modality: modality,
+                            mimeType: "",
+                            hostId: hostId,
+                            cwd: cwd
+                        )
+                    )
+                    continue
+                }
+                guard let core, let hostId else { continue }
+                if let resolved: FfiMediaUrl = try? await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated, {
+                    try core.resolveMediaUrl(hostId: hostId, cwd: cwd, path: trimmed)
+                }), let url = URL(string: resolved.url) {
+                    let modality = OrbitMacMediaModality.classify(
+                        mediaKind: resolved.modality.isEmpty ? entry.mediaKind : resolved.modality,
+                        mimeType: resolved.mimeType,
+                        pathOrUrl: resolved.filename.isEmpty ? trimmed : resolved.filename
+                    )
+                    let title = !entry.alt.isEmpty
+                        ? entry.alt
+                        : (!resolved.filename.isEmpty ? resolved.filename : (trimmed as NSString).lastPathComponent)
+                    if idx == clampedIndex { mappedInitialIndex = resolvedItems.count }
+                    resolvedItems.append(
+                        OrbitMacMediaPreviewItem(
+                            sourcePathOrUrl: trimmed,
+                            resolvedURL: url,
+                            displayTitle: title,
+                            modality: modality,
+                            mimeType: resolved.mimeType,
+                            hostId: hostId,
+                            cwd: cwd
+                        )
+                    )
+                }
+            }
+            guard let self, !resolvedItems.isEmpty else { return }
+            let primary = resolvedItems[min(mappedInitialIndex, resolvedItems.count - 1)]
+            let combined = OrbitMacMediaPreviewItem(
+                id: primary.id,
+                sourcePathOrUrl: primary.sourcePathOrUrl,
+                resolvedURL: primary.resolvedURL,
+                displayTitle: primary.displayTitle,
+                modality: primary.modality,
+                mimeType: primary.mimeType,
+                hostId: primary.hostId,
+                cwd: primary.cwd,
+                previewURL: primary.previewURL,
+                galleryItems: resolvedItems,
+                initialIndex: mappedInitialIndex
+            )
+            self.onPresentMediaPreview?(combined)
+        }
+    }
+
     public func saveMediaItem(_ item: OrbitMacMediaPreviewItem, to destinationURL: URL) {
         let desktop = session?.desktop
         Task { @MainActor [weak self] in
@@ -2610,26 +2749,69 @@ public final class OrbitMacAppStore {
         )
         toastBanner = message
         ui.activeToast = toast
+        toastRemainingDuration = max(1.5, durationSeconds)
+        toastScheduledAt = nil
         toastClearTask?.cancel()
-        let nanos = UInt64(max(1.5, durationSeconds) * 1_000_000_000)
+        toastClearTask = nil
+        if !isToastHoverPaused {
+            scheduleToastAutoDismiss(toastId: toast.id, message: message, delaySeconds: toastRemainingDuration)
+        }
+    }
+
+    /// Linear-style attention respect: hovering over a toast freezes its auto-dismiss timer so the
+    /// user never loses an Undo button or error detail mid-read; moving away resumes cleanly.
+    public func setToastHoverPaused(_ paused: Bool) {
+        guard isToastHoverPaused != paused else { return }
+        isToastHoverPaused = paused
+        guard let active = ui.activeToast else {
+            toastClearTask?.cancel()
+            toastClearTask = nil
+            toastScheduledAt = nil
+            return
+        }
+        if paused {
+            if let started = toastScheduledAt {
+                let elapsed = Date().timeIntervalSince(started)
+                toastRemainingDuration = max(1.2, toastRemainingDuration - elapsed)
+            }
+            toastClearTask?.cancel()
+            toastClearTask = nil
+            toastScheduledAt = nil
+        } else {
+            scheduleToastAutoDismiss(
+                toastId: active.id,
+                message: active.message,
+                delaySeconds: max(1.2, toastRemainingDuration)
+            )
+        }
+    }
+
+    private func scheduleToastAutoDismiss(toastId: String, message: String, delaySeconds: TimeInterval) {
+        toastClearTask?.cancel()
+        toastScheduledAt = Date()
+        let nanos = UInt64(max(0.5, delaySeconds) * 1_000_000_000)
         toastClearTask = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(nanoseconds: nanos)
             } catch {
                 return
             }
-            if self?.ui.activeToast?.id == toast.id {
-                self?.ui.activeToast = nil
+            guard let self, !self.isToastHoverPaused else { return }
+            if self.ui.activeToast?.id == toastId {
+                self.ui.activeToast = nil
             }
-            if self?.toastBanner == message {
-                self?.toastBanner = nil
+            if self.toastBanner == message {
+                self.toastBanner = nil
             }
+            self.toastScheduledAt = nil
         }
     }
 
     public func dismissToast() {
         toastClearTask?.cancel()
         toastClearTask = nil
+        toastScheduledAt = nil
+        isToastHoverPaused = false
         ui.activeToast = nil
         toastBanner = nil
     }

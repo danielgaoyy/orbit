@@ -2301,10 +2301,8 @@ struct OrbitMacSettingsCloudSyncView: View {
                         activeAuthFlow = nil
                         if let nextStatus = poll.syncStatus {
                             store.cloudSyncStatus = nextStatus
-                        } else {
-                            await refreshCloudStatus()
                         }
-                        await store.refreshFleetAndActiveStage()
+                        await store.reconcileAfterCloudSyncCompletion()
                         store.showToast(OrbitL10n.tr("Signed in to Orbit Cloud Sync"), style: .success)
                         return
                     case .expired:
@@ -2353,8 +2351,7 @@ struct OrbitMacSettingsCloudSyncView: View {
             lastSyncSummary = result
             deviceLinkInput = ""
             showDeviceLinkImport = false
-            await refreshCloudStatus()
-            await store.refreshFleetAndActiveStage()
+            await store.reconcileAfterCloudSyncCompletion()
             store.showToast(OrbitL10n.tr("Device linked & vault synced"), style: .success)
         } catch {
             cloudError = error.localizedDescription
@@ -2380,6 +2377,7 @@ struct OrbitMacSettingsCloudSyncView: View {
         cloudError = nil
         defer { isUnlockingVault = false }
         do {
+            await store.seedLocalUiPreferencesIfUnset(core: core)
             let result = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.cloudSyncUnlockWithPassphrase(passphrase: pass)
             }
@@ -2387,8 +2385,7 @@ struct OrbitMacSettingsCloudSyncView: View {
             passphraseInput = ""
             confirmPassphraseInput = ""
             generatedRecoveryKey = nil
-            await refreshCloudStatus()
-            await store.refreshFleetAndActiveStage()
+            await store.reconcileAfterCloudSyncCompletion()
             store.showToast(OrbitL10n.tr("E2EE Cloud Vault unlocked"), style: .success)
         } catch {
             cloudError = error.localizedDescription
@@ -2406,8 +2403,7 @@ struct OrbitMacSettingsCloudSyncView: View {
                 try core.cloudSyncNow()
             }
             lastSyncSummary = result
-            await refreshCloudStatus()
-            await store.refreshFleetAndActiveStage()
+            await store.reconcileAfterCloudSyncCompletion()
             store.showToast(OrbitL10n.tr("Cloud Sync completed"), style: .success)
         } catch {
             cloudError = error.localizedDescription

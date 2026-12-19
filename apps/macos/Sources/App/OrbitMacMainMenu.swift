@@ -232,6 +232,8 @@ enum OrbitMacMainMenu {
             makeItem(
                 title: OrbitL10n.tr("Rename Conversation"),
                 action: #selector(OrbitMacAppDelegate.renameConversationAction(_:)),
+                keyEquivalent: "r",
+                modifiers: [.command, .shift],
                 target: delegate
             )
         )
@@ -239,6 +241,8 @@ enum OrbitMacMainMenu {
             makeItem(
                 title: OrbitL10n.tr("Pin Conversation"),
                 action: #selector(OrbitMacAppDelegate.togglePinConversationAction(_:)),
+                keyEquivalent: "p",
+                modifiers: [.command, .option],
                 target: delegate
             )
         )
@@ -294,6 +298,8 @@ enum OrbitMacMainMenu {
             makeItem(
                 title: OrbitL10n.tr("Archive Conversation"),
                 action: #selector(OrbitMacAppDelegate.archiveConversationAction(_:)),
+                keyEquivalent: "e",
+                modifiers: [.command, .shift],
                 target: delegate
             )
         )

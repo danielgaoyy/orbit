@@ -796,16 +796,12 @@ private struct OrbitMacCommandPaletteContentView: View {
                             .font(.system(size: 13))
                             .foregroundStyle(palette.fgFaint)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .orbitPointingHandCursor()
                     .help(OrbitL10n.tr("Clear search"))
                 }
 
-                Text("ESC")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.fgFaint)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                OrbitMacKbdBadge("Esc", compact: true)
             }
             .padding(.horizontal, 16)
             .frame(height: 50)
@@ -881,15 +877,33 @@ private struct OrbitMacCommandPaletteContentView: View {
                                     .strokeBorder(active ? palette.borderDefault : Color.clear, lineWidth: 0.5)
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .orbitPointingHandCursor()
                 }
 
                 Spacer(minLength: 8)
 
-                Text("↑↓ \(OrbitL10n.tr("Navigate")) · ↵ \(OrbitL10n.tr("Open")) · Esc \(OrbitL10n.tr("Close"))")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.fgFaint)
-                    .lineLimit(1)
+                HStack(spacing: 10) {
+                    HStack(spacing: 4) {
+                        OrbitMacKbdBadge(keys: ["↑", "↓"], compact: true)
+                        Text(OrbitL10n.tr("Navigate"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.fgFaint)
+                    }
+                    HStack(spacing: 4) {
+                        OrbitMacKbdBadge("↵", compact: true)
+                        Text(OrbitL10n.tr("Open"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.fgFaint)
+                    }
+                    HStack(spacing: 4) {
+                        OrbitMacKbdBadge("Esc", compact: true)
+                        Text(OrbitL10n.tr("Close"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.fgFaint)
+                    }
+                }
+                .lineLimit(1)
             }
             .padding(.horizontal, 12)
             .frame(height: 36)
@@ -2610,12 +2624,7 @@ private struct OrbitMacPaletteRowView: View, Equatable {
                 }
 
                 if let hint = row.shortcutHint, !hint.isEmpty {
-                    Text(hint)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(palette.fgFaint)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    OrbitMacKbdBadge(hint, compact: true)
                 }
             }
             .padding(.horizontal, 10)
@@ -2627,13 +2636,16 @@ private struct OrbitMacPaletteRowView: View, Equatable {
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(
-                        row.isAttention && isSelected ? palette.warning.opacity(0.45) : Color.clear,
+                        isSelected
+                            ? (row.isAttention ? palette.warning.opacity(0.48) : palette.link.opacity(palette.isDark ? 0.28 : 0.22))
+                            : Color.clear,
                         lineWidth: 0.75
                     )
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor()
     }
 
     @ViewBuilder

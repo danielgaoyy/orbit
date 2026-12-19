@@ -1286,13 +1286,9 @@ public struct OrbitMacComposerPlanShelfView: View {
                     HStack(spacing: 8) {
                         Button {
                             guard !hasPendingDecisions else { return }
-                            var next = pref
-                            next.open.toggle()
-                            next.autoCollapsed = false
-                            OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
-                                storedPreference = next
-                                store.composerParity.planShelfCache.save(scope: scope, preference: next)
-                            }
+                            let next = OrbitPlanShelfModel.toggledOpen(preference: pref, plan: plan)
+                            storedPreference = next
+                            store.composerParity.planShelfCache.save(scope: scope, preference: next)
                         } label: {
                             HStack(spacing: 8) {
                                 OrbitMacPlanProgressRing(
@@ -1341,7 +1337,7 @@ public struct OrbitMacComposerPlanShelfView: View {
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(palette.fgMuted)
                                     .rotationEffect(.degrees(isOpen ? 180 : 0))
-                                    .animation(OrbitMotion.resolve(OrbitMotion.panel, reduceMotion: reduceMotion), value: isOpen)
+                                    .animation(OrbitMotion.resolve(OrbitMacDisclosureMotion.curve, reduceMotion: reduceMotion), value: isOpen)
                             }
                             .padding(.leading, 13)
                             .padding(.trailing, plan.canDismiss ? 6 : 13)
@@ -1375,9 +1371,14 @@ public struct OrbitMacComposerPlanShelfView: View {
                     .background(isHeaderHovered && !hasPendingDecisions ? palette.subtleFill.opacity(0.55) : Color.clear)
                     .onHover { isHeaderHovered = $0 }
 
-                    // Expanded Checklist Body
-                    if isOpen {
-                        OrbitMacHairline()
+                    // Expanded Checklist Body (bottom-anchored so checklist rows stay motionless
+                    // while the top header glides smoothly down toward the stationary Composer).
+                    OrbitMacCollapsibleRegion(
+                        isExpanded: isOpen,
+                        anchor: .bottom,
+                        resetIdentity: scope,
+                        showTopHairline: true
+                    ) {
                         ScrollView(.vertical, showsIndicators: true) {
                             VStack(alignment: .leading, spacing: 5) {
                                 ForEach(plan.rows) { row in
@@ -1392,7 +1393,6 @@ public struct OrbitMacComposerPlanShelfView: View {
                             .padding(.vertical, 9)
                         }
                         .frame(maxHeight: 176)
-                        .transition(.opacity)
                     }
                 }
                 .opacity(hasPendingDecisions ? 0.72 : 1.0)
@@ -1651,10 +1651,8 @@ public struct OrbitMacComposerGoalShelfView: View {
                             if next.open {
                                 next.settledLive = false
                             }
-                            OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
-                                storedPreference = next
-                                store.composerParity.goalShelfCache.save(scope: scope, preference: next)
-                            }
+                            storedPreference = next
+                            store.composerParity.goalShelfCache.save(scope: scope, preference: next)
                         } label: {
                             HStack(spacing: 7) {
                                 goalStatusIcon(for: goal.status, palette: palette)
@@ -1701,7 +1699,7 @@ public struct OrbitMacComposerGoalShelfView: View {
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(palette.fgMuted)
                                     .rotationEffect(.degrees(isOpen ? 180 : 0))
-                                    .animation(OrbitMotion.resolve(OrbitMotion.panel, reduceMotion: reduceMotion), value: isOpen)
+                                    .animation(OrbitMotion.resolve(OrbitMacDisclosureMotion.curve, reduceMotion: reduceMotion), value: isOpen)
                             }
                             .padding(.leading, 13)
                             .padding(.trailing, 4)
@@ -1772,9 +1770,13 @@ public struct OrbitMacComposerGoalShelfView: View {
                         .padding(.trailing, 8)
                     }
 
-                    // Expanded Details
-                    if isOpen {
-                        OrbitMacHairline()
+                    // Expanded Details (bottom-anchored so goal content stays motionless above Composer).
+                    OrbitMacCollapsibleRegion(
+                        isExpanded: isOpen,
+                        anchor: .bottom,
+                        resetIdentity: "\(scope)::\(goal.goalId)",
+                        showTopHairline: true
+                    ) {
                         ScrollView(.vertical, showsIndicators: true) {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text(goal.objective)
@@ -1884,7 +1886,6 @@ public struct OrbitMacComposerGoalShelfView: View {
                             .padding(.vertical, 10)
                         }
                         .frame(maxHeight: 224)
-                        .transition(.opacity)
                     }
                 }
                 .opacity(hasPendingDecisions ? 0.72 : 1.0)
@@ -2502,7 +2503,80 @@ public struct OrbitMacReplaceGoalConfirmSheet: View {
     }
 }
 
-// MARK: - 5. Docked Queued Prompts Strip Above Composer (Drag Reorder, Steer Now, Edit, Remove)
+// MARK: - 5. Docked Queued Prompts Strip Above Composer (Live-Swap Drag Reorder, Text Actions, Real Thumbnails)
+
+/// Pure Plan-A displacement math for live-swap vertical drag reordering inside `OrbitMacComposerQueueStripView`.
+/// Keeps `ForEach` view identity stable during an active drag so SwiftUI never cancels gestures or flickers,
+/// while neighbors smoothly glide into vacated slots as the dragged row crosses each midpoint.
+public enum OrbitMacQueuedReorderMath {
+    public static let rowHeight: CGFloat = 28
+    public static let rowSpacing: CGFloat = 2
+    public static let rowPitch: CGFloat = rowHeight + rowSpacing
+
+    public static func clampDelta(
+        _ delta: CGFloat,
+        fromIndex: Int,
+        count: Int,
+        rowPitch: CGFloat = rowPitch
+    ) -> CGFloat {
+        guard count > 1, fromIndex >= 0, fromIndex < count, rowPitch > 0 else {
+            return 0
+        }
+        let minDelta = -CGFloat(fromIndex) * rowPitch
+        let maxDelta = CGFloat(count - 1 - fromIndex) * rowPitch
+        return min(max(delta, minDelta), maxDelta)
+    }
+
+    public static func targetIndex(
+        fromIndex: Int,
+        translationY: CGFloat,
+        count: Int,
+        rowPitch: CGFloat = rowPitch
+    ) -> Int {
+        guard count > 1, fromIndex >= 0, fromIndex < count, rowPitch > 0 else {
+            return max(0, min(fromIndex, max(0, count - 1)))
+        }
+        let clamped = clampDelta(translationY, fromIndex: fromIndex, count: count, rowPitch: rowPitch)
+        let slotShift = Int((clamped / rowPitch).rounded())
+        return min(max(0, fromIndex + slotShift), count - 1)
+    }
+
+    public static func neighborOffset(
+        index: Int,
+        fromIndex: Int,
+        overIndex: Int,
+        rowPitch: CGFloat = rowPitch
+    ) -> CGFloat {
+        guard index != fromIndex, fromIndex != overIndex else { return 0 }
+        if fromIndex < overIndex, index > fromIndex, index <= overIndex {
+            return -rowPitch
+        }
+        if fromIndex > overIndex, index >= overIndex, index < fromIndex {
+            return rowPitch
+        }
+        return 0
+    }
+
+    public static func reordered<T>(_ items: [T], fromIndex: Int, toIndex: Int) -> [T] {
+        guard fromIndex != toIndex,
+              items.indices.contains(fromIndex),
+              items.indices.contains(toIndex) else {
+            return items
+        }
+        var copy = items
+        let moved = copy.remove(at: fromIndex)
+        copy.insert(moved, at: toIndex)
+        return copy
+    }
+}
+
+private struct OrbitQueuedDragSession: Equatable {
+    let queueId: String
+    let fromIndex: Int
+    var overIndex: Int
+    var translationY: CGFloat
+    var isSettling: Bool = false
+}
 
 public struct OrbitMacComposerQueueStripView: View {
     @Bindable var store: OrbitMacAppStore
@@ -2513,7 +2587,12 @@ public struct OrbitMacComposerQueueStripView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dropTargetQueueId: String? = nil
+    @State private var optimisticOrder: [FfiQueuedPrompt]? = nil
+    @State private var dragSession: OrbitQueuedDragSession? = nil
+    @State private var dragEpoch: UInt64 = 0
+    @State private var pendingSettleOrder: [FfiQueuedPrompt]? = nil
+
+    private static let dragCoordinateSpaceName = "orbitQueueShelfSpace"
 
     public init(
         store: OrbitMacAppStore,
@@ -2529,25 +2608,64 @@ public struct OrbitMacComposerQueueStripView: View {
         self.queuedPrompts = queuedPrompts
     }
 
+    private var displayItems: [FfiQueuedPrompt] {
+        optimisticOrder ?? queuedPrompts
+    }
+
     public var body: some View {
-        if queuedPrompts.isEmpty {
+        let items = displayItems
+        if items.isEmpty {
             EmptyView()
         } else {
             let palette = preferences.resolvedPalette(for: colorScheme)
-            let canDrag = queuedPrompts.count > 1
+            let canDrag = items.count > 1
             let hideSteer = store.isActiveSessionPersonalRouter
+            let isAnyDragging = dragSession != nil
+            let isLocalHost = store.isHostLocal(hostId)
+            let resolvedCwd = store.activeCwd
+            let core = store.session?.core
 
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(queuedPrompts.enumerated()), id: \.element.queueId) { idx, item in
+                VStack(alignment: .leading, spacing: OrbitMacQueuedReorderMath.rowSpacing) {
+                    ForEach(Array(items.enumerated()), id: \.element.queueId) { idx, item in
+                        let isDragged = dragSession?.queueId == item.queueId
+                        let isSettling = isDragged && (dragSession?.isSettling == true)
+                        let rowOffsetY: CGFloat = {
+                            guard let session = dragSession else { return 0 }
+                            if session.queueId == item.queueId {
+                                return session.translationY
+                            }
+                            return OrbitMacQueuedReorderMath.neighborOffset(
+                                index: idx,
+                                fromIndex: session.fromIndex,
+                                overIndex: session.overIndex
+                            )
+                        }()
+
                         OrbitMacQueuedPromptRowView(
                             item: item,
+                            hostId: hostId,
+                            cwd: resolvedCwd,
+                            isLocalHost: isLocalHost,
+                            core: core,
                             canDrag: canDrag,
                             canMoveUp: idx > 0,
-                            canMoveDown: idx < queuedPrompts.count - 1,
+                            canMoveDown: idx < items.count - 1,
                             hideSteer: hideSteer,
-                            isDropTargeted: dropTargetQueueId == item.queueId,
+                            isDragged: isDragged,
+                            isSettling: isSettling,
+                            isAnyDragging: isAnyDragging,
                             palette: palette,
+                            dragCoordinateSpaceName: Self.dragCoordinateSpaceName,
+                            onDragChanged: { rawTranslationY in
+                                handleDragChanged(queueId: item.queueId, rawTranslationY: rawTranslationY)
+                            },
+                            onDragEnded: { rawTranslationY in
+                                handleDragEnded(queueId: item.queueId, rawTranslationY: rawTranslationY)
+                            },
+                            onOpenImageGallery: { entries, initialIndex in
+                                store.openMediaGallery(entries: entries, initialIndex: initialIndex)
+                            },
                             onSteer: {
                                 store.steerQueuedPrompt(hostId: hostId, agentId: agentId, queueId: item.queueId)
                             },
@@ -2564,57 +2682,364 @@ public struct OrbitMacComposerQueueStripView: View {
                                 moveItem(fromIndex: idx, toIndex: idx + 1)
                             }
                         )
-                        .draggable(item.queueId)
-                        .dropDestination(for: String.self) { droppedIds, _ in
-                            dropTargetQueueId = nil
-                            guard let draggedId = droppedIds.first,
-                                  draggedId != item.queueId,
-                                  let fromIdx = queuedPrompts.firstIndex(where: { $0.queueId == draggedId }),
-                                  let toIdx = queuedPrompts.firstIndex(where: { $0.queueId == item.queueId }) else {
-                                return false
-                            }
-                            moveItem(fromIndex: fromIdx, toIndex: toIdx)
-                            return true
-                        } isTargeted: { targeted in
-                            let nextTarget = targeted ? item.queueId : (dropTargetQueueId == item.queueId ? nil : dropTargetQueueId)
-                            if dropTargetQueueId != nextTarget {
-                                OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
-                                    dropTargetQueueId = nextTarget
-                                }
-                            }
-                        }
+                        .offset(y: rowOffsetY)
+                        .zIndex(isDragged ? 10 : 0)
+                        .animation(
+                            isDragged
+                                ? nil
+                                : OrbitMotion.resolve(
+                                    .interactiveSpring(response: 0.20, dampingFraction: 0.86),
+                                    reduceMotion: reduceMotion
+                                ),
+                            value: dragSession?.overIndex
+                        )
                     }
                 }
+                .coordinateSpace(name: Self.dragCoordinateSpaceName)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
             }
             .frame(maxHeight: 156)
             .orbitLiquidGlassSurface(cornerRadius: 16)
             .environment(\.orbitPalette, palette)
+            .onChange(of: queuedPrompts) { _, updated in
+                if let session = dragSession {
+                    let currentIds = Set(displayItems.map(\.queueId))
+                    let updatedIds = Set(updated.map(\.queueId))
+                    if currentIds != updatedIds || session.isSettling {
+                        dragEpoch &+= 1
+                        dragSession = nil
+                        pendingSettleOrder = nil
+                        optimisticOrder = nil
+                    }
+                } else {
+                    optimisticOrder = nil
+                }
+            }
+        }
+    }
+
+    private func flushPendingSettleIfNeeded() {
+        guard let pending = pendingSettleOrder else { return }
+        pendingSettleOrder = nil
+        dragEpoch &+= 1
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            optimisticOrder = pending
+            dragSession = nil
+        }
+        store.reorderQueuedPrompts(
+            hostId: hostId,
+            agentId: agentId,
+            orderedIds: pending.map(\.queueId)
+        )
+    }
+
+    private func handleDragChanged(queueId: String, rawTranslationY: CGFloat) {
+        if dragSession?.isSettling == true {
+            flushPendingSettleIfNeeded()
+        }
+        let items = displayItems
+        guard items.count > 1 else { return }
+
+        if var active = dragSession, active.queueId == queueId {
+            let clamped = OrbitMacQueuedReorderMath.clampDelta(
+                rawTranslationY,
+                fromIndex: active.fromIndex,
+                count: items.count
+            )
+            let nextOver = OrbitMacQueuedReorderMath.targetIndex(
+                fromIndex: active.fromIndex,
+                translationY: clamped,
+                count: items.count
+            )
+            active.translationY = clamped
+            active.overIndex = nextOver
+            dragSession = active
+            return
+        }
+
+        guard let startIdx = items.firstIndex(where: { $0.queueId == queueId }) else { return }
+        dragEpoch &+= 1
+        let clamped = OrbitMacQueuedReorderMath.clampDelta(
+            rawTranslationY,
+            fromIndex: startIdx,
+            count: items.count
+        )
+        let nextOver = OrbitMacQueuedReorderMath.targetIndex(
+            fromIndex: startIdx,
+            translationY: clamped,
+            count: items.count
+        )
+        dragSession = OrbitQueuedDragSession(
+            queueId: queueId,
+            fromIndex: startIdx,
+            overIndex: nextOver,
+            translationY: clamped,
+            isSettling: false
+        )
+    }
+
+    private func handleDragEnded(queueId: String, rawTranslationY: CGFloat) {
+        guard var session = dragSession, session.queueId == queueId else { return }
+        let items = displayItems
+        let clamped = OrbitMacQueuedReorderMath.clampDelta(
+            rawTranslationY,
+            fromIndex: session.fromIndex,
+            count: items.count
+        )
+        let targetIdx = OrbitMacQueuedReorderMath.targetIndex(
+            fromIndex: session.fromIndex,
+            translationY: clamped,
+            count: items.count
+        )
+        session.overIndex = targetIdx
+
+        let epoch = dragEpoch &+ 1
+        dragEpoch = epoch
+
+        if targetIdx != session.fromIndex {
+            let reorderedItems = OrbitMacQueuedReorderMath.reordered(
+                items,
+                fromIndex: session.fromIndex,
+                toIndex: targetIdx
+            )
+            let orderedIds = reorderedItems.map(\.queueId)
+            let settleDelta = CGFloat(targetIdx - session.fromIndex) * OrbitMacQueuedReorderMath.rowPitch
+
+            if reduceMotion {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    optimisticOrder = reorderedItems
+                    dragSession = nil
+                    pendingSettleOrder = nil
+                }
+                store.reorderQueuedPrompts(hostId: hostId, agentId: agentId, orderedIds: orderedIds)
+                return
+            }
+
+            pendingSettleOrder = reorderedItems
+            withAnimation(.easeOut(duration: 0.13)) {
+                session.translationY = settleDelta
+                session.isSettling = true
+                dragSession = session
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 135_000_000)
+                guard dragEpoch == epoch, pendingSettleOrder != nil else { return }
+                pendingSettleOrder = nil
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    optimisticOrder = reorderedItems
+                    dragSession = nil
+                }
+                store.reorderQueuedPrompts(hostId: hostId, agentId: agentId, orderedIds: orderedIds)
+            }
+        } else {
+            pendingSettleOrder = nil
+            if reduceMotion {
+                dragSession = nil
+                return
+            }
+            withAnimation(.easeOut(duration: 0.12)) {
+                session.translationY = 0
+                session.isSettling = true
+                dragSession = session
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 125_000_000)
+                guard dragEpoch == epoch else { return }
+                dragSession = nil
+            }
         }
     }
 
     private func moveItem(fromIndex: Int, toIndex: Int) {
+        let items = displayItems
         guard fromIndex != toIndex,
-              queuedPrompts.indices.contains(fromIndex),
-              queuedPrompts.indices.contains(toIndex) else {
+              items.indices.contains(fromIndex),
+              items.indices.contains(toIndex) else {
             return
         }
-        var reordered = queuedPrompts.map(\.queueId)
-        let moved = reordered.remove(at: fromIndex)
-        reordered.insert(moved, at: toIndex)
-        store.reorderQueuedPrompts(hostId: hostId, agentId: agentId, orderedIds: reordered)
+        let reorderedItems = OrbitMacQueuedReorderMath.reordered(items, fromIndex: fromIndex, toIndex: toIndex)
+        optimisticOrder = reorderedItems
+        store.reorderQueuedPrompts(
+            hostId: hostId,
+            agentId: agentId,
+            orderedIds: reorderedItems.map(\.queueId)
+        )
     }
 }
 
-private struct OrbitMacQueuedPromptRowView: View, Equatable {
+private struct OrbitMacQueuedImageThumbView: View {
+    let badge: FfiPromptBadge
+    let hostId: String
+    let cwd: String
+    let isLocalHost: Bool
+    let core: OrbitMobileCore?
+    let overflowCount: Int
+    let tooltip: String
+    let palette: OrbitPalette
+    let onTap: (() -> Void)?
+
+    @State private var loadedImage: NSImage? = nil
+
+    private var trimmedPath: String {
+        (badge.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var cacheKey: String {
+        "\(hostId)::\(trimmedPath)"
+    }
+
+    private var resolvedImage: NSImage? {
+        if let loadedImage { return loadedImage }
+        guard !trimmedPath.isEmpty else { return nil }
+        return OrbitMacComposerThumbnailCache.shared.image(forKey: cacheKey)
+    }
+
+    var body: some View {
+        let content = ZStack {
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(palette.recessed)
+
+            if let image = resolvedImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 20, height: 20)
+                    .clipped()
+            } else {
+                Image(systemName: "photo")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
+            }
+
+            if overflowCount > 0 {
+                Color.black.opacity(0.55)
+                Text("+\(overflowCount)")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.white)
+            }
+        }
+        .frame(width: 20, height: 20)
+        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+        )
+        .help(tooltip)
+        .task(id: "\(hostId)::\(cwd)::\(trimmedPath)") {
+            await loadThumbnailIfNeeded()
+        }
+
+        if let onTap, !trimmedPath.isEmpty {
+            Button(action: onTap) {
+                content
+            }
+            .buttonStyle(.plain)
+            .orbitPointingHandCursor()
+        } else {
+            content
+        }
+    }
+
+    private func loadThumbnailIfNeeded() async {
+        let path = trimmedPath
+        guard !path.isEmpty else {
+            loadedImage = nil
+            return
+        }
+        let key = "\(hostId)::\(path)"
+        if let cached = OrbitMacComposerThumbnailCache.shared.image(forKey: key) {
+            loadedImage = cached
+            return
+        }
+        if isLocalHost, FileManager.default.fileExists(atPath: path) {
+            let localImg: NSImage? = await Task.detached(priority: .utility) {
+                OrbitMacComposerThumbnailCache.downsampleThumbnail(
+                    fromFileURL: URL(fileURLWithPath: path),
+                    maxPixelSize: 64
+                )
+            }.value
+            if let localImg {
+                OrbitMacComposerThumbnailCache.shared.store(localImg, forKey: key)
+                loadedImage = localImg
+                return
+            }
+        }
+        guard let core, !hostId.isEmpty else { return }
+        let resolvedCwd = cwd.isEmpty ? "~" : cwd
+        do {
+            let resolved: FfiMediaUrl = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                try core.resolveMediaUrl(hostId: hostId, cwd: resolvedCwd, path: path)
+            }
+            guard let url = URL(string: resolved.url) else { return }
+            let (data, _) = try await URLSession.shared.data(from: url)
+            let remoteImg: NSImage? = await Task.detached(priority: .utility) {
+                OrbitMacComposerThumbnailCache.downsampleThumbnail(from: data, maxPixelSize: 64)
+            }.value
+            if let remoteImg {
+                OrbitMacComposerThumbnailCache.shared.store(remoteImg, forKey: key)
+                loadedImage = remoteImg
+            }
+        } catch {
+            // Keep placeholder icon gracefully on transient network/media failures.
+        }
+    }
+}
+
+private struct OrbitQueuedTextActionButton: View {
+    let title: String
+    let tooltip: String
+    let baseColor: Color
+    let hoverColor: Color
+    let hoverBackground: Color
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(isHovered ? hoverColor : baseColor)
+                .padding(.horizontal, 7)
+                .frame(height: 22)
+                .background(
+                    isHovered ? hoverBackground : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .orbitPointingHandCursor()
+        .onHover { isHovered = $0 }
+        .help(tooltip)
+    }
+}
+
+private struct OrbitMacQueuedPromptRowView: View {
     let item: FfiQueuedPrompt
+    let hostId: String
+    let cwd: String
+    let isLocalHost: Bool
+    let core: OrbitMobileCore?
     let canDrag: Bool
     let canMoveUp: Bool
     let canMoveDown: Bool
     let hideSteer: Bool
-    let isDropTargeted: Bool
+    let isDragged: Bool
+    let isSettling: Bool
+    let isAnyDragging: Bool
     let palette: OrbitPalette
+    let dragCoordinateSpaceName: String
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: (CGFloat) -> Void
+    let onOpenImageGallery: ([(pathOrUrl: String, alt: String, mediaKind: String)], Int) -> Void
     let onSteer: () -> Void
     let onEdit: () -> Void
     let onRemove: () -> Void
@@ -2622,16 +3047,6 @@ private struct OrbitMacQueuedPromptRowView: View, Equatable {
     let onMoveDown: () -> Void
 
     @State private var isHovered: Bool = false
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.item == rhs.item
-            && lhs.canDrag == rhs.canDrag
-            && lhs.canMoveUp == rhs.canMoveUp
-            && lhs.canMoveDown == rhs.canMoveDown
-            && lhs.hideSteer == rhs.hideSteer
-            && lhs.isDropTargeted == rhs.isDropTargeted
-            && lhs.palette == rhs.palette
-    }
 
     var body: some View {
         let imageBadges = item.badges.filter { $0.kind == "image" }
@@ -2641,38 +3056,182 @@ private struct OrbitMacQueuedPromptRowView: View, Equatable {
         let visibleBadges = Array(otherBadges.prefix(2))
         let extraBadges = max(0, otherBadges.count - visibleBadges.count)
         let trimmedText = item.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showGrip = canDrag && (isDragged || (isHovered && !isAnyDragging))
+        let galleryEntries: [(pathOrUrl: String, alt: String, mediaKind: String)] = imageBadges.compactMap { badge in
+            let path = (badge.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !path.isEmpty else { return nil }
+            return (pathOrUrl: path, alt: badge.label, mediaKind: "image")
+        }
 
         HStack(spacing: 6) {
-            // Drag grip / queued arrow icon
-            Image(systemName: (canDrag && isHovered) ? "line.3.horizontal" : "arrow.turn.down.right")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle((canDrag && isHovered) ? palette.fgSecondary : palette.fgFaint)
-                .frame(width: 14, height: 14)
+            // Draggable leading & content region (single-item queues disable drag completely)
+            leadingContent(
+                imageBadges: imageBadges,
+                visibleImages: visibleImages,
+                extraImages: extraImages,
+                visibleBadges: visibleBadges,
+                extraBadges: extraBadges,
+                trimmedText: trimmedText,
+                showGrip: showGrip,
+                galleryEntries: galleryEntries
+            )
+            .orbitGrabCursor(enabled: canDrag, isDragging: isDragged && !isSettling)
+            .modifier(
+                OrbitOptionalVerticalDragModifier(
+                    enabled: canDrag,
+                    coordinateSpaceName: dragCoordinateSpaceName,
+                    onChanged: onDragChanged,
+                    onEnded: onDragEnded
+                )
+            )
 
-            // Compact inline image attachment markers (up to 3 + overflow)
+            // Right Action Cluster: plain-text [Steer] [Edit] + compact [✕]
+            HStack(spacing: 2) {
+                if !hideSteer {
+                    OrbitQueuedTextActionButton(
+                        title: OrbitL10n.tr("composer.steerAction", defaultValue: "Steer"),
+                        tooltip: OrbitL10n.tr("Steer active agent immediately with this queued prompt"),
+                        baseColor: palette.fgSecondary,
+                        hoverColor: palette.fgPrimary,
+                        hoverBackground: palette.subtleFill,
+                        action: onSteer
+                    )
+                }
+
+                OrbitQueuedTextActionButton(
+                    title: OrbitL10n.tr("Edit"),
+                    tooltip: OrbitL10n.tr("Edit queued prompt in composer"),
+                    baseColor: palette.fgMuted,
+                    hoverColor: palette.fgPrimary,
+                    hoverBackground: palette.subtleFill,
+                    action: onEdit
+                )
+
+                OrbitShelfIconButton(
+                    symbol: "xmark",
+                    tooltip: OrbitL10n.tr("Remove from queue"),
+                    disabled: false,
+                    action: onRemove
+                )
+                .orbitPointingHandCursor()
+            }
+            .opacity(isAnyDragging ? 0.45 : 1.0)
+            .allowsHitTesting(!isAnyDragging)
+        }
+        .padding(.horizontal, 7)
+        .frame(height: OrbitMacQueuedReorderMath.rowHeight)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(
+                    isDragged
+                        ? palette.elevated
+                        : ((isHovered && !isAnyDragging) ? palette.subtleFill.opacity(0.85) : Color.clear)
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(
+                    isDragged ? palette.borderDefault : Color.clear,
+                    lineWidth: 0.5
+                )
+        )
+        .scaleEffect(isDragged && !isSettling ? 1.01 : 1.0)
+        .shadow(
+            color: isDragged
+                ? Color.black.opacity(palette.isDark ? 0.34 : 0.14)
+                : Color.clear,
+            radius: isDragged ? 8 : 0,
+            x: 0,
+            y: isDragged ? 3 : 0
+        )
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .contextMenu {
+            if !hideSteer {
+                Button {
+                    onSteer()
+                } label: {
+                    Label(OrbitL10n.tr("composer.steerAction", defaultValue: "Steer"), systemImage: "bolt.fill")
+                }
+            }
+            Button {
+                onEdit()
+            } label: {
+                Label(OrbitL10n.tr("Edit in Composer"), systemImage: "pencil")
+            }
+            if canDrag {
+                Divider()
+                Button {
+                    onMoveUp()
+                } label: {
+                    Label(OrbitL10n.tr("Move Up"), systemImage: "arrow.up")
+                }
+                .disabled(!canMoveUp)
+                Button {
+                    onMoveDown()
+                } label: {
+                    Label(OrbitL10n.tr("Move Down"), systemImage: "arrow.down")
+                }
+                .disabled(!canMoveDown)
+            }
+            Divider()
+            Button(role: .destructive) {
+                onRemove()
+            } label: {
+                Label(OrbitL10n.tr("Remove"), systemImage: "trash")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func leadingContent(
+        imageBadges: [FfiPromptBadge],
+        visibleImages: [FfiPromptBadge],
+        extraImages: Int,
+        visibleBadges: [FfiPromptBadge],
+        extraBadges: Int,
+        trimmedText: String,
+        showGrip: Bool,
+        galleryEntries: [(pathOrUrl: String, alt: String, mediaKind: String)]
+    ) -> some View {
+        HStack(spacing: 6) {
+            // Static arrow when single-item; crossfade to drag grip on hover/drag when multi-item
+            ZStack {
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.fgFaint)
+                    .opacity(showGrip ? 0 : 1)
+                if canDrag {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(isDragged ? palette.fgPrimary : palette.fgSecondary)
+                        .opacity(showGrip ? 1 : 0)
+                }
+            }
+            .frame(width: 14, height: 14)
+
+            // Real 20×20 inline image thumbnails (up to 3 + overflow badge, click to Lightbox preview)
             if !visibleImages.isEmpty {
-                HStack(spacing: 3) {
+                HStack(spacing: 4) {
                     ForEach(Array(visibleImages.enumerated()), id: \.offset) { idx, badge in
                         let isLastOverflow = idx == visibleImages.count - 1 && extraImages > 0
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(palette.recessed)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .strokeBorder(palette.borderDefault, lineWidth: 0.5)
-                                )
-                            if isLastOverflow {
-                                Text("+\(extraImages)")
-                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(palette.fgPrimary)
-                            } else {
-                                Image(systemName: "photo")
-                                    .font(.system(size: 9.5, weight: .medium))
-                                    .foregroundStyle(palette.fgMuted)
-                            }
-                        }
-                        .frame(width: 20, height: 20)
-                        .help(badge.label)
+                        let badgePath = (badge.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let galleryIdx = galleryEntries.firstIndex(where: { $0.pathOrUrl == badgePath }) ?? 0
+                        OrbitMacQueuedImageThumbView(
+                            badge: badge,
+                            hostId: hostId,
+                            cwd: cwd,
+                            isLocalHost: isLocalHost,
+                            core: core,
+                            overflowCount: isLastOverflow ? extraImages : 0,
+                            tooltip: isLastOverflow
+                                ? OrbitL10n.fmt("%d images", imageBadges.count)
+                                : badge.label,
+                            palette: palette,
+                            onTap: galleryEntries.isEmpty
+                                ? nil
+                                : { onOpenImageGallery(galleryEntries, galleryIdx) }
+                        )
                     }
                 }
             }
@@ -2726,95 +3285,9 @@ private struct OrbitMacQueuedPromptRowView: View, Equatable {
             } else {
                 Spacer(minLength: 4)
             }
-
-            // Inline Action Cluster: [Steer Now] [Edit] [Remove]
-            HStack(spacing: 2) {
-                if !hideSteer {
-                    Button(action: onSteer) {
-                        HStack(spacing: 3) {
-                            Image(systemName: "bolt.fill")
-                                .font(.system(size: 9.5, weight: .semibold))
-                            Text(OrbitL10n.tr("Steer Now"))
-                                .font(.system(size: 10.5, weight: .medium))
-                        }
-                        .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgSecondary)
-                        .padding(.horizontal, 6)
-                        .frame(height: 22)
-                        .background(
-                            isHovered ? palette.subtleFill : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Steer active agent immediately with this queued prompt"))
-                }
-
-                OrbitShelfIconButton(
-                    symbol: "pencil",
-                    tooltip: OrbitL10n.tr("Edit queued prompt in composer"),
-                    disabled: false,
-                    action: onEdit
-                )
-
-                OrbitShelfIconButton(
-                    symbol: "xmark",
-                    tooltip: OrbitL10n.tr("Remove from queue"),
-                    disabled: false,
-                    action: onRemove
-                )
-            }
         }
-        .padding(.horizontal, 7)
-        .frame(height: 28)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isHovered ? palette.subtleFill.opacity(0.85) : Color.clear)
-        )
-        .overlay(alignment: .top) {
-            if isDropTargeted {
-                Capsule()
-                    .fill(palette.accentSky)
-                    .frame(height: 1.5)
-                    .padding(.horizontal, 4)
-            }
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .contentShape(Rectangle())
-        .onHover { isHovered = $0 }
-        .contextMenu {
-            if !hideSteer {
-                Button {
-                    onSteer()
-                } label: {
-                    Label(OrbitL10n.tr("Steer Now"), systemImage: "bolt.fill")
-                }
-            }
-            Button {
-                onEdit()
-            } label: {
-                Label(OrbitL10n.tr("Edit in Composer"), systemImage: "pencil")
-            }
-            if canDrag {
-                Divider()
-                Button {
-                    onMoveUp()
-                } label: {
-                    Label(OrbitL10n.tr("Move Up"), systemImage: "arrow.up")
-                }
-                .disabled(!canMoveUp)
-                Button {
-                    onMoveDown()
-                } label: {
-                    Label(OrbitL10n.tr("Move Down"), systemImage: "arrow.down")
-                }
-                .disabled(!canMoveDown)
-            }
-            Divider()
-            Button(role: .destructive) {
-                onRemove()
-            } label: {
-                Label(OrbitL10n.tr("Remove"), systemImage: "trash")
-            }
-        }
     }
 
     private func badgeSymbol(for badge: FfiPromptBadge) -> String? {
@@ -2828,6 +3301,29 @@ private struct OrbitMacQueuedPromptRowView: View, Equatable {
         case "web": return "globe"
         case "file": return "doc.text"
         default: return nil
+        }
+    }
+}
+
+private struct OrbitOptionalVerticalDragModifier: ViewModifier {
+    let enabled: Bool
+    let coordinateSpaceName: String
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (CGFloat) -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.gesture(
+                DragGesture(minimumDistance: 4, coordinateSpace: .named(coordinateSpaceName))
+                    .onChanged { value in
+                        onChanged(value.translation.height)
+                    }
+                    .onEnded { value in
+                        onEnded(value.translation.height)
+                    }
+            )
+        } else {
+            content
         }
     }
 }

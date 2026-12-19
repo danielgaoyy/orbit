@@ -23,11 +23,18 @@ extension OrbitMacAppStore {
         if sidebarPrefs.dismissedGoalIds != nextDismissed {
             sidebarPrefs.dismissedGoalIds = nextDismissed
         }
-        if let maxVisit = prefs.paLastVisitMs.values.max(), maxVisit > 0 {
-            let nextMs = UInt64(maxVisit)
-            if sidebarPrefs.paLastVisitMs != nextMs {
-                sidebarPrefs.paLastVisitMs = nextMs
-            }
+        var nextPaVisitsByHost: [String: UInt64] = [:]
+        var maxPaVisit: UInt64 = 0
+        for (hostId, rawMs) in prefs.paLastVisitMs where rawMs > 0 {
+            let ms = UInt64(rawMs)
+            nextPaVisitsByHost[hostId] = ms
+            if ms > maxPaVisit { maxPaVisit = ms }
+        }
+        if sidebarPrefs.paLastVisitMsByHost != nextPaVisitsByHost {
+            sidebarPrefs.paLastVisitMsByHost = nextPaVisitsByHost
+        }
+        if maxPaVisit > 0, sidebarPrefs.paLastVisitMs != maxPaVisit {
+            sidebarPrefs.paLastVisitMs = maxPaVisit
         }
 
         // 2. Notification preferences (all 8 cross-device fields)
@@ -129,14 +136,161 @@ extension OrbitMacAppStore {
             self.inFlightUiPreferenceWrites = max(0, self.inFlightUiPreferenceWrites - 1)
             if self.inFlightUiPreferenceWrites == 0 {
                 self.uiPreferencesWriteTailTask = nil
-                if self.pendingSidebarRefreshAfterUiPrefsWrite,
-                   self.session != nil {
-                    self.pendingSidebarRefreshAfterUiPrefsWrite = false
+                var shouldRefreshSidebar = self.pendingSidebarRefreshAfterUiPrefsWrite
+                self.pendingSidebarRefreshAfterUiPrefsWrite = false
+                if self.pendingUiPreferencesHydrationAfterWrite, self.session != nil {
+                    self.pendingUiPreferencesHydrationAfterWrite = false
+                    let queryChanged = await self.hydrateSidebarUiPreferences(core: core)
+                    if queryChanged {
+                        shouldRefreshSidebar = true
+                    }
+                }
+                if shouldRefreshSidebar, self.session != nil {
                     await self.fleet.refreshSidebar(core: core)
                 }
             }
         }
         uiPreferencesWriteTailTask = next
+    }
+
+    /// One-time safe migration helper mirroring Tauri Desktop's `seedUiPreferences` flow:
+    /// seeds ONLY unset fields in `client_ui_prefs_v2` at timestamp `1` (`only_if_unset = true`)
+    /// so existing local macOS `UserDefaults` migrate cleanly into dual-path sync without ever
+    /// overwriting newer synced remote preferences from Tauri, iOS, Android, HarmonyOS, or Cloud Vault.
+    public func seedLocalUiPreferencesIfUnset(core: OrbitMobileCore) async {
+        let patch = buildLocalUiPreferencesSeedPayload()
+        guard !patch.isEmpty,
+              JSONSerialization.isValidJSONObject(patch),
+              let data = try? JSONSerialization.data(withJSONObject: patch, options: []),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        await OrbitCoreExecutor.shared.run(lane: .utility) {
+            _ = try? core.seedUiPreferencesJson(patchJson: json)
+        }
+    }
+
+    /// Pure JSON payload builder for `seedLocalUiPreferencesIfUnset` (also directly unit-testable).
+    public func buildLocalUiPreferencesSeedPayload() -> [String: Any] {
+        var patch: [String: Any] = [:]
+
+        patch["sidebar_sort_mode"] = {
+            switch fleet.sort {
+            case .recent: return "recent"
+            case .alphabetical: return "alphabetical"
+            case .manual: return "manual"
+            }
+        }()
+        patch["sidebar_filter_mode"] = {
+            switch fleet.filter {
+            case .all: return "all"
+            case .activeUnread: return "active_unread"
+            }
+        }()
+        if !collapsedProjectIds.isEmpty {
+            patch["collapsed_project_ids"] = Dictionary(uniqueKeysWithValues: collapsedProjectIds.map { ($0, true) })
+        }
+        if !collapsedWorkspaceIds.isEmpty {
+            patch["collapsed_workspace_ids"] = Dictionary(uniqueKeysWithValues: collapsedWorkspaceIds.map { ($0, true) })
+        }
+        if !sidebarPrefs.hiddenProjectKeys.isEmpty {
+            patch["hidden_project_keys"] = Dictionary(uniqueKeysWithValues: sidebarPrefs.hiddenProjectKeys.map { ($0, true) })
+        }
+        if !sidebarPrefs.threadManualOrder.isEmpty {
+            patch["thread_manual_order"] = sidebarPrefs.threadManualOrder
+        }
+
+        patch["active_turn_send_behavior"] = composer.deliveryMode.rawValue
+
+        if draftMode != .plan {
+            patch["default_session_mode"] = Self.wireSessionModeKey(draftMode)
+        }
+        patch["default_provider"] = Self.wireProviderKey(draftProvider)
+        if !draftModelsByProvider.isEmpty {
+            patch["default_model_by_provider"] = Dictionary(
+                uniqueKeysWithValues: draftModelsByProvider.map { (Self.wireProviderKey($0.key), $0.value) }
+            )
+        }
+        if !draftEffortsByProvider.isEmpty {
+            patch["default_effort_by_provider"] = Dictionary(
+                uniqueKeysWithValues: draftEffortsByProvider.map { (Self.wireProviderKey($0.key), Self.wireEffortKey($0.value)) }
+            )
+        }
+        if !draftFastModeByProvider.isEmpty {
+            patch["default_fast_mode_by_provider"] = Dictionary(
+                uniqueKeysWithValues: draftFastModeByProvider.map { (Self.wireProviderKey($0.key), $0.value) }
+            )
+        }
+
+        if let windowPrefs = windowPreferences {
+            patch["theme_mode"] = windowPrefs.appearanceMode.rawValue
+            patch["enter_to_send"] = windowPrefs.sendOnEnter
+            patch["step_display_mode"] = windowPrefs.stepDisplayMode.rawValue
+            patch["coalesce_exploration"] = windowPrefs.stepDisplayMode != .alwaysExpanded
+            patch["default_use_worktree"] = windowPrefs.defaultUseWorktree
+            patch["worktree_branch_prefix"] = windowPrefs.worktreeBranchPrefix
+        }
+
+        let currentLang = OrbitLocalizationState.shared.preferredLanguage
+        patch["locale"] = currentLang == "zh-Hans" ? "zh-CN" : currentLang
+
+        let notif = notifications.preferences
+        patch["notify_on_approval"] = notif.notifyApproval
+        patch["notify_on_turn_complete"] = notif.notifyTurnComplete
+        patch["notify_on_agent_error"] = notif.notifyAgentError
+        patch["notify_on_goal_finished"] = notif.notifyGoalFinished
+        patch["notify_sound_enabled"] = notif.soundEnabled
+        patch["notify_quiet_hours_enabled"] = notif.quietHours.enabled
+        patch["notify_quiet_start_hour"] = notif.quietHours.startHour
+        patch["notify_quiet_end_hour"] = notif.quietHours.endHour
+
+        if !shortcuts.customBindings.isEmpty {
+            patch["custom_keybindings"] = shortcuts.customBindings
+        }
+        if !sidebarPrefs.dismissedGoalIds.isEmpty {
+            patch["dismissed_goal_ids_add"] = Array(sidebarPrefs.dismissedGoalIds)
+        }
+        if !sidebarPrefs.paLastVisitMsByHost.isEmpty {
+            patch["pa_last_visit_ms"] = Dictionary(
+                uniqueKeysWithValues: sidebarPrefs.paLastVisitMsByHost.map { ($0.key, Int64($0.value)) }
+            )
+        }
+        return patch
+    }
+
+    /// Reconciles Cloud Sync status, cross-device UI preferences (`client_ui_prefs_v2`), APP-level
+    /// `primary_router_selection`, fleet/sidebar state, and Personal Agent briefing immediately
+    /// after OAuth sign-in, Device Link import, passphrase unlock, or manual `Sync Now`.
+    public func reconcileAfterCloudSyncCompletion() async {
+        guard let core = session?.core else { return }
+        cloudSyncStatus = await OrbitCoreExecutor.shared.run(lane: .utility) {
+            core.cloudSyncStatus()
+        }
+        guard session != nil else { return }
+        _ = await hydrateSidebarUiPreferences(core: core)
+        guard session != nil else { return }
+        await refreshFleetAndActiveStage()
+        guard session != nil else { return }
+        await refreshPersonalAgentBriefing(openIfDiscovered: false)
+    }
+
+    /// Updates default permission mode (`default_session_mode`) across local draft state,
+    /// dual-path synced `client_ui_prefs_v2` (which also updates daemon `set_account_default_mode`),
+    /// and live `"__draft__"` peer draft config when composing a new session.
+    public func persistDefaultSessionMode(_ mode: FfiSessionMode) {
+        let normalized = OrbitMacComposerLogic.normalizePermissionMode(mode)
+        draftMode = normalized
+        let wireKey = Self.wireSessionModeKey(normalized)
+        lastHydratedUiDefaultSessionMode = wireKey
+        if normalized != .plan {
+            enqueueUiPreferencesJsonPatch(["default_session_mode": wireKey])
+        }
+        if isDraftNewSession || activeScope == nil,
+           let hostId = activeComposerHostId, !hostId.isEmpty {
+            let draftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: nil)
+            let draftText = composer.cachedDraftText(forKey: draftKey)
+            publishLiveComposerDraft(forDraftKey: draftKey, text: draftText, immediate: true)
+        }
     }
 
     public func persistNotificationPreferences(_ next: OrbitNotificationDeliveryPreferences) {
@@ -202,7 +356,9 @@ extension OrbitMacAppStore {
 
     public func recordPersonalAgentVisit(hostId: String) {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        sidebarPrefs.paLastVisitMs = UInt64(max(0, nowMs))
+        let clamped = UInt64(max(0, nowMs))
+        sidebarPrefs.paLastVisitMsByHost[hostId] = clamped
+        sidebarPrefs.paLastVisitMs = max(sidebarPrefs.paLastVisitMs, clamped)
         enqueueUiPreferencesWrite(
             patch: FfiClientUiPreferencesPatch(paLastVisitMs: [hostId: nowMs]),
             refreshSidebarAfter: false
@@ -218,6 +374,8 @@ extension OrbitMacAppStore {
                 core.onAppForeground()
             }
             guard let self, self.session != nil else { return }
+            _ = await self.hydrateSidebarUiPreferences(core: core)
+            guard self.session != nil else { return }
             await self.refreshAllOnlineHostsAndActiveStage()
         }
     }
@@ -1408,6 +1566,37 @@ extension OrbitMacAppStore {
             title: conversationTitle(hostId: h, agentId: a),
             cwd: resolvedCwdForSession(hostId: h, agentId: a)
         )
+    }
+
+    /// Exports the conversation's Markdown transcript off-main and copies it to the system clipboard.
+    public func copyConversationTranscript(hostId: String, agentId: String) {
+        guard let core = session?.core else {
+            showToast(OrbitL10n.tr("Orbit Core is not ready yet"), style: .error)
+            return
+        }
+        let options = FfiExportOptions(
+            format: .markdown,
+            includeThinking: false,
+            includeToolCalls: true,
+            includeTimestamps: true
+        )
+        Task { @MainActor in
+            do {
+                let exported: FfiExportedTranscript = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                    try core.exportAgentTranscript(
+                        hostId: hostId,
+                        agentId: agentId,
+                        options: options
+                    )
+                }
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(exported.content, forType: .string)
+                showToast(OrbitL10n.tr("Copy Transcript"), style: .success)
+            } catch {
+                showToast(error.localizedDescription, style: .error)
+            }
+        }
     }
 
     public func openCopyCodeBlocksSheet(hostId: String? = nil, agentId: String? = nil) {

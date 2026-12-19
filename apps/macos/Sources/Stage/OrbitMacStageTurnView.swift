@@ -187,21 +187,11 @@ struct OrbitMacStageTurnCardView: View, Equatable {
             isTurnActive: isTurnActive,
             canFork: router.onRequestFork != nil
         )
-        let needsTrailingActivity: Bool = {
-            guard isTurnActive, !isWaitingOnlyOnBackgroundTasks else { return false }
-            guard let last = segments.last else { return true }
-            switch last {
-            case let .assistantMessage(_, item):
-                if case let .assistantMessage(_, _, _, streaming, _, _) = item {
-                    return !streaming
-                }
-                return true
-            case let .stepGroup(_, _, _, _, _, _, _, _, hasFollowing, hasRunning, _, _):
-                return hasFollowing || !hasRunning
-            case .notice, .wakeup, .compaction, .agentMessage:
-                return true
-            }
-        }()
+        let needsTrailingActivity = OrbitMacStageLogic.resolveNeedsTrailingActivity(
+            isTurnActive: isTurnActive,
+            isWaitingOnlyOnBackgroundTasks: isWaitingOnlyOnBackgroundTasks,
+            lastSegment: segments.last
+        )
 
         Group {
             if isCompactionOnly {
@@ -210,7 +200,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                     isCompacting: isTurnActive && turn.compactions.isEmpty
                 )
             } else {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 14) {
                     if let promptItem = turn.userPrompt {
                         let pres = OrbitMacStageLogic.extractPromptPresentation(from: promptItem)
                         if !pres.isEmpty {
@@ -241,7 +231,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                         openingAgentMessageView(openingAgentMessage)
                     }
 
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 14) {
                         if workFold.shouldWrap, let trailingSeg = workFold.trailingSegment {
                             OrbitMacTurnWorkedDisclosure(
                                 fold: workFold,
@@ -283,7 +273,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                             )
                         }
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 8)
 
                     if let footer {
                         OrbitMacTurnFooterView(
@@ -293,7 +283,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                             canForkWorktree: canForkWorktree,
                             router: router
                         )
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, 8)
                     }
                 }
             }
@@ -506,8 +496,7 @@ struct OrbitMacUserPromptBubble: View, Equatable {
     let allowRewind: Bool
     let router: OrbitMacStageActionRouter
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isExpanded: Bool = false
+    @Environment(\.orbitPalette) private var palette
     @State private var hoverState = OrbitTurnHoverState()
 
     static func == (lhs: OrbitMacUserPromptBubble, rhs: OrbitMacUserPromptBubble) -> Bool {
@@ -565,6 +554,8 @@ struct OrbitMacUserPromptBubble: View, Equatable {
                     ForEach(presentation.imageBadges.indices, id: \.self) { idx in
                         OrbitMacPromptImageThumb(
                             badge: presentation.imageBadges[idx],
+                            galleryBadges: presentation.imageBadges,
+                            indexInGallery: idx,
                             router: router
                         )
                     }
@@ -617,13 +608,14 @@ struct OrbitMacUserPromptBubble: View, Equatable {
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 9.5, weight: .medium))
                     }
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .foregroundStyle(palette.fgMuted)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
             } else {
                 Text(OrbitL10n.fmt("From %@", sourceTitle))
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                    .foregroundStyle(palette.fgFaint)
             }
 
             if let delivery = presentation.deliveryStatus, delivery == .queued || delivery == .dropped {
@@ -638,89 +630,16 @@ struct OrbitMacUserPromptBubble: View, Equatable {
     }
 
     private var bubbleBody: some View {
-        let shouldClamp = presentation.shouldAllowCollapse && !isExpanded
-        return VStack(alignment: .leading, spacing: 7) {
-            VStack(alignment: .leading, spacing: 7) {
-                if !presentation.attachmentBadges.isEmpty {
-                    OrbitMacPromptBadgeWrapRow(
-                        badges: presentation.attachmentBadges,
-                        badgeView: { promptBadgeChip($0) }
-                    )
-                }
-
-                if let slash = presentation.slashDirective {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(slash)
-                            .font(.system(size: max(12, density.readingFontSize - 1.5), weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        if !presentation.cleanText.isEmpty {
-                            Text(
-                                OrbitMacStageMarkdownView.highlightedPlainAttributedString(
-                                    presentation.cleanText,
-                                    fontSize: density.readingFontSize,
-                                    highlightQuery: highlightQuery
-                                )
-                            )
-                            .lineSpacing(4)
-                            .foregroundStyle(Color(nsColor: .labelColor))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                        }
-                    }
-                } else if !presentation.cleanText.isEmpty {
-                    if !precomputedBlocks.isEmpty
-                        && !rawPromptContainsWireScaffolding
-                        && !presentation.cleanText.hasPrefix("<") {
-                        OrbitMacStageMarkdownView(
-                            blocks: precomputedBlocks,
-                            fallbackText: presentation.cleanText,
-                            density: density,
-                            highlightQuery: highlightQuery,
-                            router: router
-                        )
-                        .equatable()
-                    } else {
-                        Text(
-                            OrbitMacStageMarkdownView.highlightedPlainAttributedString(
-                                presentation.cleanText,
-                                fontSize: density.readingFontSize,
-                                highlightQuery: highlightQuery
-                            )
-                        )
-                        .lineSpacing(4)
-                        .foregroundStyle(Color(nsColor: .labelColor))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                    }
-                }
-            }
-            .modifier(OrbitPromptClampMaskModifier(shouldClamp: shouldClamp))
-
-            if presentation.shouldAllowCollapse {
-                Button(isExpanded ? OrbitL10n.tr("Show less") : OrbitL10n.tr("Show more")) {
-                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                        isExpanded.toggle()
-                    }
-                }
-                .buttonStyle(.link)
-                .font(.system(size: 11.5, weight: .medium))
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .frame(maxWidth: density.stageMaxReadingWidth * 0.80, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color(nsColor: .quaternarySystemFill))
+        OrbitMacUserPromptPillView(
+            presentation: presentation,
+            precomputedBlocks: precomputedBlocks,
+            rawPromptContainsWireScaffolding: rawPromptContainsWireScaffolding,
+            density: density,
+            highlightQuery: highlightQuery,
+            router: router,
+            badgeChip: { promptBadgeChip($0) }
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.5)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .frame(maxWidth: density.stageMaxReadingWidth * 0.80, alignment: .trailing)
     }
 
     @ViewBuilder
@@ -733,21 +652,20 @@ struct OrbitMacUserPromptBubble: View, Equatable {
         let isClickableMedia = (kind == .pdf || kind == .audio || kind == .video) && !target.isEmpty
 
         let chipLabel = HStack(spacing: 5) {
-            Image(systemName: OrbitMacStageLogic.sfSymbol(for: kind))
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+            OrbitLucideIcon(OrbitMacStageLogic.lucideGlyph(for: kind, label: badge.label), size: 12.5)
+                .foregroundStyle(palette.fgMuted)
             Text(badge.label)
                 .font(.system(size: 12, weight: .medium, design: (kind == .file || kind == .folder) ? .monospaced : .default))
-                .foregroundStyle(Color(nsColor: .labelColor))
+                .foregroundStyle(palette.fgPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 0.5)
+                .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
 
         if isClickableMedia {
@@ -756,18 +674,127 @@ struct OrbitMacUserPromptBubble: View, Equatable {
             } label: {
                 chipLabel
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitMacTactilePlainButtonStyle())
+            .orbitPointingHandCursor()
         } else if isClickableFile {
             Button {
                 router.onOpenFile(target)
             } label: {
                 chipLabel
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitMacTactilePlainButtonStyle())
+            .orbitPointingHandCursor()
             .help(OrbitL10n.fmt("Open %@", badge.label))
         } else {
             chipLabel
         }
+    }
+}
+
+/// Content-hugging painted pill for `OrbitMacUserPromptBubble`.
+/// Isolates expand/collapse state and paints strictly around its intrinsic width while the parent
+/// `.frame(maxWidth: ..., alignment: .trailing)` enforces the 80% reading-column cap for multi-line messages.
+struct OrbitMacUserPromptPillView<BadgeView: View>: View {
+    let presentation: OrbitStagePromptPresentation
+    let precomputedBlocks: [FfiRichBlock]
+    let rawPromptContainsWireScaffolding: Bool
+    let density: OrbitPlatformDensity
+    let highlightQuery: String
+    let router: OrbitMacStageActionRouter
+    @ViewBuilder let badgeChip: (FfiPromptBadge) -> BadgeView
+
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isExpanded: Bool = false
+
+    var body: some View {
+        let shouldClamp = presentation.shouldAllowCollapse && !isExpanded
+        VStack(alignment: .leading, spacing: 7) {
+            VStack(alignment: .leading, spacing: 7) {
+                if !presentation.attachmentBadges.isEmpty {
+                    OrbitMacPromptBadgeWrapRow(
+                        badges: presentation.attachmentBadges,
+                        badgeView: badgeChip
+                    )
+                }
+
+                if let slash = presentation.slashDirective {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(slash)
+                            .font(.system(size: max(12, density.scaledReadingFontSize - 1.5), weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.link)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(palette.link.opacity(palette.isDark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        if !presentation.cleanText.isEmpty {
+                            Text(
+                                OrbitMacStageMarkdownView.highlightedPlainAttributedString(
+                                    presentation.cleanText,
+                                    fontSize: density.scaledReadingFontSize,
+                                    highlightQuery: highlightQuery
+                                )
+                            )
+                            .lineSpacing(5.5)
+                            .foregroundStyle(palette.fgPrimary.opacity(palette.isDark ? 0.94 : 0.95))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                        }
+                    }
+                } else if !presentation.cleanText.isEmpty {
+                    if !precomputedBlocks.isEmpty
+                        && !rawPromptContainsWireScaffolding
+                        && !presentation.cleanText.hasPrefix("<") {
+                        OrbitMacStageMarkdownView(
+                            blocks: precomputedBlocks,
+                            fallbackText: presentation.cleanText,
+                            density: density,
+                            isBubble: true,
+                            highlightQuery: highlightQuery,
+                            router: router
+                        )
+                        .equatable()
+                    } else {
+                        Text(
+                            OrbitMacStageMarkdownView.highlightedPlainAttributedString(
+                                presentation.cleanText,
+                                fontSize: density.scaledReadingFontSize,
+                                highlightQuery: highlightQuery
+                            )
+                        )
+                        .lineSpacing(5.5)
+                        .foregroundStyle(palette.fgPrimary.opacity(palette.isDark ? 0.94 : 0.95))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    }
+                }
+            }
+            .modifier(OrbitPromptClampMaskModifier(shouldClamp: shouldClamp))
+
+            if presentation.shouldAllowCollapse {
+                Button {
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    Text(isExpanded ? OrbitL10n.tr("Show less") : OrbitL10n.tr("Show more"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.link)
+                }
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10.5)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(palette.surfaceBubble)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(palette.hairline, lineWidth: 0.5)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
 
@@ -779,11 +806,11 @@ private struct OrbitMacPromptHoverToolbar: View {
     @Bindable var hoverState: OrbitTurnHoverState
     let router: OrbitMacStageActionRouter
 
-    @State private var isRewindHovered: Bool = false
+    @Environment(\.orbitPalette) private var palette
 
     var body: some View {
         let isHovered = hoverState.isHovered
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             if let ts = presentation.timestampMs, ts > 0 {
                 OrbitMacRelativeTimestampLabel(timestampMs: ts, isVisible: isHovered)
             }
@@ -791,26 +818,19 @@ private struct OrbitMacPromptHoverToolbar: View {
                 OrbitMacStageCopyButton(text: presentation.copyPayload)
             }
             if let onRequestRewind = router.onRequestRewind, let seq = promptSeq {
-                Button {
+                OrbitMacGhostActionButton(horizontalPadding: 4) {
                     onRequestRewind(seq, presentation.cleanText)
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 11.5, weight: .medium))
+                } label: { isRewindHovered in
+                    OrbitLucideIcon(.undo2, size: 12.5)
                         .foregroundStyle(
-                            isRewindHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor)
+                            isRewindHovered ? palette.fgPrimary : palette.fgMuted
                         )
-                        .frame(width: 20, height: 20)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    isRewindHovered = hovering
                 }
                 .help(OrbitL10n.tr("Undo to this turn"))
             }
         }
         .padding(.trailing, 8)
-        .frame(height: 20)
+        .frame(height: 22)
         .opacity(isHovered ? 1 : 0)
         .animation(.easeOut(duration: 0.14), value: isHovered)
     }
@@ -821,11 +841,18 @@ private struct OrbitMacPromptBadgeWrapRow<BadgeView: View>: View {
     @ViewBuilder let badgeView: (FfiPromptBadge) -> BadgeView
 
     var body: some View {
-        // Horizontal flow inside a compact scrollable strip when many files are attached.
-        ScrollView(.horizontal, showsIndicators: false) {
+        // Hug intrinsic width when badges fit in one line; scroll horizontally only on overflow.
+        ViewThatFits(in: .horizontal) {
             HStack(spacing: 5) {
                 ForEach(badges.indices, id: \.self) { idx in
                     badgeView(badges[idx])
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(badges.indices, id: \.self) { idx in
+                        badgeView(badges[idx])
+                    }
                 }
             }
         }
@@ -834,19 +861,35 @@ private struct OrbitMacPromptBadgeWrapRow<BadgeView: View>: View {
 
 private struct OrbitMacPromptImageThumb: View {
     let badge: FfiPromptBadge
+    var galleryBadges: [FfiPromptBadge] = []
+    var indexInGallery: Int = 0
     let router: OrbitMacStageActionRouter
 
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var loadedImage: NSImage?
+    @State private var isHovered: Bool = false
 
-    private var targetPath: String {
+    private static func resolvedTarget(for badge: FfiPromptBadge) -> String {
         badge.path?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             ? (badge.path ?? badge.label)
             : badge.label
     }
 
+    private var targetPath: String {
+        Self.resolvedTarget(for: badge)
+    }
+
     var body: some View {
         Button {
-            router.onOpenMedia(targetPath, badge.label, "image")
+            if galleryBadges.count > 1, let store = router.resolvedStore {
+                let entries = galleryBadges.map { item in
+                    (pathOrUrl: Self.resolvedTarget(for: item), alt: item.label, mediaKind: "image")
+                }
+                store.openMediaGallery(entries: entries, initialIndex: indexInGallery)
+            } else {
+                router.onOpenMedia(targetPath, badge.label, "image")
+            }
         } label: {
             Group {
                 if let loadedImage {
@@ -861,10 +904,14 @@ private struct OrbitMacPromptImageThumb: View {
             .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                    .strokeBorder(isHovered ? palette.borderStrong : palette.borderDefault, lineWidth: 0.5)
             )
+            .scaleEffect(isHovered ? 1.03 : 1.0)
+            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor()
+        .onHover { isHovered = $0 }
         .help(OrbitL10n.fmt("Preview %@", badge.label))
         .task(id: targetPath) {
             let resolvedURL: URL?
@@ -908,6 +955,8 @@ struct OrbitMacTurnChangesBar: View {
     let cwd: String
     let router: OrbitMacStageActionRouter
 
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered: Bool = false
 
     var body: some View {
@@ -928,13 +977,12 @@ struct OrbitMacTurnChangesBar: View {
             router.onOpenDiff(primaryPath)
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                OrbitLucideIcon(.fileDiff, size: 13)
+                    .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
 
                 Text(titleText)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
 
@@ -942,11 +990,11 @@ struct OrbitMacTurnChangesBar: View {
                     HStack(spacing: 4) {
                         if totalAdd > 0 {
                             Text("+\(totalAdd)")
-                                .foregroundStyle(Color(nsColor: .systemGreen))
+                                .foregroundStyle(palette.added)
                         }
                         if totalDel > 0 {
                             Text("-\(totalDel)")
-                                .foregroundStyle(Color(nsColor: .systemRed))
+                                .foregroundStyle(palette.removed)
                         }
                     }
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced).monospacedDigit())
@@ -958,24 +1006,22 @@ struct OrbitMacTurnChangesBar: View {
                         .font(.system(size: 9.5, weight: .semibold))
                 }
                 .font(.system(size: 11.5))
-                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 11)
             .frame(height: 30)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        isHovered
-                            ? Color(nsColor: .quaternarySystemFill)
-                            : Color(nsColor: .controlBackgroundColor)
-                    )
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isHovered ? palette.activeRowFill : palette.elevated)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(isHovered ? palette.borderDefault : palette.hairline, lineWidth: 0.5)
             )
+            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor()
         .onHover { hovering in
             isHovered = hovering
         }
@@ -991,6 +1037,8 @@ struct OrbitMacTurnFooterView: View {
     let canForkWorktree: Bool
     let router: OrbitMacStageActionRouter
 
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isForkHovered: Bool = false
 
     private var visible: Bool {
@@ -998,7 +1046,7 @@ struct OrbitMacTurnFooterView: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             if let replyText = footer.replyText {
                 OrbitMacStageCopyButton(text: replyText)
             }
@@ -1018,36 +1066,32 @@ struct OrbitMacTurnFooterView: View {
                             Label(OrbitL10n.tr("Fork in new worktree"), systemImage: "point.3.connected.trianglepath.dotted")
                         }
                     } label: {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 11.5, weight: .medium))
+                        OrbitLucideIcon(.gitBranch, size: 12.5)
                             .foregroundStyle(
-                                isForkHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor)
+                                isForkHovered ? palette.fgPrimary : palette.fgMuted
                             )
-                            .frame(width: 20, height: 20)
-                            .contentShape(Rectangle())
+                            .frame(width: 22, height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isForkHovered ? palette.subtleFill : Color.clear)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isForkHovered)
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                    .orbitPointingHandCursor()
                     .onHover { hovering in
                         isForkHovered = hovering
                     }
                     .help(OrbitL10n.tr("Fork conversation from here"))
                 } else {
-                    Button {
+                    OrbitMacGhostActionButton(horizontalPadding: 4) {
                         onRequestFork(targetSeq, false)
-                    } label: {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(
-                                isForkHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor)
-                            )
-                            .frame(width: 20, height: 20)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        isForkHovered = hovering
+                    } label: { isHovered in
+                        OrbitLucideIcon(.gitBranch, size: 12.5)
+                            .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
                     }
                     .help(OrbitL10n.tr("Fork conversation from here"))
                 }
@@ -1055,6 +1099,7 @@ struct OrbitMacTurnFooterView: View {
 
             if let completedAtMs = footer.completedAtMs, completedAtMs > 0 {
                 OrbitMacRelativeTimestampLabel(timestampMs: completedAtMs, isVisible: visible)
+                    .padding(.leading, 2)
             }
         }
         .frame(height: 22)
@@ -1232,8 +1277,7 @@ struct OrbitMacStageOverviewActivityWaveView: View {
         } label: {
             HStack(spacing: 8) {
                 if isAlert {
-                    Image(systemName: "exclamationmark.shield.fill")
-                        .font(.system(size: 12, weight: .semibold))
+                    OrbitLucideIcon(.shieldAlert, size: 13)
                         .foregroundStyle(Color(nsColor: .systemOrange))
                 } else if model.hasRunningWork {
                     ProgressView()
@@ -1241,8 +1285,7 @@ struct OrbitMacStageOverviewActivityWaveView: View {
                         .scaleEffect(0.75)
                         .frame(width: 12, height: 12)
                 } else {
-                    Image(systemName: "timer")
-                        .font(.system(size: 11.5, weight: .medium))
+                    OrbitLucideIcon(.timer, size: 13)
                         .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                 }
 
@@ -1301,8 +1344,7 @@ struct OrbitMacStageActivityWaveView: View {
                         .scaleEffect(0.75)
                         .frame(width: 12, height: 12)
                 } else {
-                    Image(systemName: "timer")
-                        .font(.system(size: 11.5, weight: .medium))
+                    OrbitLucideIcon(.timer, size: 13)
                         .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                 }
                 Text(model.headline)
@@ -1350,8 +1392,7 @@ struct OrbitMacForkedFromBanner: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: "arrow.triangle.branch")
-                .font(.system(size: 11, weight: .medium))
+            OrbitLucideIcon(.gitBranch, size: 12)
                 .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
             if canJump {
                 Button {

@@ -3144,19 +3144,14 @@ extension OrbitMacAppStore {
     public func sendDirectMessage(to scope: OrbitSessionScopeKey, prompt: String) async {
         guard let core = session?.core, scope.isValid else { return }
         do {
-            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.sendPromptWithBehavior(
-                    req: FfiSendPromptWithBehaviorRequest(
-                        hostId: scope.hostId,
-                        agentId: scope.agentId,
-                        prompt: prompt,
-                        displayPrompt: prompt,
-                        badges: [],
-                        behavior: .steer,
-                        messageId: UUID().uuidString
-                    )
-                )
-            }
+            _ = try await dispatchPromptRespectingActiveTurnBehavior(
+                to: scope,
+                prompt: prompt,
+                displayPrompt: prompt,
+                badges: [],
+                steerOverride: nil,
+                core: core
+            )
         } catch {
             lastActionError = error.localizedDescription
             showToast(error.localizedDescription, style: .error)
@@ -3359,24 +3354,23 @@ extension OrbitMacAppStore {
             sendPromptTextToComposer(rawPrompt, autoSubmit: false)
             return
         }
-        let behavior = composer.effectiveDeliveryMode.ffiBehavior
         do {
-            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.sendPromptWithBehavior(
-                    req: FfiSendPromptWithBehaviorRequest(
-                        hostId: scope.hostId,
-                        agentId: scope.agentId,
-                        prompt: trimmed,
-                        displayPrompt: trimmed,
-                        badges: [],
-                        behavior: behavior,
-                        messageId: UUID().uuidString
-                    )
-                )
-            }
-            showToast(OrbitL10n.tr("Sent to main conversation"), style: .success)
+            let mode = try await dispatchPromptRespectingActiveTurnBehavior(
+                to: scope,
+                prompt: trimmed,
+                displayPrompt: trimmed,
+                badges: [],
+                steerOverride: nil,
+                core: core
+            )
+            showToast(
+                mode == .enqueueServer
+                    ? OrbitL10n.tr("Queued follow-up for main conversation")
+                    : OrbitL10n.tr("Sent to main conversation"),
+                style: .success
+            )
         } catch {
-            sendPromptTextToComposer(trimmed, autoSubmit: false)
+            sendPromptTextToComposer(rawPrompt, autoSubmit: false)
             showToast(error.localizedDescription, style: .error)
         }
     }

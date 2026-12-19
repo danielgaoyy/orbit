@@ -30,6 +30,23 @@ final class OrbitMacComposerTextView: NSTextView {
     var onLargeTextPasted: ((String) -> Bool)?
     var onMarkedTextStateChanged: ((Bool) -> Void)?
     var onMeasuredHeightChanged: ((CGFloat) -> Void)?
+    var onFocusChanged: ((Bool) -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            onFocusChanged?(true)
+        }
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned {
+            onFocusChanged?(false)
+        }
+        return resigned
+    }
 
     private var lastReportedHeight: CGFloat = OrbitMacComposerLogic.minEditorHeight
     private var lastAppliedFontSize: CGFloat = 0
@@ -97,6 +114,95 @@ final class OrbitMacComposerTextView: NSTextView {
 
     func resetForProgrammaticReplacement() {
         lastEditWasPureInsertion = false
+    }
+
+    /// Synchronizes `minMeasuredHeight`, `maxMeasuredHeight`, and AppKit `minSize.height` with
+    /// the current font-scaled Composer bounds so measurement capping never diverges from SwiftUI.
+    @discardableResult
+    func updateHeightBounds(minHeight: CGFloat, maxHeight: CGFloat) -> Bool {
+        let safeMin = max(20, ceil(minHeight.isFinite ? minHeight : OrbitMacComposerLogic.minEditorHeight))
+        let safeMax = max(safeMin, ceil(maxHeight.isFinite ? maxHeight : OrbitMacComposerLogic.maxEditorHeight))
+        let changed = abs(minMeasuredHeight - safeMin) > 0.5 || abs(maxMeasuredHeight - safeMax) > 0.5
+        if changed {
+            minMeasuredHeight = safeMin
+            maxMeasuredHeight = safeMax
+            minSize = NSSize(width: 0, height: safeMin)
+            lastEditWasPureInsertion = false
+        }
+        return changed
+    }
+
+    /// Checks whether the start of the active selection lies on the first **visual** (soft-wrapped)
+    /// line of the editor so `↑` moves up through wrapped paragraphs instead of hijacking history.
+    func isSelectionOnFirstVisualLine() -> Bool {
+        let ns = string as NSString
+        guard ns.length > 0 else { return true }
+        let sel = selectedRange()
+        let clampedStart = min(max(0, sel.location), ns.length)
+        if clampedStart == 0 { return true }
+
+        guard let lm = layoutManager, let tc = textContainer else {
+            return !ns.substring(to: clampedStart).contains("\n")
+        }
+        lm.ensureLayout(for: tc)
+        let glyphCount = lm.numberOfGlyphs
+        guard glyphCount > 0 else { return true }
+
+        let firstLineMinY = lm.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil).minY
+        if clampedStart >= ns.length {
+            if lm.extraLineFragmentRect.height > 0 {
+                return abs(lm.extraLineFragmentRect.minY - firstLineMinY) <= 0.5
+            }
+            let lastLineMinY = lm.lineFragmentRect(forGlyphAt: glyphCount - 1, effectiveRange: nil).minY
+            return abs(lastLineMinY - firstLineMinY) <= 0.5
+        }
+
+        let charIdx: Int = {
+            if sel.length == 0,
+               selectionAffinity == .upstream,
+               clampedStart > 0,
+               ns.character(at: clampedStart - 1) != 10 {
+                return clampedStart - 1
+            }
+            return clampedStart
+        }()
+        let glyphIdx = min(glyphCount - 1, max(0, lm.glyphIndexForCharacter(at: charIdx)))
+        let caretLineMinY = lm.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: nil).minY
+        return abs(caretLineMinY - firstLineMinY) <= 0.5
+    }
+
+    /// Checks whether the end of the active selection lies on the last **visual** (soft-wrapped)
+    /// line of the editor so `↓` moves down through wrapped paragraphs before stepping forward in history.
+    func isSelectionOnLastVisualLine() -> Bool {
+        let ns = string as NSString
+        guard ns.length > 0 else { return true }
+        let sel = selectedRange()
+        let clampedEnd = min(max(0, sel.location + sel.length), ns.length)
+        if clampedEnd >= ns.length { return true }
+
+        guard let lm = layoutManager, let tc = textContainer else {
+            return !ns.substring(from: clampedEnd).contains("\n")
+        }
+        lm.ensureLayout(for: tc)
+        let glyphCount = lm.numberOfGlyphs
+        guard glyphCount > 0 else { return true }
+
+        let lastLineMinY: CGFloat = lm.extraLineFragmentRect.height > 0
+            ? lm.extraLineFragmentRect.minY
+            : lm.lineFragmentRect(forGlyphAt: glyphCount - 1, effectiveRange: nil).minY
+
+        let charIdx: Int = {
+            if sel.length == 0,
+               selectionAffinity == .upstream,
+               clampedEnd > 0,
+               ns.character(at: clampedEnd - 1) != 10 {
+                return clampedEnd - 1
+            }
+            return clampedEnd
+        }()
+        let glyphIdx = min(glyphCount - 1, max(0, lm.glyphIndexForCharacter(at: charIdx)))
+        let caretLineMinY = lm.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: nil).minY
+        return abs(caretLineMinY - lastLineMinY) <= 0.5
     }
 
     /// Highlights bound `@mention` spans natively via `NSTextStorage` attributes without disturbing
@@ -168,14 +274,21 @@ final class OrbitMacComposerTextView: NSTextView {
             ? layoutManager.extraLineFragmentRect.maxY
             : 0
         let lineHeight = font.map { layoutManager.defaultLineHeight(for: $0) } ?? 18
-        let contentHeight = max(max(usedRect.height, extraHeight), lineHeight)
+        let contentHeight = max(max(usedRect.maxY, extraHeight), lineHeight)
         return ceil(contentHeight + textContainerInset.height * 2)
     }
 
+    struct HeightMeasurement {
+        let rawHeight: CGFloat
+        let clampedHeight: CGFloat
+        let usedFastPath: Bool
+    }
+
+    @discardableResult
     func reportMeasuredHeightIfNeeded(
         forAvailableWidth explicitWidth: CGFloat? = nil,
         allowMaxHeightFastPath: Bool = false
-    ) {
+    ) -> HeightMeasurement {
         let currentLength = textStorage?.length ?? 0
         let targetWidth = explicitWidth ?? enclosingScrollView?.contentSize.width ?? bounds.width
         let widthChanged = targetWidth > 1 && abs(targetWidth - lastMeasuredWidth) > 0.5
@@ -191,7 +304,11 @@ final class OrbitMacComposerTextView: NSTextView {
            lengthDelta > 0,
            lengthDelta <= 4 {
             lastMeasuredUtf16Length = currentLength
-            return
+            return HeightMeasurement(
+                rawHeight: max(frame.height, maxMeasuredHeight),
+                clampedHeight: lastReportedHeight,
+                usedFastPath: true
+            )
         }
 
         lastMeasuredUtf16Length = currentLength
@@ -204,11 +321,13 @@ final class OrbitMacComposerTextView: NSTextView {
             guard rawHeight.isFinite, rawHeight > 0 else { return minMeasuredHeight }
             return min(maxMeasuredHeight, max(minMeasuredHeight, ceil(rawHeight)))
         }()
-        guard abs(clamped - lastReportedHeight) > 0.5 else { return }
-        lastReportedHeight = clamped
-        DispatchQueue.main.async { [weak self] in
-            self?.onMeasuredHeightChanged?(clamped)
+        if abs(clamped - lastReportedHeight) > 0.5 {
+            lastReportedHeight = clamped
+            DispatchQueue.main.async { [weak self] in
+                self?.onMeasuredHeightChanged?(clamped)
+            }
         }
+        return HeightMeasurement(rawHeight: rawHeight, clampedHeight: clamped, usedFastPath: false)
     }
 
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
@@ -227,8 +346,17 @@ final class OrbitMacComposerTextView: NSTextView {
         if !lastHighlightedTargets.isEmpty {
             applyInlineMentionHighlighting(targets: lastHighlightedTargets)
         }
-        reportMeasuredHeightIfNeeded(allowMaxHeightFastPath: isPureInsertion)
-        scrollRangeToVisible(selectedRange())
+        let measurement = reportMeasuredHeightIfNeeded(allowMaxHeightFastPath: isPureInsertion)
+        if !measurement.usedFastPath,
+           let composerScroll = enclosingScrollView as? OrbitMacComposerScrollView {
+            composerScroll.syncAfterTextChange(
+                targetHeight: measurement.clampedHeight,
+                rawContentHeight: measurement.rawHeight,
+                isEmpty: string.isEmpty
+            )
+        } else {
+            scrollRangeToVisible(selectedRange())
+        }
     }
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
@@ -309,20 +437,15 @@ final class OrbitMacComposerTextView: NSTextView {
                 }
             }
 
-            // 7. Up/Down prompt history recall when on first/last logical line.
+            // 7. Up/Down prompt history recall strictly on the first/last **visual** wrapped line
+            // so soft-wrapped paragraphs scroll & navigate line-by-line before stepping history.
             if hasNoModifiers && (event.keyCode == 126 || event.keyCode == 125) {
-                let sel = selectedRange()
-                let ns = string as NSString
-                let clampedStart = min(max(0, sel.location), ns.length)
-                let clampedEnd = min(max(clampedStart, sel.location + sel.length), ns.length)
                 if event.keyCode == 126 {
-                    let before = ns.substring(to: clampedStart)
-                    if !before.contains("\n"), onHistoryNavigate?(-1) == true {
+                    if isSelectionOnFirstVisualLine(), onHistoryNavigate?(-1) == true {
                         return
                     }
                 } else {
-                    let after = ns.substring(from: clampedEnd)
-                    if !after.contains("\n"), onHistoryNavigate?(1) == true {
+                    if isSelectionOnLastVisualLine(), onHistoryNavigate?(1) == true {
                         return
                     }
                 }
@@ -349,29 +472,144 @@ final class OrbitMacComposerTextView: NSTextView {
         syncMarkedTextStateIfChanged()
     }
 
-    static func makeClipboardImageFilename() -> String {
+    static func makeClipboardImageFilename(ext: String = "png") -> String {
         let ts = Int(Date().timeIntervalSince1970)
         let uid = UUID().uuidString.prefix(6).lowercased()
-        return "clipboard-\(ts)-\(uid).png"
+        let cleanExt = ext.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "clipboard-\(ts)-\(uid).\(cleanExt.isEmpty ? "png" : cleanExt)"
+    }
+
+    enum ClipboardPastePayload {
+        case fileURLs([URL])
+        case imageBytes(data: Data, filename: String, needsPngConversion: Bool)
+    }
+
+    private static let jpegPasteboardType = NSPasteboard.PasteboardType("public.jpeg")
+    private static let webpPasteboardType = NSPasteboard.PasteboardType("org.webmproject.webp")
+    private static let gifPasteboardType = NSPasteboard.PasteboardType("com.compuserve.gif")
+    private static let heicPasteboardType = NSPasteboard.PasteboardType("public.heic")
+
+    private static func hasRichTextAlongsideTiffOnly(in pb: NSPasteboard) -> Bool {
+        let hasDirectEncodedImage = pb.availableType(from: [
+            .png,
+            jpegPasteboardType,
+            webpPasteboardType,
+            gifPasteboardType,
+            heicPasteboardType,
+            .fileURL,
+        ]) != nil
+        guard !hasDirectEncodedImage else { return false }
+        guard pb.availableType(from: [.rtf, .rtfd]) != nil else { return false }
+        let plain = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !plain.isEmpty
+    }
+
+    /// Fast O(1) pasteboard capability check for `validateUserInterfaceItem(_:)` so macOS enables
+    /// `Edit → Paste` (`⌘V`) when the clipboard holds an image or file URL even though
+    /// `OrbitMacComposerTextView` sets `isRichText = false` and `importsGraphics = false`.
+    static func canPasteImageOrFiles(from pb: NSPasteboard = .general) -> Bool {
+        let supportedTypes: [NSPasteboard.PasteboardType] = [
+            .png,
+            jpegPasteboardType,
+            webpPasteboardType,
+            gifPasteboardType,
+            heicPasteboardType,
+            .tiff,
+            .fileURL,
+        ]
+        if pb.availableType(from: supportedTypes) != nil {
+            return true
+        }
+        return pb.canReadObject(forClasses: [NSImage.self], options: nil)
+    }
+
+    /// Extracts file URLs or raw clipboard image bytes across all common macOS clipboard formats
+    /// (Finder file copies, macOS screenshots, Chrome/Safari/WeChat/Lark/Preview/CleanShot copies).
+    static func inspectClipboardImageOrFiles(from pb: NSPasteboard = .general) -> ClipboardPastePayload? {
+        // 1. Check real local file URLs first so Finder `⌘C` on an image/file attaches the actual
+        //    full-resolution file instead of Finder's low-res `.tiff` icon representation.
+        if let urls = pb.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] {
+            let existing = urls.filter { $0.isFileURL && FileManager.default.fileExists(atPath: $0.path) }
+            if !existing.isEmpty {
+                return .fileURLs(existing)
+            }
+        }
+
+        // 2. Direct encoded image bytes (PNG, JPEG, WebP, GIF, HEIC).
+        if let png = pb.data(forType: .png), !png.isEmpty {
+            return .imageBytes(data: png, filename: makeClipboardImageFilename(ext: "png"), needsPngConversion: false)
+        }
+        if let jpeg = pb.data(forType: jpegPasteboardType), !jpeg.isEmpty {
+            return .imageBytes(data: jpeg, filename: makeClipboardImageFilename(ext: "jpg"), needsPngConversion: false)
+        }
+        if let webp = pb.data(forType: webpPasteboardType), !webp.isEmpty {
+            return .imageBytes(data: webp, filename: makeClipboardImageFilename(ext: "webp"), needsPngConversion: false)
+        }
+        if let gif = pb.data(forType: gifPasteboardType), !gif.isEmpty {
+            return .imageBytes(data: gif, filename: makeClipboardImageFilename(ext: "gif"), needsPngConversion: false)
+        }
+        if let heic = pb.data(forType: heicPasteboardType), !heic.isEmpty {
+            return .imageBytes(data: heic, filename: makeClipboardImageFilename(ext: "png"), needsPngConversion: true)
+        }
+
+        // Spreadsheet/document apps (Numbers, Excel, Pages, Keynote) sometimes attach a `.tiff`
+        // snapshot alongside `.rtf` + plain text when copying styled text/cells. Preserve plain-text
+        // paste in that case unless an explicit image format or file URL was copied.
+        if hasRichTextAlongsideTiffOnly(in: pb) {
+            return nil
+        }
+
+        if let tiff = pb.data(forType: .tiff), !tiff.isEmpty {
+            return .imageBytes(data: tiff, filename: makeClipboardImageFilename(ext: "png"), needsPngConversion: true)
+        }
+
+        // 3. Promised / generic `NSImage` fallback (Preview, Photos, web drag-copy, etc.).
+        if let image = NSImage(pasteboard: pb), let tiff = image.tiffRepresentation, !tiff.isEmpty {
+            return .imageBytes(data: tiff, filename: makeClipboardImageFilename(ext: "png"), needsPngConversion: true)
+        }
+        return nil
+    }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(NSText.paste(_:))
+            || item.action == #selector(NSTextView.pasteAsPlainText(_:)) {
+            if (onImagePasted != nil || onTiffImagePasted != nil || onFilesDropped != nil),
+               Self.canPasteImageOrFiles(from: .general) {
+                return true
+            }
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
+    private func handleClipboardImageOrFilePaste(from pb: NSPasteboard) -> Bool {
+        guard let payload = Self.inspectClipboardImageOrFiles(from: pb) else {
+            return false
+        }
+        switch payload {
+        case let .fileURLs(urls):
+            if let onFilesDropped {
+                onFilesDropped(urls)
+                return true
+            }
+        case let .imageBytes(data, filename, needsPngConversion):
+            if needsPngConversion, let onTiffImagePasted {
+                onTiffImagePasted(data, filename)
+                return true
+            }
+            if !needsPngConversion, let onImagePasted {
+                onImagePasted(data, filename)
+                return true
+            }
+        }
+        return false
     }
 
     override func paste(_ sender: Any?) {
         let pb = NSPasteboard.general
-        // Check explicit image pasteboard representations BEFORE plain text (Finder / browsers
-        // often place both a filename `.string` and image bytes on the pasteboard simultaneously),
-        // but ONLY intercept when the hosting composer actually wired the corresponding handler.
-        if let onImagePasted, let pngData = pb.data(forType: .png) {
-            onImagePasted(pngData, Self.makeClipboardImageFilename())
-            return
-        }
-        if let onTiffImagePasted, let tiffData = pb.data(forType: .tiff) {
-            onTiffImagePasted(tiffData, Self.makeClipboardImageFilename())
-            return
-        }
-        if let onFilesDropped,
-           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            onFilesDropped(urls)
+        if handleClipboardImageOrFilePaste(from: pb) {
             return
         }
         // Collapse giant text pastes (>= 60 lines or >= 4800 chars) into an inspectable paste chip.
@@ -382,7 +620,15 @@ final class OrbitMacComposerTextView: NSTextView {
             return
         }
         // Always paste plain text so web/IDE styling never pollutes the coding prompt.
-        pasteAsPlainText(sender)
+        super.pasteAsPlainText(sender)
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        let pb = NSPasteboard.general
+        if handleClipboardImageOrFilePaste(from: pb) {
+            return
+        }
+        super.pasteAsPlainText(sender)
     }
 
     static func shouldCollapseLargePaste(_ text: String) -> Bool {
@@ -432,20 +678,179 @@ final class OrbitMacComposerTextView: NSTextView {
     }
 }
 
+/// Shared Composer `NSScrollView` used across Main OmniComposer, Subagent/Peer MiniComposer,
+/// and Side-Question Composer. Eliminates history-recall and resize scroll anomalies by:
+/// 1. Disabling automatic AppKit safe-area content-inset drift (`automaticallyAdjustsContentInsets = false`).
+/// 2. Reconciling `documentView.frame.height` and clamping `contentView.bounds.origin.y` whenever
+///    **either** width OR height changes (preventing phantom scroll space after shrinking from a long prompt).
+/// 3. Deferring `scrollRangeToVisible` until SwiftUI finishes applying a pending height resize so
+///    recalling a multi-line prompt from a 1-line box never flashes to the bottom of a 33pt slit first.
 @MainActor
-private final class OrbitMacComposerScrollView: NSScrollView {
-    private var lastLaidOutWidth: CGFloat = 0
+final class OrbitMacComposerScrollView: NSScrollView {
+    enum PendingScrollSync: Equatable {
+        case none
+        case resetToTop
+        case revealSelection
+    }
+
+    private var lastLaidOutSize: CGSize = .zero
+    private(set) var pendingScrollSync: PendingScrollSync = .none
+    private var expectedTargetHeight: CGFloat? = nil
+    private var scrollSyncToken: UInt64 = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureChrome()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureChrome()
+    }
+
+    private func configureChrome() {
+        drawsBackground = false
+        borderType = .noBorder
+        hasVerticalScroller = true
+        hasHorizontalScroller = false
+        autohidesScrollers = true
+        scrollerStyle = .overlay
+        automaticallyAdjustsContentInsets = false
+        contentInsets = NSEdgeInsetsZero
+    }
+
+    /// Coordinates `documentView` sizing and `clipView` scroll positioning after a programmatic
+    /// text replacement (history recall, draft restore, clear) or edit that changes editor height.
+    func syncAfterTextChange(
+        targetHeight: CGFloat,
+        rawContentHeight: CGFloat,
+        isEmpty: Bool
+    ) {
+        guard let tv = documentView as? OrbitMacComposerTextView else { return }
+        let width = contentSize.width > 1 ? contentSize.width : tv.frame.width
+        let currentViewportHeight = contentSize.height
+        let fitsWithoutScrolling = isEmpty || rawContentHeight <= targetHeight + 0.5
+        let desiredSync: PendingScrollSync = fitsWithoutScrolling ? .resetToTop : .revealSelection
+
+        if width > 1 {
+            let desiredDocHeight = max(rawContentHeight, currentViewportHeight)
+            if abs(tv.frame.width - width) > 0.5 || abs(tv.frame.height - desiredDocHeight) > 0.5 {
+                tv.setFrameSize(NSSize(width: width, height: desiredDocHeight))
+            }
+        }
+
+        let isAlreadyAtTargetHeight = currentViewportHeight > 1 && abs(currentViewportHeight - targetHeight) <= 1.0
+        if isAlreadyAtTargetHeight {
+            pendingScrollSync = .none
+            expectedTargetHeight = nil
+            applyScrollSync(desiredSync, textView: tv, rawContentHeight: rawContentHeight)
+            return
+        }
+
+        // Height resize is pending on SwiftUI's next frame:
+        // - If content fits without scrolling (or is cleared), reset origin to 0 immediately so
+        //   shrinking from a scrolled long prompt never flashes a stale bottom offset.
+        // - If content overflows and needs scrolling, defer `scrollRangeToVisible` until `layout()`
+        //   receives the resized viewport height so it never yanks clipView inside a 1-line slit.
+        if desiredSync == .resetToTop {
+            contentView.setBoundsOrigin(.zero)
+            reflectScrolledClipView(contentView)
+        }
+        pendingScrollSync = desiredSync
+        expectedTargetHeight = targetHeight
+        scrollSyncToken &+= 1
+        let token = scrollSyncToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.scrollSyncToken == token, self.pendingScrollSync != .none else { return }
+            self.flushPendingScrollSyncIfReady(force: true)
+        }
+    }
 
     override func layout() {
         super.layout()
-        let width = contentSize.width
-        guard width > 1, abs(width - lastLaidOutWidth) > 0.5 else { return }
-        lastLaidOutWidth = width
-        if let tv = documentView as? OrbitMacComposerTextView {
-            if abs(tv.frame.width - width) > 0.5 {
-                tv.setFrameSize(NSSize(width: width, height: max(tv.frame.height, contentSize.height)))
+        let size = contentSize
+        guard size.width > 1 else { return }
+        let widthChanged = abs(size.width - lastLaidOutSize.width) > 0.5
+        let heightChanged = abs(size.height - lastLaidOutSize.height) > 0.5
+        guard widthChanged || heightChanged || pendingScrollSync != .none else { return }
+        lastLaidOutSize = size
+
+        guard let tv = documentView as? OrbitMacComposerTextView else { return }
+        let rawHeight = tv.measureWrappedContentHeight(forAvailableWidth: size.width)
+        let desiredDocHeight = max(rawHeight, size.height)
+        if abs(tv.frame.width - size.width) > 0.5 || abs(tv.frame.height - desiredDocHeight) > 0.5 {
+            tv.setFrameSize(NSSize(width: size.width, height: desiredDocHeight))
+        }
+        if widthChanged {
+            tv.reportMeasuredHeightIfNeeded(forAvailableWidth: size.width, allowMaxHeightFastPath: false)
+        }
+
+        if pendingScrollSync != .none {
+            let reachedTarget = expectedTargetHeight.map { abs(size.height - $0) <= 1.5 } ?? true
+            if reachedTarget || heightChanged {
+                flushPendingScrollSyncIfReady(force: false, precomputedRawHeight: rawHeight)
             }
-            tv.reportMeasuredHeightIfNeeded(forAvailableWidth: width, allowMaxHeightFastPath: false)
+        } else if heightChanged {
+            clampScrollOriginIfNeeded(textView: tv, rawContentHeight: rawHeight)
+        }
+    }
+
+    private func flushPendingScrollSyncIfReady(force: Bool, precomputedRawHeight: CGFloat? = nil) {
+        guard pendingScrollSync != .none,
+              let tv = documentView as? OrbitMacComposerTextView else { return }
+        if !force, let expected = expectedTargetHeight, contentSize.height > 1, abs(contentSize.height - expected) > 1.5 {
+            return
+        }
+        let action = pendingScrollSync
+        pendingScrollSync = .none
+        expectedTargetHeight = nil
+        let rawHeight = precomputedRawHeight ?? tv.measureWrappedContentHeight(forAvailableWidth: contentSize.width)
+        if contentSize.width > 1 {
+            let desiredDocHeight = max(rawHeight, contentSize.height)
+            if abs(tv.frame.width - contentSize.width) > 0.5 || abs(tv.frame.height - desiredDocHeight) > 0.5 {
+                tv.setFrameSize(NSSize(width: contentSize.width, height: desiredDocHeight))
+            }
+        }
+        applyScrollSync(action, textView: tv, rawContentHeight: rawHeight)
+    }
+
+    private func applyScrollSync(
+        _ action: PendingScrollSync,
+        textView: OrbitMacComposerTextView,
+        rawContentHeight: CGFloat
+    ) {
+        switch action {
+        case .none:
+            break
+        case .resetToTop:
+            contentView.setBoundsOrigin(.zero)
+            reflectScrolledClipView(contentView)
+        case .revealSelection:
+            clampScrollOriginIfNeeded(textView: textView, rawContentHeight: rawContentHeight)
+            textView.scrollRangeToVisible(textView.selectedRange())
+            clampScrollOriginIfNeeded(textView: textView, rawContentHeight: rawContentHeight)
+        }
+    }
+
+    private func clampScrollOriginIfNeeded(
+        textView: OrbitMacComposerTextView,
+        rawContentHeight: CGFloat
+    ) {
+        let viewportHeight = contentSize.height
+        guard viewportHeight > 1 else { return }
+        if rawContentHeight <= viewportHeight + 0.5 {
+            if abs(contentView.bounds.origin.y) > 0.5 {
+                contentView.setBoundsOrigin(.zero)
+                reflectScrolledClipView(contentView)
+            }
+            return
+        }
+        let maxOriginY = max(0, textView.frame.height - viewportHeight)
+        let currentY = contentView.bounds.origin.y
+        let clampedY = min(maxOriginY, max(0, currentY))
+        if abs(clampedY - currentY) > 0.5 {
+            contentView.setBoundsOrigin(NSPoint(x: 0, y: clampedY))
+            reflectScrolledClipView(contentView)
         }
     }
 }
@@ -460,6 +865,8 @@ private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
     @Binding var hasMarkedText: Bool
     let cursorRequest: OrbitComposerCursorRequest?
     @Binding var measuredHeight: CGFloat
+    let minHeight: CGFloat
+    let maxHeight: CGFloat
     let fontSize: CGFloat
     let sendOnEnter: Bool
     let focusNonce: Int
@@ -480,6 +887,7 @@ private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
     let onPasteImage: (Data, String) -> Void
     let onPasteTiffImage: (Data, String) -> Void
     let onLargeTextPasted: (String) -> Bool
+    var onFocusChanged: (Bool) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -487,12 +895,6 @@ private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = OrbitMacComposerScrollView()
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
 
         let textView = OrbitMacComposerTextView()
         let coordinator = context.coordinator
@@ -502,6 +904,7 @@ private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        _ = textView.updateHeightBounds(minHeight: minHeight, maxHeight: maxHeight)
 
         // Wire callbacks ONCE through weak coordinator so `updateNSView` allocates zero closures per keystroke.
         textView.onEnterAction = { [weak coordinator] flags in
@@ -552,6 +955,9 @@ private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
                 coordinator.parent.measuredHeight = nextHeight
             }
         }
+        textView.onFocusChanged = { [weak coordinator] focused in
+            coordinator?.parent.onFocusChanged(focused)
+        }
 
         textView.sendOnEnter = sendOnEnter
         _ = textView.applyFontIfNeeded(fontSize)
@@ -572,6 +978,7 @@ private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
             coordinator.lastAppliedSendOnEnter = sendOnEnter
             textView.sendOnEnter = sendOnEnter
         }
+        let boundsChanged = textView.updateHeightBounds(minHeight: minHeight, maxHeight: maxHeight)
         let fontChanged = textView.applyFontIfNeeded(fontSize)
 
         // Fast-path skip O(L) `textView.string` bridge when `text` matches what the coordinator
@@ -635,13 +1042,19 @@ private struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
             textView.applyInlineMentionHighlighting(targets: inlineMentionTargets)
         }
 
-        if textReplaced || fontChanged {
-            textView.reportMeasuredHeightIfNeeded(
+        if textReplaced || fontChanged || boundsChanged {
+            let measurement = textView.reportMeasuredHeightIfNeeded(
                 forAvailableWidth: scrollView.contentSize.width,
                 allowMaxHeightFastPath: false
             )
             if textReplaced {
-                if text.isEmpty {
+                if let composerScroll = scrollView as? OrbitMacComposerScrollView {
+                    composerScroll.syncAfterTextChange(
+                        targetHeight: measurement.clampedHeight,
+                        rawContentHeight: measurement.rawHeight,
+                        isEmpty: text.isEmpty
+                    )
+                } else if text.isEmpty {
                     scrollView.contentView.setBoundsOrigin(.zero)
                     scrollView.reflectScrolledClipView(scrollView.contentView)
                 } else {
@@ -766,7 +1179,7 @@ private struct OrbitComposerTextPreviewTarget: Identifiable, Equatable {
 
 // MARK: - Bounded Image Thumbnail Cache (`NSCache` + Off-Main-Thread ImageIO Downsampling)
 
-private final class OrbitMacComposerThumbnailCache: @unchecked Sendable {
+final class OrbitMacComposerThumbnailCache: @unchecked Sendable {
     static let shared = OrbitMacComposerThumbnailCache()
 
     private let cache: NSCache<NSString, NSImage> = {
@@ -819,8 +1232,10 @@ struct OrbitMacComposerBarView: View {
     @Bindable var preferences: OrbitMacWindowPreferences
     let focusNonce: Int
 
+    @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hasActiveMarkedText: Bool = false
+    @State private var isEditorFocused: Bool = false
     @State private var cursorRequest: OrbitComposerCursorRequest?
     @State private var measuredEditorHeight: CGFloat = OrbitMacComposerLogic.minEditorHeight
     @State private var autocompleteState = OrbitMacComposerAutocompleteState()
@@ -843,7 +1258,9 @@ struct OrbitMacComposerBarView: View {
         let activeDirective = store.activeComposerSlashDirective
         let directivePresentation = activeDirective.map { OrbitMacComposerLogic.directiveChipPresentation(for: $0) }
         let activeTurnBehavior: OrbitActiveTurnSendBehavior =
-            store.composer.effectiveDeliveryMode == .steer ? .steer : .queue
+            isPersonalAgentSession
+                ? .queue
+                : (store.composer.effectiveDeliveryMode == .steer ? .steer : .queue)
 
         let richAttachments = store.activeRichAttachments
         let inlineMentionRecords = decodeInlineMentions(from: store.composer.inlineMentionsJson)
@@ -855,10 +1272,13 @@ struct OrbitMacComposerBarView: View {
             || !richAttachments.isEmpty
             || allowsEmptyDirective
 
+        let editorHeightBounds = OrbitMacComposerLogic.scaledEditorHeightBounds(
+            forReadingFontSize: preferences.density.readingFontSize
+        )
         let fontScale = max(0.85, min(1.35, preferences.density.readingFontSize / 14.0))
         let editorHeight = OrbitMacComposerLogic.clampedEditorHeight(
             measuredHeight: store.composer.text.isEmpty && !hasActiveMarkedText
-                ? OrbitMacComposerLogic.minEditorHeight
+                ? editorHeightBounds.min
                 : measuredEditorHeight,
             fontScale: fontScale
         )
@@ -1005,6 +1425,8 @@ struct OrbitMacComposerBarView: View {
                             hasMarkedText: $hasActiveMarkedText,
                             cursorRequest: cursorRequest,
                             measuredHeight: $measuredEditorHeight,
+                            minHeight: editorHeightBounds.min,
+                            maxHeight: editorHeightBounds.max,
                             fontSize: preferences.density.readingFontSize,
                             sendOnEnter: preferences.sendOnEnter,
                             focusNonce: focusNonce &+ localFocusNonce,
@@ -1060,6 +1482,11 @@ struct OrbitMacComposerBarView: View {
                             onLargeTextPasted: { largeText in
                                 store.addLargePasteChip(content: largeText)
                                 return true
+                            },
+                            onFocusChanged: { focused in
+                                if isEditorFocused != focused {
+                                    isEditorFocused = focused
+                                }
                             }
                         )
                         .frame(height: editorHeight)
@@ -1203,36 +1630,32 @@ struct OrbitMacComposerBarView: View {
                             .menuStyle(.borderlessButton)
                             .menuIndicator(.hidden)
                             .fixedSize()
-                            .help(
-                                "\(OrbitL10n.fmt("Access Permissions: %@", OrbitMacComposerLogic.permissionModeLabel(activeMode))) (⇧Tab)"
+                            .orbitPointingHandCursor()
+                            .orbitKbdTooltip(
+                                OrbitL10n.fmt("Access Permissions: %@", OrbitMacComposerLogic.permissionModeLabel(activeMode)),
+                                shortcut: "⇧Tab"
                             )
                         }
 
                         // Secondary Voice / Stop-Speaking button whenever the stationary Action Circle
                         // is occupied by Send/Queue/Steer or while TTS playback is active.
                         if voiceController.isSpeaking {
-                            Button {
+                            OrbitMacGhostActionButton(cornerRadius: 13, horizontalPadding: 0, minSize: CGSize(width: 26, height: 26)) {
                                 voiceController.stopSpeaking()
-                            } label: {
+                            } label: { isHovered in
                                 Image(systemName: "speaker.slash.fill")
                                     .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                                    .frame(width: 26, height: 26)
-                                    .contentShape(Circle())
+                                    .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
                             }
-                            .buttonStyle(.plain)
                             .help(OrbitL10n.tr("Stop Speech Playback"))
                         } else if actionState.kind != .voice && !voiceController.isRecording {
-                            Button {
+                            OrbitMacGhostActionButton(cornerRadius: 13, horizontalPadding: 0, minSize: CGSize(width: 26, height: 26)) {
                                 startVoiceDictation()
-                            } label: {
+                            } label: { isHovered in
                                 Image(systemName: "mic")
                                     .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                                    .frame(width: 26, height: 26)
-                                    .contentShape(Circle())
+                                    .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
                             }
-                            .buttonStyle(.plain)
                             .disabled(voiceController.isTranscribing)
                             .help(OrbitL10n.tr("Voice Dictation"))
                         }
@@ -1252,9 +1675,20 @@ struct OrbitMacComposerBarView: View {
             }
             .orbitLiquidGlassSurface(cornerRadius: 20)
             .overlay {
-                if directivePresentation?.isPlanTint == true && !isDropTargeted {
+                if !isDropTargeted {
+                    let isPlan = directivePresentation?.isPlanTint == true
+                    let borderColor: Color = {
+                        if isPlan {
+                            return palette.link.opacity(isEditorFocused ? 0.68 : 0.42)
+                        }
+                        if isEditorFocused {
+                            return palette.focusRing
+                        }
+                        return Color.clear
+                    }()
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(Color(nsColor: .controlAccentColor).opacity(0.38), lineWidth: 1)
+                        .strokeBorder(borderColor, lineWidth: isEditorFocused || isPlan ? 1.0 : 0.5)
+                        .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isEditorFocused)
                         .allowsHitTesting(false)
                 }
             }
@@ -1320,6 +1754,11 @@ struct OrbitMacComposerBarView: View {
             autocompleteState.reset()
             historyCursor = nil
             savedDraftBeforeHistory = nil
+            if store.composer.text.isEmpty {
+                measuredEditorHeight = OrbitMacComposerLogic.scaledEditorHeightBounds(
+                    forReadingFontSize: preferences.density.readingFontSize
+                ).min
+            }
             pendingClipboardUploads.removeAll()
             store.hydrateRichAttachmentsFromComposerDraftIfNeeded(forDraftKey: nextKey)
         }
@@ -1346,8 +1785,14 @@ struct OrbitMacComposerBarView: View {
             }
         case .stop, .paProcessing:
             store.stopActiveAgent()
-        case .send, .queue, .steer:
+        case .send:
             submitNow(steerOverride: nil)
+        case .queue:
+            let altFlip = NSEvent.modifierFlags.contains(.command)
+            submitNow(steerOverride: altFlip ? true : false)
+        case .steer:
+            let altFlip = NSEvent.modifierFlags.contains(.command)
+            submitNow(steerOverride: altFlip ? false : true)
         }
     }
 
@@ -1869,24 +2314,28 @@ struct OrbitMacComposerBarView: View {
 
     private func attachClipboardImageFromMenu() {
         let pb = NSPasteboard.general
-        let filename = OrbitMacComposerTextView.makeClipboardImageFilename()
-        if let png = pb.data(forType: .png) {
-            let pendingId = enqueuePendingClipboardUpload(data: png, filename: filename)
-            store.stageClipboardImageAttachment(pngData: png, filename: filename) { _ in
-                clearPendingClipboardUpload(id: pendingId)
+        if let payload = OrbitMacComposerTextView.inspectClipboardImageOrFiles(from: pb) {
+            switch payload {
+            case let .fileURLs(urls):
+                handleFilesDropped(urls)
+                return
+            case let .imageBytes(data, filename, needsPngConversion):
+                let pendingId = enqueuePendingClipboardUpload(data: data, filename: filename)
+                if needsPngConversion {
+                    store.stageClipboardTiffImageAttachment(
+                        tiffData: data,
+                        filename: filename,
+                        showFailureToast: true
+                    ) { _ in
+                        clearPendingClipboardUpload(id: pendingId)
+                    }
+                } else {
+                    store.stageClipboardImageAttachment(pngData: data, filename: filename) { _ in
+                        clearPendingClipboardUpload(id: pendingId)
+                    }
+                }
+                return
             }
-            return
-        }
-        if let tiff = pb.data(forType: .tiff) {
-            let pendingId = enqueuePendingClipboardUpload(data: tiff, filename: filename)
-            store.stageClipboardTiffImageAttachment(
-                tiffData: tiff,
-                filename: filename,
-                showFailureToast: true
-            ) { _ in
-                clearPendingClipboardUpload(id: pendingId)
-            }
-            return
         }
         store.showToast(OrbitL10n.tr("No image found on clipboard"))
     }
@@ -2940,7 +3389,7 @@ private struct OrbitMacComposerTextPreviewPopover: View {
             }
             .frame(minWidth: 380, maxWidth: 540, minHeight: 160, maxHeight: 320)
             .background(
-                Color(nsColor: .textBackgroundColor).opacity(0.55),
+                OrbitPalette.raycastObsidian.code.opacity(0.18),
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
             .overlay(
@@ -3001,28 +3450,48 @@ private struct OrbitMacContextChipFlowLayout: Layout {
     }
 }
 
-// MARK: - Shared Pure Native Composer Chrome Triggers
+// MARK: - Shared Native Composer Chrome Triggers (Linear Hover Surface + Pointer Affordance)
 
-/// Pure native macOS borderless popup trigger inside the Composer (no synthetic hover fill).
 private struct OrbitMacComposerMenuPill<Content: View>: View {
     @ViewBuilder let content: () -> Content
+
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered: Bool = false
 
     var body: some View {
         HStack(spacing: 5) {
             content()
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 7)
         .frame(height: 26)
-        .contentShape(Rectangle())
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isHovered ? palette.subtleFill : Color.clear)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
+        .orbitPointingHandCursor()
+        .onHover { isHovered = $0 }
     }
 }
 
 private struct OrbitMacComposerAttachIconLabel: View {
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered: Bool = false
+
     var body: some View {
         Image(systemName: "plus")
             .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+            .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
             .frame(width: 26, height: 26)
+            .background(
+                Circle().fill(isHovered ? palette.subtleFill : Color.clear)
+            )
             .contentShape(Circle())
+            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
+            .orbitPointingHandCursor()
+            .onHover { isHovered = $0 }
     }
 }

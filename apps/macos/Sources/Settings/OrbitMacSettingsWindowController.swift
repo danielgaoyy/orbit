@@ -454,6 +454,60 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
         hostingController.sizingOptions = []
         sheetWindow.contentViewController = hostingController
         sheetWindow.lockToolbarCustomization()
+        applySidebarColumnWidth(on: sheetWindow)
+    }
+
+    /// Enforces the canonical Tauri-aligned `240pt` Settings sidebar width on the backing
+    /// AppKit `NSSplitView` / `NSSplitViewController` created by SwiftUI `NavigationSplitView`.
+    /// On macOS 26/27 Tahoe, `NavigationSplitView` inside a modal sheet can initialize its
+    /// sidebar wrapper to `144pt` before applying `.navigationSplitViewColumnWidth`.
+    private func applySidebarColumnWidth(on sheetWindow: OrbitMacSettingsSheetWindow) {
+        let applyNow: @MainActor () -> Void = { [weak sheetWindow] in
+            guard let sheetWindow, let rootView = sheetWindow.contentView else { return }
+            rootView.layoutSubtreeIfNeeded()
+            if let splitVC = Self.findSplitViewController(from: sheetWindow.contentViewController),
+               let sidebarItem = splitVC.splitViewItems.first {
+                sidebarItem.minimumThickness = Self.sidebarMinWidth
+                sidebarItem.maximumThickness = Self.sidebarMaxWidth
+            }
+            if let splitView = Self.findSplitView(in: rootView),
+               let sidebarPane = splitView.arrangedSubviews.first {
+                let currentWidth = sidebarPane.frame.width
+                if currentWidth < Self.sidebarMinWidth - 1.0 || currentWidth > Self.sidebarMaxWidth + 1.0 {
+                    splitView.setPosition(Self.sidebarIdealWidth, ofDividerAt: 0)
+                    splitView.layoutSubtreeIfNeeded()
+                }
+            }
+        }
+        applyNow()
+        DispatchQueue.main.async {
+            applyNow()
+        }
+    }
+
+    private static func findSplitViewController(from controller: NSViewController?) -> NSSplitViewController? {
+        guard let controller else { return nil }
+        if let splitVC = controller as? NSSplitViewController {
+            return splitVC
+        }
+        for child in controller.children {
+            if let found = findSplitViewController(from: child) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func findSplitView(in view: NSView) -> NSSplitView? {
+        if let sv = view as? NSSplitView {
+            return sv
+        }
+        for subview in view.subviews {
+            if let found = findSplitView(in: subview) {
+                return found
+            }
+        }
+        return nil
     }
 
     private func unmountContentIfHidden() {
@@ -518,6 +572,7 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
         sheetWindow.isMovable = false
         sheetWindow.lockToolbarCustomization()
         presentingParentWindow = parentWindow
+        applySidebarColumnWidth(on: sheetWindow)
 
         parentWindow.beginSheet(sheetWindow) { [weak self, weak sheetWindow] _ in
             Task { @MainActor in
@@ -587,6 +642,7 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
             sheetWindow.isMovable = true
             sheetWindow.maxSize = Self.maxUserResizableSheetSize
             sheetWindow.lockToolbarCustomization()
+            applySidebarColumnWidth(on: sheetWindow)
         }
         super.showWindow(sender)
     }
@@ -694,11 +750,6 @@ private struct OrbitMacSettingsRootView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .searchable(
-                text: $searchQuery,
-                placement: .sidebar,
-                prompt: OrbitL10n.tr("Search settings…")
-            )
             .navigationSplitViewColumnWidth(
                 min: OrbitMacSettingsWindowController.sidebarMinWidth,
                 ideal: OrbitMacSettingsWindowController.sidebarIdealWidth,
@@ -733,6 +784,11 @@ private struct OrbitMacSettingsRootView: View {
                     }
                 }
         }
+        .searchable(
+            text: $searchQuery,
+            placement: .sidebar,
+            prompt: OrbitL10n.tr("Search settings…")
+        )
         .environment(\.orbitPalette, palette)
         .environment(\.orbitDensity, preferences.density)
         .onExitCommand {

@@ -206,125 +206,7 @@ private enum OrbitStepTracePresentationCache {
     }
 }
 
-// MARK: - Shared Top-Anchored Disclosure Layout, Trailing Chevron & Bounded Scroll Box
-
-/// Layout-participating top-anchored vertical reveal (`progress` 0 -> 1) for macOS Stage disclosures.
-/// Mirrors Tauri `CollapsibleContent` (`overflow-hidden transition-[height,opacity]`) and iOS
-/// `OrbitTopAnchoredDisclosureLayout`: pins child content strictly at `bounds.minY` while
-/// interpolating layout height from `0` to `natural.height` so expanding/collapsing never overlaps
-/// sibling headers, step rows, or assistant prose below.
-struct OrbitMacTopAnchoredDisclosureLayout: Layout {
-    var progress: CGFloat
-
-    struct Cache {
-        var lastWidthKey: CGFloat?
-        var naturalSize: CGSize = .zero
-        var hasMeasured: Bool = false
-    }
-
-    init(progress: CGFloat) {
-        self.progress = progress
-    }
-
-    func makeCache(subviews: Subviews) -> Cache {
-        Cache()
-    }
-
-    func updateCache(_ cache: inout Cache, subviews: Subviews) {
-        cache.hasMeasured = false
-    }
-
-    private static func normalizedWidthKey(_ width: CGFloat?) -> CGFloat? {
-        width.flatMap { $0.isFinite ? ($0 * 2).rounded() / 2 : nil }
-    }
-
-    func sizeThatFits(
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout Cache
-    ) -> CGSize {
-        guard let child = subviews.first else { return .zero }
-        let clamped = max(0, min(1, progress))
-        // Always measure fresh in `sizeThatFits` so nested disclosure expansions/collapses
-        // immediately update ancestor disclosure height without stale cached geometry.
-        let measured = child.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        cache.lastWidthKey = Self.normalizedWidthKey(proposal.width)
-        cache.naturalSize = measured
-        cache.hasMeasured = true
-        if clamped >= 1 {
-            return measured
-        }
-        return CGSize(width: measured.width, height: measured.height * clamped)
-    }
-
-    func placeSubviews(
-        in bounds: CGRect,
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout Cache
-    ) {
-        guard let child = subviews.first else { return }
-        let clamped = max(0, min(1, progress))
-        let widthProposal = bounds.width > 0 ? bounds.width : proposal.width
-        if clamped >= 1 {
-            let targetHeight: CGFloat? = bounds.height > 0 ? bounds.height : nil
-            child.place(
-                at: CGPoint(x: bounds.minX, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: widthProposal, height: targetHeight)
-            )
-            return
-        }
-        let widthKey = Self.normalizedWidthKey(widthProposal)
-        let natural: CGSize
-        if cache.hasMeasured, cache.lastWidthKey == widthKey {
-            natural = cache.naturalSize
-        } else {
-            natural = child.sizeThatFits(ProposedViewSize(width: widthProposal, height: nil))
-            cache.lastWidthKey = widthKey
-            cache.naturalSize = natural
-            cache.hasMeasured = true
-        }
-        child.place(
-            at: CGPoint(x: bounds.minX, y: bounds.minY),
-            anchor: .topLeading,
-            proposal: ProposedViewSize(width: widthProposal, height: natural.height)
-        )
-    }
-}
-
-/// Animatable modifier backing `AnyTransition.orbitMacDisclosure(reduceMotion:)`.
-struct OrbitMacTopAnchoredDisclosureModifier: ViewModifier, Animatable {
-    var progress: CGFloat
-
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
-
-    func body(content: Content) -> some View {
-        let clamped = max(0, min(1, progress))
-        OrbitMacTopAnchoredDisclosureLayout(progress: clamped) {
-            content
-        }
-        .clipped()
-        .contentShape(Rectangle())
-        .opacity(clamped >= 1 ? 1.0 : Double(min(1, clamped * 1.45)))
-        .allowsHitTesting(clamped > 0.99)
-    }
-}
-
-extension AnyTransition {
-    static func orbitMacDisclosure(reduceMotion: Bool) -> AnyTransition {
-        if reduceMotion {
-            return .identity
-        }
-        return .modifier(
-            active: OrbitMacTopAnchoredDisclosureModifier(progress: 0),
-            identity: OrbitMacTopAnchoredDisclosureModifier(progress: 1)
-        )
-    }
-}
+// MARK: - Trailing Disclosure Chevron & Bounded Scroll Box
 
 /// Inline disclosure chevron rendered immediately to the right of trace/step header labels and
 /// metadata, matching Tauri `TraceCollapsibleTrigger` (`trace.tsx`) across all Stage disclosures.
@@ -350,7 +232,7 @@ struct OrbitMacDisclosureChevron: View {
             .font(.system(size: size, weight: .semibold))
             .foregroundStyle(tintColor)
             .rotationEffect(.degrees(isExpanded ? 90 : 0))
-            .animation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion), value: isExpanded)
+            .animation(OrbitMotion.resolve(OrbitMacDisclosureMotion.curve, reduceMotion: reduceMotion), value: isExpanded)
             .fixedSize()
             .layoutPriority(1)
             .accessibilityHidden(true)
@@ -505,6 +387,13 @@ struct OrbitMacTurnWorkedDisclosure: View {
     @State private var isExpanded: Bool
     @State private var hasManualOverride: Bool
     @State private var isHeaderHovered: Bool = false
+    @State private var trackedStructuralKey: String
+    @State private var confirmedAnchorSeq: Int64
+    @State private var resetNonce: UInt64 = 0
+
+    private var structuralScopeKey: String {
+        "\(agentId)::t\(turnIndex)::w-1"
+    }
 
     init(
         fold: OrbitStageCompletedWorkFold,
@@ -532,6 +421,8 @@ struct OrbitMacTurnWorkedDisclosure: View {
         self.liveSubagents = liveSubagents
         self.subagentEntries = subagentEntries
         self.onAskSideQuestion = onAskSideQuestion
+        _trackedStructuralKey = State(initialValue: "\(agentId)::t\(turnIndex)::w-1")
+        _confirmedAnchorSeq = State(initialValue: anchorSeq)
 
         let saved = OrbitMacDisclosureCoordinator.shared.peek(
             agentId: agentId,
@@ -578,9 +469,7 @@ struct OrbitMacTurnWorkedDisclosure: View {
                     anchorSeq: anchorSeq,
                     expanded: next
                 )
-                OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                    isExpanded = next
-                }
+                isExpanded = next
             } label: {
                 HStack(spacing: 5) {
                     if hasFailure {
@@ -622,14 +511,19 @@ struct OrbitMacTurnWorkedDisclosure: View {
                 }
                 .padding(.vertical, 3)
                 .contentShape(Rectangle())
+                .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHeaderHovered)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitMacTactilePlainButtonStyle())
+            .orbitPointingHandCursor()
             .onHover { hovering in
                 isHeaderHovered = hovering
             }
             .zIndex(1)
 
-            if isExpanded {
+            OrbitMacCollapsibleRegion(
+                isExpanded: isExpanded,
+                resetIdentity: "\(structuralScopeKey)#\(resetNonce)"
+            ) {
                 OrbitMacStepTimelineRail(
                     items: fold.items,
                     cwd: cwd,
@@ -639,13 +533,14 @@ struct OrbitMacTurnWorkedDisclosure: View {
                     foldHint: fold.foldHint,
                     highlightQuery: highlightQuery,
                     router: router,
+                    scopeKey: structuralScopeKey,
+                    anchorSeq: anchorSeq,
                     liveSubagents: liveSubagents,
                     subagentEntries: subagentEntries,
                     onAskSideQuestion: onAskSideQuestion
                 )
                 .padding(.top, 6)
                 .padding(.bottom, 2)
-                .transition(.orbitMacDisclosure(reduceMotion: reduceMotion))
             }
         }
         .onAppear {
@@ -661,7 +556,18 @@ struct OrbitMacTurnWorkedDisclosure: View {
                 }
             }
         }
-        .onChange(of: "\(agentId)::\(turnIndex)::\(anchorSeq)") { _, _ in
+        .onChange(of: "\(structuralScopeKey)::\(anchorSeq)") { _, _ in
+            let transition = OrbitMacStageLogic.resolveDisclosureScopeTransition(
+                previousStructuralKey: trackedStructuralKey,
+                previousConfirmedAnchorSeq: confirmedAnchorSeq,
+                nextStructuralKey: structuralScopeKey,
+                nextAnchorSeq: anchorSeq
+            )
+            trackedStructuralKey = structuralScopeKey
+            confirmedAnchorSeq = transition.nextConfirmedAnchorSeq
+            guard !transition.isSameScope else { return }
+
+            resetNonce &+= 1
             if let saved = OrbitMacDisclosureCoordinator.shared.get(
                 agentId: agentId,
                 turnIndex: turnIndex,
@@ -687,16 +593,12 @@ struct OrbitMacTurnWorkedDisclosure: View {
                 autoOpenForError: fold.autoOpenForError
             )
             if isExpanded != target {
-                OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                    isExpanded = target
-                }
+                isExpanded = target
             }
         }
         .onChange(of: fold.autoOpenForError) { _, shouldOpen in
             guard shouldOpen, !hasManualOverride, !isExpanded else { return }
-            OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                isExpanded = true
-            }
+            isExpanded = true
         }
     }
 }
@@ -733,6 +635,9 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
     @State private var hasManualOverride: Bool
     @State private var isHeaderHovered: Bool = false
     @State private var autoCollapseTask: Task<Void, Never>? = nil
+    @State private var trackedStructuralKey: String
+    @State private var confirmedAnchorSeq: Int64
+    @State private var resetNonce: UInt64 = 0
 
     static func == (lhs: OrbitMacStepGroupDisclosure, rhs: OrbitMacStepGroupDisclosure) -> Bool {
         lhs.router === rhs.router
@@ -798,6 +703,8 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
         self.liveSubagents = liveSubagents
         self.subagentEntries = subagentEntries
         self.onAskSideQuestion = onAskSideQuestion
+        _trackedStructuralKey = State(initialValue: "\(agentId)::t\(turnIndex)::w\(workOrdinal)")
+        _confirmedAnchorSeq = State(initialValue: anchorSeq)
 
         let autoExpandActive = isWorkActive && isTrailingLatest && !items.isEmpty
         let saved = OrbitMacDisclosureCoordinator.shared.peek(
@@ -837,8 +744,12 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
         stepDisplayMode == .expandActive && isWorkActive && isTrailingLatest && !items.isEmpty
     }
 
+    private var structuralScopeKey: String {
+        "\(agentId)::t\(turnIndex)::w\(workOrdinal)"
+    }
+
     private var disclosureScopeKey: String {
-        "\(agentId)::\(turnIndex)::\(workOrdinal)::\(anchorSeq)"
+        "\(structuralScopeKey)::\(anchorSeq)"
     }
 
     private var headerTitle: String {
@@ -864,23 +775,24 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
 
     /// Semantic SF Symbol for the active live tool or thinking item, matching Tauri
     /// `TurnActivityDisclosure` priority: last running tool -> tail tool -> tail thinking -> spinner.
-    private var liveActivitySymbol: String? {
-        func toolSymbol(
+    /// Resolves the live Lucide glyph for the active tail step (1:1 with Tauri `stage-tool-renderers.tsx`).
+    private var liveActivityGlyph: OrbitLucideGlyph? {
+        func toolGlyph(
             status: FfiToolStatus,
             summaryTitle: String,
             detail: FfiToolCallDetail,
             descriptor: FfiToolStepDescriptor?,
             diffFiles: [FfiDiffFile]
-        ) -> String {
+        ) -> OrbitLucideGlyph {
             if case let .generic(toolName, argumentsJson) = detail {
                 if OrbitStageParityLogic.isTimerToolName(toolName) {
-                    return "timer"
+                    return .timer
                 }
                 if OrbitStageParityLogic.parseWaitAgentsToolCall(toolName: toolName, argumentsJson: argumentsJson) != nil {
-                    return "person.2"
+                    return .gitBranch
                 }
                 if OrbitStageParityLogic.classifyGenericSubagentTool(toolName) == .message {
-                    return "paperplane"
+                    return .messageSquareText
                 }
             }
             let step = OrbitMacStageLogic.resolveToolStep(
@@ -891,13 +803,13 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                 diffFiles: diffFiles,
                 cwd: cwd
             )
-            return OrbitMacStageLogic.sfSymbol(for: step.iconKind)
+            return OrbitMacStageLogic.lucideGlyph(for: step.iconKind)
         }
 
         for item in items.reversed() {
             if case let .toolCall(_, _, status, summaryTitle, _, detail, descriptor, diffFiles, _) = item,
                status == .running {
-                return toolSymbol(
+                return toolGlyph(
                     status: status,
                     summaryTitle: summaryTitle,
                     detail: detail,
@@ -909,7 +821,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
         if let tail = items.last {
             switch tail {
             case let .toolCall(_, _, status, summaryTitle, _, detail, descriptor, diffFiles, _):
-                return toolSymbol(
+                return toolGlyph(
                     status: status,
                     summaryTitle: summaryTitle,
                     detail: detail,
@@ -917,13 +829,13 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                     diffFiles: diffFiles
                 )
             case .assistantThinking:
-                return OrbitStageParityLogic.thinkingSymbol
+                return .brain
             default:
                 break
             }
         }
         if headerTitle == OrbitL10n.tr("Thinking…") {
-            return OrbitStageParityLogic.thinkingSymbol
+            return .brain
         }
         return nil
     }
@@ -948,22 +860,18 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                             anchorSeq: anchorSeq,
                             expanded: next
                         )
-                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                            isExpanded = next
-                        }
+                        isExpanded = next
                     } label: {
                         HStack(spacing: 6) {
                             if isWorkActive {
-                                if let symbol = liveActivitySymbol {
-                                    Image(systemName: symbol)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                                        .symbolEffect(
-                                            .pulse.byLayer,
-                                            options: .repeating.speed(0.85),
-                                            isActive: !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
-                                        )
-                                        .frame(width: 14, height: 14)
+                                if let glyph = liveActivityGlyph {
+                                    OrbitMacPulsingLucideIcon(
+                                        glyph: glyph,
+                                        size: 13,
+                                        isActive: !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
+                                    )
+                                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                    .frame(width: 14, height: 14)
                                 } else {
                                     ProgressView()
                                         .controlSize(.mini)
@@ -971,8 +879,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                                         .frame(width: 14, height: 14)
                                 }
                             } else if isThoughtOnly {
-                                Image(systemName: OrbitStageParityLogic.thinkingSymbol)
-                                    .font(.system(size: 11.5, weight: .regular))
+                                OrbitLucideIcon(.brain, size: 13)
                                     .foregroundStyle(
                                         isHeaderHovered
                                             ? Color(nsColor: .labelColor)
@@ -980,8 +887,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                                     )
                                     .frame(width: 14, height: 14)
                             } else if hasFailure {
-                                Image(systemName: "exclamationmark.triangle")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                OrbitLucideIcon(.triangleAlert, size: 13)
                                     .foregroundStyle(Color(nsColor: .systemRed))
                                     .frame(width: 14, height: 14)
                             }
@@ -1024,30 +930,36 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                         }
                         .padding(.vertical, 3)
                         .contentShape(Rectangle())
+                        .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHeaderHovered)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .orbitPointingHandCursor()
                     .onHover { hovering in
                         isHeaderHovered = hovering
                     }
                     .zIndex(1)
 
-                    if isExpanded {
+                    OrbitMacCollapsibleRegion(
+                        isExpanded: isExpanded,
+                        resetIdentity: "\(structuralScopeKey)#\(resetNonce)"
+                    ) {
                         OrbitMacStepTimelineRail(
                             items: items,
                             cwd: cwd,
                             density: density,
                             isLiveActive: isWorkActive,
-                            autoExpandErrors: autoOpenForError,
+                            autoExpandErrors: !isWorkActive && summary.counts.unrecoveredFailureCount > 0,
                             foldHint: foldHint,
                             highlightQuery: highlightQuery,
                             router: router,
+                            scopeKey: structuralScopeKey,
+                            anchorSeq: anchorSeq,
                             liveSubagents: liveSubagents,
                             subagentEntries: subagentEntries,
                             onAskSideQuestion: onAskSideQuestion
                         )
                         .padding(.top, 6)
                         .padding(.bottom, 2)
-                        .transition(.orbitMacDisclosure(reduceMotion: reduceMotion))
                     }
                 }
             }
@@ -1065,6 +977,27 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                 }
             }
             .onChange(of: disclosureScopeKey) { _, _ in
+                let transition = OrbitMacStageLogic.resolveDisclosureScopeTransition(
+                    previousStructuralKey: trackedStructuralKey,
+                    previousConfirmedAnchorSeq: confirmedAnchorSeq,
+                    nextStructuralKey: structuralScopeKey,
+                    nextAnchorSeq: anchorSeq
+                )
+                trackedStructuralKey = structuralScopeKey
+                confirmedAnchorSeq = transition.nextConfirmedAnchorSeq
+                guard !transition.isSameScope else {
+                    // Optimistic `anchorSeq: 0 -> > 0` promotion: preserve live open/cooldown state
+                    // and promote any saved manual override key silently without snapping animation.
+                    _ = OrbitMacDisclosureCoordinator.shared.get(
+                        agentId: agentId,
+                        turnIndex: turnIndex,
+                        workOrdinal: workOrdinal,
+                        anchorSeq: anchorSeq
+                    )
+                    return
+                }
+
+                resetNonce &+= 1
                 autoCollapseTask?.cancel()
                 autoCollapseTask = nil
                 if let saved = OrbitMacDisclosureCoordinator.shared.get(
@@ -1092,9 +1025,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                 switch stepDisplayMode {
                 case .alwaysExpanded:
                     if !isExpanded {
-                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                            isExpanded = true
-                        }
+                        isExpanded = true
                     }
                 case .alwaysCollapsed:
                     if !candidate && !autoOpenForError && isExpanded {
@@ -1103,9 +1034,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                 case .expandActive:
                     if candidate {
                         if !isExpanded {
-                            OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                                isExpanded = true
-                            }
+                            isExpanded = true
                         }
                     } else if !autoOpenForError && isExpanded {
                         scheduleAutoCollapseWithCooldown()
@@ -1122,9 +1051,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                     autoOpenForError: autoOpenForError
                 )
                 if isExpanded != target {
-                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                        isExpanded = target
-                    }
+                    isExpanded = target
                 }
             }
             .onChange(of: autoOpenForError) { _, shouldOpen in
@@ -1132,9 +1059,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                 autoCollapseTask?.cancel()
                 autoCollapseTask = nil
                 if !isExpanded {
-                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                        isExpanded = true
-                    }
+                    isExpanded = true
                 }
             }
             .onDisappear {
@@ -1153,24 +1078,20 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                 return
             }
             guard !Task.isCancelled, !isAutoExpandCandidate, !hasManualOverride, !autoOpenForError else { return }
-            OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                isExpanded = false
-            }
+            isExpanded = false
         }
     }
 
     private var liveIndicatorHeader: some View {
         HStack(spacing: 6) {
-            if let symbol = liveActivitySymbol {
-                Image(systemName: symbol)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    .symbolEffect(
-                        .pulse.byLayer,
-                        options: .repeating.speed(0.85),
-                        isActive: !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
-                    )
-                    .frame(width: 14, height: 14)
+            if let glyph = liveActivityGlyph {
+                OrbitMacPulsingLucideIcon(
+                    glyph: glyph,
+                    size: 13,
+                    isActive: !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
+                )
+                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                .frame(width: 14, height: 14)
             } else {
                 ProgressView()
                     .controlSize(.mini)
@@ -1186,6 +1107,42 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
             }
         }
         .padding(.vertical, 3)
+    }
+}
+
+/// Restrained monochrome pulsing Lucide glyph matching Tauri `ThinkingGlyph`
+/// (`animate-pulse motion-reduce:animate-none [.orbit-window-hidden_&]:[animation-play-state:paused]`).
+private struct OrbitMacPulsingLucideIcon: View {
+    let glyph: OrbitLucideGlyph
+    var size: CGFloat = 13
+    let isActive: Bool
+
+    @State private var dimmed: Bool = false
+
+    var body: some View {
+        OrbitLucideIcon(glyph, size: size)
+            .opacity(isActive && dimmed ? 0.42 : 1.0)
+            .onAppear {
+                syncPulse()
+            }
+            .onChange(of: isActive) { _, _ in
+                syncPulse()
+            }
+            .onDisappear {
+                dimmed = false
+            }
+    }
+
+    private func syncPulse() {
+        if isActive {
+            withAnimation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true)) {
+                dimmed = true
+            }
+        } else {
+            withAnimation(nil) {
+                dimmed = false
+            }
+        }
     }
 }
 
@@ -1226,32 +1183,48 @@ struct OrbitMacStepTimelineRail: View {
     let foldHint: FfiTurnFoldHint?
     let highlightQuery: String
     let router: OrbitMacStageActionRouter
+    var scopeKey: String = ""
+    var anchorSeq: Int64 = 0
     var liveSubagents: [OrbitOverviewSubagentItem] = []
     var subagentEntries: [FfiSessionSubagentEntry] = []
     var onAskSideQuestion: ((String) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var revealedEarlier: Bool = false
+    @State private var revealedEarlierScope: (scopeKey: String, anchorSeq: Int64)? = nil
+
+    private var isRevealedEarlierForCurrentScope: Bool {
+        guard let state = revealedEarlierScope else { return false }
+        let transition = OrbitMacStageLogic.resolveDisclosureScopeTransition(
+            previousStructuralKey: state.scopeKey,
+            previousConfirmedAnchorSeq: state.anchorSeq,
+            nextStructuralKey: scopeKey,
+            nextAnchorSeq: anchorSeq
+        )
+        return transition.isSameScope
+    }
 
     var body: some View {
         let visibility = OrbitMacStageLogic.resolveStepListVisibility(
             totalCount: items.count,
-            revealedEarlier: revealedEarlier,
+            revealedEarlier: isRevealedEarlierForCurrentScope,
             foldHint: foldHint
         )
         let visibleItems = visibility.hiddenCount > 0
             ? Array(items.dropFirst(visibility.visibleStartIndex))
             : items
         let lastSeq = items.last.map(Self.itemSeq)
+        let trailingFailureStartIdx = autoExpandErrors
+            ? OrbitMacStageLogic.findTrailingUnrecoveredFailureStartIndex(items: items, foldHint: foldHint)
+            : items.count
 
         VStack(alignment: .leading, spacing: 5) {
             if visibility.hiddenCount > 0 {
                 Button {
                     if visibility.hiddenCount > 12 {
-                        revealedEarlier = true
+                        revealedEarlierScope = (scopeKey, anchorSeq)
                     } else {
                         OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                            revealedEarlier = true
+                            revealedEarlierScope = (scopeKey, anchorSeq)
                         }
                     }
                 } label: {
@@ -1269,27 +1242,30 @@ struct OrbitMacStepTimelineRail: View {
                     .padding(.vertical, 2)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
             }
 
-            let keyedVisibleItems: [(id: String, item: FfiTimelineItem)] = {
+            let keyedVisibleItems: [(id: String, absoluteIdx: Int, item: FfiTimelineItem)] = {
                 var counts: [String: Int] = Dictionary(minimumCapacity: visibleItems.count)
                 return visibleItems.enumerated().map { idx, item in
-                    let baseKey = Self.stableKey(item: item, index: visibility.visibleStartIndex + idx)
+                    let absIdx = visibility.visibleStartIndex + idx
+                    let baseKey = Self.stableKey(item: item, index: absIdx)
                     let occ = counts[baseKey, default: 0]
                     counts[baseKey] = occ + 1
                     let uniqueKey = occ == 0 ? baseKey : "\(baseKey)#\(occ)"
-                    return (id: uniqueKey, item: item)
+                    return (id: uniqueKey, absoluteIdx: absIdx, item: item)
                 }
             }()
             ForEach(keyedVisibleItems, id: \.id) { entry in
                 let isTrailingLive = isLiveActive && Self.itemSeq(entry.item) == lastSeq
+                let shouldAutoExpandFailure = autoExpandErrors && entry.absoluteIdx >= trailingFailureStartIdx
                 OrbitMacStepItemRow(
                     item: entry.item,
                     cwd: cwd,
                     density: density,
                     isActivelyThinking: isTrailingLive,
-                    autoExpandError: autoExpandErrors,
+                    autoExpandError: shouldAutoExpandFailure,
                     highlightQuery: highlightQuery,
                     router: router,
                     liveSubagents: liveSubagents,
@@ -1297,6 +1273,22 @@ struct OrbitMacStepTimelineRail: View {
                     onAskSideQuestion: onAskSideQuestion
                 )
                 .equatable()
+            }
+        }
+        .onChange(of: "\(scopeKey)::\(anchorSeq)") { _, _ in
+            guard let state = revealedEarlierScope else { return }
+            let transition = OrbitMacStageLogic.resolveDisclosureScopeTransition(
+                previousStructuralKey: state.scopeKey,
+                previousConfirmedAnchorSeq: state.anchorSeq,
+                nextStructuralKey: scopeKey,
+                nextAnchorSeq: anchorSeq
+            )
+            if transition.isSameScope {
+                if state.anchorSeq != transition.nextConfirmedAnchorSeq {
+                    revealedEarlierScope = (scopeKey, transition.nextConfirmedAnchorSeq)
+                }
+            } else {
+                revealedEarlierScope = nil
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1404,10 +1396,9 @@ private struct OrbitMacStepItemRow: View, Equatable {
             case let .questionRequest(_, _, questions, resolvedAnswers, _):
                 if resolvedAnswers != nil {
                     HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle")
-                            .font(.system(size: 11.5, weight: .medium))
+                        OrbitLucideIcon(.circleCheck, size: 13)
                             .foregroundStyle(Color.accentColor)
-                            .frame(width: 14)
+                            .frame(width: 14, height: 14)
                         Text(
                             questions.count == 1
                                 ? OrbitL10n.tr("Answered 1 question")
@@ -1451,12 +1442,15 @@ private struct OrbitMacStepItemRow: View, Equatable {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "brain")
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(
-                            isRowHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor)
-                        )
-                        .frame(width: 14)
+                    OrbitMacPulsingLucideIcon(
+                        glyph: .brain,
+                        size: 13,
+                        isActive: isActivelyThinking && !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
+                    )
+                    .foregroundStyle(
+                        isRowHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor)
+                    )
+                    .frame(width: 14, height: 14)
                     Text(label)
                         .font(.system(size: 12.5, weight: .regular))
                         .foregroundStyle(
@@ -1480,7 +1474,7 @@ private struct OrbitMacStepItemRow: View, Equatable {
             }
             .zIndex(1)
 
-            if isExpanded && !trimmed.isEmpty {
+            OrbitMacCollapsibleRegion(isExpanded: isExpanded && !trimmed.isEmpty) {
                 ZStack(alignment: .topTrailing) {
                     OrbitMacBoundedScrollBox(maxHeight: 210) {
                         Text(
@@ -1501,7 +1495,6 @@ private struct OrbitMacStepItemRow: View, Equatable {
                 .clipped()
                 .padding(.leading, 20)
                 .padding(.top, 5)
-                .transition(.orbitMacDisclosure(reduceMotion: reduceMotion))
             }
         }
     }
@@ -1562,7 +1555,7 @@ private struct OrbitMacStepItemRow: View, Equatable {
                     }
                     .zIndex(1)
 
-                    if isExpanded {
+                    OrbitMacCollapsibleRegion(isExpanded: isExpanded) {
                         OrbitMacStageMarkdownView(
                             blocks: blocks,
                             fallbackText: trimmed,
@@ -1575,7 +1568,6 @@ private struct OrbitMacStepItemRow: View, Equatable {
                         .equatable()
                         .padding(.leading, 20)
                         .padding(.top, 4)
-                        .transition(.orbitMacDisclosure(reduceMotion: reduceMotion))
                     }
                 }
             }
@@ -1664,6 +1656,41 @@ private struct OrbitMacStepItemRow: View, Equatable {
             }
             return nil
         }()
+        let subagentAvatarInfo: (seed: String, asset: OrbitSubagentAvatarAsset?, status: OrbitSubagentAvatarStatus)? = {
+            guard step.kind == .subagent || subagentTarget != nil else { return nil }
+            let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(liveSubagents)
+            if let cid = subagentTarget?.id {
+                if let match = liveSubagents.first(where: {
+                    $0.childAgentId == cid || $0.providerSubagentId == cid || $0.rawEntryId == cid || $0.id.hasSuffix("::\(cid)")
+                }) {
+                    return (match.avatarSeed, avatarsById[match.id], match.avatarStatus)
+                }
+                if let entry = subagentEntries.first(where: {
+                    $0.childAgentId == cid || $0.providerSubagentId == cid || $0.id == cid
+                }) {
+                    let seed = entry.childAgentId ?? entry.providerSubagentId ?? entry.id
+                    let entryStatus: OrbitSubagentAvatarStatus = {
+                        switch entry.status {
+                        case .running: return .running
+                        case .completed: return .completed
+                        case .failed: return .failed
+                        case .denied: return .canceled
+                        }
+                    }()
+                    let asset = OrbitSubagentAvatarRoster.resolve(slug: entry.avatarSlug, seed: seed)
+                    return (seed, asset, entryStatus)
+                }
+                let fallbackStatus: OrbitSubagentAvatarStatus = step.isRunning
+                    ? .running
+                    : (step.isDenied ? .canceled : (step.isFailed ? .failed : .completed))
+                return (cid, nil, fallbackStatus)
+            }
+            let fallbackSeed = step.target.isEmpty ? summaryTitle : step.target
+            let fallbackStatus: OrbitSubagentAvatarStatus = step.isRunning
+                ? .running
+                : (step.isDenied ? .canceled : (step.isFailed ? .failed : .completed))
+            return (fallbackSeed, nil, fallbackStatus)
+        }()
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 6) {
@@ -1683,24 +1710,32 @@ private struct OrbitMacStepItemRow: View, Equatable {
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Group {
-                            if step.isRunning {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .scaleEffect(0.72)
-                            } else if isError {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Color(nsColor: .systemRed))
-                            } else {
-                                Image(systemName: OrbitMacStageLogic.sfSymbol(for: step.iconKind))
-                                    .font(.system(size: 11.5, weight: .regular))
-                                    .foregroundStyle(
-                                        isRowHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor)
-                                    )
+                        if let avatarInfo = subagentAvatarInfo {
+                            OrbitSubagentAvatarView(
+                                seed: avatarInfo.seed,
+                                size: 18,
+                                assetOverride: avatarInfo.asset,
+                                status: avatarInfo.status,
+                                showStatusBadge: !avatarInfo.status.isActive
+                            )
+                        } else {
+                            Group {
+                                if step.isRunning {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.72)
+                                } else if isError {
+                                    OrbitLucideIcon(.triangleAlert, size: 13)
+                                        .foregroundStyle(Color(nsColor: .systemRed))
+                                } else {
+                                    OrbitLucideIcon(OrbitMacStageLogic.lucideGlyph(for: step.iconKind), size: 13)
+                                        .foregroundStyle(
+                                            isRowHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor)
+                                        )
+                                }
                             }
+                            .frame(width: 14, height: 14)
                         }
-                        .frame(width: 14, height: 14)
 
                         Text(step.verb)
                             .font(.system(size: 12.5, weight: .regular))
@@ -1810,11 +1845,10 @@ private struct OrbitMacStepItemRow: View, Equatable {
             }
             .zIndex(1)
 
-            if isExpanded && step.hasExpandableDetail {
+            OrbitMacCollapsibleRegion(isExpanded: isExpanded && step.hasExpandableDetail) {
                 toolDetailBody(detail: detail, status: status, diffFiles: diffFiles, openPath: step.openPath)
                     .padding(.leading, 20)
                     .padding(.top, 5)
-                    .transition(.orbitMacDisclosure(reduceMotion: reduceMotion))
             }
         }
     }
@@ -1861,8 +1895,7 @@ private struct OrbitMacStepItemRow: View, Equatable {
                             if isRunning {
                                 ProgressView().controlSize(.mini).scaleEffect(0.72)
                             } else {
-                                Image(systemName: "timer")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                OrbitLucideIcon(.timer, size: 13)
                                     .foregroundStyle(isError ? Color(nsColor: .systemRed) : Color(nsColor: .secondaryLabelColor))
                             }
                         }
@@ -1927,7 +1960,7 @@ private struct OrbitMacStepItemRow: View, Equatable {
             }
             .zIndex(1)
 
-            if isExpanded && hasBody {
+            OrbitMacCollapsibleRegion(isExpanded: isExpanded && hasBody) {
                 VStack(alignment: .leading, spacing: 4) {
                     if let condition = timerCall.condition, !condition.isEmpty {
                         HStack(spacing: 4) {
@@ -1957,7 +1990,6 @@ private struct OrbitMacStepItemRow: View, Equatable {
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .padding(.leading, 20)
                 .padding(.top, 5)
-                .transition(.orbitMacDisclosure(reduceMotion: reduceMotion))
             }
         }
     }
@@ -1986,19 +2018,21 @@ private struct OrbitMacStepItemRow: View, Equatable {
                 : OrbitL10n.fmt("Waited for %d subagents", effectiveCount)
         }()
 
-        let resolvedChips: [(id: String, title: String, status: OrbitOverviewSubagentItem.Status?, avatarSlug: String?)] = {
+        let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(liveSubagents)
+        let fallbackChipAvatars = OrbitSubagentAvatarRoster.assign(seeds: agentIds)
+        let resolvedChips: [(id: String, seed: String, title: String, status: OrbitSubagentAvatarStatus, asset: OrbitSubagentAvatarAsset?)] = {
             if !agentIds.isEmpty {
                 return agentIds.map { cid in
                     if let match = liveSubagents.first(where: { $0.childAgentId == cid || $0.rawEntryId == cid || $0.id.hasSuffix("::\(cid)") }) {
-                        return (cid, match.title, match.status, match.avatarSlug)
+                        return (cid, match.avatarSeed, match.title, match.avatarStatus, avatarsById[match.id])
                     }
                     let short = cid.count > 14 ? String(cid.prefix(12)) + "…" : cid
-                    return (cid, short, isRunning ? .running : .completed, nil)
+                    return (cid, cid, short, isRunning ? .running : .completed, fallbackChipAvatars[cid])
                 }
             }
             let active = liveSubagents.prefix(max(1, effectiveCount))
             return active.map { item in
-                (item.childAgentId ?? item.id, item.title, item.status, item.avatarSlug)
+                (item.childAgentId ?? item.id, item.avatarSeed, item.title, item.avatarStatus, avatarsById[item.id])
             }
         }()
 
@@ -2008,12 +2042,10 @@ private struct OrbitMacStepItemRow: View, Equatable {
                     if isRunning {
                         ProgressView().controlSize(.mini).scaleEffect(0.72)
                     } else if isError {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
+                        OrbitLucideIcon(.triangleAlert, size: 13)
                             .foregroundStyle(Color(nsColor: .systemRed))
                     } else {
-                        Image(systemName: "checkmark.circle")
-                            .font(.system(size: 11.5, weight: .medium))
+                        OrbitLucideIcon(.circleCheck, size: 13)
                             .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                     }
                 }
@@ -2044,23 +2076,16 @@ private struct OrbitMacStepItemRow: View, Equatable {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(resolvedChips, id: \.id) { chip in
-                            let dotColor: Color? = {
-                                switch chip.status {
-                                case .running: return Color(nsColor: .systemGreen)
-                                case .awaitingPermission: return Color(nsColor: .systemOrange)
-                                case .failed, .denied: return Color(nsColor: .systemRed)
-                                case .completed, .idle, nil: return nil
-                                }
-                            }()
                             Button {
                                 router.onOpenSubagent(chip.id, chip.title)
                             } label: {
                                 HStack(spacing: 5) {
                                     OrbitSubagentAvatarView(
-                                        seed: chip.id,
-                                        size: 16,
-                                        assetOverride: OrbitSubagentAvatarRoster.asset(forSlug: chip.avatarSlug),
-                                        statusDotColor: dotColor
+                                        seed: chip.seed,
+                                        size: 18,
+                                        assetOverride: chip.asset,
+                                        status: chip.status,
+                                        showStatusBadge: !chip.status.isActive
                                     )
                                     Text(chip.title)
                                         .font(.system(size: 11.5, weight: .medium))
@@ -2124,8 +2149,7 @@ private struct OrbitMacStepItemRow: View, Equatable {
                             if isRunning {
                                 ProgressView().controlSize(.mini).scaleEffect(0.72)
                             } else {
-                                Image(systemName: "paperplane")
-                                    .font(.system(size: 11, weight: .medium))
+                                OrbitLucideIcon(.messageSquareText, size: 13)
                                     .foregroundStyle(isError ? Color(nsColor: .systemRed) : Color(nsColor: .secondaryLabelColor))
                             }
                         }
@@ -2197,24 +2221,25 @@ private struct OrbitMacStepItemRow: View, Equatable {
             }
             .zIndex(1)
 
-            if isExpanded, let msg = parsed.message, !msg.isEmpty {
-                Text(msg)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .textSelection(.enabled)
-                    .padding(.leading, 20)
-                    .padding(.top, 5)
-                    .transition(.orbitMacDisclosure(reduceMotion: reduceMotion))
+            OrbitMacCollapsibleRegion(isExpanded: isExpanded && (parsed.message?.isEmpty == false)) {
+                if let msg = parsed.message, !msg.isEmpty {
+                    Text(msg)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .textSelection(.enabled)
+                        .padding(.leading, 20)
+                        .padding(.top, 5)
+                }
             }
         }
     }
@@ -2439,10 +2464,9 @@ private struct OrbitMacStepItemRow: View, Equatable {
             return OrbitL10n.tr("Allowed")
         }()
         return HStack(spacing: 6) {
-            Image(systemName: denied ? "xmark.circle" : "checkmark.circle")
-                .font(.system(size: 11.5, weight: .medium))
+            OrbitLucideIcon(denied ? .circleX : .circleCheck, size: 13)
                 .foregroundStyle(denied ? Color(nsColor: .systemRed) : Color(nsColor: .systemGreen))
-                .frame(width: 14)
+                .frame(width: 14, height: 14)
             Text("\(title) · \(label)")
                 .font(.system(size: 12.5))
                 .foregroundStyle(denied ? Color(nsColor: .systemRed) : Color(nsColor: .secondaryLabelColor))
@@ -2589,8 +2613,7 @@ private struct OrbitMacAskBtwFailureButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: "bubble.left.and.text.bubble.right")
-                    .font(.system(size: 9.5, weight: .medium))
+                OrbitLucideIcon(.messageCircleQuestion, size: 11)
                 Text(OrbitL10n.tr("Ask /btw"))
                     .font(.system(size: 10.5, weight: .medium))
             }
@@ -2825,8 +2848,7 @@ struct OrbitMacNoticeRow: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10.5, weight: .medium))
+                    OrbitLucideIcon(.rotateCw, size: 11.5)
                         .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
                     Text(headline)
                         .font(.system(size: 11.5, weight: .medium))
@@ -2849,7 +2871,7 @@ struct OrbitMacNoticeRow: View {
             .buttonStyle(.plain)
             .zIndex(1)
 
-            if showRetryDetail && hasDetail {
+            OrbitMacCollapsibleRegion(isExpanded: showRetryDetail && hasDetail) {
                 VStack(alignment: .leading, spacing: 4) {
                     if !retry.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(retry.summary)
@@ -2873,7 +2895,6 @@ struct OrbitMacNoticeRow: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .padding(.top, 5)
-                .transition(.orbitMacDisclosure(reduceMotion: reduceMotion))
             }
         }
     }
@@ -2897,8 +2918,7 @@ struct OrbitMacNoticeRow: View {
                         .frame(width: 13, height: 13)
                         .padding(.top, 1.5)
                 } else {
-                    Image(systemName: isErrorLevel ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill")
-                        .font(.system(size: 12, weight: .medium))
+                    OrbitLucideIcon(.triangleAlert, size: 13)
                         .foregroundStyle(tintColor)
                         .padding(.top, 1.5)
                 }
@@ -2939,7 +2959,9 @@ struct OrbitMacNoticeRow: View {
             }
             .zIndex(1)
 
-            if showRetryDetail && !retry.detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            OrbitMacCollapsibleRegion(
+                isExpanded: showRetryDetail && !retry.detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ) {
                 Text(retry.detail)
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(Color(nsColor: .secondaryLabelColor))
@@ -2949,7 +2971,6 @@ struct OrbitMacNoticeRow: View {
                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .textSelection(.enabled)
                     .padding(.top, 6)
-                    .transition(.orbitMacDisclosure(reduceMotion: reduceMotion))
             }
         }
         .padding(.horizontal, 10)
@@ -3041,10 +3062,21 @@ struct OrbitMacInlineAgentMessageCard: View {
                             isExpanded.toggle()
                         }
                     } label: {
+                        let avatarSeed = resolvedAgentId ?? resolvedTitle
+                        let matchedSlug = resolvedAgentId.flatMap { aid in
+                            subagentEntries.first(where: {
+                                $0.childAgentId == aid || $0.providerSubagentId == aid || $0.id == aid
+                            })?.avatarSlug
+                        }
+                        let messageAvatarStatus: OrbitSubagentAvatarStatus = permissionContext != nil
+                            ? .awaitingPermission
+                            : .completed
                         HStack(spacing: 6) {
                             OrbitSubagentAvatarView(
-                                seed: resolvedAgentId ?? resolvedTitle,
-                                size: 18
+                                seed: avatarSeed,
+                                size: 18,
+                                assetOverride: OrbitSubagentAvatarRoster.asset(forSlug: matchedSlug),
+                                status: messageAvatarStatus
                             )
 
                             Text(resolvedTitle)
@@ -3111,7 +3143,7 @@ struct OrbitMacInlineAgentMessageCard: View {
                 }
                 .zIndex(1)
 
-                if isExpanded && canExpand {
+                OrbitMacCollapsibleRegion(isExpanded: isExpanded && canExpand) {
                     OrbitMacStageMarkdownView(
                         blocks: cleaned.strippedEnvelope ? [] : blocks,
                         fallbackText: resolvedBody,
@@ -3133,7 +3165,6 @@ struct OrbitMacInlineAgentMessageCard: View {
                             .allowsHitTesting(false)
                     }
                     .padding(.top, 6)
-                    .transition(.orbitMacDisclosure(reduceMotion: reduceMotion))
                 }
 
                 if let checkpoint = permissionContext {
@@ -3203,6 +3234,19 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
             ? (sourceTitle ?? OrbitL10n.tr("Worker"))
             : OrbitL10n.tr("Worker")
         let badge = statusBadge
+        let avatarSeed = sourceAgentId ?? workerTitle
+        let matchedSlug = sourceAgentId.flatMap { aid in
+            subagentEntries.first(where: {
+                $0.childAgentId == aid || $0.providerSubagentId == aid || $0.id == aid
+            })?.avatarSlug
+        }
+        let reportAvatarStatus: OrbitSubagentAvatarStatus = {
+            let lower = (event ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower.contains("fail") || lower.contains("error") { return .failed }
+            if lower.contains("permission") || lower.contains("attention") { return .awaitingPermission }
+            if lower.contains("cancel") || lower.contains("stop") { return .canceled }
+            return .completed
+        }()
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -3213,9 +3257,11 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
                 } label: {
                     HStack(spacing: 7) {
                         OrbitSubagentAvatarView(
-                            seed: sourceAgentId ?? workerTitle,
+                            seed: avatarSeed,
                             size: 20,
-                            statusDotColor: badge.color
+                            assetOverride: OrbitSubagentAvatarRoster.asset(forSlug: matchedSlug),
+                            status: reportAvatarStatus,
+                            showStatusBadge: !reportAvatarStatus.isActive
                         )
 
                         VStack(alignment: .leading, spacing: 1.5) {
@@ -3281,7 +3327,7 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
             }
             .zIndex(1)
 
-            if isExpanded && !cleanBody.isEmpty {
+            OrbitMacCollapsibleRegion(isExpanded: isExpanded && !cleanBody.isEmpty) {
                 VStack(alignment: .leading, spacing: 7) {
                     Rectangle()
                         .fill(Color(nsColor: .separatorColor).opacity(0.5))
@@ -3299,7 +3345,6 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
                     .equatable()
                 }
                 .padding(.top, 7)
-                .transition(.orbitMacDisclosure(reduceMotion: reduceMotion))
             }
 
             if let checkpoint = permissionContext {
@@ -3341,8 +3386,7 @@ private struct OrbitMacInlinePermissionCheckpointBar: View {
     var body: some View {
         let hostId = (checkpoint.childHostId?.isEmpty == false ? checkpoint.childHostId : nil) ?? fallbackHostId ?? ""
         HStack(spacing: 8) {
-            Image(systemName: "checkmark.shield")
-                .font(.system(size: 11.5, weight: .semibold))
+            OrbitLucideIcon(.shieldCheck, size: 13)
                 .foregroundStyle(Color(nsColor: .systemOrange))
             Text(checkpoint.title.isEmpty ? OrbitL10n.tr("Subagent permission requested") : checkpoint.title)
                 .font(.system(size: 11.5, weight: .medium))

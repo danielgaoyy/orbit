@@ -180,9 +180,25 @@ enum OrbitStageMarkdownCache {
         }
     }
 
+    private final class InteractiveSpansCacheEntry: NSObject {
+        let spans: [FfiInlineSpan]
+        let attributed: NSAttributedString
+        init(spans: [FfiInlineSpan], attributed: NSAttributedString) {
+            self.spans = spans
+            self.attributed = attributed
+        }
+    }
+
     private static let spansCache: NSCache<NSString, SpansCacheEntry> = {
         let c = NSCache<NSString, SpansCacheEntry>()
         c.countLimit = 1_500
+        c.totalCostLimit = 8 * 1024 * 1024
+        return c
+    }()
+
+    private static let interactiveSpansCache: NSCache<NSString, InteractiveSpansCacheEntry> = {
+        let c = NSCache<NSString, InteractiveSpansCacheEntry>()
+        c.countLimit = 1_000
         c.totalCostLimit = 8 * 1024 * 1024
         return c
     }()
@@ -239,6 +255,7 @@ enum OrbitStageMarkdownCache {
 
     static func clearAll() {
         spansCache.removeAllObjects()
+        interactiveSpansCache.removeAllObjects()
         plainCache.removeAllObjects()
         codeCache.removeAllObjects()
         wrappedCodeCache.removeAllObjects()
@@ -355,6 +372,41 @@ enum OrbitStageMarkdownCache {
             let cost = max(64, built.characters.count * 4)
             spansCache.setObject(entry, forKey: key, cost: cost)
         }
+        return built
+    }
+
+    static func cachedInteractiveSpans(
+        spans: [FfiInlineSpan],
+        baseSize: CGFloat,
+        weightTag: Int,
+        codeSize: CGFloat,
+        lineSpacing: CGFloat,
+        alignmentTag: Int,
+        inkTag: Int,
+        isDark: Bool,
+        highlightQuery: String,
+        subagentKeyTag: Int,
+        builder: () -> NSAttributedString
+    ) -> NSAttributedString {
+        var hasher = Hasher()
+        for span in spans {
+            hasher.combine(span.text)
+            hasher.combine(span.bold)
+            hasher.combine(span.italic)
+            hasher.combine(span.strikethrough)
+            hasher.combine(span.inlineCode)
+            hasher.combine(span.linkUrl)
+            hasher.combine(span.mathUnicode)
+        }
+        let h = hasher.finalize()
+        let keyStr = "ns|\(h)|\(spans.count)|\(Int((baseSize * 10).rounded()))|\(weightTag)|\(Int((codeSize * 10).rounded()))|\(Int((lineSpacing * 10).rounded()))|\(alignmentTag)|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
+        let key = keyStr as NSString
+        if let hit = interactiveSpansCache.object(forKey: key), hit.spans == spans {
+            return hit.attributed
+        }
+        let built = builder()
+        let entry = InteractiveSpansCacheEntry(spans: spans, attributed: built)
+        interactiveSpansCache.setObject(entry, forKey: key, cost: max(128, built.length * 4))
         return built
     }
 
@@ -487,6 +539,8 @@ struct OrbitMacStageCopyButton: View {
     var label: String = OrbitL10n.tr("Copy")
     var showTextLabel: Bool = false
 
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var copied: Bool = false
     @State private var isHovered: Bool = false
     @State private var resetTask: Task<Void, Never>?
@@ -510,8 +564,7 @@ struct OrbitMacStageCopyButton: View {
             }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 11.5, weight: .medium))
+                OrbitLucideIcon(copied ? .check : .copy, size: 12.5)
                 if showTextLabel {
                     Text(copied ? OrbitL10n.tr("Copied") : label)
                         .font(.system(size: 11, weight: .medium))
@@ -519,14 +572,21 @@ struct OrbitMacStageCopyButton: View {
             }
             .foregroundStyle(
                 copied
-                    ? Color(nsColor: .systemGreen)
-                    : (isHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor))
+                    ? palette.direct
+                    : (isHovered ? palette.fgPrimary : palette.fgMuted)
             )
-            .padding(.horizontal, showTextLabel ? 4 : 2)
-            .frame(minWidth: 20, minHeight: 20)
-            .contentShape(Rectangle())
+            .padding(.horizontal, showTextLabel ? 6 : 4)
+            .frame(minWidth: 22, minHeight: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isHovered ? palette.subtleFill : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
+            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: copied)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor()
         .onHover { hovering in
             isHovered = hovering
         }
@@ -544,6 +604,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     let fallbackText: String
     let density: OrbitPlatformDensity
     var compact: Bool = false
+    var isBubble: Bool = false
     var highlightQuery: String = ""
     var isStreaming: Bool = false
     var subagentEntries: [FfiSessionSubagentEntry] = []
@@ -555,6 +616,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     static func == (lhs: OrbitMacStageMarkdownView, rhs: OrbitMacStageMarkdownView) -> Bool {
         lhs.router === rhs.router
             && lhs.compact == rhs.compact
+            && lhs.isBubble == rhs.isBubble
             && lhs.isStreaming == rhs.isStreaming
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.density == rhs.density
@@ -564,11 +626,74 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     }
 
     private var baseFontSize: CGFloat {
-        compact ? max(12.5, density.readingFontSize - 1.5) : density.readingFontSize
+        compact ? max(12.5, density.scaledReadingFontSize - 2.0) : density.scaledReadingFontSize
     }
 
     private var codeFontSize: CGFloat {
-        compact ? max(11, density.codeFontSize - 1.0) : density.codeFontSize
+        compact ? max(11.5, density.scaledCodeFontSize - 1.0) : density.scaledCodeFontSize
+    }
+
+    private var bodyLineSpacing: CGFloat {
+        compact ? 4.0 : 6.2
+    }
+
+    private var listLineSpacing: CGFloat {
+        compact ? 3.5 : 5.0
+    }
+
+    private func proseInk(_ palette: OrbitPalette) -> Color {
+        if isBubble {
+            return palette.fgPrimary.opacity(palette.isDark ? 0.94 : 0.95)
+        }
+        return palette.fgPrimary.opacity(palette.isDark ? 0.90 : 0.92)
+    }
+
+    /// Semantic vertical spacing between adjacent Markdown blocks (matching Tauri's editorial
+    /// prose rhythm: tight cohesive lists whose inter-item gap exceeds intra-item line spacing,
+    /// natural lead-in attachment to lists, generous heading separation, and breathing room
+    /// around heavy code/table/quote blocks).
+    static func interBlockSpacing(
+        previous: FfiRichBlock,
+        current: FfiRichBlock,
+        compact: Bool,
+        isBubble: Bool
+    ) -> CGFloat {
+        if case .listItem = previous, case let .listItem(_, _, _, depth, _) = current {
+            if compact || isBubble { return 4.5 }
+            return depth > 0 ? 6.0 : 8.0
+        }
+        if case .heading = previous {
+            return compact ? 4.0 : 6.0
+        }
+        if case let .heading(level, _) = current {
+            switch level {
+            case 1: return compact ? 12.0 : 20.0
+            case 2: return compact ? 10.0 : 17.0
+            default: return compact ? 8.0 : 14.0
+            }
+        }
+        if case .horizontalRule = current { return compact ? 10.0 : 16.0 }
+        if case .horizontalRule = previous { return compact ? 10.0 : 16.0 }
+
+        func isHeavyBlock(_ block: FfiRichBlock) -> Bool {
+            switch block {
+            case .codeBlock, .table, .mathBlock, .media: return true
+            default: return false
+            }
+        }
+        if isHeavyBlock(previous) || isHeavyBlock(current) {
+            return compact ? 8.0 : (isBubble ? 10.0 : 14.0)
+        }
+        if case .blockQuote = current { return compact ? 8.0 : 12.0 }
+        if case .blockQuote = previous { return compact ? 8.0 : 12.0 }
+        if case .paragraph = previous, case .listItem = current {
+            return compact ? 5.0 : (isBubble ? 6.0 : 9.0)
+        }
+        if case .listItem = previous, case .paragraph = current {
+            return compact ? 6.0 : (isBubble ? 8.0 : 10.0)
+        }
+
+        return compact ? 6.0 : (isBubble ? 8.0 : 12.0)
     }
 
     private var activePalette: OrbitPalette {
@@ -608,12 +733,20 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         let subagentLookup = activeSubagentMatcher
         let directives = extractedInlineDirectives
 
-        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
+        VStack(alignment: .leading, spacing: 0) {
             if blocks.isEmpty {
                 fallbackProseView(palette: palette)
             } else {
                 let lastBlockIndex = blocks.count - 1
                 ForEach(blocks.indices, id: \.self) { idx in
+                    let topGap: CGFloat = idx == 0
+                        ? 0
+                        : Self.interBlockSpacing(
+                            previous: blocks[idx - 1],
+                            current: blocks[idx],
+                            compact: compact,
+                            isBubble: isBubble
+                        )
                     blockView(
                         blocks[idx],
                         palette: palette,
@@ -621,6 +754,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                         subagentKeyTag: subagentLookup.tag,
                         isStreamingTail: isStreaming && idx == lastBlockIndex
                     )
+                    .padding(.top, topGap)
                 }
             }
 
@@ -630,9 +764,10 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                         inlineDirectiveView(directives[idx], palette: palette)
                     }
                 }
-                .padding(.top, 2)
+                .padding(.top, blocks.isEmpty ? 0 : 10)
             }
         }
+        .environment(\.orbitPalette, palette)
         .environment(\.openURL, OpenURLAction { url in
             handleOpenURL(url)
             return .handled
@@ -727,15 +862,42 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     ) -> some View {
         // Distinguish `<agent-embed uri="agent://..." />` subagent cards from artifact cards.
         if let subagentTarget = Self.subagentTarget(from: directive) {
+            let matchedEntry = subagentEntries.first(where: {
+                $0.childAgentId == subagentTarget.agentId
+                    || $0.providerSubagentId == subagentTarget.agentId
+                    || $0.id == subagentTarget.agentId
+            })
+            let entryAvatarStatus: OrbitSubagentAvatarStatus = {
+                switch matchedEntry?.status {
+                case .running: return .running
+                case .completed: return .completed
+                case .failed: return .failed
+                case .denied: return .canceled
+                case nil: return .completed
+                }
+            }()
+            let entrySeed = matchedEntry?.childAgentId
+                ?? matchedEntry?.providerSubagentId
+                ?? subagentTarget.agentId
+            let assignedBySeed = OrbitSubagentAvatarRoster.assign(
+                seeds: subagentEntries.map { $0.childAgentId ?? $0.providerSubagentId ?? $0.id }
+            )
+            let resolvedAsset = OrbitSubagentAvatarRoster.resolve(
+                slug: matchedEntry?.avatarSlug,
+                assigned: assignedBySeed[entrySeed],
+                seed: entrySeed
+            )
             Button {
                 router.onOpenSubagent(subagentTarget.agentId, subagentTarget.title)
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "person.2.wave.2")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(palette.fgPrimary)
-                        .frame(width: 28, height: 28)
-                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    OrbitSubagentAvatarView(
+                        seed: entrySeed,
+                        size: 26,
+                        assetOverride: resolvedAsset,
+                        status: entryAvatarStatus,
+                        showStatusBadge: !entryAvatarStatus.isActive
+                    )
                     VStack(alignment: .leading, spacing: 1.5) {
                         Text(subagentTarget.title)
                             .font(.system(size: 12.5, weight: .semibold))
@@ -757,7 +919,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 .frame(maxWidth: 440, alignment: .leading)
                 .orbitLiquidGlassSurface(cornerRadius: 11, interactive: true)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitMacTactilePlainButtonStyle())
+            .orbitPointingHandCursor()
             .help(OrbitL10n.fmt("Inspect subagent %@", subagentTarget.title))
         } else {
             OrbitMacInlineArtifactCard(
@@ -790,8 +953,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     skipCacheWrite: isStreaming
                 )
                 Text(attributed)
-                    .lineSpacing(compact ? 3 : 4.5)
-                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .lineSpacing(bodyLineSpacing)
+                    .foregroundStyle(proseInk(palette))
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
@@ -809,10 +972,16 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         switch block {
         case let .heading(level, spans):
             let scale: CGFloat = switch level {
-            case 1: 1.36
-            case 2: 1.20
-            case 3: 1.08
+            case 1: 1.33
+            case 2: 1.14
+            case 3: 1.03
             default: 1.0
+            }
+            let tracking: CGFloat = switch level {
+            case 1: -0.3
+            case 2: -0.2
+            case 3: -0.1
+            default: 0
             }
             let size = (baseFontSize * scale).rounded(.toNearestOrAwayFromZero)
             let cleaned = Self.sanitizeDirectiveSpans(spans)
@@ -821,8 +990,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 baseSize: size,
                 baseWeight: .semibold,
                 codeSize: codeFontSize,
-                lineSpacing: 3,
-                foregroundColor: Color(nsColor: .labelColor),
+                lineSpacing: 3.5,
+                foregroundColor: palette.fgPrimary,
                 palette: palette,
                 highlightQuery: highlightQuery,
                 subagentMatcher: subagentMatcher,
@@ -830,7 +999,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 isStreamingTail: isStreamingTail
             )
             .equatable()
-            .padding(.top, level <= 2 ? 6 : 3)
+            .tracking(tracking)
 
         case let .paragraph(spans):
             let cleaned = Self.sanitizeDirectiveSpans(spans)
@@ -857,15 +1026,15 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     isStreaming: isStreamingTail
                 )
             } else {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     if !cleaned.isEmpty {
                         OrbitMacRichInlineTextView(
                             spans: cleaned,
                             baseSize: baseFontSize,
                             baseWeight: .regular,
                             codeSize: codeFontSize,
-                            lineSpacing: compact ? 3 : 4.5,
-                            foregroundColor: Color(nsColor: .labelColor),
+                            lineSpacing: bodyLineSpacing,
+                            foregroundColor: proseInk(palette),
                             palette: palette,
                             highlightQuery: highlightQuery,
                             subagentMatcher: subagentMatcher,
@@ -891,18 +1060,18 @@ struct OrbitMacStageMarkdownView: View, Equatable {
             }
 
         case let .listItem(ordered, index, checked, depth, spans):
-            let indent = CGFloat(min(depth, 4)) * 16
+            let indent = CGFloat(min(depth, 4)) * 18
             let cleaned = Self.sanitizeDirectiveSpans(spans)
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                listMarkerView(ordered: ordered, index: index, checked: checked, depth: depth)
-                    .frame(minWidth: ordered ? 18 : 12, alignment: ordered ? .trailing : .center)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                listMarkerView(ordered: ordered, index: index, checked: checked, depth: depth, palette: palette)
+                    .frame(minWidth: ordered ? 20 : 12, alignment: ordered ? .trailing : .center)
                 OrbitMacRichInlineTextView(
                     spans: cleaned,
                     baseSize: baseFontSize,
                     baseWeight: .regular,
                     codeSize: codeFontSize,
-                    lineSpacing: compact ? 3 : 4,
-                    foregroundColor: Color(nsColor: .labelColor),
+                    lineSpacing: listLineSpacing,
+                    foregroundColor: proseInk(palette),
                     palette: palette,
                     highlightQuery: highlightQuery,
                     subagentMatcher: subagentMatcher,
@@ -915,9 +1084,9 @@ struct OrbitMacStageMarkdownView: View, Equatable {
 
         case let .blockQuote(spans):
             let cleaned = Self.sanitizeDirectiveSpans(spans)
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
                 Capsule(style: .continuous)
-                    .fill(Color(nsColor: .separatorColor))
+                    .fill(palette.borderStrong)
                     .frame(width: 2.5)
                     .padding(.vertical, 2)
                 OrbitMacRichInlineTextView(
@@ -925,8 +1094,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     baseSize: baseFontSize,
                     baseWeight: .regular,
                     codeSize: codeFontSize,
-                    lineSpacing: compact ? 3 : 4,
-                    foregroundColor: Color(nsColor: .secondaryLabelColor),
+                    lineSpacing: listLineSpacing,
+                    foregroundColor: palette.fgSecondary,
                     palette: palette,
                     highlightQuery: highlightQuery,
                     subagentMatcher: subagentMatcher,
@@ -935,13 +1104,13 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 )
                 .equatable()
             }
+            .padding(.leading, 2)
             .padding(.vertical, 2)
 
         case .horizontalRule:
             Rectangle()
-                .fill(Color(nsColor: .separatorColor))
-                .frame(height: 0.5)
-                .padding(.vertical, 6)
+                .fill(palette.hairline)
+                .frame(height: 0.75)
 
         case let .codeBlock(language, rawCode, lines, diagramKind, contentHash):
             let effectiveLanguage = (diagramKind?.isEmpty == false ? diagramKind : nil) ?? language
@@ -965,7 +1134,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     lines: lines,
                     contentHash: contentHash,
                     codeFontSize: codeFontSize,
-                    isDark: palette.isDark,
+                    palette: palette,
                     highlightQuery: highlightQuery,
                     compact: compact,
                     isStreamingTail: isStreamingTail,
@@ -1025,20 +1194,26 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     }
 
     @ViewBuilder
-    private func listMarkerView(ordered: Bool, index: UInt32, checked: Bool?, depth: UInt8) -> some View {
+    private func listMarkerView(
+        ordered: Bool,
+        index: UInt32,
+        checked: Bool?,
+        depth: UInt8,
+        palette: OrbitPalette
+    ) -> some View {
         if let checked {
             Image(systemName: checked ? "checkmark.square.fill" : "square")
-                .font(.system(size: max(11, baseFontSize - 2), weight: .regular))
-                .foregroundStyle(checked ? Color.accentColor : Color(nsColor: .tertiaryLabelColor))
+                .font(.system(size: max(12, baseFontSize - 2), weight: .regular))
+                .foregroundStyle(checked ? Color.accentColor : palette.fgMuted)
         } else if ordered {
             Text("\(index).")
                 .font(.system(size: baseFontSize - 0.5, weight: .regular).monospacedDigit())
-                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                .foregroundStyle(palette.fgMuted)
         } else {
             let bullets = ["•", "◦", "▪"]
             Text(bullets[Int(depth) % bullets.count])
                 .font(.system(size: baseFontSize, weight: .semibold))
-                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                .foregroundStyle(palette.fgMuted)
         }
     }
 
@@ -1073,21 +1248,32 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 guard !text.isEmpty else { continue }
 
                 if let rawLink = span.linkUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLink.isEmpty {
+                    let linkInk = OrbitPalette.linkColor(isDark: isDark)
+                    let linkLine = OrbitPalette.linkUnderlineColor(isDark: isDark)
                     var piece = styledSpanPiece(
                         text: text,
                         span: span,
                         baseSize: baseSize,
                         baseWeight: baseWeight,
-                        codeSize: codeSize
+                        codeSize: codeSize,
+                        isDark: isDark
                     )
-                    piece.foregroundColor = Color(nsColor: .linkColor)
+                    piece.foregroundColor = linkInk
                     if let subagent = parseAgentScheme(rawLink) {
-                        piece.underlineStyle = .single
+                        piece.underlineStyle = Text.LineStyle(
+                            pattern: .dot,
+                            color: linkInk.opacity(isDark ? 0.44 : 0.40)
+                        )
                         if let url = encodeSubagentLinkURL(agentId: subagent.agentId, title: text.isEmpty ? subagent.title : text) {
                             piece.link = url
                         }
-                    } else if let url = encodeOrbitLinkURL(rawLink) {
-                        piece.link = url
+                    } else {
+                        if !span.inlineCode {
+                            piece.underlineStyle = Text.LineStyle(pattern: .solid, color: linkLine)
+                        }
+                        if let url = encodeOrbitLinkURL(rawLink) {
+                            piece.link = url
+                        }
                     }
                     result.append(piece)
                     continue
@@ -1100,12 +1286,17 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                         span: span,
                         baseSize: baseSize,
                         baseWeight: baseWeight,
-                        codeSize: codeSize
+                        codeSize: codeSize,
+                        isDark: isDark
                     )
                     if let matchedNode = subagentMatcher?.matchExact(text) {
                         let targetId = matchedNode.childAgentId ?? matchedNode.key
-                        piece.foregroundColor = Color(nsColor: .linkColor)
-                        piece.underlineStyle = .single
+                        let linkInk = OrbitPalette.linkColor(isDark: isDark)
+                        piece.foregroundColor = linkInk
+                        piece.underlineStyle = Text.LineStyle(
+                            pattern: .dot,
+                            color: linkInk.opacity(isDark ? 0.44 : 0.40)
+                        )
                         if let url = encodeSubagentLinkURL(agentId: targetId, title: matchedNode.title) {
                             piece.link = url
                         }
@@ -1121,6 +1312,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     baseSize: baseSize,
                     baseWeight: baseWeight,
                     codeSize: codeSize,
+                    isDark: isDark,
                     subagentMatcher: subagentMatcher,
                     into: &result
                 )
@@ -1136,12 +1328,16 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         span: FfiInlineSpan,
         baseSize: CGFloat,
         baseWeight: Font.Weight,
-        codeSize: CGFloat
+        codeSize: CGFloat,
+        isDark: Bool = false
     ) -> AttributedString {
         var piece = AttributedString(text)
         if span.inlineCode {
-            piece.font = .system(size: codeSize, weight: span.bold ? .semibold : .regular, design: .monospaced)
-            piece.backgroundColor = Color(nsColor: .quaternarySystemFill)
+            let inlineCodeSize = max(11.5, min(codeSize, (baseSize * 0.87).rounded(.toNearestOrAwayFromZero)))
+            piece.font = .system(size: inlineCodeSize, weight: span.bold ? .semibold : .regular, design: .monospaced)
+            piece.backgroundColor = isDark
+                ? Color.white.opacity(0.085)
+                : Color.black.opacity(0.055)
         } else if span.mathMl?.isEmpty == false || span.mathUnicode?.isEmpty == false {
             piece.font = .system(size: baseSize, weight: baseWeight, design: .serif).italic()
         } else {
@@ -1150,6 +1346,9 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 font = font.italic()
             }
             piece.font = font
+            if span.bold {
+                piece.foregroundColor = isDark ? OrbitPalette.raycastObsidian.fgPrimary : OrbitPalette.light.fgPrimary
+            }
         }
         if span.strikethrough {
             piece.strikethroughStyle = .single
@@ -1167,6 +1366,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         baseSize: CGFloat,
         baseWeight: Font.Weight,
         codeSize: CGFloat,
+        isDark: Bool,
         subagentMatcher: OrbitSubagentNameMatcher?,
         into result: inout AttributedString
     ) {
@@ -1204,19 +1404,25 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                                 baseSize: baseSize,
                                 baseWeight: baseWeight,
                                 codeSize: codeSize,
+                                isDark: isDark,
                                 subagentMatcher: subagentMatcher,
                                 into: &result
                             )
                         }
+                        let linkInk = OrbitPalette.linkColor(isDark: isDark)
                         var linkPiece = styledSpanPiece(
                             text: token,
                             span: span,
                             baseSize: baseSize,
                             baseWeight: .medium,
-                            codeSize: codeSize
+                            codeSize: codeSize,
+                            isDark: isDark
                         )
-                        linkPiece.foregroundColor = Color(nsColor: .linkColor)
-                        linkPiece.underlineStyle = .single
+                        linkPiece.foregroundColor = linkInk
+                        linkPiece.underlineStyle = Text.LineStyle(
+                            pattern: .dot,
+                            color: linkInk.opacity(isDark ? 0.44 : 0.40)
+                        )
                         if let url = encodeSubagentLinkURL(agentId: resolvedLink.agentId, title: resolvedLink.title) {
                             linkPiece.link = url
                         }
@@ -1234,6 +1440,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                             baseSize: baseSize,
                             baseWeight: baseWeight,
                             codeSize: codeSize,
+                            isDark: isDark,
                             subagentMatcher: subagentMatcher,
                             into: &result
                         )
@@ -1249,6 +1456,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
             baseSize: baseSize,
             baseWeight: baseWeight,
             codeSize: codeSize,
+            isDark: isDark,
             subagentMatcher: subagentMatcher,
             into: &result
         )
@@ -1260,6 +1468,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         baseSize: CGFloat,
         baseWeight: Font.Weight,
         codeSize: CGFloat,
+        isDark: Bool,
         subagentMatcher: OrbitSubagentNameMatcher?,
         into result: inout AttributedString
     ) {
@@ -1269,7 +1478,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 span: span,
                 baseSize: baseSize,
                 baseWeight: baseWeight,
-                codeSize: codeSize
+                codeSize: codeSize,
+                isDark: isDark
             ))
             return
         }
@@ -1282,18 +1492,24 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                     span: span,
                     baseSize: baseSize,
                     baseWeight: baseWeight,
-                    codeSize: codeSize
+                    codeSize: codeSize,
+                    isDark: isDark
                 ))
             case let .subagent(matchedText, node):
+                let linkInk = OrbitPalette.linkColor(isDark: isDark)
                 var linkPiece = styledSpanPiece(
                     text: matchedText,
                     span: span,
                     baseSize: baseSize,
                     baseWeight: .medium,
-                    codeSize: codeSize
+                    codeSize: codeSize,
+                    isDark: isDark
                 )
-                linkPiece.foregroundColor = Color(nsColor: .linkColor)
-                linkPiece.underlineStyle = .single
+                linkPiece.foregroundColor = linkInk
+                linkPiece.underlineStyle = Text.LineStyle(
+                    pattern: .dot,
+                    color: linkInk.opacity(isDark ? 0.44 : 0.40)
+                )
                 let targetId = node.childAgentId ?? node.key
                 if let url = encodeSubagentLinkURL(agentId: targetId, title: node.title) {
                     linkPiece.link = url
@@ -1360,6 +1576,284 @@ struct OrbitMacStageMarkdownView: View, Equatable {
             .queryItems?
             .first(where: { $0.name == "target" })?
             .value
+    }
+
+    /// Formats a clean, human-readable hover tooltip for Markdown links (file paths, URLs, or subagent targets).
+    static func linkTooltip(for rawLink: String, subagentTitle: String? = nil) -> String {
+        if let title = subagentTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return OrbitL10n.fmt("Inspect subagent %@", title)
+        }
+        let trimmed = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let sub = parseAgentScheme(trimmed) {
+            return OrbitL10n.fmt("Inspect subagent %@", sub.title)
+        }
+        if trimmed.lowercased().hasPrefix("file://"), let url = URL(string: trimmed) {
+            let path = url.path
+            if let fragment = url.fragment, !fragment.isEmpty {
+                return "\(OrbitPathLogic.shortPath(path))#\(fragment)"
+            }
+            return OrbitPathLogic.shortPath(path)
+        }
+        return trimmed
+    }
+
+    @MainActor
+    static func buildInteractiveNSAttributedString(
+        from spans: [FfiInlineSpan],
+        baseSize: CGFloat,
+        baseWeight: Font.Weight,
+        codeSize: CGFloat,
+        lineSpacing: CGFloat,
+        textAlignment: TextAlignment,
+        baseInkNSColor: NSColor,
+        inkTag: Int,
+        isDark: Bool,
+        highlightQuery: String,
+        subagentMatcher: OrbitSubagentNameMatcher? = nil,
+        subagentKeyTag: Int = 0
+    ) -> NSAttributedString {
+        let weightTag = (baseWeight == .semibold || baseWeight == .bold) ? 1 : (baseWeight == .medium ? 2 : 0)
+        let alignmentTag: Int = switch textAlignment {
+        case .leading: 0
+        case .center: 1
+        case .trailing: 2
+        }
+        return OrbitStageMarkdownCache.cachedInteractiveSpans(
+            spans: spans,
+            baseSize: baseSize,
+            weightTag: weightTag,
+            codeSize: codeSize,
+            lineSpacing: lineSpacing,
+            alignmentTag: alignmentTag,
+            inkTag: inkTag,
+            isDark: isDark,
+            highlightQuery: highlightQuery,
+            subagentKeyTag: subagentKeyTag
+        ) {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = lineSpacing
+            paragraph.lineBreakMode = .byWordWrapping
+            paragraph.alignment = switch textAlignment {
+            case .leading: .left
+            case .center: .center
+            case .trailing: .right
+            }
+
+            let nsBaseWeight: NSFont.Weight = switch baseWeight {
+            case .bold: .bold
+            case .semibold: .semibold
+            case .medium: .medium
+            default: .regular
+            }
+            let primaryBoldColor: NSColor = isDark
+                ? .orbitHex("#F3F4F8")
+                : .orbitHex("#14161D")
+            let linkColor: NSColor = isDark
+                ? .orbitHex(OrbitPalette.darkLinkHex)
+                : .orbitHex(OrbitPalette.lightLinkHex)
+            let linkUnderlineColor = linkColor.withAlphaComponent(isDark ? 0.34 : 0.30)
+            let agentUnderlineColor = linkColor.withAlphaComponent(isDark ? 0.44 : 0.40)
+
+            @MainActor
+            func makeAttributes(
+                for span: FfiInlineSpan,
+                weightOverride: NSFont.Weight? = nil
+            ) -> [NSAttributedString.Key: Any] {
+                let effectiveWeight = weightOverride ?? (span.bold ? .semibold : nsBaseWeight)
+                let font: NSFont
+                if span.inlineCode {
+                    let inlineCodeSize = max(11.5, min(codeSize, (baseSize * 0.87).rounded(.toNearestOrAwayFromZero)))
+                    font = OrbitStageMarkdownCache.monospacedFont(size: inlineCodeSize, bold: span.bold, italic: false)
+                } else if span.mathMl?.isEmpty == false || span.mathUnicode?.isEmpty == false {
+                    let descriptor = NSFont.systemFont(ofSize: baseSize, weight: effectiveWeight)
+                        .fontDescriptor
+                        .withDesign(.serif)?
+                        .withSymbolicTraits(.italic)
+                    font = descriptor.flatMap { NSFont(descriptor: $0, size: baseSize) }
+                        ?? NSFont.systemFont(ofSize: baseSize, weight: effectiveWeight)
+                } else {
+                    let sys = NSFont.systemFont(ofSize: baseSize, weight: effectiveWeight)
+                    if span.italic {
+                        let desc = sys.fontDescriptor.withSymbolicTraits(.italic)
+                        font = NSFont(descriptor: desc, size: baseSize) ?? sys
+                    } else {
+                        font = sys
+                    }
+                }
+                var attrs: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: span.bold ? primaryBoldColor : baseInkNSColor,
+                    .paragraphStyle: paragraph,
+                ]
+                if span.inlineCode {
+                    attrs[.orbitInlineCodePill] = NSNumber(value: true)
+                }
+                if span.strikethrough {
+                    attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                }
+                return attrs
+            }
+
+            let mutable = NSMutableAttributedString()
+            mutable.beginEditing()
+
+            @MainActor
+            func appendSubagentMatched(_ chunk: String, span: FfiInlineSpan) {
+                guard let subagentMatcher else {
+                    mutable.append(NSAttributedString(string: chunk, attributes: makeAttributes(for: span)))
+                    return
+                }
+                for seg in subagentMatcher.splitText(chunk) {
+                    switch seg {
+                    case let .text(plainChunk):
+                        guard !plainChunk.isEmpty else { continue }
+                        mutable.append(NSAttributedString(string: plainChunk, attributes: makeAttributes(for: span)))
+                    case let .subagent(matchedText, node):
+                        var attrs = makeAttributes(for: span, weightOverride: .medium)
+                        attrs[.foregroundColor] = linkColor
+                        attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
+                        attrs[.underlineColor] = agentUnderlineColor
+                        attrs[.orbitLinkKind] = "agent"
+                        attrs[.orbitLinkTooltip] = linkTooltip(for: "", subagentTitle: node.title)
+                        let targetId = node.childAgentId ?? node.key
+                        if let url = encodeSubagentLinkURL(agentId: targetId, title: node.title) {
+                            attrs[.link] = url
+                        }
+                        mutable.append(NSAttributedString(string: matchedText, attributes: attrs))
+                    }
+                }
+            }
+
+            for span in spans {
+                let text = (span.mathUnicode?.isEmpty == false ? span.mathUnicode : nil) ?? span.text
+                guard !text.isEmpty else { continue }
+
+                if let rawLink = span.linkUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLink.isEmpty {
+                    var attrs = makeAttributes(for: span)
+                    attrs[.foregroundColor] = linkColor
+                    if let subagent = parseAgentScheme(rawLink) {
+                        let resolvedTitle = text.isEmpty ? subagent.title : text
+                        attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
+                        attrs[.underlineColor] = agentUnderlineColor
+                        attrs[.orbitLinkKind] = "agent"
+                        attrs[.orbitLinkTooltip] = linkTooltip(for: rawLink, subagentTitle: resolvedTitle)
+                        if let url = encodeSubagentLinkURL(agentId: subagent.agentId, title: resolvedTitle) {
+                            attrs[.link] = url
+                        }
+                    } else {
+                        if !span.inlineCode {
+                            attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                            attrs[.underlineColor] = linkUnderlineColor
+                            attrs[.orbitLinkKind] = "prose"
+                        } else {
+                            attrs[.orbitLinkKind] = "code"
+                        }
+                        attrs[.orbitLinkTooltip] = linkTooltip(for: rawLink)
+                        if let url = encodeOrbitLinkURL(rawLink) {
+                            attrs[.link] = url
+                        }
+                    }
+                    mutable.append(NSAttributedString(string: text, attributes: attrs))
+                    continue
+                }
+
+                if span.inlineCode {
+                    var attrs = makeAttributes(for: span)
+                    if let matchedNode = subagentMatcher?.matchExact(text) {
+                        let targetId = matchedNode.childAgentId ?? matchedNode.key
+                        attrs[.foregroundColor] = linkColor
+                        attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
+                        attrs[.underlineColor] = agentUnderlineColor
+                        attrs[.orbitLinkKind] = "agent"
+                        attrs[.orbitLinkTooltip] = linkTooltip(for: "", subagentTitle: matchedNode.title)
+                        if let url = encodeSubagentLinkURL(agentId: targetId, title: matchedNode.title) {
+                            attrs[.link] = url
+                        }
+                    }
+                    mutable.append(NSAttributedString(string: text, attributes: attrs))
+                    continue
+                }
+
+                if (text.contains("agent://") || text.contains("@")), let regex = inlineAgentSchemeRegex {
+                    let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+                    let matches = regex.matches(in: text, options: [], range: nsRange)
+                    if !matches.isEmpty {
+                        var cursor = text.startIndex
+                        var emittedAnyLink = false
+                        for match in matches {
+                            guard let fullRange = Range(match.range, in: text), fullRange.lowerBound >= cursor else {
+                                continue
+                            }
+                            let token = String(text[fullRange])
+                            var resolvedLink: (agentId: String, title: String)?
+                            if match.range(at: 1).location != NSNotFound,
+                               let idRange = Range(match.range(at: 1), in: text) {
+                                let agentId = String(text[idRange])
+                                resolvedLink = (agentId, agentId)
+                            } else if match.range(at: 2).location != NSNotFound,
+                                      let handleRange = Range(match.range(at: 2), in: text) {
+                                let handle = String(text[handleRange])
+                                if let node = subagentMatcher?.matchExact(handle) {
+                                    resolvedLink = (node.childAgentId ?? node.key, node.title)
+                                }
+                            }
+                            if let resolvedLink {
+                                if fullRange.lowerBound > cursor {
+                                    appendSubagentMatched(String(text[cursor..<fullRange.lowerBound]), span: span)
+                                }
+                                var attrs = makeAttributes(for: span, weightOverride: .medium)
+                                attrs[.foregroundColor] = linkColor
+                                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
+                                attrs[.underlineColor] = agentUnderlineColor
+                                attrs[.orbitLinkKind] = "agent"
+                                attrs[.orbitLinkTooltip] = linkTooltip(for: "", subagentTitle: resolvedLink.title)
+                                if let url = encodeSubagentLinkURL(agentId: resolvedLink.agentId, title: resolvedLink.title) {
+                                    attrs[.link] = url
+                                }
+                                mutable.append(NSAttributedString(string: token, attributes: attrs))
+                                cursor = fullRange.upperBound
+                                emittedAnyLink = true
+                            }
+                        }
+                        if emittedAnyLink {
+                            if cursor < text.endIndex {
+                                appendSubagentMatched(String(text[cursor..<text.endIndex]), span: span)
+                            }
+                            continue
+                        }
+                    }
+                }
+
+                appendSubagentMatched(text, span: span)
+            }
+
+            let needle = highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !needle.isEmpty {
+                let fullStr = mutable.string as NSString
+                var searchRange = NSRange(location: 0, length: fullStr.length)
+                while searchRange.length > 0 {
+                    let found = fullStr.range(
+                        of: needle,
+                        options: [.caseInsensitive, .diacriticInsensitive],
+                        range: searchRange
+                    )
+                    guard found.location != NSNotFound else { break }
+                    mutable.addAttributes(
+                        [
+                            .backgroundColor: NSColor.findHighlightColor.withAlphaComponent(0.68),
+                            .foregroundColor: NSColor.black,
+                        ],
+                        range: found
+                    )
+                    let nextLoc = found.location + found.length
+                    searchRange = NSRange(location: nextLoc, length: max(0, fullStr.length - nextLoc))
+                }
+            }
+
+            mutable.endEditing()
+            return mutable.copy() as? NSAttributedString ?? mutable
+        }
     }
 
     static func encodeSubagentLinkURL(agentId: String, title: String) -> URL? {
@@ -1503,7 +1997,375 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     }
 }
 
-// MARK: - Inline Rich Text with Native WebKit MathML Image Embedding (`$...$`)
+// MARK: - Inline Rich Text with Native WebKit MathML Embedding & AppKit Interactive Links/Pills
+
+extension NSAttributedString.Key {
+    static let orbitInlineCodePill = NSAttributedString.Key("com.orbit.inlineCodePill")
+    static let orbitLinkKind = NSAttributedString.Key("com.orbit.linkKind")
+    static let orbitLinkTooltip = NSAttributedString.Key("com.orbit.linkTooltip")
+}
+
+/// Custom TextKit 1 `NSLayoutManager` rendering crisp rounded inline-code capsules with subtle
+/// hairline borders and hover-lifted link pill backgrounds — zero fake spaces injected into copy text.
+private final class OrbitInlinePillLayoutManager: NSLayoutManager {
+    var isDark: Bool = false
+    var hoveredPillRange: NSRange?
+
+    override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+        guard let storage = textStorage, storage.length > 0 else { return }
+
+        let charRange = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        guard charRange.length > 0 else { return }
+
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+
+        storage.enumerateAttribute(.orbitInlineCodePill, in: charRange, options: []) { value, attrRange, _ in
+            guard value != nil else { return }
+            let isHoveredLink = hoveredPillRange.map { NSIntersectionRange($0, attrRange).length > 0 } ?? false
+            let fillColor: NSColor
+            let strokeColor: NSColor
+            if isDark {
+                fillColor = NSColor.white.withAlphaComponent(isHoveredLink ? 0.145 : 0.085)
+                strokeColor = NSColor.white.withAlphaComponent(isHoveredLink ? 0.18 : 0.08)
+            } else {
+                fillColor = NSColor.black.withAlphaComponent(isHoveredLink ? 0.095 : 0.055)
+                strokeColor = NSColor.black.withAlphaComponent(isHoveredLink ? 0.13 : 0.06)
+            }
+
+            let pillGlyphRange = glyphRange(forCharacterRange: attrRange, actualCharacterRange: nil)
+            guard pillGlyphRange.length > 0 else { return }
+
+            enumerateEnclosingRects(
+                forGlyphRange: pillGlyphRange,
+                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                in: textContainers[0]
+            ) { rect, _ in
+                guard rect.width > 0.5, rect.height > 0.5 else { return }
+                let minX = max(origin.x, rect.minX + origin.x - 2.0)
+                let maxX = rect.maxX + origin.x + 2.0
+                let pillRect = NSRect(
+                    x: minX,
+                    y: rect.minY + origin.y + 1.0,
+                    width: max(2, maxX - minX),
+                    height: max(4, rect.height - 2.0)
+                )
+                let path = NSBezierPath(roundedRect: pillRect, xRadius: 4.5, yRadius: 4.5)
+                fillColor.setFill()
+                path.fill()
+                path.lineWidth = 0.5
+                strokeColor.setStroke()
+                path.stroke()
+            }
+        }
+    }
+}
+
+/// Read-only, non-scrolling AppKit `NSTextView` delivering Linear-grade hyperlink interaction:
+/// per-character `NSCursor.pointingHand` / `iBeam`, hover ink brightening + underline deepening,
+/// clean decoded URL/file/subagent hover tooltips, rounded code pills, and native selection/copy.
+final class OrbitInlineLinkTextView: NSTextView {
+    var onOpenURL: ((URL) -> Void)?
+    var isMeasuringLayout: Bool = false
+    var isDarkAppearance: Bool = false {
+        didSet {
+            if let lm = layoutManager as? OrbitInlinePillLayoutManager {
+                lm.isDark = isDarkAppearance
+            }
+        }
+    }
+
+    private var hoverTrackingArea: NSTrackingArea?
+    private var hoveredLinkRange: NSRange?
+    private var appliedContentSignature: Int = 0
+    private var cachedMeasuredKey: (signature: Int, widthBucket: Int)?
+    private var cachedMeasuredSize: CGSize = .zero
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override var firstBaselineOffsetFromTop: CGFloat {
+        guard let lm = layoutManager, let tc = textContainer, lm.numberOfGlyphs > 0 else {
+            return super.firstBaselineOffsetFromTop
+        }
+        lm.ensureLayout(for: tc)
+        let lineRect = lm.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil)
+        let font = textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+            ?? NSFont.systemFont(ofSize: 15)
+        return lineRect.minY + font.ascender
+    }
+
+    func applyAttributedContent(_ attributed: NSAttributedString, signature: Int, isDark: Bool) {
+        isDarkAppearance = isDark
+        guard appliedContentSignature != signature || textStorage?.string != attributed.string else {
+            return
+        }
+        clearHoverLinkState()
+        appliedContentSignature = signature
+        cachedMeasuredKey = nil
+        textStorage?.setAttributedString(attributed)
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    /// Measures tight glyph bounds for `targetWidth` without allowing AppKit's re-entrant
+    /// `setFrameSize(.zero)` inside `ensureLayout` to collapse `textContainer.containerSize` to `1pt`.
+    func measureTightSize(forWidth targetWidth: CGFloat, minHeight: CGFloat) -> CGSize {
+        let widthBucket = Int((targetWidth * 2).rounded())
+        if let cached = cachedMeasuredKey,
+           cached.signature == appliedContentSignature,
+           cached.widthBucket == widthBucket {
+            return CGSize(width: cachedMeasuredSize.width, height: max(minHeight, cachedMeasuredSize.height))
+        }
+        guard let lm = layoutManager, let tc = textContainer else {
+            return CGSize(width: max(1, targetWidth), height: minHeight)
+        }
+        let prevSize = tc.containerSize
+        isMeasuringLayout = true
+        defer {
+            let restoreW = bounds.width > 1.0 ? bounds.width : prevSize.width
+            if abs(tc.containerSize.width - restoreW) > 0.5 {
+                tc.containerSize = NSSize(width: max(1, restoreW), height: CGFloat.greatestFiniteMagnitude)
+                if bounds.width > 1.0 {
+                    lm.ensureLayout(for: tc)
+                    needsDisplay = true
+                }
+            }
+            isMeasuringLayout = false
+        }
+        tc.containerSize = NSSize(width: max(1, targetWidth), height: CGFloat.greatestFiniteMagnitude)
+        lm.ensureLayout(for: tc)
+
+        let glyphCount = lm.numberOfGlyphs
+        guard glyphCount > 0 else {
+            return CGSize(width: 1, height: minHeight)
+        }
+        var maxLineX: CGFloat = 0
+        var maxLineY: CGFloat = 0
+        var glyphIdx = 0
+        var effectiveRange = NSRange(location: 0, length: 0)
+        while glyphIdx < glyphCount {
+            let used = lm.lineFragmentUsedRect(forGlyphAt: glyphIdx, effectiveRange: &effectiveRange)
+            maxLineX = max(maxLineX, used.maxX)
+            maxLineY = max(maxLineY, used.maxY)
+            let next = NSMaxRange(effectiveRange)
+            if next <= glyphIdx { break }
+            glyphIdx = next
+        }
+        let usedFallback = lm.usedRect(for: tc)
+        let measured = CGSize(
+            width: max(1, min(targetWidth, ceil(maxLineX) + 4)),
+            height: max(minHeight, ceil(max(maxLineY, usedFallback.maxY)))
+        )
+        cachedMeasuredKey = (appliedContentSignature, widthBucket)
+        cachedMeasuredSize = measured
+        return measured
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        guard !isMeasuringLayout, newSize.width > 1.0, let container = textContainer else { return }
+        if abs(container.containerSize.width - newSize.width) > 0.5 {
+            container.containerSize = NSSize(width: newSize.width, height: CGFloat.greatestFiniteMagnitude)
+            layoutManager?.ensureLayout(for: container)
+            needsDisplay = true
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        updateHover(at: pt)
+        super.mouseMoved(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        clearHoverLinkState()
+        super.mouseExited(with: event)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            clearHoverLinkState()
+        }
+    }
+
+    /// Resolves the exact link run under a view-local point (verifying the point lands inside
+    /// the actual glyph bounding box so empty trailing line whitespace never false-triggers).
+    func linkHit(at viewPoint: NSPoint) -> (range: NSRange, url: URL, kind: String, tooltip: String?)? {
+        guard let lm = layoutManager, let tc = textContainer, let storage = textStorage, storage.length > 0 else {
+            return nil
+        }
+        let containerPoint = NSPoint(
+            x: viewPoint.x - textContainerOrigin.x,
+            y: viewPoint.y - textContainerOrigin.y
+        )
+        var fraction: CGFloat = 0
+        let glyphIdx = lm.glyphIndex(for: containerPoint, in: tc, fractionOfDistanceThroughGlyph: &fraction)
+        guard glyphIdx < lm.numberOfGlyphs else { return nil }
+
+        let glyphRect = lm.boundingRect(forGlyphRange: NSRange(location: glyphIdx, length: 1), in: tc)
+        guard glyphRect.insetBy(dx: -2, dy: -2).contains(containerPoint) else { return nil }
+
+        let charIdx = lm.characterIndexForGlyph(at: glyphIdx)
+        guard charIdx < storage.length else { return nil }
+
+        var effectiveRange = NSRange(location: 0, length: 0)
+        guard let rawLink = storage.attribute(.link, at: charIdx, effectiveRange: &effectiveRange) else {
+            return nil
+        }
+        let resolvedURL: URL? = (rawLink as? URL) ?? (rawLink as? String).flatMap { URL(string: $0) }
+        guard let url = resolvedURL else { return nil }
+        let kind = (storage.attribute(.orbitLinkKind, at: charIdx, effectiveRange: nil) as? String) ?? "prose"
+        let tip = storage.attribute(.orbitLinkTooltip, at: charIdx, effectiveRange: nil) as? String
+        return (effectiveRange, url, kind, tip)
+    }
+
+    private func updateHover(at viewPoint: NSPoint) {
+        guard let hit = linkHit(at: viewPoint) else {
+            clearHoverLinkState()
+            return
+        }
+        if hoveredLinkRange == hit.range {
+            NSCursor.pointingHand.set()
+            return
+        }
+        clearHoverLinkState()
+        hoveredLinkRange = hit.range
+
+        let hoverColor: NSColor = isDarkAppearance
+            ? .orbitHex(OrbitPalette.darkLinkHoverHex)
+            : .orbitHex(OrbitPalette.lightLinkHoverHex)
+
+        if let lm = layoutManager {
+            var tempAttrs: [NSAttributedString.Key: Any] = [
+                .foregroundColor: hoverColor,
+            ]
+            if hit.kind == "prose" {
+                tempAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                tempAttrs[.underlineColor] = hoverColor.withAlphaComponent(isDarkAppearance ? 0.82 : 0.76)
+            } else if hit.kind == "agent" {
+                tempAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
+                tempAttrs[.underlineColor] = hoverColor.withAlphaComponent(isDarkAppearance ? 0.84 : 0.80)
+            }
+            lm.addTemporaryAttributes(tempAttrs, forCharacterRange: hit.range)
+            if let pillLM = lm as? OrbitInlinePillLayoutManager {
+                pillLM.hoveredPillRange = (hit.kind == "code") ? hit.range : nil
+            }
+        }
+        toolTip = hit.tooltip
+        NSCursor.pointingHand.set()
+        needsDisplay = true
+    }
+
+    func clearHoverLinkState() {
+        if let prev = hoveredLinkRange, let lm = layoutManager {
+            let safeLen = min(prev.length, max(0, (textStorage?.length ?? 0) - prev.location))
+            if safeLen > 0 {
+                let safeRange = NSRange(location: prev.location, length: safeLen)
+                lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: safeRange)
+                lm.removeTemporaryAttribute(.underlineStyle, forCharacterRange: safeRange)
+                lm.removeTemporaryAttribute(.underlineColor, forCharacterRange: safeRange)
+            }
+            if let pillLM = lm as? OrbitInlinePillLayoutManager {
+                pillLM.hoveredPillRange = nil
+            }
+            hoveredLinkRange = nil
+            needsDisplay = true
+        }
+        if toolTip != nil {
+            toolTip = nil
+        }
+    }
+
+    override func clicked(onLink link: Any, at charIndex: Int) {
+        if let url = (link as? URL) ?? (link as? String).flatMap({ URL(string: $0) }),
+           let onOpenURL {
+            onOpenURL(url)
+            return
+        }
+        super.clicked(onLink: link, at: charIndex)
+    }
+}
+
+private struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
+    let attributed: NSAttributedString
+    let signature: Int
+    let isDark: Bool
+    let textAlignment: TextAlignment
+    let minLineHeight: CGFloat
+    let onOpenURL: (URL) -> Void
+
+    func makeNSView(context: Context) -> OrbitInlineLinkTextView {
+        let storage = NSTextStorage()
+        let layoutManager = OrbitInlinePillLayoutManager()
+        layoutManager.isDark = isDark
+        storage.addLayoutManager(layoutManager)
+
+        let container = NSTextContainer(containerSize: NSSize(width: 10_000, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        layoutManager.addTextContainer(container)
+
+        let tv = OrbitInlineLinkTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 24), textContainer: container)
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.drawsBackground = false
+        tv.backgroundColor = .clear
+        tv.textContainerInset = .zero
+        tv.isHorizontallyResizable = false
+        tv.isVerticallyResizable = false
+        tv.minSize = .zero
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.isAutomaticLinkDetectionEnabled = false
+        tv.isAutomaticTextReplacementEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.displaysLinkToolTips = false
+        tv.linkTextAttributes = [.cursor: NSCursor.pointingHand]
+        tv.onOpenURL = onOpenURL
+        tv.applyAttributedContent(attributed, signature: signature, isDark: isDark)
+        return tv
+    }
+
+    func updateNSView(_ nsView: OrbitInlineLinkTextView, context: Context) {
+        nsView.onOpenURL = onOpenURL
+        nsView.applyAttributedContent(attributed, signature: signature, isDark: isDark)
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView: OrbitInlineLinkTextView,
+        context: Context
+    ) -> CGSize? {
+        if let w = proposal.width, w.isFinite {
+            if w <= 1.0 {
+                return CGSize(width: 1, height: minLineHeight)
+            }
+            let tight = nsView.measureTightSize(forWidth: w, minHeight: minLineHeight)
+            return CGSize(
+                width: textAlignment == .leading ? tight.width : w,
+                height: tight.height
+            )
+        }
+        return nsView.measureTightSize(forWidth: 10_000, minHeight: minLineHeight)
+    }
+}
 
 struct OrbitMacRichInlineTextView: View, Equatable {
     let spans: [FfiInlineSpan]
@@ -1517,7 +2379,9 @@ struct OrbitMacRichInlineTextView: View, Equatable {
     let subagentMatcher: OrbitSubagentNameMatcher?
     let subagentKeyTag: Int
     var isStreamingTail: Bool = false
+    var textAlignment: TextAlignment = .leading
 
+    @Environment(\.openURL) private var openURL
     @State private var mathSnapshotVersion: UInt64 = 0
 
     static func == (lhs: OrbitMacRichInlineTextView, rhs: OrbitMacRichInlineTextView) -> Bool {
@@ -1529,6 +2393,7 @@ struct OrbitMacRichInlineTextView: View, Equatable {
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.subagentKeyTag == rhs.subagentKeyTag
             && lhs.isStreamingTail == rhs.isStreamingTail
+            && lhs.textAlignment == rhs.textAlignment
             && lhs.spans == rhs.spans
     }
 
@@ -1544,6 +2409,21 @@ struct OrbitMacRichInlineTextView: View, Equatable {
         }
     }
 
+    /// Activates the native AppKit TextKit path whenever settled rich spans contain hyperlinks
+    /// or inline-code capsules (giving exact per-glyph pointingHand cursors, Linear hover states,
+    /// hover URL tooltips, and rounded code pills while keeping plain prose & streaming on pure Text).
+    private var shouldUseInteractiveAppKitText: Bool {
+        guard !isStreamingTail else { return false }
+        if subagentMatcher != nil { return true }
+        return spans.contains { span in
+            if span.inlineCode { return true }
+            if let link = span.linkUrl, !link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+            return span.text.contains("agent://")
+        }
+    }
+
     var body: some View {
         let parsedSegments: [InlineSegment]? = mightContainInlineMath ? buildSegmentsIfHasMath() : nil
         if let segments = parsedSegments {
@@ -1551,11 +2431,62 @@ struct OrbitMacRichInlineTextView: View, Equatable {
             buildCombinedText(segments: segments)
                 .lineSpacing(lineSpacing)
                 .foregroundStyle(foregroundColor)
+                .tint(palette.link)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .task(id: mathTaskKey(for: segments)) {
                     await populateInlineMathCache(for: segments)
                 }
+        } else if shouldUseInteractiveAppKitText {
+            let nsColor = NSColor(foregroundColor)
+            let inkTag = nsColor.hashValue
+            let nsAttr = OrbitMacStageMarkdownView.buildInteractiveNSAttributedString(
+                from: spans,
+                baseSize: baseSize,
+                baseWeight: baseWeight,
+                codeSize: codeSize,
+                lineSpacing: lineSpacing,
+                textAlignment: textAlignment,
+                baseInkNSColor: nsColor,
+                inkTag: inkTag,
+                isDark: palette.isDark,
+                highlightQuery: highlightQuery,
+                subagentMatcher: subagentMatcher,
+                subagentKeyTag: subagentKeyTag
+            )
+            if nsAttr.length > 0 {
+                let sig: Int = {
+                    var h = Hasher()
+                    h.combine(nsAttr.string)
+                    h.combine(baseSize)
+                    h.combine(codeSize)
+                    h.combine(lineSpacing)
+                    h.combine(palette.isDark)
+                    h.combine(highlightQuery)
+                    h.combine(subagentKeyTag)
+                    h.combine(inkTag)
+                    h.combine(textAlignment == .leading ? 0 : (textAlignment == .center ? 1 : 2))
+                    return h.finalize()
+                }()
+                let nsWeight: NSFont.Weight = switch baseWeight {
+                case .bold: .bold
+                case .semibold: .semibold
+                case .medium: .medium
+                default: .regular
+                }
+                let firstBaseline = ceil(NSFont.systemFont(ofSize: baseSize, weight: nsWeight).ascender)
+                OrbitMacInteractiveInlineTextView(
+                    attributed: nsAttr,
+                    signature: sig,
+                    isDark: palette.isDark,
+                    textAlignment: textAlignment,
+                    minLineHeight: ceil(baseSize + 2),
+                    onOpenURL: { url in
+                        openURL(url)
+                    }
+                )
+                .alignmentGuide(.firstTextBaseline) { _ in firstBaseline }
+            }
         } else {
             let attr = OrbitMacStageMarkdownView.buildAttributedString(
                 from: spans,
@@ -1572,6 +2503,7 @@ struct OrbitMacRichInlineTextView: View, Equatable {
                 Text(attr)
                     .lineSpacing(lineSpacing)
                     .foregroundStyle(foregroundColor)
+                    .tint(palette.link)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
@@ -1771,17 +2703,20 @@ struct OrbitMacRichInlineTextView: View, Equatable {
 private struct OrbitMacStageCodeBlockView: View, Equatable {
     static let collapseThreshold: Int = 12
     static let collapsedVisibleLines: Int = 12
+    private static let codeLineSpacing: CGFloat = 5.0
 
     let language: String
     let rawCode: String
     let lines: [FfiHighlightedLine]
     let contentHash: String
     let codeFontSize: CGFloat
-    let isDark: Bool
+    let palette: OrbitPalette
     let highlightQuery: String
     let compact: Bool
     let isStreamingTail: Bool
     let router: OrbitMacStageActionRouter
+
+    private var isDark: Bool { palette.isDark }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var wrapLines: Bool = false
@@ -1796,7 +2731,7 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
         lines: [FfiHighlightedLine],
         contentHash: String,
         codeFontSize: CGFloat,
-        isDark: Bool,
+        palette: OrbitPalette,
         highlightQuery: String,
         compact: Bool = false,
         isStreamingTail: Bool = false,
@@ -1807,7 +2742,7 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
         self.lines = lines
         self.contentHash = contentHash
         self.codeFontSize = codeFontSize
-        self.isDark = isDark
+        self.palette = palette
         self.highlightQuery = highlightQuery
         self.compact = compact
         self.isStreamingTail = isStreamingTail
@@ -1822,7 +2757,7 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
             && lhs.contentHash == rhs.contentHash
             && lhs.language == rhs.language
             && lhs.codeFontSize == rhs.codeFontSize
-            && lhs.isDark == rhs.isDark
+            && lhs.palette.isDark == rhs.palette.isDark
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.compact == rhs.compact
             && lhs.isStreamingTail == rhs.isStreamingTail
@@ -1916,14 +2851,14 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
             codeHeaderBar(snippet: snippet)
 
             Rectangle()
-                .fill(Color(nsColor: .separatorColor).opacity(0.55))
+                .fill(palette.hairline)
                 .frame(height: 0.5)
 
             codeBodyView
 
             if isCollapsible && !isEffectivelyExpanded {
                 Rectangle()
-                    .fill(Color(nsColor: .separatorColor).opacity(0.45))
+                    .fill(palette.hairline)
                     .frame(height: 0.5)
 
                 Button {
@@ -1931,7 +2866,7 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 9.5, weight: .semibold))
                         Text(
                             hiddenLineCount == 1
                                 ? OrbitL10n.tr("Show 1 more line")
@@ -1939,24 +2874,25 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
                         )
                         .font(.system(size: 11.5, weight: .medium))
                     }
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .foregroundStyle(palette.fgSecondary)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                    .background(Color(nsColor: .quaternarySystemFill).opacity(0.35))
+                    .padding(.vertical, 7)
+                    .background(palette.subtleFill.opacity(0.45))
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
             }
         }
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(palette.code)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .onDisappear {
             feedbackResetTask?.cancel()
             feedbackResetTask = nil
@@ -1973,22 +2909,23 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
                     HStack(spacing: 5) {
                         Image(systemName: isEffectivelyExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                            .foregroundStyle(palette.fgFaint)
                         Text(displayLanguage)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(palette.fgMuted)
                         Text("· \(totalLineCount) \(OrbitL10n.tr("lines"))")
-                            .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
-                            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                            .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(palette.fgFaint)
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
                 .help(isEffectivelyExpanded ? OrbitL10n.tr("Collapse code block") : OrbitL10n.tr("Expand code block"))
             } else {
                 Text(displayLanguage)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
             }
 
@@ -1996,53 +2933,43 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
 
             if snippet.runnable {
                 if snippet.safeToAutoExecute {
-                    Button {
+                    OrbitMacGhostActionButton(horizontalPadding: 6) {
                         triggerTerminal(code: snippet.cleanedCommand, execute: true)
-                    } label: {
+                    } label: { isHovered in
                         HStack(spacing: 3.5) {
-                            Image(systemName: terminalFeedback == "run" ? "checkmark" : "play.fill")
-                                .font(.system(size: 9.5, weight: .semibold))
+                            OrbitLucideIcon(terminalFeedback == "run" ? .check : .play, size: 11)
                             if !compact {
                                 Text(terminalFeedback == "run" ? OrbitL10n.tr("Sent") : OrbitL10n.tr("Run"))
-                                    .font(.system(size: 10.5, weight: .medium))
+                                    .font(.system(size: 11, weight: .medium))
                             }
                         }
                         .foregroundStyle(
                             terminalFeedback == "run"
-                                ? Color(nsColor: .systemGreen)
-                                : Color(nsColor: .secondaryLabelColor)
+                                ? palette.direct
+                                : (isHovered ? palette.fgPrimary : palette.fgMuted)
                         )
-                        .padding(.horizontal, 5)
-                        .frame(height: 20)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                     .help(OrbitL10n.tr("Run in Terminal"))
                 }
 
-                Button {
+                OrbitMacGhostActionButton(horizontalPadding: snippet.safeToAutoExecute ? 4 : 6) {
                     triggerTerminal(code: snippet.cleanedCommand, execute: false)
-                } label: {
+                } label: { isHovered in
                     HStack(spacing: 3.5) {
-                        Image(systemName: terminalFeedback == "paste" ? "checkmark" : "terminal")
-                            .font(.system(size: 10.5, weight: .medium))
+                        OrbitLucideIcon(terminalFeedback == "paste" ? .check : .terminal, size: 11.5)
                         if !snippet.safeToAutoExecute && !compact {
                             Text(terminalFeedback == "paste" ? OrbitL10n.tr("Pasted") : OrbitL10n.tr("Paste to Terminal"))
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(.system(size: 11, weight: .medium))
                         }
                     }
                     .foregroundStyle(
                         terminalFeedback == "paste"
-                            ? Color(nsColor: .systemGreen)
+                            ? palette.direct
                             : (snippet.isPotentiallyDestructive
-                                ? Color(nsColor: .systemOrange)
-                                : Color(nsColor: .secondaryLabelColor))
+                                ? palette.warning
+                                : (isHovered ? palette.fgPrimary : palette.fgMuted))
                     )
-                    .padding(.horizontal, snippet.safeToAutoExecute ? 0 : 5)
-                    .frame(minWidth: 20, minHeight: 20)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .help(
                     snippet.safeToAutoExecute
                         ? OrbitL10n.tr("Paste to Terminal")
@@ -2054,39 +2981,32 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
                 )
             }
 
-            Button {
+            OrbitMacGhostActionButton(isActive: showLineNumbers, activeTint: palette.link, horizontalPadding: 4) {
                 userLineNumbersOverride = !showLineNumbers
-            } label: {
+            } label: { isHovered in
                 Image(systemName: "list.number")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(
-                        showLineNumbers ? Color.accentColor : Color(nsColor: .secondaryLabelColor)
+                        showLineNumbers ? palette.link : (isHovered ? palette.fgPrimary : palette.fgMuted)
                     )
-                    .frame(width: 20, height: 20)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .help(showLineNumbers ? OrbitL10n.tr("Hide line numbers") : OrbitL10n.tr("Show line numbers"))
 
-            Button {
+            OrbitMacGhostActionButton(isActive: wrapLines, activeTint: palette.link, horizontalPadding: 4) {
                 wrapLines.toggle()
-            } label: {
+            } label: { isHovered in
                 Image(systemName: wrapLines ? "text.alignleft" : "arrow.right.to.line")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(
-                        wrapLines ? Color.accentColor : Color(nsColor: .secondaryLabelColor)
+                        wrapLines ? palette.link : (isHovered ? palette.fgPrimary : palette.fgMuted)
                     )
-                    .frame(width: 20, height: 20)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .help(wrapLines ? OrbitL10n.tr("Disable line wrap") : OrbitL10n.tr("Wrap long lines"))
 
             OrbitMacStageCopyButton(text: rawCode, showTextLabel: true)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color(nsColor: .quaternarySystemFill).opacity(0.65))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
     }
 
     @ViewBuilder
@@ -2097,27 +3017,25 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
                 wrappedLineNumberedCodeView(limit: lineLimit)
             } else {
                 Text(buildHighlightedAttributedCode(maxLines: isEffectivelyExpanded ? nil : lineLimit))
-                    .lineSpacing(3.5)
+                    .lineSpacing(Self.codeLineSpacing)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
                     .textSelection(.enabled)
             }
         } else {
             HStack(alignment: .top, spacing: 0) {
                 if showLineNumbers && lineLimit > 0 {
                     lineNumberGutter(lineCount: lineLimit)
-                    Rectangle()
-                        .fill(Color(nsColor: .separatorColor).opacity(0.4))
-                        .frame(width: 0.5)
                 }
                 ScrollView(.horizontal, showsIndicators: true) {
                     Text(buildHighlightedAttributedCode(maxLines: isEffectivelyExpanded ? nil : lineLimit))
-                        .lineSpacing(3.5)
+                        .lineSpacing(Self.codeLineSpacing)
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
+                        .padding(.leading, showLineNumbers && lineLimit > 0 ? 10 : 14)
+                        .padding(.trailing, 14)
+                        .padding(.vertical, 12)
                         .textSelection(.enabled)
                 }
             }
@@ -2128,37 +3046,37 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
         let numbers = OrbitStageMarkdownCache.gutterText(lineCount: lineCount)
         return Text(numbers)
             .font(.system(size: codeFontSize, design: .monospaced).monospacedDigit())
-            .lineSpacing(3.5)
+            .lineSpacing(Self.codeLineSpacing)
             .multilineTextAlignment(.trailing)
-            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 10)
+            .foregroundStyle(palette.fgFaint)
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
+            .padding(.vertical, 12)
             .frame(minWidth: gutterDigitWidth, alignment: .trailing)
-            .background(Color(nsColor: .quaternarySystemFill).opacity(0.25))
             .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
     private func wrappedLineNumberedCodeView(limit: Int) -> some View {
         let displayRows = buildPerLineAttributedRows(limit: limit)
-        VStack(alignment: .leading, spacing: 3.5) {
+        VStack(alignment: .leading, spacing: Self.codeLineSpacing) {
             ForEach(displayRows.indices, id: \.self) { idx in
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
                     Text("\(idx + 1)")
                         .font(.system(size: codeFontSize, design: .monospaced).monospacedDigit())
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                        .frame(width: gutterDigitWidth - 8, alignment: .trailing)
-                        .padding(.trailing, 10)
+                        .foregroundStyle(palette.fgFaint)
+                        .frame(width: gutterDigitWidth - 10, alignment: .trailing)
+                        .padding(.trailing, 12)
                     Text(displayRows[idx])
-                        .lineSpacing(3.5)
+                        .lineSpacing(Self.codeLineSpacing)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
     private func setExpanded(_ expanded: Bool) {
@@ -2296,7 +3214,250 @@ private struct OrbitMacStageCodeBlockView: View, Equatable {
     }
 }
 
-// MARK: - Native Markdown Table View
+// MARK: - Native Markdown Table View (Exact Column-Width Solver + Custom Grid Layout)
+
+/// Deterministic HTML-table-grade column width distributor for Markdown tables (`w-full` parity with Tauri).
+/// - When all columns fit on a single line within `viewportWidth`, expands proportionally to fill 100% width.
+/// - When columns need wrapping but fit with readable minimum floors (`<= viewportWidth`), distributes remaining
+///   budget via sqrt-dampened water-filling capped at each column's natural width so short ID/key columns never
+///   waste space while rich description columns get generous width.
+/// - When a table has too many wide columns to fit comfortably, caps columns at `maxHorizontalScrollColumnWidth`
+///   and lets the enclosing horizontal `ScrollView` pan smoothly inside the rounded card frame.
+enum OrbitMacTableColumnWidthSolver {
+    static let minCellFloor: CGFloat = 44
+    static let minComfortableColumnWidth: CGFloat = 116
+    static let maxHorizontalScrollColumnWidth: CGFloat = 340
+
+    static func resolveColumnWidths(
+        naturalWidths: [CGFloat],
+        viewportWidth: CGFloat
+    ) -> [CGFloat] {
+        let count = naturalWidths.count
+        guard count > 0 else { return [] }
+        let normalized = naturalWidths.map { raw in
+            max(minCellFloor, ceil(raw.isFinite ? raw : minCellFloor))
+        }
+
+        guard viewportWidth.isFinite, viewportWidth > 1 else {
+            return normalized.map { min(maxHorizontalScrollColumnWidth, $0) }
+        }
+
+        let naturalSum = normalized.reduce(0, +)
+        if naturalSum <= viewportWidth {
+            let extra = viewportWidth - naturalSum
+            var widths = normalized.map { w in
+                floor(w + extra * (w / max(1, naturalSum)))
+            }
+            let diff = floor(viewportWidth) - widths.reduce(0, +)
+            if diff > 0, let last = widths.indices.last {
+                widths[last] += diff
+            }
+            return widths
+        }
+
+        let comfortableCap = min(minComfortableColumnWidth, max(minCellFloor, floor(viewportWidth)))
+        let floors = normalized.map { min($0, comfortableCap) }
+        let floorSum = floors.reduce(0, +)
+
+        if floorSum <= viewportWidth {
+            var widths = floors
+            var remaining = viewportWidth - floorSum
+            for _ in 0..<(count + 2) {
+                guard remaining > 0.5 else { break }
+                var weights = Array(repeating: CGFloat(0), count: count)
+                var totalWeight: CGFloat = 0
+                for idx in 0..<count {
+                    let demand = normalized[idx] - widths[idx]
+                    if demand > 0.5 {
+                        let weight = sqrt(demand)
+                        weights[idx] = weight
+                        totalWeight += weight
+                    }
+                }
+                guard totalWeight > 0 else { break }
+                var distributed: CGFloat = 0
+                for idx in 0..<count where weights[idx] > 0 {
+                    let share = remaining * (weights[idx] / totalWeight)
+                    let grant = min(normalized[idx] - widths[idx], share)
+                    widths[idx] += grant
+                    distributed += grant
+                }
+                if distributed < 0.1 { break }
+                remaining -= distributed
+            }
+            widths = widths.map { floor($0) }
+            let remainder = floor(viewportWidth) - widths.reduce(0, +)
+            if remainder > 0, let widestIdx = widths.indices.max(by: { widths[$0] < widths[$1] }) {
+                widths[widestIdx] += remainder
+            }
+            return widths
+        }
+
+        return normalized.enumerated().map { idx, natural in
+            max(floors[idx], min(maxHorizontalScrollColumnWidth, natural))
+        }
+    }
+}
+
+/// Custom SwiftUI `Layout` that measures every table cell at its exact resolved finite column width,
+/// eliminating the SwiftUI `Grid` + `ScrollView(.horizontal)` + `.frame(minWidth:maxWidth:)` bug where
+/// ideal-size (`width: nil`) probes collapsed row heights to 1 line and caused multi-line cells to
+/// vertically overlap adjacent rows.
+struct OrbitMacTableGridLayout: Layout {
+    let columnCount: Int
+    let rowCount: Int
+    let hasHeader: Bool
+    let alignments: [FfiTableAlignment]
+    let viewportWidth: CGFloat
+
+    private let dividerHeight: CGFloat = 0.5
+
+    struct Cache {
+        var naturalWidths: [CGFloat] = []
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.naturalWidths.removeAll(keepingCapacity: true)
+    }
+
+    private var headerBackgroundCount: Int { hasHeader ? 1 : 0 }
+    private var dividerCount: Int { max(0, rowCount - 1) }
+    private var cellStartIndex: Int { headerBackgroundCount + dividerCount }
+
+    private func computeGeometry(
+        subviews: Subviews,
+        cache: inout Cache
+    ) -> (colWidths: [CGFloat], rowHeights: [CGFloat], totalSize: CGSize) {
+        guard columnCount > 0, rowCount > 0 else {
+            return ([], [], .zero)
+        }
+        if cache.naturalWidths.count != columnCount {
+            var natural = Array(repeating: OrbitMacTableColumnWidthSolver.minCellFloor, count: columnCount)
+            for row in 0..<rowCount {
+                for col in 0..<columnCount {
+                    let idx = cellStartIndex + row * columnCount + col
+                    guard idx < subviews.count else { continue }
+                    let measured = subviews[idx].sizeThatFits(ProposedViewSize(width: nil, height: nil))
+                    if measured.width.isFinite {
+                        natural[col] = max(natural[col], ceil(measured.width))
+                    }
+                }
+            }
+            cache.naturalWidths = natural
+        }
+
+        let colWidths = OrbitMacTableColumnWidthSolver.resolveColumnWidths(
+            naturalWidths: cache.naturalWidths,
+            viewportWidth: viewportWidth
+        )
+        var rowHeights = Array(repeating: CGFloat(0), count: rowCount)
+        for row in 0..<rowCount {
+            var maxHeight: CGFloat = 0
+            for col in 0..<columnCount {
+                let idx = cellStartIndex + row * columnCount + col
+                guard idx < subviews.count else { continue }
+                let fitted = subviews[idx].sizeThatFits(
+                    ProposedViewSize(width: colWidths[col], height: nil)
+                )
+                if fitted.height.isFinite {
+                    maxHeight = max(maxHeight, ceil(fitted.height))
+                }
+            }
+            rowHeights[row] = max(1, maxHeight)
+        }
+
+        let totalWidth = colWidths.reduce(0, +)
+        let totalHeight = rowHeights.reduce(0, +) + CGFloat(dividerCount) * dividerHeight
+        return (colWidths, rowHeights, CGSize(width: totalWidth, height: totalHeight))
+    }
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout Cache
+    ) -> CGSize {
+        computeGeometry(subviews: subviews, cache: &cache).totalSize
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout Cache
+    ) {
+        let geometry = computeGeometry(subviews: subviews, cache: &cache)
+        guard !geometry.colWidths.isEmpty, !geometry.rowHeights.isEmpty else { return }
+
+        var rowYs: [CGFloat] = []
+        rowYs.reserveCapacity(rowCount)
+        var cursorY = bounds.minY
+        for row in 0..<rowCount {
+            rowYs.append(cursorY)
+            cursorY += geometry.rowHeights[row]
+            if row < rowCount - 1 {
+                cursorY += dividerHeight
+            }
+        }
+
+        var colXs: [CGFloat] = []
+        colXs.reserveCapacity(columnCount)
+        var cursorX = bounds.minX
+        for col in 0..<columnCount {
+            colXs.append(cursorX)
+            cursorX += geometry.colWidths[col]
+        }
+
+        if hasHeader, !subviews.isEmpty {
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: rowYs[0]),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: geometry.totalSize.width, height: geometry.rowHeights[0])
+            )
+        }
+
+        for div in 0..<dividerCount {
+            let idx = headerBackgroundCount + div
+            guard idx < subviews.count else { continue }
+            let dividerY = rowYs[div] + geometry.rowHeights[div]
+            subviews[idx].place(
+                at: CGPoint(x: bounds.minX, y: dividerY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: geometry.totalSize.width, height: dividerHeight)
+            )
+        }
+
+        for row in 0..<rowCount {
+            for col in 0..<columnCount {
+                let idx = cellStartIndex + row * columnCount + col
+                guard idx < subviews.count else { continue }
+                let colWidth = geometry.colWidths[col]
+                let align = col < alignments.count ? alignments[col] : .none
+                let x: CGFloat
+                let anchor: UnitPoint
+                switch align {
+                case .center:
+                    x = colXs[col] + colWidth * 0.5
+                    anchor = .top
+                case .right:
+                    x = colXs[col] + colWidth
+                    anchor = .topTrailing
+                case .left, .none:
+                    x = colXs[col]
+                    anchor = .topLeading
+                }
+                subviews[idx].place(
+                    at: CGPoint(x: x, y: rowYs[row]),
+                    anchor: anchor,
+                    proposal: ProposedViewSize(width: colWidth, height: nil)
+                )
+            }
+        }
+    }
+}
 
 private struct OrbitMacStageTableView: View, Equatable {
     let alignments: [FfiTableAlignment]
@@ -2308,6 +3469,8 @@ private struct OrbitMacStageTableView: View, Equatable {
     let highlightQuery: String
     let subagentMatcher: OrbitSubagentNameMatcher?
     let subagentKeyTag: Int
+
+    @State private var containerWidth: CGFloat = 0
 
     static func == (lhs: OrbitMacStageTableView, rhs: OrbitMacStageTableView) -> Bool {
         lhs.fontSize == rhs.fontSize
@@ -2324,81 +3487,121 @@ private struct OrbitMacStageTableView: View, Equatable {
         max(headers.count, rows.map(\.cells.count).max() ?? 0)
     }
 
-    var body: some View {
-        if columnCount > 0 {
-            ScrollView(.horizontal, showsIndicators: true) {
-                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                    if !headers.isEmpty {
-                        GridRow {
-                            ForEach(0..<columnCount, id: \.self) { col in
-                                let cell = col < headers.count ? headers[col] : FfiTableCell(spans: [])
-                                cellView(cell: cell, column: col, isHeader: true)
-                            }
-                        }
-                        .background(Color(nsColor: .quaternarySystemFill).opacity(0.8))
+    private var hasHeader: Bool { !headers.isEmpty }
+    private var totalRowCount: Int { (hasHeader ? 1 : 0) + rows.count }
 
+    var body: some View {
+        let cols = columnCount
+        let totalRows = totalRowCount
+        if cols > 0 && totalRows > 0 {
+            let dividerCount = max(0, totalRows - 1)
+            ScrollView(.horizontal, showsIndicators: true) {
+                OrbitMacTableGridLayout(
+                    columnCount: cols,
+                    rowCount: totalRows,
+                    hasHeader: hasHeader,
+                    alignments: alignments,
+                    viewportWidth: containerWidth
+                ) {
+                    if hasHeader {
                         Rectangle()
-                            .fill(Color(nsColor: .separatorColor).opacity(0.75))
-                            .frame(height: 0.5)
-                            .gridCellUnsizedAxes(.horizontal)
+                            .fill(palette.code.opacity(palette.isDark ? 0.90 : 0.85))
                     }
 
-                    ForEach(rows.indices, id: \.self) { rowIdx in
-                        let row = rows[rowIdx]
-                        GridRow {
-                            ForEach(0..<columnCount, id: \.self) { col in
-                                let cell = col < row.cells.count ? row.cells[col] : FfiTableCell(spans: [])
-                                cellView(cell: cell, column: col, isHeader: false)
-                            }
-                        }
-                        .background(rowIdx % 2 == 1 ? Color(nsColor: .quaternarySystemFill).opacity(0.28) : Color.clear)
+                    ForEach(0..<dividerCount, id: \.self) { divIdx in
+                        Rectangle()
+                            .fill(hasHeader && divIdx == 0 ? palette.borderDefault : palette.hairline)
+                    }
 
-                        if rowIdx < rows.count - 1 {
-                            Rectangle()
-                                .fill(Color(nsColor: .separatorColor).opacity(0.45))
-                                .frame(height: 0.5)
-                                .gridCellUnsizedAxes(.horizontal)
+                    if hasHeader {
+                        ForEach(0..<cols, id: \.self) { col in
+                            let cell = col < headers.count ? headers[col] : FfiTableCell(spans: [])
+                            cellView(cell: cell, column: col, isHeader: true)
                         }
+                    }
+
+                    ForEach(0..<(rows.count * cols), id: \.self) { flatIdx in
+                        let rowIdx = flatIdx / cols
+                        let col = flatIdx % cols
+                        let row = rows[rowIdx]
+                        let cell = col < row.cells.count ? row.cells[col] : FfiTableCell(spans: [])
+                        cellView(cell: cell, column: col, isHeader: false)
                     }
                 }
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.5)
-                )
             }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear {
+                            updateContainerWidth(proxy.size.width)
+                        }
+                        .onChange(of: proxy.size.width) { _, next in
+                            updateContainerWidth(next)
+                        }
+                }
+            )
+            .background(palette.isDark ? palette.elevated.opacity(0.55) : palette.elevated)
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(palette.hairline, lineWidth: 0.5)
+            )
+        }
+    }
+
+    private func updateContainerWidth(_ rawWidth: CGFloat) {
+        guard rawWidth.isFinite, rawWidth > 1 else { return }
+        let quantized = floor(rawWidth)
+        if abs(quantized - containerWidth) > 0.5 {
+            containerWidth = quantized
         }
     }
 
     private func cellView(cell: FfiTableCell, column: Int, isHeader: Bool) -> some View {
         let alignment = column < alignments.count ? alignments[column] : .none
-        let frameAlignment: Alignment = switch alignment {
-        case .center: .center
-        case .right: .trailing
-        case .left, .none: .leading
-        }
         let textAlignment: TextAlignment = switch alignment {
         case .center: .center
         case .right: .trailing
         case .left, .none: .leading
         }
-        return OrbitMacRichInlineTextView(
-            spans: cell.spans,
-            baseSize: fontSize,
-            baseWeight: isHeader ? .semibold : .regular,
-            codeSize: codeSize,
-            lineSpacing: 2.5,
-            foregroundColor: Color(nsColor: .labelColor),
-            palette: palette,
-            highlightQuery: highlightQuery,
-            subagentMatcher: subagentMatcher,
-            subagentKeyTag: subagentKeyTag
-        )
-        .multilineTextAlignment(textAlignment)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .frame(minWidth: 72, maxWidth: 320, alignment: frameAlignment)
+        let topAlignment: Alignment = switch alignment {
+        case .center: .top
+        case .right: .topTrailing
+        case .left, .none: .topLeading
+        }
+        let cellSize: CGFloat = isHeader ? max(12, fontSize - 1) : fontSize
+        let ink = isHeader
+            ? palette.fgSecondary
+            : palette.fgPrimary.opacity(palette.isDark ? 0.90 : 0.92)
+        let hasVisibleText = cell.spans.contains { !$0.text.isEmpty }
+        // Wrap inside a single ZStack so empty cells ALWAYS yield exactly one Layout subview,
+        // preserving row-major index alignment in `OrbitMacTableGridLayout`.
+        return ZStack(alignment: topAlignment) {
+            if hasVisibleText {
+                OrbitMacRichInlineTextView(
+                    spans: cell.spans,
+                    baseSize: cellSize,
+                    baseWeight: isHeader ? .medium : .regular,
+                    codeSize: codeSize,
+                    lineSpacing: 4.0,
+                    foregroundColor: ink,
+                    palette: palette,
+                    highlightQuery: highlightQuery,
+                    subagentMatcher: subagentMatcher,
+                    subagentKeyTag: subagentKeyTag,
+                    textAlignment: textAlignment
+                )
+                .multilineTextAlignment(textAlignment)
+            } else {
+                Text(" ")
+                    .font(.system(size: cellSize, weight: isHeader ? .medium : .regular))
+                    .hidden()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
     }
 }
 

@@ -138,8 +138,8 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
         primaryFontSize: 15,
         secondaryFontSize: 13,
         metaFontSize: 11,
-        readingFontSize: 14,
-        codeFontSize: 12.5,
+        readingFontSize: 15,
+        codeFontSize: 13,
         uiScale: 1.0
     )
 

@@ -457,7 +457,7 @@ public final class OrbitComposerDomainStore {
             persistTask?.cancel()
             persistTask = nil
             if text != bounded {
-                applyLoadedFields(from: nextRecord)
+                applyLoadedFields(from: nextRecord, preserveGlobalDeliveryMode: true)
             }
         }
 
@@ -499,16 +499,16 @@ public final class OrbitComposerDomainStore {
 
         activeDraftKey = normalized
         if normalized.isEmpty {
-            applyEmptyLoadedFields(deliveryMode: .queue)
+            applyEmptyLoadedFields(deliveryMode: deliveryMode)
         } else if let cached = draftsByKey[normalized], !cached.isExpired(nowMs: clockMs()) {
-            applyLoadedFields(from: cached)
+            applyLoadedFields(from: cached, preserveGlobalDeliveryMode: true)
             // Still enqueue outgoing persistence so disk stays durable.
             if let core, let outgoingSnapshot {
                 enqueuePersistence(outgoingSnapshot, forKey: outgoingKey, core: core, executor: executor)
             }
             return
         } else {
-            applyEmptyLoadedFields(deliveryMode: .queue)
+            applyEmptyLoadedFields(deliveryMode: deliveryMode)
         }
 
         // 2. Enqueue outgoing persistence in strict per-key FIFO order.
@@ -549,7 +549,7 @@ public final class OrbitComposerDomainStore {
             return
         }
         saveInMemory(decoded, forKey: normalized)
-        applyLoadedFields(from: decoded)
+        applyLoadedFields(from: decoded, preserveGlobalDeliveryMode: true)
     }
 
     /// Schedules debounced SQLite persistence for the active draft off the main thread.
@@ -677,11 +677,16 @@ public final class OrbitComposerDomainStore {
         )
     }
 
-    private func applyLoadedFields(from record: OrbitComposerDraftRecord) {
+    private func applyLoadedFields(
+        from record: OrbitComposerDraftRecord,
+        preserveGlobalDeliveryMode: Bool = false
+    ) {
         isApplyingLoadedState = true
         defer { isApplyingLoadedState = false }
         if text != record.text { text = record.text }
-        if deliveryMode != record.deliveryMode { deliveryMode = record.deliveryMode }
+        if !preserveGlobalDeliveryMode && deliveryMode != record.deliveryMode {
+            deliveryMode = record.deliveryMode
+        }
         if slashDirectiveRaw != record.slashDirectiveRaw { slashDirectiveRaw = record.slashDirectiveRaw }
         if inlineMentionsJson != record.inlineMentionsJson { inlineMentionsJson = record.inlineMentionsJson }
         if pastedAttachmentsJson != record.pastedAttachmentsJson { pastedAttachmentsJson = record.pastedAttachmentsJson }

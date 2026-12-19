@@ -1588,14 +1588,14 @@ struct OrbitMacDiagramBlockView: View {
             }
         }
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(palette.code)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .onDisappear {
             copyResetTask?.cancel()
             copyResetTask = nil
@@ -1744,10 +1744,10 @@ struct OrbitMacDiagramBlockView: View {
 
             ScrollView(.horizontal, showsIndicators: true) {
                 Text(buildFormattedSourceAttributedString())
-                    .lineSpacing(3.5)
+                    .lineSpacing(5.0)
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
                     .textSelection(.enabled)
             }
         }
@@ -1927,6 +1927,26 @@ struct OrbitMacDiagramBlockView: View {
 
     private func openLightbox(svg: String, previewImage: NSImage?, naturalSize: CGSize) {
         let targetStore = store ?? (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore
+        if let previewImage,
+           let onPresent = targetStore?.onPresentMediaPreview,
+           let tiffData = previewImage.tiffRepresentation,
+           let bitmap = NSBitmapImageRep(data: tiffData),
+           let pngData = bitmap.representation(using: .png, properties: [:]) {
+            let safeTitle = headerTitle.hasSuffix(".png") ? headerTitle : "\(headerTitle).png"
+            onPresent(
+                OrbitMacMediaPreviewItem(
+                    sourcePathOrUrl: "",
+                    resolvedURL: URL(fileURLWithPath: "/\(safeTitle)"),
+                    displayTitle: safeTitle,
+                    modality: .image,
+                    mimeType: "image/png",
+                    hostId: targetStore?.fleet.selectedHostId,
+                    cwd: targetStore?.activeCwd,
+                    inMemoryImageData: pngData
+                )
+            )
+            return
+        }
         OrbitMacDiagramLightboxWindow.present(
             title: headerTitle,
             language: diagramLanguage.rawValue,

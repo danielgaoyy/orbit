@@ -381,15 +381,31 @@ struct OrbitMacSettingsGeneralView: View {
             )
             .orbitSettingsHighlight(active: highlightedSettingId == "settings.sendWithEnter", accent: nil)
 
-            Picker(
-                OrbitL10n.tr("While Agent Is Running"),
-                selection: Binding(
-                    get: { store.composer.deliveryMode },
-                    set: { next in store.setComposerDeliveryMode(next) }
+            VStack(alignment: .leading, spacing: 4) {
+                Picker(
+                    OrbitL10n.tr("While Agent Is Running"),
+                    selection: Binding(
+                        get: { store.composer.deliveryMode },
+                        set: { next in store.setComposerDeliveryMode(next) }
+                    )
+                ) {
+                    Text(OrbitL10n.tr("Queue Follow-Up")).tag(OrbitComposerDeliveryMode.queue)
+                    Text(OrbitL10n.tr("Steer Active Turn")).tag(OrbitComposerDeliveryMode.steer)
+                }
+                let altShortcut = OrbitMacComposerLogic.alternateSendShortcutLabel(sendOnEnter: preferences.sendOnEnter)
+                Text(
+                    store.composer.deliveryMode == .steer
+                        ? OrbitL10n.fmt(
+                            "Immediately redirects the running turn (%@ queues instead; synced across devices).",
+                            altShortcut
+                        )
+                        : OrbitL10n.fmt(
+                            "Waits for the current turn to finish before sending (%@ steers immediately; synced across devices).",
+                            altShortcut
+                        )
                 )
-            ) {
-                Text(OrbitL10n.tr("Queue Follow-Up")).tag(OrbitComposerDeliveryMode.queue)
-                Text(OrbitL10n.tr("Steer Active Turn")).tag(OrbitComposerDeliveryMode.steer)
+                .font(.caption)
+                .foregroundStyle(palette.fgMuted)
             }
             .orbitSettingsHighlight(active: highlightedSettingId == "settings.activeTurnSendBehavior", accent: nil)
 
@@ -399,8 +415,7 @@ struct OrbitMacSettingsGeneralView: View {
                     get: { OrbitMacAppStore.wireSessionModeKey(store.draftMode) },
                     set: { wireKey in
                         if let parsed = OrbitMacAppStore.parseSessionMode(wireKey) {
-                            store.draftMode = parsed
-                            store.enqueueUiPreferencesJsonPatch(["default_permission_mode": wireKey])
+                            store.persistDefaultSessionMode(parsed)
                         }
                     }
                 )
@@ -1344,16 +1359,21 @@ struct OrbitMacSettingsAppearanceView: View {
                 .pickerStyle(.segmented)
                 .orbitSettingsHighlight(active: highlightedSettingId == "settings.diffLayout", accent: nil)
 
-                Picker(
-                    OrbitL10n.tr("Step Display Mode"),
-                    selection: Binding(
-                        get: { preferences.stepDisplayMode },
-                        set: { mode in store.persistStepDisplayMode(mode) }
-                    )
-                ) {
-                    Text(OrbitL10n.tr("Always Collapsed")).tag(OrbitMacWindowPreferences.StepDisplayMode.alwaysCollapsed)
-                    Text(OrbitL10n.tr("Expand Active")).tag(OrbitMacWindowPreferences.StepDisplayMode.expandActive)
-                    Text(OrbitL10n.tr("Always Expanded")).tag(OrbitMacWindowPreferences.StepDisplayMode.alwaysExpanded)
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker(
+                        OrbitL10n.tr("Step Display Mode"),
+                        selection: Binding(
+                            get: { preferences.stepDisplayMode },
+                            set: { mode in store.persistStepDisplayMode(mode) }
+                        )
+                    ) {
+                        Text(OrbitL10n.tr("Always Collapsed")).tag(OrbitMacWindowPreferences.StepDisplayMode.alwaysCollapsed)
+                        Text(OrbitL10n.tr("Active Only (Default)")).tag(OrbitMacWindowPreferences.StepDisplayMode.expandActive)
+                        Text(OrbitL10n.tr("Always Expanded")).tag(OrbitMacWindowPreferences.StepDisplayMode.alwaysExpanded)
+                    }
+                    Text(stepDisplayModeDescription(preferences.stepDisplayMode))
+                        .font(.caption)
+                        .foregroundStyle(palette.fgMuted)
                 }
                 .orbitSettingsHighlight(active: highlightedSettingId == "settings.stepDisplay", accent: nil)
             }
@@ -1364,6 +1384,17 @@ struct OrbitMacSettingsAppearanceView: View {
             guard !Task.isCancelled else { return }
             installedFontFamilies = loaded.all
             installedMonospaceFamilies = loaded.monospace
+        }
+    }
+
+    private func stepDisplayModeDescription(_ mode: OrbitMacWindowPreferences.StepDisplayMode) -> String {
+        switch mode {
+        case .alwaysCollapsed:
+            return OrbitL10n.tr("Keeps all step groups collapsed unless an unrecovered error occurs (synced across devices).")
+        case .expandActive:
+            return OrbitL10n.tr("Automatically expands the active step group while working and collapses once settled or replying (synced across devices).")
+        case .alwaysExpanded:
+            return OrbitL10n.tr("Keeps outer step groups expanded for all turns; earlier steps (>12) and step details remain collapsed by default (synced across devices).")
         }
     }
 
@@ -1697,6 +1728,29 @@ struct OrbitMacSettingsShortcutsView: View {
                 }
             }
 
+            let contextualRows = filteredContextualComposerShortcuts()
+            if !contextualRows.isEmpty {
+                Section(OrbitL10n.tr("Composer Send Shortcuts")) {
+                    ForEach(contextualRows, id: \.id) { row in
+                        HStack(spacing: 10) {
+                            Text(row.label)
+                                .fontWeight(.medium)
+                            Spacer()
+                            Text(row.keys)
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(palette.fgSecondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+                                )
+                        }
+                    }
+                }
+            }
+
             ForEach(OrbitShortcutScope.allCases, id: \.self) { scope in
                 let actions = filteredActions(for: scope)
                 if !actions.isEmpty {
@@ -1716,6 +1770,50 @@ struct OrbitMacSettingsShortcutsView: View {
         }
         .onDisappear {
             stopRecording()
+        }
+    }
+
+    private struct ContextualShortcutRow: Identifiable {
+        let id: String
+        let label: String
+        let keys: String
+    }
+
+    private func filteredContextualComposerShortcuts() -> [ContextualShortcutRow] {
+        let isSteer = store.composer.deliveryMode == .steer
+        let primaryKeys = preferences.sendOnEnter ? "↵" : "⌘↵"
+        let newlineKeys = preferences.sendOnEnter ? "⇧↵" : "↵"
+        let altKeys = OrbitMacComposerLogic.alternateSendShortcutLabel(sendOnEnter: preferences.sendOnEnter)
+        let rows: [ContextualShortcutRow] = [
+            ContextualShortcutRow(
+                id: "primary-send",
+                label: isSteer
+                    ? OrbitL10n.tr("Send or Steer Running Agent")
+                    : OrbitL10n.tr("Send or Queue Prompt"),
+                keys: primaryKeys
+            ),
+            ContextualShortcutRow(
+                id: "newline",
+                label: OrbitL10n.tr("Insert New Line"),
+                keys: newlineKeys
+            ),
+            ContextualShortcutRow(
+                id: "alt-send",
+                label: isSteer
+                    ? OrbitL10n.tr("Queue Follow-Up While Running")
+                    : OrbitL10n.tr("Steer Running Agent"),
+                keys: altKeys
+            ),
+            ContextualShortcutRow(
+                id: "stop-generation",
+                label: OrbitL10n.tr("Stop Generation"),
+                keys: "Esc Esc"
+            ),
+        ]
+        let q = shortcutFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return rows }
+        return rows.filter {
+            $0.label.lowercased().contains(q) || $0.keys.lowercased().contains(q)
         }
     }
 

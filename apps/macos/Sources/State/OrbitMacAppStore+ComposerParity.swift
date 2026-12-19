@@ -1030,10 +1030,58 @@ extension OrbitMacAppStore {
     public func addRichAttachment(_ attachment: OrbitMacRichAttachment) {
         let draftKey = composer.activeDraftKey
         guard !draftKey.isEmpty else { return }
+        addRichAttachment(attachment, forDraftKey: draftKey)
+    }
+
+    func addRichAttachment(_ attachment: OrbitMacRichAttachment, forDraftKey draftKey: String) {
+        guard !draftKey.isEmpty else { return }
         appendRichAttachment(attachment, forDraftKey: draftKey)
         if !attachment.isUploading, attachment.referencePath != nil {
             syncLegacyAttachmentMirror(attachment, forDraftKey: draftKey)
         }
+    }
+
+    /// Maps queued prompt attachment badges (`image`, `file`, `pdf`, `audio`, `video`) back into
+    /// Composer `OrbitMacRichAttachment` items when the user clicks Edit on a queued prompt.
+    static func restoredRichAttachments(
+        from badges: [FfiPromptBadge],
+        existingPaths: Set<String> = []
+    ) -> [OrbitMacRichAttachment] {
+        var seen = existingPaths
+        var restored: [OrbitMacRichAttachment] = []
+        for badge in badges {
+            let trimmedPath = (badge.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPath.isEmpty, seen.insert(trimmedPath).inserted else { continue }
+            let trimmedLabel = badge.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = trimmedLabel.isEmpty ? OrbitPathLogic.basename(trimmedPath) : trimmedLabel
+            switch badge.kind {
+            case "image":
+                restored.append(
+                    OrbitMacRichAttachment(
+                        kind: .image(thumbnailData: nil),
+                        displayName: displayName,
+                        referencePath: trimmedPath,
+                        wasStagedToHost: true,
+                        isUploading: false
+                    )
+                )
+            case "file", "pdf", "audio", "video":
+                let isStaged = trimmedPath.contains("/.orbit/attachments/")
+                    || trimmedPath.contains("/orbit-attachments/")
+                restored.append(
+                    OrbitMacRichAttachment(
+                        kind: .file,
+                        displayName: displayName,
+                        referencePath: trimmedPath,
+                        wasStagedToHost: isStaged,
+                        isUploading: false
+                    )
+                )
+            default:
+                continue
+            }
+        }
+        return restored
     }
 
     public func removeRichAttachment(id: String) {
@@ -1243,6 +1291,18 @@ extension OrbitMacAppStore {
                         self.composer.text = existingText.isEmpty
                             ? restoredText
                             : "\(restoredText)\n\n\(self.composer.text)"
+                    }
+                    let existingPaths = Set(
+                        self.activeRichAttachments.compactMap {
+                            $0.referencePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    )
+                    let restoredAttachments = Self.restoredRichAttachments(
+                        from: item.badges,
+                        existingPaths: existingPaths
+                    )
+                    for attachment in restoredAttachments {
+                        self.addRichAttachment(attachment, forDraftKey: expectedDraftKey)
                     }
                     if self.activeComposerSlashDirective == nil,
                        let slashBadge = item.badges.first(where: { $0.kind == "slash" }),
@@ -2110,32 +2170,17 @@ extension OrbitMacAppStore {
                     effectiveDirective: effectiveDirective
                 )
             } else if let scope = activeScope {
-                let behavior: FfiActiveTurnBehavior = {
-                    if composer.isAwaitingDecision {
-                        return .queue
-                    }
-                    if let steerOverride {
-                        return steerOverride ? .steer : .queue
-                    }
-                    return composer.effectiveDeliveryMode.ffiBehavior
-                }()
-
                 do {
-                    try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                        try core.sendPromptWithBehavior(
-                            req: FfiSendPromptWithBehaviorRequest(
-                                hostId: scope.hostId,
-                                agentId: scope.agentId,
-                                prompt: wirePrompt,
-                                displayPrompt: displayPrompt.isEmpty ? nil : displayPrompt,
-                                badges: finalBadges,
-                                behavior: behavior,
-                                messageId: UUID().uuidString
-                            )
-                        )
-                    }
+                    let dispatchMode = try await dispatchPromptRespectingActiveTurnBehavior(
+                        to: scope,
+                        prompt: wirePrompt,
+                        displayPrompt: displayPrompt.isEmpty ? nil : displayPrompt,
+                        badges: finalBadges,
+                        steerOverride: steerOverride,
+                        core: core
+                    )
                     clearSubmittedDraft(draftKey: draftKey, core: core)
-                    if activeScope == scope {
+                    if activeScope == scope && dispatchMode != .enqueueServer {
                         stageScrollToBottomNonce &+= 1
                     }
                 } catch {
@@ -2143,6 +2188,99 @@ extension OrbitMacAppStore {
                     showToast(error.localizedDescription, style: .error)
                 }
             }
+        }
+    }
+
+    // MARK: - Unified Active-Turn Prompt Dispatch (`sendIdle | steer | enqueueServer | sendQueueFallback`)
+
+    func resolvePromptDispatchMode(
+        for scope: OrbitSessionScopeKey,
+        steerOverride: Bool? = nil
+    ) -> OrbitMacComposerLogic.OrbitPromptDispatchMode {
+        let detail = fleet.hostDetailsById[scope.hostId]
+        let agent = detail?.agents.first(where: { $0.agentId == scope.agentId })
+            ?? stagePool.existingStoreUntracked(for: scope)?.agentCard
+        let host = detail?.host ?? fleet.hosts.first(where: { $0.hostId == scope.hostId })
+
+        let isActiveScope = activeScope == scope
+        let isAwaitingPermission = (agent?.isAwaitingPermission == true)
+            || (agent?.activityState == .awaitingPermission)
+            || (isActiveScope && composer.isAwaitingDecision)
+        let isForegroundRunning = agent?.isForegroundRunning
+            ?? (isActiveScope && activeAgentBusy)
+        let isPersonalRouter = (agent?.isPersonalRouter == true)
+            || (isActiveScope && isActiveSessionPersonalRouter)
+        let supportsServerQueue = host?.supportsServerQueue ?? false
+        let wantsSteer = steerOverride ?? (composer.deliveryMode == .steer)
+
+        return OrbitMacComposerLogic.resolvePromptDispatchMode(
+            isForegroundRunning: isForegroundRunning,
+            isAwaitingPermission: isAwaitingPermission,
+            isPersonalRouter: isPersonalRouter,
+            supportsServerQueue: supportsServerQueue,
+            wantsSteer: wantsSteer
+        )
+    }
+
+    @discardableResult
+    func dispatchPromptRespectingActiveTurnBehavior(
+        to scope: OrbitSessionScopeKey,
+        prompt: String,
+        displayPrompt: String?,
+        badges: [FfiPromptBadge] = [],
+        steerOverride: Bool? = nil,
+        core: OrbitMobileCore
+    ) async throws -> OrbitMacComposerLogic.OrbitPromptDispatchMode {
+        let mode = resolvePromptDispatchMode(for: scope, steerOverride: steerOverride)
+        switch mode {
+        case .enqueueServer:
+            _ = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                core.enqueuePrompt(
+                    hostId: scope.hostId,
+                    agentId: scope.agentId,
+                    prompt: prompt,
+                    displayPrompt: displayPrompt,
+                    badges: badges,
+                    queueId: nil
+                )
+            }
+            if session != nil {
+                await fleet.refreshHostDetail(hostId: scope.hostId, core: core)
+                syncDerivedActiveState()
+            }
+            return .enqueueServer
+
+        case .steer:
+            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.sendPromptWithBehavior(
+                    req: FfiSendPromptWithBehaviorRequest(
+                        hostId: scope.hostId,
+                        agentId: scope.agentId,
+                        prompt: prompt,
+                        displayPrompt: displayPrompt,
+                        badges: badges,
+                        behavior: .steer,
+                        messageId: UUID().uuidString
+                    )
+                )
+            }
+            return .steer
+
+        case .sendIdle, .sendQueueFallback:
+            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.sendPromptWithBehavior(
+                    req: FfiSendPromptWithBehaviorRequest(
+                        hostId: scope.hostId,
+                        agentId: scope.agentId,
+                        prompt: prompt,
+                        displayPrompt: displayPrompt,
+                        badges: badges,
+                        behavior: .queue,
+                        messageId: UUID().uuidString
+                    )
+                )
+            }
+            return mode
         }
     }
 

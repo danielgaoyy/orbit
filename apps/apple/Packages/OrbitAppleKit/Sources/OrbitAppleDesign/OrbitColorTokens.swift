@@ -141,6 +141,52 @@ public struct OrbitPalette: Equatable, Sendable {
     public let removed: Color
     public let accentSky: Color
     public let accentViolet: Color
+    /// Linear-inspired calm indigo-periwinkle hyperlink ink (`#5562C8` light / `#8491EA` dark):
+    /// clearly identifiable without macOS's electric neon `.linkColor` glare or overly dim slate.
+    public let link: Color
+
+    /// Canonical hex tokens shared by SwiftUI and AppKit rich-text renderers.
+    public static let lightLinkHex = "#5562C8"
+    public static let darkLinkHex = "#8491EA"
+    public static let lightLinkHoverHex = "#3F4BB5"
+    public static let darkLinkHoverHex = "#A3AEFF"
+
+    /// Subtle translucent underline matching Linear's understated link decoration.
+    public var linkUnderline: Color {
+        link.opacity(isDark ? 0.34 : 0.30)
+    }
+
+    /// Hover-brightened Linear indigo link ink.
+    public var linkHover: Color {
+        Color(hex: isDark ? Self.darkLinkHoverHex : Self.lightLinkHoverHex)
+    }
+
+    /// Hover-deepened link underline ink.
+    public var linkUnderlineHover: Color {
+        linkHover.opacity(isDark ? 0.80 : 0.76)
+    }
+
+    /// Restrained Linear-style indigo focus ring for keyboard navigation & active composer focus.
+    public var focusRing: Color {
+        link.opacity(isDark ? 0.52 : 0.44)
+    }
+
+    /// Soft Surface Ladder step for user prompt bubbles over `canvas`.
+    public var surfaceBubble: Color {
+        isDark ? Color(hex: "#22242E") : Color(hex: "#F1F3F7")
+    }
+
+    public static func linkColor(isDark: Bool) -> Color {
+        isDark ? raycastObsidian.link : light.link
+    }
+
+    public static func linkUnderlineColor(isDark: Bool) -> Color {
+        isDark ? raycastObsidian.linkUnderline : light.linkUnderline
+    }
+
+    public static func linkHoverColor(isDark: Bool) -> Color {
+        isDark ? raycastObsidian.linkHover : light.linkHover
+    }
 
     /// Alias matching Desktop `--surface-recessed`
     public var recessed: Color { drawer }
@@ -172,7 +218,8 @@ public struct OrbitPalette: Equatable, Sendable {
         danger: Color(hex: "#C8283B"),
         removed: Color(hex: "#C8283B"),
         accentSky: Color(hex: "#2563EB"),
-        accentViolet: Color(hex: "#6D28D9")
+        accentViolet: Color(hex: "#6D28D9"),
+        link: Color(hex: lightLinkHex)
     )
 
     /// Dark — Obsidian Graphite (OKLCH hue ~258°)
@@ -202,30 +249,32 @@ public struct OrbitPalette: Equatable, Sendable {
         danger: Color(hex: "#F87171"),
         removed: Color(hex: "#F87171"),
         accentSky: Color(hex: "#6FA8FF"),
-        accentViolet: Color(hex: "#A78BFA")
+        accentViolet: Color(hex: "#A78BFA"),
+        link: Color(hex: darkLinkHex)
     )
 
-    /// Deep Obsidian — Raycast Agents-inspired macOS desktop surface ramp (`#0B0C10` / `#121318` / `#17181E`)
-    /// with crisp `0.5pt` retina specular hairlines for native AppKit vibrancy & Liquid Glass integration.
+    /// Deep Obsidian — Linear / macOS-harmonized dark desktop surface ramp
+    /// (`#131419` recessed code -> `#14151B` drawer -> `#18191F` stage canvas -> `#1F212A` elevated -> `#262833` overlay)
+    /// calibrated to sit seamlessly beside macOS Tahoe dark Liquid Glass sidebars without a harsh luminance cliff.
     public static let raycastObsidian = OrbitPalette(
         isDark: true,
-        canvas: Color(hex: "#0E1015"),
-        groupedCanvas: Color(hex: "#0B0C10"),
-        drawer: Color(hex: "#121318"),
-        elevated: Color(hex: "#17181E"),
-        overlay: Color(hex: "#1E2028"),
-        code: Color(hex: "#0B0C10"),
+        canvas: Color(hex: "#18191F"),
+        groupedCanvas: Color(hex: "#121318"),
+        drawer: Color(hex: "#14151B"),
+        elevated: Color(hex: "#1F212A"),
+        overlay: Color(hex: "#262833"),
+        code: Color(hex: "#131419"),
         fgPrimary: Color(hex: "#F3F4F8"),
-        fgSecondary: Color(hex: "#B2B6C7"),
-        fgMuted: Color(hex: "#83889C"),
-        fgFaint: Color(hex: "#5F6477"),
-        hairline: Color.white.opacity(0.07),
-        borderDefault: Color.white.opacity(0.11),
+        fgSecondary: Color(hex: "#B5B9C9"),
+        fgMuted: Color(hex: "#868B9E"),
+        fgFaint: Color(hex: "#606578"),
+        hairline: Color.white.opacity(0.075),
+        borderDefault: Color.white.opacity(0.115),
         borderStrong: Color.white.opacity(0.20),
         subtleFill: Color.white.opacity(0.06),
         activeRowFill: Color.white.opacity(0.09),
         primary: Color(hex: "#F3F4F8"),
-        onPrimary: Color(hex: "#0B0C10"),
+        onPrimary: Color(hex: "#121318"),
         direct: Color(hex: "#3ED598"),
         added: Color(hex: "#3ED598"),
         relay: Color(hex: "#A78BFA"),
@@ -233,7 +282,8 @@ public struct OrbitPalette: Equatable, Sendable {
         danger: Color(hex: "#F87171"),
         removed: Color(hex: "#F87171"),
         accentSky: Color(hex: "#6FA8FF"),
-        accentViolet: Color(hex: "#A78BFA")
+        accentViolet: Color(hex: "#A78BFA"),
+        link: Color(hex: darkLinkHex)
     )
 
     public static let oledPure = OrbitPalette(
@@ -262,7 +312,8 @@ public struct OrbitPalette: Equatable, Sendable {
         danger: Color(hex: "#F87171"),
         removed: Color(hex: "#F87171"),
         accentSky: Color(hex: "#6FA8FF"),
-        accentViolet: Color(hex: "#A78BFA")
+        accentViolet: Color(hex: "#A78BFA"),
+        link: Color(hex: darkLinkHex)
     )
 
     public func providerBrandAccent(_ brand: OrbitProviderBrand) -> Color {

@@ -659,6 +659,7 @@ function buildIosSwift(roster) {
   lines.push('    public var status: OrbitSubagentAvatarStatus? = nil');
   lines.push('    public var showStatusBadge: Bool = false');
   lines.push('    public var statusDotColor: Color? = nil');
+  lines.push('    public var reduceMotionOverride: Bool? = nil');
   lines.push('');
   lines.push('    public init(');
   lines.push('        seed: String,');
@@ -666,7 +667,8 @@ function buildIosSwift(roster) {
   lines.push('        assetOverride: OrbitSubagentAvatarAsset? = nil,');
   lines.push('        status: OrbitSubagentAvatarStatus? = nil,');
   lines.push('        showStatusBadge: Bool = false,');
-  lines.push('        statusDotColor: Color? = nil');
+  lines.push('        statusDotColor: Color? = nil,');
+  lines.push('        reduceMotionOverride: Bool? = nil');
   lines.push('    ) {');
   lines.push('        self.seed = seed');
   lines.push('        self.size = size');
@@ -674,6 +676,7 @@ function buildIosSwift(roster) {
   lines.push('        self.status = status');
   lines.push('        self.showStatusBadge = showStatusBadge');
   lines.push('        self.statusDotColor = statusDotColor');
+  lines.push('        self.reduceMotionOverride = reduceMotionOverride');
   lines.push('    }');
   lines.push('');
   lines.push('    public var body: some View {');
@@ -683,7 +686,8 @@ function buildIosSwift(roster) {
   lines.push('            assetOverride: assetOverride,');
   lines.push('            status: status,');
   lines.push('            showStatusBadge: showStatusBadge,');
-  lines.push('            statusDotColor: statusDotColor');
+  lines.push('            statusDotColor: statusDotColor,');
+  lines.push('            reduceMotionOverride: reduceMotionOverride');
   lines.push('        )');
   lines.push('    }');
   lines.push('}');

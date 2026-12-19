@@ -3350,7 +3350,7 @@ public final class OrbitTerminalHostNSView: NSView, NSTextViewDelegate {
                     col: currentCol,
                     nowMs: nowMs,
                     readLine: { absIdx in
-                        vt100.readLine(at: absIdx - lineOffset, in: backing)
+                        self.vt100.readLine(at: absIdx - lineOffset, in: backing)
                     }
                 ) {
                     oscBlocksUpdated = shiftedOscBlocks(from: nextBlocks)

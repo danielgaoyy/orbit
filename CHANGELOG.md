@@ -10,6 +10,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.4] - 2026-12-20
+
+### Added
+- **3-Pass Native Apple Stack Architecture, 120Hz Scroll Physics & Zero-Monolith Modularization (`OrbitAppleKit`, `apps/macos`, `apps/ios`, `orbit-ffi-uniffi`)**: comprehensive three-pass deep overhaul across Orbit's Apple native stack ([#352](https://github.com/danielgaoyy/orbit/pull/352)):
+  - **macOS 120Hz Scroll Physics & Zero-CPU CoreAnimation**: replaced all SwiftUI `.repeatForever` loops with GPU-composited `CABasicAnimation` `CALayer` views (`OrbitMacScrollPhysics.swift`), dropping resting `OrbitApp` CPU from `50.5%` to `0.0%`; calibrated AppKit `NSScrollView` discrete scroll step (`10pt → 40pt`) to match WebKit/Tauri, eliminated horizontal axis-lock traps across nested horizontal scroll views, gated live-scroll hover/tooltip monitors, and throttled mid-scroll outline/windowing updates.
+  - **Desktop Settings FFI Getters & Shared Apple Primitives**: exported `list_profiles_json` and `get_orchestration_config_json` from `OrbitDesktopCore` (with synchronized Swift/Kotlin bindings) unlocking full **Providers → Runtime** and **Agent Profiles** editing; extracted shared `OrbitTableGridLayout`, unified `OrbitSvgPathCompiler`, `.localStore` fast-lane `OrbitCoreExecutor`, and memory-pressure cache purge hooks into `OrbitAppleKit`; introduced 120Hz virtualized `OrbitVirtualizedDiffTableView` / `OrbitCodeTableView` with cached `CTLine` rendering on iOS.
+  - **Zero-Monolith Apple Codebase**: decomposed all non-generated Swift monoliths `>= 1,150L` across `OrbitAppleKit` (63 files), `apps/macos` (293 files), and `apps/ios` (172 files) into focused domain modules while preserving public API and guardrail compatibility.
+- **Native macOS Stage Tables, Composer Queue, Lightbox, Avatars & Multi-Device Sync (`apps/macos`, `OrbitAppleKit`)**: replaced collapsing SwiftUI `Grid` markdown tables with finite column-width `OrbitTableGridLayout`, upgraded queued prompt live-swap drag reorder & multi-format clipboard image staging, unified `OrbitMacComposerScrollView` across Main/Mini/`/btw` composers, aligned native Lucide icons & subagent animal avatar motion rigs, and closed UI preference / Cloud Sync / Personal Agent briefing multi-device sync gaps ([#351](https://github.com/danielgaoyy/orbit/pull/351)).
+
+### Fixed
+- **macOS Stage Scroll Pinning, Upward-Scroll History Prepend Stability & Composer Bottom Veil (`apps/macos`, `OrbitAppleKit`)**: eliminated upward-scroll history pagination jumps by preserving live trackpad inertia across `willStartLiveScrollNotification`, replacing index-based `visibleTurnRange` with key-stable `OrbitVisibleTurnWindow` (`OrbitStageStore.turnIndex(forKey:)`), and stabilizing anchor turns across multi-pass SwiftUI layout refinements (`OrbitPrependAnchorState`); fixed the "Sticky 24pt Trap", step auto-collapse unpinning, and macOS 15 Settings sheet dismissal unmount; eliminated phantom top dock spacing, the transparent text-snap gap above the Composer/Plan Shelf, and right-edge vertical scrollbar overlap in `OrbitMacStageBottomFadeMaskOverlay` ([#350](https://github.com/danielgaoyy/orbit/pull/350), [#352](https://github.com/danielgaoyy/orbit/pull/352)).
+- **Apple Security Hardening, Multi-Host Workbench Isolation & iOS Contrast/Stability (`OrbitAppleKit`, `apps/macos`, `apps/ios`)**: hardened `OrbitShellRiskAnalyzer` against piped/compound/escape/subcommand bypasses in `Approve All Safe`, fixed `OrbitKeychain` master-key overwrite race & `0o600`/`0o700` fallback permissions, eliminated $O(2^N)$ plugin markdown ReDoS, enforced strict safe external URL routing & SVG CSP, and tagged secret clipboard copies as Concealed/Transient; enforced strict `(hostId, cwd)` scoping across all 12 macOS Inspector workbenches, fixed `runInlineAiEdit` deadlock, `pruneRemovedHosts` full eviction, `opt_* → ag_*` optimistic agent reconciliation, CJK IME draft preservation, VT100 `CSI 2 J`/cursor/paste/scrollback bugs, and macOS Settings multi-host isolation; fixed iOS `pendingPlanApproval` drops, cross-host `StickyDecisionDock` batch approvals, Live Activity lock-screen preservation, off-main FFI execution, and Dark Mode invisible button contrast defects ([#352](https://github.com/danielgaoyy/orbit/pull/352)).
+
+---
+
 ## [0.16.3] - 2026-12-19
 
 ### Changed

@@ -346,6 +346,7 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
     ) {
         guard scope.isValid else { return }
         var state = scopes[scope] ?? OrbitSessionSidePanelState(lastAccessedMs: nowMs)
+        let wasOpen = state.isOpen
         if let idx = state.tabs.firstIndex(where: { $0.id == tab.id }) {
             state.tabs[idx].title = tab.title
             state.tabs[idx].targetId = tab.targetId
@@ -391,11 +392,15 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
 
         switch source {
         case .user:
-            state.activeTabId = tab.id
             state.isOpen = true
             state.userDismissed = false
-            state.unseenTabIDs.removeAll()
-            Self.recordMru(tabId: tab.id, in: &state)
+            if activate || state.activeTabId == nil {
+                state.activeTabId = tab.id
+                state.unseenTabIDs.removeAll()
+                Self.recordMru(tabId: tab.id, in: &state)
+            } else if !wasOpen {
+                state.unseenTabIDs.removeAll()
+            }
         case .auto:
             if state.isOpen {
                 if state.activeTabId == nil && activate {
@@ -412,9 +417,11 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
                 }
             } else {
                 state.isOpen = true
-                state.activeTabId = tab.id
+                if activate || state.activeTabId == nil {
+                    state.activeTabId = tab.id
+                    Self.recordMru(tabId: tab.id, in: &state)
+                }
                 state.unseenTabIDs.removeAll()
-                Self.recordMru(tabId: tab.id, in: &state)
             }
         }
 
@@ -693,8 +700,16 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
             state.tabs.insert(moved, at: min(sourceIndex, state.tabs.count))
             return
         }
-        let destination = insertAfter ? (targetIndex + 1) : targetIndex
-        state.tabs.insert(moved, at: min(max(0, destination), state.tabs.count))
+        let rawDestination = insertAfter ? (targetIndex + 1) : targetIndex
+        let clampedDestination: Int
+        if moved.isPinned {
+            let maxPinnedIndex = state.tabs.firstIndex(where: { !$0.isPinned }) ?? state.tabs.count
+            clampedDestination = min(max(0, rawDestination), maxPinnedIndex)
+        } else {
+            let minUnpinnedIndex = state.tabs.lastIndex(where: { $0.isPinned }).map { $0 + 1 } ?? 0
+            clampedDestination = min(max(minUnpinnedIndex, rawDestination), state.tabs.count)
+        }
+        state.tabs.insert(moved, at: clampedDestination)
         state.lastAccessedMs = nowMs
         scopes[scope] = state
     }
@@ -881,6 +896,21 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
                     state.unseenTabIDs = Set(state.unseenTabIDs.map { idRemap[$0] ?? $0 })
                 }
             }
+            if changed || !state.mruTabIds.isEmpty {
+                let liveTabIds = Set(state.tabs.map(\.id))
+                var seenMru = Set<String>()
+                let cleanedMru = state.mruTabIds.compactMap { rawId -> String? in
+                    let mapped = idRemap[rawId] ?? rawId
+                    guard liveTabIds.contains(mapped), seenMru.insert(mapped).inserted else {
+                        return nil
+                    }
+                    return mapped
+                }
+                if cleanedMru != state.mruTabIds {
+                    state.mruTabIds = cleanedMru
+                    changed = true
+                }
+            }
             if changed {
                 state.lastAccessedMs = nowMs
                 scopes[scopeKey] = state
@@ -924,7 +954,14 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
             if tab.targetId == compositeTarget {
                 return true
             }
-            if scope.hostId == cleanHost {
+            let effectiveTabHost: String = {
+                if let explicit = tab.hostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !explicit.isEmpty {
+                    return explicit
+                }
+                return scope.hostId
+            }()
+            if effectiveTabHost == cleanHost {
                 if tab.targetId == cleanAgent || tab.providerSubagentId == cleanAgent {
                     return true
                 }
@@ -944,7 +981,9 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
                 state.tabs.firstIndex(where: { $0.id == activeId })
             }
             state.tabs.removeAll { removedIds.contains($0.id) }
+            let liveIds = Set(state.tabs.map(\.id))
             state.unseenTabIDs.subtract(removedIds)
+            state.mruTabIds.removeAll { removedIds.contains($0) || !liveIds.contains($0) }
 
             if let splitId = state.splitSecondaryTabId, removedIds.contains(splitId) {
                 state.splitSecondaryTabId = nil

@@ -46,13 +46,13 @@ struct OrbitInspectorTabScopeContext: Equatable {
         }()
 
         let resolvedAgentId: String = {
+            if let parentId = OrbitMacAppStore.normalizedSideQuestionWireAgentId(tab?.parentAgentId) {
+                return parentId
+            }
             if let inspectorScope = store.activeInspectorScope,
                !inspectorScope.isDraftScope,
                inspectorScope.hostId == resolvedHostId || trimmedTabHost == nil {
                 return OrbitMacAppStore.normalizedSideQuestionWireAgentId(inspectorScope.agentId) ?? ""
-            }
-            if let parentId = OrbitMacAppStore.normalizedSideQuestionWireAgentId(tab?.parentAgentId) {
-                return parentId
             }
             if !store.isDraftNewSession,
                let activeScope = store.activeScope,
@@ -213,6 +213,123 @@ struct OrbitInspectorTabScopeContext: Equatable {
         return rel.isEmpty ? expandedBase : (expandedBase as NSString).appendingPathComponent(rel)
     }
 
+    /// Opens an Inspector tab inheriting this tab's `(hostId, cwd, agentId)` scope automatically.
+    @MainActor
+    func openInspectorTab(
+        _ kind: OrbitSidePanelTabKind,
+        title: String? = nil,
+        targetId: String? = nil,
+        source: OrbitSidePanelOpenSource = .user,
+        focusLine: Int? = nil,
+        focusEndLine: Int? = nil,
+        focusColumn: Int? = nil,
+        providerSubagentId: String? = nil,
+        parentAgentId explicitParentAgentId: String? = nil,
+        threadKey: String? = nil,
+        store: OrbitMacAppStore
+    ) {
+        let forwardedHost = hostId.isEmpty ? nil : hostId
+        let forwardedCwd = validCwd ?? (effectiveCwd.isEmpty ? nil : effectiveCwd)
+        let forwardedAgent = explicitParentAgentId ?? (agentId.isEmpty ? nil : agentId)
+        store.openInspectorTab(
+            kind,
+            title: title,
+            targetId: targetId,
+            source: source,
+            focusLine: focusLine,
+            focusEndLine: focusEndLine,
+            focusColumn: focusColumn,
+            providerSubagentId: providerSubagentId,
+            parentAgentId: forwardedAgent,
+            threadKey: threadKey,
+            explicitHostId: forwardedHost,
+            explicitCwd: forwardedCwd
+        )
+    }
+
+    /// Opens a workspace file at optional `(line, endLine, column)` inheriting this tab's `(hostId, cwd)` scope.
+    @MainActor
+    func openFileAtLocation(
+        path: String,
+        line: Int? = nil,
+        endLine: Int? = nil,
+        column: Int? = nil,
+        store: OrbitMacAppStore
+    ) {
+        let forwardedHost = hostId.isEmpty ? nil : hostId
+        let forwardedCwd = validCwd ?? (effectiveCwd.isEmpty ? nil : effectiveCwd)
+        store.openFileAtLocation(
+            path: path,
+            line: line,
+            endLine: endLine,
+            column: column,
+            hostId: forwardedHost,
+            cwd: forwardedCwd
+        )
+    }
+
+    /// Opens a `/btw` Side Question tab inheriting this tab's `(hostId, agentId, cwd)` scope and attaches `contextSnippet`.
+    @MainActor
+    func openSideQuestionWithContext(
+        title: String = OrbitL10n.tr("Side Question"),
+        contextSnippet: String,
+        seedQuestion: String? = nil,
+        threadKey explicitThreadKey: String? = nil,
+        store: OrbitMacAppStore
+    ) {
+        let targetHostId = hostId.isEmpty
+            ? (store.activeInspectorScope?.hostId ?? store.fleet.selectedHostId ?? "")
+            : hostId
+        guard !targetHostId.isEmpty else { return }
+        let resolvedThreadKey = (explicitThreadKey?.isEmpty == false) ? explicitThreadKey! : "default"
+        let normalizedAgentId = OrbitMacAppStore.normalizedSideQuestionWireAgentId(agentId)
+            ?? (targetHostId == store.activeInspectorScope?.hostId
+                ? (OrbitMacAppStore.normalizedSideQuestionWireAgentId(store.activeInspectorScope?.agentId) ?? "")
+                : "")
+        let targetCwd = validCwd ?? (effectiveCwd.isEmpty ? store.activeCwd : effectiveCwd)
+        let storageKey = store.sideQuestionStorageKey(
+            hostId: targetHostId,
+            agentId: normalizedAgentId,
+            threadKey: resolvedThreadKey
+        )
+        let trimmedContext = contextSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        openInspectorTab(
+            .sideQuestion,
+            title: title,
+            parentAgentId: normalizedAgentId.isEmpty ? nil : normalizedAgentId,
+            threadKey: resolvedThreadKey,
+            store: store
+        )
+
+        if let seed = seedQuestion?.trimmingCharacters(in: .whitespacesAndNewlines), !seed.isEmpty {
+            store.workbench.pendingSideQuestionContextByThreadKey.removeValue(forKey: storageKey)
+            Task { @MainActor [weak store] in
+                await store?.askSideQuestionScoped(
+                    hostId: targetHostId,
+                    agentId: normalizedAgentId,
+                    threadKey: resolvedThreadKey,
+                    question: seed,
+                    contextSnippet: trimmedContext.isEmpty ? nil : trimmedContext
+                )
+            }
+        } else {
+            if !trimmedContext.isEmpty {
+                store.workbench.pendingSideQuestionContextByThreadKey[storageKey] = trimmedContext
+                var quotes = store.workbench.sideQuestionPendingQuotesByThreadKey[storageKey] ?? []
+                if !quotes.contains(trimmedContext) {
+                    quotes.append(trimmedContext)
+                    store.workbench.sideQuestionPendingQuotesByThreadKey[storageKey] = quotes
+                }
+            }
+            _ = targetCwd
+            Task { @MainActor [weak store] in
+                await store?.warmSideQuestionSession(hostId: targetHostId, agentId: normalizedAgentId)
+            }
+            store.showToast(OrbitL10n.tr("Added context to Side Question"), style: .info)
+        }
+    }
+
     /// Scoped `writeWorkspaceFile` helper so primary and secondary split tabs save against their own `(hostId, cwd)`.
     @MainActor
     static func saveWorkspaceFileScoped(
@@ -223,84 +340,31 @@ struct OrbitInspectorTabScopeContext: Equatable {
         content: String,
         expectedEtag: String?
     ) async -> Result<FfiWorkspaceFile, Error> {
-        let activeHost = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId ?? ""
-        if hostId == activeHost && OrbitPathLogic.areCanonicalPathsEqual(cwd, store.activeCwd) {
-            return await store.saveWorkspaceFileWithEtag(
-                path: path,
-                content: content,
-                expectedEtag: expectedEtag
-            )
-        }
-        guard let core = store.session?.core, !hostId.isEmpty, !cwd.isEmpty else {
-            return .failure(OrbitWorkbenchFileError.disconnected)
-        }
         let relPath = normalizeWorkspaceRelativePath(path, cwd: cwd)
         let wirePath = relPath.isEmpty ? path : relPath
-        do {
-            let result: FfiWorkspaceFileWriteResult = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.writeWorkspaceFile(
-                    req: FfiWriteWorkspaceFileRequest(
-                        hostId: hostId,
-                        cwd: cwd,
-                        path: wirePath,
-                        content: content,
-                        expectedEtag: expectedEtag,
-                        force: expectedEtag == nil
-                    )
-                )
-            }
-            if let conflict = result.conflict {
-                return .failure(
-                    OrbitWorkbenchFileError.etagConflict(
-                        currentEtag: conflict.currentEtag,
-                        currentContent: conflict.currentContent
-                    )
-                )
-            }
+        let result = await store.saveWorkspaceFileWithEtag(
+            path: wirePath,
+            content: content,
+            expectedEtag: expectedEtag,
+            hostId: hostId.isEmpty ? nil : hostId,
+            cwd: cwd.isEmpty ? nil : cwd
+        )
+        if case let .success(savedFile) = result {
             let rawKey = OrbitMacAppStore.filePreviewCacheKey(hostId: hostId, cwd: cwd, path: path)
             let normKey = OrbitMacAppStore.filePreviewCacheKey(hostId: hostId, cwd: cwd, path: wirePath)
             store.ui.removeDirtyFileDraft(forKey: rawKey)
             store.ui.removeDirtyFileDraft(forKey: normKey)
             store.ui.staleFileKeys.remove(rawKey)
             store.ui.staleFileKeys.remove(normKey)
-
-            let refreshedFile: FfiWorkspaceFile = await OrbitCoreExecutor.shared.run(lane: .utility) {
-                core.fetchGitStatus(hostId: hostId, cwd: cwd)
-                if let reloaded = try? core.readWorkspaceFile(hostId: hostId, cwd: cwd, path: wirePath) {
-                    return reloaded
-                }
-                return FfiWorkspaceFile(
-                    hostId: result.hostId,
-                    cwd: result.cwd,
-                    path: result.path,
-                    resolvedPath: result.path,
-                    language: OrbitFimProtocol.inferLanguage(forPath: result.path),
-                    contentKind: "text",
-                    mimeType: nil,
-                    content: content,
-                    sizeBytes: result.sizeBytes,
-                    truncated: false,
-                    etag: result.etag,
-                    mtimeUnixMs: result.mtimeUnixMs,
-                    writable: true,
-                    lineEnding: nil,
-                    highlightedLines: [],
-                    markdownBlocks: []
-                )
+            if rawKey != normKey {
+                store.ui.cacheFilePreview(savedFile, forKey: rawKey)
             }
-            store.ui.cacheFilePreview(refreshedFile, forKey: rawKey)
-            if normKey != rawKey {
-                store.ui.cacheFilePreview(refreshedFile, forKey: normKey)
-            }
-            store.requestGitReview(hostId: hostId, cwd: cwd, staged: false)
-            return .success(refreshedFile)
-        } catch {
-            return .failure(error)
         }
+        return result
     }
 }
 
-// MARK: - AppKit Non-Interfering Inspector Focus & Slot Tracker (`P1-INSP-03`)
+// MARK: - Single Shared Per-Window Inspector Focus & Slot Observer (`P1-INSP-03`, `P2-PERF-06`)
 
 struct OrbitInspectorFocusTrackingView<Content: View>: View {
     let store: OrbitMacAppStore
@@ -334,7 +398,176 @@ private struct OrbitInspectorFocusBeaconRepresentable: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: OrbitInspectorFocusBeaconNSView, coordinator: ()) {
-        nsView.detachObservers()
+        nsView.detachFromWindowObserver()
+    }
+}
+
+@MainActor
+private final class OrbitInspectorWindowFocusObserver {
+    private static var observersByWindowId: [ObjectIdentifier: OrbitInspectorWindowFocusObserver] = [:]
+
+    static func register(_ beacon: OrbitInspectorFocusBeaconNSView, in window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        let observer: OrbitInspectorWindowFocusObserver
+        if let existing = observersByWindowId[key] {
+            observer = existing
+        } else {
+            let created = OrbitInspectorWindowFocusObserver(window: window, key: key)
+            observersByWindowId[key] = created
+            observer = created
+        }
+        observer.addBeacon(beacon)
+    }
+
+    static func unregister(_ beacon: OrbitInspectorFocusBeaconNSView, from window: NSWindow?) {
+        guard let window else {
+            for (key, obs) in observersByWindowId {
+                obs.removeBeacon(beacon)
+                if obs.isEmpty {
+                    obs.teardown()
+                    observersByWindowId.removeValue(forKey: key)
+                }
+            }
+            return
+        }
+        let key = ObjectIdentifier(window)
+        guard let obs = observersByWindowId[key] else { return }
+        obs.removeBeacon(beacon)
+        if obs.isEmpty {
+            obs.teardown()
+            observersByWindowId.removeValue(forKey: key)
+        }
+    }
+
+    private weak var window: NSWindow?
+    private let key: ObjectIdentifier
+    private let beacons = NSHashTable<OrbitInspectorFocusBeaconNSView>.weakObjects()
+    private var mouseMonitor: Any?
+    private var responderObservation: NSKeyValueObservation?
+    private var closeObserver: NSObjectProtocol?
+
+    private init(window: NSWindow, key: ObjectIdentifier) {
+        self.window = window
+        self.key = key
+
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.handleMouseEvent(event)
+            }
+            return event
+        }
+
+        responderObservation = window.observe(\.firstResponder, options: [.new]) { [weak self] observedWindow, _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleFirstResponderChanged(in: observedWindow)
+                }
+            } else {
+                Task { @MainActor [weak self, weak observedWindow] in
+                    guard let observedWindow else { return }
+                    self?.handleFirstResponderChanged(in: observedWindow)
+                }
+            }
+        }
+
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.teardown()
+                Self.observersByWindowId.removeValue(forKey: self.key)
+            }
+        }
+    }
+
+    var isEmpty: Bool {
+        beacons.allObjects.isEmpty
+    }
+
+    func addBeacon(_ beacon: OrbitInspectorFocusBeaconNSView) {
+        beacons.add(beacon)
+    }
+
+    func removeBeacon(_ beacon: OrbitInspectorFocusBeaconNSView) {
+        beacons.remove(beacon)
+    }
+
+    private func handleMouseEvent(_ event: NSEvent) {
+        guard let currentWin = window, event.window === currentWin else { return }
+        evaluatePointInWindow(event.locationInWindow, in: currentWin)
+    }
+
+    private func handleFirstResponderChanged(in observedWindow: NSWindow) {
+        guard let currentWin = window,
+              currentWin === observedWindow,
+              let responderView = observedWindow.firstResponder as? NSView,
+              responderView !== observedWindow.contentView else {
+            return
+        }
+        let responderPoint = responderView.convert(
+            NSPoint(x: responderView.bounds.midX, y: responderView.bounds.midY),
+            to: nil
+        )
+        evaluatePointInWindow(responderPoint, in: currentWin)
+    }
+
+    private func evaluatePointInWindow(_ winPoint: NSPoint, in currentWin: NSWindow) {
+        let activeBeacons = beacons.allObjects.filter { $0.window === currentWin }
+        guard !activeBeacons.isEmpty else { return }
+
+        var matchedSlot: Int? = nil
+        var matchedStore: OrbitMacAppStore? = nil
+        var rootBeaconOutsideStore: OrbitMacAppStore? = nil
+        var insideAnyBeacon = false
+
+        for beacon in activeBeacons {
+            guard beacon.bounds.width > 0, beacon.bounds.height > 0 else { continue }
+            let localPt = beacon.convert(winPoint, from: nil)
+            let inside = beacon.bounds.contains(localPt)
+            if inside {
+                insideAnyBeacon = true
+            }
+            if let paneSlot = beacon.slot {
+                if inside {
+                    matchedSlot = paneSlot
+                    matchedStore = beacon.store
+                }
+            } else if !inside {
+                rootBeaconOutsideStore = beacon.store
+            }
+        }
+
+        if let paneSlot = matchedSlot, let store = matchedStore {
+            if !store.workbench.isInspectorFocused {
+                store.workbench.isInspectorFocused = true
+            }
+            if store.workbench.focusedInspectorSlot != paneSlot {
+                store.workbench.focusedInspectorSlot = paneSlot
+            }
+        } else if !insideAnyBeacon, let store = rootBeaconOutsideStore {
+            if store.workbench.isInspectorFocused {
+                store.workbench.isInspectorFocused = false
+            }
+        }
+    }
+
+    func teardown() {
+        if let monitor = mouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMonitor = nil
+        }
+        responderObservation?.invalidate()
+        responderObservation = nil
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+            self.closeObserver = nil
+        }
+        beacons.removeAllObjects()
     }
 }
 
@@ -342,9 +575,7 @@ private struct OrbitInspectorFocusBeaconRepresentable: NSViewRepresentable {
 private final class OrbitInspectorFocusBeaconNSView: NSView {
     weak var store: OrbitMacAppStore?
     var slot: Int?
-
-    private var mouseMonitor: Any?
-    private var responderObservation: NSKeyValueObservation?
+    private weak var observedWindow: NSWindow?
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
@@ -352,77 +583,25 @@ private final class OrbitInspectorFocusBeaconNSView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        detachObservers()
-        guard let win = window else { return }
-
-        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
-            guard let self, let currentWin = self.window, event.window === currentWin else {
-                return event
-            }
-            let localPt = self.convert(event.locationInWindow, from: nil)
-            let inside = self.bounds.width > 0 && self.bounds.height > 0 && self.bounds.contains(localPt)
-            if let paneSlot = self.slot {
-                if inside, let store = self.store {
-                    if !store.workbench.isInspectorFocused {
-                        store.workbench.isInspectorFocused = true
-                    }
-                    if store.workbench.focusedInspectorSlot != paneSlot {
-                        store.workbench.focusedInspectorSlot = paneSlot
-                    }
-                }
-            } else if !inside, let store = self.store {
-                if store.workbench.isInspectorFocused {
-                    store.workbench.isInspectorFocused = false
-                }
-            }
-            return event
+        if observedWindow !== window {
+            detachFromWindowObserver()
         }
-
-        responderObservation = win.observe(\.firstResponder, options: [.new]) { [weak self] observedWindow, _ in
-            Task { @MainActor [weak self, weak observedWindow] in
-                guard let self,
-                      let observedWindow,
-                      self.window === observedWindow,
-                      let responderView = observedWindow.firstResponder as? NSView,
-                      responderView !== observedWindow.contentView else {
-                    return
-                }
-                guard self.bounds.width > 0, self.bounds.height > 0 else { return }
-                let beaconRectInWin = self.convert(self.bounds, to: nil)
-                let responderOriginInWin = responderView.convert(NSPoint(x: responderView.bounds.midX, y: responderView.bounds.midY), to: nil)
-                let inside = beaconRectInWin.contains(responderOriginInWin)
-                if let paneSlot = self.slot {
-                    if inside, let store = self.store {
-                        if !store.workbench.isInspectorFocused {
-                            store.workbench.isInspectorFocused = true
-                        }
-                        if store.workbench.focusedInspectorSlot != paneSlot {
-                            store.workbench.focusedInspectorSlot = paneSlot
-                        }
-                    }
-                } else if !inside, let store = self.store {
-                    if store.workbench.isInspectorFocused {
-                        store.workbench.isInspectorFocused = false
-                    }
-                }
-            }
+        if let win = window {
+            observedWindow = win
+            OrbitInspectorWindowFocusObserver.register(self, in: win)
         }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
-            detachObservers()
+            detachFromWindowObserver()
         }
         super.viewWillMove(toWindow: newWindow)
     }
 
-    func detachObservers() {
-        if let monitor = mouseMonitor {
-            NSEvent.removeMonitor(monitor)
-            mouseMonitor = nil
-        }
-        responderObservation?.invalidate()
-        responderObservation = nil
+    func detachFromWindowObserver() {
+        OrbitInspectorWindowFocusObserver.unregister(self, from: observedWindow)
+        observedWindow = nil
     }
 }
 
@@ -727,9 +906,12 @@ struct OrbitInspectorFilterBar: View {
 struct OrbitInspectorInlineConfirmBar: View {
     let message: String
     let confirmTitle: String
+    var secondaryActionTitle: String? = nil
     var cancelTitle: String? = nil
     var isDestructive: Bool = true
+    var isSecondaryDestructive: Bool = false
     let palette: OrbitPalette
+    var onSecondaryAction: (() -> Void)? = nil
     let onConfirm: () -> Void
     let onCancel: () -> Void
 
@@ -750,6 +932,13 @@ struct OrbitInspectorInlineConfirmBar: View {
                 Button(cancelTitle ?? OrbitL10n.tr("Cancel"), action: onCancel)
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+
+                if let secondaryActionTitle, let onSecondaryAction {
+                    Button(secondaryActionTitle, action: onSecondaryAction)
+                        .buttonStyle(.bordered)
+                        .tint(isSecondaryDestructive ? palette.danger : nil)
+                        .controlSize(.mini)
+                }
 
                 Button(confirmTitle, action: onConfirm)
                     .buttonStyle(.borderedProminent)
@@ -856,6 +1045,7 @@ struct OrbitInspectorAsyncMarkdownView: View {
     let compact: Bool
     let store: OrbitMacAppStore
     var cacheKey: String = ""
+    var scope: OrbitInspectorTabScopeContext? = nil
 
     @State private var parsedBlocks: [FfiRichBlock] = []
     @State private var lastParsedKey: String = ""
@@ -866,14 +1056,16 @@ struct OrbitInspectorAsyncMarkdownView: View {
         density: OrbitPlatformDensity,
         compact: Bool = true,
         store: OrbitMacAppStore,
-        cacheKey: String = ""
+        cacheKey: String = "",
+        scope: OrbitInspectorTabScopeContext? = nil
     ) {
         self.markdown = markdown
         self.density = density
         self.compact = compact
         self.store = store
         self.cacheKey = cacheKey
-        self._router = State(initialValue: Self.makeRouter(store: store))
+        self.scope = scope
+        self._router = State(initialValue: Self.makeRouter(store: store, scope: scope))
     }
 
     var body: some View {
@@ -886,6 +1078,9 @@ struct OrbitInspectorAsyncMarkdownView: View {
             highlightQuery: "",
             router: router
         )
+        .onChange(of: scope) { _, nextScope in
+            router = Self.makeRouter(store: store, scope: nextScope)
+        }
         .task(id: taskKey) {
             guard taskKey != lastParsedKey else { return }
             let raw = markdown
@@ -903,25 +1098,75 @@ struct OrbitInspectorAsyncMarkdownView: View {
         }
     }
 
-    private static func makeRouter(store: OrbitMacAppStore) -> OrbitMacStageActionRouter {
+    @MainActor
+    private static func makeRouter(
+        store: OrbitMacAppStore,
+        scope: OrbitInspectorTabScopeContext?
+    ) -> OrbitMacStageActionRouter {
         OrbitMacStageActionRouter(
             onOpenFile: { [weak store] path in
-                store?.openInspectorTab(.fileViewer, title: OrbitPathLogic.basename(path), targetId: path)
+                guard let store else { return }
+                if let scope {
+                    scope.openInspectorTab(.fileViewer, title: OrbitPathLogic.basename(path), targetId: path, store: store)
+                } else {
+                    store.openInspectorTab(.fileViewer, title: OrbitPathLogic.basename(path), targetId: path)
+                }
             },
             onOpenDiff: { [weak store] path in
-                store?.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: path)
+                guard let store else { return }
+                if let scope {
+                    scope.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: path, store: store)
+                } else {
+                    store.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: path)
+                }
             },
             onOpenSubagent: { [weak store] hostId, agentId in
-                store?.openInspectorTab(.subagent, title: OrbitL10n.tr("Subagent"), targetId: "\(hostId)::\(agentId)")
+                guard let store else { return }
+                if let scope {
+                    scope.openInspectorTab(.subagent, title: OrbitL10n.tr("Subagent"), targetId: "\(hostId)::\(agentId)", store: store)
+                } else {
+                    store.openInspectorTab(.subagent, title: OrbitL10n.tr("Subagent"), targetId: "\(hostId)::\(agentId)")
+                }
             },
             onOpenLink: { raw in
                 if let url = URL(string: raw), OrbitSandboxedWebPolicy.isAllowedNavigationURL(url, isInlineHtmlMode: false) {
                     NSWorkspace.shared.open(url)
                 }
             },
+            onOpenMedia: { [weak store] pathOrUrl, alt, kind in
+                guard let store else { return }
+                store.openMediaPreview(
+                    pathOrUrl: pathOrUrl,
+                    alt: alt,
+                    mediaKind: kind,
+                    hostId: scope?.hostId,
+                    cwd: scope?.effectiveCwd
+                )
+            },
+            onResolveMediaURL: { [weak store] pathOrUrl in
+                guard let store else { return nil }
+                return await store.resolveMediaURLAsync(
+                    pathOrUrl: pathOrUrl,
+                    hostId: scope?.hostId,
+                    cwd: scope?.effectiveCwd
+                )
+            },
             store: store,
+            onOpenFileAtLine: { [weak store] path, line, endLine, col in
+                guard let store else { return }
+                if let scope {
+                    scope.openFileAtLocation(path: path, line: line, endLine: endLine, column: col, store: store)
+                } else {
+                    store.openFileAtLocation(path: path, line: line, endLine: endLine, column: col)
+                }
+            },
             onOpenBrowser: { [weak store] raw in
-                store?.openInspectorTab(.browser, title: OrbitL10n.tr("Browser"), targetId: raw)
+                guard let store else { return }
+                if let scope {
+                    scope.openInspectorTab(.browser, title: OrbitL10n.tr("Browser"), targetId: raw, store: store)
+                } else {
+                    store.openInspectorTab(.browser, title: OrbitL10n.tr("Browser"), targetId: raw)
+                }
             }
         )
     }

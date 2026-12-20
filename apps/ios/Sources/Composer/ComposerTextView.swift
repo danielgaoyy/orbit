@@ -246,16 +246,26 @@ struct ComposerTextView: UIViewRepresentable {
         view.onLargeTextPaste = onLargeTextPaste
         view.onAutocompleteMoveUp = onAutocompleteMoveUp
         view.onAutocompleteMoveDown = onAutocompleteMoveDown
-        view.onAutocompleteConfirm = onAutocompleteConfirm
+        let coordinator = context.coordinator
+        view.onAutocompleteConfirm = { [weak coordinator, weak view] in
+            if let view {
+                coordinator?.flushLiveTextIfNeeded(from: view)
+            }
+            coordinator?.parent.onAutocompleteConfirm?()
+        }
         view.onAutocompleteDismiss = onAutocompleteDismiss
-        view.onSubmit = onSubmit
+        view.onSubmit = { [weak coordinator, weak view] in
+            if let view {
+                coordinator?.flushLiveTextIfNeeded(from: view)
+            }
+            coordinator?.parent.onSubmit?()
+        }
         context.coordinator.lastAppliedIndent = firstLineHeadIndent
         context.coordinator.lastAppliedCGColor = resolvedCG
         context.coordinator.lastAppliedFontPointSize = activeFont.pointSize
         context.coordinator.lastContentSizeCategory = view.traitCollection.preferredContentSizeCategory
         context.coordinator.lastDynamicTypeSize = dynamicTypeSize
         context.coordinator.lastResolvedMaxHeight = resolvedMaxHeight(for: activeFont)
-        let coordinator = context.coordinator
         view.onWindowAttached = { [weak coordinator] view in
             coordinator?.scheduleResponderUpdate(for: view)
         }
@@ -275,11 +285,22 @@ struct ComposerTextView: UIViewRepresentable {
         uiView.onBackspaceAtStart = onBackspaceAtStart
         uiView.onPasteImage = onPasteImage
         uiView.onLargeTextPaste = onLargeTextPaste
+        let coordinator = context.coordinator
         uiView.onAutocompleteMoveUp = onAutocompleteMoveUp
         uiView.onAutocompleteMoveDown = onAutocompleteMoveDown
-        uiView.onAutocompleteConfirm = onAutocompleteConfirm
+        uiView.onAutocompleteConfirm = { [weak coordinator, weak uiView] in
+            if let uiView {
+                coordinator?.flushLiveTextIfNeeded(from: uiView)
+            }
+            coordinator?.parent.onAutocompleteConfirm?()
+        }
         uiView.onAutocompleteDismiss = onAutocompleteDismiss
-        uiView.onSubmit = onSubmit
+        uiView.onSubmit = { [weak coordinator, weak uiView] in
+            if let uiView {
+                coordinator?.flushLiveTextIfNeeded(from: uiView)
+            }
+            coordinator?.parent.onSubmit?()
+        }
 
         let targetReturnKeyType: UIReturnKeyType = enterToSend ? .send : .default
         if uiView.returnKeyType != targetReturnKeyType {
@@ -483,6 +504,23 @@ struct ComposerTextView: UIViewRepresentable {
             }
         }
 
+        func flushLiveTextIfNeeded(from textView: UITextView) {
+            guard !isUpdatingProgrammatically, textView.markedTextRange == nil else { return }
+            let liveText = textView.text ?? ""
+            let nextOffset = parent.cursorIsUtf16
+                ? min(max(0, textView.selectedRange.location), liveText.utf16.count)
+                : ComposerTextView.stringOffset(
+                    fromUtf16Location: textView.selectedRange.location,
+                    in: liveText
+                )
+            if parent.cursorOffset != nextOffset {
+                parent.cursorOffset = nextOffset
+            }
+            if parent.text != liveText {
+                parent.text = liveText
+            }
+        }
+
         func textView(
             _ textView: UITextView,
             shouldChangeTextIn range: NSRange,
@@ -492,6 +530,7 @@ struct ComposerTextView: UIViewRepresentable {
                textView.markedTextRange == nil,
                parent.isAutocompleteActive,
                let confirm = parent.onAutocompleteConfirm {
+                flushLiveTextIfNeeded(from: textView)
                 confirm()
                 return false
             }
@@ -502,6 +541,7 @@ struct ComposerTextView: UIViewRepresentable {
             ) else {
                 return true
             }
+            flushLiveTextIfNeeded(from: textView)
             parent.onSubmit?()
             return false
         }
@@ -534,25 +574,9 @@ struct ComposerTextView: UIViewRepresentable {
                 )
                 textView.typingAttributes = attrs
             }
-            DispatchQueue.main.async { [weak self, weak textView] in
-                guard let self, let textView,
-                      textView.markedTextRange == nil,
-                      (textView.text ?? "") == nextText else { return }
-                let nextOffset = self.parent.cursorIsUtf16
-                    ? min(max(0, textView.selectedRange.location), nextText.utf16.count)
-                    : ComposerTextView.stringOffset(
-                        fromUtf16Location: textView.selectedRange.location,
-                        in: nextText
-                    )
-                if self.parent.cursorOffset != nextOffset {
-                    self.parent.cursorOffset = nextOffset
-                }
-                if self.parent.text != nextText {
-                    self.parent.text = nextText
-                }
-                if let tv = textView as? OrbitComposerUITextView {
-                    self.parent.updateScrollEnabledAndIntrinsicHeightIfNeeded(tv, coordinator: self)
-                }
+            flushLiveTextIfNeeded(from: textView)
+            if let tv = textView as? OrbitComposerUITextView {
+                scheduleLayoutUpdate(for: tv)
             }
         }
 

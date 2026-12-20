@@ -2,7 +2,41 @@ import AppKit
 import Foundation
 import SwiftUI
 
-// MARK: - Hero Launchpad Header (Host, Project, Curated Group, Agent Profile & Worktree/Local)
+// MARK: - Shared Sheet-Anchored NSOpenPanel Presenter
+
+@MainActor
+enum OrbitMacOpenPanelPresenter {
+    static func topSheetAnchorWindow() -> NSWindow? {
+        guard var anchor = NSApp?.keyWindow ?? NSApp?.mainWindow else {
+            return nil
+        }
+        var hops = 0
+        while let attached = anchor.attachedSheet, hops < 8 {
+            anchor = attached
+            hops += 1
+        }
+        return anchor
+    }
+
+    static func present(
+        _ panel: NSOpenPanel,
+        onChosen: @escaping @MainActor ([URL]) -> Void
+    ) {
+        if let hostWindow = topSheetAnchorWindow(), hostWindow.isVisible {
+            panel.beginSheetModal(for: hostWindow) { response in
+                guard response == .OK, !panel.urls.isEmpty else { return }
+                let urls = panel.urls
+                Task { @MainActor in
+                    onChosen(urls)
+                }
+            }
+        } else if panel.runModal() == .OK, !panel.urls.isEmpty {
+            onChosen(panel.urls)
+        }
+    }
+}
+
+// MARK: - Hero Launchpad Header (Host, Project, Curated Group & Worktree/Local)
 
 public struct OrbitMacComposerHeroHeaderView: View {
     @Bindable var store: OrbitMacAppStore
@@ -54,13 +88,10 @@ public struct OrbitMacComposerHeroHeaderView: View {
                 hostDetail: hostDetail,
                 activeProject: activeProject
             )
-            let profiles = store.activeHostProfiles
-            let selectedProfile = store.composerParity.draftProfileId.flatMap { pid in
-                profiles.first(where: { $0.profileId == pid })
-            }
 
             HStack(spacing: 6) {
-                // Left Cluster: [Host?] [Project] [/ Group?] [Profile?]
+                // Left Cluster: [Host?] [Project] [/ Group?]
+                // Draft Agent Profiles live canonically inside the Model & Effort Picker (zero duplication).
                 HStack(spacing: 4) {
                     if store.fleet.hosts.count > 1 {
                         hostPickerMenu(
@@ -88,14 +119,6 @@ public struct OrbitMacComposerHeroHeaderView: View {
                         curatedWorkspaceMenu(
                             workspaces: curatedWorkspaces,
                             selectedWorkspace: selectedWorkspace,
-                            palette: palette
-                        )
-                    }
-
-                    if !profiles.isEmpty || selectedProfile != nil {
-                        profilePickerMenu(
-                            profiles: profiles,
-                            selectedProfile: selectedProfile,
                             palette: palette
                         )
                     }
@@ -168,13 +191,14 @@ public struct OrbitMacComposerHeroHeaderView: View {
                     .lineLimit(1)
                     .frame(maxWidth: 132, alignment: .leading)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(palette.fgFaint)
             }
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .orbitPointingHandCursor()
         .help(OrbitL10n.tr("Select target host for new session"))
     }
 
@@ -193,20 +217,21 @@ public struct OrbitMacComposerHeroHeaderView: View {
         } label: {
             OrbitHeroPillChrome {
                 Image(systemName: "folder")
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
                 Text(activeProjectLabel)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
                     .frame(maxWidth: 176, alignment: .leading)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(palette.fgFaint)
             }
         }
         .buttonStyle(.plain)
         .fixedSize()
+        .orbitPointingHandCursor()
         .help(OrbitProjectMatcher.formatTildeProjectPath(cleanSelectedCwd))
         .popover(isPresented: $isProjectPopoverOpen, arrowEdge: .bottom) {
             projectPickerPopoverContent(
@@ -255,7 +280,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
                             .fill(online ? palette.direct : palette.fgFaint)
                             .frame(width: 5.5, height: 5.5)
                         Text(host.displayName)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(palette.fgMuted)
                             .lineLimit(1)
                     }
@@ -289,6 +314,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
                                 .foregroundStyle(palette.fgMuted)
                         }
                         .buttonStyle(.plain)
+                        .orbitPointingHandCursor()
                     }
                 }
                 .padding(.horizontal, 8)
@@ -334,7 +360,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
                                     .padding(.vertical, 5)
                                     .padding(.horizontal, 4)
                                 Text(OrbitL10n.tr("Other Folders"))
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(palette.fgFaint)
                                     .padding(.horizontal, 8)
                                     .padding(.bottom, 2)
@@ -358,24 +384,22 @@ public struct OrbitMacComposerHeroHeaderView: View {
             OrbitMacHairline()
                 .padding(.top, 4)
 
-            Button {
+            OrbitHeroHoverActionRow(isSelected: false, cornerRadius: 0) {
                 isProjectPopoverOpen = false
                 addFolderForHost(hostId: activeHostId, hostCard: activeHost)
-            } label: {
+            } content: { _ in
                 HStack(spacing: 7) {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
                     Text(OrbitL10n.tr("Add Folder…"))
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.fgPrimary)
                     Spacer()
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
         }
         .frame(width: 296)
     }
@@ -386,10 +410,14 @@ public struct OrbitMacComposerHeroHeaderView: View {
         showParentDir: Bool,
         palette: OrbitPalette
     ) -> some View {
-        Button {
+        OrbitHeroHoverActionRow(
+            isSelected: isActive,
+            cornerRadius: 7,
+            tooltip: OrbitProjectMatcher.formatTildeProjectPath(proj.path)
+        ) {
             store.selectDraftProject(hostId: proj.hostId, cwd: proj.path)
             isProjectPopoverOpen = false
-        } label: {
+        } content: { _ in
             HStack(spacing: 8) {
                 Image(systemName: isActive ? "folder.fill" : "folder")
                     .font(.system(size: 12, weight: .medium))
@@ -398,12 +426,12 @@ public struct OrbitMacComposerHeroHeaderView: View {
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(proj.name)
-                        .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))
+                        .font(.system(size: 13, weight: isActive ? .semibold : .regular))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
                     if showParentDir {
                         Text(OrbitMacComposerParityLogic.compactParentDirectory(proj.path))
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(palette.fgMuted)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -414,7 +442,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
 
                 if let branch = proj.branch, !branch.isEmpty {
                     Text(branch)
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.fgFaint)
                         .lineLimit(1)
                         .frame(maxWidth: 78, alignment: .trailing)
@@ -428,14 +456,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isActive ? palette.activeRowFill : Color.clear)
-            )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .help(OrbitProjectMatcher.formatTildeProjectPath(proj.path))
     }
 
     private func addFolderForHost(hostId: String, hostCard: FfiHostCard?) {
@@ -449,14 +470,17 @@ public struct OrbitMacComposerHeroHeaderView: View {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = OrbitL10n.tr("Add Folder")
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let selectedPath = url.path
-        guard !selectedPath.isEmpty else { return }
-        let resolvedHostId = hostId.isEmpty ? (store.activeComposerHostId ?? "") : hostId
-        store.selectDraftProject(hostId: resolvedHostId, cwd: selectedPath)
-        if !resolvedHostId.isEmpty {
-            Task { @MainActor in
-                await store.addProjectDirectory(hostId: resolvedHostId, directory: selectedPath)
+        let capturedHostId = hostId.isEmpty ? (store.activeComposerHostId ?? "") : hostId
+        OrbitMacOpenPanelPresenter.present(panel) { urls in
+            guard let url = urls.first else { return }
+            let selectedPath = url.path
+            guard !selectedPath.isEmpty else { return }
+            let resolvedHostId = capturedHostId.isEmpty ? (store.activeComposerHostId ?? "") : capturedHostId
+            store.selectDraftProject(hostId: resolvedHostId, cwd: selectedPath)
+            if !resolvedHostId.isEmpty {
+                Task { @MainActor in
+                    await store.addProjectDirectory(hostId: resolvedHostId, directory: selectedPath)
+                }
             }
         }
     }
@@ -507,70 +531,15 @@ public struct OrbitMacComposerHeroHeaderView: View {
                     .lineLimit(1)
                     .frame(maxWidth: 132, alignment: .leading)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(palette.fgFaint)
             }
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .orbitPointingHandCursor()
         .help(OrbitL10n.tr("Assign new session to a curated workspace group"))
-    }
-
-    // MARK: - Agent Profile Picker
-
-    private func profilePickerMenu(
-        profiles: [OrbitMacAgentProfileSummary],
-        selectedProfile: OrbitMacAgentProfileSummary?,
-        palette: OrbitPalette
-    ) -> some View {
-        Menu {
-            Section(OrbitL10n.tr("Agent Profile")) {
-                Button {
-                    store.selectComposerProfile(nil)
-                } label: {
-                    HStack {
-                        Text(OrbitL10n.tr("Default"))
-                        if selectedProfile == nil {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-                if !profiles.isEmpty {
-                    Divider()
-                    ForEach(profiles) { profile in
-                        Button {
-                            store.selectComposerProfile(profile.profileId)
-                        } label: {
-                            HStack {
-                                Text(profile.name)
-                                if selectedProfile?.profileId == profile.profileId {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } label: {
-            OrbitHeroPillChrome {
-                Image(systemName: "person.crop.rectangle.stack")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(selectedProfile != nil ? palette.fgPrimary : palette.fgMuted)
-                Text(selectedProfile?.name ?? OrbitL10n.tr("Profile"))
-                    .font(.system(size: 12, weight: selectedProfile != nil ? .medium : .regular))
-                    .foregroundStyle(selectedProfile != nil ? palette.fgPrimary : palette.fgMuted)
-                    .lineLimit(1)
-                    .frame(maxWidth: 124, alignment: .leading)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(palette.fgFaint)
-            }
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help(OrbitL10n.tr("Apply a saved Agent Profile preset"))
     }
 
     // MARK: - Execution Environment (Local vs Worktree + Nested Git Repos)
@@ -629,19 +598,20 @@ public struct OrbitMacComposerHeroHeaderView: View {
             } label: {
                 OrbitHeroPillChrome {
                     Image(systemName: gitInfo.effectiveUsingWorktree ? "arrow.triangle.branch" : "laptopcomputer")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(gitInfo.effectiveUsingWorktree ? palette.fgPrimary : palette.fgMuted)
                     Text(labelText)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(gitInfo.effectiveUsingWorktree ? palette.fgPrimary : palette.fgSecondary)
                         .lineLimit(1)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.fgFaint)
                 }
             }
             .buttonStyle(.plain)
             .fixedSize()
+            .orbitPointingHandCursor()
             .popover(isPresented: $isWorktreePopoverOpen, arrowEdge: .bottom) {
                 worktreePopoverContent(gitInfo: gitInfo, palette: palette)
                     .environment(\.orbitPalette, palette)
@@ -661,11 +631,11 @@ public struct OrbitMacComposerHeroHeaderView: View {
                 .padding(.top, 8)
 
             // Local option
-            Button {
+            OrbitHeroHoverActionRow(isSelected: !gitInfo.effectiveUsingWorktree, cornerRadius: 8) {
                 store.setDraftWorktreeConfig(useWorktree: false, repoPath: nil, branch: "")
                 customBranchDraft = ""
                 isWorktreePopoverOpen = false
-            } label: {
+            } content: { _ in
                 HStack(alignment: .top, spacing: 9) {
                     Image(systemName: "laptopcomputer")
                         .font(.system(size: 13, weight: .medium))
@@ -674,7 +644,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
                         .padding(.top, 2)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(OrbitL10n.tr("Local"))
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(palette.fgPrimary)
                         if let branch = gitInfo.rootBranch, !branch.isEmpty {
                             Text("\(OrbitL10n.tr("Edit directly on")) \(branch)")
@@ -697,24 +667,18 @@ public struct OrbitMacComposerHeroHeaderView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(!gitInfo.effectiveUsingWorktree ? palette.activeRowFill : Color.clear)
-                )
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
 
             // Direct Git Worktree option
             if gitInfo.isDirectGitRepo {
                 let isDirectWorktreeActive = gitInfo.effectiveUsingWorktree && gitInfo.selectedNestedRepo == nil
-                Button {
+                OrbitHeroHoverActionRow(isSelected: isDirectWorktreeActive, cornerRadius: 8) {
                     store.setDraftWorktreeConfig(
                         useWorktree: true,
                         repoPath: nil,
                         branch: customBranchDraft
                     )
-                } label: {
+                } content: { _ in
                     HStack(alignment: .top, spacing: 9) {
                         Image(systemName: "arrow.triangle.branch")
                             .font(.system(size: 13, weight: .medium))
@@ -723,7 +687,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
                             .padding(.top, 2)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(OrbitL10n.tr("Worktree"))
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(palette.fgPrimary)
                             if let branch = gitInfo.rootBranch, !branch.isEmpty {
                                 Text("\(OrbitL10n.tr("New isolated branch from")) \(branch)")
@@ -746,24 +710,18 @@ public struct OrbitMacComposerHeroHeaderView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(isDirectWorktreeActive ? palette.activeRowFill : Color.clear)
-                    )
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
             }
 
             // Optional custom worktree branch name when Worktree is active
             if gitInfo.effectiveUsingWorktree {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(OrbitL10n.tr("Branch Name (optional)"))
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
                     TextField(OrbitL10n.tr("auto"), text: $customBranchDraft)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(palette.fgPrimary)
                         .padding(.horizontal, 8)
                         .frame(height: 26)
@@ -797,7 +755,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
                         ? OrbitL10n.tr("Nested Git Repositories")
                         : OrbitL10n.tr("Project Git Repositories")
                 )
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, 10)
 
@@ -806,14 +764,14 @@ public struct OrbitMacComposerHeroHeaderView: View {
                         ForEach(gitInfo.nestedGitRepos, id: \.path) { repo in
                             let isSelected = gitInfo.effectiveUsingWorktree
                                 && store.composerParity.draftWorktreeRepoPath == repo.path
-                            Button {
+                            OrbitHeroHoverActionRow(isSelected: isSelected, cornerRadius: 7) {
                                 store.setDraftWorktreeConfig(
                                     useWorktree: true,
                                     repoPath: repo.path,
                                     branch: customBranchDraft
                                 )
                                 isWorktreePopoverOpen = false
-                            } label: {
+                            } content: { _ in
                                 HStack(alignment: .top, spacing: 8) {
                                     Image(systemName: "arrow.triangle.branch")
                                         .font(.system(size: 12, weight: .medium))
@@ -827,7 +785,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
                                             .lineLimit(1)
                                         if let branch = repo.gitBranch, !branch.isEmpty {
                                             Text("\(OrbitL10n.tr("New branch from")) \(branch)")
-                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .font(.system(size: 11, design: .monospaced))
                                                 .foregroundStyle(palette.fgMuted)
                                                 .lineLimit(1)
                                         }
@@ -841,13 +799,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(isSelected ? palette.activeRowFill : Color.clear)
-                                )
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -1033,6 +985,42 @@ public struct OrbitMacComposerHeroHeaderView: View {
     }
 }
 
+private struct OrbitHeroHoverActionRow<Content: View>: View {
+    let isSelected: Bool
+    var cornerRadius: CGFloat = 7
+    var tooltip: String? = nil
+    let action: () -> Void
+    @ViewBuilder let content: (_ isHovered: Bool) -> Content
+
+    @Environment(\.orbitPalette) private var palette
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        let button = Button(action: action) {
+            content(isHovered)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(
+                            isSelected
+                                ? palette.activeRowFill
+                                : (isHovered ? palette.subtleFill : Color.clear)
+                        )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .orbitPointingHandCursor()
+        .onHover { isHovered = $0 }
+
+        if let tooltip, !tooltip.isEmpty {
+            button.help(tooltip)
+        } else {
+            button
+        }
+    }
+}
+
 private struct OrbitHeroPillChrome<Content: View>: View {
     @ViewBuilder let content: () -> Content
     @Environment(\.orbitPalette) private var palette
@@ -1049,6 +1037,7 @@ private struct OrbitHeroPillChrome<Content: View>: View {
                 .fill(isHovered ? palette.subtleFill : Color.clear)
         )
         .contentShape(Capsule())
+        .orbitPointingHandCursor()
         .onHover { hovering in
             isHovered = hovering
         }

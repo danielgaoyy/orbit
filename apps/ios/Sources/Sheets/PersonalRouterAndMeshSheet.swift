@@ -149,13 +149,13 @@ struct PersonalRouterAndMeshSheet: View {
             .onAppear {
                 store.refreshRouterAndMesh()
             }
-            .onChange(of: activeHostId) { _ in
+            .onChange(of: activeHostId) {
                 cancelAllPeerTasks()
                 pendingMeshPeerStates.removeAll()
                 peerRequests.removeAll()
                 store.refreshRouterAndMesh()
             }
-            .onChange(of: store.hostSelectionEpoch) { _ in
+            .onChange(of: store.hostSelectionEpoch) {
                 cancelAllPeerTasks()
                 pendingMeshPeerStates.removeAll()
                 peerRequests.removeAll()
@@ -209,7 +209,7 @@ struct PersonalRouterAndMeshSheet: View {
         .disabled(peerRequests[peer.registrationId] != nil)
         .accessibilityLabel("\(peerLabel), \(statusLabel)")
         .accessibilityHint(peer.lastError ?? "")
-        .onChange(of: peer.enabled) { confirmed in
+        .onChange(of: peer.enabled) { _, confirmed in
             if pendingMeshPeerStates[peer.registrationId] == confirmed {
                 pendingMeshPeerStates.removeValue(forKey: peer.registrationId)
             }

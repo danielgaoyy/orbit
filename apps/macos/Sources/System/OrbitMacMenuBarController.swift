@@ -79,8 +79,6 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
     private var observationToken: UInt64 = 0
     private var lastAppliedBadgeCount: Int = -1
     private var lastAppliedTooltip: String = ""
-    private var lastRunningCountStructuralKey: (sidebarVersion: UInt64, hostsVersion: UInt64, activeBusy: Bool)?
-    private var cachedRunningSessionCount: Int = 0
 
     public init(
         store: OrbitMacAppStore,
@@ -233,7 +231,7 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
 
         func appendIfRunning(hostId: String, agent: FfiAgentCard) {
             guard OrbitMacSidebarPresentation.isVisibleSidebarCard(agent),
-                  (agent.isForegroundRunning || agent.isRunning) else {
+                  agent.isRunningOrAsync else {
                 return
             }
             let key = "\(hostId)::\(agent.agentId)"
@@ -302,8 +300,7 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
         observationToken &+= 1
         lastAppliedBadgeCount = -1
         lastAppliedTooltip = ""
-        lastRunningCountStructuralKey = nil
-        observeStatusBadgeAndTooltip(token: observationToken)
+        observeStatusBadge(token: observationToken)
     }
 
     public func teardown() {
@@ -317,7 +314,6 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
         }
         lastAppliedBadgeCount = -1
         lastAppliedTooltip = ""
-        lastRunningCountStructuralKey = nil
     }
 
     // MARK: - Click Routing (Left-Click -> Liquid Glass Popover, Right-Click -> Native NSMenu)
@@ -343,6 +339,11 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            // Compute running session count & tooltip lazily on popover open (zero background fleet scans).
+            let runningCount = Self.collectRunningSessions(from: store).count
+            let pendingCount = Int(store.fleet.totalPendingApprovals)
+            updateStatusBadgeAndTooltip(runningCount: runningCount, pendingCount: pendingCount)
+
             // Mount SwiftUI HUD lazily on open so closed popover holds zero active @Observable subscriptions.
             if popover.contentViewController == nil {
                 popover.contentViewController = makePopoverContentController()
@@ -367,6 +368,7 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
 
         let runningCount = Self.collectRunningSessions(from: store).count
         let pendingCount = Int(store.fleet.totalPendingApprovals)
+        updateStatusBadgeAndTooltip(runningCount: runningCount, pendingCount: pendingCount)
         let statusHeader = NSMenuItem(
             title: Self.formatStatusTooltip(runningCount: runningCount, pendingApprovalCount: pendingCount),
             action: nil,
@@ -589,35 +591,20 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
         return controller
     }
 
-    private func observeStatusBadgeAndTooltip(token: UInt64) {
+    /// Observes ONLY O(1) `totalPendingApprovals` while the HUD is closed so background
+    /// `sidebarSnapshotVersion` streaming ticks never scan hosts/projects/agents.
+    private func observeStatusBadge(token: UInt64) {
         guard token == observationToken else { return }
-        let snapshot = withObservationTracking {
-            let pending = Int(store.fleet.totalPendingApprovals)
-            let sidebarVer = store.fleet.sidebarSnapshotVersion
-            let hostsVer = store.fleet.hostsVersion
-            let activeBusy = store.activeAgentBusy
-            return (pending: pending, sidebarVer: sidebarVer, hostsVer: hostsVer, activeBusy: activeBusy)
+        let pendingCount = withObservationTracking {
+            Int(store.fleet.totalPendingApprovals)
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.observationToken == token else { return }
-                self.observeStatusBadgeAndTooltip(token: token)
+                self.observeStatusBadge(token: token)
             }
         }
-        let nextKey = (
-            sidebarVersion: snapshot.sidebarVer,
-            hostsVersion: snapshot.hostsVer,
-            activeBusy: snapshot.activeBusy
-        )
-        if let prev = lastRunningCountStructuralKey,
-           prev.sidebarVersion == nextKey.sidebarVersion,
-           prev.hostsVersion == nextKey.hostsVersion,
-           prev.activeBusy == nextKey.activeBusy {
-            // Structural sidebar / host / active-busy state unchanged — skip O(N) session scan.
-        } else {
-            lastRunningCountStructuralKey = nextKey
-            cachedRunningSessionCount = Self.collectRunningSessions(from: store).count
-        }
-        updateStatusBadgeAndTooltip(runningCount: cachedRunningSessionCount, pendingCount: snapshot.pending)
+        let runningCount = popover.isShown ? Self.collectRunningSessions(from: store).count : 0
+        updateStatusBadgeAndTooltip(runningCount: runningCount, pendingCount: pendingCount)
     }
 
     private func updateStatusBadgeAndTooltip(runningCount: Int, pendingCount: Int) {
@@ -686,7 +673,7 @@ private struct OrbitMacMenuBarHUDView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.fgPrimary)
                 Text("\(onlineHosts.count)/\(store.fleet.hosts.count) \(OrbitL10n.tr("online"))")
-                    .font(.system(size: 10.5, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(palette.fgMuted)
                 if !allRunning.isEmpty {
                     Text("\(allRunning.count) \(OrbitL10n.tr("running"))")
@@ -702,7 +689,8 @@ private struct OrbitMacMenuBarHUDView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(palette.fgSecondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
                 .help(OrbitL10n.tr("New Conversation"))
 
                 Button(action: onOpenQuickPrompt) {
@@ -710,7 +698,8 @@ private struct OrbitMacMenuBarHUDView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(palette.accentSky)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
                 .help(OrbitL10n.tr("Quick Dispatch"))
             }
             .padding(.horizontal, 14)
@@ -724,7 +713,7 @@ private struct OrbitMacMenuBarHUDView: View {
                         // 1. Needs Attention (P0 safety-gated)
                         if !attention.isEmpty {
                             Text(OrbitL10n.tr("Needs Attention"))
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(palette.warning)
 
                             ForEach(attention, id: \.id) { item in
@@ -742,7 +731,7 @@ private struct OrbitMacMenuBarHUDView: View {
                                 Image(systemName: "checkmark.circle")
                                     .foregroundStyle(palette.direct)
                                 Text(OrbitL10n.tr("All clear — no pending approvals"))
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: 12))
                                     .foregroundStyle(palette.fgMuted)
                             }
                             .padding(.vertical, 4)
@@ -751,30 +740,15 @@ private struct OrbitMacMenuBarHUDView: View {
                         // 2. Active Running Sessions
                         if !runningNotInAttention.isEmpty {
                             Text(OrbitL10n.tr("Running Sessions"))
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(palette.fgMuted)
                             VStack(spacing: 4) {
                                 ForEach(runningNotInAttention.prefix(4)) { running in
-                                    Button {
-                                        onSelectSession(running.hostId, running.agentId)
-                                    } label: {
-                                        HStack(spacing: 7) {
-                                            OrbitProviderIcon(provider: running.provider, size: 12)
-                                            Text(running.title)
-                                                .font(.system(size: 11.5, weight: .medium))
-                                                .foregroundStyle(palette.fgPrimary)
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Circle()
-                                                .fill(palette.accentSky)
-                                                .frame(width: 5, height: 5)
-                                        }
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 5)
-                                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
+                                    OrbitMacMenuBarRunningRow(
+                                        running: running,
+                                        palette: palette,
+                                        action: { onSelectSession(running.hostId, running.agentId) }
+                                    )
                                 }
                             }
                         }
@@ -782,7 +756,7 @@ private struct OrbitMacMenuBarHUDView: View {
                         // 3. Fleet Hosts
                         if !store.fleet.hosts.isEmpty {
                             Text(OrbitL10n.tr("Fleet Hosts"))
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(palette.fgMuted)
                             ForEach(store.fleet.hosts.prefix(6), id: \.hostId) { host in
                                 let online = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
@@ -791,12 +765,12 @@ private struct OrbitMacMenuBarHUDView: View {
                                         .fill(online ? palette.direct : palette.fgFaint)
                                         .frame(width: 6, height: 6)
                                     Text(host.displayName)
-                                        .font(.system(size: 11.5, weight: .medium))
+                                        .font(.system(size: 12, weight: .medium))
                                         .foregroundStyle(palette.fgPrimary)
                                         .lineLimit(1)
                                     Spacer()
                                     Text("\(host.agentCount) \(OrbitL10n.tr("agents"))")
-                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(palette.fgMuted)
                                 }
                                 .padding(.vertical, 2)
@@ -809,16 +783,35 @@ private struct OrbitMacMenuBarHUDView: View {
 
             OrbitMacHairline()
 
-            // Quick Actions Footer
+            // Quick Actions Footer (dynamic customizable shortcuts via `store.shortcuts`)
             VStack(spacing: 2) {
-                hudFooterButton(title: OrbitL10n.tr("New Conversation"), symbol: "plus.message", shortcut: "⌘N", action: onNewConversation, palette: palette)
-                hudFooterButton(title: OrbitL10n.tr("Open Orbit"), symbol: "macwindow", shortcut: "", action: onOpenWorkspace, palette: palette)
-                hudFooterButton(title: OrbitL10n.tr("Command Palette…"), symbol: "magnifyingglass", shortcut: "⌘K", action: onOpenCommandPalette, palette: palette)
-                hudFooterButton(
+                OrbitMacMenuBarFooterRow(
+                    title: OrbitL10n.tr("New Conversation"),
+                    symbol: "plus.message",
+                    shortcut: store.shortcuts.effectiveChord(for: .newConversation).macDisplayString,
+                    palette: palette,
+                    action: onNewConversation
+                )
+                OrbitMacMenuBarFooterRow(
+                    title: OrbitL10n.tr("Open Orbit"),
+                    symbol: "macwindow",
+                    shortcut: "",
+                    palette: palette,
+                    action: onOpenWorkspace
+                )
+                OrbitMacMenuBarFooterRow(
+                    title: OrbitL10n.tr("Command Palette…"),
+                    symbol: "magnifyingglass",
+                    shortcut: store.shortcuts.effectiveChord(for: .commandPalette).macDisplayString,
+                    palette: palette,
+                    action: onOpenCommandPalette
+                )
+                OrbitMacMenuBarFooterRow(
                     title: isRestartingDaemon ? OrbitL10n.tr("Restarting Local Daemon…") : OrbitL10n.tr("Restart Local Daemon"),
                     symbol: "arrow.clockwise",
                     shortcut: "",
                     disabled: isRestartingDaemon,
+                    palette: palette,
                     action: {
                         guard !isRestartingDaemon else { return }
                         isRestartingDaemon = true
@@ -826,13 +819,30 @@ private struct OrbitMacMenuBarHUDView: View {
                             await onRestartLocalDaemon()
                             isRestartingDaemon = false
                         }
-                    },
-                    palette: palette
+                    }
                 )
-                hudFooterButton(title: OrbitL10n.tr("Settings…"), symbol: "gearshape", shortcut: "⌘,", action: onOpenSettings, palette: palette)
-                hudFooterButton(title: OrbitL10n.tr("Check for Updates…"), symbol: "arrow.down.circle", shortcut: "", action: onCheckForUpdates, palette: palette)
+                OrbitMacMenuBarFooterRow(
+                    title: OrbitL10n.tr("Settings…"),
+                    symbol: "gearshape",
+                    shortcut: store.shortcuts.effectiveChord(for: .openSettings).macDisplayString,
+                    palette: palette,
+                    action: onOpenSettings
+                )
+                OrbitMacMenuBarFooterRow(
+                    title: OrbitL10n.tr("Check for Updates…"),
+                    symbol: "arrow.down.circle",
+                    shortcut: "",
+                    palette: palette,
+                    action: onCheckForUpdates
+                )
                 OrbitMacHairline().padding(.vertical, 4)
-                hudFooterButton(title: OrbitL10n.tr("Quit Orbit"), symbol: "power", shortcut: "⌘Q", action: onQuit, palette: palette)
+                OrbitMacMenuBarFooterRow(
+                    title: OrbitL10n.tr("Quit Orbit"),
+                    symbol: "power",
+                    shortcut: "⌘Q",
+                    palette: palette,
+                    action: onQuit
+                )
             }
             .padding(8)
         }
@@ -855,16 +865,16 @@ private struct OrbitMacMenuBarHUDView: View {
             HStack(spacing: 6) {
                 OrbitProviderIcon(provider: item.agent.provider, size: 13)
                 Text(item.agent.title.isEmpty ? item.agent.agentId : item.agent.title)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
                 Spacer()
                 if let reason = approval?.reviewReasonLabel {
                     Text(reason)
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.warning)
                         .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
+                        .padding(.vertical, 2)
                         .background(palette.warning.opacity(0.14), in: Capsule())
                 }
             }
@@ -876,7 +886,7 @@ private struct OrbitMacMenuBarHUDView: View {
             }()
             if let detailText {
                 Text(detailText)
-                    .font(.system(size: 10.5, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(palette.fgSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -975,19 +985,58 @@ private struct OrbitMacMenuBarHUDView: View {
         }
     }
 
-    private func hudFooterButton(
-        title: String,
-        symbol: String,
-        shortcut: String,
-        disabled: Bool = false,
-        action: @escaping () -> Void,
-        palette: OrbitPalette
-    ) -> some View {
+}
+
+private struct OrbitMacMenuBarRunningRow: View {
+    let running: OrbitMacMenuBarRunningSession
+    let palette: OrbitPalette
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                OrbitProviderIcon(provider: running.provider, size: 12)
+                Text(running.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
+                Spacer()
+                Circle()
+                    .fill(palette.accentSky)
+                    .frame(width: 5, height: 5)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isHovered ? palette.activeRowFill : palette.subtleFill)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor()
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct OrbitMacMenuBarFooterRow: View {
+    let title: String
+    let symbol: String
+    let shortcut: String
+    var disabled: Bool = false
+    let palette: OrbitPalette
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
         Button(action: action) {
             HStack(spacing: 7) {
                 Image(systemName: symbol)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
+                    .foregroundStyle(isHovered && !disabled ? palette.fgPrimary : palette.fgMuted)
                     .frame(width: 14)
                 Text(title)
                     .font(.system(size: 12))
@@ -995,15 +1044,21 @@ private struct OrbitMacMenuBarHUDView: View {
                 Spacer()
                 if !shortcut.isEmpty {
                     Text(shortcut)
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.fgFaint)
                 }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isHovered && !disabled ? palette.subtleFill : Color.clear)
+            )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor(!disabled)
         .disabled(disabled)
+        .onHover { isHovered = $0 }
     }
 }

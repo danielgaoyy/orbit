@@ -295,7 +295,7 @@ struct OrbitMacSettingsShortcutsView: View {
                                     .fontWeight(.medium)
                                 Spacer()
                                 Text(row.keys)
-                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(palette.fgSecondary)
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 4)
@@ -420,7 +420,7 @@ struct OrbitMacSettingsShortcutsView: View {
                    !isCustom,
                    !isAltChordReassigned(alt, excluding: def.id) {
                     Text("\(OrbitL10n.tr("Also")): \(alt.macDisplayString)")
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.fgMuted)
                 }
             }
@@ -436,7 +436,7 @@ struct OrbitMacSettingsShortcutsView: View {
                             .fill(palette.danger)
                             .frame(width: 6, height: 6)
                         Text(OrbitL10n.tr("Press shortcut… (Esc to cancel)"))
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
@@ -452,7 +452,7 @@ struct OrbitMacSettingsShortcutsView: View {
                     startRecording(for: def.id)
                 } label: {
                     Text(effective.macDisplayString)
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundStyle(palette.fgPrimary)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)

@@ -51,9 +51,12 @@ struct WireOrchestrationConfig: Codable, Equatable, Sendable {
     var auto_cluster_enabled: Bool = false
     var keep_awake_while_running: Bool = true
     var default_session_mode: String? = nil
-    var default_session_mode_updated_at_ms: Int64? = nil
+    var default_session_mode_updated_at_ms: Int64 = 0
     var max_concurrent_subagents: UInt32 = 8
     var max_subagent_depth: UInt32 = 4
+    var subagent_stall_warn_secs: UInt64 = 300
+    var subagent_stall_pause_secs: UInt64 = 1800
+    var subagent_loop_warn_threshold: UInt32 = 5
 
     init() {}
 
@@ -68,9 +71,12 @@ struct WireOrchestrationConfig: Codable, Equatable, Sendable {
         auto_cluster_enabled = try c.decodeIfPresent(Bool.self, forKey: .auto_cluster_enabled) ?? false
         keep_awake_while_running = try c.decodeIfPresent(Bool.self, forKey: .keep_awake_while_running) ?? true
         default_session_mode = try c.decodeIfPresent(String.self, forKey: .default_session_mode)
-        default_session_mode_updated_at_ms = try c.decodeIfPresent(Int64.self, forKey: .default_session_mode_updated_at_ms)
+        default_session_mode_updated_at_ms = try c.decodeIfPresent(Int64.self, forKey: .default_session_mode_updated_at_ms) ?? 0
         max_concurrent_subagents = try c.decodeIfPresent(UInt32.self, forKey: .max_concurrent_subagents) ?? 8
         max_subagent_depth = try c.decodeIfPresent(UInt32.self, forKey: .max_subagent_depth) ?? 4
+        subagent_stall_warn_secs = try c.decodeIfPresent(UInt64.self, forKey: .subagent_stall_warn_secs) ?? 300
+        subagent_stall_pause_secs = try c.decodeIfPresent(UInt64.self, forKey: .subagent_stall_pause_secs) ?? 1800
+        subagent_loop_warn_threshold = try c.decodeIfPresent(UInt32.self, forKey: .subagent_loop_warn_threshold) ?? 5
     }
 }
 
@@ -398,13 +404,13 @@ struct OrbitPersonalRouterSectionContent: View {
                 }
             }
             .orbitSettingsScrollAnchor("settings.personalAgentEngineLabel", highlightedId: highlightedSettingId)
-            .orbitSettingsScrollAnchor("settings.hermesSource", highlightedId: highlightedSettingId)
 
             if routerDraftProvider == .acp {
-                TextField(OrbitL10n.tr("ACP Agent ID"), text: $routerDraftAcpId)
+                TextField(OrbitL10n.tr("Custom Agent ID"), text: $routerDraftAcpId)
             }
 
             TextField(OrbitL10n.tr("Model Override (blank = provider default)"), text: $routerDraftModel)
+                .orbitSettingsScrollAnchor("settings.hermesSource", highlightedId: highlightedSettingId)
 
             Picker(OrbitL10n.tr("Reasoning Effort"), selection: $routerDraftEffort) {
                 Text(OrbitL10n.tr("Default")).tag(ReasoningEffort?.none)

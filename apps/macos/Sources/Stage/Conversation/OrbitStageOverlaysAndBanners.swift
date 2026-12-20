@@ -1,0 +1,667 @@
+import AppKit
+import OrbitAppleDesign
+import SwiftUI
+
+// MARK: - Stage Overlays, Live Stall Banner, Compact Decision Footer & Turn Anchor Registry
+
+struct OrbitMacStageTopPaginationOverlay: View {
+    @Bindable var stageStore: OrbitStageStore
+    @Bindable var controller: OrbitMacStageConversationController
+    let isPaginatingJump: Bool
+    let compactMode: Bool
+
+    @Environment(\.orbitPalette) private var palette
+
+    var body: some View {
+        if stageStore.isLoadingOlderTurns || isPaginatingJump {
+            let trailingReserve = compactMode ? 0.0 : controller.overviewReserveWidth
+            let label = isPaginatingJump
+                ? OrbitL10n.tr("Jumping to earlier turn…")
+                : OrbitL10n.tr("Loading earlier turns…")
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(label)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .orbitLiquidGlassSurface(cornerRadius: 14)
+            .padding(.top, 10)
+            .padding(.trailing, trailingReserve)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+/// 24pt non-hit-testing bottom scroll fade mask so scrolling turns soften cleanly behind the floating Composer.
+struct OrbitMacStageBottomFadeMaskOverlay: View {
+    @Bindable var controller: OrbitMacStageConversationController
+    let canvasColor: Color
+
+    var body: some View {
+        if !controller.isNearBottom {
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                LinearGradient(
+                    colors: [
+                        canvasColor.opacity(0),
+                        canvasColor,
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 24)
+                .padding(.bottom, max(64, controller.bottomDockInset - 20))
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Dedicated empty state when the user rewound a conversation all the way back to turn zero.
+struct OrbitMacStageRewoundEmptyOverlay: View {
+    @Bindable var store: OrbitMacAppStore
+    let scopeKey: String
+    let cwd: String
+    let gitBranch: String?
+    let trailingReserve: CGFloat
+    let palette: OrbitPalette
+
+    var body: some View {
+        if store.ui.rewoundToZeroScopes.contains(scopeKey) {
+            let cleanBranch = gitBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasBranch = (cleanBranch?.isEmpty == false)
+            ZStack {
+                palette.canvas
+                    .ignoresSafeArea()
+                VStack(spacing: 12) {
+                    Image(systemName: "arrow.uturn.backward.circle")
+                        .font(.system(size: 24, weight: .light))
+                        .foregroundStyle(palette.fgFaint)
+                    Text(OrbitL10n.tr("Conversation rewound to beginning — edit prompt below to continue"))
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 440)
+                    if !cwd.isEmpty || hasBranch {
+                        HStack(spacing: 6) {
+                            if !cwd.isEmpty {
+                                Text(OrbitPathLogic.shortPath(cwd))
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(palette.fgMuted)
+                            }
+                            if !cwd.isEmpty && hasBranch {
+                                Text("·")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.fgFaint)
+                            }
+                            if let cleanBranch, !cleanBranch.isEmpty {
+                                OrbitLucideIcon(.gitBranch, size: 11)
+                                    .foregroundStyle(palette.fgMuted)
+                                Text(cleanBranch)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(palette.elevated, in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                    }
+                    HStack(spacing: 14) {
+                        HStack(spacing: 5) {
+                            OrbitMacKbdBadge("↵", compact: true)
+                            Text(OrbitL10n.tr("Send"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.fgFaint)
+                        }
+                        HStack(spacing: 5) {
+                            OrbitMacKbdBadge("⌘K", compact: true)
+                            Text(OrbitL10n.tr("Commands"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.fgFaint)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(24)
+                .padding(.bottom, 64)
+                .padding(.trailing, trailingReserve)
+            }
+            .environment(\.orbitPalette, palette)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+/// 5-second slow-hydration retry banner when initial Stage load takes longer than expected.
+struct OrbitMacStageSlowHydrationOverlay: View {
+    @Bindable var store: OrbitMacAppStore
+    let stageStore: OrbitStageStore?
+    let scopeKey: String
+    let hasKnownHistory: Bool
+    let hasTurns: Bool
+    let trailingReserve: CGFloat
+
+    @Environment(\.orbitPalette) private var palette
+    @State private var showRetryBanner: Bool = false
+    @State private var isRetrying: Bool = false
+
+    private var isHydrating: Bool {
+        !store.isDraftNewSession
+            && (stageStore?.isHydrating == true || (hasKnownHistory && !hasTurns))
+    }
+
+    var body: some View {
+        Group {
+            if showRetryBanner && isHydrating {
+                HStack(spacing: 10) {
+                    Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.warning)
+                    Text(OrbitL10n.tr("Still loading conversation history…"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.fgPrimary)
+                    Button {
+                        retryHydration()
+                    } label: {
+                        if isRetrying {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Text(OrbitL10n.tr("Retry"))
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isRetrying)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .orbitLiquidGlassSurface(cornerRadius: 14)
+                .padding(.top, 14)
+                .padding(.trailing, trailingReserve)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .task(id: "\(scopeKey)::\(isHydrating)") {
+            showRetryBanner = false
+            guard isHydrating else { return }
+            do {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, isHydrating else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                showRetryBanner = true
+            }
+        }
+    }
+
+    private func retryHydration() {
+        guard !isRetrying, let core = store.session?.core, let stageStore else { return }
+        isRetrying = true
+        Task { @MainActor in
+            await stageStore.refreshDelta(core: core, forceFull: true)
+            isRetrying = false
+        }
+    }
+}
+
+/// Crisp macOS 26 Liquid Glass stage-wide file drag-and-drop drop ring.
+struct OrbitMacStageFileDropOverlay: View {
+    @Bindable var store: OrbitMacAppStore
+    let trailingReserve: CGFloat
+
+    @Environment(\.orbitPalette) private var palette
+
+    var body: some View {
+        if store.ui.isStageFileDropTargeted {
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.06))
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(
+                        Color.accentColor.opacity(0.65),
+                        style: StrokeStyle(lineWidth: 2, dash: [7, 5])
+                    )
+
+                VStack(spacing: 8) {
+                    Image(systemName: "paperclip.circle.fill")
+                        .font(.system(size: 28, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                    Text(OrbitL10n.tr("Drop files to attach to prompt"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.fgPrimary)
+                    Text(OrbitL10n.tr("Files, images, PDFs & audio"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.fgSecondary)
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 16)
+                .orbitLiquidGlassSurface(cornerRadius: 18)
+            }
+            .padding(.top, 16)
+            .padding(.leading, 16)
+            .padding(.trailing, 16 + trailingReserve)
+            .padding(.bottom, 16)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+}
+
+/// Isolated Live Stall Detection Banner using deadline-based sleeping instead of a continuous
+/// 1Hz `TimelineView` + 30Hz `turns.last` observation. Mounted inside unified `OrbitStageBottomDockView`
+/// on Main Stage and inside `OrbitMacStageCompactDecisionFooter` on Subagent/Peer panes.
+struct OrbitMacStageLiveStallBanner: View {
+    @Bindable var store: OrbitMacAppStore
+    let stageStore: OrbitStageStore?
+    let scope: OrbitSessionScopeKey
+
+    @Environment(\.orbitPalette) private var palette
+    @State private var activeStall: OrbitLiveStallState?
+    @State private var isInterrupting: Bool = false
+
+    private var isForegroundRunning: Bool {
+        stageStore?.agentCard?.isForegroundRunning ?? false
+    }
+
+    private static func phaseLabel(for phase: FfiForegroundTurnPhase?) -> String {
+        switch phase {
+        case .thinking: return "thinking"
+        case .working: return "working"
+        case .responding: return "responding"
+        case .compacting: return "compacting"
+        case nil: return "running"
+        }
+    }
+
+    var body: some View {
+        let running = isForegroundRunning
+        let isVisible = OrbitMacAppVisibilityState.shared.isVisible
+        let offline = store.ui.isNetworkOffline
+        let queuedCount = stageStore?.agentCard?.queuedPrompts.count ?? 0
+
+        Group {
+            if running, let stall = activeStall {
+                stallBannerView(stall: stall)
+            }
+        }
+        .task(id: "\(scope.storageKey)::\(running)::\(isVisible)::\(offline)::\(queuedCount)") {
+            guard running && isVisible else {
+                if activeStall != nil { activeStall = nil }
+                return
+            }
+            while !Task.isCancelled {
+                let card = stageStore?.agentCard
+                guard card?.isForegroundRunning == true else {
+                    activeStall = nil
+                    return
+                }
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+                let lastTurn = stageStore?.turns.last
+                let startedAtMs = lastTurn?.startedAtMs ?? card?.foregroundStartedAtMs ?? nowMs
+                let lastActivityMs = lastTurn?.latestActivityMs ?? card?.foregroundStartedAtMs
+                let lastVisibleProgressMs = lastTurn?.latestVisibleProgressMs ?? lastTurn?.latestActivityMs
+                let liveQueuedCount = card?.queuedPrompts.count ?? 0
+                let stall = OrbitStageParityLogic.computeLiveStallState(
+                    nowMs: nowMs,
+                    startedAtMs: startedAtMs,
+                    lastActivityMs: lastActivityMs,
+                    lastVisibleProgressMs: lastVisibleProgressMs,
+                    isNetworkOffline: store.ui.isNetworkOffline,
+                    stallLabel: Self.phaseLabel(for: card?.foregroundPhase),
+                    queuedNotificationCount: liveQueuedCount
+                )
+
+                let shouldShow = stall.isSilentStall || stall.isThinkingStall || stall.showInterruptContinue
+                if shouldShow {
+                    activeStall = stall
+                    do {
+                        try await Task.sleep(nanoseconds: 1_000_000_000)
+                    } catch {
+                        return
+                    }
+                } else {
+                    if activeStall != nil {
+                        activeStall = nil
+                    }
+                    let lastAct = lastActivityMs ?? startedAtMs
+                    let lastVis = lastVisibleProgressMs ?? startedAtMs
+                    let untilSilentMs = max(1_000, 30_000 - max(0, nowMs - lastAct))
+                    let untilThinkingMs = max(1_000, 90_000 - max(0, nowMs - lastVis))
+                    let untilQueuedMs: Int64 = liveQueuedCount > 0
+                        ? max(1_000, 15_000 - max(0, nowMs - lastAct))
+                        : Int64.max
+                    let sleepMs = min(10_000, min(untilSilentMs, min(untilThinkingMs, untilQueuedMs)))
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(max(1_000, sleepMs)) * 1_000_000)
+                    } catch {
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func stallBannerView(stall: OrbitLiveStallState) -> some View {
+        let headline: String = {
+            if stall.isThinkingStall {
+                return OrbitL10n.tr("Extended thinking — no visible output yet")
+            }
+            if stall.showInterruptContinue && !stall.isSilentStall {
+                return OrbitL10n.tr("Queued message waiting for turn progress")
+            }
+            return OrbitL10n.tr("Response is taking longer than usual")
+        }()
+        let elapsedText = OrbitMacStageLogic.formatCompactDuration(ms: stall.elapsedMs)
+
+        return HStack(spacing: 10) {
+            Image(systemName: "hourglass")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(palette.warning)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(headline)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
+                Text(OrbitL10n.fmt("Running for %@", elapsedText))
+                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(palette.fgSecondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                triggerInterruptAndContinue()
+            } label: {
+                if isInterrupting {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Text(OrbitL10n.tr("Interrupt & Continue"))
+                        .font(.system(size: 12, weight: .semibold))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(palette.warning)
+            .controlSize(.small)
+            .disabled(isInterrupting)
+
+            Button(OrbitL10n.tr("Stop")) {
+                stopScopedAgent()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isInterrupting)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .orbitLiquidGlassSurface(cornerRadius: 14)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(palette.warning.opacity(0.45), lineWidth: 0.75)
+        )
+    }
+
+    private func triggerInterruptAndContinue() {
+        guard !isInterrupting else { return }
+        isInterrupting = true
+        Task { @MainActor in
+            await store.interruptAgentAndContinue(
+                hostId: scope.hostId,
+                agentId: scope.agentId,
+                followUpPrompt: nil
+            )
+            isInterrupting = false
+        }
+    }
+
+    private func stopScopedAgent() {
+        if store.activeScope == scope {
+            store.stopActiveAgent()
+            return
+        }
+        guard let core = store.session?.core else { return }
+        let hostId = scope.hostId
+        let agentId = scope.agentId
+        Task { @MainActor in
+            await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+                core.interruptAgent(hostId: hostId, agentId: agentId)
+            }
+        }
+    }
+}
+
+/// Standalone inline floating dock used ONLY when `OrbitMacStageConversationView` is hosted outside
+/// `OrbitStageContainerViewController` (`mountsInlineDecisionsDeck == true`).
+struct OrbitMacStageFloatingDockOverlay: View {
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var preferences: OrbitMacWindowPreferences
+    @Bindable var controller: OrbitMacStageConversationController
+    let stageStore: OrbitStageStore?
+    let scope: OrbitSessionScopeKey
+    let maxColumnWidth: CGFloat
+    let horizontalInset: CGFloat
+    let trailingReserve: CGFloat
+    let includePendingDecisions: Bool
+
+    var body: some View {
+        OrbitLiquidGlassGroup(spacing: 8) {
+            VStack(spacing: 8) {
+                OrbitMacStageLiveStallBanner(
+                    store: store,
+                    stageStore: stageStore,
+                    scope: scope
+                )
+
+                OrbitMacStageFailoverDock(
+                    store: store,
+                    preferences: preferences,
+                    hostId: scope.hostId,
+                    agentId: scope.agentId
+                )
+
+                if includePendingDecisions, let stageStore {
+                    OrbitMacStagePendingDecisionsDeck(
+                        store: store,
+                        preferences: preferences,
+                        stageStore: stageStore,
+                        hostId: scope.hostId,
+                        agentId: scope.agentId
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: maxColumnWidth)
+        .padding(.leading, horizontalInset)
+        .padding(.trailing, horizontalInset + trailingReserve)
+        .padding(.bottom, max(96, controller.bottomDockInset + 8))
+    }
+}
+
+/// Subagent / Peer compact viewport footer mounting Live Stall + Failover + Pending Decisions (scoped to Inspector focus).
+struct OrbitMacStageCompactDecisionFooter: View {
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var preferences: OrbitMacWindowPreferences
+    let stageStore: OrbitStageStore?
+    let scope: OrbitSessionScopeKey
+
+    var body: some View {
+        OrbitLiquidGlassGroup(spacing: 8) {
+            VStack(spacing: 6) {
+                OrbitMacStageLiveStallBanner(
+                    store: store,
+                    stageStore: stageStore,
+                    scope: scope
+                )
+
+                OrbitMacStageFailoverDock(
+                    store: store,
+                    preferences: preferences,
+                    hostId: scope.hostId,
+                    agentId: scope.agentId
+                )
+
+                if let stageStore {
+                    OrbitMacStagePendingDecisionsDeck(
+                        store: store,
+                        preferences: preferences,
+                        stageStore: stageStore,
+                        hostId: scope.hostId,
+                        agentId: scope.agentId,
+                        isInspectorSurface: true
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+    }
+}
+
+struct OrbitMacStageJumpToLatestOverlay: View {
+    @Bindable var controller: OrbitMacStageConversationController
+    let stageStore: OrbitStageStore?
+    var compactMode: Bool = false
+
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let showButton = !controller.isNearBottom && (stageStore?.hasTurns == true)
+        let isRunning = showButton && (stageStore?.agentCard?.isForegroundRunning ?? false)
+        let shouldPulse = isRunning && !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
+        let bottomInset: CGFloat = compactMode ? 16 : max(96, controller.bottomDockInset - 2)
+        let trailingInset: CGFloat = compactMode ? 0 : controller.overviewReserveWidth
+
+        VStack {
+            Spacer()
+            if showButton {
+                Button {
+                    controller.requestScrollToBottom()
+                } label: {
+                    jumpToLatestCircleSurface {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .symbolEffect(
+                                .pulse.byLayer,
+                                options: .repeating.speed(0.75),
+                                isActive: shouldPulse
+                            )
+                    }
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(isRunning ? OrbitL10n.tr("Running") : "")
+                .help(OrbitL10n.tr("Jump to latest"))
+                .padding(.bottom, bottomInset)
+                .padding(.trailing, trailingInset)
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: showButton)
+    }
+
+    @ViewBuilder
+    private func jumpToLatestCircleSurface<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content()
+                .frame(width: 30, height: 30)
+                .glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            content()
+                .frame(width: 30, height: 30)
+                .background(
+                    Circle()
+                        .fill(.regularMaterial)
+                        .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2)
+                )
+                .overlay(Circle().strokeBorder(palette.borderDefault, lineWidth: 0.5))
+        }
+    }
+}
+
+struct OrbitMacRewindSheetPresenter: View {
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var rewindState: OrbitStageRewindSheetState
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .sheet(isPresented: Binding(
+                get: { rewindState.request != nil },
+                set: {
+                    if !$0 {
+                        rewindState.request = nil
+                    }
+                }
+            )) {
+                if let req = rewindState.request {
+                    OrbitMacStageRewindSheet(
+                        store: store,
+                        hostId: req.hostId,
+                        agentId: req.agentId,
+                        toBeforeSeq: req.seq,
+                        promptText: req.promptText,
+                        onDismiss: {
+                            rewindState.request = nil
+                        }
+                    )
+                }
+            }
+    }
+}
+
+// MARK: - Zero-Render Turn Frame Registry (Outline Jump Rail & Exact Turn Scrolling)
+
+@MainActor
+final class OrbitMacStageTurnAnchorRegistry {
+    private(set) var framesByKey: [String: CGRect] = [:]
+
+    func update(turnKey: String, frame: CGRect) {
+        guard frame.height > 0 else { return }
+        framesByKey[turnKey] = frame
+    }
+
+    func frame(for turnKey: String) -> CGRect? {
+        framesByKey[turnKey]
+    }
+
+    func removeAll() {
+        framesByKey.removeAll(keepingCapacity: true)
+    }
+
+    func prune(keeping validKeys: Set<String>) {
+        guard framesByKey.count > validKeys.count + 8 else { return }
+        framesByKey = framesByKey.filter { validKeys.contains($0.key) }
+    }
+}
+
+struct OrbitMacTurnFrameReporter: View {
+    static let coordinateSpaceName = "orbitStageScrollContent"
+    let turnKey: String
+    let anchorRegistry: OrbitMacStageTurnAnchorRegistry
+
+    var body: some View {
+        GeometryReader { proxy in
+            let rect = proxy.frame(in: .named(Self.coordinateSpaceName))
+            Color.clear
+                .onAppear {
+                    anchorRegistry.update(turnKey: turnKey, frame: rect)
+                }
+                .onChange(of: rect) { _, nextRect in
+                    anchorRegistry.update(turnKey: turnKey, frame: nextRect)
+                }
+        }
+    }
+}

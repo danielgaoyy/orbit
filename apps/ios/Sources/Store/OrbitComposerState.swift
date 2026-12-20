@@ -867,7 +867,7 @@ extension OrbitIosStore {
         let providerSnap = selectedProvider
         let cwdSnap = activeCwd
         let gitStagedSnap = gitStagedMode
-        let gitRawDiffSnap = gitReview?.rawDiff
+        let gitRawDiffSnap = activeScopedGitReview?.rawDiff
         let ffiInputs = Self.buildParityComposerInputs(
             contexts: mergedContexts,
             quotes: draftQuotes,
@@ -1037,7 +1037,7 @@ extension OrbitIosStore {
             contexts: item.attachedContexts,
             quotes: item.quotedDiffSnippets,
             gitStagedMode: gitStagedMode,
-            gitRawDiff: gitReview?.rawDiff
+            gitRawDiff: activeScopedGitReview?.rawDiff
         )
         let messageId = "u_q_\(item.id)"
 

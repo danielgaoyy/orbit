@@ -14,6 +14,7 @@ public struct OrbitMacPairingQrCard: View {
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
     @State private var copiedFeedback: Bool = false
+    @State private var copiedResetTask: Task<Void, Never>?
 
     public init(store: OrbitMacAppStore, hostId: String, qrSize: CGFloat = 200) {
         self.store = store
@@ -73,12 +74,14 @@ public struct OrbitMacPairingQrCard: View {
                         OrbitMacModalFormat.copyToPasteboard(pairingUri)
                         copiedFeedback = true
                         store.showToast(OrbitL10n.tr("Copied pairing URI"), style: .success)
-                        Task { @MainActor in
+                        copiedResetTask?.cancel()
+                        copiedResetTask = Task { @MainActor in
                             do {
                                 try await Task.sleep(nanoseconds: 1_800_000_000)
                             } catch {
                                 return
                             }
+                            guard !Task.isCancelled else { return }
                             copiedFeedback = false
                         }
                     }
@@ -103,6 +106,10 @@ public struct OrbitMacPairingQrCard: View {
         }
         .task(id: hostId) {
             await loadPairingUri()
+        }
+        .onDisappear {
+            copiedResetTask?.cancel()
+            copiedResetTask = nil
         }
     }
 
@@ -245,6 +252,7 @@ public struct OrbitMacOnboardingSheet: View {
     @State private var cliInstallStatus: String?
     @State private var addedProjects: [String] = []
     @State private var copiedHintId: String?
+    @State private var copiedHintResetTask: Task<Void, Never>?
     @State private var lastReprobeAt: Date = .distantPast
     @State private var actionError: String?
 
@@ -400,6 +408,10 @@ public struct OrbitMacOnboardingSheet: View {
         .environment(\.orbitPalette, palette)
         .task {
             await probeLocalEnvironment(force: true)
+        }
+        .onDisappear {
+            copiedHintResetTask?.cancel()
+            copiedHintResetTask = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             guard step == 0 else { return }
@@ -571,12 +583,14 @@ public struct OrbitMacOnboardingSheet: View {
                     ) {
                         OrbitMacModalFormat.copyToPasteboard(commandHint)
                         copiedHintId = row.id
-                        Task { @MainActor in
+                        copiedHintResetTask?.cancel()
+                        copiedHintResetTask = Task { @MainActor in
                             do {
                                 try await Task.sleep(nanoseconds: 1_600_000_000)
                             } catch {
                                 return
                             }
+                            guard !Task.isCancelled else { return }
                             if copiedHintId == row.id { copiedHintId = nil }
                         }
                     }

@@ -74,100 +74,106 @@ public struct OrbitMacSettingsContextSkillsHooksView: View {
                 let workspaces = OrbitSettingsHostScope.workspaceOptions(for: hid, store: store)
                 let isLocal = store.isHostLocal(hid)
 
-                VStack(spacing: 0) {
-                    VStack(spacing: 8) {
-                        HStack(spacing: 12) {
-                            Picker("", selection: $activeTab) {
-                                ForEach(SubTab.allCases) { tab in
-                                    Text(tab.title).tag(tab)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .frame(maxWidth: 520)
-                            Spacer()
-                        }
-
-                        HStack(spacing: 8) {
-                            Image(systemName: "folder")
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.fgMuted)
-                            Text(OrbitL10n.tr("Workspace"))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(palette.fgSecondary)
-                            if !workspaces.isEmpty {
-                                Picker("", selection: $selectedWorkspaceCwd) {
-                                    ForEach(workspaces, id: \.self) { path in
-                                        Text(OrbitPathLogic.compactPath(path)).tag(path)
-                                    }
-                                    if !selectedWorkspaceCwd.isEmpty && !workspaces.contains(selectedWorkspaceCwd) {
-                                        Text(OrbitPathLogic.compactPath(selectedWorkspaceCwd)).tag(selectedWorkspaceCwd)
+                OrbitSettingsScrollContainer(
+                    highlightedSettingId: highlightedSettingId == "context.workspace" ? highlightedSettingId : nil,
+                    jumpNonce: jumpNonce
+                ) {
+                    VStack(spacing: 0) {
+                        VStack(spacing: 8) {
+                            HStack(spacing: 12) {
+                                Picker("", selection: $activeTab) {
+                                    ForEach(SubTab.allCases) { tab in
+                                        Text(tab.title).tag(tab)
                                     }
                                 }
+                                .pickerStyle(.segmented)
                                 .labelsHidden()
-                                .frame(maxWidth: 340)
-                            } else {
-                                TextField(OrbitL10n.tr("/path/to/workspace"), text: $selectedWorkspaceCwd)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(maxWidth: 340)
+                                .frame(maxWidth: 520)
+                                Spacer()
                             }
-                            if isLocal {
-                                Button(OrbitL10n.tr("Browse…")) {
-                                    Task { @MainActor in
-                                        if let chosen = await OrbitSettingsFilePanel.chooseOpenPath(
-                                            canChooseDirectories: true,
-                                            canChooseFiles: false
-                                        ) {
-                                            selectedWorkspaceCwd = chosen
+
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.fgMuted)
+                                Text(OrbitL10n.tr("Workspace"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(palette.fgSecondary)
+                                if !workspaces.isEmpty {
+                                    Picker("", selection: $selectedWorkspaceCwd) {
+                                        ForEach(workspaces, id: \.self) { path in
+                                            Text(OrbitPathLogic.compactPath(path)).tag(path)
+                                        }
+                                        if !selectedWorkspaceCwd.isEmpty && !workspaces.contains(selectedWorkspaceCwd) {
+                                            Text(OrbitPathLogic.compactPath(selectedWorkspaceCwd)).tag(selectedWorkspaceCwd)
                                         }
                                     }
+                                    .labelsHidden()
+                                    .frame(maxWidth: 340)
+                                } else {
+                                    TextField(OrbitL10n.tr("/path/to/workspace"), text: $selectedWorkspaceCwd)
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(maxWidth: 340)
                                 }
-                                .controlSize(.small)
+                                if isLocal {
+                                    Button(OrbitL10n.tr("Browse…")) {
+                                        let capturedHostId = hid
+                                        Task { @MainActor in
+                                            if let chosen = await OrbitSettingsFilePanel.chooseOpenPath(
+                                                canChooseDirectories: true,
+                                                canChooseFiles: false
+                                            ), OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: resolvedHostId, store: store) {
+                                                selectedWorkspaceCwd = chosen
+                                            }
+                                        }
+                                    }
+                                    .controlSize(.small)
+                                }
+                                Spacer()
                             }
-                            Spacer()
+                            .orbitSettingsScrollAnchor("context.workspace", highlightedId: highlightedSettingId)
                         }
-                        .orbitSettingsHighlight(active: highlightedSettingId == "context.workspace", accent: nil)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .background(.bar)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .background(.bar)
 
-                    OrbitMacHairline()
+                        OrbitMacHairline()
 
-                    switch activeTab {
-                    case .skills:
-                        OrbitSkillsManagementTab(
-                            store: store,
-                            hostId: hid,
-                            cwd: selectedWorkspaceCwd,
-                            highlightedSettingId: highlightedSettingId,
-                            jumpNonce: jumpNonce
-                        )
-                    case .instructionsAndRules:
-                        OrbitInstructionsAndPathRulesTab(
-                            store: store,
-                            hostId: hid,
-                            cwd: selectedWorkspaceCwd,
-                            mode: $instructionsMode,
-                            highlightedSettingId: highlightedSettingId,
-                            jumpNonce: jumpNonce
-                        )
-                    case .memory:
-                        OrbitProjectMemoryTab(
-                            store: store,
-                            hostId: hid,
-                            cwd: selectedWorkspaceCwd,
-                            highlightedSettingId: highlightedSettingId,
-                            jumpNonce: jumpNonce
-                        )
-                    case .hooks:
-                        OrbitLifecycleHooksTab(
-                            store: store,
-                            hostId: hid,
-                            cwd: selectedWorkspaceCwd,
-                            highlightedSettingId: highlightedSettingId,
-                            jumpNonce: jumpNonce
-                        )
+                        switch activeTab {
+                        case .skills:
+                            OrbitSkillsManagementTab(
+                                store: store,
+                                hostId: hid,
+                                cwd: selectedWorkspaceCwd,
+                                highlightedSettingId: highlightedSettingId,
+                                jumpNonce: jumpNonce
+                            )
+                        case .instructionsAndRules:
+                            OrbitInstructionsAndPathRulesTab(
+                                store: store,
+                                hostId: hid,
+                                cwd: selectedWorkspaceCwd,
+                                mode: $instructionsMode,
+                                highlightedSettingId: highlightedSettingId,
+                                jumpNonce: jumpNonce
+                            )
+                        case .memory:
+                            OrbitProjectMemoryTab(
+                                store: store,
+                                hostId: hid,
+                                cwd: selectedWorkspaceCwd,
+                                highlightedSettingId: highlightedSettingId,
+                                jumpNonce: jumpNonce
+                            )
+                        case .hooks:
+                            OrbitLifecycleHooksTab(
+                                store: store,
+                                hostId: hid,
+                                cwd: selectedWorkspaceCwd,
+                                highlightedSettingId: highlightedSettingId,
+                                jumpNonce: jumpNonce
+                            )
+                        }
                     }
                 }
                 .onAppear {

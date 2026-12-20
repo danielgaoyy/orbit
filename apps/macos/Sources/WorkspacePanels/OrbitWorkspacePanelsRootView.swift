@@ -53,8 +53,11 @@ func orbitPresentSheetAnchoredOpenPanel(
             onPick(url)
         }
     }
-    if let window = NSApp?.keyWindow ?? NSApp?.mainWindow {
-        panel.beginSheetModal(for: window, completionHandler: handler)
+    if var targetWindow = NSApp?.keyWindow ?? NSApp?.mainWindow {
+        while let sheet = targetWindow.attachedSheet {
+            targetWindow = sheet
+        }
+        panel.beginSheetModal(for: targetWindow, completionHandler: handler)
     } else {
         panel.begin(completionHandler: handler)
     }
@@ -356,11 +359,7 @@ enum OrbitAutomationsTimeHelpers {
 
     static func formatRelativeMs(_ timestampMs: UInt64?) -> String {
         guard let ts = timestampMs, ts > 0 else { return "" }
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-        return OrbitPersonalAgentBriefingModel.formatBriefingElapsed(
-            timestampMs: Int64(clamping: ts),
-            nowMs: nowMs
-        )
+        return OrbitMacStageLogic.formatRelativeTime(timestampMs: Int64(clamping: ts))
     }
 }
 

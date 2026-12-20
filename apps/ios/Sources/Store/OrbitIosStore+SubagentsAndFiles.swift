@@ -838,13 +838,21 @@ extension OrbitIosStore {
 
     // MARK: - Checkpoint Rewind
 
-    public func rewindAgent(toBeforeSeq seq: UInt64, restoreFiles: Bool) {
-        guard let hid = selectedHostId,
-              let aid = selectedAgentId,
+    public func rewindAgent(
+        toBeforeSeq seq: UInt64,
+        restoreFiles: Bool,
+        hostId: String? = nil,
+        agentId: String? = nil
+    ) {
+        let explicitHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitAgent = agentId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hid = (explicitHost?.isEmpty == false ? explicitHost : selectedHostId),
+              let aid = (explicitAgent?.isEmpty == false ? explicitAgent : selectedAgentId),
               let coreRef = core,
               let requestScope = captureHostScope(hostId: hid) else {
             return
         }
+        let targetedActiveSession = (hid == selectedHostId && aid == selectedAgentId)
         let capturedSelectionGen = stageSelectionGeneration
         hapticMedium()
         showToast(restoreFiles ? OrbitL10n.tr("Rewinding conversation & files…") : OrbitL10n.tr("Rewinding conversation…"))
@@ -863,17 +871,17 @@ extension OrbitIosStore {
                 if self.hosts.contains(where: { $0.hostId == hid }) {
                     self.reloadHostDetail(hid)
                 }
-                guard self.isScopeCurrent(requestScope),
-                      self.selectedHostId == hid,
-                      self.selectedAgentId == aid,
-                      self.stageSelectionGeneration == capturedSelectionGen else {
-                    return
+                guard self.isScopeCurrent(requestScope) else { return }
+                let isStillActiveSession = self.selectedHostId == hid
+                    && self.selectedAgentId == aid
+                    && (!targetedActiveSession || self.stageSelectionGeneration == capturedSelectionGen)
+                if isStillActiveSession {
+                    if let prompt = result.restoredPrompt, !prompt.isEmpty, self.composerText.isEmpty {
+                        self.composerText = prompt
+                    }
+                    self.reloadAgentStage(hostId: hid, agentId: aid)
+                    self.refreshGitReview()
                 }
-                if let prompt = result.restoredPrompt, !prompt.isEmpty, self.composerText.isEmpty {
-                    self.composerText = prompt
-                }
-                self.reloadAgentStage(hostId: hid, agentId: aid)
-                self.refreshGitReview()
                 self.hapticSuccess()
                 let msg = result.restoredFiles > 0
                     ? "Rewound (\(result.restoredFiles) files restored)"
@@ -882,12 +890,13 @@ extension OrbitIosStore {
             } catch {
                 guard let self,
                       self.core === coreRef,
-                      self.isScopeCurrent(requestScope),
-                      self.selectedHostId == hid,
-                      self.selectedAgentId == aid,
-                      self.stageSelectionGeneration == capturedSelectionGen else {
+                      self.isScopeCurrent(requestScope) else {
                     return
                 }
+                let isStillActiveSession = self.selectedHostId == hid
+                    && self.selectedAgentId == aid
+                    && (!targetedActiveSession || self.stageSelectionGeneration == capturedSelectionGen)
+                guard !targetedActiveSession || isStillActiveSession else { return }
                 if case let FfiOrbitError.Core(detail) = error {
                     self.lastError = detail
                 } else {
@@ -949,14 +958,18 @@ extension OrbitIosStore {
 
         Task { @MainActor [weak self] in
             do {
-                let reqId: String = try await Task.detached(priority: .userInitiated) {
+                let reqId: String = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     try coreRef.askSideQuestion(req: req, listener: listener)
-                }.value
-                guard let self else { return }
+                }
+                guard let self,
+                      self.core === coreRef,
+                      self.hosts.contains(where: { $0.hostId == hid }) else { return }
                 if self.cancelledSideQuestionEntryIds.remove(entry.id) != nil {
                     if !reqId.isEmpty {
-                        Task.detached(priority: .userInitiated) {
-                            _ = try? coreRef.cancelSideQuestion(hostId: hid, requestId: reqId)
+                        Task {
+                            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                                _ = try? coreRef.cancelSideQuestion(hostId: hid, requestId: reqId)
+                            }
                         }
                     }
                     return
@@ -968,7 +981,9 @@ extension OrbitIosStore {
                     self.sideQuestionsByScope[scopeKey] = items
                 }
             } catch {
-                guard let self else { return }
+                guard let self,
+                      self.core === coreRef,
+                      self.hosts.contains(where: { $0.hostId == hid }) else { return }
                 let detail: String
                 if case let FfiOrbitError.Core(msg) = error {
                     detail = msg
@@ -1197,25 +1212,33 @@ extension OrbitIosStore {
             isPromotingSideQuestion = false
             return
         }
+        let hostEpoch = hostSelectionEpoch
         hapticMedium()
         Task { @MainActor [weak self] in
             defer { self?.isPromotingSideQuestion = false }
             do {
-                let resultJson: String = try await Task.detached(priority: .userInitiated) {
+                let resultJson: String = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     try coreRef.promoteSideQuestionToSessionJson(reqJson: json)
-                }.value
-                guard let self else { return }
+                }
+                guard let self,
+                      self.core === coreRef,
+                      self.hosts.contains(where: { $0.hostId == hid }) else { return }
                 if let rData = resultJson.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: rData) as? [String: Any],
                    let agentObj = obj["agent"] as? [String: Any],
                    let newAgentId = agentObj["agent_id"] as? String {
-                    self.activeSheet = nil
                     self.reloadHostDetail(hid)
-                    self.selectAgent(hostId: hid, agentId: newAgentId)
+                    if self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch {
+                        self.activeSheet = nil
+                        self.selectAgent(hostId: hid, agentId: newAgentId)
+                    }
                     self.showToast(worktree ? OrbitL10n.tr("Promoted in new Git worktree") : OrbitL10n.tr("Promoted to session"))
                 }
             } catch {
-                guard let self else { return }
+                guard let self,
+                      self.core === coreRef,
+                      self.selectedHostId == hid,
+                      self.hostSelectionEpoch == hostEpoch else { return }
                 self.showToast(OrbitErrorFormatter.humanize(error), isWarning: true)
             }
         }

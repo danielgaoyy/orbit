@@ -297,6 +297,19 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
             ? .monospacedSystemFont(ofSize: size, weight: weight)
             : .systemFont(ofSize: size, weight: weight)
 
+        func applySymbolicTraits(_ traits: NSFontDescriptor.SymbolicTraits, to base: NSFont) -> NSFont {
+            let merged = base.fontDescriptor.symbolicTraits.union(traits)
+            guard let styled = NSFont(descriptor: base.fontDescriptor.withSymbolicTraits(merged), size: size) else {
+                return base
+            }
+            if let baseFamily = base.familyName,
+               let styledFamily = styled.familyName,
+               styledFamily.caseInsensitiveCompare(baseFamily) != .orderedSame {
+                return base
+            }
+            return styled
+        }
+
         if let cleanFamily = OrbitFontFamilySettings.normalizeFamilyName(family) {
             let familyDescriptor = NSFontDescriptor(fontAttributes: [.family: cleanFamily])
             if italic {
@@ -306,7 +319,8 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
                         NSFontDescriptor.TraitKey.symbolic: NSFontDescriptor.SymbolicTraits.italic.rawValue,
                     ]
                 ])
-                if let matched = NSFont(descriptor: italicDesc, size: size) {
+                if let matched = NSFont(descriptor: italicDesc, size: size),
+                   matched.familyName?.caseInsensitiveCompare(cleanFamily) == .orderedSame {
                     return matched
                 }
             }
@@ -314,11 +328,10 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
             let weightedDesc = familyDescriptor.addingAttributes([
                 .traits: [NSFontDescriptor.TraitKey.weight: weight]
             ])
-            if let weighted = NSFont(descriptor: weightedDesc, size: size) {
+            if let weighted = NSFont(descriptor: weightedDesc, size: size),
+               weighted.familyName?.caseInsensitiveCompare(cleanFamily) == .orderedSame {
                 if italic {
-                    var traits = weighted.fontDescriptor.symbolicTraits
-                    traits.insert(.italic)
-                    return NSFont(descriptor: weighted.fontDescriptor.withSymbolicTraits(traits), size: size) ?? weighted
+                    return applySymbolicTraits(.italic, to: weighted)
                 }
                 return weighted
             }
@@ -328,18 +341,15 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
                 guard italic || wantsBold else {
                     return postScriptNamed
                 }
-                var traits = postScriptNamed.fontDescriptor.symbolicTraits
+                var traits: NSFontDescriptor.SymbolicTraits = []
                 if italic { traits.insert(.italic) }
                 if wantsBold { traits.insert(.bold) }
-                return NSFont(descriptor: postScriptNamed.fontDescriptor.withSymbolicTraits(traits), size: size)
-                    ?? postScriptNamed
+                return applySymbolicTraits(traits, to: postScriptNamed)
             }
         }
 
         if italic {
-            var traits = fallback.fontDescriptor.symbolicTraits
-            traits.insert(.italic)
-            return NSFont(descriptor: fallback.fontDescriptor.withSymbolicTraits(traits), size: size) ?? fallback
+            return applySymbolicTraits(.italic, to: fallback)
         }
         return fallback
     }

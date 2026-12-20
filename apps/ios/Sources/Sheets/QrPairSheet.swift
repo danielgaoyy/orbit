@@ -63,7 +63,7 @@ struct QrPairSheet: View {
 
         NavigationStack {
             VStack(spacing: 0) {
-                if let bannerError = inlineErrorMessage ?? store.lastError, !bannerError.isEmpty {
+                if let bannerError = inlineErrorMessage, !bannerError.isEmpty {
                     HStack(spacing: OrbitSpacing.sm) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(OrbitTypography.iconSmall)
@@ -77,7 +77,6 @@ struct QrPairSheet: View {
                         Button {
                             OrbitHaptics.trigger(.selection)
                             inlineErrorMessage = nil
-                            store.clearError()
                         } label: {
                             Image(systemName: "xmark")
                                 .font(OrbitTypography.iconMicro)
@@ -126,7 +125,7 @@ struct QrPairSheet: View {
                     }
                     .disabled(isSubmitting)
                     .scrollDismissesKeyboard(.interactively)
-                    .onChange(of: isUriFieldFocused) { focused in
+                    .onChange(of: isUriFieldFocused) { _, focused in
                         scrollToSubmitTask?.cancel()
                         scrollToSubmitTask = nil
                         guard focused else { return }
@@ -232,7 +231,6 @@ struct QrPairSheet: View {
             inlineErrorMessage = OrbitL10n.tr("Enter a valid orbit://pair or orbit://sync-login URI.")
             return
         }
-        store.clearError()
         inlineErrorMessage = nil
         isTorchOn = false
         if !fromCamera { manualUri = trimmed }
@@ -247,10 +245,14 @@ struct QrPairSheet: View {
                                 uri: trimmed, fromCamera: fromCamera)
             }
         } else {
-            store.pairHostAsync(uri: trimmed) { ok in
-                completePairing(ok: ok, error: store.lastError ?? OrbitL10n.tr("Could not pair with this URI. Check host reachability and secret."),
-                                uri: trimmed, fromCamera: fromCamera)
-            }
+            store.pairHostAsync(uri: trimmed, onResult: { ok, pairErr in
+                completePairing(
+                    ok: ok,
+                    error: pairErr ?? OrbitL10n.tr("Could not pair with this URI. Check host reachability and secret."),
+                    uri: trimmed,
+                    fromCamera: fromCamera
+                )
+            })
         }
     }
 

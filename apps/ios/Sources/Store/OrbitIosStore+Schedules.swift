@@ -248,57 +248,89 @@ extension OrbitIosStore {
         showToast(OrbitL10n.tr("Deleted automation"))
     }
 
+    public static func scheduleRunsCacheKey(hostId: String, scheduleId: String) -> String {
+        "\(hostId)\u{1F}\(scheduleId)"
+    }
+
     public func fetchScheduleRunsConfirmed(
         hostId: String? = nil, scheduleId: String, limit: UInt32? = 20
     ) async -> OrbitScopedRpcOutcome<[FfiScheduleRunRecord]> {
-        await runScopedCoreRpc(hostId: hostId) { core, hid in
+        let resolvedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetHost = (resolvedHost?.isEmpty == false) ? resolvedHost : selectedHostId
+        let outcome = await runScopedCoreRpc(hostId: hostId) { core, hid in
             try core.fetchScheduleRunsConfirmed(hostId: hid, scheduleId: scheduleId, limit: limit)
         }
+        if case let .success(runs) = outcome, let hid = targetHost, !hid.isEmpty {
+            let cacheKey = Self.scheduleRunsCacheKey(hostId: hid, scheduleId: scheduleId)
+            if scheduleRunsCache[cacheKey] != runs {
+                scheduleRunsCache[cacheKey] = runs
+            }
+        }
+        return outcome
     }
 
-    public func fetchScheduleRuns(_ scheduleId: String) {
-        guard let hid = selectedHostId, let core else { return }
-        let capturedEpoch = hostSelectionEpoch
+    public func fetchScheduleRuns(_ scheduleId: String, hostId: String? = nil) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hid = (explicit?.isEmpty == false) ? explicit : selectedHostId,
+              !hid.isEmpty,
+              let core else { return }
+        let cacheKey = Self.scheduleRunsCacheKey(hostId: hid, scheduleId: scheduleId)
+        guard !inflightScheduleRunKeys.contains(cacheKey) else { return }
+        inflightScheduleRunKeys.insert(cacheKey)
         Task { @MainActor [weak self] in
             let runs: [FfiScheduleRunRecord] = await self?.runOnCoreRpcQueue {
                 core.fetchScheduleRuns(hostId: hid, scheduleId: scheduleId, limit: 20)
                 return core.scheduleRuns(hostId: hid, scheduleId: scheduleId)
             } ?? []
-            guard let self,
-                  self.core === core,
-                  self.hostSelectionEpoch == capturedEpoch,
-                  self.selectedHostId == hid else {
+            guard let self else { return }
+            self.inflightScheduleRunKeys.remove(cacheKey)
+            guard self.core === core,
+                  self.hosts.contains(where: { $0.hostId == hid }) else {
                 return
             }
-            if !runs.isEmpty || self.scheduleRunsCache[scheduleId] == nil {
-                self.scheduleRunsCache[scheduleId] = runs
+            // Store `[]` even when empty so 0-run schedules never re-spawn FFI tasks repeatedly.
+            if self.scheduleRunsCache[cacheKey] != runs {
+                self.scheduleRunsCache[cacheKey] = runs
             }
         }
     }
 
-    public func scheduleRuns(for scheduleId: String) -> [FfiScheduleRunRecord] {
-        if let cached = scheduleRunsCache[scheduleId] {
-            return cached
+    public func refreshScheduleRunsIfNeeded(for scheduleId: String, hostId: String? = nil) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hid = (explicit?.isEmpty == false) ? explicit : selectedHostId,
+              !hid.isEmpty,
+              let core else { return }
+        let cacheKey = Self.scheduleRunsCacheKey(hostId: hid, scheduleId: scheduleId)
+        guard scheduleRunsCache[cacheKey] == nil,
+              !inflightScheduleRunKeys.contains(cacheKey) else {
+            return
         }
-        if let hid = selectedHostId, let core {
-            let capturedEpoch = hostSelectionEpoch
-            Task { @MainActor [weak self] in
-                let live: [FfiScheduleRunRecord] = await self?.runOnCoreRpcQueue {
-                    core.scheduleRuns(hostId: hid, scheduleId: scheduleId)
-                } ?? []
-                guard let self,
-                      self.core === core,
-                      self.hostSelectionEpoch == capturedEpoch,
-                      self.selectedHostId == hid,
-                      !live.isEmpty else {
-                    return
-                }
-                if self.scheduleRunsCache[scheduleId] != live {
-                    self.scheduleRunsCache[scheduleId] = live
-                }
+        inflightScheduleRunKeys.insert(cacheKey)
+        Task { @MainActor [weak self] in
+            let live: [FfiScheduleRunRecord] = await self?.runOnCoreRpcQueue {
+                core.scheduleRuns(hostId: hid, scheduleId: scheduleId)
+            } ?? []
+            guard let self else { return }
+            self.inflightScheduleRunKeys.remove(cacheKey)
+            guard self.core === core,
+                  self.hosts.contains(where: { $0.hostId == hid }) else {
+                return
+            }
+            if self.scheduleRunsCache[cacheKey] != live {
+                self.scheduleRunsCache[cacheKey] = live
             }
         }
-        return []
+    }
+
+    /// Pure in-memory cache lookup (never spawns synchronous FFI tasks from SwiftUI view getters).
+    public func scheduleRuns(for scheduleId: String, hostId: String? = nil) -> [FfiScheduleRunRecord] {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hid = (explicit?.isEmpty == false) ? explicit : selectedHostId,
+              !hid.isEmpty else {
+            return []
+        }
+        let cacheKey = Self.scheduleRunsCacheKey(hostId: hid, scheduleId: scheduleId)
+        return scheduleRunsCache[cacheKey] ?? []
     }
 
     // MARK: - Stop Background Task (Desktop Parity)

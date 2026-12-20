@@ -3,216 +3,6 @@ import Observation
 
 // MARK: - Modular @Observable Sub-Stores (Zero Monolithic Re-Render Blast Radius)
 
-public typealias FfiProviderCatalog = FfiProviderModelCatalog
-public typealias FfiGitReviewSnapshot = FfiGitReview
-public typealias FfiWorkspaceBoard = FfiWorkspaceBoardSnapshot
-public typealias OrbitMacUiDomainStore = OrbitMacUIState
-public typealias OrbitMacWorkbenchState = OrbitMacWorkbenchDomainStore
-
-public enum OrbitLoadPhase: Equatable, Sendable {
-    case idle
-    case loading
-    case loaded
-    case failed(String)
-}
-
-public struct OrbitMacToast: Equatable, Identifiable, Sendable {
-    public enum Style: String, Equatable, Sendable {
-        case info
-        case success
-        case warning
-        case error
-    }
-
-    public let id: String
-    public let message: String
-    public let style: Style
-    public let actionLabel: String?
-    public let actionKind: ActionKind?
-
-    public enum ActionKind: Equatable, Sendable {
-        case undoArchive
-        case openExternalURL(String)
-        case openSettings(OrbitMacSettingsSection)
-        case revealInFinder(String)
-        case retryLastAction
-    }
-
-    public init(
-        id: String = UUID().uuidString,
-        message: String,
-        style: Style = .info,
-        actionLabel: String? = nil,
-        actionKind: ActionKind? = nil
-    ) {
-        self.id = id
-        self.message = message
-        self.style = style
-        self.actionLabel = actionLabel
-        self.actionKind = actionKind
-    }
-}
-
-public struct OrbitMacWorktreeHandoffRequest: Equatable, Identifiable, Sendable {
-    public let id: String
-    public let hostId: String
-    public let agentId: String
-    public let workspaceId: String?
-    public let direction: FfiWorktreeHandoffDirection
-    public let title: String
-
-    public init(
-        id: String = UUID().uuidString,
-        hostId: String,
-        agentId: String,
-        workspaceId: String? = nil,
-        direction: FfiWorktreeHandoffDirection,
-        title: String
-    ) {
-        self.id = id
-        self.hostId = hostId
-        self.agentId = agentId
-        self.workspaceId = workspaceId
-        self.direction = direction
-        self.title = title
-    }
-}
-
-public struct OrbitMacScopedSessionSheetRequest: Equatable, Identifiable, Sendable {
-    public let id: String
-    public let hostId: String
-    public let agentId: String
-    public let title: String
-    public let cwd: String
-
-    public init(
-        id: String = UUID().uuidString,
-        hostId: String,
-        agentId: String,
-        title: String,
-        cwd: String
-    ) {
-        self.id = id
-        self.hostId = hostId
-        self.agentId = agentId
-        self.title = title
-        self.cwd = cwd
-    }
-}
-
-public struct OrbitMacAccountLoginRequest: Equatable, Identifiable, Sendable {
-    public let id: String
-    public let hostId: String
-    public let provider: FfiProviderKind
-    public let slotId: String?
-    public let methodId: String?
-    public let label: String?
-    public let switchAgentId: String?
-
-    public init(
-        id: String = UUID().uuidString,
-        hostId: String,
-        provider: FfiProviderKind,
-        slotId: String? = nil,
-        methodId: String? = nil,
-        label: String? = nil,
-        switchAgentId: String? = nil
-    ) {
-        self.id = id
-        self.hostId = hostId
-        self.provider = provider
-        self.slotId = slotId
-        self.methodId = methodId
-        self.label = label
-        self.switchAgentId = switchAgentId
-    }
-}
-
-public struct OrbitMacEditGoalRequest: Equatable, Identifiable, Sendable {
-    public let id: String
-    public let hostId: String
-    public let goal: FfiGoalRunRecord
-
-    public init(hostId: String, goal: FfiGoalRunRecord) {
-        self.id = "\(hostId)::\(goal.goalId)"
-        self.hostId = hostId
-        self.goal = goal
-    }
-}
-
-public struct OrbitMacPendingArchiveUndoRecord: Equatable, Sendable {
-    public let hostId: String
-    public let agentId: String
-    public let title: String
-    public let draftKey: String
-    public let savedDraftText: String
-    public let savedAttachments: [OrbitMacComposerAttachment]
-    public let savedRichAttachments: [OrbitMacRichAttachment]
-    public let archivedAtMs: Int64
-
-    public init(
-        hostId: String,
-        agentId: String,
-        title: String,
-        draftKey: String,
-        savedDraftText: String,
-        savedAttachments: [OrbitMacComposerAttachment],
-        savedRichAttachments: [OrbitMacRichAttachment] = [],
-        archivedAtMs: Int64
-    ) {
-        self.hostId = hostId
-        self.agentId = agentId
-        self.title = title
-        self.draftKey = draftKey
-        self.savedDraftText = savedDraftText
-        self.savedAttachments = savedAttachments
-        self.savedRichAttachments = savedRichAttachments
-        self.archivedAtMs = archivedAtMs
-    }
-}
-
-public enum OrbitMacInlineRenameTarget: Equatable, Sendable {
-    case conversation(hostId: String, agentId: String, currentTitle: String)
-    case project(projectId: String, hostId: String, cwd: String, currentName: String)
-    case workspace(hostId: String, workspaceId: String, currentTitle: String)
-}
-
-public struct OrbitMacInlineCreateGroupTarget: Equatable, Sendable {
-    public let projectId: String
-    public let hostId: String
-    public let projectRoot: String
-    public let moveAgentId: String?
-
-    public init(projectId: String, hostId: String, projectRoot: String, moveAgentId: String? = nil) {
-        self.projectId = projectId
-        self.hostId = hostId
-        self.projectRoot = projectRoot
-        self.moveAgentId = moveAgentId
-    }
-}
-
-public struct OrbitMacPendingJumpTarget: Equatable, Sendable {
-    public let hostId: String
-    public let agentId: String
-    public let targetSeq: UInt64
-    public let nonce: UInt64
-    public let highlight: Bool
-
-    public init(
-        hostId: String,
-        agentId: String,
-        targetSeq: UInt64,
-        nonce: UInt64,
-        highlight: Bool = true
-    ) {
-        self.hostId = hostId
-        self.agentId = agentId
-        self.targetSeq = targetSeq
-        self.nonce = nonce
-        self.highlight = highlight
-    }
-}
-
 /// Transient shell, modal, sidebar filter, banner, and toast UI state isolated from Stage & Fleet.
 @MainActor
 @Observable
@@ -275,14 +65,36 @@ public final class OrbitMacUIState {
     // Patrol reports keyed by `hostId::cwd`
     public var patrolReportByWorkspaceKey: [String: OrbitPatrolReport] = [:]
 
-    // File editor dirty/stale tracking & bounded per-file preview cache keyed by `hostId::cwd::path`
+    // File editor dirty/stale tracking & bounded per-file preview cache keyed by `hostId::cwd::path`.
+    // Raw editor buffers live in `@ObservationIgnored rawDirtyFileDraftsByKey` while `dirtyFileKeys`
+    // mutates strictly on clean <-> dirty transitions so keystrokes on an already-dirty file trigger
+    // ZERO `@Observable` invalidations across Inspector tab pills and FilesExplorer!
     public static let maxCachedFilePreviews: Int = 24
-    public var dirtyFileDraftsVersion: UInt64 = 0
-    public var dirtyFileDraftsByKey: [String: String] = [:] {
+    @ObservationIgnored
+    private var rawDirtyFileDraftsByKey: [String: String] = [:]
+    public private(set) var dirtyFileDraftsVersion: UInt64 = 0
+    public private(set) var dirtyFileKeys: Set<String> = [] {
         didSet {
-            dirtyFileDraftsVersion &+= 1
+            if oldValue != dirtyFileKeys {
+                dirtyFileDraftsVersion &+= 1
+            }
         }
     }
+
+    public var dirtyFileDraftsByKey: [String: String] {
+        get {
+            _ = dirtyFileKeys
+            return rawDirtyFileDraftsByKey
+        }
+        set {
+            rawDirtyFileDraftsByKey = newValue
+            let nextKeys = Set(newValue.keys)
+            if dirtyFileKeys != nextKeys {
+                dirtyFileKeys = nextKeys
+            }
+        }
+    }
+
     public var staleFileKeys: Set<String> = []
     public var filePreviewsByKey: [String: FfiWorkspaceFile] = [:]
 
@@ -314,45 +126,65 @@ public final class OrbitMacUIState {
     @ObservationIgnored
     private var jumpNonce: UInt64 = 0
 
+    public init() {}
+
+    public func dirtyFileDraft(forKey key: String) -> String? {
+        _ = dirtyFileKeys
+        return rawDirtyFileDraftsByKey[key]
+    }
+
+    public func hasDirtyFileDraft(forKey key: String) -> Bool {
+        dirtyFileKeys.contains(key)
+    }
+
     public func setDirtyFileDraft(_ content: String, forKey key: String) {
-        dirtyFileDraftsByKey[key] = content
+        let wasDirty = rawDirtyFileDraftsByKey[key] != nil
+        rawDirtyFileDraftsByKey[key] = content
+        if !wasDirty {
+            dirtyFileKeys.insert(key)
+        }
     }
 
     @discardableResult
     public func removeDirtyFileDraft(forKey key: String) -> String? {
-        guard dirtyFileDraftsByKey[key] != nil else { return nil }
-        return dirtyFileDraftsByKey.removeValue(forKey: key)
+        guard let removed = rawDirtyFileDraftsByKey.removeValue(forKey: key) else { return nil }
+        dirtyFileKeys.remove(key)
+        return removed
     }
 
     public func removeDirtyFileDrafts(matchingPrefix prefix: String) {
         let cleanPrefix = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
         guard !cleanPrefix.isEmpty else { return }
-        let matching = dirtyFileDraftsByKey.keys.filter {
+        let matching = rawDirtyFileDraftsByKey.keys.filter {
             $0 == cleanPrefix || $0.hasPrefix(cleanPrefix + "/")
         }
         guard !matching.isEmpty else { return }
-        var updated = dirtyFileDraftsByKey
         for key in matching {
-            updated.removeValue(forKey: key)
+            rawDirtyFileDraftsByKey.removeValue(forKey: key)
         }
-        dirtyFileDraftsByKey = updated
+        let nextKeys = Set(rawDirtyFileDraftsByKey.keys)
+        if dirtyFileKeys != nextKeys {
+            dirtyFileKeys = nextKeys
+        }
     }
 
     public func remapDirtyFileDrafts(fromPrefix oldPrefix: String, toPrefix newPrefix: String) {
         let cleanOld = oldPrefix.hasSuffix("/") ? String(oldPrefix.dropLast()) : oldPrefix
         let cleanNew = newPrefix.hasSuffix("/") ? String(newPrefix.dropLast()) : newPrefix
         guard !cleanOld.isEmpty, cleanOld != cleanNew else { return }
-        let matching = dirtyFileDraftsByKey.keys.filter {
+        let matching = rawDirtyFileDraftsByKey.keys.filter {
             $0 == cleanOld || $0.hasPrefix(cleanOld + "/")
         }
         guard !matching.isEmpty else { return }
-        var updated = dirtyFileDraftsByKey
         for key in matching {
-            guard let draft = updated.removeValue(forKey: key) else { continue }
+            guard let draft = rawDirtyFileDraftsByKey.removeValue(forKey: key) else { continue }
             let suffix = String(key.dropFirst(cleanOld.count))
-            updated[cleanNew + suffix] = draft
+            rawDirtyFileDraftsByKey[cleanNew + suffix] = draft
         }
-        dirtyFileDraftsByKey = updated
+        let nextKeys = Set(rawDirtyFileDraftsByKey.keys)
+        if dirtyFileKeys != nextKeys {
+            dirtyFileKeys = nextKeys
+        }
     }
 
     public func remapStaleFileKeys(fromPrefix oldPrefix: String, toPrefix newPrefix: String) {
@@ -498,7 +330,8 @@ public final class OrbitMacUIState {
         activeToast = nil
         lastArchivedUndo = nil
         clearFilePreviews()
-        if !dirtyFileDraftsByKey.isEmpty { dirtyFileDraftsByKey.removeAll() }
+        rawDirtyFileDraftsByKey.removeAll()
+        if !dirtyFileKeys.isEmpty { dirtyFileKeys.removeAll() }
         if !staleFileKeys.isEmpty { staleFileKeys.removeAll() }
         terminalTabsByHost.removeAll()
         activeTerminalIdByHost.removeAll()
@@ -514,231 +347,6 @@ public final class OrbitMacUIState {
         rewoundToZeroScopes.removeAll()
         pendingJumpTarget = nil
     }
-}
-
-public struct OrbitSideQuestionTraceStep: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let kind: String
-    public let label: String
-    public let detail: String?
-    public let isRunning: Bool
-    public let isError: Bool
-
-    public init(
-        id: String = UUID().uuidString,
-        kind: String,
-        label: String,
-        detail: String? = nil,
-        isRunning: Bool = false,
-        isError: Bool = false
-    ) {
-        self.id = id
-        self.kind = kind
-        self.label = label
-        self.detail = detail
-        self.isRunning = isRunning
-        self.isError = isError
-    }
-}
-
-public struct OrbitMacTerminalTabItem: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let hostId: String
-    public var terminalId: String
-    public let slot: UInt8
-    public var title: String
-    public var cwd: String
-    public var isDetached: Bool
-
-    public init(
-        id: String = UUID().uuidString,
-        hostId: String,
-        terminalId: String,
-        slot: UInt8,
-        title: String,
-        cwd: String,
-        isDetached: Bool = false
-    ) {
-        self.id = id
-        self.hostId = hostId
-        self.terminalId = terminalId
-        self.slot = slot
-        self.title = title
-        self.cwd = cwd
-        self.isDetached = isDetached
-    }
-}
-
-public struct OrbitMacNotificationPayload: Equatable, Sendable {
-    public let trigger: OrbitNotificationTriggerKind
-    public let hostId: String
-    public let agentId: String?
-    public let title: String
-    public let body: String
-    public let permissionRequestId: String?
-    public let isPlanApproval: Bool
-    public let humanOnly: Bool
-    public let riskLevel: OrbitPermissionRiskLevel?
-    public let allowDecision: String?
-    public let denyDecision: String?
-    public let tag: String?
-
-    public init(
-        trigger: OrbitNotificationTriggerKind,
-        hostId: String,
-        agentId: String? = nil,
-        title: String,
-        body: String,
-        permissionRequestId: String? = nil,
-        isPlanApproval: Bool = false,
-        humanOnly: Bool = false,
-        riskLevel: OrbitPermissionRiskLevel? = nil,
-        allowDecision: String? = nil,
-        denyDecision: String? = nil,
-        tag: String? = nil
-    ) {
-        self.trigger = trigger
-        self.hostId = hostId
-        self.agentId = agentId
-        self.title = title
-        self.body = body
-        self.permissionRequestId = permissionRequestId
-        self.isPlanApproval = isPlanApproval
-        self.humanOnly = humanOnly
-        self.riskLevel = riskLevel
-        self.allowDecision = allowDecision
-        self.denyDecision = denyDecision
-        self.tag = tag
-    }
-
-    public var threadIdentifier: String {
-        if let agentId, !agentId.isEmpty {
-            return "orbit.session.\(hostId).\(agentId)"
-        }
-        return "orbit.host.\(hostId)"
-    }
-}
-
-/// Notification preferences and per-session transition trackers isolated from UI hot paths.
-@MainActor
-@Observable
-public final class OrbitMacNotificationState {
-    private enum Keys {
-        static let deliveryPrefs = "orbit.macos.notificationDeliveryPrefs.v1"
-    }
-
-    public var preferences: OrbitNotificationDeliveryPreferences {
-        didSet {
-            if let data = try? JSONEncoder().encode(preferences) {
-                UserDefaults.standard.set(data, forKey: Keys.deliveryPrefs)
-            }
-        }
-    }
-
-    @ObservationIgnored
-    var lastForegroundRunningByScope: [String: Bool] = [:]
-    @ObservationIgnored
-    var lastErrorByScope: [String: Bool] = [:]
-    @ObservationIgnored
-    var lastGoalStatusById: [String: String] = [:]
-
-    public init() {
-        if let data = UserDefaults.standard.data(forKey: Keys.deliveryPrefs),
-           let decoded = try? JSONDecoder().decode(OrbitNotificationDeliveryPreferences.self, from: data) {
-            self.preferences = decoded
-        } else {
-            self.preferences = OrbitNotificationDeliveryPreferences()
-        }
-    }
-
-    public func resetTrackingState() {
-        lastForegroundRunningByScope.removeAll()
-        lastErrorByScope.removeAll()
-        lastGoalStatusById.removeAll()
-    }
-}
-
-/// Customizable 26-action keyboard shortcut registry synced with `ClientUiPreferences.custom_keybindings`.
-@MainActor
-@Observable
-public final class OrbitMacShortcutStore {
-    private enum Keys {
-        static let customKeybindings = "orbit.macos.customKeybindings.v1"
-    }
-
-    public var customBindings: [String: String] {
-        didSet {
-            UserDefaults.standard.set(customBindings, forKey: Keys.customKeybindings)
-            revision &+= 1
-        }
-    }
-
-    public private(set) var revision: UInt64 = 0
-    public var isRecordingShortcut: Bool = false
-
-    public init() {
-        let stored = UserDefaults.standard.dictionary(forKey: Keys.customKeybindings) as? [String: String] ?? [:]
-        self.customBindings = OrbitShortcutRegistryLogic.sanitizeCustomKeybindings(stored)
-    }
-
-    public func effectiveChord(for actionId: OrbitShortcutActionId) -> OrbitKeyChord {
-        OrbitShortcutRegistryLogic.effectiveChord(for: actionId, customKeybindings: customBindings)
-    }
-
-    public func setCustomChord(_ chord: OrbitKeyChord?, for actionId: OrbitShortcutActionId) {
-        var next = customBindings
-        if let chord {
-            next[actionId.rawValue] = chord.canonicalString
-        } else {
-            next.removeValue(forKey: actionId.rawValue)
-        }
-        customBindings = OrbitShortcutRegistryLogic.sanitizeCustomKeybindings(next)
-    }
-
-    public func swapOrAssign(_ chord: OrbitKeyChord, for actionId: OrbitShortcutActionId) {
-        let conflicts = OrbitShortcutRegistryLogic.findConflicts(
-            for: actionId,
-            candidateChord: chord.canonicalString,
-            customKeybindings: customBindings
-        )
-        if let firstConflict = conflicts.first {
-            customBindings = OrbitShortcutRegistryLogic.swapBinding(
-                actionId: actionId,
-                candidateChord: chord.canonicalString,
-                conflictActionId: firstConflict.id,
-                customKeybindings: customBindings
-            )
-        } else {
-            setCustomChord(chord, for: actionId)
-        }
-    }
-
-    public func resetAll() {
-        customBindings = [:]
-    }
-
-    public func applySyncedBindings(_ bindings: [String: String]) {
-        let sanitized = OrbitShortcutRegistryLogic.sanitizeCustomKeybindings(bindings)
-        if customBindings != sanitized {
-            customBindings = sanitized
-        }
-    }
-}
-
-/// Extended synced sidebar/workspace preferences (`hiddenProjectKeys`, `threadManualOrder`,
-/// `expandedWorkspaceIds`, `dismissedGoalIds`, `paLastVisitMs`, `primaryRouterHostId`).
-@MainActor
-@Observable
-public final class OrbitMacSidebarExtraPrefs {
-    public var hiddenProjectKeys: Set<String> = []
-    public var threadManualOrder: [String: [String]] = [:]
-    /// Curated workspaces default to COLLAPSED unless explicitly expanded in this set.
-    public var expandedWorkspaceIds: Set<String> = []
-    public var dismissedGoalIds: Set<String> = []
-    public var paLastVisitMs: UInt64 = 0
-    public var paLastVisitMsByHost: [String: UInt64] = [:]
-    public var primaryRouterHostId: String?
-    public var activeWorkspaceDirectoryCount: Int = 0
 }
 
 // MARK: - Scoped Reactive Workbench Domain Store (Split-Safe & Multi-Host Keyed Caches)
@@ -843,12 +451,23 @@ public struct OrbitSideQuestionModelOverride: Equatable, Hashable, Sendable {
 public final class OrbitMacWorkbenchDomainStore {
     public static let maxCachedScopeEntries = 64
 
+    @ObservationIgnored
+    weak var ownerStore: OrbitMacAppStore?
+    @ObservationIgnored
+    var fallbackActiveWorkspaceKey: String = "__fallback__"
+
     // Scoped reactive keyed caches for Primary + Secondary split Inspector & pinned cross-workspace tabs
     public var workspaceFilesByKey: [String: [String]] = [:]
     public var workspaceFilesPhaseByKey: [String: OrbitLoadPhase] = [:]
     public var gitReviewByModeKey: [String: FfiGitReviewSnapshot] = [:]
     public var gitReviewPhaseByKey: [String: OrbitLoadPhase] = [:]
     public var activeGitReviewStagedByWorkspaceKey: [String: Bool] = [:]
+    public var gitStashesByWorkspaceKey: [String: [FfiGitStashEntry]] = [:]
+    public var gitConflictsByWorkspaceKey: [String: [FfiGitConflictFile]] = [:]
+    public var gitRebaseStatusByWorkspaceKey: [String: FfiGitRebaseStatus] = [:]
+    public var gitBranchesByWorkspaceKey: [String: [FfiGitBranchInfo]] = [:]
+    public var gitPrStatusByWorkspaceKey: [String: OrbitGitPrStatusSnapshot] = [:]
+    public var isGitPrStatusLoadingByWorkspaceKey: [String: Bool] = [:]
     public var workspaceBoardByKey: [String: FfiWorkspaceBoard] = [:]
     public var workspaceBoardPhaseByKey: [String: OrbitLoadPhase] = [:]
     public var workspaceScriptsByKey: [String: [FfiWorkspaceScriptInfo]] = [:]
@@ -858,10 +477,64 @@ public final class OrbitMacWorkbenchDomainStore {
     public var focusedInspectorSlot: Int = 0
     public var isInspectorFocused: Bool = false
 
-    public var activeGitRebaseStatus: GitRebaseStatus?
-    public var activeGitPrStatus: GitPrStatus?
-    public var isGitPrStatusLoading: Bool = false
-    public var activeGitBranches: [OrbitGitBranchRecord] = []
+    private var effectiveActiveWorkspaceKey: String {
+        if let ownerStore {
+            return ownerStore.resolvedActiveWorkspaceCacheKey
+        }
+        return fallbackActiveWorkspaceKey
+    }
+
+    public var activeGitStashes: [FfiGitStashEntry] {
+        get { gitStashesByWorkspaceKey[effectiveActiveWorkspaceKey] ?? [] }
+        set { gitStashesByWorkspaceKey[effectiveActiveWorkspaceKey] = newValue }
+    }
+
+    public var activeGitConflicts: [FfiGitConflictFile] {
+        get { gitConflictsByWorkspaceKey[effectiveActiveWorkspaceKey] ?? [] }
+        set { gitConflictsByWorkspaceKey[effectiveActiveWorkspaceKey] = newValue }
+    }
+
+    public var activeGitRebaseStatus: FfiGitRebaseStatus? {
+        get { gitRebaseStatusByWorkspaceKey[effectiveActiveWorkspaceKey] }
+        set {
+            let key = effectiveActiveWorkspaceKey
+            if let newValue {
+                gitRebaseStatusByWorkspaceKey[key] = newValue
+            } else {
+                gitRebaseStatusByWorkspaceKey.removeValue(forKey: key)
+            }
+        }
+    }
+
+    public var activeGitPrStatus: OrbitGitPrStatusSnapshot? {
+        get { gitPrStatusByWorkspaceKey[effectiveActiveWorkspaceKey] }
+        set {
+            let key = effectiveActiveWorkspaceKey
+            if let newValue {
+                gitPrStatusByWorkspaceKey[key] = newValue
+            } else {
+                gitPrStatusByWorkspaceKey.removeValue(forKey: key)
+            }
+        }
+    }
+
+    public var isGitPrStatusLoading: Bool {
+        get { isGitPrStatusLoadingByWorkspaceKey[effectiveActiveWorkspaceKey] ?? false }
+        set {
+            let key = effectiveActiveWorkspaceKey
+            if newValue {
+                isGitPrStatusLoadingByWorkspaceKey[key] = true
+            } else {
+                isGitPrStatusLoadingByWorkspaceKey.removeValue(forKey: key)
+            }
+        }
+    }
+
+    public var activeGitBranches: [FfiGitBranchInfo] {
+        get { gitBranchesByWorkspaceKey[effectiveActiveWorkspaceKey] ?? [] }
+        set { gitBranchesByWorkspaceKey[effectiveActiveWorkspaceKey] = newValue }
+    }
+
     public var patrolMetadataByWorkspaceKey: [String: OrbitPatrolRunMetadata] = [:]
     public var isPatrolRunningByWorkspaceKey: [String: Bool] = [:]
     public var commitHistoryByWorkspaceKey: [String: [String]] = [:]
@@ -1080,6 +753,22 @@ public final class OrbitMacWorkbenchDomainStore {
                 return key.hasPrefix(keepPrefix)
             }
         }
+        if gitStashesByWorkspaceKey.count > 8 {
+            gitStashesByWorkspaceKey = gitStashesByWorkspaceKey.filter { $0.key == keepWsKey }
+        }
+        if gitConflictsByWorkspaceKey.count > 8 {
+            gitConflictsByWorkspaceKey = gitConflictsByWorkspaceKey.filter { $0.key == keepWsKey }
+        }
+        if gitRebaseStatusByWorkspaceKey.count > 8 {
+            gitRebaseStatusByWorkspaceKey = gitRebaseStatusByWorkspaceKey.filter { $0.key == keepWsKey }
+        }
+        if gitBranchesByWorkspaceKey.count > 8 {
+            gitBranchesByWorkspaceKey = gitBranchesByWorkspaceKey.filter { $0.key == keepWsKey }
+        }
+        if gitPrStatusByWorkspaceKey.count > 8 {
+            gitPrStatusByWorkspaceKey = gitPrStatusByWorkspaceKey.filter { $0.key == keepWsKey }
+            isGitPrStatusLoadingByWorkspaceKey = isGitPrStatusLoadingByWorkspaceKey.filter { $0.key == keepWsKey }
+        }
         if workspaceBoardByKey.count > 8 {
             let keepBoardKey: String? = {
                 guard let hid = activeHostId, let wsId = activeWorkspaceId, !hid.isEmpty, !wsId.isEmpty else {
@@ -1123,6 +812,12 @@ public final class OrbitMacWorkbenchDomainStore {
         gitReviewByModeKey.removeAll()
         gitReviewPhaseByKey.removeAll()
         activeGitReviewStagedByWorkspaceKey.removeAll()
+        gitStashesByWorkspaceKey.removeAll()
+        gitConflictsByWorkspaceKey.removeAll()
+        gitRebaseStatusByWorkspaceKey.removeAll()
+        gitBranchesByWorkspaceKey.removeAll()
+        gitPrStatusByWorkspaceKey.removeAll()
+        isGitPrStatusLoadingByWorkspaceKey.removeAll()
         workspaceBoardByKey.removeAll()
         workspaceBoardPhaseByKey.removeAll()
         workspaceScriptsByKey.removeAll()
@@ -1132,10 +827,6 @@ public final class OrbitMacWorkbenchDomainStore {
         focusedInspectorSlot = 0
         isInspectorFocused = false
 
-        activeGitRebaseStatus = nil
-        activeGitPrStatus = nil
-        isGitPrStatusLoading = false
-        activeGitBranches.removeAll()
         patrolMetadataByWorkspaceKey.removeAll()
         isPatrolRunningByWorkspaceKey.removeAll()
         commitHistoryByWorkspaceKey.removeAll()

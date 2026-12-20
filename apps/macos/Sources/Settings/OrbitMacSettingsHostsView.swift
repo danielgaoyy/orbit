@@ -52,6 +52,10 @@ struct OrbitMacSettingsHostsView: View {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
     }
 
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: effectiveHostId, store: store)
+    }
+
     private var effectiveHost: FfiHostCard? {
         OrbitSettingsHostScope.hostCard(for: effectiveHostId, store: store)
     }
@@ -233,22 +237,36 @@ struct OrbitMacSettingsHostsView: View {
     // MARK: Paired Fleet Host Cards
 
     private var pairedFleetHostsSection: some View {
-        Section(OrbitL10n.fmt("Paired Fleet Hosts (%d)", store.fleet.hosts.count)) {
+        let anchorHostId: String? = {
+            if let eid = effectiveHostId, store.fleet.hosts.contains(where: { $0.hostId == eid }) {
+                return eid
+            }
+            return store.fleet.hosts.first?.hostId
+        }()
+
+        return Section(OrbitL10n.fmt("Paired Fleet Hosts (%d)", store.fleet.hosts.count)) {
             if store.fleet.hosts.isEmpty {
-                Text(OrbitL10n.tr("No paired hosts yet. Use Add Host above or sign in to Cloud Sync."))
-                    .foregroundStyle(palette.fgMuted)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(OrbitL10n.tr("No paired hosts yet. Use Add Host above or sign in to Cloud Sync."))
+                        .foregroundStyle(palette.fgMuted)
+                        .orbitSettingsHighlight(
+                            active: highlightedSettingId == "settings.mobilePairing"
+                                || highlightedSettingId == "settings.fleetRemoveHost"
+                                || highlightedSettingId == "securityOps.diagTitle"
+                        )
+                    Color.clear.frame(height: 0).id("settings.mobilePairing")
+                    Color.clear.frame(height: 0).id("settings.fleetRemoveHost")
+                    Color.clear.frame(height: 0).id("securityOps.diagTitle")
+                }
             } else {
                 ForEach(store.fleet.hosts, id: \.hostId) { host in
-                    hostCardRow(host)
+                    hostCardRow(host, isAnchorHost: host.hostId == anchorHostId)
                 }
             }
         }
-        .orbitSettingsScrollAnchor("settings.mobilePairing", highlightedId: highlightedSettingId)
-        .orbitSettingsScrollAnchor("settings.fleetRemoveHost", highlightedId: highlightedSettingId)
-        .orbitSettingsScrollAnchor("securityOps.diagTitle", highlightedId: highlightedSettingId)
     }
 
-    private func hostCardRow(_ host: FfiHostCard) -> some View {
+    private func hostCardRow(_ host: FfiHostCard, isAnchorHost: Bool) -> some View {
         let isRenaming = renamingHostId == host.hostId
         let isUpgrading = upgradingSingleHostId == host.hostId || store.updater.upgradingHostIds.contains(host.hostId)
         let isExportingDiag = exportingDiagHostId == host.hostId
@@ -283,12 +301,12 @@ struct OrbitMacSettingsHostsView: View {
                             )
                             if let ver = host.daemonVersion, !ver.isEmpty {
                                 Text("v\(ver)")
-                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(palette.fgMuted)
                             }
                             if let ping = host.lastPingMs {
                                 Text("\(ping) ms")
-                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(palette.fgMuted)
                             }
                         }
@@ -346,6 +364,10 @@ struct OrbitMacSettingsHostsView: View {
                     Label(OrbitL10n.tr("Pairing QR"), systemImage: "qrcode")
                 }
                 .controlSize(.small)
+                .orbitSettingsOptionalScrollAnchor(
+                    isAnchorHost ? "settings.mobilePairing" : nil,
+                    highlightedId: highlightedSettingId
+                )
 
                 Button {
                     store.reconnectHost(hostId: host.hostId)
@@ -381,6 +403,10 @@ struct OrbitMacSettingsHostsView: View {
                 }
                 .controlSize(.small)
                 .disabled(!isOnline || isExportingDiag)
+                .orbitSettingsOptionalScrollAnchor(
+                    isAnchorHost ? "securityOps.diagTitle" : nil,
+                    highlightedId: highlightedSettingId
+                )
 
                 Spacer()
 
@@ -400,6 +426,10 @@ struct OrbitMacSettingsHostsView: View {
                 }
                 .controlSize(.small)
                 .help(OrbitL10n.tr("Remove Host"))
+                .orbitSettingsOptionalScrollAnchor(
+                    isAnchorHost ? "settings.fleetRemoveHost" : nil,
+                    highlightedId: highlightedSettingId
+                )
             }
         }
         .padding(.vertical, 4)
@@ -717,6 +747,7 @@ struct OrbitMacSettingsHostsView: View {
     }
 
     private func addMeshPeer(toHostId hostId: String) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
         let uri = newPeerUri.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !uri.isEmpty else { return }
@@ -724,23 +755,29 @@ struct OrbitMacSettingsHostsView: View {
         let alias = newPeerSshAlias.trimmingCharacters(in: .whitespacesAndNewlines)
         isAddingMeshPeer = true
         meshError = nil
-        defer { isAddingMeshPeer = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isAddingMeshPeer = false
+            }
+        }
         do {
             try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.addConnectedHost(
-                    hostId: hostId,
+                    hostId: capturedHostId,
                     label: label.isEmpty ? nil : label,
                     pairingUri: uri,
                     sshAlias: alias.isEmpty ? nil : alias,
                     remoteDaemonPort: nil
                 )
             }
+            await loadMeshSnapshot()
+            guard isCurrentHost(capturedHostId) else { return }
             newPeerLabel = ""
             newPeerUri = ""
             newPeerSshAlias = ""
-            await loadMeshSnapshot()
             store.showToast(OrbitL10n.tr("Added connected mesh peer"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             meshError = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

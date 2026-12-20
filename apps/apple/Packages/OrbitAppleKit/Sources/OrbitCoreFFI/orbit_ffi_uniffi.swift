@@ -1205,6 +1205,8 @@ public protocol OrbitDesktopCoreProtocol: AnyObject, Sendable {
     
     func getCachedSessionTelemetryJson(hostId: String, agentId: String) throws  -> String?
     
+    func getOrchestrationConfigJson(hostId: String) throws  -> String
+    
     func getPersonalRouterStatusJson(hostId: String) throws  -> String
     
     func getSessionTelemetryJson(hostId: String, agentId: String) throws  -> String
@@ -1224,6 +1226,8 @@ public protocol OrbitDesktopCoreProtocol: AnyObject, Sendable {
     func listLifecycleHooksJson(hostId: String, cwd: String?) throws  -> String
     
     func listPathRulesJson(hostId: String, cwd: String) throws  -> String
+    
+    func listProfilesJson(hostId: String) throws  -> String
     
     func matchPathRulesJson(reqJson: String) throws  -> String
     
@@ -1979,6 +1983,16 @@ open func getCachedSessionTelemetryJson(hostId: String, agentId: String)throws  
 })
 }
     
+open func getOrchestrationConfigJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_orchestration_config_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
 open func getPersonalRouterStatusJson(hostId: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
@@ -2083,6 +2097,16 @@ open func listPathRulesJson(hostId: String, cwd: String)throws  -> String  {
             self.uniffiCloneHandle(),
         FfiConverterString.lower(hostId),
         FfiConverterString.lower(cwd),uniffiCallStatus
+    )
+})
+}
+    
+open func listProfilesJson(hostId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_list_profiles_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
     )
 })
 }
@@ -42015,6 +42039,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_cached_session_telemetry_json() != 9621) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_orchestration_config_json() != 31376) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_personal_router_status_json() != 33134) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -42043,6 +42070,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_list_path_rules_json() != 8271) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_list_profiles_json() != 43135) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_match_path_rules_json() != 22609) {

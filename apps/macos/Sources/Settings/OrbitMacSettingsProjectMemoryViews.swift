@@ -110,6 +110,14 @@ struct OrbitProjectMemoryTab: View {
     @State private var isEditorOpen: Bool = false
     @State private var editingMemory: OrbitProjectMemoryEditableItem?
     @State private var deleteTarget: MemoryDeleteTarget?
+    @State private var liveScopeKey: String = ""
+
+    private var currentScopeKey: String { "\(hostId)::\(cwd)" }
+
+    private func isCurrentScope(hostId capturedHostId: String, cwd capturedCwd: String) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: capturedHostId, store: store)
+            && liveScopeKey == "\(capturedHostId)::\(capturedCwd)"
+    }
 
     private var isRecallActive: Bool {
         !recallQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -206,7 +214,14 @@ struct OrbitProjectMemoryTab: View {
                 .formStyle(.grouped)
             }
         }
+        .onAppear {
+            liveScopeKey = currentScopeKey
+        }
+        .onChange(of: currentScopeKey) { _, next in
+            liveScopeKey = next
+        }
         .task(id: "\(isSettingsVisible)::\(hostId)::\(cwd)::\(String(describing: categoryFilter))::\(String(describing: statusFilter))") {
+            liveScopeKey = currentScopeKey
             guard isSettingsVisible else { return }
             await loadMemories()
         }
@@ -373,68 +388,85 @@ struct OrbitProjectMemoryTab: View {
 
     private func loadMemories() async {
         guard let core = store.session?.core, !cwd.isEmpty else { return }
+        let capturedHostId = hostId
+        let capturedCwd = cwd
         isLoading = true
         errorMessage = nil
-        let hid = hostId
-        let targetCwd = cwd
+        defer {
+            if isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) {
+                isLoading = false
+            }
+        }
         let status = statusFilter
         let category = categoryFilter
         do {
-            memories = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+            let loaded = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
                 try core.listProjectMemories(
-                    hostId: hid,
-                    cwd: targetCwd,
+                    hostId: capturedHostId,
+                    cwd: capturedCwd,
                     status: status,
                     category: category,
                     query: nil,
                     limit: 100
                 )
             }
+            guard !Task.isCancelled, isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
+            memories = loaded
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
         }
-        isLoading = false
     }
 
     private func runSemanticRecall(query: String) async {
         guard let desktop = store.session?.desktop, !cwd.isEmpty else { return }
+        let capturedHostId = hostId
+        let capturedCwd = cwd
         isLoading = true
         errorMessage = nil
-        let hid = hostId
-        let targetCwd = cwd
+        defer {
+            if isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) {
+                isLoading = false
+            }
+        }
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
                 try desktop.recallProjectMemoryJson(
-                    hostId: hid,
-                    cwd: targetCwd,
+                    hostId: capturedHostId,
+                    cwd: capturedCwd,
                     query: query,
                     limit: 30,
                     includeUnconfirmed: true
                 )
             }
+            guard !Task.isCancelled, isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             if let data = raw.data(using: .utf8) {
                 recallHits = try JSONDecoder().decode([WireProjectMemoryRecallHit].self, from: data)
             }
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
         }
-        isLoading = false
     }
 
     private func confirmMemory(_ memoryId: String) async {
         guard let core = store.session?.core else { return }
-        let hid = hostId
-        let targetCwd = cwd
+        let capturedHostId = hostId
+        let capturedCwd = cwd
         do {
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.confirmProjectMemory(hostId: hid, cwd: targetCwd, memoryId: memoryId)
+                try core.confirmProjectMemory(hostId: capturedHostId, cwd: capturedCwd, memoryId: memoryId)
             }
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             await loadMemories()
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             if isRecallActive {
                 await runSemanticRecall(query: recallQuery.trimmingCharacters(in: .whitespacesAndNewlines))
             }
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             store.showToast(OrbitL10n.tr("Memory confirmed"), style: .success)
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
@@ -442,31 +474,42 @@ struct OrbitProjectMemoryTab: View {
 
     private func upsertMemory(_ req: OrbitWireUpsertProjectMemoryRequest) async throws {
         guard let desktop = store.session?.desktop else { return }
+        let capturedHostId = hostId
+        let capturedCwd = cwd
         let encoded = try JSONEncoder().encode(req)
         guard let json = String(data: encoded, encoding: .utf8) else { return }
         _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
             try desktop.upsertProjectMemoryJson(reqJson: json)
         }
+        guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
         await loadMemories()
+        guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
         if isRecallActive {
             await runSemanticRecall(query: recallQuery.trimmingCharacters(in: .whitespacesAndNewlines))
         }
+        guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
         store.showToast(OrbitL10n.tr("Saved project memory"), style: .success)
     }
 
     private func deleteMemory(_ memoryId: String) async {
         guard let core = store.session?.core else { return }
-        defer { deleteTarget = nil }
-        let hid = hostId
-        let targetCwd = cwd
+        let capturedHostId = hostId
+        let capturedCwd = cwd
+        defer {
+            if isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) {
+                deleteTarget = nil
+            }
+        }
         do {
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.deleteProjectMemory(hostId: hid, cwd: targetCwd, memoryId: memoryId)
+                try core.deleteProjectMemory(hostId: capturedHostId, cwd: capturedCwd, memoryId: memoryId)
             }
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             memories.removeAll { $0.id == memoryId }
             recallHits.removeAll { $0.item.id == memoryId }
             store.showToast(OrbitL10n.tr("Deleted memory"), style: .info)
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

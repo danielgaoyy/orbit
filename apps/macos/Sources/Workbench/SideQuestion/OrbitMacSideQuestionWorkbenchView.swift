@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import OrbitAppleCore
 import OrbitAppleLogic
 import SwiftUI
 import UniformTypeIdentifiers
@@ -140,6 +141,26 @@ struct OrbitMacSideQuestionWorkbenchView: View {
         let promotePromptText = messages.last(where: { $0.isUser })?.text
             ?? messages.last(where: { !$0.isUser && !$0.text.isEmpty })?.text
         let latestAssistantId = messages.last(where: { !$0.isUser })?.id
+        let latestAssistantMsg = messages.last(where: { !$0.isUser })
+        let latestAssistantBlockedReason: String? = {
+            guard let msg = latestAssistantMsg else { return nil }
+            if let direct = msg.writeBlockedReason, !direct.isEmpty { return direct }
+            if let eid = msg.entryId, let byEntry = store.ui.sideQuestionWriteBlockedByEntryId[eid], !byEntry.isEmpty {
+                return byEntry
+            }
+            return store.ui.sideQuestionWriteBlockedByEntryId[msg.id]
+        }()
+        let scopedStageStore: OrbitStageStore? = {
+            if let sessionScope = scope.sessionScope,
+               let existing = store.stagePool.existingStore(for: sessionScope) {
+                return existing
+            }
+            if scope.hostId == store.activeScope?.hostId && scope.agentId == store.activeScope?.agentId {
+                return store.activeStageStore
+            }
+            return nil
+        }()
+        let scopedRecentFiles = Array((scopedStageStore?.insights?.touchedFiles ?? []).prefix(5))
         let hasAssistantBubbleForInFlightTurn: Bool = {
             guard let last = messages.last else { return false }
             return !last.isUser
@@ -161,34 +182,18 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                 promotePromptText: promotePromptText
             )
 
-            // Write-Blocked Recovery Banner with Split Promote Menu
-            if let blocked = writeBlockedReason, !blocked.isEmpty {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.shield.fill")
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.warning)
-                        .padding(.top, 1)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(OrbitL10n.tr("Read-Only Side Session"))
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.fgPrimary)
-                        Text(blocked)
-                            .font(.system(size: 11))
-                            .foregroundStyle(palette.fgSecondary)
-                    }
-                    Spacer(minLength: 6)
-                    splitPromoteMenu(
-                        palette: palette,
-                        hostId: hostId,
-                        agentId: agentId,
-                        threadKey: tKey,
-                        initialPrompt: promotePromptText ?? blocked,
-                        prominent: true
-                    )
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(palette.warning.opacity(0.11))
+            // Thread-level Write-Blocked Recovery Banner (shown when no per-turn bubble already renders it)
+            if let blocked = writeBlockedReason,
+               !blocked.isEmpty,
+               (latestAssistantBlockedReason?.isEmpty ?? true) {
+                writeBlockedRecoveryBanner(
+                    reason: blocked,
+                    palette: palette,
+                    hostId: hostId,
+                    agentId: agentId,
+                    threadKey: tKey,
+                    initialPrompt: promotePromptText ?? blocked
+                )
                 OrbitMacHairline()
             }
 
@@ -200,13 +205,14 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                             emptySideQuestionPrompts(
                                 palette: palette,
                                 scope: scope,
+                                scopedStageStore: scopedStageStore,
                                 hostId: hostId,
                                 agentId: agentId,
                                 threadKey: tKey,
                                 storageKey: key
                             )
                         } else {
-                            ForEach(messages) { msg in
+                            ForEach(Array(messages.enumerated()), id: \.element.id) { idx, msg in
                                 let isLatestAssistant = !msg.isUser && msg.id == latestAssistantId
                                 let turnSteps = msg.isUser
                                     ? []
@@ -216,10 +222,36 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                                         isThreadStreaming: isStreaming,
                                         threadStorageKey: key
                                     )
+                                let precedingUserPrompt: String? = {
+                                    guard !msg.isUser, idx > 0 else { return promotePromptText }
+                                    return messages[..<idx].last(where: { $0.isUser })?.text ?? promotePromptText
+                                }()
+                                let turnBlockedReason: String? = {
+                                    guard !msg.isUser else { return nil }
+                                    if let direct = msg.writeBlockedReason, !direct.isEmpty { return direct }
+                                    if let eid = msg.entryId,
+                                       let byEntry = store.ui.sideQuestionWriteBlockedByEntryId[eid],
+                                       !byEntry.isEmpty {
+                                        return byEntry
+                                    }
+                                    if let byId = store.ui.sideQuestionWriteBlockedByEntryId[msg.id], !byId.isEmpty {
+                                        return byId
+                                    }
+                                    if isLatestAssistant, let threadBlocked = writeBlockedReason, !threadBlocked.isEmpty {
+                                        return threadBlocked
+                                    }
+                                    return nil
+                                }()
                                 sideQuestionMessageBubble(
                                     msg: msg,
                                     turnSteps: turnSteps,
+                                    turnWriteBlockedReason: turnBlockedReason,
+                                    promoteInitialPrompt: precedingUserPrompt,
                                     isTurnStreaming: isLatestAssistant && isStreaming,
+                                    scope: scope,
+                                    hostId: hostId,
+                                    agentId: agentId,
+                                    threadKey: tKey,
                                     palette: palette
                                 )
                                 .id(msg.id)
@@ -232,6 +264,7 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                                         sideQuestionTraceCard(
                                             steps: threadTraceSteps,
                                             isStreaming: true,
+                                            scope: scope,
                                             palette: palette,
                                             entryTraceKey: "pending::\(key)"
                                         )
@@ -273,6 +306,7 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                 hostId: hostId,
                 validCwd: scope.validCwd,
                 storageKey: key,
+                recentSessionFiles: scopedRecentFiles,
                 isBusy: isStreaming,
                 sendOnEnter: preferences.sendOnEnter,
                 fontSize: 13,
@@ -300,6 +334,12 @@ struct OrbitMacSideQuestionWorkbenchView: View {
             .background(palette.drawer)
         }
         .onAppear {
+            composerFocusNonce &+= 1
+        }
+        .onChange(of: key) { _, _ in
+            composerFocusNonce &+= 1
+        }
+        .onChange(of: tab?.id) { _, _ in
             composerFocusNonce &+= 1
         }
         .onChange(of: tab?.focusNonce ?? 0) { _, _ in
@@ -427,7 +467,7 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                     help: OrbitL10n.tr("New /btw Tab"),
                     palette: palette
                 ) {
-                    openFreshSideQuestionTab()
+                    openFreshSideQuestionTab(scope: scope)
                 }
 
                 Menu {
@@ -472,16 +512,64 @@ struct OrbitMacSideQuestionWorkbenchView: View {
         }
     }
 
-    private func openFreshSideQuestionTab() {
+    private func openFreshSideQuestionTab(scope: OrbitInspectorTabScopeContext) {
         let freshKey = "btw-\(UUID().uuidString.lowercased().prefix(6))"
-        store.openInspectorTab(
+        scope.openInspectorTab(
             .sideQuestion,
             title: "/btw",
-            threadKey: freshKey
+            threadKey: freshKey,
+            store: store
         )
     }
 
-    // MARK: - Split Promote Menu
+    // MARK: - 1-Click Split Promote Control + Write-Blocked Recovery Banner (`P1-INSP-02`)
+
+    @ViewBuilder
+    private func writeBlockedRecoveryBanner(
+        reason: String,
+        palette: OrbitPalette,
+        hostId: String,
+        agentId: String,
+        threadKey: String,
+        initialPrompt: String?,
+        inBubble: Bool = false
+    ) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(palette.warning)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(OrbitL10n.tr("Read-Only Side Session"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Text(reason)
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.fgSecondary)
+            }
+            Spacer(minLength: 6)
+            splitPromoteMenu(
+                palette: palette,
+                hostId: hostId,
+                agentId: agentId,
+                threadKey: threadKey,
+                initialPrompt: initialPrompt ?? reason,
+                prominent: true
+            )
+        }
+        .padding(.horizontal, inBubble ? 10 : 12)
+        .padding(.vertical, 8)
+        .background(
+            palette.warning.opacity(0.11),
+            in: RoundedRectangle(cornerRadius: inBubble ? 7 : 0, style: .continuous)
+        )
+        .overlay {
+            if inBubble {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(palette.warning.opacity(0.32), lineWidth: 0.5)
+            }
+        }
+    }
 
     @ViewBuilder
     private func splitPromoteMenu(
@@ -492,7 +580,10 @@ struct OrbitMacSideQuestionWorkbenchView: View {
         initialPrompt: String?,
         prominent: Bool
     ) -> some View {
-        Menu {
+        let fg = prominent ? palette.onPrimary : palette.fgSecondary
+        let bg = prominent ? palette.primary : palette.subtleFill
+
+        HStack(spacing: 0) {
             Button {
                 Task { @MainActor in
                     await store.promoteSideQuestionToSession(
@@ -504,67 +595,108 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                     )
                 }
             } label: {
-                Label(OrbitL10n.tr("Promote in Same Directory"), systemImage: "folder")
-            }
-
-            Button {
-                Task { @MainActor in
-                    await store.promoteSideQuestionToSession(
-                        hostId: hostId,
-                        agentId: agentId,
-                        threadKey: threadKey,
-                        newWorktree: true,
-                        initialPrompt: initialPrompt
-                    )
-                }
-            } label: {
-                Label(OrbitL10n.tr("Promote to New Git Worktree"), systemImage: "arrow.triangle.branch")
-            }
-        } label: {
-            if prominent {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.up.right.square")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: prominent ? .semibold : .medium))
                     Text(OrbitL10n.tr("Promote"))
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: prominent ? .semibold : .medium))
+                        .lineLimit(1)
                 }
-                .foregroundStyle(palette.onPrimary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(palette.primary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            } else {
-                Image(systemName: "arrow.up.right.square")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 26, height: 26)
+                .foregroundStyle(fg)
+                .padding(.leading, 7)
+                .padding(.trailing, 5)
+                .frame(height: 24)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help(OrbitL10n.tr("Promote to Full Session in Same Directory"))
+
+            Rectangle()
+                .fill((prominent ? palette.onPrimary : palette.borderDefault).opacity(0.28))
+                .frame(width: 0.5, height: 14)
+
+            Menu {
+                Button {
+                    Task { @MainActor in
+                        await store.promoteSideQuestionToSession(
+                            hostId: hostId,
+                            agentId: agentId,
+                            threadKey: threadKey,
+                            newWorktree: false,
+                            initialPrompt: initialPrompt
+                        )
+                    }
+                } label: {
+                    Label(OrbitL10n.tr("Promote in Same Directory"), systemImage: "folder")
+                }
+
+                Button {
+                    Task { @MainActor in
+                        await store.promoteSideQuestionToSession(
+                            hostId: hostId,
+                            agentId: agentId,
+                            threadKey: threadKey,
+                            newWorktree: true,
+                            initialPrompt: initialPrompt
+                        )
+                    }
+                } label: {
+                    Label(OrbitL10n.tr("Promote to New Git Worktree"), systemImage: "arrow.triangle.branch")
+                }
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(fg)
+                    .frame(width: 18, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(OrbitL10n.tr("Promote Options (Same Directory or New Git Worktree)"))
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .background(bg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(prominent ? Color.clear : palette.hairline, lineWidth: 0.5)
+        )
         .fixedSize()
-        .help(OrbitL10n.tr("Promote Side Question to Full Session"))
     }
 
-    // MARK: - Context-Aware Empty Prompts
+    // MARK: - Context-Aware Empty Prompts (Scoped to `scope.sessionScope`)
 
     @ViewBuilder
     private func emptySideQuestionPrompts(
         palette: OrbitPalette,
         scope: OrbitInspectorTabScopeContext,
+        scopedStageStore: OrbitStageStore?,
         hostId: String,
         agentId: String,
         threadKey: String,
         storageKey: String
     ) -> some View {
-        let activeAgent = store.activeAgent
-        let isRunning = (activeAgent?.isForegroundRunning == true) || (activeAgent?.isRunning == true)
-        let statusLower = (activeAgent?.statusLabel ?? "").lowercased()
-        let hasError = (store.activeStageStore?.loadError?.isEmpty == false)
+        let scopedAgent: FfiAgentCard? = {
+            if !agentId.isEmpty, !hostId.isEmpty {
+                if let card = store.fleet.hostDetailsById[hostId]?.agents.first(where: { $0.agentId == agentId }) {
+                    return card
+                }
+            }
+            if let stageCard = scopedStageStore?.agentCard {
+                return stageCard
+            }
+            if hostId == store.activeScope?.hostId && agentId == store.activeScope?.agentId {
+                return store.activeAgent
+            }
+            return nil
+        }()
+        let isRunning = (scopedAgent?.isForegroundRunning == true) || (scopedAgent?.isRunning == true)
+        let statusLower = (scopedAgent?.statusLabel ?? "").lowercased()
+        let hasError = (scopedStageStore?.loadError?.isEmpty == false)
             || statusLower.contains("err")
             || statusLower.contains("fail")
         let gitSnapshot = scope.isHomeOrInvalidCwd ? nil : store.gitReview(hostId: hostId, cwd: scope.validCwd, staged: false)
         let hasDirtyGit = !(gitSnapshot?.changedFiles.isEmpty ?? true)
-        let activeFile = store.activeStageStore?.insights?.touchedFiles.first?.path
+        let activeFile = scopedStageStore?.insights?.touchedFiles.first?.path
         let suggestions = OrbitSideQuestionSuggestionsLogic.prompts(
             isRunning: isRunning,
             hasError: hasError,
@@ -620,7 +752,13 @@ struct OrbitMacSideQuestionWorkbenchView: View {
     private func sideQuestionMessageBubble(
         msg: OrbitSideQuestionMessage,
         turnSteps: [OrbitSideQuestionTraceStep],
+        turnWriteBlockedReason: String?,
+        promoteInitialPrompt: String?,
         isTurnStreaming: Bool,
+        scope: OrbitInspectorTabScopeContext,
+        hostId: String,
+        agentId: String,
+        threadKey: String,
         palette: OrbitPalette
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -676,17 +814,32 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                     sideQuestionTraceCard(
                         steps: turnSteps,
                         isStreaming: isTurnStreaming,
+                        scope: scope,
                         palette: palette,
                         entryTraceKey: msg.entryId ?? msg.id
                     )
                 }
 
+                if let blocked = turnWriteBlockedReason, !blocked.isEmpty {
+                    writeBlockedRecoveryBanner(
+                        reason: blocked,
+                        palette: palette,
+                        hostId: hostId,
+                        agentId: agentId,
+                        threadKey: threadKey,
+                        initialPrompt: promoteInitialPrompt ?? blocked,
+                        inBubble: true
+                    )
+                }
+
                 if msg.text.isEmpty {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text(OrbitL10n.tr("Thinking…"))
-                            .font(.system(size: 13))
-                            .foregroundStyle(palette.fgMuted)
+                    if turnWriteBlockedReason == nil {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text(OrbitL10n.tr("Thinking…"))
+                                .font(.system(size: 13))
+                                .foregroundStyle(palette.fgMuted)
+                        }
                     }
                 } else {
                     OrbitInspectorAsyncMarkdownView(
@@ -694,7 +847,8 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                         density: preferences.density,
                         compact: true,
                         store: store,
-                        cacheKey: "btw::\(msg.id)::\(msg.text.utf8.count)"
+                        cacheKey: "btw::\(msg.id)::\(msg.text.utf8.count)",
+                        scope: scope
                     )
                 }
             }
@@ -715,6 +869,7 @@ struct OrbitMacSideQuestionWorkbenchView: View {
     private func sideQuestionTraceCard(
         steps: [OrbitSideQuestionTraceStep],
         isStreaming: Bool,
+        scope: OrbitInspectorTabScopeContext,
         palette: OrbitPalette,
         entryTraceKey: String
     ) -> some View {
@@ -759,7 +914,7 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                                        locations[0].displayText == trimmedDetail || locations[0].path == trimmedDetail {
                                         let loc = locations[0]
                                         Button {
-                                            store.openFileAtLocation(path: loc.path, line: loc.line)
+                                            scope.openFileAtLocation(path: loc.path, line: loc.line, store: store)
                                         } label: {
                                             HStack(spacing: 4) {
                                                 Image(systemName: "doc.text")
@@ -782,7 +937,7 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                                                 HStack(spacing: 5) {
                                                     ForEach(locations, id: \.self) { loc in
                                                         Button {
-                                                            store.openFileAtLocation(path: loc.path, line: loc.line)
+                                                            scope.openFileAtLocation(path: loc.path, line: loc.line, store: store)
                                                         } label: {
                                                             HStack(spacing: 3) {
                                                                 Image(systemName: "arrow.up.right.doc")
@@ -913,6 +1068,7 @@ private struct OrbitSideQuestionRichComposerView: View {
     let hostId: String
     let validCwd: String?
     let storageKey: String
+    let recentSessionFiles: [FfiSessionTouchedFile]
     let isBusy: Bool
     let sendOnEnter: Bool
     let fontSize: CGFloat
@@ -1131,11 +1287,10 @@ private struct OrbitSideQuestionRichComposerView: View {
                         }
                     }
 
-                    let recentFiles = Array((store.activeStageStore?.insights?.touchedFiles ?? []).prefix(5))
-                    if !recentFiles.isEmpty {
+                    if !recentSessionFiles.isEmpty {
                         Divider()
                         Section(OrbitL10n.tr("Recent Session Files")) {
-                            ForEach(recentFiles, id: \.path) { touched in
+                            ForEach(recentSessionFiles, id: \.path) { touched in
                                 Button {
                                     attachWorkspaceFile(path: touched.path)
                                 } label: {
@@ -1360,6 +1515,9 @@ private struct OrbitSideQuestionRichComposerView: View {
     }
 
     private func returnFocusToMainStageComposer() -> Bool {
+        guard !isBusy, draftText.isEmpty, pendingAttachments.isEmpty else {
+            return false
+        }
         if let controller = (NSApp.keyWindow?.windowController as? MainWorkspaceWindowController)
             ?? (NSApp.mainWindow?.windowController as? MainWorkspaceWindowController) {
             controller.focusComposer()
@@ -1449,14 +1607,7 @@ private struct OrbitSideQuestionRichComposerView: View {
     }
 
     private func pasteClipboardImage() {
-        let pb = NSPasteboard.general
-        if let png = pb.data(forType: .png), !png.isEmpty {
-            attachInlineImageBytes(pngData: png, filename: "clipboard-\(Int(Date().timeIntervalSince1970)).png")
-            return
-        }
-        if let tiff = pb.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
+        if let png = OrbitClipboardAndDropExtractor.extractClipboardPngData(), !png.isEmpty {
             attachInlineImageBytes(pngData: png, filename: "clipboard-\(Int(Date().timeIntervalSince1970)).png")
             return
         }
@@ -1522,64 +1673,16 @@ private struct OrbitSideQuestionRichComposerView: View {
     }
 
     private func handleDropProviders(_ providers: [NSItemProvider]) -> Bool {
-        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
-        let imgProviders = providers.filter {
-            !$0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-                && ($0.hasItemConformingToTypeIdentifier(UTType.png.identifier)
-                    || $0.hasItemConformingToTypeIdentifier(UTType.tiff.identifier)
-                    || $0.hasItemConformingToTypeIdentifier(UTType.image.identifier))
-        }
-        guard !fileProviders.isEmpty || !imgProviders.isEmpty else { return false }
-
-        if !fileProviders.isEmpty {
-            Task { @MainActor in
-                var urls: [URL] = []
-                for provider in fileProviders {
-                    let resolved: URL? = await withCheckedContinuation { continuation in
-                        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                            if let data = item as? Data,
-                               let url = URL(dataRepresentation: data, relativeTo: nil) {
-                                continuation.resume(returning: url)
-                            } else if let url = item as? URL {
-                                continuation.resume(returning: url)
-                            } else if let nsurl = item as? NSURL {
-                                continuation.resume(returning: nsurl as URL)
-                            } else {
-                                continuation.resume(returning: nil)
-                            }
-                        }
-                    }
-                    if let resolved { urls.append(resolved) }
-                }
-                if !urls.isEmpty { attachLocalURLs(urls) }
+        OrbitClipboardAndDropExtractor.extractDroppedItems(
+            from: providers,
+            allowInlineImages: true,
+            onFileURLs: { urls in
+                attachLocalURLs(urls)
+            },
+            onPngImage: { pngBytes, filename in
+                attachInlineImageBytes(pngData: pngBytes, filename: filename)
             }
-        }
-
-        if !imgProviders.isEmpty {
-            for provider in imgProviders {
-                let targetType = provider.hasItemConformingToTypeIdentifier(UTType.png.identifier)
-                    ? UTType.png.identifier
-                    : UTType.image.identifier
-                provider.loadDataRepresentation(forTypeIdentifier: targetType) { rawData, _ in
-                    guard let rawData, !rawData.isEmpty else { return }
-                    let pngBytes: Data? = {
-                        if targetType == UTType.png.identifier { return rawData }
-                        if let rep = NSBitmapImageRep(data: rawData) {
-                            return rep.representation(using: .png, properties: [:])
-                        }
-                        return nil
-                    }()
-                    guard let pngBytes else { return }
-                    Task { @MainActor in
-                        attachInlineImageBytes(
-                            pngData: pngBytes,
-                            filename: "dropped-\(Int(Date().timeIntervalSince1970)).png"
-                        )
-                    }
-                }
-            }
-        }
-        return true
+        )
     }
 }
 

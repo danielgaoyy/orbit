@@ -653,14 +653,140 @@ public enum OrbitMacStageLogic {
         return text
     }
 
-    // MARK: - Turn Footer
+    // MARK: - Turn Sequence, Rhythm & Footer
+
+    public static func timelineItemSeq(_ item: FfiTimelineItem) -> UInt64 {
+        switch item {
+        case let .userPrompt(seq, _, _, _, _, _, _, _, _),
+             let .assistantThinking(seq, _, _, _, _),
+             let .assistantMessage(seq, _, _, _, _, _),
+             let .toolCall(seq, _, _, _, _, _, _, _, _),
+             let .permissionRequest(seq, _, _, _, _, _, _, _, _, _, _),
+             let .questionRequest(seq, _, _, _, _),
+             let .notice(seq, _, _, _, _),
+             let .agentMessage(seq, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
+            return seq
+        }
+    }
+
+    /// Resolves the highest positive sequence number belonging to `turn` across all items,
+    /// segments, compactions, and `anchorSeq` so historical `"Fork Here"` never falls back to `nil`.
+    public static func maxTurnSeq(_ turn: FfiStageTurn) -> UInt64? {
+        var highest: UInt64 = turn.anchorSeq
+        if let explicit = turn.forkUpToSeq, explicit > highest {
+            highest = explicit
+        }
+        if let prompt = turn.userPrompt {
+            highest = max(highest, timelineItemSeq(prompt))
+        }
+        if let agentMsg = turn.agentMessage {
+            highest = max(highest, timelineItemSeq(agentMsg))
+        }
+        if let reply = turn.terminalReply {
+            highest = max(highest, timelineItemSeq(reply))
+        }
+        if let lastReply = turn.lastAssistantReply {
+            highest = max(highest, timelineItemSeq(lastReply))
+        }
+        for step in turn.foldedSteps {
+            highest = max(highest, timelineItemSeq(step))
+        }
+        for notice in turn.notices {
+            highest = max(highest, timelineItemSeq(notice))
+        }
+        for cmp in turn.compactions {
+            highest = max(highest, cmp.seq)
+        }
+        for seg in resolvedSegments(for: turn) {
+            switch seg {
+            case let .assistantMessage(_, item),
+                 let .notice(_, item),
+                 let .agentMessage(_, item):
+                highest = max(highest, timelineItemSeq(item))
+            case let .stepGroup(_, firstSeq, items, _, _, _, _, _, _, _, _, _):
+                highest = max(highest, firstSeq)
+                for item in items {
+                    highest = max(highest, timelineItemSeq(item))
+                }
+            case .compaction, .wakeup:
+                break
+            }
+        }
+        return highest > 0 ? highest : nil
+    }
+
+    /// True when `turn` has any visible assistant/work/body content (using `turn.hasVisibleBody`
+    /// plus a live-segment fallback so prompt-only/aborted turns never render empty footers).
+    public static func turnHasVisibleBody(_ turn: FfiStageTurn) -> Bool {
+        if isCompactionMarkerTurn(turn) {
+            return false
+        }
+        if turn.hasVisibleBody {
+            return true
+        }
+        if nonEmptyTrimmed(turn.footerReplyText) != nil || !turn.turnDiffs.isEmpty {
+            return true
+        }
+        for seg in resolvedSegments(for: turn) {
+            switch seg {
+            case let .assistantMessage(_, item):
+                if case let .assistantMessage(_, _, text, _, blocks, _) = item,
+                   !blocks.isEmpty || nonEmptyTrimmed(text) != nil {
+                    return true
+                }
+            case let .stepGroup(_, _, items, _, _, _, _, _, _, _, _, _):
+                if !items.isEmpty {
+                    return true
+                }
+            case let .notice(_, item):
+                if case let .notice(_, _, message, _, _) = item,
+                   nonEmptyTrimmed(message) != nil {
+                    return true
+                }
+            case .compaction, .wakeup:
+                return true
+            case let .agentMessage(_, item):
+                if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, visibility, cleanText, _, _) = item,
+                   visibility != .hidden,
+                   visibility != .directPromptBubble,
+                   nonEmptyTrimmed(cleanText ?? text) != nil {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Mirrors Tauri Desktop's `getTurnTopGapPx(turn, previousHasFooter)` inter-turn vertical rhythm.
+    public static func turnTopGapPt(
+        turn: FfiStageTurn,
+        previousHasFooter: Bool?,
+        compactMode: Bool = false
+    ) -> CGFloat {
+        guard let prevFooter = previousHasFooter else { return 0 }
+        let hasOpeningBubble: Bool = {
+            if turn.userPrompt != nil { return true }
+            if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, visibility, _, _, _)? = turn.agentMessage {
+                return visibility == .directPromptBubble
+            }
+            return false
+        }()
+        if hasOpeningBubble {
+            if compactMode {
+                return prevFooter ? 12 : 18
+            }
+            return prevFooter ? 14 : 32
+        }
+        return prevFooter ? 8 : 12
+    }
 
     public static func resolveTurnFooter(
         turn: FfiStageTurn,
         isTurnActive: Bool,
+        isLastTurn: Bool = false,
         canFork: Bool
     ) -> OrbitStageTurnFooterModel? {
-        guard !isTurnActive else { return nil }
+        guard !isTurnActive, turnHasVisibleBody(turn) else { return nil }
         let replyText: String? = {
             if let explicit = nonEmptyTrimmed(turn.footerReplyText) {
                 return explicit
@@ -678,13 +804,15 @@ public enum OrbitMacStageLogic {
             return nil
         }()
         let completedAt = turn.completedAtMs ?? turn.latestActivityMs ?? turn.startedAtMs
-        let showFork = canFork && (turn.forkUpToSeq != nil || turn.anchorSeq > 0)
+        let explicitForkSeq = turn.forkUpToSeq.flatMap { $0 > 0 ? $0 : nil }
+        let resolvedForkSeq = explicitForkSeq ?? maxTurnSeq(turn)
+        let showFork = canFork && (isLastTurn || resolvedForkSeq != nil)
         if replyText == nil && !showFork && completedAt == nil {
             return nil
         }
         return OrbitStageTurnFooterModel(
             replyText: replyText,
-            forkUpToSeq: turn.forkUpToSeq,
+            forkUpToSeq: resolvedForkSeq,
             showFork: showFork,
             completedAtMs: completedAt
         )

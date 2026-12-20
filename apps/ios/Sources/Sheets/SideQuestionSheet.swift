@@ -38,7 +38,6 @@ struct SideQuestionPanel: View {
     @Environment(\.orbitPalette) private var palette
     @State private var scopeKey: String
     @State private var draftInput: String
-    @State private var scopePublisher: AnyPublisher<String, Never>
     @State private var scrollTracker = SideQuestionScrollTracker()
     @State private var isPinnedToBottom = true
     @State private var isClearConfirmPresented = false
@@ -56,13 +55,6 @@ struct SideQuestionPanel: View {
         let key = store.activeSideQuestionScopeKey
         self._scopeKey = State(initialValue: key)
         self._draftInput = State(initialValue: store.sideQuestionDraft(for: key))
-        let publisher = store.$selectedHostId
-            .combineLatest(store.$selectedAgentId, store.$activeCwd)
-            .map { host, agent, cwd in "\(host ?? "none")::\(agent ?? "draft::" + cwd)" }
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .eraseToAnyPublisher()
-        self._scopePublisher = State(initialValue: publisher)
     }
 
     private var quickPrompts: [String] {
@@ -78,6 +70,15 @@ struct SideQuestionPanel: View {
         "\(scopeKey)::bottom"
     }
 
+    private func syncScopeKeyIfNeeded() {
+        let key = store.activeSideQuestionScopeKey
+        guard scopeKey != key else { return }
+        scopeKey = key
+        draftInput = store.sideQuestionDraft(for: key)
+        scrollTracker.reset()
+        isPinnedToBottom = true
+    }
+
     var body: some View {
         let currentEntries = sideQuestionState.entries(for: scopeKey)
         let isStreaming = currentEntries.contains(where: { $0.isStreaming })
@@ -91,7 +92,7 @@ struct SideQuestionPanel: View {
 
             ScrollViewReader { proxy in
                 scrollContent(entries: currentEntries, proxy: proxy)
-                    .onChange(of: scopeKey) { key in
+                    .onChange(of: scopeKey) { _, key in
                         proxy.scrollTo("\(key)::bottom", anchor: .bottom)
                     }
             }
@@ -103,14 +104,16 @@ struct SideQuestionPanel: View {
         .onAppear {
             rebindDraft(to: store.activeSideQuestionScopeKey)
         }
-        .onReceive(scopePublisher) { key in
-            guard scopeKey != key, store.activeSideQuestionScopeKey == key else { return }
-            scopeKey = key
-            draftInput = store.sideQuestionDraft(for: key)
-            scrollTracker.reset()
-            isPinnedToBottom = true
+        .onReceive(store.$selectedHostId.removeDuplicates().dropFirst()) { _ in
+            syncScopeKeyIfNeeded()
         }
-        .onChange(of: scopeKey) { key in
+        .onReceive(store.$selectedAgentId.removeDuplicates().dropFirst()) { _ in
+            syncScopeKeyIfNeeded()
+        }
+        .onReceive(store.$activeCwd.removeDuplicates().dropFirst()) { _ in
+            syncScopeKeyIfNeeded()
+        }
+        .onChange(of: scopeKey) { _, key in
             guard store.activeSideQuestionScopeKey == key else { return }
             store.hydrateAndWarmSideQuestion()
         }

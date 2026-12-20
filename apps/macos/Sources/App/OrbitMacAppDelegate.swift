@@ -23,8 +23,7 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private var networkMonitor: NWPathMonitor?
     private let networkMonitorQueue = DispatchQueue(label: "dev.orbit.macos.network-monitor", qos: .utility)
     private var lastNetworkOffline: Bool?
-    private var notificationObservers: [NSObjectProtocol] = []
-    private var workspaceWakeObserver: NSObjectProtocol?
+    private let notificationObservers = OrbitNotificationObserverHolder()
     private var isObservingShortcuts = false
     private var activeApprovalShortcutIndex: Int = 0
     private var lastApprovalShortcutScope: OrbitSessionScopeKey?
@@ -88,10 +87,19 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             self?.bringWorkspaceToFront()
         }
         notificationController.activeVisibleSessionProvider = { [weak self] in
-            guard let appStore = self?.appStore,
-                  appStore.workspacePanel == .conversation,
-                  !appStore.isDraftNewSession,
-                  let scope = appStore.activeScope else {
+            guard let self,
+                  self.appStore.workspacePanel == .conversation,
+                  !self.appStore.isDraftNewSession,
+                  let scope = self.appStore.activeScope,
+                  let keyWin = NSApp.keyWindow,
+                  !(keyWin is NSPanel),
+                  keyWin.isVisible,
+                  !keyWin.isMiniaturized,
+                  keyWin.occlusionState.contains(.visible),
+                  keyWin.attachedSheet == nil,
+                  keyWin.sheetParent == nil,
+                  let controller = self.mainWindowControllers.first(where: { $0.window === keyWin }),
+                  !controller.isMediaLightboxPresented else {
                 return nil
             }
             return (scope.hostId, scope.agentId)
@@ -112,10 +120,16 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         )
         appStore.onNotificationEvent = { [weak self] payload in
             guard let self else { return }
+            let wasTrackingDelivered = self.notificationController.hasDeliveredApprovals
             self.notificationController.deliver(
                 payload,
                 preferences: self.appStore.notifications.preferences
             )
+            if !wasTrackingDelivered,
+               self.notificationController.hasDeliveredApprovals,
+               self.isObservingShortcuts {
+                self.observeApprovalsAndDockBadge()
+            }
         }
 
         // Phase 4/5: Migrate any legacy Tauri LaunchAgent plist cleanly to SMAppService.mainApp
@@ -175,14 +189,7 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         appStore.updater.stopAmbientUpdatePolling()
         networkMonitor?.cancel()
         networkMonitor = nil
-        for observer in notificationObservers {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        notificationObservers.removeAll()
-        if let wakeObserver = workspaceWakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            workspaceWakeObserver = nil
-        }
+        notificationObservers.invalidate()
         hotkeyController.unregister()
         menuBarController?.teardown()
         NSApp.dockTile.badgeLabel = nil
@@ -201,8 +208,8 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     // MARK: - Lifecycle, Connectivity & Live Menu Rebuild
 
     private func installLocalizationObserver() {
-        let observer = NotificationCenter.default.addObserver(
-            forName: OrbitLocalizationState.didChangeNotification,
+        notificationObservers.observe(
+            name: OrbitLocalizationState.didChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -215,13 +222,11 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 )
             }
         }
-        notificationObservers.append(observer)
     }
 
     private func installLifecycleAndNetworkObservers() {
-        let center = NotificationCenter.default
-        let didBecomeActive = center.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
+        notificationObservers.observe(
+            name: NSApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -229,8 +234,8 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 self?.appStore.handleAppForeground()
             }
         }
-        let didResignActive = center.addObserver(
-            forName: NSApplication.didResignActiveNotification,
+        notificationObservers.observe(
+            name: NSApplication.didResignActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -238,10 +243,9 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 self?.appStore.handleAppBackground()
             }
         }
-        notificationObservers.append(contentsOf: [didBecomeActive, didResignActive])
-
-        workspaceWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
+        notificationObservers.observe(
+            center: NSWorkspace.shared.notificationCenter,
+            name: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -295,11 +299,14 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     /// delivered macOS Notification Center banners as soon as approvals resolve.
     private func observeApprovalsAndDockBadge() {
         guard isObservingShortcuts else { return }
+        let shouldTrackSidebarForDelivered = notificationController.hasDeliveredApprovals
         let snapshot = withObservationTracking {
             let totalPending = Int(appStore.fleet.totalPendingApprovals)
             let scope = appStore.activeScope
             let stagePerms = appStore.activeStageStore?.pendingPermissions ?? []
-            _ = appStore.fleet.sidebarSnapshotVersion
+            if shouldTrackSidebarForDelivered {
+                _ = appStore.fleet.sidebarSnapshotVersion
+            }
             return (totalPending: totalPending, scope: scope, stagePerms: stagePerms)
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
@@ -327,6 +334,12 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
         lastApprovalShortcutScope = snapshot.scope
         lastApprovalShortcutCount = unresolvedStageIds.count
+
+        // O(1) short-circuit: skip scanning `sidebar.needsAttention` and `hostDetailsById` on background
+        // ticks whenever Notification Center holds zero delivered approval banners.
+        guard notificationController.hasDeliveredApprovals else {
+            return
+        }
 
         var awaitingScopes: Set<String> = []
         if let sidebar = appStore.fleet.sidebar {
@@ -692,6 +705,9 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 self.nextWindowCascadePoint = .zero
             }
         }
+        if self.mainWindowControllers.count > 1 && appStore.workbench.isInspectorFocused {
+            appStore.workbench.isInspectorFocused = false
+        }
         controller.showWindow(self)
         controller.window?.makeKeyAndOrderFront(self)
         NSApp.activate(ignoringOtherApps: true)
@@ -833,6 +849,9 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             },
             onOpenQuickOpen: { [weak self] in
                 self?.openQuickOpenAction(nil)
+            },
+            onEnsureWorkspaceWindow: { [weak self] in
+                self?.bringWorkspaceToFront()
             }
         )
         commandPalettePanel = panel
@@ -864,6 +883,7 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
     private func openQuickOpenFile(path: String, line: Int?) {
         quickOpenPanel?.dismiss()
+        bringWorkspaceToFront()
         OrbitMacPaletteHelpers.openFileInInspector(
             store: appStore,
             preferences: preferences,
@@ -892,24 +912,25 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         activeWorkspaceController?.toggleSidebarFilter()
     }
 
+    private var keyWorkspaceController: MainWorkspaceWindowController? {
+        guard let keyWin = NSApp.keyWindow else { return nil }
+        return mainWindowControllers.first(where: { $0.window === keyWin })
+    }
+
     private var isInspectorCurrentlyFocused: Bool {
-        guard appStore.sidePanel.isActiveScopeOpen else { return false }
-        if appStore.workbench.isInspectorFocused {
-            return true
+        guard let controller = keyWorkspaceController else { return false }
+        return controller.isEffectiveInspectorFocused
+    }
+
+    private var focusedInspectorTab: OrbitSidePanelTab? {
+        if appStore.workbench.focusedInspectorSlot == 1 {
+            return appStore.sidePanel.splitSecondaryTab ?? appStore.sidePanel.activeTab
         }
-        if let controller = activeWorkspaceController,
-           controller.isResponderInsideInspector(controller.window?.firstResponder) {
-            return true
-        }
-        return false
+        return appStore.sidePanel.activeTab
     }
 
     private var focusedInspectorTabKind: OrbitSidePanelTabKind? {
-        if appStore.workbench.focusedInspectorSlot == 1,
-           let splitTab = appStore.sidePanel.splitSecondaryTab {
-            return splitTab.kind
-        }
-        return appStore.sidePanel.activeTab?.kind
+        focusedInspectorTab?.kind
     }
 
     @objc func openWorkspaceDirectoryAction(_ sender: Any?) {
@@ -948,7 +969,7 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     @objc func closeActiveSideTabAction(_ sender: Any?) {
-        guard appStore.sidePanel.isActiveScopeOpen else { return }
+        guard keyWorkspaceController != nil, appStore.sidePanel.isActiveScopeOpen else { return }
         if let scope = appStore.activeInspectorScope,
            (appStore.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] ?? false),
            !appStore.sidePanel.tabs.isEmpty {
@@ -971,7 +992,7 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     @objc func saveActiveEditorFileAction(_ sender: Any?) {
-        guard appStore.sidePanel.isActiveScopeOpen, appStore.sidePanel.activeTab?.kind == .fileViewer else { return }
+        guard appStore.sidePanel.isActiveScopeOpen, focusedInspectorTab?.kind == .fileViewer else { return }
         appStore.workbench.editorSaveFileNonce &+= 1
     }
 
@@ -1005,30 +1026,24 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
     @objc func openExternalEditorAction(_ sender: Any?) {
         let targetPath: String = {
-            if let tab = appStore.sidePanel.activeTab,
+            if appStore.sidePanel.isActiveScopeOpen,
+               let tab = focusedInspectorTab,
                tab.kind == .fileViewer,
-               let filePath = tab.targetId,
+               let filePath = tab.targetId?.trimmingCharacters(in: .whitespacesAndNewlines),
                !filePath.isEmpty {
-                return resolveAbsoluteWorkspacePath(relativeOrAbsolute: filePath)
+                return filePath
             }
-            return resolveAbsoluteWorkspacePath(relativeOrAbsolute: appStore.activeCwd)
+            return appStore.activeCwd
         }()
-        guard !targetPath.isEmpty else {
-            appStore.showToast(OrbitL10n.tr("No active workspace directory"), style: .info)
-            return
-        }
-        let preferred = preferences.preferredExternalEditor.isEmpty ? nil : preferences.preferredExternalEditor
-        let opened = OrbitExternalEditorService.open(
-            path: targetPath,
-            line: nil,
-            preferredEditorId: preferred
+        OrbitExternalEditorService.openWorkspaceOrFile(
+            store: appStore,
+            preferences: preferences,
+            pathOrCwd: targetPath
         )
-        if !opened {
-            appStore.showToast(OrbitL10n.tr("No external editor found"), style: .warning)
-        }
     }
 
     @objc func revealWorkspaceInFinderAction(_ sender: Any?) {
+        guard appStore.isActiveHostLocal else { return }
         let path = resolveAbsoluteWorkspacePath(relativeOrAbsolute: appStore.activeCwd)
         guard !path.isEmpty else { return }
         _ = OrbitExternalEditorService.revealInFinder(path)
@@ -1059,14 +1074,10 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
     @objc func openWorktreeHandoffAction(_ sender: Any?) {
         guard let scope = appStore.activeScope else { return }
-        let direction: FfiWorktreeHandoffDirection =
-            (appStore.activeAgent?.worktreeBranch?.isEmpty == false)
-            ? .worktreeToLocal
-            : .localToWorktree
         appStore.openWorktreeHandoffSheet(
             hostId: scope.hostId,
             agentId: scope.agentId,
-            direction: direction
+            direction: nil
         )
     }
 
@@ -1220,11 +1231,11 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         case #selector(openOnboardingGuideAction(_:)):
             return isUnobstructedWorkspaceKey || isTrayNoWindow
 
-        // Floating quick-search / dispatch panels (permit repeated chord to toggle closed)
+        // Floating quick-search / dispatch panels (permit repeated chord to toggle closed & tray activation)
         case #selector(toggleCommandPalette(_:)):
-            return isUnobstructedWorkspaceKey || (commandPalettePanel != nil && keyWin === commandPalettePanel)
+            return isUnobstructedWorkspaceKey || isTrayNoWindow || (commandPalettePanel != nil && keyWin === commandPalettePanel)
         case #selector(openQuickOpenAction(_:)):
-            let canToggleOrOpen = isUnobstructedWorkspaceKey || (quickOpenPanel != nil && keyWin === quickOpenPanel)
+            let canToggleOrOpen = isUnobstructedWorkspaceKey || isTrayNoWindow || (quickOpenPanel != nil && keyWin === quickOpenPanel)
             return canToggleOrOpen && (hasActiveConversation || !appStore.activeCwd.isEmpty)
         case #selector(toggleQuickPromptPanel(_:)):
             return isUnobstructedWorkspaceKey || isTrayNoWindow || (quickPromptPanel != nil && keyWin === quickPromptPanel)
@@ -1278,7 +1289,7 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
              #selector(nextSideTabAction(_:)):
             return isUnobstructedWorkspaceKey && appStore.sidePanel.isActiveScopeOpen && appStore.sidePanel.tabs.count > 1
         case #selector(saveActiveEditorFileAction(_:)):
-            return isUnobstructedWorkspaceKey && appStore.sidePanel.isActiveScopeOpen && focusedInspectorTabKind == .fileViewer
+            return isUnobstructedWorkspaceKey && appStore.sidePanel.isActiveScopeOpen && focusedInspectorTab?.kind == .fileViewer
         case #selector(openWorktreeHandoffAction(_:)):
             return isUnobstructedWorkspaceKey
                 && hasActiveConversation
@@ -1290,8 +1301,10 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             return isUnobstructedWorkspaceKey && !(appStore.fleet.sidebar?.needsAttention.isEmpty ?? true)
         case #selector(openPairingQrAction(_:)):
             return isUnobstructedWorkspaceKey && !appStore.fleet.hosts.isEmpty
-        case #selector(openExternalEditorAction(_:)),
-             #selector(revealWorkspaceInFinderAction(_:)):
+        case #selector(openExternalEditorAction(_:)):
+            return isUnobstructedWorkspaceKey
+                && !appStore.activeCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case #selector(revealWorkspaceInFinderAction(_:)):
             return isUnobstructedWorkspaceKey
                 && appStore.isActiveHostLocal
                 && !resolveAbsoluteWorkspacePath(relativeOrAbsolute: appStore.activeCwd).isEmpty
@@ -1351,10 +1364,13 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         commandPalettePanel?.orderOut(nil)
         switch action {
         case .newSession:
+            bringWorkspaceToFront()
             startNewSessionAction(nil)
         case .toggleSidebar:
+            bringWorkspaceToFront()
             toggleSidebarAction(nil)
         case .toggleInspector:
+            bringWorkspaceToFront()
             toggleInspectorAction(nil)
         case .openSettings:
             openSettingsWindow(nil)
@@ -1362,8 +1378,10 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             refreshFleetAction(nil)
         case let .selectSession(hostId, agentId):
             appStore.selectSession(hostId: hostId, agentId: agentId)
+            bringWorkspaceToFront()
         case let .selectHost(hostId):
             appStore.selectHost(hostId)
+            bringWorkspaceToFront()
         }
     }
 }

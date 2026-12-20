@@ -294,7 +294,6 @@ enum OrbitMacComposerLogic {
             isPlanTint: directive == .plan,
             allowsEmptySubmission: directive == .review
                 || directive == .compact
-                || directive == .goal
                 || directive == .btw
         )
     }
@@ -712,7 +711,7 @@ enum OrbitMacComposerLogic {
         case .cline: return "Cline"
         case .mistralVibe: return "Mistral Vibe"
         case .augment: return "Augment"
-        case .acp: return "ACP"
+        case .acp: return "Custom Agents"
         }
     }
 
@@ -731,7 +730,7 @@ enum OrbitMacComposerLogic {
         case .cline: return "Cline"
         case .mistralVibe: return "Vibe"
         case .augment: return "Augment"
-        case .acp: return "ACP"
+        case .acp: return "Custom"
         }
     }
 
@@ -971,7 +970,7 @@ enum OrbitMacComposerLogic {
                    !label.isEmpty {
                     return label
                 }
-                return resolvedAcpId ?? OrbitL10n.tr("composer.acpAgentFallback", defaultValue: "ACP Agent")
+                return resolvedAcpId ?? OrbitL10n.tr("composer.acpAgentFallback", defaultValue: "Custom Agent")
             }()
             let cleanRawModel = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines)
             let matchedSpec = cleanRawModel.flatMap { target in

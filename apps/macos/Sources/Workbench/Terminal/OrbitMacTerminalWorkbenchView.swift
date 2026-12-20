@@ -130,68 +130,22 @@ struct OrbitTerminalSplitSash: View {
     let reduceMotion: Bool
     let onChangeRatio: (Double) -> Void
 
-    @State private var isHovered: Bool = false
-    @State private var dragStartRatio: Double? = nil
-
     var body: some View {
-        let active = isHovered || dragStartRatio != nil
-        ZStack {
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(
-                    width: axis == .vertical ? 0.5 : nil,
-                    height: axis == .horizontal ? 0.5 : nil
-                )
-            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                .fill(active ? palette.fgSecondary : palette.fgFaint.opacity(0.45))
-                .frame(
-                    width: axis == .vertical ? (active ? 3 : 2) : 28,
-                    height: axis == .horizontal ? (active ? 3 : 2) : 28
-                )
-        }
-        .frame(
-            maxWidth: axis == .horizontal ? .infinity : Self.hitThickness,
-            maxHeight: axis == .vertical ? .infinity : Self.hitThickness
-        )
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            if hovering && !isHovered {
-                isHovered = true
-                (axis == .vertical ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push()
-            } else if !hovering && isHovered {
-                isHovered = false
-                NSCursor.pop()
-            }
-        }
-        .onDisappear {
-            if isHovered {
-                isHovered = false
-                NSCursor.pop()
-            }
-        }
-        .onTapGesture(count: 2) {
-            OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                onChangeRatio(OrbitTerminalSplitLayoutLogic.defaultRatio)
-            }
-        }
-        .gesture(
-            DragGesture(minimumDistance: 1)
-                .onChanged { value in
-                    let base = dragStartRatio ?? currentRatio
-                    if dragStartRatio == nil {
-                        dragStartRatio = base
-                    }
-                    let translation = axis == .vertical ? value.translation.width : value.translation.height
-                    let delta = Double(translation / max(1, totalSpan))
-                    onChangeRatio(OrbitTerminalSplitLayoutLogic.clampRatio(base + delta))
+        OrbitInspectorSplitSash(
+            axis: axis == .vertical ? .horizontal : .vertical,
+            ratio: Binding(
+                get: { currentRatio },
+                set: { next in
+                    onChangeRatio(OrbitTerminalSplitLayoutLogic.clampRatio(next))
                 }
-                .onEnded { value in
-                    let base = dragStartRatio ?? currentRatio
-                    dragStartRatio = nil
-                    let translation = axis == .vertical ? value.translation.width : value.translation.height
-                    let delta = Double(translation / max(1, totalSpan))
-                    onChangeRatio(OrbitTerminalSplitLayoutLogic.clampRatio(base + delta))
-                }
+            ),
+            containerLength: totalSpan,
+            palette: palette,
+            minRatio: 0.2,
+            maxRatio: 0.8,
+            defaultRatio: OrbitTerminalSplitLayoutLogic.defaultRatio,
+            hitThickness: Self.hitThickness,
+            tooltip: OrbitL10n.tr("Drag to resize terminal split · Double-click to reset")
         )
     }
 }
@@ -250,6 +204,7 @@ struct OrbitMacTerminalWorkbenchView: View {
     // Inline tab rename state
     @State private var renamingTabId: String? = nil
     @State private var renameDraftTitle: String = ""
+    @State private var customRenamedTabIds: Set<String> = []
     @FocusState private var renameFieldFocused: Bool
 
     // In-terminal search state (`⌘F`)
@@ -379,7 +334,7 @@ struct OrbitMacTerminalWorkbenchView: View {
         .onDisappear {
             cleanupDetachedLocalStreamsOnPaneClose(hostId: hostId)
         }
-        .task(id: "\(hostId)::\(terminalId ?? "")") {
+        .task(id: "\(hostId)::\(scopeContext.validCwd ?? "")::\(terminalId ?? "")") {
             await bootstrapTabsIfNeeded(hostId: hostId)
             await reconcilePlaceholdersAndMigrateSurfaces(hostId: hostId)
         }
@@ -454,10 +409,13 @@ struct OrbitMacTerminalWorkbenchView: View {
                                 Button {
                                     selectTab(shellTab)
                                 } label: {
-                                    Text(shellTab.title)
-                                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium, design: .monospaced))
-                                        .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
-                                        .lineLimit(1)
+                                    OrbitTerminalTabTitleLabel(
+                                        hostId: hostId,
+                                        shellTab: shellTab,
+                                        isCustomRenamed: customRenamedTabIds.contains(shellTab.id),
+                                        isSelected: isSelected,
+                                        palette: palette
+                                    )
                                 }
                                 .buttonStyle(.plain)
                                 .simultaneousGesture(
@@ -1126,7 +1084,12 @@ struct OrbitMacTerminalWorkbenchView: View {
                             return
                         }
                         if OrbitSandboxedWebPolicy.isAllowedNavigationURL(url, isInlineHtmlMode: false) {
-                            store.openInspectorTab(.browser, title: host, targetId: url.absoluteString)
+                            scopeContext.openInspectorTab(
+                                .browser,
+                                title: host,
+                                targetId: url.absoluteString,
+                                store: store
+                            )
                         } else if let safeExternalURL = OrbitMacAppStore.isAllowedDirectRemoteMediaURL(url.absoluteString),
                                   safeExternalURL.user == nil,
                                   safeExternalURL.password == nil {
@@ -1136,7 +1099,12 @@ struct OrbitMacTerminalWorkbenchView: View {
                         }
                     },
                     onOpenWorkspaceFile: { path, line, col in
-                        store.openFileAtLocation(path: path, line: line, column: col)
+                        scopeContext.openFileAtLocation(
+                            path: path,
+                            line: line,
+                            column: col,
+                            store: store
+                        )
                     },
                     onSendSelectionToComposer: { snippet in
                         appendSnippetToComposer(snippet)
@@ -1299,9 +1267,16 @@ struct OrbitMacTerminalWorkbenchView: View {
 
     private func cleanupDetachedLocalStreamsOnPaneClose(hostId: String) {
         guard !hostId.isEmpty else { return }
-        let stillHasTerminalTabOpen = store.sidePanel.tabs.contains(where: { $0.kind == .terminal })
+        // Check ALL live session scopes (not only `store.sidePanel.tabs`, which has already switched to
+        // Session B when `.onDisappear` fires!) so switching sessions never destroys Session A's scrollback.
+        let anyScopeHasTerminalOnHost = store.sidePanel.model.scopes.contains { entry in
+            entry.value.tabs.contains { tabItem in
+                tabItem.kind == .terminal && (tabItem.hostId ?? entry.key.hostId) == hostId
+            }
+        }
+        let activeScopeHasTerminal = store.sidePanel.tabs.contains(where: { $0.kind == .terminal })
             || store.sidePanel.splitSecondaryTab?.kind == .terminal
-        guard !stillHasTerminalTabOpen else { return }
+        guard !anyScopeHasTerminalOnHost && !activeScopeHasTerminal else { return }
 
         // Close non-popped-out local byte streams so idle background threads exit cleanly
         // while keeping `orbit shim` processes alive on the daemon!
@@ -1398,6 +1373,7 @@ struct OrbitMacTerminalWorkbenchView: View {
         }
         if tabs[idx].title != trimmed {
             tabs[idx].title = trimmed
+            customRenamedTabIds.insert(tabId)
             store.ui.terminalTabsByHost[hostId] = tabs
             OrbitTerminalSurfaceRegistry.shared.updateDetachedWindowTitle(
                 hostId: hostId,
@@ -1501,7 +1477,35 @@ struct OrbitMacTerminalWorkbenchView: View {
 
         if tabs.isEmpty {
             await spawnNewSlotTab(hostId: hostId, addAsSplit: false)
-        } else if activeTabId == nil || !tabs.contains(where: { $0.id == activeTabId }) {
+            return
+        }
+
+        if let targetCwd = scopeContext.validCwd, !targetCwd.isEmpty {
+            if let current = activeTab,
+               tabs.contains(where: { $0.id == current.id }),
+               OrbitPathLogic.areCanonicalPathsEqual(current.cwd, targetCwd) {
+                requestFocusForActiveSurface(hostId: hostId)
+                return
+            }
+            if let matchingMounted = tabs.first(where: { OrbitPathLogic.areCanonicalPathsEqual($0.cwd, targetCwd) }) {
+                selectTab(matchingMounted)
+                return
+            }
+            let mountedIds = Set(tabs.map(\.terminalId))
+            if tabs.count < Self.maxSlots,
+               let matchingDaemon = store.fleet.hostDetailsById[hostId]?.terminals.first(where: {
+                   !mountedIds.contains($0.terminalId) && OrbitPathLogic.areCanonicalPathsEqual($0.cwd, targetCwd)
+               }) {
+                attachExistingTerminal(hostId: hostId, summary: matchingDaemon)
+                return
+            }
+            if tabs.count < Self.maxSlots {
+                await spawnNewSlotTab(hostId: hostId, addAsSplit: false)
+                return
+            }
+        }
+
+        if activeTabId == nil || !tabs.contains(where: { $0.id == activeTabId }) {
             if let first = tabs.first {
                 selectTab(first)
             }
@@ -1721,6 +1725,38 @@ struct OrbitMacTerminalWorkbenchView: View {
         guard !trimmed.isEmpty else { return }
         orbitAppendInspectorTextToComposer("```\n\(trimmed)\n```", store: store)
         store.showToast(OrbitL10n.tr("Sent terminal output to Composer"), style: .success)
+    }
+}
+
+private struct OrbitTerminalTabTitleLabel: View {
+    let hostId: String
+    let shellTab: OrbitMacTerminalTabItem
+    let isCustomRenamed: Bool
+    let isSelected: Bool
+    let palette: OrbitPalette
+
+    private var resolvedTitle: String {
+        let defaultTitle = "Shell \(shellTab.slot)"
+        if !isCustomRenamed && shellTab.title == defaultTitle,
+           let surface = OrbitTerminalSurfaceRegistry.shared.existingSurface(
+               hostId: hostId,
+               terminalId: shellTab.terminalId
+           ) {
+            let liveTitle = surface.surfaceState.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !liveTitle.isEmpty {
+                return liveTitle
+            }
+        }
+        return shellTab.title
+    }
+
+    var body: some View {
+        Text(resolvedTitle)
+            .font(.system(size: 11, weight: isSelected ? .semibold : .medium, design: .monospaced))
+            .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: 136)
     }
 }
 

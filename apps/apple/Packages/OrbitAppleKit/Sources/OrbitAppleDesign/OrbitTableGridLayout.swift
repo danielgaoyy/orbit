@@ -129,6 +129,10 @@ public struct OrbitTableGridLayout: Layout {
 
     public struct Cache {
         public var naturalWidths: [CGFloat] = []
+        public var lastEffectiveWidth: CGFloat?
+        public var colWidths: [CGFloat] = []
+        public var rowHeights: [CGFloat] = []
+        public var totalSize: CGSize = .zero
         public init() {}
     }
 
@@ -154,6 +158,10 @@ public struct OrbitTableGridLayout: Layout {
 
     public func updateCache(_ cache: inout Cache, subviews: Subviews) {
         cache.naturalWidths.removeAll(keepingCapacity: true)
+        cache.lastEffectiveWidth = nil
+        cache.colWidths.removeAll(keepingCapacity: true)
+        cache.rowHeights.removeAll(keepingCapacity: true)
+        cache.totalSize = .zero
     }
 
     private var headerBackgroundCount: Int { hasHeader ? 1 : 0 }
@@ -178,6 +186,14 @@ public struct OrbitTableGridLayout: Layout {
         guard columnCount > 0, rowCount > 0 else {
             return ([], [], .zero)
         }
+        let effectiveWidth = effectiveViewportWidth(for: proposal)
+        if let lastWidth = cache.lastEffectiveWidth,
+           abs(lastWidth - effectiveWidth) < 0.01,
+           cache.colWidths.count == columnCount,
+           cache.rowHeights.count == rowCount {
+            return (cache.colWidths, cache.rowHeights, cache.totalSize)
+        }
+
         if cache.naturalWidths.count != columnCount {
             var natural = Array(repeating: OrbitTableColumnWidthSolver.minCellFloor, count: columnCount)
             for row in 0..<rowCount {
@@ -195,7 +211,7 @@ public struct OrbitTableGridLayout: Layout {
 
         let colWidths = OrbitTableColumnWidthSolver.resolveColumnWidths(
             naturalWidths: cache.naturalWidths,
-            viewportWidth: effectiveViewportWidth(for: proposal)
+            viewportWidth: effectiveWidth
         )
         var rowHeights = Array(repeating: CGFloat(0), count: rowCount)
         for row in 0..<rowCount {
@@ -215,7 +231,12 @@ public struct OrbitTableGridLayout: Layout {
 
         let totalWidth = colWidths.reduce(0, +)
         let totalHeight = rowHeights.reduce(0, +) + CGFloat(dividerCount) * dividerHeight
-        return (colWidths, rowHeights, CGSize(width: totalWidth, height: totalHeight))
+        let totalSize = CGSize(width: totalWidth, height: totalHeight)
+        cache.lastEffectiveWidth = effectiveWidth
+        cache.colWidths = colWidths
+        cache.rowHeights = rowHeights
+        cache.totalSize = totalSize
+        return (colWidths, rowHeights, totalSize)
     }
 
     public func sizeThatFits(

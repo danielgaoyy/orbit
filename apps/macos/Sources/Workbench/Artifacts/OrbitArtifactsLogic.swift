@@ -316,7 +316,7 @@ struct OrbitArtifactJsonTreeView: View {
                     .padding(12)
             } else {
                 Text(rawJson)
-                    .font(.system(size: 12.5, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(palette.fgPrimary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -360,7 +360,7 @@ private struct OrbitJsonTreeNodeRow: View {
                         Text(isExpanded ? "{" : "{ \(pairs.count) keys }")
                             .foregroundStyle(palette.fgMuted)
                     }
-                    .font(.system(size: 12.5, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
                 }
                 .buttonStyle(.plain)
                 if isExpanded {
@@ -385,7 +385,7 @@ private struct OrbitJsonTreeNodeRow: View {
                         Text(isExpanded ? "[" : "[ \(items.count) items ]")
                             .foregroundStyle(palette.fgMuted)
                     }
-                    .font(.system(size: 12.5, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
                 }
                 .buttonStyle(.plain)
                 if isExpanded {
@@ -420,7 +420,7 @@ private struct OrbitJsonTreeNodeRow: View {
                 .foregroundStyle(color)
                 .textSelection(.enabled)
         }
-        .font(.system(size: 12.5, design: .monospaced))
+        .font(.system(size: 12, design: .monospaced))
     }
 }
 
@@ -724,6 +724,7 @@ struct OrbitMcpAppWebView: NSViewRepresentable {
     let isDark: Bool
     let enableMcpBridge: Bool
     var allowInlineScripts: Bool = true
+    var svgZoom: CGFloat? = nil
     let desktop: OrbitDesktopCore?
     let bridgeState: OrbitMcpAppBridgeState
 
@@ -786,6 +787,7 @@ struct OrbitMcpAppWebView: NSViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         context.coordinator.webView = webView
+        context.coordinator.pendingSvgZoom = svgZoom
         if enableMcpBridge {
             bridgeState.activeBridgeOwner = ObjectIdentifier(context.coordinator)
             bridgeState.resolveConfirmation = { [weak coordinator = context.coordinator] approved, sendImmediately in
@@ -804,6 +806,7 @@ struct OrbitMcpAppWebView: NSViewRepresentable {
         coord.desktop = enableMcpBridge ? desktop : nil
         let themeChanged = coord.isDark != isDark
         coord.isDark = isDark
+        coord.pendingSvgZoom = svgZoom
 
         if enableMcpBridge {
             bridgeState.activeBridgeOwner = ObjectIdentifier(coord)
@@ -814,6 +817,9 @@ struct OrbitMcpAppWebView: NSViewRepresentable {
         loadIfNeeded(into: webView, coordinator: coord)
         if themeChanged && allowInlineScripts {
             coord.pushHostThemeChanged(isDark: isDark)
+        }
+        if let svgZoom {
+            coord.applySvgZoomIfNeeded(svgZoom, in: webView)
         }
     }
 
@@ -892,6 +898,8 @@ struct OrbitMcpAppWebView: NSViewRepresentable {
         weak var webView: WKWebView?
         var lastContentKey: String = ""
         var navigationEpoch: UInt64 = 0
+        var pendingSvgZoom: CGFloat? = nil
+        var lastAppliedSvgZoom: CGFloat? = nil
 
         private var recentRequestTimestamps: [TimeInterval] = []
         private var pendingRpcIdRaw: Any? = nil
@@ -917,10 +925,28 @@ struct OrbitMcpAppWebView: NSViewRepresentable {
 
         func clearPendingOnReload() {
             pendingRpcIdRaw = nil
+            lastAppliedSvgZoom = nil
             bridgeState.pendingConfirmation = nil
             bridgeState.unboundToolFallback = nil
             bridgeState.isInitialized = false
             bridgeState.requestedHeight = nil
+        }
+
+        func applySvgZoomIfNeeded(_ zoom: CGFloat, in webView: WKWebView, force: Bool = false) {
+            let clamped = min(4.0, max(0.25, zoom))
+            if !force, let last = lastAppliedSvgZoom, abs(last - clamped) < 0.001 {
+                return
+            }
+            lastAppliedSvgZoom = clamped
+            let pct = Int((clamped * 100).rounded())
+            let js = "(() => { const el = document.querySelector('.orbit-svg-inner'); if (el) { el.style.zoom = '\(pct)%'; } })();"
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            if let zoom = pendingSvgZoom {
+                applySvgZoomIfNeeded(zoom, in: webView, force: true)
+            }
         }
 
         func webView(

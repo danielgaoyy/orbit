@@ -402,8 +402,10 @@ extension OrbitIosStore {
 
     public func updateUiPreferencesPatch(_ patch: FfiClientUiPreferencesPatch) {
         guard !isApplyingCloudPrefs, let core else { return }
-        coreWriteQueue.async {
-            _ = try? core.updateUiPreferences(patch: patch)
+        Task {
+            await OrbitCoreExecutor.shared.run(lane: .localStore) {
+                _ = try? core.updateUiPreferences(patch: patch)
+            }
         }
     }
 

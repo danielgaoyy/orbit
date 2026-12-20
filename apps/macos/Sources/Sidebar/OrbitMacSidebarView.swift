@@ -27,7 +27,7 @@ final class OrbitSidebarRelativeClock {
 
     @ObservationIgnored private var activeSidebarCount: Int = 0
     @ObservationIgnored private var timerTask: Task<Void, Never>?
-    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private let wakeObserver = OrbitNotificationObserverHolder()
 
     private init() {
         OrbitMacAppVisibilityState.shared.addListener(self) { [weak self] _ in
@@ -59,9 +59,9 @@ final class OrbitSidebarRelativeClock {
 
     private func startObserving() {
         stopObserving()
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
+        wakeObserver.observe(
+            center: NSWorkspace.shared.notificationCenter,
+            name: NSWorkspace.didWakeNotification,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -93,10 +93,7 @@ final class OrbitSidebarRelativeClock {
     private func stopObserving() {
         timerTask?.cancel()
         timerTask = nil
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            self.wakeObserver = nil
-        }
+        wakeObserver.invalidate()
     }
 }
 
@@ -365,7 +362,6 @@ struct OrbitMacSidebarView: View {
     private let nativeMetrics = OrbitMacNativeSidebarMetrics.shared
     @State private var indexCache = OrbitMacSidebarIndexCache()
     @State private var actionRouter = OrbitMacSidebarActionRouter()
-    @State private var isPresentingAddProjectPanel: Bool = false
 
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
@@ -410,43 +406,15 @@ struct OrbitMacSidebarView: View {
         let visibleNavItems = store.ui.isSidebarFilterOpen
             ? OrbitMacSidebarPresentation.visibleNavigationItems(from: flatRows)
             : []
-        let archivedCount = store.cachedTotalArchivedCount
 
         VStack(spacing: 0) {
-            // 1. Top Global Navigation: native macOS source-list rows tracking system Sidebar icon size
-            VStack(spacing: sizing.rowSpacing) {
-                OrbitMacSidebarNavRow(
-                    title: OrbitL10n.tr("New Conversation"),
-                    systemImage: OrbitMacSidebarNavIcon.newConversation,
-                    shortcutHint: "⌘N",
-                    isSelected: store.workspacePanel == .conversation && store.isDraftNewSession,
-                    sizing: sizing,
-                    action: { onNewSession(nil, nil) }
-                )
-
-                OrbitMacSidebarNavRow(
-                    title: OrbitL10n.tr("Automations"),
-                    systemImage: OrbitMacSidebarNavIcon.automations,
-                    shortcutHint: nil,
-                    isSelected: store.workspacePanel == .automations,
-                    sizing: sizing,
-                    action: { store.openAutomations() }
-                )
-
-                OrbitMacSidebarNavRow(
-                    title: OrbitL10n.tr("Personal Agent"),
-                    systemImage: OrbitMacSidebarNavIcon.personalAgent,
-                    shortcutHint: "⇧⌘O",
-                    badgeCount: store.personalAgentNeedsYouCount,
-                    badgeTint: palette.warning,
-                    isSelected: store.workspacePanel == .personalAgentOverview || store.isActiveSessionPersonalRouter,
-                    sizing: sizing,
-                    action: { store.openPersonalAgent() }
-                )
-            }
-            .padding(.horizontal, sizing.horizontalOuterPadding)
-            .padding(.top, 4)
-            .padding(.bottom, 8)
+            // 1. Top Global Navigation isolated in a child View so PA badge updates never re-run buildFlatRows
+            OrbitMacSidebarTopNavSection(
+                store: store,
+                sizing: sizing,
+                palette: palette,
+                onNewSession: { onNewSession(nil, nil) }
+            )
 
             // 1b. Collapsible Native NSSearchField Inline Filter Bar (⌘⇧F)
             if store.ui.isSidebarFilterOpen {
@@ -471,7 +439,6 @@ struct OrbitMacSidebarView: View {
                                 row,
                                 sizing: sizing,
                                 structuralIndex: structuralIndex,
-                                archivedCount: archivedCount,
                                 palette: palette
                             )
                             .id(row.id)
@@ -495,9 +462,14 @@ struct OrbitMacSidebarView: View {
                     }
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    // 3. Floating Liquid Glass Sidebar Footer: Settings (Left) + Hosts Status Menu (Right)
-                    sidebarNativeFooter(palette: palette, sizing: sizing)
-                        .orbitContextMenuBlocker()
+                    // 3. Floating Liquid Glass Sidebar Footer isolated in a child View so updater status ticks never re-run buildFlatRows
+                    OrbitMacSidebarFooterView(
+                        store: store,
+                        palette: palette,
+                        sizing: sizing,
+                        onOpenSettings: onOpenSettings
+                    )
+                    .orbitContextMenuBlocker()
                 }
             }
         }
@@ -513,6 +485,7 @@ struct OrbitMacSidebarView: View {
             OrbitSidebarRelativeClock.shared.sidebarDidAppear()
         }
         .onDisappear {
+            actionRouter.clearActiveDragPayload()
             OrbitSidebarRelativeClock.shared.sidebarDidDisappear()
         }
         .sheet(
@@ -548,7 +521,7 @@ struct OrbitMacSidebarView: View {
         let trimmed = store.ui.sidebarFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(palette.fgMuted)
 
             OrbitMacSidebarSearchField(
@@ -654,7 +627,6 @@ struct OrbitMacSidebarView: View {
         _ row: OrbitSidebarFlatRow,
         sizing: OrbitMacNativeSidebarSizing,
         structuralIndex: OrbitMacSidebarStructuralIndex,
-        archivedCount: Int,
         palette: OrbitPalette
     ) -> some View {
         switch row {
@@ -685,14 +657,15 @@ struct OrbitMacSidebarView: View {
 
         case let .projectsHeader(projectCount, hasFilterActive, anyProjectExpanded):
             let hasLeadingSection = !structuralIndex.attentionItems.isEmpty || !structuralIndex.pinnedItems.isEmpty
-            projectsSectionHeader(
+            OrbitMacSidebarProjectsHeaderView(
+                store: store,
                 projectIds: structuralIndex.projects.map(\.project.id),
                 projectCount: projectCount,
                 hasFilterActive: hasFilterActive,
                 anyProjectExpanded: anyProjectExpanded,
-                archivedCount: archivedCount,
                 sizing: sizing,
-                palette: palette
+                palette: palette,
+                onOpenSettings: onOpenSettings
             )
             .padding(.top, hasLeadingSection ? 12 : 0)
 
@@ -898,17 +871,65 @@ struct OrbitMacSidebarView: View {
         .padding(.horizontal, sizing.horizontalInnerPadding)
         .frame(height: sizing.sectionHeaderHeight)
     }
+}
 
-    @ViewBuilder
-    private func projectsSectionHeader(
-        projectIds: [String],
-        projectCount: Int,
-        hasFilterActive: Bool,
-        anyProjectExpanded: Bool,
-        archivedCount: Int,
-        sizing: OrbitMacNativeSidebarSizing,
-        palette: OrbitPalette
-    ) -> some View {
+// MARK: - Isolated Sidebar Child Sections (Top Nav, Projects Header & Footer)
+
+struct OrbitMacSidebarTopNavSection: View {
+    @Bindable var store: OrbitMacAppStore
+    let sizing: OrbitMacNativeSidebarSizing
+    let palette: OrbitPalette
+    let onNewSession: () -> Void
+
+    var body: some View {
+        VStack(spacing: sizing.rowSpacing) {
+            OrbitMacSidebarNavRow(
+                title: OrbitL10n.tr("New Conversation"),
+                systemImage: OrbitMacSidebarNavIcon.newConversation,
+                shortcutHint: store.shortcuts.effectiveChord(for: .newConversation).macDisplayString,
+                isSelected: store.workspacePanel == .conversation && store.isDraftNewSession,
+                sizing: sizing,
+                action: onNewSession
+            )
+
+            OrbitMacSidebarNavRow(
+                title: OrbitL10n.tr("Automations"),
+                systemImage: OrbitMacSidebarNavIcon.automations,
+                shortcutHint: nil,
+                isSelected: store.workspacePanel == .automations,
+                sizing: sizing,
+                action: { store.openAutomations() }
+            )
+
+            OrbitMacSidebarNavRow(
+                title: OrbitL10n.tr("Personal Agent"),
+                systemImage: OrbitMacSidebarNavIcon.personalAgent,
+                shortcutHint: store.shortcuts.effectiveChord(for: .openGlobalOverview).macDisplayString,
+                badgeCount: store.personalAgentNeedsYouCount,
+                badgeTint: palette.warning,
+                isSelected: store.workspacePanel == .personalAgentOverview || store.isActiveSessionPersonalRouter,
+                sizing: sizing,
+                action: { store.openPersonalAgent() }
+            )
+        }
+        .padding(.horizontal, sizing.horizontalOuterPadding)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+    }
+}
+
+struct OrbitMacSidebarProjectsHeaderView: View {
+    @Bindable var store: OrbitMacAppStore
+    let projectIds: [String]
+    let projectCount: Int
+    let hasFilterActive: Bool
+    let anyProjectExpanded: Bool
+    let sizing: OrbitMacNativeSidebarSizing
+    let palette: OrbitPalette
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        let archivedCount = store.cachedTotalArchivedCount
         HStack(spacing: 3) {
             Text(OrbitL10n.tr("Projects"))
                 .font(.system(size: sizing.metaFontSize, weight: .semibold))
@@ -917,7 +938,6 @@ struct OrbitMacSidebarView: View {
 
             Spacer(minLength: 4)
 
-            // 1. Sort & Filter Menu (pure Apple HIG native NSMenu: Section headers + Toggle checkmarks)
             Menu {
                 Section(OrbitL10n.tr("Sort by")) {
                     Toggle(
@@ -995,20 +1015,19 @@ struct OrbitMacSidebarView: View {
             .fixedSize()
             .help(OrbitL10n.tr("Sort and filter projects"))
 
-            // 3. Add Project Button (Local NSOpenPanel / Remote Folder Browser Sheet)
-            addProjectControl(palette: palette)
+            addProjectControl
         }
         .padding(.horizontal, sizing.horizontalInnerPadding)
         .frame(height: sizing.actionHeaderHeight)
     }
 
     @ViewBuilder
-    private func addProjectControl(palette: OrbitPalette) -> some View {
+    private var addProjectControl: some View {
         let hosts = store.fleet.hosts
         if hosts.isEmpty {
             Button(action: onOpenSettings) {
                 Image(systemName: "folder.badge.plus")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
                     .frame(width: 22, height: 22)
             }
@@ -1019,7 +1038,7 @@ struct OrbitMacSidebarView: View {
                 triggerAddProject(for: onlyHost)
             } label: {
                 Image(systemName: "folder.badge.plus")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
                     .frame(width: 22, height: 22)
             }
@@ -1042,7 +1061,7 @@ struct OrbitMacSidebarView: View {
                 }
             } label: {
                 Image(systemName: "folder.badge.plus")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
                     .frame(width: 22, height: 22)
                     .orbitNativeSidebarMenuIconSurface(isActive: false, cornerRadius: 6)
@@ -1055,54 +1074,21 @@ struct OrbitMacSidebarView: View {
     }
 
     private func triggerAddProject(for host: FfiHostCard) {
-        if host.isLocal {
-            guard !isPresentingAddProjectPanel, store.session != nil else { return }
-            isPresentingAddProjectPanel = true
-            let candidateCwd = store.activeCwd
-            let hostId = host.hostId
-            Task { @MainActor in
-                defer { isPresentingAddProjectPanel = false }
-                // Resolve directory existence off-main so unresponsive/network volumes never stall UI.
-                let directoryURL: URL? = await Task.detached(priority: .userInitiated) {
-                    let trimmed = candidateCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty, trimmed != "~" else { return nil }
-                    let expanded = (trimmed as NSString).expandingTildeInPath
-                    let url = URL(fileURLWithPath: expanded, isDirectory: true)
-                    var isDir: ObjCBool = false
-                    return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
-                        ? url
-                        : nil
-                }.value
-
-                guard store.session != nil else { return }
-                let panel = NSOpenPanel()
-                panel.canChooseDirectories = true
-                panel.canChooseFiles = false
-                panel.allowsMultipleSelection = false
-                panel.canCreateDirectories = true
-                panel.prompt = OrbitL10n.tr("Add Project")
-                panel.directoryURL = directoryURL
-
-                let response: NSApplication.ModalResponse
-                if let hostWindow = NSApp.keyWindow ?? NSApp.mainWindow, !(hostWindow is NSPanel) {
-                    response = await panel.beginSheetModal(for: hostWindow)
-                } else {
-                    response = panel.runModal()
-                }
-                if response == .OK, let selectedURL = panel.url, store.session != nil {
-                    await store.addProjectDirectory(hostId: hostId, directory: selectedURL.path)
-                }
-            }
-        } else {
-            store.remoteFolderPickerHostId = host.hostId
-        }
+        OrbitProjectFolderPicker.presentForHost(
+            store: store,
+            hostId: host.hostId,
+            candidateCwd: store.activeCwd
+        )
     }
+}
 
-    @ViewBuilder
-    private func sidebarNativeFooter(
-        palette: OrbitPalette,
-        sizing: OrbitMacNativeSidebarSizing
-    ) -> some View {
+struct OrbitMacSidebarFooterView: View {
+    @Bindable var store: OrbitMacAppStore
+    let palette: OrbitPalette
+    let sizing: OrbitMacNativeSidebarSizing
+    let onOpenSettings: () -> Void
+
+    var body: some View {
         let hosts = store.fleet.hosts
         let phases: [OrbitHostConnectionPhase] = hosts.map { host in
             switch host.connectionState {
@@ -1125,14 +1111,13 @@ struct OrbitMacSidebarView: View {
 
         OrbitLiquidGlassGroup(spacing: 8) {
             HStack(spacing: 8) {
-                // Left: Liquid Glass Settings pill button
                 Button {
                     store.requestedSettingsSection = nil
                     onOpenSettings()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "gearshape")
-                            .font(.system(size: max(12, sizing.iconFontSize - 0.5), weight: .medium))
+                            .font(.system(size: max(12, sizing.iconFontSize), weight: .medium))
                             .foregroundStyle(Color(nsColor: .secondaryLabelColor))
 
                         Text(OrbitL10n.tr("Settings"))
@@ -1141,7 +1126,7 @@ struct OrbitMacSidebarView: View {
                             .lineLimit(1)
 
                         if isUpdaterBusy {
-                            OrbitMacSidebarSpinner(size: 10.5)
+                            OrbitMacSidebarSpinner(size: 11)
                         } else if hasUpdateReady {
                             Circle()
                                 .fill(palette.direct)
@@ -1155,21 +1140,23 @@ struct OrbitMacSidebarView: View {
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
                 .fixedSize()
                 .orbitPointingHandCursor()
-                .orbitKbdTooltip(OrbitL10n.tr("Settings"), shortcut: "⌘,")
+                .orbitKbdTooltip(
+                    OrbitL10n.tr("Settings"),
+                    shortcut: store.shortcuts.effectiveChord(for: .openSettings).macDisplayString
+                )
                 .accessibilityLabel(OrbitL10n.tr("Settings"))
 
                 Spacer(minLength: 6)
 
-                // Right: Liquid Glass Hosts status button (opens Settings → Hosts directly, matching Tauri)
                 Button {
                     store.requestedSettingsSection = .hosts
                     onOpenSettings()
                 } label: {
                     HStack(spacing: 6) {
                         if hosts.isEmpty && store.bootState != .ready {
-                            OrbitMacSidebarSpinner(size: 10.5)
+                            OrbitMacSidebarSpinner(size: 11)
                         } else if health.connecting > 0 {
-                            OrbitMacSidebarSpinner(size: 10.5)
+                            OrbitMacSidebarSpinner(size: 11)
                         } else {
                             Circle()
                                 .fill(
@@ -1185,7 +1172,7 @@ struct OrbitMacSidebarView: View {
                         }
 
                         Image(systemName: "desktopcomputer")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Color(nsColor: .secondaryLabelColor))
 
                         Text(footerHostsPillText(hostsEmpty: hosts.isEmpty, health: health))

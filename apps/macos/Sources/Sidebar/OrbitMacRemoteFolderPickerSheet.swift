@@ -95,12 +95,12 @@ struct OrbitMacRemoteFolderPickerSheet: View {
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text("\(OrbitL10n.tr("Add Project")) · \(host.displayName)")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
                     if let ssh = host.sshAlias, !ssh.isEmpty {
                         Text(ssh)
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(palette.fgFaint)
                             .lineLimit(1)
                     }
@@ -128,14 +128,14 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.fgMuted)
                         Text(OrbitL10n.tr("Discovered Git Repos"))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.fgMuted)
                         Spacer()
                         Text(OrbitL10n.tr("One-click add"))
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(palette.fgFaint)
                     }
 
@@ -147,10 +147,10 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                                 } label: {
                                     HStack(spacing: 5) {
                                         Image(systemName: "folder.fill")
-                                            .font(.system(size: 10.5, weight: .medium))
+                                            .font(.system(size: 11, weight: .medium))
                                             .foregroundStyle(palette.fgSecondary)
                                         Text(repo.name)
-                                            .font(.system(size: 11.5, weight: .medium))
+                                            .font(.system(size: 12, weight: .medium))
                                             .foregroundStyle(palette.fgPrimary)
                                             .lineLimit(1)
                                         if let branch = repo.gitBranch, !branch.isEmpty {
@@ -160,7 +160,7 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                                                 .lineLimit(1)
                                         }
                                         Image(systemName: "plus")
-                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .font(.system(size: 10, weight: .semibold))
                                             .foregroundStyle(palette.accentSky)
                                     }
                                     .padding(.horizontal, 9)
@@ -194,12 +194,13 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                         Task { @MainActor in await loadPath(nil) }
                     } label: {
                         Image(systemName: "house")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(palette.fgPrimary)
                             .frame(width: 26, height: 26)
                             .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .orbitPointingHandCursor(!isLoading)
                     .disabled(isLoading)
                     .help(OrbitL10n.tr("Home (~)"))
 
@@ -209,12 +210,13 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                         }
                     } label: {
                         Image(systemName: "arrow.up")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(listing?.parentPath != nil ? palette.fgPrimary : palette.fgFaint)
                             .frame(width: 26, height: 26)
                             .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .orbitPointingHandCursor(listing?.parentPath != nil && !isLoading)
                     .disabled(listing?.parentPath == nil || isLoading)
                     .help(OrbitL10n.tr("Parent Folder"))
 
@@ -251,10 +253,10 @@ struct OrbitMacRemoteFolderPickerSheet: View {
             if let errorMessage, listing != nil {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(palette.danger)
                     Text(errorMessage)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(2)
                     Spacer(minLength: 4)
@@ -289,7 +291,7 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                         .foregroundStyle(palette.fgFaint)
                     TextField(OrbitL10n.tr("Filter subfolders…"), text: $folderFilter)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(palette.fgPrimary)
                     if !folderFilter.isEmpty {
                         Button {
@@ -316,7 +318,7 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                         ProgressView()
                             .controlSize(.small)
                         Text(OrbitL10n.tr("Loading folders…"))
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 12))
                             .foregroundStyle(palette.fgMuted)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -376,7 +378,7 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                             folderFilter = ""
                         }
                         .buttonStyle(.plain)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.accentSky)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -452,7 +454,7 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                         let isLast = idx == segments.count - 1
                         if idx > 0 {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 8.5, weight: .semibold))
+                                .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(palette.fgFaint)
                         }
                         if segment.isEllipsis {
@@ -602,6 +604,7 @@ private struct OrbitMacRemoteFolderEntryRow: View {
 
     @Environment(\.orbitPalette) private var palette
     @State private var isHovered: Bool = false
+    @State private var lastTapAt: Date = .distantPast
 
     var body: some View {
         HStack(spacing: 8) {
@@ -620,7 +623,7 @@ private struct OrbitMacRemoteFolderEntryRow: View {
             if entry.isGitRepo {
                 HStack(spacing: 3) {
                     Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 10, weight: .medium))
                     Text("Git")
                         .font(.system(size: 10, weight: .medium))
                 }
@@ -634,7 +637,8 @@ private struct OrbitMacRemoteFolderEntryRow: View {
                 Button(OrbitL10n.tr("Add")) {
                     onQuickAdd()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(palette.accentSky)
                 .padding(.horizontal, 6)
@@ -649,7 +653,8 @@ private struct OrbitMacRemoteFolderEntryRow: View {
                     .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgFaint)
                     .frame(width: 20, height: 20)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitMacTactilePlainButtonStyle())
+            .orbitPointingHandCursor()
             .help(OrbitL10n.tr("Open folder"))
         }
         .padding(.horizontal, sizing.horizontalInnerPadding)
@@ -663,14 +668,23 @@ private struct OrbitMacRemoteFolderEntryRow: View {
                         : (isHovered ? Color(nsColor: .tertiarySystemFill) : Color.clear)
                 )
         )
+        .orbitPointingHandCursor()
         .onHover { hovering in
             isHovered = hovering
         }
-        .onTapGesture(count: 2) {
-            onDrillDown()
-        }
-        .onTapGesture(count: 1) {
-            onSelect()
+        .onTapGesture {
+            // Single-tap executes immediately (zero 300ms double-click disambiguation lag);
+            // a rapid second tap within the system double-click interval drills down directly.
+            let now = Date()
+            let isNativeDoubleClick = (NSApp.currentEvent?.clickCount ?? 0) >= 2
+            let isTimedDoubleClick = now.timeIntervalSince(lastTapAt) <= NSEvent.doubleClickInterval
+            if isNativeDoubleClick || isTimedDoubleClick {
+                lastTapAt = .distantPast
+                onDrillDown()
+            } else {
+                lastTapAt = now
+                onSelect()
+            }
         }
         .help(OrbitProjectMatcher.formatTildeProjectPath(entry.path))
     }

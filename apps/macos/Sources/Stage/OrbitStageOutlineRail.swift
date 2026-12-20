@@ -672,28 +672,29 @@ final class OrbitStageOutlineRailModel {
 ///    whenever the pointer is not inside an open `Earlier` popover (zero left-edge scroll dead-zone).
 /// 3. Installs a lightweight local `NSEvent` monitor ONLY while a preview or `Earlier` popover is
 ///    active so Escape and outside clicks dismiss cleanly without ever stealing Composer focus.
-private final class OrbitOutlineEventMonitorBox: @unchecked Sendable {
+private final class OrbitOutlineEventMonitorBox: Sendable {
     private struct TokenBox: @unchecked Sendable {
         let token: Any
     }
 
-    private let lock = OSAllocatedUnfairLock<Any?>(initialState: nil)
+    private let lock = OSAllocatedUnfairLock<TokenBox?>(initialState: nil)
 
     var hasMonitor: Bool {
         lock.withLock { $0 != nil }
     }
 
     func store(_ monitor: Any?) {
-        let previous = lock.withLock { state -> Any? in
+        let nextBox = monitor.map(TokenBox.init)
+        let previous = lock.withLock { state -> TokenBox? in
             let old = state
-            state = monitor
+            state = nextBox
             return old
         }
         Self.removeIfNeeded(previous)
     }
 
     func invalidate() {
-        let previous = lock.withLock { state -> Any? in
+        let previous = lock.withLock { state -> TokenBox? in
             let old = state
             state = nil
             return old
@@ -705,12 +706,11 @@ private final class OrbitOutlineEventMonitorBox: @unchecked Sendable {
         invalidate()
     }
 
-    private static func removeIfNeeded(_ monitor: Any?) {
-        guard let monitor else { return }
+    private static func removeIfNeeded(_ box: TokenBox?) {
+        guard let box else { return }
         if Thread.isMainThread {
-            NSEvent.removeMonitor(monitor)
+            NSEvent.removeMonitor(box.token)
         } else {
-            let box = TokenBox(token: monitor)
             DispatchQueue.main.async {
                 NSEvent.removeMonitor(box.token)
             }
@@ -874,6 +874,7 @@ struct OrbitStageOutlineRailView: View {
     let onJumpToBlock: (String) -> Void
     var onJumpToUnloadedSeq: ((UInt64) -> Void)? = nil
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Keyed by stable `turnKey` (never slot index) so appending turns past 17 never stales
     /// `.equatable()` row closures or shifts the hovered tick to the wrong prompt.
@@ -1090,6 +1091,7 @@ struct OrbitStageOutlineRailView: View {
                 clearTickHoverImmediately()
             }
         }
+        .environment(\.orbitPalette, colorScheme == .dark ? .graphiteDark : .light)
     }
 
     // MARK: - Interaction State Machine
@@ -1299,6 +1301,8 @@ private struct OrbitOutlineTickRow: View, Equatable {
     let onHoverChanged: (Bool) -> Void
     let onSelect: () -> Void
 
+    @Environment(\.orbitPalette) private var palette
+
     static func == (lhs: OrbitOutlineTickRow, rhs: OrbitOutlineTickRow) -> Bool {
         lhs.entry == rhs.entry
             && lhs.metrics == rhs.metrics
@@ -1335,28 +1339,28 @@ private struct OrbitOutlineTickRow: View, Equatable {
         if entry.hasError {
             switch metrics.emphasis {
             case .hovered, .jumping, .active:
-                return Color(nsColor: .systemRed)
+                return palette.danger
             case .neighborNear:
-                return Color(nsColor: .systemRed).opacity(0.84)
+                return palette.danger.opacity(0.84)
             case .neighborFar:
-                return Color(nsColor: .systemRed).opacity(0.70)
+                return palette.danger.opacity(0.70)
             case .resting:
-                return Color(nsColor: .systemRed).opacity(0.62)
+                return palette.danger.opacity(0.62)
             }
         }
         switch metrics.emphasis {
         case .hovered:
-            return Color(nsColor: .labelColor)
+            return palette.fgPrimary
         case .jumping:
-            return Color(nsColor: .labelColor).opacity(0.92)
+            return palette.fgPrimary.opacity(0.92)
         case .active:
-            return Color(nsColor: .labelColor).opacity(0.74)
+            return palette.fgPrimary.opacity(0.74)
         case .neighborNear:
-            return Color(nsColor: .secondaryLabelColor).opacity(0.82)
+            return palette.fgSecondary.opacity(0.82)
         case .neighborFar:
-            return Color(nsColor: .secondaryLabelColor).opacity(0.50)
+            return palette.fgSecondary.opacity(0.50)
         case .resting:
-            return Color(nsColor: .tertiaryLabelColor).opacity(0.62)
+            return palette.fgMuted.opacity(0.62)
         }
     }
 }
@@ -1370,6 +1374,8 @@ private struct OrbitOutlineEarlierClusterButton: View, Equatable {
     let reduceMotion: Bool
     let onHoverChanged: (Bool) -> Void
     let onTap: () -> Void
+
+    @Environment(\.orbitPalette) private var palette
 
     static func == (lhs: OrbitOutlineEarlierClusterButton, rhs: OrbitOutlineEarlierClusterButton) -> Bool {
         lhs.earlierCount == rhs.earlierCount
@@ -1439,18 +1445,20 @@ private struct OrbitOutlineEarlierClusterButton: View, Equatable {
 
     private var barColor: Color {
         if isOpen || isHovered {
-            return Color(nsColor: .labelColor)
+            return palette.fgPrimary
         }
         if isActiveInEarlier || isJumpingInEarlier {
-            return Color(nsColor: .secondaryLabelColor).opacity(0.88)
+            return palette.fgSecondary.opacity(0.88)
         }
-        return Color(nsColor: .tertiaryLabelColor).opacity(0.68)
+        return palette.fgMuted.opacity(0.68)
     }
 }
 
 private struct OrbitOutlineGlidingPreviewCard: View, Equatable {
     let entry: OrbitStageOutlineEntry
     let isActive: Bool
+
+    @Environment(\.orbitPalette) private var palette
 
     static func == (lhs: OrbitOutlineGlidingPreviewCard, rhs: OrbitOutlineGlidingPreviewCard) -> Bool {
         lhs.entry == rhs.entry && lhs.isActive == rhs.isActive
@@ -1459,18 +1467,18 @@ private struct OrbitOutlineGlidingPreviewCard: View, Equatable {
     var body: some View {
         HStack(alignment: .top, spacing: 7) {
             Text("\(entry.index)")
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .monospacedDigit()
                 .foregroundStyle(
                     isActive
-                        ? Color(nsColor: .labelColor).opacity(0.85)
-                        : Color(nsColor: .tertiaryLabelColor)
+                        ? palette.fgPrimary.opacity(0.85)
+                        : palette.fgMuted
                 )
                 .padding(.top, 1.5)
 
             Text(entry.title)
-                .font(.system(size: 12.5, weight: isActive ? .medium : .regular))
-                .foregroundStyle(Color(nsColor: .labelColor))
+                .font(.system(size: 13, weight: isActive ? .medium : .regular))
+                .foregroundStyle(palette.fgPrimary)
                 .lineLimit(2)
                 .truncationMode(.tail)
                 .multilineTextAlignment(.leading)
@@ -1480,20 +1488,20 @@ private struct OrbitOutlineGlidingPreviewCard: View, Equatable {
                 Circle()
                     .fill(
                         entry.hasError
-                            ? Color(nsColor: .systemRed)
-                            : Color(nsColor: .systemGreen).opacity(0.85)
+                            ? palette.danger
+                            : palette.direct.opacity(0.85)
                     )
                     .frame(width: 5, height: 5)
                     .padding(.top, 5.5)
             } else if !entry.isLoaded {
                 Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
                     .padding(.top, 3)
             }
         }
         .padding(.horizontal, 11)
-        .padding(.vertical, 7.5)
+        .padding(.vertical, 8)
         .fixedSize(horizontal: false, vertical: true)
         .orbitLiquidGlassSurface(cornerRadius: 12)
     }
@@ -1507,6 +1515,8 @@ private struct OrbitOutlineEarlierPopover: View {
     let width: CGFloat
     let height: CGFloat
     let onSelect: (OrbitStageOutlineEntry) -> Void
+
+    @Environment(\.orbitPalette) private var palette
 
     private var indexColumnWidth: CGFloat {
         let maxIndex = max(earlier.count, earlier.last?.index ?? 1)
@@ -1525,18 +1535,18 @@ private struct OrbitOutlineEarlierPopover: View {
             HStack(spacing: 8) {
                 Text(OrbitL10n.tr("Earlier"))
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .foregroundStyle(palette.fgSecondary)
                 Spacer(minLength: 4)
                 Text("1–\(earlier.count)")
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                    .foregroundStyle(palette.fgMuted)
             }
             .padding(.horizontal, 12)
             .frame(height: OrbitStageOutlineLayout.popoverHeaderHeight)
 
             Rectangle()
-                .fill(Color(nsColor: .separatorColor).opacity(0.55))
+                .fill(palette.hairline)
                 .frame(height: 0.5)
 
             ScrollViewReader { proxy in
@@ -1578,6 +1588,7 @@ private struct OrbitOutlineEarlierRow: View, Equatable {
     let isJumping: Bool
     let onSelect: () -> Void
 
+    @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered: Bool = false
 
@@ -1593,12 +1604,12 @@ private struct OrbitOutlineEarlierRow: View, Equatable {
         Button(action: onSelect) {
             HStack(spacing: 7) {
                 Text("\(entry.index)")
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(
                         isActive
-                            ? Color(nsColor: .labelColor).opacity(0.80)
-                            : Color(nsColor: .tertiaryLabelColor)
+                            ? palette.fgPrimary.opacity(0.80)
+                            : palette.fgMuted
                     )
                     .frame(width: indexColumnWidth, alignment: alignIndexTrailing ? .trailing : .leading)
 
@@ -1606,8 +1617,8 @@ private struct OrbitOutlineEarlierRow: View, Equatable {
                     .font(.system(size: 12, weight: isActive ? .medium : .regular))
                     .foregroundStyle(
                         isActive || isHovered
-                            ? Color(nsColor: .labelColor)
-                            : Color(nsColor: .secondaryLabelColor)
+                            ? palette.fgPrimary
+                            : palette.fgSecondary
                     )
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -1616,16 +1627,16 @@ private struct OrbitOutlineEarlierRow: View, Equatable {
 
                 if entry.hasError {
                     Circle()
-                        .fill(Color(nsColor: .systemRed))
+                        .fill(palette.danger)
                         .frame(width: 5, height: 5)
                 } else if entry.hasDiff {
                     Circle()
-                        .fill(Color(nsColor: .systemGreen).opacity(0.85))
+                        .fill(palette.direct.opacity(0.85))
                         .frame(width: 5, height: 5)
                 } else if !entry.isLoaded {
                     Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
                 }
             }
             .padding(.horizontal, 7)
@@ -1650,10 +1661,10 @@ private struct OrbitOutlineEarlierRow: View, Equatable {
 
     private var rowBackgroundColor: Color {
         if isActive || isJumping {
-            return Color(nsColor: .labelColor).opacity(0.095)
+            return palette.activeRowFill
         }
         if isHovered {
-            return Color(nsColor: .labelColor).opacity(0.06)
+            return palette.subtleFill
         }
         return Color.clear
     }

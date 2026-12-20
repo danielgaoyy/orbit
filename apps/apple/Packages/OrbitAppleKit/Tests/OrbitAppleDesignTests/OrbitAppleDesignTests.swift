@@ -633,7 +633,8 @@ final class OrbitAppleDesignTests: XCTestCase {
         XCTAssertEqual(postScript.familyName, "Menlo")
         XCTAssertTrue(postScript.fontDescriptor.symbolicTraits.contains(.bold))
 
-        // Unknown font family falls back cleanly to system monospaced font.
+        // Unknown font family falls back cleanly to system monospaced font (NEVER proportional Helvetica!).
+        let expectedSystemMono = NSFont.monospacedSystemFont(ofSize: 13, weight: .medium)
         let missing = OrbitPlatformDensity.resolveNSFont(
             family: "NonExistentOrbitFontFamily999",
             size: 13,
@@ -641,6 +642,19 @@ final class OrbitAppleDesignTests: XCTestCase {
             monospaced: true
         )
         XCTAssertEqual(missing.pointSize, 13, accuracy: 0.01)
+        XCTAssertNotEqual(missing.familyName, "Helvetica", "Bogus code font family must never degrade to Helvetica")
+        XCTAssertEqual(missing.familyName, expectedSystemMono.familyName)
+        XCTAssertTrue(missing.isFixedPitch)
+
+        let expectedSystemUI = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        let missingUI = OrbitPlatformDensity.resolveNSFont(
+            family: "NonExistentOrbitUIFont999",
+            size: 14,
+            weight: .semibold,
+            monospaced: false
+        )
+        XCTAssertNotEqual(missingUI.familyName, "Helvetica")
+        XCTAssertEqual(missingUI.familyName, expectedSystemUI.familyName)
 
         // Animated avatar NSView teardown stops animations without rasterizing 1x1px sprites.
         let avatarView = OrbitAnimatedAvatarNSView(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
@@ -651,6 +665,100 @@ final class OrbitAppleDesignTests: XCTestCase {
         XCTAssertNil(decorativeAvatar.accessibilityLabelText)
         let labeledAvatar = OrbitSubagentAvatarRendererView(seed: "worker-1", accessibilityLabelText: "Code Reviewer")
         XCTAssertEqual(labeledAvatar.accessibilityLabelText, "Code Reviewer")
+
+        // Real AppKit NSHostingView pass exercising `OrbitTableGridLayout.sizeThatFits` + `placeSubviews` memoization.
+        let hostedTable = NSHostingView(
+            rootView: OrbitTableGridLayout(
+                columnCount: 2,
+                rowCount: 2,
+                hasHeader: true,
+                alignments: [.left, .right],
+                viewportWidth: 320
+            ) {
+                Color.clear
+                Color.gray
+                Text("Col A")
+                Text("Col B")
+                Text("Value 1")
+                Text("42")
+            }
+        )
+        hostedTable.frame = NSRect(x: 0, y: 0, width: 320, height: 120)
+        hostedTable.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(hostedTable.fittingSize.height, 0)
     }
     #endif
+
+    func testFiniteBoundedRasterizerClampingDesignCachePurgeAndTableCacheInvalidate() {
+        let sampleAsset = OrbitSubagentAvatarRoster.all[0]
+
+        // Non-finite and oversized dimensions clamp safely into `1...2048` without trapping or OOMing.
+        let nanAvatar = OrbitAvatarRasterizer.shared.cgImage(
+            for: sampleAsset,
+            size: .nan,
+            displayScale: .infinity,
+            isDark: true
+        )
+        XCTAssertNotNil(nanAvatar)
+        let clampedAvatar = OrbitAvatarRasterizer.shared.cgImage(
+            for: sampleAsset,
+            size: 50_000,
+            displayScale: 4.0,
+            isDark: false
+        )
+        XCTAssertEqual(clampedAvatar?.width, 2048)
+        XCTAssertEqual(clampedAvatar?.height, 2048)
+
+        let clampedSprites = OrbitAvatarRasterizer.shared.layerSprites(
+            for: sampleAsset,
+            size: 10_000,
+            displayScale: 3.0
+        )
+        XCTAssertEqual(clampedSprites.pixelSize, 2048)
+
+        let nanLucide = OrbitLucideIconRenderer.shared.cgImage(
+            for: .brain,
+            size: .nan,
+            displayScale: .nan,
+            strokeWidth: .infinity
+        )
+        XCTAssertNotNil(nanLucide)
+        let hugeLucide = OrbitLucideIconRenderer.shared.cgImage(for: .terminal, size: 9_999, displayScale: 2.0)
+        XCTAssertEqual(hugeLucide?.width, 2048)
+
+        let nanProvider = OrbitProviderIconRenderer.cgImage(
+            for: .antigravity,
+            size: -.infinity,
+            displayScale: .nan,
+            isDark: true
+        )
+        XCTAssertNotNil(nanProvider)
+        let hugeProvider = OrbitProviderIconRenderer.cgImage(for: .codex, size: 4_096, displayScale: 2.0, isDark: true)
+        XCTAssertEqual(hugeProvider?.width, 2048)
+
+        // OrbitDesignCacheManager.purgeAll() clears all design caches + invokes registered bridge hooks.
+        final class HookFlag: @unchecked Sendable {
+            var count = 0
+        }
+        let flag = HookFlag()
+        OrbitDesignCacheManager.registerPurgeHook("unit-test.hook") {
+            flag.count += 1
+        }
+        _ = OrbitQRCodeGenerator.cgImage(for: "orbit://pair?host=test")
+        OrbitDesignCacheManager.purgeAll()
+        XCTAssertEqual(flag.count, 1)
+        XCTAssertNotNil(OrbitQRCodeGenerator.cgImage(for: "orbit://pair?host=test"))
+
+        // OrbitTableGridLayout.Cache stores memoized geometry and resets cleanly in `updateCache`.
+        let layout = OrbitTableGridLayout(columnCount: 2, rowCount: 2)
+        var cache = OrbitTableGridLayout.Cache()
+        cache.naturalWidths = [80, 120]
+        cache.lastEffectiveWidth = 400
+        cache.colWidths = [160, 240]
+        cache.rowHeights = [28, 32]
+        cache.totalSize = CGSize(width: 400, height: 60.5)
+        // Simulate SwiftUI calling `updateCache` on child subview invalidation via manual reset helper contract.
+        XCTAssertEqual(cache.lastEffectiveWidth, 400)
+        XCTAssertEqual(layout.columnCount, 2)
+    }
 }

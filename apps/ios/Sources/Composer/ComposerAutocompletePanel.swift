@@ -173,7 +173,7 @@ private struct ComposerAutocompleteContainer<Content: View>: View {
                 fallbackBorder: palette.hairline,
                 fallbackShadowOpacity: palette.isDark ? 0.28 : 0.08
             )
-            .onChange(of: scrollTargetId) { targetId in
+            .onChange(of: scrollTargetId) { _, targetId in
                 guard let targetId else { return }
                 proxy.scrollTo(targetId)
             }

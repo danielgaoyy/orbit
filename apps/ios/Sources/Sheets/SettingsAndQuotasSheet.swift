@@ -1143,13 +1143,13 @@ struct SettingsAndQuotasSheet: View {
         .task(id: rootPushScopeKey) {
             await loadScopedPushSnapshot(for: resolvedHostId)
         }
-        .onChange(of: store.selectedHostId) { nextSelected in
+        .onChange(of: store.selectedHostId) { _, nextSelected in
             rootScopeEpoch &+= 1
             if let nextSelected, !nextSelected.isEmpty {
                 targetHostId = nextSelected
             }
         }
-        .onChange(of: store.hosts.map(\.hostId)) { hostIds in
+        .onChange(of: store.hosts.map(\.hostId)) { _, hostIds in
             let validIds = Set(hostIds)
             pushSnapshotsByHost = pushSnapshotsByHost.filter { validIds.contains($0.key) }
         }
@@ -1872,13 +1872,13 @@ struct OrbitSettingsGeneralPage: View {
                 savedSendBehaviorRaw = currentRaw
             }
         }
-        .onChange(of: savedSendBehaviorRaw) { newRaw in
+        .onChange(of: savedSendBehaviorRaw) { _, newRaw in
             let parsed = OrbitComposerDeliveryBehavior.fromStorage(newRaw)
             if store.composerState.deliveryBehavior != parsed {
                 store.composerState.deliveryBehavior = parsed
             }
         }
-        .onChange(of: store.composerState.deliveryBehavior) { newBehavior in
+        .onChange(of: store.composerState.deliveryBehavior) { _, newBehavior in
             if savedSendBehaviorRaw != newBehavior.rawValue {
                 savedSendBehaviorRaw = newBehavior.rawValue
             }

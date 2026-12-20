@@ -365,7 +365,8 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                                             density: preferences.density,
                                             compact: true,
                                             store: store,
-                                            cacheKey: "board::\(workspaceId)::r\(board?.revision ?? 0)::\(section.id)"
+                                            cacheKey: "board::\(workspaceId)::r\(board?.revision ?? 0)::\(section.id)",
+                                            scope: scopeContext
                                         )
                                     }
                                     .padding(12)
@@ -447,20 +448,12 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
         OrbitInspectorPaneHeader(palette: palette) {
             if isEditingTitle {
                 TextField(OrbitL10n.tr("Workspace title"), text: $titleDraft)
-                    .textFieldStyle(.plain)
                     .font(.system(size: 13, weight: .semibold))
-                    .padding(.horizontal, 6)
-                    .frame(height: 24)
-                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .foregroundStyle(palette.fgPrimary)
+                    .orbitQuietFieldChrome(palette: palette, height: 24, cornerRadius: 5, horizontalPadding: 6)
+                    .frame(minWidth: 72, maxWidth: .infinity)
                     .onSubmit { commitTitleRename(hostId: hostId, workspaceId: workspaceId) }
-                Button(OrbitL10n.tr("Save")) {
-                    commitTitleRename(hostId: hostId, workspaceId: workspaceId)
-                }
-                .controlSize(.mini)
-                Button(OrbitL10n.tr("Cancel")) {
-                    isEditingTitle = false
-                }
-                .controlSize(.mini)
+                    .onExitCommand { isEditingTitle = false }
             } else {
                 Text(activeWorkspace?.title ?? "BOARD.md")
                     .font(.system(size: 13, weight: .semibold))
@@ -480,7 +473,21 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                 }
             }
         } trailing: {
-            if !workspaceId.isEmpty {
+            if isEditingTitle {
+                Button(OrbitL10n.tr("Save")) {
+                    commitTitleRename(hostId: hostId, workspaceId: workspaceId)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .fixedSize()
+
+                Button(OrbitL10n.tr("Cancel")) {
+                    isEditingTitle = false
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize()
+            } else if !workspaceId.isEmpty {
                 OrbitInspectorSegmentedControl(
                     options: [
                         (value: OrbitBoardViewMode.structured, label: OrbitL10n.tr("Cards")),
@@ -606,9 +613,16 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
 
                 if isEditingGoal {
                     TextField(OrbitL10n.tr("Describe the shared mission goal…"), text: $goalDraft, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
                         .font(.system(size: 13))
+                        .foregroundStyle(palette.fgPrimary)
                         .lineLimit(2...5)
+                        .orbitQuietFieldChrome(
+                            palette: palette,
+                            height: nil,
+                            cornerRadius: 6,
+                            horizontalPadding: 8,
+                            verticalPadding: 6
+                        )
                     HStack(spacing: 6) {
                         Spacer()
                         Button(OrbitL10n.tr("Cancel")) { isEditingGoal = false }
@@ -761,10 +775,11 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                                         .background(palette.subtleFill, in: Capsule())
                                 } else {
                                     Button(OrbitL10n.tr("Split")) {
-                                        store.openInspectorTab(
+                                        scopeContext.openInspectorTab(
                                             .peerSplit,
                                             title: label,
-                                            targetId: "\(hostId)::\(peer.agentId)"
+                                            targetId: "\(hostId)::\(peer.agentId)",
+                                            store: store
                                         )
                                     }
                                     .buttonStyle(.bordered)
@@ -777,10 +792,11 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 if !isCurrentMain {
-                                    store.openInspectorTab(
+                                    scopeContext.openInspectorTab(
                                         .peerSplit,
                                         title: label,
-                                        targetId: "\(hostId)::\(peer.agentId)"
+                                        targetId: "\(hostId)::\(peer.agentId)",
+                                        store: store
                                     )
                                 }
                             }
@@ -806,7 +822,12 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 6)], alignment: .leading, spacing: 6) {
                     ForEach(files, id: \.self) { path in
                         Button {
-                            store.openInspectorTab(.fileViewer, title: OrbitPathLogic.basename(path), targetId: path)
+                            scopeContext.openInspectorTab(
+                                .fileViewer,
+                                title: OrbitPathLogic.basename(path),
+                                targetId: path,
+                                store: store
+                            )
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: OrbitFileTreeModel.sfSymbolName(forFilename: OrbitPathLogic.basename(path)))
@@ -896,10 +917,11 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                                                 HStack(spacing: 5) {
                                                     ForEach(Array(item.distinctFiles.prefix(4)), id: \.self) { file in
                                                         Button {
-                                                            store.openInspectorTab(
+                                                            scopeContext.openInspectorTab(
                                                                 .fileViewer,
                                                                 title: OrbitPathLogic.basename(file),
-                                                                targetId: file
+                                                                targetId: file,
+                                                                store: store
                                                             )
                                                         } label: {
                                                             Text(OrbitPathLogic.basename(file))
@@ -952,7 +974,9 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.fgMuted)
                 TextField(OrbitL10n.tr("Leave empty to keep current goal…"), text: $resetNewGoalDraft)
-                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.fgPrimary)
+                    .orbitQuietFieldChrome(palette: palette, height: 26, cornerRadius: 6)
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -960,8 +984,16 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.fgMuted)
                 TextField(OrbitL10n.tr("Notes or constraints to carry forward…"), text: $resetKeepNotesDraft, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.fgPrimary)
                     .lineLimit(2...4)
+                    .orbitQuietFieldChrome(
+                        palette: palette,
+                        height: nil,
+                        cornerRadius: 6,
+                        horizontalPadding: 8,
+                        verticalPadding: 6
+                    )
             }
 
             HStack {

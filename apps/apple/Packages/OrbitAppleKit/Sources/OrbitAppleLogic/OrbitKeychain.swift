@@ -143,6 +143,10 @@ public final class OrbitKeychain: @unchecked Sendable {
                 return MasterKeyResult(key: fresh, source: .hardwareKeychain, newlyGenerated: true)
             } catch {
                 if let dir = effectiveFallbackDir {
+                    let existingDb = dir.appendingPathComponent("orbit_ios_v3.sqlite", isDirectory: false)
+                    if FileManager.default.fileExists(atPath: existingDb.path) {
+                        throw error
+                    }
                     try writeProtectedFallbackKey(fresh, in: dir)
                     return MasterKeyResult(key: fresh, source: .protectedFileFallback, newlyGenerated: true)
                 }
@@ -220,12 +224,6 @@ public final class OrbitKeychain: @unchecked Sendable {
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound {
             return nil
-        }
-        if status == errSecMissingEntitlement {
-            if policy.allowProtectedFileFallback {
-                return nil
-            }
-            throw OrbitKeychainError.keychainStatus(status)
         }
         guard status == errSecSuccess else {
             throw OrbitKeychainError.keychainStatus(status)

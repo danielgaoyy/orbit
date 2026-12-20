@@ -106,7 +106,12 @@ struct FleetDrawerView: View, Equatable {
         self.store = store
         self.isCompactOverlay = isCompactOverlay
         _sidebarState = ObservedObject(wrappedValue: store.sidebarState)
-        _chrome = StateObject(wrappedValue: FleetDrawerChrome(store: store))
+        _chrome = StateObject(
+            wrappedValue: FleetDrawerChrome(
+                store: store,
+                isCompactOverlay: isCompactOverlay
+            )
+        )
     }
 
     nonisolated static func == (lhs: FleetDrawerView, rhs: FleetDrawerView) -> Bool {
@@ -138,7 +143,11 @@ struct FleetDrawerView: View, Equatable {
     var body: some View {
         drawerContentList
             .background(drawerSurfaceBackground)
+        .onAppear {
+            chrome.setVisible(!isCompactOverlay || store.isDrawerOpen, store: store)
+        }
         .onReceive(store.$isDrawerOpen.removeDuplicates()) { isOpen in
+            chrome.setVisible(!isCompactOverlay || isOpen, store: store)
             if isCompactOverlay && !isOpen && isSearchFocused { isSearchFocused = false }
             if isOpen {
                 store.refreshPersonalAgentBriefingState()
@@ -3170,8 +3179,7 @@ private struct FleetDrawerConversationRow: View, Equatable {
 
             Button {
                 if isCompactOverlay { store.isDrawerOpen = false }
-                store.selectAgent(hostId: hostId, agentId: agent.agentId)
-                store.presentSheetSafely(.transcriptExport)
+                store.presentSheetSafely(.transcriptExport(hostId: hostId, agentId: agent.agentId))
             } label: {
                 Label(OrbitL10n.tr("Export Transcript"), systemImage: "square.and.arrow.up")
             }
@@ -3400,8 +3408,24 @@ private final class FleetDrawerChrome: ObservableObject {
 
     @Published private(set) var state: Snapshot
     private var subscription: AnyCancellable?
+    private let isCompactOverlay: Bool
+    private var isVisible: Bool
+    private var isDirtyWhileHidden = false
 
-    init(store: OrbitIosStore) {
+    @MainActor
+    func setVisible(_ visible: Bool, store: OrbitIosStore) {
+        guard isVisible != visible else { return }
+        isVisible = visible
+        if visible && isDirtyWhileHidden {
+            isDirtyWhileHidden = false
+            let next = Snapshot(store: store)
+            if state != next { state = next }
+        }
+    }
+
+    init(store: OrbitIosStore, isCompactOverlay: Bool) {
+        self.isCompactOverlay = isCompactOverlay
+        self.isVisible = !isCompactOverlay || store.isDrawerOpen
         state = Snapshot(store: store)
         func changes<P: Publisher>(_ publisher: P) -> AnyPublisher<Void, Never> where P.Failure == Never {
             publisher.dropFirst().map { _ in () }.eraseToAnyPublisher()
@@ -3443,12 +3467,21 @@ private final class FleetDrawerChrome: ObservableObject {
             ),
             changes(store.$sidebarProjectSort.removeDuplicates()),
             changes(store.$sidebarThreadFilter.removeDuplicates()),
-            changes(store.stageState.$agentStage.map { $0?.agent?.isPersonalRouter }.removeDuplicates())
+            changes(
+                store.stageState.$agentStage
+                    .filter { [weak store] _ in !isCompactOverlay || store?.isDrawerOpen == true }
+                    .map { $0?.agent?.isPersonalRouter }
+                    .removeDuplicates()
+            )
         ])
         // Published values arrive before the store's setters finish. Read once after the update.
         .debounce(for: .zero, scheduler: RunLoop.main)
         .sink { [weak self, weak store] in
             guard let self, let store else { return }
+            guard self.isVisible else {
+                self.isDirtyWhileHidden = true
+                return
+            }
             let next = Snapshot(store: store)
             if state != next { state = next }
         }

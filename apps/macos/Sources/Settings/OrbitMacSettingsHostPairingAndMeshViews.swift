@@ -269,7 +269,7 @@ struct OrbitConnectedHostMeshSection: View {
                             .frame(width: 110)
                         SecureField("orbit://pair/…", text: $newPeerUri)
                             .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11.5, design: .monospaced))
+                            .font(.system(size: 12, design: .monospaced))
                         TextField(OrbitL10n.tr("SSH alias"), text: $newPeerSshAlias)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 90)

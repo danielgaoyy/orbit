@@ -513,16 +513,25 @@ public final class OrbitComposerDomainStore {
         persistTask?.cancel()
         persistTask = nil
 
+        let now = clockMs()
         activeDraftKey = normalized
         if normalized.isEmpty {
             applyEmptyLoadedFields(deliveryMode: deliveryMode)
-        } else if let cached = draftsByKey[normalized], !cached.isExpired(nowMs: clockMs()) {
-            applyLoadedFields(from: cached, preserveGlobalDeliveryMode: true)
-            // Still enqueue outgoing persistence so disk stays durable.
-            if let core, let outgoingSnapshot {
-                enqueuePersistence(outgoingSnapshot, forKey: outgoingKey, core: core, executor: executor)
+        } else if let cached = draftsByKey[normalized] {
+            if !cached.isExpired(nowMs: now) {
+                applyLoadedFields(from: cached, preserveGlobalDeliveryMode: true)
+                // Still enqueue outgoing persistence so disk stays durable.
+                if let core, let outgoingSnapshot {
+                    enqueuePersistence(outgoingSnapshot, forKey: outgoingKey, core: core, executor: executor)
+                }
+                return
             }
-            return
+            // Evict expired in-memory entry immediately so it never lingers in `draftsByKey` or
+            // `nonEmptyDraftKeys` when `core == nil` or SQLite returns `nil`.
+            draftsByKey.removeValue(forKey: normalized)
+            remoteOriginByKey.removeValue(forKey: normalized)
+            syncNonEmptyDraftKey(normalized, isNonEmpty: false)
+            applyEmptyLoadedFields(deliveryMode: deliveryMode)
         } else {
             applyEmptyLoadedFields(deliveryMode: deliveryMode)
         }
@@ -554,12 +563,18 @@ public final class OrbitComposerDomainStore {
         }
         guard activeDraftKey == normalized,
               (editTokenByKey[normalized] ?? 0) == tokenAtLoadStart,
-              !activeDraftIsNonEmpty,
-              let decoded else {
+              !activeDraftIsNonEmpty else {
+            return
+        }
+        guard let decoded else {
+            draftsByKey.removeValue(forKey: normalized)
+            remoteOriginByKey.removeValue(forKey: normalized)
+            syncNonEmptyDraftKey(normalized, isNonEmpty: false)
             return
         }
         if decoded.isExpired(nowMs: clockMs()) {
             draftsByKey.removeValue(forKey: normalized)
+            remoteOriginByKey.removeValue(forKey: normalized)
             syncNonEmptyDraftKey(normalized, isNonEmpty: false)
             enqueueDeletion(forKey: normalized, core: core, executor: executor)
             return

@@ -77,6 +77,21 @@ enum OrbitSettingsHostScope {
         OrbitSettingsHostBadge.isOnline(hostCard(for: hostId, store: store))
     }
 
+    /// Verifies after an `await` suspension that `capturedHostId` still matches both the view's
+    /// resolved host and the live `store.effectiveSettingsHostId` (defeating stale struct-copy races).
+    @MainActor
+    static func isActiveHost(
+        _ capturedHostId: String?,
+        resolvedHostId: String?,
+        store: OrbitMacAppStore
+    ) -> Bool {
+        guard let captured = capturedHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !captured.isEmpty else {
+            return false
+        }
+        return resolvedHostId == captured && store.effectiveSettingsHostId == captured
+    }
+
     /// Returns candidate workspace directories strictly scoped to `hostId`.
     /// Only includes `store.activeCwd` when `hostId == store.activeComposerHostId` so local Mac paths
     /// never pollute remote Linux/SSH/Relay hosts. Preserves valid trailing spaces on POSIX paths.
@@ -142,7 +157,7 @@ enum OrbitSettingsProviderCatalog {
         OrbitSettingsProviderOption(slug: "claude_code", label: "Claude Code", protocolKind: .claudeCode, ffiKind: .claudeCode),
         OrbitSettingsProviderOption(slug: "codex", label: "Codex", protocolKind: .codex, ffiKind: .codex),
         OrbitSettingsProviderOption(slug: "antigravity", label: "Antigravity", protocolKind: .antigravity, ffiKind: .antigravity),
-        OrbitSettingsProviderOption(slug: "acp", label: "Hermes / ACP", protocolKind: .acp, ffiKind: .acp),
+        OrbitSettingsProviderOption(slug: "acp", label: "Hermes / Custom Agent", protocolKind: .acp, ffiKind: .acp),
         OrbitSettingsProviderOption(slug: "gemini_cli", label: "Gemini CLI", protocolKind: .geminiCli, ffiKind: .geminiCli),
         OrbitSettingsProviderOption(slug: "opencode", label: "OpenCode", protocolKind: .openCode, ffiKind: .openCode),
         OrbitSettingsProviderOption(slug: "cursor_agent", label: "Cursor Agent", protocolKind: .cursorAgent, ffiKind: .cursorAgent),
@@ -219,7 +234,7 @@ enum OrbitSettingsProviderCatalog {
         case "cline": return "Cline"
         case "mistral_vibe", "vibe": return "Mistral Vibe"
         case "augment", "auggie": return "Augment"
-        case "acp", "hermes": return "Hermes / ACP"
+        case "acp", "hermes": return "Hermes / Custom Agent"
         default: return slug
         }
     }
@@ -285,6 +300,11 @@ enum OrbitSettingsFormatters {
                 fmt.formatOptions = [.withInternetDateTime]
                 return fmt
             }()
+            let relative: RelativeDateTimeFormatter = {
+                let fmt = RelativeDateTimeFormatter()
+                fmt.unitsStyle = .abbreviated
+                return fmt
+            }()
         }
 
         private let lock = OSAllocatedUnfairLock<State>(initialState: State())
@@ -302,6 +322,12 @@ enum OrbitSettingsFormatters {
             let now = Date()
             return lock.withLock { state in
                 state.isoPlain.string(from: now)
+            }
+        }
+
+        func formatRelative(_ date: Date, relativeTo now: Date) -> String {
+            lock.withLock { state in
+                state.relative.localizedString(for: date, relativeTo: now)
             }
         }
     }
@@ -370,9 +396,7 @@ enum OrbitSettingsFormatters {
     static func formatRelativeMs(_ ms: UInt64) -> String {
         guard ms > 0 else { return "—" }
         let date = Date(timeIntervalSince1970: Double(ms) / 1000.0)
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter.localizedString(for: date, relativeTo: Date())
+        return sharedBox.formatRelative(date, relativeTo: Date())
     }
 
     static func parseKeyValueLines(_ raw: String, separator: Character) -> [String: String] {
@@ -472,7 +496,7 @@ struct OrbitSettingsStatusBadge: View, Equatable {
     var body: some View {
         let accent = resolvedAccent
         Text(text)
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(.system(size: 11, weight: .semibold))
             .monospacedDigit()
             .foregroundStyle(tone == .neutral ? palette.fgSecondary : accent)
             .padding(.horizontal, 7)
@@ -675,6 +699,7 @@ struct OrbitSettingsScrollContainer<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var scrollTask: Task<Void, Never>? = nil
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -683,28 +708,46 @@ struct OrbitSettingsScrollContainer<Content: View>: View {
                     scrollIfNeeded(using: proxy, delayNanoseconds: 40_000_000)
                 }
                 .onChange(of: highlightedSettingId) { _, next in
-                    guard next != nil else { return }
+                    guard next != nil else {
+                        scrollTask?.cancel()
+                        scrollTask = nil
+                        return
+                    }
                     scrollIfNeeded(using: proxy, delayNanoseconds: 25_000_000)
                 }
                 .onChange(of: jumpNonce) { _, _ in
                     scrollIfNeeded(using: proxy, delayNanoseconds: 35_000_000)
                 }
+                .onDisappear {
+                    scrollTask?.cancel()
+                    scrollTask = nil
+                }
         }
     }
 
     private func scrollIfNeeded(using proxy: ScrollViewProxy, delayNanoseconds: UInt64) {
+        scrollTask?.cancel()
+        scrollTask = nil
         guard let target = highlightedSettingId, !target.isEmpty else { return }
-        Task { @MainActor in
+        scrollTask = Task { @MainActor in
             if delayNanoseconds > 0 {
                 try? await Task.sleep(nanoseconds: delayNanoseconds)
             }
             guard !Task.isCancelled else { return }
-            if reduceMotion {
+            performScroll(to: target, using: proxy)
+            // Retry once after sub-tab switches finish mounting their target section/control.
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            performScroll(to: target, using: proxy)
+        }
+    }
+
+    private func performScroll(to target: String, using proxy: ScrollViewProxy) {
+        if reduceMotion {
+            proxy.scrollTo(target, anchor: .center)
+        } else {
+            withAnimation(OrbitMotion.ui) {
                 proxy.scrollTo(target, anchor: .center)
-            } else {
-                withAnimation(OrbitMotion.ui) {
-                    proxy.scrollTo(target, anchor: .center)
-                }
             }
         }
     }
@@ -731,5 +774,14 @@ extension View {
         self
             .id(id)
             .orbitSettingsHighlight(active: highlightedId == id, accent: accent)
+    }
+
+    @ViewBuilder
+    func orbitSettingsOptionalScrollAnchor(_ id: String?, highlightedId: String?, accent: Color? = nil) -> some View {
+        if let id {
+            self.orbitSettingsScrollAnchor(id, highlightedId: highlightedId, accent: accent)
+        } else {
+            self
+        }
     }
 }

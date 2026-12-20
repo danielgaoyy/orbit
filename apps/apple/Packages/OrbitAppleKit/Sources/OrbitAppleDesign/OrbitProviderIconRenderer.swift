@@ -39,12 +39,21 @@ private final class OrbitProviderIconCacheBox: @unchecked Sendable {
     func setObject(_ image: CGImage, forKey key: NSString, cost: Int) {
         cache.setObject(image, forKey: key, cost: cost)
     }
+
+    func removeAllObjects() {
+        cache.removeAllObjects()
+    }
 }
 
 /// Pure `CoreGraphics` (`CGContext` + `CGImage` + `NSCache`) vector provider icon rasterizer
 /// aligned 1:1 with Orbit Desktop (`provider-icons.tsx`), usable identically on iOS and macOS.
 public enum OrbitProviderIconRenderer {
     private static var imageCache: OrbitProviderIconCacheBox { .shared }
+
+    /// Purges all cached rasterized provider brand `CGImage`s.
+    public static func purgeCache() {
+        imageCache.removeAllObjects()
+    }
 
     public static func isMultiColorBrandMark(_ brand: OrbitProviderBrand) -> Bool {
         switch brand {
@@ -63,9 +72,8 @@ public enum OrbitProviderIconRenderer {
         displayScale: CGFloat = 2.0,
         isDark: Bool? = nil
     ) -> CGImage? {
-        let safeSize = max(size, 1.0)
-        let effectiveScale = max(displayScale, 1.0)
-        let pixelSize = max(1, Int((safeSize * effectiveScale).rounded()))
+        OrbitDesignCacheManager.ensureRegistered()
+        let pixelSize = OrbitRasterPixelClamp.clampedPixels(size: size, displayScale: displayScale, defaultSize: 18)
         let isMultiColor = isMultiColorBrandMark(brand)
         let themeKey: String = {
             if isMultiColor { return "orig" }

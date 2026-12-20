@@ -159,6 +159,10 @@ struct OrbitScopedAgentComposerDock: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(palette.drawer)
+        .onChange(of: scope.storageKey) { _, _ in
+            stagedAttachments.removeAll()
+            isStagingAttachment = false
+        }
     }
 
     private func submitMessage(_ rawText: String) {
@@ -203,19 +207,8 @@ struct OrbitScopedAgentComposerDock: View {
     }
 
     private func pasteClipboardImage() {
-        let pb = NSPasteboard.general
-        let pngData: Data? = {
-            if let directPng = pb.data(forType: .png), !directPng.isEmpty {
-                return directPng
-            }
-            if let tiff = pb.data(forType: .tiff),
-               let rep = NSBitmapImageRep(data: tiff),
-               let converted = rep.representation(using: .png, properties: [:]) {
-                return converted
-            }
-            return nil
-        }()
-        guard let pngData, !pngData.isEmpty else {
+        guard let pngData = OrbitClipboardAndDropExtractor.extractClipboardPngData(),
+              !pngData.isEmpty else {
             store.showToast(OrbitL10n.tr("No image found on clipboard"), style: .info)
             return
         }

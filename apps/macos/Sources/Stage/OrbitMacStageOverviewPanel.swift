@@ -37,6 +37,8 @@ struct OrbitMacStageOverviewPanel: View {
             OrbitMacPersonalAgentBriefingRail(
                 store: store,
                 preferences: preferences,
+                showsAwayBanner: false,
+                isDocked: hostState.isDocked,
                 onClose: onClose,
                 onOpenSettings: { store.onOpenSettingsRequested?(.providers) }
             )
@@ -171,7 +173,7 @@ struct OrbitMacStageOverviewPanel: View {
                 HStack(spacing: 6) {
                     Text(OrbitL10n.tr("Overview"))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
 
                     Spacer(minLength: 4)
@@ -248,7 +250,7 @@ struct OrbitMacStageOverviewPanel: View {
                                 Text("v\(boardRevision)")
                                     .font(.system(size: 11, design: .monospaced))
                                     .monospacedDigit()
-                                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                    .foregroundStyle(palette.fgMuted)
                             }
                         }
                     }
@@ -261,7 +263,7 @@ struct OrbitMacStageOverviewPanel: View {
             // 2. Scrollable Secondary Body (3-tier priority: Live Runtime -> Deliverables -> Secondary Context)
             if hasSecondarySections {
                 Rectangle()
-                    .fill(Color(nsColor: .separatorColor).opacity(0.65))
+                    .fill(palette.hairline)
                     .frame(height: 0.5)
 
                 ScrollViewReader { scrollProxy in
@@ -314,7 +316,7 @@ struct OrbitMacStageOverviewPanel: View {
                                             }
                                             .buttonStyle(.plain)
                                             .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                            .foregroundStyle(palette.fgSecondary)
                                         }
                                     }
                                 ) {
@@ -466,9 +468,9 @@ struct OrbitMacStageOverviewPanel: View {
                                                         .font(.system(size: 11, weight: .medium))
                                                     Spacer()
                                                     Image(systemName: "arrow.up.right")
-                                                        .font(.system(size: 9.5, weight: .semibold))
+                                                        .font(.system(size: 10, weight: .semibold))
                                                 }
-                                                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                                .foregroundStyle(palette.fgSecondary)
                                                 .padding(.horizontal, 8)
                                                 .frame(height: 24)
                                                 .contentShape(Rectangle())
@@ -498,17 +500,20 @@ struct OrbitMacStageOverviewPanel: View {
                                     headerAction: {
                                         if canStopBackground {
                                             Button {
-                                                guard !isStoppingBackground else { return }
+                                                guard !isStoppingBackground,
+                                                      let core = store.session?.core,
+                                                      let scope = store.activeScope else { return }
                                                 isStoppingBackground = true
-                                                store.stopActiveAgent()
                                                 Task { @MainActor in
-                                                    try? await Task.sleep(nanoseconds: 600_000_000)
-                                                    isStoppingBackground = false
+                                                    defer { isStoppingBackground = false }
+                                                    await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+                                                        core.interruptAgent(hostId: scope.hostId, agentId: scope.agentId)
+                                                    }
                                                 }
                                             } label: {
                                                 HStack(spacing: 3) {
                                                     Image(systemName: "stop.fill")
-                                                        .font(.system(size: 7.5))
+                                                        .font(.system(size: 8))
                                                     Text(OrbitL10n.tr("Stop Tasks"))
                                                         .font(.system(size: 11, weight: .medium))
                                                 }
@@ -751,8 +756,8 @@ struct OrbitMacStageOverviewPanel: View {
                                                         ? OrbitL10n.tr("across 1 file")
                                                         : OrbitL10n.fmt("across %d files", aggregate.fileCount)
                                                 )
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(palette.fgMuted)
                                                 Spacer(minLength: 4)
                                             }
                                             .padding(.horizontal, 8)
@@ -847,14 +852,15 @@ struct OrbitMacStageOverviewPanel: View {
 
 /// Docked Overview uses a crisp opaque elevated surface (zero 120Hz live backdrop-blur resampling
 /// over solid canvas); narrow floating popover mode uses native Liquid Glass.
-private struct OrbitOverviewSurfaceModifier: ViewModifier {
+struct OrbitOverviewSurfaceModifier: ViewModifier {
     let isDocked: Bool
+    var cornerRadius: CGFloat = 16
     let palette: OrbitPalette
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if isDocked {
-            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             content
                 .clipShape(shape)
                 .background(
@@ -863,10 +869,10 @@ private struct OrbitOverviewSurfaceModifier: ViewModifier {
                         .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.08), radius: 10, x: 0, y: 4)
                 )
                 .overlay(
-                    shape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                    shape.strokeBorder(palette.hairline, lineWidth: 0.5)
                 )
         } else {
-            content.orbitLiquidGlassSurface(cornerRadius: 16)
+            content.orbitLiquidGlassSurface(cornerRadius: cornerRadius)
         }
     }
 }
@@ -876,20 +882,21 @@ private struct OrbitOverviewSurfaceModifier: ViewModifier {
 private struct OrbitOverviewIconButton: View {
     let symbol: String
     let tooltip: String
-    var tint: Color = Color(nsColor: .secondaryLabelColor)
+    var tint: Color? = nil
     var isDisabled: Bool = false
     let action: () -> Void
 
+    @Environment(\.orbitPalette) private var palette
     @State private var isHovered: Bool = false
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(isHovered ? Color(nsColor: .labelColor) : tint)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(isHovered ? palette.fgPrimary : (tint ?? palette.fgSecondary))
                 .frame(width: 22, height: 22)
                 .background(
-                    isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear,
+                    isHovered ? palette.subtleFill : Color.clear,
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
                 .contentShape(Rectangle())
@@ -909,19 +916,20 @@ private struct OrbitOverviewQuickBarRow<Trailing: View>: View {
     let action: () -> Void
     @ViewBuilder let trailing: () -> Trailing
 
+    @Environment(\.orbitPalette) private var palette
     @State private var isHovered: Bool = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(isSelected ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
                     .frame(width: 16, height: 16)
 
                 Text(title)
-                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
 
                 Spacer(minLength: 6)
@@ -939,10 +947,10 @@ private struct OrbitOverviewQuickBarRow<Trailing: View>: View {
 
     private var rowBackground: Color {
         if isSelected {
-            return Color(nsColor: .selectedContentBackgroundColor).opacity(0.18)
+            return palette.activeRowFill
         }
         if isHovered {
-            return Color(nsColor: .quaternarySystemFill)
+            return palette.subtleFill
         }
         return Color.clear
     }
@@ -951,14 +959,16 @@ private struct OrbitOverviewQuickBarRow<Trailing: View>: View {
 private struct OrbitOverviewCountBadge: View {
     let count: Int
 
+    @Environment(\.orbitPalette) private var palette
+
     var body: some View {
         Text("\(count)")
-            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
             .monospacedDigit()
-            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+            .foregroundStyle(palette.fgSecondary)
             .padding(.horizontal, 6)
             .frame(height: 17)
-            .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
+            .background(palette.subtleFill, in: Capsule())
     }
 }
 
@@ -1001,6 +1011,7 @@ private struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
     @ViewBuilder var headerAction: () -> HeaderAction
     @ViewBuilder let content: () -> Content
 
+    @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHeaderHovered: Bool = false
 
@@ -1035,14 +1046,14 @@ private struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
                     HStack(spacing: 5) {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                            .foregroundStyle(palette.fgMuted)
                             .rotationEffect(.degrees(isCollapsed ? 0 : 90))
                             .animation(OrbitMotion.resolve(OrbitMacDisclosureMotion.curve, reduceMotion: reduceMotion), value: isCollapsed)
                             .frame(width: 12, height: 12)
 
                         Text(title)
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            .foregroundStyle(palette.fgSecondary)
                             .lineLimit(1)
 
                         if isCollapsed && (hasAlert || isRunning) {
@@ -1061,16 +1072,16 @@ private struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
 
                 if !headerActionAlwaysVisible || !isHeaderHovered {
                     Text("\(count)")
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                        .foregroundStyle(palette.fgMuted)
                         .padding(.trailing, 2)
                 }
             }
             .padding(.horizontal, 6)
             .frame(height: 24)
             .background(
-                isHeaderHovered ? Color(nsColor: .quaternarySystemFill).opacity(0.6) : Color.clear,
+                isHeaderHovered ? palette.subtleFill.opacity(0.6) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
             .onHover { isHeaderHovered = $0 }
@@ -1086,18 +1097,18 @@ private struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
     private var collapsedStatusIndicator: some View {
         if hasAlert {
             Circle()
-                .fill(Color.orange)
+                .fill(palette.warning)
                 .frame(width: 6, height: 6)
         } else {
             switch runningTone {
             case .emerald:
                 Circle()
-                    .fill(Color.green)
+                    .fill(palette.direct)
                     .frame(width: 6, height: 6)
             case .timer:
                 Image(systemName: "alarm")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
             case .spinner:
                 ProgressView()
                     .controlSize(.mini)
@@ -1113,6 +1124,7 @@ private struct OrbitOverviewExpandFooter: View {
     let isExpanded: Bool
     let onToggle: () -> Void
 
+    @Environment(\.orbitPalette) private var palette
     @State private var isHovered: Bool = false
 
     var body: some View {
@@ -1124,13 +1136,13 @@ private struct OrbitOverviewExpandFooter: View {
                         : OrbitL10n.fmt("Show %d more", hiddenCount)
                 )
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(isHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor))
+                .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgSecondary)
                 Spacer()
             }
             .padding(.horizontal, 8)
             .frame(height: 24)
             .background(
-                isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear,
+                isHovered ? palette.subtleFill : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
             .contentShape(Rectangle())
@@ -1179,7 +1191,7 @@ private struct OrbitOverviewSubagentRow: View {
                 HStack(spacing: 0) {
                     Spacer(minLength: CGFloat(indentLevel - 1) * 12 + 5)
                     Rectangle()
-                        .fill(Color(nsColor: .separatorColor).opacity(0.65))
+                        .fill(palette.hairline)
                         .frame(width: 1)
                         .padding(.vertical, 3)
                     Spacer(minLength: 6)
@@ -1200,8 +1212,8 @@ private struct OrbitOverviewSubagentRow: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(Color(nsColor: .labelColor))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
 
                         HStack(spacing: 5) {
@@ -1221,7 +1233,7 @@ private struct OrbitOverviewSubagentRow: View {
                                 .lineLimit(1)
                         }
                         .font(.system(size: 11))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .foregroundStyle(palette.fgSecondary)
                     }
 
                     Spacer(minLength: 4)
@@ -1242,10 +1254,10 @@ private struct OrbitOverviewSubagentRow: View {
                     action: onOpenLog
                 )
                 .padding(2)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                        .strokeBorder(palette.hairline, lineWidth: 0.5)
                 )
                 .padding(.trailing, 4)
             }
@@ -1268,13 +1280,13 @@ private struct OrbitOverviewSubagentRow: View {
         switch item.status {
         case .awaitingPermission: return palette.warning
         case .failed, .denied: return palette.danger
-        default: return Color(nsColor: .secondaryLabelColor)
+        default: return palette.fgSecondary
         }
     }
 
     private var rowFill: Color {
-        if isSelected { return Color(nsColor: .selectedContentBackgroundColor).opacity(0.18) }
-        if isHovered && isClickable { return Color(nsColor: .quaternarySystemFill) }
+        if isSelected { return palette.activeRowFill }
+        if isHovered && isClickable { return palette.subtleFill }
         return Color.clear
     }
 }
@@ -1304,8 +1316,8 @@ private struct OrbitOverviewGoalRow: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(goal.objective)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.fgPrimary)
                         .lineLimit(2)
 
                     HStack(spacing: 5) {
@@ -1353,7 +1365,7 @@ private struct OrbitOverviewGoalRow: View {
                         }
                     }
                     .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .foregroundStyle(palette.fgSecondary)
                 }
 
                 Spacer(minLength: 4)
@@ -1367,7 +1379,7 @@ private struct OrbitOverviewGoalRow: View {
                         .padding(.top, 1.5)
                     Text(pauseReason)
                         .font(.system(size: 11))
-                        .foregroundStyle(Color(nsColor: .labelColor).opacity(0.88))
+                        .foregroundStyle(palette.fgPrimary.opacity(0.88))
                         .fixedSize(horizontal: false, vertical: true)
                         .lineLimit(3)
                 }
@@ -1384,7 +1396,7 @@ private struct OrbitOverviewGoalRow: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .background(
-            isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear,
+            isHovered ? palette.subtleFill : Color.clear,
             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
         .overlay(alignment: .topTrailing) {
@@ -1418,10 +1430,10 @@ private struct OrbitOverviewGoalRow: View {
                     }
                 }
                 .padding(3)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                        .strokeBorder(palette.hairline, lineWidth: 0.5)
                 )
                 .padding(.top, 3)
                 .padding(.trailing, 4)
@@ -1442,8 +1454,8 @@ private struct OrbitOverviewTimerRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "alarm")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.fgSecondary)
                 .frame(width: 14, height: 18)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -1453,22 +1465,22 @@ private struct OrbitOverviewTimerRow: View {
                             let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
                             let countdown = OrbitMacStageOverviewLogic.formatTimerCountdown(fireAtMs: timer.fireAtMs, nowMs: nowMs)
                             Text(countdown)
-                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundStyle(Color(nsColor: .labelColor))
+                                .foregroundStyle(palette.fgPrimary)
                         }
                     } else {
                         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
                         let countdown = OrbitMacStageOverviewLogic.formatTimerCountdown(fireAtMs: timer.fireAtMs, nowMs: nowMs)
                         Text(countdown)
-                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundStyle(Color(nsColor: .labelColor))
+                            .foregroundStyle(palette.fgPrimary)
                     }
                     if !timer.conditionLabel.isEmpty {
                         Text(timer.conditionLabel)
                             .font(.system(size: 11))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            .foregroundStyle(palette.fgSecondary)
                             .lineLimit(1)
                     }
                 }
@@ -1476,7 +1488,7 @@ private struct OrbitOverviewTimerRow: View {
                 if !timer.prompt.isEmpty {
                     Text(timer.prompt)
                         .font(.system(size: 11))
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                        .foregroundStyle(palette.fgMuted)
                         .lineLimit(1)
                 }
             }
@@ -1486,7 +1498,7 @@ private struct OrbitOverviewTimerRow: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .background(
-            isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear,
+            isHovered ? palette.subtleFill : Color.clear,
             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
         .overlay(alignment: .trailing) {
@@ -1505,10 +1517,10 @@ private struct OrbitOverviewTimerRow: View {
                     )
                 }
                 .padding(3)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                        .strokeBorder(palette.hairline, lineWidth: 0.5)
                 )
                 .padding(.trailing, 4)
             }
@@ -1542,8 +1554,8 @@ private struct OrbitOverviewBackgroundTaskRow: View {
                     HStack(spacing: 7) {
                         if isTimerTask {
                             Image(systemName: "timer")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(isRunning ? palette.accentSky : Color(nsColor: .secondaryLabelColor))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(isRunning ? palette.accentSky : palette.fgSecondary)
                                 .frame(width: 14, height: 14)
                         } else if isRunning {
                             ProgressView()
@@ -1553,20 +1565,20 @@ private struct OrbitOverviewBackgroundTaskRow: View {
                         } else {
                             Image(systemName: "terminal")
                                 .font(.system(size: 11))
-                                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                .foregroundStyle(palette.fgSecondary)
                                 .frame(width: 14, height: 14)
                         }
 
                         VStack(alignment: .leading, spacing: 1) {
                             Text(task.title.isEmpty ? task.subtitle : task.title)
-                                .font(.system(size: 12.5, weight: .regular))
-                                .foregroundStyle(Color(nsColor: .labelColor))
+                                .font(.system(size: 13, weight: .regular))
+                                .foregroundStyle(palette.fgPrimary)
                                 .lineLimit(1)
 
                             if isTimerTask && !task.subtitle.isEmpty && task.subtitle != task.title {
                                 Text(task.subtitle)
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.fgMuted)
                                     .lineLimit(1)
                             }
                         }
@@ -1582,7 +1594,7 @@ private struct OrbitOverviewBackgroundTaskRow: View {
                                         Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))
                                             .font(.system(size: 11, design: .monospaced))
                                             .monospacedDigit()
-                                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                            .foregroundStyle(palette.fgSecondary)
                                     }
                                 }
                             } else {
@@ -1592,7 +1604,7 @@ private struct OrbitOverviewBackgroundTaskRow: View {
                                     Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))
                                         .font(.system(size: 11, design: .monospaced))
                                         .monospacedDigit()
-                                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                        .foregroundStyle(palette.fgSecondary)
                                 }
                             }
                         }
@@ -1601,7 +1613,7 @@ private struct OrbitOverviewBackgroundTaskRow: View {
                     .padding(.vertical, isTimerTask && !task.subtitle.isEmpty && task.subtitle != task.title ? 4 : 0)
                     .frame(minHeight: 27)
                     .background(
-                        isHovered && hasDetails ? Color(nsColor: .quaternarySystemFill) : Color.clear,
+                        isHovered && hasDetails ? palette.subtleFill : Color.clear,
                         in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                     )
                     .contentShape(Rectangle())
@@ -1626,9 +1638,9 @@ private struct OrbitOverviewBackgroundTaskRow: View {
                             .font(
                                 isTimerTask
                                     ? .system(size: 11)
-                                    : .system(size: 10.5, design: .monospaced)
+                                    : .system(size: 11, design: .monospaced)
                             )
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            .foregroundStyle(palette.fgSecondary)
                             .lineLimit(3)
                     }
                     if let preview = cleanedPreview {
@@ -1636,9 +1648,9 @@ private struct OrbitOverviewBackgroundTaskRow: View {
                             .font(
                                 isTimerTask
                                     ? .system(size: 11)
-                                    : .system(size: 10.5, design: .monospaced)
+                                    : .system(size: 11, design: .monospaced)
                             )
-                            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                            .foregroundStyle(palette.fgMuted)
                             .lineLimit(6)
                     }
                     if let logPath, !logPath.isEmpty {
@@ -1661,7 +1673,7 @@ private struct OrbitOverviewBackgroundTaskRow: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .quaternarySystemFill).opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(palette.subtleFill.opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .padding(.horizontal, 6)
             }
         }
@@ -1674,6 +1686,7 @@ private struct OrbitOverviewPullRequestRow: View {
     let pr: FfiSessionPullRequest
     let onOpen: () -> Void
 
+    @Environment(\.orbitPalette) private var palette
     @State private var isHovered: Bool = false
 
     private var displayTitle: String {
@@ -1687,13 +1700,13 @@ private struct OrbitOverviewPullRequestRow: View {
         Button(action: onOpen) {
             HStack(spacing: 7) {
                 Image(systemName: "arrow.triangle.pull")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
                     .frame(width: 15, height: 15)
 
                 Text(displayTitle)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -1701,16 +1714,16 @@ private struct OrbitOverviewPullRequestRow: View {
                 Text("#\(pr.number)")
                     .font(.system(size: 11, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .foregroundStyle(palette.fgSecondary)
 
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.fgMuted)
             }
             .padding(.horizontal, 8)
             .frame(height: 27)
             .background(
-                isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear,
+                isHovered ? palette.subtleFill : Color.clear,
                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
             .contentShape(Rectangle())
@@ -1726,35 +1739,36 @@ private struct OrbitOverviewArtifactRow: View {
     let isSelected: Bool
     let onSelect: () -> Void
 
+    @Environment(\.orbitPalette) private var palette
     @State private var isHovered: Bool = false
 
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: 7) {
                 Image(systemName: symbolForKind(artifact.kind))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
                     .frame(width: 15, height: 15)
 
                 Text(artifact.title)
-                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
 
                 if artifact.version > 1 {
                     Text("v\(artifact.version)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(palette.fgMuted)
                 }
             }
             .padding(.horizontal, 8)
             .frame(height: 27)
             .background(
                 isSelected
-                    ? Color(nsColor: .selectedContentBackgroundColor).opacity(0.18)
-                    : (isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear),
+                    ? palette.activeRowFill
+                    : (isHovered ? palette.subtleFill : Color.clear),
                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
             .contentShape(Rectangle())
@@ -1780,33 +1794,34 @@ private struct OrbitOverviewLinkRow: View {
     let isSelected: Bool
     let onOpen: () -> Void
 
+    @Environment(\.orbitPalette) private var palette
     @State private var isHovered: Bool = false
 
     var body: some View {
         Button(action: onOpen) {
             HStack(spacing: 7) {
                 Image(systemName: item.kind == .local ? "globe" : "link")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
                     .frame(width: 15, height: 15)
 
                 Text(item.label)
-                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
 
                 Image(systemName: item.kind == .local ? "arrow.right" : "arrow.up.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.fgMuted)
             }
             .padding(.horizontal, 8)
             .frame(height: 27)
             .background(
                 isSelected
-                    ? Color(nsColor: .selectedContentBackgroundColor).opacity(0.18)
-                    : (isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear),
+                    ? palette.activeRowFill
+                    : (isHovered ? palette.subtleFill : Color.clear),
                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
             .contentShape(Rectangle())
@@ -1947,6 +1962,7 @@ private struct OrbitOverviewSideQuestionRow: View {
     let isSelected: Bool
     let onSelect: () -> Void
 
+    @Environment(\.orbitPalette) private var palette
     @State private var isHovered: Bool = false
 
     var body: some View {
@@ -1960,32 +1976,32 @@ private struct OrbitOverviewSideQuestionRow: View {
                 } else {
                     Image(systemName: "bubble.left.and.text.bubble.right")
                         .font(.system(size: 11))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .foregroundStyle(palette.fgSecondary)
                         .frame(width: 15, height: 15)
                 }
 
                 Text(text)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
 
                 if let threadLabel, !threadLabel.isEmpty {
                     Text(threadLabel)
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(palette.fgMuted)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
-                        .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
+                        .background(palette.subtleFill, in: Capsule())
                 }
             }
             .padding(.horizontal, 8)
             .frame(height: 27)
             .background(
                 isSelected
-                    ? Color(nsColor: .selectedContentBackgroundColor).opacity(0.18)
-                    : (isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear),
+                    ? palette.activeRowFill
+                    : (isHovered ? palette.subtleFill : Color.clear),
                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
             .contentShape(Rectangle())
@@ -2014,13 +2030,13 @@ private struct OrbitOverviewTouchedFileRow: View {
                 HStack(spacing: 4) {
                     Text(file.basename)
                         .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
 
                     if let dirHint = file.dirHint, !dirHint.isEmpty {
                         Text(dirHint)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(palette.fgMuted)
                             .lineLimit(1)
                             .truncationMode(.head)
                     }
@@ -2040,8 +2056,8 @@ private struct OrbitOverviewTouchedFileRow: View {
             .frame(height: 26)
             .background(
                 isSelected
-                    ? Color(nsColor: .selectedContentBackgroundColor).opacity(0.18)
-                    : (isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear),
+                    ? palette.activeRowFill
+                    : (isHovered ? palette.subtleFill : Color.clear),
                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
             .contentShape(Rectangle())
@@ -2055,7 +2071,7 @@ private struct OrbitOverviewTouchedFileRow: View {
         switch file.action {
         case .created: return palette.added
         case .edited: return palette.accentSky
-        case .read: return Color(nsColor: .tertiaryLabelColor)
+        case .read: return palette.fgMuted
         }
     }
 }

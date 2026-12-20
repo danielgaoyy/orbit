@@ -298,14 +298,14 @@ private struct SubagentSteerComposerBar: View {
             submitTask = nil
             isSending = false
         }
-        .onChange(of: targetId) { nextTargetId in
+        .onChange(of: targetId) { _, nextTargetId in
             submitTask?.cancel()
             submitTask = nil
             activeTargetId = nextTargetId
             steerText = ""
             isSending = false
         }
-        .onChange(of: pendingQuoteText) { nextQuote in
+        .onChange(of: pendingQuoteText) { _, nextQuote in
             guard let quote = nextQuote?.trimmingCharacters(in: .whitespacesAndNewlines), !quote.isEmpty else {
                 return
             }
@@ -826,12 +826,12 @@ struct SubagentInspectorSheet: View {
         .onDisappear {
             cancelBackgroundTasks()
         }
-        .onChange(of: isHostOnline) { online in
+        .onChange(of: isHostOnline) { _, online in
             if online {
                 scheduleCoalescedReload(subscribe: true, immediate: true)
             }
         }
-        .onChange(of: decisionQueue.count) { newCount in
+        .onChange(of: decisionQueue.count) { _, newCount in
             if focusedDecisionIndex >= newCount {
                 focusedDecisionIndex = max(0, newCount - 1)
             }
@@ -1843,6 +1843,9 @@ struct SubagentsListSheet: View {
                     let resolvedHost = childHostId ?? ""
                     guard !resolvedHost.isEmpty else { return }
                     store.hapticLight()
+                    if store.canShowInlineDiffInspector {
+                        dismiss()
+                    }
                     store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
                         hostId: resolvedHost,
                         parentHostId: parentHostId,
@@ -1970,6 +1973,9 @@ struct SubagentsListSheet: View {
         let openInspector: () -> Void = {
             store.hapticLight()
             guard let hostId = store.selectedHostId, !hostId.isEmpty else { return }
+            if store.canShowInlineDiffInspector {
+                dismiss()
+            }
             store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
                 hostId: hostId,
                 parentHostId: hostId,

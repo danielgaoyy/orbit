@@ -77,6 +77,54 @@ private struct OrbitQueuedDragSession: Equatable {
     var isSettling: Bool = false
 }
 
+/// Manages local `Escape` key and window/application resign rollback monitors strictly while a
+/// queue row drag gesture is active, guaranteeing zero dangling `NSEvent` monitors on teardown.
+@MainActor
+private final class OrbitQueuedDragInterruptMonitor {
+    private var keyMonitor: Any?
+    private var notificationTokens: [NSObjectProtocol] = []
+
+    func activate(onRollback: @escaping @MainActor () -> Void) {
+        deactivate()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 53 {
+                MainActor.assumeIsolated {
+                    onRollback()
+                }
+                return nil
+            }
+            return event
+        }
+        let nc = NotificationCenter.default
+        notificationTokens.append(
+            nc.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    onRollback()
+                }
+            }
+        )
+        notificationTokens.append(
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    onRollback()
+                }
+            }
+        )
+    }
+
+    func deactivate() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        let nc = NotificationCenter.default
+        for token in notificationTokens {
+            nc.removeObserver(token)
+        }
+        notificationTokens.removeAll()
+    }
+}
+
 public struct OrbitMacComposerQueueStripView: View {
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
@@ -90,6 +138,8 @@ public struct OrbitMacComposerQueueStripView: View {
     @State private var dragSession: OrbitQueuedDragSession? = nil
     @State private var dragEpoch: UInt64 = 0
     @State private var pendingSettleOrder: [FfiQueuedPrompt]? = nil
+    @State private var settleReconcileTask: Task<Void, Never>? = nil
+    @State private var dragInterruptMonitor = OrbitQueuedDragInterruptMonitor()
 
     private static let dragCoordinateSpaceName = "orbitQueueShelfSpace"
 
@@ -204,9 +254,21 @@ public struct OrbitMacComposerQueueStripView: View {
             .environment(\.orbitPalette, palette)
             .onChange(of: scope) { _, _ in
                 dragEpoch &+= 1
+                settleReconcileTask?.cancel()
+                settleReconcileTask = nil
+                dragInterruptMonitor.deactivate()
                 dragSession = nil
                 pendingSettleOrder = nil
                 optimisticOrder = nil
+            }
+            .onChange(of: dragSession != nil) { _, isDraggingNow in
+                if isDraggingNow {
+                    dragInterruptMonitor.activate {
+                        rollbackActiveDrag()
+                    }
+                } else {
+                    dragInterruptMonitor.deactivate()
+                }
             }
             .onChange(of: queuedPrompts) { _, updated in
                 if let session = dragSession {
@@ -214,14 +276,92 @@ public struct OrbitMacComposerQueueStripView: View {
                     let updatedIds = Set(updated.map(\.queueId))
                     if currentIds != updatedIds || session.isSettling {
                         dragEpoch &+= 1
+                        settleReconcileTask?.cancel()
+                        settleReconcileTask = nil
                         dragSession = nil
                         pendingSettleOrder = nil
                         optimisticOrder = nil
                     }
                 } else {
+                    settleReconcileTask?.cancel()
+                    settleReconcileTask = nil
                     optimisticOrder = nil
                 }
             }
+            .onDisappear {
+                settleReconcileTask?.cancel()
+                settleReconcileTask = nil
+                dragInterruptMonitor.deactivate()
+                if dragSession != nil {
+                    dragEpoch &+= 1
+                    dragSession = nil
+                    pendingSettleOrder = nil
+                }
+            }
+        }
+    }
+
+    private func rollbackActiveDrag() {
+        guard let session = dragSession, !session.isSettling else { return }
+        dragEpoch &+= 1
+        pendingSettleOrder = nil
+        if reduceMotion {
+            dragSession = nil
+            return
+        }
+        var rolledBack = session
+        rolledBack.overIndex = session.fromIndex
+        rolledBack.translationY = 0
+        rolledBack.isSettling = true
+        let epoch = dragEpoch
+        withAnimation(.easeOut(duration: 0.12), completionCriteria: .removed) {
+            dragSession = rolledBack
+        } completion: {
+            MainActor.assumeIsolated {
+                guard dragEpoch == epoch else { return }
+                dragSession = nil
+            }
+        }
+    }
+
+    /// Commits a reordered queue list to `store.reorderQueuedPrompts` and schedules deterministic
+    /// settlement of `optimisticOrder` after `OrbitCoreExecutor`'s `.userInitiated` lane drains, so
+    /// `optimisticOrder` clears even when `reorderQueuedPrompts` is a no-op or fails.
+    private func dispatchReorderAndReconcile(
+        reorderedItems: [FfiQueuedPrompt],
+        capturedHostId: String,
+        capturedAgentId: String,
+        epoch: UInt64
+    ) {
+        guard store.session?.core != nil,
+              !capturedHostId.isEmpty,
+              !capturedAgentId.isEmpty,
+              !reorderedItems.isEmpty else {
+            optimisticOrder = nil
+            return
+        }
+        optimisticOrder = reorderedItems
+        let orderedIds = reorderedItems.map(\.queueId)
+        store.reorderQueuedPrompts(
+            hostId: capturedHostId,
+            agentId: capturedAgentId,
+            orderedIds: orderedIds
+        )
+        settleReconcileTask?.cancel()
+        settleReconcileTask = Task { @MainActor in
+            // Wait behind `core.reorderQueuedPrompts` + `fleet.refreshHostDetail` on the serial
+            // `.userInitiated` lane, plus one main-actor yield for `syncDerivedActiveState()`.
+            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {}
+            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {}
+            await Task.yield()
+            guard !Task.isCancelled,
+                  dragEpoch == epoch,
+                  dragSession == nil,
+                  hostId == capturedHostId,
+                  agentId == capturedAgentId else {
+                return
+            }
+            optimisticOrder = nil
         }
     }
 
@@ -229,16 +369,17 @@ public struct OrbitMacComposerQueueStripView: View {
         guard let pending = pendingSettleOrder else { return }
         pendingSettleOrder = nil
         dragEpoch &+= 1
+        let epoch = dragEpoch
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
-            optimisticOrder = pending
             dragSession = nil
         }
-        store.reorderQueuedPrompts(
-            hostId: hostId,
-            agentId: agentId,
-            orderedIds: pending.map(\.queueId)
+        dispatchReorderAndReconcile(
+            reorderedItems: pending,
+            capturedHostId: hostId,
+            capturedAgentId: agentId,
+            epoch: epoch
         )
     }
 
@@ -313,41 +454,50 @@ public struct OrbitMacComposerQueueStripView: View {
                 fromIndex: session.fromIndex,
                 toIndex: targetIdx
             )
-            let orderedIds = reorderedItems.map(\.queueId)
             let settleDelta = CGFloat(targetIdx - session.fromIndex) * OrbitMacQueuedReorderMath.rowPitch
 
             if reduceMotion {
                 var tx = Transaction()
                 tx.disablesAnimations = true
                 withTransaction(tx) {
-                    optimisticOrder = reorderedItems
                     dragSession = nil
                     pendingSettleOrder = nil
                 }
-                store.reorderQueuedPrompts(hostId: capturedHostId, agentId: capturedAgentId, orderedIds: orderedIds)
+                dispatchReorderAndReconcile(
+                    reorderedItems: reorderedItems,
+                    capturedHostId: capturedHostId,
+                    capturedAgentId: capturedAgentId,
+                    epoch: epoch
+                )
                 return
             }
 
             pendingSettleOrder = reorderedItems
-            withAnimation(.easeOut(duration: 0.13)) {
+            withAnimation(.easeOut(duration: 0.13), completionCriteria: .removed) {
                 session.translationY = settleDelta
                 session.isSettling = true
                 dragSession = session
-            }
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 135_000_000)
-                guard dragEpoch == epoch,
-                      pendingSettleOrder != nil,
-                      hostId == capturedHostId,
-                      agentId == capturedAgentId else { return }
-                pendingSettleOrder = nil
-                var tx = Transaction()
-                tx.disablesAnimations = true
-                withTransaction(tx) {
-                    optimisticOrder = reorderedItems
-                    dragSession = nil
+            } completion: {
+                MainActor.assumeIsolated {
+                    guard dragEpoch == epoch,
+                          pendingSettleOrder != nil,
+                          hostId == capturedHostId,
+                          agentId == capturedAgentId else {
+                        return
+                    }
+                    pendingSettleOrder = nil
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        dragSession = nil
+                    }
+                    dispatchReorderAndReconcile(
+                        reorderedItems: reorderedItems,
+                        capturedHostId: capturedHostId,
+                        capturedAgentId: capturedAgentId,
+                        epoch: epoch
+                    )
                 }
-                store.reorderQueuedPrompts(hostId: capturedHostId, agentId: capturedAgentId, orderedIds: orderedIds)
             }
         } else {
             pendingSettleOrder = nil
@@ -355,15 +505,15 @@ public struct OrbitMacComposerQueueStripView: View {
                 dragSession = nil
                 return
             }
-            withAnimation(.easeOut(duration: 0.12)) {
+            withAnimation(.easeOut(duration: 0.12), completionCriteria: .removed) {
                 session.translationY = 0
                 session.isSettling = true
                 dragSession = session
-            }
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 125_000_000)
-                guard dragEpoch == epoch else { return }
-                dragSession = nil
+            } completion: {
+                MainActor.assumeIsolated {
+                    guard dragEpoch == epoch else { return }
+                    dragSession = nil
+                }
             }
         }
     }
@@ -375,12 +525,14 @@ public struct OrbitMacComposerQueueStripView: View {
               items.indices.contains(toIndex) else {
             return
         }
+        dragEpoch &+= 1
+        let epoch = dragEpoch
         let reorderedItems = OrbitMacQueuedReorderMath.reordered(items, fromIndex: fromIndex, toIndex: toIndex)
-        optimisticOrder = reorderedItems
-        store.reorderQueuedPrompts(
-            hostId: hostId,
-            agentId: agentId,
-            orderedIds: reorderedItems.map(\.queueId)
+        dispatchReorderAndReconcile(
+            reorderedItems: reorderedItems,
+            capturedHostId: hostId,
+            capturedAgentId: agentId,
+            epoch: epoch
         )
     }
 }
@@ -398,17 +550,26 @@ private struct OrbitMacQueuedImageThumbView: View {
 
     @State private var loadedImage: NSImage? = nil
 
-    private var trimmedPath: String {
-        (badge.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    private var rawBadgePath: String {
+        badge.path ?? ""
+    }
+
+    private var hasBadgePath: Bool {
+        !rawBadgePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var resolvedLocalPath: String? {
+        guard isLocalHost else { return nil }
+        return OrbitMacComposerThumbnailCache.resolveLocalFilePath(rawBadgePath, baseCwd: cwd)
     }
 
     private var cacheKey: String {
-        "\(hostId)::\(trimmedPath)"
+        "\(hostId)::\(resolvedLocalPath ?? rawBadgePath)"
     }
 
     private var resolvedImage: NSImage? {
         if let loadedImage { return loadedImage }
-        guard !trimmedPath.isEmpty else { return nil }
+        guard hasBadgePath else { return nil }
         return OrbitMacComposerThumbnailCache.shared.image(forKey: cacheKey)
     }
 
@@ -425,7 +586,7 @@ private struct OrbitMacQueuedImageThumbView: View {
                     .clipped()
             } else {
                 Image(systemName: "photo")
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
             }
 
@@ -443,11 +604,11 @@ private struct OrbitMacQueuedImageThumbView: View {
                 .strokeBorder(palette.borderDefault, lineWidth: 0.5)
         )
         .help(tooltip)
-        .task(id: "\(hostId)::\(cwd)::\(trimmedPath)") {
+        .task(id: "\(hostId)::\(cwd)::\(rawBadgePath)") {
             await loadThumbnailIfNeeded()
         }
 
-        if let onTap, !trimmedPath.isEmpty {
+        if let onTap, hasBadgePath {
             Button(action: onTap) {
                 content
             }
@@ -459,20 +620,23 @@ private struct OrbitMacQueuedImageThumbView: View {
     }
 
     private func loadThumbnailIfNeeded() async {
-        let path = trimmedPath
-        guard !path.isEmpty else {
+        let path = rawBadgePath
+        guard hasBadgePath else {
             loadedImage = nil
             return
         }
-        let key = "\(hostId)::\(path)"
+        let localPath = resolvedLocalPath
+        let key = "\(hostId)::\(localPath ?? path)"
         if let cached = OrbitMacComposerThumbnailCache.shared.image(forKey: key) {
             loadedImage = cached
             return
         }
-        if isLocalHost, FileManager.default.fileExists(atPath: path) {
+        if isLocalHost,
+           let localPath,
+           FileManager.default.fileExists(atPath: localPath) {
             let localImg: NSImage? = await Task.detached(priority: .utility) {
                 OrbitMacComposerThumbnailCache.downsampleThumbnail(
-                    fromFileURL: URL(fileURLWithPath: path),
+                    fromFileURL: URL(fileURLWithPath: localPath),
                     maxPixelSize: 64
                 )
             }.value
@@ -519,7 +683,7 @@ private struct OrbitQueuedTextActionButton: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(isHovered ? hoverColor : baseColor)
                 .padding(.horizontal, 7)
                 .frame(height: 22)
@@ -712,12 +876,12 @@ private struct OrbitMacQueuedPromptRowView: View {
             // Static arrow when single-item; crossfade to drag grip on hover/drag when multi-item
             ZStack {
                 Image(systemName: "arrow.turn.down.right")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.fgFaint)
                     .opacity(showGrip ? 0 : 1)
                 if canDrag {
                     Image(systemName: "line.3.horizontal")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(isDragged ? palette.fgPrimary : palette.fgSecondary)
                         .opacity(showGrip ? 1 : 0)
                 }
@@ -755,11 +919,11 @@ private struct OrbitMacQueuedPromptRowView: View {
                 HStack(spacing: 3) {
                     if let symbol = badgeSymbol(for: badge) {
                         Image(systemName: symbol)
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(palette.fgMuted)
                     }
                     Text(badge.label)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(palette.fgSecondary)
                         .lineLimit(1)
                 }
@@ -781,7 +945,7 @@ private struct OrbitMacQueuedPromptRowView: View {
             // Truncated queued prompt text
             if !trimmedText.isEmpty {
                 Text(trimmedText)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 13))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
                     .truncationMode(.tail)

@@ -49,6 +49,10 @@ public struct OrbitMacSettingsAutomationsOverviewView: View {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
     }
 
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: resolvedHostId, store: store)
+    }
+
     private var hostDetail: FfiHostDetail? {
         guard let hid = resolvedHostId else { return nil }
         return store.fleet.detail(forHostId: hid)
@@ -384,28 +388,28 @@ public struct OrbitMacSettingsAutomationsOverviewView: View {
     }
 
     private func loadEventTriggers(hostId: String) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
         isLoadingTriggers = true
         errorMessage = nil
+        eventTriggers = []
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isLoadingTriggers = false
+            }
+        }
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try desktop.listEventTriggersJson(hostId: hostId)
+                try desktop.listEventTriggersJson(hostId: capturedHostId)
             }
-            guard resolvedHostId == hostId else {
-                isLoadingTriggers = false
-                return
-            }
+            guard !Task.isCancelled, isCurrentHost(capturedHostId) else { return }
             if let data = raw.data(using: .utf8) {
                 let snap = try JSONDecoder().decode(WireEventTriggersSnapshot.self, from: data)
                 eventTriggers = snap.triggers
             }
         } catch {
-            guard resolvedHostId == hostId else {
-                isLoadingTriggers = false
-                return
-            }
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
         }
-        isLoadingTriggers = false
     }
 }

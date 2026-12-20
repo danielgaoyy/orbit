@@ -268,7 +268,7 @@ struct SessionOverviewPanel: View {
                     scrollToOverviewSection(focus, using: scrollProxy, hasSubagents: !managed.isEmpty || !native.isEmpty || !standaloneInsights.isEmpty, hasTasks: !tasks.isEmpty)
                 }
             }
-            .onChange(of: store.overviewFocusSection) { focus in
+            .onChange(of: store.overviewFocusSection) { _, focus in
                 if let focus {
                     scrollToOverviewSection(focus, using: scrollProxy, hasSubagents: !managed.isEmpty || !native.isEmpty || !standaloneInsights.isEmpty, hasTasks: !tasks.isEmpty)
                 }
@@ -279,7 +279,7 @@ struct SessionOverviewPanel: View {
             syncOutlineCache(for: outlineKey)
             store.refreshActiveSessionUsage()
         }
-        .onChange(of: outlineKey) { nextKey in
+        .onChange(of: outlineKey) { _, nextKey in
             syncOutlineCache(for: nextKey)
         }
         .alert(OrbitL10n.tr("Rename Session"), isPresented: $isRenamePresented, presenting: renameTarget) { target in
@@ -312,8 +312,8 @@ struct SessionOverviewPanel: View {
             guard let item = pendingOutlineJump else { return }
             await jumpToOutlineItem(item)
         }
-        .onChange(of: store.hostSelectionEpoch) { _ in resetSessionActions() }
-        .onChange(of: store.selectedAgentId) { _ in resetSessionActions() }
+        .onChange(of: store.hostSelectionEpoch) { resetSessionActions() }
+        .onChange(of: store.selectedAgentId) { resetSessionActions() }
     }
 
     private func resetSessionActions() {
@@ -913,7 +913,7 @@ struct SessionOverviewPanel: View {
                         badge: nil
                     ) {
                         onNavigateAction?()
-                        store.presentSheetSafely(.transcriptExport)
+                        store.presentSheetSafely(.transcriptExport())
                     }
                 }
 

@@ -299,6 +299,8 @@ public struct OrbitMacFilesExplorerView: View {
     @State private var pendingDeleteRow: OrbitFileExplorerRow? = nil
     @State private var isMutatingEntry: Bool = false
     @State private var prefetcher = OrbitMacFilePrefetcher()
+    @State private var treeBuildTask: Task<Void, Never>? = nil
+    @State private var treeBuildGeneration: UInt64 = 0
 
     @FocusState private var filterFieldFocused: Bool
     @FocusState private var inlineFieldFocused: Bool
@@ -346,7 +348,7 @@ public struct OrbitMacFilesExplorerView: View {
         let sc = scope
         let prefix = "\(sc.hostId)::\(sc.effectiveCwd)::"
         var out: Set<String> = []
-        for key in store.ui.dirtyFileDraftsByKey.keys where key.hasPrefix(prefix) {
+        for key in store.ui.dirtyFileKeys where key.hasPrefix(prefix) {
             let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
                 String(key.dropFirst(prefix.count)),
                 cwd: sc.validCwd
@@ -516,6 +518,8 @@ public struct OrbitMacFilesExplorerView: View {
             applyPendingDirectoryRevealIfNeeded()
         }
         .onDisappear {
+            treeBuildTask?.cancel()
+            treeBuildTask = nil
             persistExpandedDirs()
             prefetcher.cancelPendingDwell()
         }
@@ -539,7 +543,7 @@ public struct OrbitMacFilesExplorerView: View {
         .onChange(of: gitRevision) { _, _ in
             rebuildTreeAndRows(autoExpandTopLevel: false)
         }
-        .onChange(of: store.ui.dirtyFileDraftsVersion) { _, _ in
+        .onChange(of: store.ui.dirtyFileKeys) { _, _ in
             recomputeVisibleRowsOnly()
         }
         .onChange(of: preferences.showHiddenWorkspaceFiles) { _, _ in
@@ -1022,21 +1026,8 @@ public struct OrbitMacFilesExplorerView: View {
         Task { @MainActor in
             var droppedURLs: [URL] = []
             for provider in providers {
-                let resolved: URL? = await withCheckedContinuation { continuation in
-                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                        if let data = item as? Data,
-                           let url = URL(dataRepresentation: data, relativeTo: nil) {
-                            continuation.resume(returning: url)
-                        } else if let url = item as? URL {
-                            continuation.resume(returning: url)
-                        } else if let nsurl = item as? NSURL {
-                            continuation.resume(returning: nsurl as URL)
-                        } else {
-                            continuation.resume(returning: nil)
-                        }
-                    }
-                }
-                if let resolved, resolved.isFileURL {
+                if let resolved = await OrbitClipboardAndDropExtractor.loadFileURL(from: provider),
+                   resolved.isFileURL {
                     droppedURLs.append(resolved)
                 }
             }
@@ -1117,19 +1108,58 @@ public struct OrbitMacFilesExplorerView: View {
         return scopedRawFiles.contains(where: { $0.hasPrefix(prefix) })
     }
 
-    // MARK: - Tree Construction & Scoped File Mutations
+    // MARK: - Tree Construction (Off-Main for Large Repos) & Scoped File Mutations
 
     private func rebuildTreeAndRows(autoExpandTopLevel: Bool) {
-        let filteredFiles = filteredWorkspaceFiles
-        let filteredEmptyDirs = OrbitMacFilesExplorerTreeLogic.filterHiddenPaths(
-            Array(createdEmptyDirs),
-            showHidden: preferences.showHiddenWorkspaceFiles
-        )
-        let nodes = OrbitFileTreeModel.buildFileTree(
-            paths: filteredFiles,
-            emptyDirs: filteredEmptyDirs,
-            gitStatusByPath: gitStatusByPath
-        )
+        treeBuildTask?.cancel()
+        treeBuildTask = nil
+        treeBuildGeneration &+= 1
+        let gen = treeBuildGeneration
+
+        let rawFilesSnapshot = scopedRawFiles
+        let emptyDirsSnapshot = Array(createdEmptyDirs)
+        let showHidden = preferences.showHiddenWorkspaceFiles
+        let gitStatusSnapshot = gitStatusByPath
+
+        if rawFilesSnapshot.count <= 400 {
+            let filteredFiles = OrbitMacFilesExplorerTreeLogic.filterHiddenPaths(
+                rawFilesSnapshot,
+                showHidden: showHidden
+            )
+            let filteredEmptyDirs = OrbitMacFilesExplorerTreeLogic.filterHiddenPaths(
+                emptyDirsSnapshot,
+                showHidden: showHidden
+            )
+            let nodes = OrbitFileTreeModel.buildFileTree(
+                paths: filteredFiles,
+                emptyDirs: filteredEmptyDirs,
+                gitStatusByPath: gitStatusSnapshot
+            )
+            applyBuiltTreeNodes(nodes, autoExpandTopLevel: autoExpandTopLevel)
+        } else {
+            treeBuildTask = Task { @MainActor in
+                let nodes = await Task.detached(priority: .userInitiated) {
+                    let filteredFiles = OrbitMacFilesExplorerTreeLogic.filterHiddenPaths(
+                        rawFilesSnapshot,
+                        showHidden: showHidden
+                    )
+                    let filteredEmptyDirs = OrbitMacFilesExplorerTreeLogic.filterHiddenPaths(
+                        emptyDirsSnapshot,
+                        showHidden: showHidden
+                    )
+                    return OrbitFileTreeModel.buildFileTree(
+                        paths: filteredFiles,
+                        emptyDirs: filteredEmptyDirs,
+                        gitStatusByPath: gitStatusSnapshot
+                    )
+                }.value
+                guard !Task.isCancelled, gen == treeBuildGeneration else { return }
+                applyBuiltTreeNodes(nodes, autoExpandTopLevel: autoExpandTopLevel)
+            }
+        }
+    }
+
+    private func applyBuiltTreeNodes(_ nodes: [OrbitFileTreeNode], autoExpandTopLevel: Bool) {
         cachedTreeNodes = nodes
         if autoExpandTopLevel && nodes.count <= 6 {
             for node in nodes where node.isDirectory {
@@ -1186,10 +1216,11 @@ public struct OrbitMacFilesExplorerView: View {
 
     private func openFileInEditor(_ path: String) {
         let title = OrbitPathLogic.basename(path)
-        store.openInspectorTab(
+        scope.openInspectorTab(
             .fileViewer,
             title: title.isEmpty ? path : title,
-            targetId: path
+            targetId: path,
+            store: store
         )
     }
 
@@ -1296,43 +1327,20 @@ public struct OrbitMacFilesExplorerView: View {
         inlineErrorText = nil
     }
 
-    private func matchesActiveStoreScope(_ scope: OrbitInspectorTabScopeContext) -> Bool {
-        let activeHost = store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId ?? ""
-        return scope.hostId == activeHost
-            && OrbitPathLogic.areCanonicalPathsEqual(scope.effectiveCwd, store.activeCwd)
-    }
-
     private func createEntryScoped(
         relativePath: String,
         isDirectory: Bool,
         scope: OrbitInspectorTabScopeContext
     ) async -> Bool {
-        if matchesActiveStoreScope(scope) {
-            let ok = await store.createWorkspaceFileOrFolder(relativePath: relativePath, isDirectory: isDirectory)
-            if ok { reloadScopedFiles(scope: scope) }
-            return ok
-        }
-        guard let core = store.session?.core, !scope.hostId.isEmpty, let validCwd = scope.validCwd else {
-            return false
-        }
-        do {
-            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.createWorkspaceEntry(
-                    req: FfiCreateWorkspaceEntryRequest(
-                        hostId: scope.hostId,
-                        cwd: validCwd,
-                        path: relativePath,
-                        isDir: isDirectory,
-                        initialContent: isDirectory ? nil : ""
-                    )
-                )
-            }
-            reloadScopedFiles(scope: scope)
-            return true
-        } catch {
-            store.showToast(error.localizedDescription, style: .error)
-            return false
-        }
+        guard !scope.hostId.isEmpty, let validCwd = scope.validCwd else { return false }
+        let ok = await store.createWorkspaceFileOrFolder(
+            relativePath: relativePath,
+            isDirectory: isDirectory,
+            hostId: scope.hostId,
+            cwd: validCwd
+        )
+        if ok { reloadScopedFiles(scope: scope) }
+        return ok
     }
 
     private func renameEntryScoped(
@@ -1340,61 +1348,29 @@ public struct OrbitMacFilesExplorerView: View {
         newPath: String,
         scope: OrbitInspectorTabScopeContext
     ) async -> Bool {
-        if matchesActiveStoreScope(scope) {
-            let ok = await store.renameWorkspaceEntry(oldPath: oldPath, newPath: newPath)
-            if ok { reloadScopedFiles(scope: scope) }
-            return ok
-        }
-        guard let core = store.session?.core, !scope.hostId.isEmpty, let validCwd = scope.validCwd else {
-            return false
-        }
-        do {
-            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.renameWorkspaceEntry(
-                    req: FfiRenameWorkspaceEntryRequest(
-                        hostId: scope.hostId,
-                        cwd: validCwd,
-                        oldPath: oldPath,
-                        newPath: newPath
-                    )
-                )
-            }
-            reloadScopedFiles(scope: scope)
-            return true
-        } catch {
-            store.showToast(error.localizedDescription, style: .error)
-            return false
-        }
+        guard !scope.hostId.isEmpty, let validCwd = scope.validCwd else { return false }
+        let ok = await store.renameWorkspaceEntry(
+            oldPath: oldPath,
+            newPath: newPath,
+            hostId: scope.hostId,
+            cwd: validCwd
+        )
+        if ok { reloadScopedFiles(scope: scope) }
+        return ok
     }
 
     private func deleteEntryScoped(
         relativePath: String,
         scope: OrbitInspectorTabScopeContext
     ) async -> Bool {
-        if matchesActiveStoreScope(scope) {
-            let ok = await store.deleteWorkspaceEntry(relativePath: relativePath)
-            if ok { reloadScopedFiles(scope: scope) }
-            return ok
-        }
-        guard let core = store.session?.core, !scope.hostId.isEmpty, let validCwd = scope.validCwd else {
-            return false
-        }
-        do {
-            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.deleteWorkspaceEntry(
-                    req: FfiDeleteWorkspaceEntryRequest(
-                        hostId: scope.hostId,
-                        cwd: validCwd,
-                        path: relativePath
-                    )
-                )
-            }
-            reloadScopedFiles(scope: scope)
-            return true
-        } catch {
-            store.showToast(error.localizedDescription, style: .error)
-            return false
-        }
+        guard !scope.hostId.isEmpty, let validCwd = scope.validCwd else { return false }
+        let ok = await store.deleteWorkspaceEntry(
+            relativePath: relativePath,
+            hostId: scope.hostId,
+            cwd: validCwd
+        )
+        if ok { reloadScopedFiles(scope: scope) }
+        return ok
     }
 
     private func commitInlineAction(scope: OrbitInspectorTabScopeContext) {
@@ -1484,6 +1460,12 @@ public struct OrbitMacFilesExplorerView: View {
         let ok = await deleteEntryScoped(relativePath: row.path, scope: scope)
         guard ok else { return }
 
+        let tabBelongsToDeletedWorkspace: (OrbitSidePanelTab) -> Bool = { openTab in
+            let tabScope = OrbitInspectorTabScopeContext.resolve(tab: openTab, store: store)
+            return tabScope.hostId == scope.hostId
+                && OrbitPathLogic.areCanonicalPathsEqual(tabScope.effectiveCwd, scope.effectiveCwd)
+        }
+
         if row.isDirectory {
             let deletedDirPrefix = "\(row.path)/"
             createdEmptyDirs = createdEmptyDirs.filter { $0 != row.path && !$0.hasPrefix(deletedDirPrefix) }
@@ -1495,7 +1477,7 @@ public struct OrbitMacFilesExplorerView: View {
             if let rowSel = selectedRowPath, rowSel == row.path || rowSel.hasPrefix(deletedDirPrefix) {
                 selectedRowPath = nil
             }
-            for openTab in store.sidePanel.tabs where openTab.kind == .fileViewer {
+            for openTab in store.sidePanel.tabs where openTab.kind == .fileViewer && tabBelongsToDeletedWorkspace(openTab) {
                 if let target = openTab.targetId {
                     let normTarget = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(target, cwd: scope.validCwd)
                     if normTarget == row.path || normTarget.hasPrefix(deletedDirPrefix) {
@@ -1507,7 +1489,7 @@ public struct OrbitMacFilesExplorerView: View {
             if selectedRowPath == row.path {
                 selectedRowPath = nil
             }
-            for openTab in store.sidePanel.tabs where openTab.kind == .fileViewer {
+            for openTab in store.sidePanel.tabs where openTab.kind == .fileViewer && tabBelongsToDeletedWorkspace(openTab) {
                 if let target = openTab.targetId,
                    OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
                        requestedPath: target,

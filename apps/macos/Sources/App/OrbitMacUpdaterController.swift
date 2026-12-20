@@ -753,14 +753,13 @@ extension OrbitMacUpdaterController: SPUUpdaterDelegate {
         let message = error?.localizedDescription
         Task { @MainActor [weak self] in
             guard let self else { return }
+            self.isInstallingUpdate = false
             self.isCheckingForUpdates = false
             if self.didFinishCycleAsUpToDate {
                 self.didFinishCycleAsUpToDate = false
-                self.isInstallingUpdate = false
                 return
             }
             if let message {
-                self.isInstallingUpdate = false
                 self.lastCheckError = message
                 self.status = .failed(message)
                 OrbitMacLogger.shared.log(
@@ -769,7 +768,6 @@ extension OrbitMacUpdaterController: SPUUpdaterDelegate {
                     message: "Sparkle update cycle ended with error: \(message)"
                 )
             } else if case .checking = self.status {
-                self.isInstallingUpdate = false
                 self.status = self.availableUpdateVersion != nil ? .readyToRelaunch : .upToDate
             }
         }

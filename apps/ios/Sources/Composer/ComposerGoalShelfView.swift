@@ -362,6 +362,30 @@ struct ComposerGoalShelfView: View {
         self._isEditing = isEditing
     }
 
+    private struct GoalStageSignal: Equatable {
+        let goalId: String?
+        let tailTurnKey: String?
+        let isTurnActive: Bool
+    }
+
+    private var deduplicatedStageSignalPublisher: AnyPublisher<GoalStageSignal, Never> {
+        let activeGoalId = shelfState.visibleGoal?.goalId ?? cachedInput.goal?.goalId
+        return store.stageState.$agentStage
+            .map { stage in
+                let tailKey = stage?.turns.last?.key
+                let isTurnActive = stage?.agent?.isForegroundRunning == true
+                    || stage?.turns.last?.hasActiveItem == true
+                return GoalStageSignal(
+                    goalId: activeGoalId,
+                    tailTurnKey: tailKey,
+                    isTurnActive: isTurnActive
+                )
+            }
+            .removeDuplicates()
+            .dropFirst()
+            .eraseToAnyPublisher()
+    }
+
     var body: some View {
         Group {
             if let goal = shelfState.visibleGoal {
@@ -477,10 +501,10 @@ struct ComposerGoalShelfView: View {
                 dismissedIds: nextDismissedIds
             )
         }
-        .onReceive(store.stageState.$agentStage.dropFirst()) { nextStage in
+        .onReceive(deduplicatedStageSignalPublisher) { _ in
             guard shelfState.visibleGoal != nil || cachedInput.goal != nil else { return }
             handleStageUpdate(
-                stage: nextStage,
+                stage: store.stageState.agentStage,
                 totalTurnCount: store.stageState.totalTurnCount
             )
         }

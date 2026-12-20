@@ -57,8 +57,11 @@ struct OrbitMacScheduleEditorSheet: View {
         _targetAgentId = State(initialValue: editingSchedule?.targetAgentId ?? "")
         let fallbackCwd = OrbitAutomationsProviderCatalog.defaultWorkspaceCwd(forHostId: defaultHostId, in: store)
         _targetCwd = State(initialValue: editingSchedule?.cwd ?? fallbackCwd)
-        _providerSlug = State(initialValue: editingSchedule?.provider.map(OrbitAutomationsProviderCatalog.slug) ?? OrbitAutomationsProviderCatalog.slug(for: store.draftProvider))
-        _model = State(initialValue: "")
+        let resolvedProvider = editingSchedule?.provider ?? store.draftProvider
+        _providerSlug = State(initialValue: OrbitAutomationsProviderCatalog.slug(for: resolvedProvider))
+        let initialModel = store.draftModelsByProvider[resolvedProvider]
+            ?? (resolvedProvider == store.draftProvider ? (store.draftModel ?? "") : "")
+        _model = State(initialValue: initialModel)
         _modeSlug = State(initialValue: prefillTemplate?.recommendedMode ?? OrbitAutomationsProviderCatalog.modeSlug(for: editingSchedule?.mode))
         _worktree = State(initialValue: editingSchedule?.worktree ?? false)
         _archiveOnFinish = State(initialValue: editingSchedule?.archiveOnFinish ?? true)
@@ -146,7 +149,7 @@ struct OrbitMacScheduleEditorSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
                             TextField(OrbitL10n.tr("Cron Expression"), text: $cronExpr)
-                                .font(.system(size: 12.5, design: .monospaced))
+                                .font(.system(size: 13, design: .monospaced))
                             Menu(OrbitL10n.tr("Presets")) {
                                 ForEach(OrbitAutomationsProviderCatalog.cronPresets) { preset in
                                     Button("\(preset.label)  (\(preset.cronExpr))") {
@@ -176,7 +179,7 @@ struct OrbitMacScheduleEditorSheet: View {
 
                 Section(OrbitL10n.tr("Prompt")) {
                     TextEditor(text: $prompt)
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 13))
                         .frame(minHeight: 88, maxHeight: 140)
                 }
 
@@ -220,6 +223,10 @@ struct OrbitMacScheduleEditorSheet: View {
                                 ForEach(OrbitAutomationsProviderCatalog.selectableSlugs, id: \.slug) { item in
                                     Text(item.label).tag(item.slug)
                                 }
+                            }
+                            .onChange(of: providerSlug) { _, nextSlug in
+                                let nextProvider = OrbitAutomationsProviderCatalog.ffiProvider(for: nextSlug)
+                                model = store.draftModelsByProvider[nextProvider] ?? ""
                             }
 
                             if !catalogModels.isEmpty {
@@ -315,12 +322,13 @@ struct OrbitMacScheduleEditorSheet: View {
             return
         }
 
+        let trimmedMaxRuns = maxRunsText.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsedMaxRuns: UInt32? = {
-            let trimmed = maxRunsText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            return UInt32(trimmed)
+            guard !trimmedMaxRuns.isEmpty else { return nil }
+            guard let val = UInt32(trimmedMaxRuns), val > 0 else { return nil }
+            return val
         }()
-        if !maxRunsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && parsedMaxRuns == nil {
+        if !trimmedMaxRuns.isEmpty && parsedMaxRuns == nil {
             errorMessage = OrbitL10n.tr("Max runs must be a positive integer.")
             return
         }
@@ -700,7 +708,7 @@ struct OrbitMacEventTriggerEditorSheet: View {
                         .font(.system(size: 12, design: .monospaced))
                         .frame(minHeight: 84, maxHeight: 130)
                     Text("Variables: {{event}}, {{repo}}, {{actor}}, {{title}}, {{url}}, {{body}}")
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.fgMuted)
                 }
 
@@ -1004,7 +1012,7 @@ struct OrbitMacCreateTimerSheet: View {
 
                 Section(OrbitL10n.tr("Wakeup Prompt")) {
                     TextEditor(text: $prompt)
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 13))
                         .frame(minHeight: 84, maxHeight: 130)
                 }
 
@@ -1263,17 +1271,87 @@ struct OrbitMacWorkflowLauncherSheet: View {
         store.fleet.hosts.first(where: { $0.hostId == hostId })?.isLocal ?? false
     }
 
+    private static func parseRfc4180CsvRecords(_ text: String) -> [[String]] {
+        var records: [[String]] = []
+        var currentRecord: [String] = []
+        var currentField = ""
+        var inQuotes = false
+        var fieldHadQuotes = false
+
+        let scalars = Array(text.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let ch = scalars[i]
+            if inQuotes {
+                if ch == "\"" {
+                    if i + 1 < scalars.count && scalars[i + 1] == "\"" {
+                        currentField.unicodeScalars.append("\"")
+                        i += 2
+                        continue
+                    } else {
+                        inQuotes = false
+                        i += 1
+                        continue
+                    }
+                } else {
+                    currentField.unicodeScalars.append(ch)
+                    i += 1
+                    continue
+                }
+            } else {
+                if ch == "\"" && currentField.trimmingCharacters(in: .whitespaces).isEmpty && !fieldHadQuotes {
+                    currentField = ""
+                    inQuotes = true
+                    fieldHadQuotes = true
+                    i += 1
+                    continue
+                } else if ch == "," {
+                    let clean = fieldHadQuotes ? currentField : currentField.trimmingCharacters(in: .whitespaces)
+                    currentRecord.append(clean)
+                    currentField = ""
+                    fieldHadQuotes = false
+                    i += 1
+                    continue
+                } else if ch == "\r" || ch == "\n" {
+                    if ch == "\r" && i + 1 < scalars.count && scalars[i + 1] == "\n" {
+                        i += 1
+                    }
+                    let clean = fieldHadQuotes ? currentField : currentField.trimmingCharacters(in: .whitespaces)
+                    currentRecord.append(clean)
+                    if currentRecord.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                        records.append(currentRecord)
+                    }
+                    currentRecord = []
+                    currentField = ""
+                    fieldHadQuotes = false
+                    i += 1
+                    continue
+                } else {
+                    currentField.unicodeScalars.append(ch)
+                    i += 1
+                    continue
+                }
+            }
+        }
+
+        let cleanLast = fieldHadQuotes ? currentField : currentField.trimmingCharacters(in: .whitespaces)
+        if !currentRecord.isEmpty || !cleanLast.isEmpty || fieldHadQuotes {
+            currentRecord.append(cleanLast)
+            if currentRecord.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                records.append(currentRecord)
+            }
+        }
+        return records
+    }
+
     private var parsedCsvSummary: (columns: [String], rowCount: Int) {
-        let lines = csvContent
-            .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard let header = lines.first else { return ([], 0) }
+        let records = Self.parseRfc4180CsvRecords(csvContent)
+        guard let header = records.first else { return ([], 0) }
         let columns = header
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\""))) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        return (columns, max(0, lines.count - 1))
+        guard !columns.isEmpty else { return ([], 0) }
+        return (columns, max(0, records.count - 1))
     }
 
     var body: some View {
@@ -1403,7 +1481,7 @@ struct OrbitMacWorkflowLauncherSheet: View {
     private func arenaFormSections(palette: OrbitPalette) -> some View {
         Section(OrbitL10n.tr("Shared Prompt & Verification")) {
             TextEditor(text: $arenaPrompt)
-                .font(.system(size: 12.5))
+                .font(.system(size: 13))
                 .frame(minHeight: 84, maxHeight: 130)
             TextField(OrbitL10n.tr("Verify Command (optional, e.g. cargo test)"), text: $arenaVerifyCommand)
                 .font(.system(size: 12, design: .monospaced))
@@ -1414,7 +1492,7 @@ struct OrbitMacWorkflowLauncherSheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         TextField(OrbitL10n.tr("Candidate Label"), text: $cand.label)
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                         if arenaCandidates.count > 2 {
                             Button {
                                 arenaCandidates.removeAll { $0.id == cand.id }
@@ -1435,7 +1513,7 @@ struct OrbitMacWorkflowLauncherSheet: View {
                         .labelsHidden()
 
                         TextField(OrbitL10n.tr("Model (optional)"), text: $cand.model)
-                            .font(.system(size: 11.5, design: .monospaced))
+                            .font(.system(size: 12, design: .monospaced))
 
                         Picker(OrbitL10n.tr("Effort"), selection: $cand.effort) {
                             ForEach(effortOptions, id: \.slug) { opt in
@@ -1480,7 +1558,7 @@ struct OrbitMacWorkflowLauncherSheet: View {
                         ? OrbitL10n.tr("Paste CSV with a header row (up to 200 rows)")
                         : OrbitL10n.fmt("%d columns · %d rows detected", summary.columns.count, summary.rowCount)
                 )
-                .font(.system(size: 11.5))
+                .font(.system(size: 12))
                 .foregroundStyle(summary.rowCount > 200 ? palette.danger : palette.fgMuted)
                 Spacer()
                 Button(OrbitL10n.tr("Load CSV File…")) {
@@ -1498,7 +1576,7 @@ struct OrbitMacWorkflowLauncherSheet: View {
             }
 
             TextEditor(text: $csvContent)
-                .font(.system(size: 11.5, design: .monospaced))
+                .font(.system(size: 12, design: .monospaced))
                 .frame(minHeight: 96, maxHeight: 150)
 
             if !summary.columns.isEmpty {
@@ -1596,7 +1674,7 @@ struct OrbitMacWorkflowLauncherSheet: View {
                                     }
                                 } label: {
                                     Text(depId)
-                                        .font(.system(size: 10.5, weight: isDep ? .semibold : .regular, design: .monospaced))
+                                        .font(.system(size: 11, weight: isDep ? .semibold : .regular, design: .monospaced))
                                         .foregroundStyle(isDep ? palette.onPrimary : palette.fgSecondary)
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 2.5)
@@ -1611,7 +1689,7 @@ struct OrbitMacWorkflowLauncherSheet: View {
                     }
 
                     TextEditor(text: $step.promptTemplate)
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(.system(size: 12, design: .monospaced))
                         .frame(minHeight: 62, maxHeight: 96)
 
                     HStack(spacing: 8) {
@@ -1625,7 +1703,7 @@ struct OrbitMacWorkflowLauncherSheet: View {
                         .frame(width: 145)
 
                         TextField(OrbitL10n.tr("Model"), text: $step.model)
-                            .font(.system(size: 11.5, design: .monospaced))
+                            .font(.system(size: 12, design: .monospaced))
 
                         Toggle(OrbitL10n.tr("Worktree"), isOn: $step.isolatedWorktree)
                             .toggleStyle(.checkbox)

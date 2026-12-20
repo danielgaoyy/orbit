@@ -66,6 +66,13 @@ struct OrbitMacSettingsCloudSyncView: View {
                 case .ready, .syncing, .error:
                     readyVaultSections
                 }
+
+                fleetNetworkAndHeadlessSection
+                serverUrlSection
+
+                if state != .signedOut {
+                    accountSignOutSection
+                }
             }
             .formStyle(.grouped)
         }
@@ -181,6 +188,7 @@ struct OrbitMacSettingsCloudSyncView: View {
                     }
                 }
                 .padding(.vertical, 4)
+                .orbitSettingsScrollAnchor("settings.signInGithub", highlightedId: highlightedSettingId)
             } else {
                 let isStartingAuth = store.ui.isStartingCloudAuthFlow
                 let missingRequiredUrl = status?.serverConfigured == false
@@ -245,8 +253,6 @@ struct OrbitMacSettingsCloudSyncView: View {
             }
         }
         .orbitSettingsScrollAnchor("settings.linkDeviceQr", highlightedId: highlightedSettingId)
-
-        serverUrlSection
     }
 
     // MARK: State 2 — Locked / Create E2EE Vault
@@ -264,9 +270,11 @@ struct OrbitMacSettingsCloudSyncView: View {
         }()
 
         Section(isExistingVault ? OrbitL10n.tr("Unlock Zero-Knowledge E2EE Vault") : OrbitL10n.tr("Create Zero-Knowledge E2EE Vault")) {
-            if let login = status?.accountLogin, !login.isEmpty {
-                LabeledContent(OrbitL10n.tr("Signed In As"), value: login)
-            }
+            LabeledContent(
+                OrbitL10n.tr("Signed In As"),
+                value: (status?.accountLogin?.isEmpty == false ? status?.accountLogin : status?.accountName) ?? "Orbit Cloud"
+            )
+            .orbitSettingsScrollAnchor("settings.signInGithub", highlightedId: highlightedSettingId)
 
             Text(
                 isExistingVault
@@ -295,7 +303,7 @@ struct OrbitMacSettingsCloudSyncView: View {
             if let recovery = generatedRecoveryKey {
                 HStack(spacing: 8) {
                     Text(recovery)
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .textSelection(.enabled)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
@@ -371,25 +379,24 @@ struct OrbitMacSettingsCloudSyncView: View {
                     .foregroundStyle(palette.fgMuted)
                 }
                 Spacer()
-                Button {
-                    Task { @MainActor in await syncNow() }
-                } label: {
-                    if isSyncingNow || state == .syncing {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Label(OrbitL10n.tr("Sync Now"), systemImage: "arrow.triangle.2.circlepath")
+                    Button {
+                        Task { @MainActor in await syncNow() }
+                    } label: {
+                        if isSyncingNow || state == .syncing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label(OrbitL10n.tr("Sync Now"), systemImage: "arrow.triangle.2.circlepath")
+                        }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isSyncingNow || state == .syncing)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(isSyncingNow || state == .syncing)
-            }
+                .orbitSettingsScrollAnchor("settings.signInGithub", highlightedId: highlightedSettingId)
 
-            LabeledContent(OrbitL10n.tr("Synced Hosts"), value: "\(status?.syncedHostCount ?? 0)")
-                .orbitSettingsScrollAnchor("settings.fleetNetworkTitle", highlightedId: highlightedSettingId)
-            LabeledContent(OrbitL10n.tr("Synced Projects"), value: "\(status?.syncedProjectCount ?? 0)")
-                .orbitSettingsScrollAnchor("settings.cloudHeadless", highlightedId: highlightedSettingId)
-            LabeledContent(OrbitL10n.tr("Vault Revision"), value: "rev \(status?.lastVaultRevision ?? 0)")
+                LabeledContent(OrbitL10n.tr("Synced Hosts"), value: "\(status?.syncedHostCount ?? 0)")
+                LabeledContent(OrbitL10n.tr("Synced Projects"), value: "\(status?.syncedProjectCount ?? 0)")
+                LabeledContent(OrbitL10n.tr("Vault Revision"), value: "rev \(status?.lastVaultRevision ?? 0)")
 
             if let summary = lastSyncSummary {
                 OrbitSettingsFeedbackBanner(
@@ -470,9 +477,51 @@ struct OrbitMacSettingsCloudSyncView: View {
             }
             .orbitSettingsScrollAnchor("settings.cloudSyncAdvancedTitle", highlightedId: highlightedSettingId)
         }
+    }
 
-        serverUrlSection
+    private var fleetNetworkAndHeadlessSection: some View {
+        Section(OrbitL10n.tr("Fleet Networking & Headless Servers")) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(OrbitL10n.tr("Automatic Fleet Network"))
+                    .fontWeight(.medium)
+                Text(OrbitL10n.tr("E2EE Relay, SSH tunnels, and multi-hop Peer-Bridge automatically sync across signed-in devices so closed-LAN machines stay reachable."))
+                    .font(.caption)
+                    .foregroundStyle(palette.fgMuted)
+            }
+            .padding(.vertical, 2)
+            .orbitSettingsScrollAnchor("settings.fleetNetworkTitle", highlightedId: highlightedSettingId)
 
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(OrbitL10n.tr("Register Headless Servers"))
+                        .fontWeight(.medium)
+                    Text(OrbitL10n.tr("Run `orbit login` on remote Linux servers to register and pair them into your encrypted Cloud Sync vault automatically."))
+                        .font(.caption)
+                        .foregroundStyle(palette.fgMuted)
+                }
+                Spacer()
+                Text("orbit login")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(palette.fgPrimary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(palette.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .textSelection(.enabled)
+                Button {
+                    OrbitSettingsPasteboard.copy("orbit login")
+                    store.showToast(OrbitL10n.tr("Copied `orbit login` command"), style: .success)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .controlSize(.small)
+                .help(OrbitL10n.tr("Copy command"))
+            }
+            .padding(.vertical, 2)
+            .orbitSettingsScrollAnchor("settings.cloudHeadless", highlightedId: highlightedSettingId)
+        }
+    }
+
+    private var accountSignOutSection: some View {
         Section(OrbitL10n.tr("Account")) {
             HStack {
                 Text(OrbitL10n.tr("Sign out of Orbit Cloud Sync on this Mac"))

@@ -62,8 +62,7 @@ struct OrbitSettingsUsageKpiTile: View {
         case .success: return palette.direct
         case .warning: return palette.warning
         case .danger: return palette.danger
-        case .info, .relay: return palette.accentSky
-        case .neutral: return palette.fgPrimary
+        case .info, .relay, .neutral: return palette.fgPrimary
         }
     }
 }
@@ -323,7 +322,7 @@ struct OrbitSettingsSpendAnalyticsSectionContent: View {
                 OrbitSettingsUsageKpiTile(
                     title: OrbitL10n.tr("Total Tokens"),
                     value: OrbitSettingsFormatters.formatTokens(totalTokens),
-                    tone: .info
+                    tone: .neutral
                 )
                 OrbitSettingsUsageKpiTile(
                     title: OrbitL10n.tr("Turns"),
@@ -337,33 +336,34 @@ struct OrbitSettingsSpendAnalyticsSectionContent: View {
                 Text(OrbitL10n.tr("Daily Spend"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(palette.fgSecondary)
-                if insights.daily.isEmpty {
+                let dailyPoints = parseDailyChartPoints(insights.daily)
+                if dailyPoints.isEmpty {
                     Text(OrbitL10n.tr("No daily usage recorded in this window."))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 12)
                 } else {
-                    Chart(insights.daily, id: \.date) { point in
+                    Chart(dailyPoints) { point in
                         AreaMark(
-                            x: .value(OrbitL10n.tr("Date"), shortDateLabel(point.date)),
+                            x: .value(OrbitL10n.tr("Date"), point.date, unit: .day),
                             y: .value(OrbitL10n.tr("Spend (USD)"), point.costUsd)
                         )
                         .interpolationMethod(.monotone)
                         .foregroundStyle(
                             LinearGradient(
-                                colors: [palette.accentSky.opacity(0.32), palette.accentSky.opacity(0.03)],
+                                colors: [palette.fgSecondary.opacity(0.22), palette.fgSecondary.opacity(0.02)],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
                         )
 
                         LineMark(
-                            x: .value(OrbitL10n.tr("Date"), shortDateLabel(point.date)),
+                            x: .value(OrbitL10n.tr("Date"), point.date, unit: .day),
                             y: .value(OrbitL10n.tr("Spend (USD)"), point.costUsd)
                         )
                         .interpolationMethod(.monotone)
-                        .lineStyle(StrokeStyle(lineWidth: 2))
-                        .foregroundStyle(palette.accentSky)
+                        .lineStyle(StrokeStyle(lineWidth: 1.5))
+                        .foregroundStyle(palette.fgPrimary)
                     }
                     .chartYAxis {
                         AxisMarks(position: .leading) { value in
@@ -373,18 +373,20 @@ struct OrbitSettingsSpendAnalyticsSectionContent: View {
                                 if let d = value.as(Double.self) {
                                     Text(OrbitSettingsFormatters.formatUsd(d))
                                         .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(palette.fgMuted)
                                 }
                             }
                         }
                     }
                     .chartXAxis {
-                        AxisMarks(values: .automatic(desiredCount: min(7, max(2, insights.daily.count)))) { value in
-                            AxisValueLabel {
-                                if let s = value.as(String.self) {
-                                    Text(s)
-                                        .font(.system(size: 10, design: .monospaced))
-                                }
-                            }
+                        AxisMarks(values: .automatic(desiredCount: min(7, max(2, dailyPoints.count)))) { _ in
+                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                                .foregroundStyle(palette.hairline)
+                            AxisTick(stroke: StrokeStyle(lineWidth: 0.5))
+                                .foregroundStyle(palette.hairline)
+                            AxisValueLabel(format: .dateTime.month(.twoDigits).day(.twoDigits))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
                         }
                     }
                     .frame(height: 168)
@@ -416,13 +418,14 @@ struct OrbitSettingsSpendAnalyticsSectionContent: View {
                         .foregroundStyle(.secondary)
                 } else {
                     let chartRows = Array(rows.prefix(6))
+                    let labelById = Dictionary(uniqueKeysWithValues: chartRows.map { ($0.id, $0.label) })
                     Chart(chartRows) { row in
                         BarMark(
                             x: .value(OrbitL10n.tr("Spend"), row.costUsd),
-                            y: .value(dimObj.title, row.label)
+                            y: .value(dimObj.title, row.id)
                         )
                         .cornerRadius(4)
-                        .foregroundStyle(palette.accentSky.opacity(0.85))
+                        .foregroundStyle(palette.fgSecondary.opacity(0.72))
                         .annotation(position: .trailing, alignment: .leading, spacing: 6) {
                             Text(OrbitSettingsFormatters.formatUsd(row.costUsd))
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -430,6 +433,18 @@ struct OrbitSettingsSpendAnalyticsSectionContent: View {
                         }
                     }
                     .chartXAxis(.hidden)
+                    .chartYAxis {
+                        AxisMarks { value in
+                            AxisValueLabel {
+                                if let rowId = value.as(String.self) {
+                                    Text(labelById[rowId] ?? rowId)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.fgSecondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
                     .frame(height: CGFloat(max(84, chartRows.count * 28)))
 
                     let visibleRows = showAllBreakdownRows ? rows : Array(rows.prefix(6))
@@ -479,11 +494,38 @@ struct OrbitSettingsSpendAnalyticsSectionContent: View {
         }
     }
 
-    private func shortDateLabel(_ raw: String) -> String {
-        if raw.count >= 10 {
-            return String(raw.suffix(5))
+    private struct DailySpendChartPoint: Identifiable {
+        let id: String
+        let date: Date
+        let costUsd: Double
+    }
+
+    private static let gregorianCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .autoupdatingCurrent
+        return cal
+    }()
+
+    private func parseDailyChartPoints(_ points: [FfiUsageDailyPoint]) -> [DailySpendChartPoint] {
+        points.compactMap { point in
+            let parts = point.date.split(separator: "-")
+            guard parts.count >= 3,
+                  let year = Int(parts[0]),
+                  let month = Int(parts[1]),
+                  let day = Int(parts[2].prefix(2)) else {
+                return nil
+            }
+            var comps = DateComponents()
+            comps.year = year
+            comps.month = month
+            comps.day = day
+            comps.hour = 12
+            guard let parsedDate = Self.gregorianCalendar.date(from: comps) else {
+                return nil
+            }
+            return DailySpendChartPoint(id: point.date, date: parsedDate, costUsd: point.costUsd)
         }
-        return raw
+        .sorted { $0.date < $1.date }
     }
 
     private func computeBreakdownRows(

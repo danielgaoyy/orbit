@@ -150,14 +150,14 @@ struct OrbitMacSettingsAppearanceView: View {
                         HStack {
                             Text(OrbitL10n.tr("Code Font Size"))
                             Spacer()
-                            Text(String(format: "%.1f pt", preferences.codeFontSize))
+                            Text("\(Int(preferences.codeFontSize.rounded())) pt")
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(palette.fgMuted)
                         }
                         Slider(
                             value: $preferences.codeFontSize,
                             in: OrbitPlatformDensity.minCodeFontSize...OrbitPlatformDensity.maxCodeFontSize,
-                            step: 0.5
+                            step: 1
                         )
                     }
                     .orbitSettingsScrollAnchor("settings.codeTextSize", highlightedId: highlightedSettingId)
@@ -303,7 +303,7 @@ struct OrbitMacSettingsAppearanceView: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.primary)
                         Text(subtitle)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }

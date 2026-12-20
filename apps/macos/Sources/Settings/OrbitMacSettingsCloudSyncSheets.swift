@@ -80,7 +80,7 @@ struct ManualPassphraseSetupSheet: View {
                 .help(isRevealed ? OrbitL10n.tr("Hide passphrase") : OrbitL10n.tr("Show passphrase"))
 
                 Button {
-                    OrbitSettingsPasteboard.copy(draft)
+                    OrbitSettingsPasteboard.copy(trimmedDraft)
                     store.showToast(OrbitL10n.tr("Copied Recovery Key"), style: .success)
                 } label: {
                     Image(systemName: "doc.on.doc")
@@ -106,7 +106,7 @@ struct ManualPassphraseSetupSheet: View {
 
             HStack {
                 Button(OrbitL10n.tr("Generate New Key")) {
-                    Task { @MainActor in await populateGeneratedPassphrase() }
+                    Task { @MainActor in await populateGeneratedPassphrase(force: true) }
                 }
                 .disabled(isSaving)
 
@@ -141,7 +141,7 @@ struct ManualPassphraseSetupSheet: View {
         .padding(20)
         .frame(width: 470)
         .task {
-            await populateGeneratedPassphrase()
+            await populateGeneratedPassphrase(force: false)
         }
         .onDisappear {
             draft = ""
@@ -149,12 +149,18 @@ struct ManualPassphraseSetupSheet: View {
         }
     }
 
-    private func populateGeneratedPassphrase() async {
+    private func populateGeneratedPassphrase(force: Bool = false) async {
+        if !force {
+            guard draft.isEmpty && confirmDraft.isEmpty else { return }
+        }
         guard let core = store.session?.core else { return }
         let key = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             core.cloudSyncGeneratePassphrase()
         }
         guard !Task.isCancelled else { return }
+        if !force {
+            guard draft.isEmpty && confirmDraft.isEmpty else { return }
+        }
         draft = key
         confirmDraft = key
     }

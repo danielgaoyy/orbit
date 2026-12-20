@@ -69,6 +69,62 @@ public enum OrbitSandboxedWebPolicy {
         }
         return false
     }
+
+    private static func hasExplicitNonPortScheme(_ value: String) -> Bool {
+        let authorityBoundary = value.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? value.endIndex
+        guard let colonIdx = value[..<authorityBoundary].firstIndex(of: ":"),
+              colonIdx > value.startIndex else {
+            return false
+        }
+        let schemePart = value[..<colonIdx]
+        guard let first = schemePart.first, first.isASCII, first.isLetter else {
+            return false
+        }
+        guard schemePart.allSatisfy({ ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "+" || ch == "-" || ch == ".")
+        }) else {
+            return false
+        }
+        let afterColon = value[value.index(after: colonIdx)..<authorityBoundary]
+        if !afterColon.isEmpty,
+           afterColon.allSatisfy({ $0.isASCII && $0.isNumber }),
+           let port = Int(afterColon),
+           (1...65535).contains(port) {
+            return false
+        }
+        return true
+    }
+
+    /// Normalizes shorthand browser inputs (`:3000`, `localhost:5173`, `::1`, `mybox.local:8080`, `docs.dev`)
+    /// into canonical `URL` instances for sandboxed preview & popout validation.
+    public static func normalizeSmartURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed == "::1" || trimmed.hasPrefix("::1/") || trimmed.hasPrefix("::1?") || trimmed.hasPrefix("::1#") {
+            let suffix = String(trimmed.dropFirst(3))
+            return URL(string: "http://[::1]\(suffix)")
+        }
+
+        if trimmed.hasPrefix(":") {
+            let afterColon = trimmed.dropFirst()
+            if let first = afterColon.first, first.isASCII && first.isNumber {
+                return URL(string: "http://localhost\(trimmed)")
+            }
+        }
+
+        if trimmed.contains("://") || hasExplicitNonPortScheme(trimmed) {
+            return URL(string: trimmed)
+        }
+
+        if let probe = URL(string: "http://\(trimmed)"),
+           let host = probe.host, !host.isEmpty,
+           isLoopbackOrLocalHTTPHost(host) {
+            return probe
+        }
+
+        return URL(string: "https://\(trimmed)")
+    }
 }
 
 public struct OrbitActivePreviewTunnelEntry: Identifiable, Equatable, Hashable, Sendable {

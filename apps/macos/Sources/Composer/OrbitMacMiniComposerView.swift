@@ -21,10 +21,12 @@ public struct OrbitMacMiniComposerView: View {
     @State private var activeScopeKey: String
     @State private var draftText: String = ""
     @State private var draftsByScopeKey: [String: String] = [:]
+    @State private var draftLruKeys: [String] = []
     @State private var hasMarkedText: Bool = false
     @State private var measuredHeight: CGFloat = 28
     @State private var isDropTargeted: Bool = false
     @State private var promptHistoryByScopeKey: [String: [String]] = [:]
+    @State private var historyLruKeys: [String] = []
     @State private var historyCursor: Int? = nil
     @State private var savedDraftBeforeHistory: String? = nil
     @State private var lastEscapeTapUptime: TimeInterval = 0
@@ -139,13 +141,14 @@ public struct OrbitMacMiniComposerView: View {
                         onStop?()
                     } label: {
                         Image(systemName: "stop.fill")
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.system(size: 10, weight: .bold))
                             .frame(width: 13, height: 13)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.circle)
                     .controlSize(.small)
                     .tint(.red)
+                    .orbitPointingHandCursor()
                     .help("\(OrbitL10n.tr("Stop")) (Esc Esc)")
                 } else {
                     Button(action: submitNow) {
@@ -157,6 +160,7 @@ public struct OrbitMacMiniComposerView: View {
                     .buttonBorderShape(.circle)
                     .controlSize(.small)
                     .disabled(!canSend)
+                    .orbitPointingHandCursor(canSend)
                     .help("\(OrbitL10n.tr("Send")) (\(sendShortcutHint))")
                 }
             }
@@ -183,18 +187,38 @@ public struct OrbitMacMiniComposerView: View {
         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isDropTargeted)
     }
 
+    private static let maxScopedEntries = 32
+
+    private static func touchLruKey(_ key: String, in lru: inout [String]) {
+        if let idx = lru.firstIndex(of: key) {
+            lru.remove(at: idx)
+        }
+        lru.append(key)
+    }
+
+    private static func removeLruKey(_ key: String, from lru: inout [String]) {
+        if let idx = lru.firstIndex(of: key) {
+            lru.remove(at: idx)
+        }
+    }
+
     private func applyScopeSwitch(to nextScopeKey: String) {
         guard activeScopeKey != nextScopeKey else { return }
         if draftText.isEmpty {
             draftsByScopeKey.removeValue(forKey: activeScopeKey)
+            Self.removeLruKey(activeScopeKey, from: &draftLruKeys)
         } else {
-            if draftsByScopeKey.count >= 32, draftsByScopeKey[activeScopeKey] == nil,
-               let firstKey = draftsByScopeKey.keys.first {
-                draftsByScopeKey.removeValue(forKey: firstKey)
-            }
+            Self.touchLruKey(activeScopeKey, in: &draftLruKeys)
             draftsByScopeKey[activeScopeKey] = draftText
+            while draftLruKeys.count > Self.maxScopedEntries {
+                let evicted = draftLruKeys.removeFirst()
+                draftsByScopeKey.removeValue(forKey: evicted)
+            }
         }
         activeScopeKey = nextScopeKey
+        if draftsByScopeKey[nextScopeKey] != nil {
+            Self.touchLruKey(nextScopeKey, in: &draftLruKeys)
+        }
         let restored = draftsByScopeKey[nextScopeKey] ?? ""
         historyCursor = nil
         savedDraftBeforeHistory = nil
@@ -218,16 +242,20 @@ public struct OrbitMacMiniComposerView: View {
         var scopedHistory = promptHistoryByScopeKey[activeScopeKey] ?? []
         if scopedHistory.last != trimmed {
             scopedHistory.append(trimmed)
-            if scopedHistory.count > 32 {
-                scopedHistory.removeFirst(scopedHistory.count - 32)
+            if scopedHistory.count > Self.maxScopedEntries {
+                scopedHistory.removeFirst(scopedHistory.count - Self.maxScopedEntries)
             }
-            if promptHistoryByScopeKey.count >= 32, promptHistoryByScopeKey[activeScopeKey] == nil,
-               let firstKey = promptHistoryByScopeKey.keys.first {
-                promptHistoryByScopeKey.removeValue(forKey: firstKey)
-            }
+            Self.touchLruKey(activeScopeKey, in: &historyLruKeys)
             promptHistoryByScopeKey[activeScopeKey] = scopedHistory
+            while historyLruKeys.count > Self.maxScopedEntries {
+                let evicted = historyLruKeys.removeFirst()
+                promptHistoryByScopeKey.removeValue(forKey: evicted)
+            }
+        } else if promptHistoryByScopeKey[activeScopeKey] != nil {
+            Self.touchLruKey(activeScopeKey, in: &historyLruKeys)
         }
         draftsByScopeKey.removeValue(forKey: activeScopeKey)
+        Self.removeLruKey(activeScopeKey, from: &draftLruKeys)
         historyCursor = nil
         savedDraftBeforeHistory = nil
         draftText = ""
@@ -236,7 +264,10 @@ public struct OrbitMacMiniComposerView: View {
     }
 
     private func handleEscapeKey() -> Bool {
-        guard isBusy, let onStop else { return false }
+        guard isBusy, let onStop else {
+            lastEscapeTapUptime = 0
+            return false
+        }
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastEscapeTapUptime < 0.42 {
             lastEscapeTapUptime = 0
@@ -244,7 +275,7 @@ public struct OrbitMacMiniComposerView: View {
             return true
         }
         lastEscapeTapUptime = now
-        return false
+        return true
     }
 
     private func handleHistoryNavigate(_ delta: Int) -> Bool {

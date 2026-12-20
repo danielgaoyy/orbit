@@ -264,11 +264,11 @@ struct OrbitMacSettingsRootView: View {
                 if let host = effectiveSettingsHost {
                     OrbitSettingsHostStatusDot(state: host.connectionState, size: 7)
                     Text(host.displayName)
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text("· \(OrbitSettingsHostBadge.transportLabel(for: host))")
-                        .font(.system(size: 11.5, weight: .regular))
+                        .font(.system(size: 11, weight: .regular))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else {
@@ -276,7 +276,7 @@ struct OrbitMacSettingsRootView: View {
                         .symbolRenderingMode(.monochrome)
                         .foregroundStyle(.secondary)
                     Text(OrbitL10n.tr("No Host"))
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -306,14 +306,14 @@ struct OrbitMacSettingsRootView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: hit.section.systemImage)
                                     .symbolRenderingMode(.monochrome)
-                                    .font(.system(size: 10.5, weight: .medium))
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(isActive ? palette.onPrimary : palette.fgSecondary)
                                 Text(hit.label)
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(isActive ? palette.onPrimary : palette.fgPrimary)
                                     .lineLimit(1)
                                 Text(hit.section.title)
-                                    .font(.system(size: 10.5, weight: .regular))
+                                    .font(.system(size: 11, weight: .regular))
                                     .foregroundStyle(isActive ? palette.onPrimary.opacity(0.75) : palette.fgMuted)
                                     .lineLimit(1)
                             }
@@ -357,163 +357,166 @@ struct OrbitMacSettingsRootView: View {
 
     @ViewBuilder
     private var detailDestinationView: some View {
-        switch selectedSection {
-        case .general:
-            OrbitMacSettingsGeneralView(
-                store: store,
-                preferences: preferences,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce,
-                onMenuBarVisibilityChanged: onMenuBarVisibilityChanged,
-                onReopenOnboarding: {
-                    onDismiss()
-                    store.ui.isOnboardingPresented = true
-                },
-                onJumpToSection: { section in
-                    requestedSubTab = nil
-                    selectedSection = section
-                }
-            )
+        Group {
+            switch selectedSection {
+            case .general:
+                OrbitMacSettingsGeneralView(
+                    store: store,
+                    preferences: preferences,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce,
+                    onMenuBarVisibilityChanged: onMenuBarVisibilityChanged,
+                    onReopenOnboarding: {
+                        onDismiss()
+                        store.ui.isOnboardingPresented = true
+                    },
+                    onJumpToSection: { section in
+                        requestedSubTab = nil
+                        selectedSection = section
+                    }
+                )
 
-        case .appearance:
-            OrbitMacSettingsAppearanceView(
-                store: store,
-                preferences: preferences,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce
-            )
+            case .appearance:
+                OrbitMacSettingsAppearanceView(
+                    store: store,
+                    preferences: preferences,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce
+                )
 
-        case .shortcuts:
-            OrbitMacSettingsShortcutsView(
-                store: store,
-                preferences: preferences,
-                hotkeyController: hotkeyController,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce,
-                onHotkeyPresetChanged: onHotkeyPresetChanged
-            )
+            case .shortcuts:
+                OrbitMacSettingsShortcutsView(
+                    store: store,
+                    preferences: preferences,
+                    hotkeyController: hotkeyController,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce,
+                    onHotkeyPresetChanged: onHotkeyPresetChanged
+                )
 
-        case .voice:
-            OrbitMacSettingsVoiceView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce
-            )
+            case .voice:
+                OrbitMacSettingsVoiceView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce
+                )
 
-        case .hosts:
-            OrbitMacSettingsHostsView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce,
-                onOpenArchived: {
-                    onDismiss()
-                    store.ui.isArchivedSheetPresented = true
-                },
-                onJumpToSection: { section in
-                    requestedSubTab = nil
-                    selectedSection = section
-                }
-            )
+            case .hosts:
+                OrbitMacSettingsHostsView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce,
+                    onOpenArchived: {
+                        onDismiss()
+                        store.ui.isArchivedSheetPresented = true
+                    },
+                    onJumpToSection: { section in
+                        requestedSubTab = nil
+                        selectedSection = section
+                    }
+                )
 
-        case .relay:
-            OrbitMacSettingsRelayView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce
-            )
+            case .relay:
+                OrbitMacSettingsRelayView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce
+                )
 
-        case .cloudSync:
-            OrbitMacSettingsCloudSyncView(
-                store: store,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce
-            )
+            case .cloudSync:
+                OrbitMacSettingsCloudSyncView(
+                    store: store,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce
+                )
 
-        case .quotas:
-            OrbitMacSettingsUsageAndAccountsView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce,
-                requestedSubTab: requestedSubTab
-            )
+            case .quotas:
+                OrbitMacSettingsUsageAndAccountsView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce,
+                    requestedSubTab: requestedSubTab
+                )
 
-        case .providers:
-            OrbitMacSettingsProvidersAndRuntimesView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce,
-                requestedSubTab: requestedSubTab
-            )
+            case .providers:
+                OrbitMacSettingsProvidersAndRuntimesView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce,
+                    requestedSubTab: requestedSubTab
+                )
 
-        case .routing:
-            OrbitMacSettingsTaskRoutingView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce
-            )
+            case .routing:
+                OrbitMacSettingsTaskRoutingView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce
+                )
 
-        case .sandbox:
-            OrbitMacSettingsSandboxAndGuardianView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce,
-                requestedSubTab: requestedSubTab
-            )
+            case .sandbox:
+                OrbitMacSettingsSandboxAndGuardianView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce,
+                    requestedSubTab: requestedSubTab
+                )
 
-        case .security:
-            OrbitMacSettingsSecurityAndAuditView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce
-            )
+            case .security:
+                OrbitMacSettingsSecurityAndAuditView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce
+                )
 
-        case .plugins:
-            OrbitMacSettingsPluginsMcpChannelsView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce,
-                requestedSubTab: requestedSubTab
-            )
+            case .plugins:
+                OrbitMacSettingsPluginsMcpChannelsView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce,
+                    requestedSubTab: requestedSubTab
+                )
 
-        case .skills:
-            OrbitMacSettingsContextSkillsHooksView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce,
-                requestedSubTab: requestedSubTab
-            )
+            case .skills:
+                OrbitMacSettingsContextSkillsHooksView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce,
+                    requestedSubTab: requestedSubTab
+                )
 
-        case .automations:
-            OrbitMacSettingsAutomationsOverviewView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce,
-                onOpenFullAutomations: {
-                    store.openAutomations()
-                    onDismiss()
-                }
-            )
+            case .automations:
+                OrbitMacSettingsAutomationsOverviewView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce,
+                    onOpenFullAutomations: {
+                        store.openAutomations()
+                        onDismiss()
+                    }
+                )
 
-        case .migration:
-            OrbitMacSettingsMigrationView(
-                store: store,
-                hostId: targetHostId,
-                highlightedSettingId: highlightedSettingId,
-                jumpNonce: searchJumpNonce
-            )
+            case .migration:
+                OrbitMacSettingsMigrationView(
+                    store: store,
+                    hostId: targetHostId,
+                    highlightedSettingId: highlightedSettingId,
+                    jumpNonce: searchJumpNonce
+                )
+            }
         }
+        .id("\(selectedSection.rawValue)::\(selectedSection.isHostScoped ? (targetHostId ?? "none") : "global")")
     }
 }
 
@@ -526,7 +529,7 @@ private struct OrbitMacSettingsSidebarRow: View {
         HStack(spacing: 8) {
             Image(systemName: section.systemImage)
                 .symbolRenderingMode(.monochrome)
-                .font(.system(size: max(12.5, sizing.iconFontSize - 0.5), weight: isSelected ? .medium : .regular))
+                .font(.system(size: max(13, sizing.iconFontSize.rounded()), weight: isSelected ? .medium : .regular))
                 .foregroundStyle(
                     isSelected
                         ? HierarchicalShapeStyle.primary

@@ -96,7 +96,7 @@ struct DirectoryBrowserSheet: View {
         let crumbs = computeBreadcrumbSegments(for: resolvedCurrentPath)
         let compactHostLabel = activeHost.map { OrbitFormatters.compactHostLabel(for: $0, in: hosts) }
         let pinnedProj = pinnedProject(for: resolvedCurrentPath)
-        let displayedError = manualPathError ?? store.lastError
+        let displayedError = manualPathError
 
         NavigationStack {
             VStack(spacing: 0) {
@@ -116,7 +116,6 @@ struct DirectoryBrowserSheet: View {
                         Button {
                             OrbitHaptics.trigger(.selection)
                             manualPathError = nil
-                            store.clearError()
                             if isEditingPath {
                                 submitManualPath()
                             } else {
@@ -226,7 +225,7 @@ struct DirectoryBrowserSheet: View {
                 browseDirectoryScoped(initialCwd == "~" ? nil : initialCwd)
             }
         }
-        .onChange(of: targetHostId) { _ in
+        .onChange(of: targetHostId) {
             browseTask?.cancel()
             browseTask = nil
             focusPathTask?.cancel()
@@ -506,7 +505,7 @@ struct DirectoryBrowserSheet: View {
                                     proxy.scrollTo(lastCrumbId, anchor: .trailing)
                                 }
                             }
-                            .onChange(of: currentPath) { newPath in
+                            .onChange(of: currentPath) { _, newPath in
                                 if let updatedLastId = computeBreadcrumbSegments(for: newPath).last?.id {
                                     OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
                                         proxy.scrollTo(updatedLastId, anchor: .trailing)

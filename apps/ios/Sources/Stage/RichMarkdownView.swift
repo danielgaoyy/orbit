@@ -237,7 +237,7 @@ struct OrbitHorizontalScrollFadeContainer<Content: View>: View {
                         .onAppear {
                             updateViewport(geo.size.width)
                         }
-                        .onChange(of: geo.size.width) { newWidth in
+                        .onChange(of: geo.size.width) { _, newWidth in
                             updateViewport(newWidth)
                         }
                 }
@@ -2175,9 +2175,9 @@ struct RichMarkdownView: View, Equatable {
                     let preformatted = cleaned.isEmpty ? nil : OrbitMathFormatter.format(cleaned)
                     out.append(.mathBlock(tex: rawCode, mathMl: "", unicodeFallback: preformatted))
                 } else {
-                    // Resolve diagram kind once inside cached segment construction (avoids per-render UniFFI calls).
+                    // Resolve diagram kind once inside cached segment construction (fast pure-Swift prefix memoization).
                     let resolvedKind = resolveRustDiagramKind(diagramKind)
-                        ?? (contentHash.isEmpty ? detectDiagramKind(language: language, source: rawCode) : nil)
+                        ?? (contentHash.isEmpty ? OrbitDiagramClassifier.detect(language: language, source: rawCode) : nil)
                     out.append(.codeBlock(
                         language: language,
                         rawCode: rawCode,
@@ -3489,7 +3489,7 @@ struct MarkdownTableView: View {
                 GeometryReader { proxy in
                     Color.clear
                         .onAppear { updateAvailableWidth(proxy.size.width) }
-                        .onChange(of: proxy.size.width) { newWidth in
+                        .onChange(of: proxy.size.width) { _, newWidth in
                             updateAvailableWidth(newWidth)
                         }
                 }

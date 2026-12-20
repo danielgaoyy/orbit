@@ -1,6 +1,7 @@
 import AppKit
 import OrbitAppleLogic
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Multi-Tab Right Side Panel Workbench (`docs/design/side-panel.md` Parity)
 
@@ -25,38 +26,14 @@ struct OrbitMacInspectorView: View {
     @State private var dropTargetTabId: String?
     @State private var dropInsertAfter: Bool = true
     @State private var tabWidthsById: [String: CGFloat] = [:]
+    @State private var pendingUnsavedCloseQueue: [PendingDirtyTabClose] = []
+    @State private var isSavingPendingDirtyTab: Bool = false
 
-    private struct ResolvedTabAvatarInfo {
-        let seed: String
-        let asset: OrbitSubagentAvatarAsset?
-        let status: OrbitSubagentAvatarStatus
-    }
-
-    private var hasWorkspaceScripts: Bool {
-        let scope = OrbitInspectorTabScopeContext.resolve(tab: store.sidePanel.activeTab, store: store)
-        if let wsId = scope.workspaceId, !wsId.isEmpty {
-            if !store.workspaceScripts(hostId: scope.hostId, workspaceId: wsId).isEmpty {
-                return true
-            }
-        }
-        return !store.activeWorkspaceScripts.isEmpty
-    }
-
-    private var catalogTabs: [(kind: OrbitSidePanelTabKind, title: String, icon: String)] {
-        var list: [(kind: OrbitSidePanelTabKind, title: String, icon: String)] = [
-            (.review, "Review", "arrow.left.arrow.right"),
-            (.files, "Files", "folder"),
-            (.terminal, "Terminal", "terminal"),
-            (.sideQuestion, "Side Question", "bubble.left.and.text.bubble.right"),
-            (.board, "Board", "rectangle.3.group"),
-            (.artifacts, "Artifacts", "sparkles.rectangle.stack"),
-            (.browser, "Browser", "globe"),
-            (.overview, "Overview", "list.bullet"),
-        ]
-        if hasWorkspaceScripts {
-            list.insert((.scripts, "Services", "play.square.stack"), at: 5)
-        }
-        return list
+    private struct PendingDirtyTabClose: Identifiable, Equatable {
+        var id: String { tab.id }
+        let tab: OrbitSidePanelTab
+        let unpinOnConfirm: Bool
+        let unsplitOnConfirm: Bool
     }
 
     var body: some View {
@@ -94,6 +71,10 @@ struct OrbitMacInspectorView: View {
 
                 OrbitMacHairline()
 
+                if let pendingClose = pendingUnsavedCloseQueue.first {
+                    dirtyCloseConfirmBanner(pendingClose, totalCount: pendingUnsavedCloseQueue.count, palette: palette)
+                }
+
                 GeometryReader { geometry in
                     if hasSplit, let secondaryTab {
                         let ratio = OrbitSidePanelScopeModel.clampSplitRatio(store.sidePanel.splitRatio)
@@ -113,21 +94,24 @@ struct OrbitMacInspectorView: View {
                             }
                             .frame(width: primaryWidth, height: geometry.size.height)
 
-                            OrbitMacSplitSashView(
-                                palette: palette,
-                                totalWidth: usableWidth,
-                                currentRatio: ratio,
-                                onDragRatio: { next in
-                                    store.sidePanel.setSplitRatio(next, persistImmediately: false)
-                                },
-                                onEndRatio: { next in
-                                    store.sidePanel.setSplitRatio(next, persistImmediately: true)
-                                },
-                                onResetRatio: {
-                                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
-                                        store.sidePanel.setSplitRatio(0.5, persistImmediately: true)
+                            OrbitInspectorSplitSash(
+                                axis: .horizontal,
+                                ratio: Binding(
+                                    get: { OrbitSidePanelScopeModel.clampSplitRatio(store.sidePanel.splitRatio) },
+                                    set: { next in
+                                        store.sidePanel.setSplitRatio(
+                                            OrbitSidePanelScopeModel.clampSplitRatio(next),
+                                            persistImmediately: true
+                                        )
                                     }
-                                }
+                                ),
+                                containerLength: usableWidth,
+                                palette: palette,
+                                minRatio: 0.2,
+                                maxRatio: 0.8,
+                                defaultRatio: 0.5,
+                                hitThickness: sashWidth,
+                                tooltip: OrbitL10n.tr("Drag to resize split · Double-click to reset")
                             )
                             .frame(width: sashWidth, height: geometry.size.height)
 
@@ -135,7 +119,7 @@ struct OrbitMacInspectorView: View {
                                 VStack(spacing: 0) {
                                     secondarySplitHeader(tab: secondaryTab, palette: palette)
                                     OrbitMacHairline()
-                                    tabContent(for: secondaryTab, slot: 1, palette: palette)
+                                    tabContent(for: secondaryTab, slot: 1, scopeKey: scopeKey, palette: palette)
                                 }
                                 .background(palette.drawer)
                             }
@@ -158,6 +142,9 @@ struct OrbitMacInspectorView: View {
         }
         .environment(\.orbitPalette, palette)
         .environment(\.orbitDensity, preferences.density)
+        .onChange(of: scopeKey) { _, _ in
+            pendingUnsavedCloseQueue.removeAll()
+        }
         .onChange(of: hasSplit) { _, splitNow in
             if !splitNow && store.workbench.focusedInspectorSlot != 0 {
                 store.workbench.focusedInspectorSlot = 0
@@ -167,12 +154,10 @@ struct OrbitMacInspectorView: View {
             if hasSplit,
                store.workbench.focusedInspectorSlot == 1,
                let splitTab = store.sidePanel.splitSecondaryTab {
-                store.sidePanel.setSplitSecondaryTab(id: nil)
-                confirmAndCloseWorkbenchTab(splitTab)
-                store.workbench.focusedInspectorSlot = 0
+                requestCloseWorkbenchTab(splitTab, unsplitOnConfirm: true)
             } else if let active = store.sidePanel.activeTab,
                       !(store.workbench.isLaunchpadActiveByScopeKey[scopeKey] ?? false) {
-                confirmAndCloseWorkbenchTab(active)
+                requestCloseWorkbenchTab(active)
             } else if openTabs.isEmpty {
                 onClose()
             }
@@ -188,7 +173,43 @@ struct OrbitMacInspectorView: View {
         }
     }
 
-    // MARK: - Top Tab Strip (`ScrollViewReader` Auto-Scroll + Memoized Subagent Avatars)
+    // MARK: - Non-Blocking Queued Dirty-File Close Guard (`P1-INSP-02`)
+
+    @ViewBuilder
+    private func dirtyCloseConfirmBanner(
+        _ pending: PendingDirtyTabClose,
+        totalCount: Int,
+        palette: OrbitPalette
+    ) -> some View {
+        let filename = OrbitPathLogic.basename(pending.tab.targetId ?? pending.tab.title)
+        let message: String = totalCount > 1
+            ? OrbitL10n.fmt("Save changes to \"%@\"? (%d unsaved tabs remaining)", filename, totalCount)
+            : OrbitL10n.fmt("Save changes to \"%@\"?", filename)
+
+        OrbitInspectorInlineConfirmBar(
+            message: message,
+            confirmTitle: isSavingPendingDirtyTab ? OrbitL10n.tr("Saving…") : OrbitL10n.tr("Save & Close"),
+            secondaryActionTitle: OrbitL10n.tr("Discard"),
+            cancelTitle: OrbitL10n.tr("Cancel"),
+            isDestructive: false,
+            isSecondaryDestructive: true,
+            palette: palette,
+            onSecondaryAction: {
+                guard !isSavingPendingDirtyTab else { return }
+                discardAndFinalizePendingClose(pending)
+            },
+            onConfirm: {
+                guard !isSavingPendingDirtyTab else { return }
+                saveAndFinalizePendingClose(pending)
+            },
+            onCancel: {
+                guard !isSavingPendingDirtyTab else { return }
+                pendingUnsavedCloseQueue.removeAll()
+            }
+        )
+    }
+
+    // MARK: - Top Tab Strip (Subscription-Isolated Leaf Pills + Accurate `DropDelegate`)
 
     @ViewBuilder
     private func tabBarHeader(
@@ -199,8 +220,6 @@ struct OrbitMacInspectorView: View {
         secondaryTab: OrbitSidePanelTab?,
         isLaunchpadVisible: Bool
     ) -> some View {
-        let avatarByTabId = buildSubagentAvatarLookup(for: openTabs)
-
         HStack(spacing: 4) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -226,7 +245,6 @@ struct OrbitMacInspectorView: View {
                                     isUnseen: store.sidePanel.unseenTabIDs.contains(tab.id),
                                     openTabCount: openTabs.count,
                                     scopeKey: scopeKey,
-                                    avatarInfo: avatarByTabId[tab.id],
                                     palette: palette
                                 )
                                 .id(tab.id)
@@ -277,7 +295,7 @@ struct OrbitMacInspectorView: View {
                             HStack {
                                 Label(
                                     tab.isPinned ? "\(tab.title) ★" : tab.title,
-                                    systemImage: iconName(for: tab)
+                                    systemImage: Self.iconName(for: tab)
                                 )
                                 if !isLaunchpadVisible && activeTab?.id == tab.id {
                                     Image(systemName: "checkmark")
@@ -295,7 +313,7 @@ struct OrbitMacInspectorView: View {
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .monospacedDigit()
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
+                            .font(.system(size: 9, weight: .semibold))
                     }
                     .foregroundStyle(palette.fgMuted)
                     .padding(.horizontal, 5)
@@ -336,46 +354,12 @@ struct OrbitMacInspectorView: View {
                 }
                 .orbitKbdTooltip(OrbitL10n.tr("New Tab Launchpad"), shortcut: "⌘T")
 
-                Menu {
-                    ForEach(catalogTabs, id: \.kind) { entry in
-                        Button {
-                            if entry.kind == .sideQuestion {
-                                store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
-                                store.openInspectorTab(
-                                    .sideQuestion,
-                                    title: "/btw",
-                                    threadKey: OrbitMacSidePanelLaunchpadView.allocateFreshBtwThreadKey()
-                                )
-                            } else {
-                                openTabAndHideLaunchpad(entry.kind, title: OrbitL10n.tr(entry.title), scopeKey: scopeKey)
-                            }
-                        } label: {
-                            Label(OrbitL10n.tr(entry.title), systemImage: entry.icon)
-                        }
-                    }
-                    Divider()
-                    Button {
-                        _ = store.reopenLastClosedSideTab()
-                    } label: {
-                        Label(OrbitL10n.tr("Reopen Closed Tab (⌘⇧T)"), systemImage: "arrow.uturn.backward")
-                    }
-                    if secondaryTab != nil {
-                        Button {
-                            store.sidePanel.setSplitSecondaryTab(id: nil)
-                        } label: {
-                            Label(OrbitL10n.tr("Close Split Pane"), systemImage: "rectangle")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(palette.fgFaint)
-                        .frame(width: 14, height: 22)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help(OrbitL10n.tr("Open Specific Workbench Tab"))
+                OrbitInspectorCatalogMenuView(
+                    store: store,
+                    scopeKey: scopeKey,
+                    hasSecondaryTab: secondaryTab != nil,
+                    palette: palette
+                )
             }
 
             OrbitMacGhostActionButton(horizontalPadding: 0, minSize: CGSize(width: 22, height: 22)) {
@@ -400,15 +384,9 @@ struct OrbitMacInspectorView: View {
         isUnseen: Bool,
         openTabCount: Int,
         scopeKey: String,
-        avatarInfo: ResolvedTabAvatarInfo?,
         palette: OrbitPalette
     ) -> some View {
-        let isDirty = isFileTabDirty(tab)
         let isDropTarget = dropTargetTabId == tab.id && draggedTabId != tab.id
-        let localFinderPath: String? = {
-            guard tab.kind == .fileViewer, let path = tab.targetId, !path.isEmpty else { return nil }
-            return OrbitInspectorTabScopeContext.localFilesystemPath(for: path, tab: tab, store: store)
-        }()
 
         OrbitInspectorCompactTabPill(
             isSelected: isSelected,
@@ -440,37 +418,25 @@ struct OrbitMacInspectorView: View {
                     HStack(spacing: 4) {
                         if tab.isPinned {
                             Image(systemName: "pin.fill")
-                                .font(.system(size: 8.5, weight: .semibold))
+                                .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(palette.fgMuted)
                         }
-                        if let avatarInfo {
-                            OrbitSubagentAvatarView(
-                                seed: avatarInfo.seed,
-                                size: 16,
-                                assetOverride: avatarInfo.asset,
-                                status: avatarInfo.status
-                            )
+                        if tab.kind == .subagent || tab.kind == .peerSplit {
+                            OrbitInspectorTabAvatarView(store: store, tab: tab)
                         } else {
-                            Image(systemName: iconName(for: tab))
+                            Image(systemName: Self.iconName(for: tab))
                                 .font(.system(size: 11, weight: .medium))
                         }
                         Text(tab.title)
                             .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
                             .lineLimit(1)
 
-                        if isDirty {
-                            Circle()
-                                .fill(palette.warning)
-                                .frame(width: 6, height: 6)
-                                .help(OrbitL10n.tr("Unsaved changes"))
-                        } else {
-                            OrbitInspectorTabLiveDot(
-                                store: store,
-                                tab: tab,
-                                isUnseen: isUnseen,
-                                palette: palette
-                            )
-                        }
+                        OrbitInspectorTabDirtyDotView(
+                            store: store,
+                            tab: tab,
+                            isUnseen: isUnseen,
+                            palette: palette
+                        )
 
                         if tab.kind == .artifacts {
                             OrbitInspectorArtifactCountPill(store: store, tab: tab, palette: palette)
@@ -490,10 +456,10 @@ struct OrbitMacInspectorView: View {
                 if !tab.isPinned {
                     let showClose = isSelected || isHovered
                     Button {
-                        confirmAndCloseWorkbenchTab(tab)
+                        requestCloseWorkbenchTab(tab)
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 8, weight: .bold))
+                            .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(isHovered ? palette.fgSecondary : palette.fgFaint)
                             .frame(width: 14, height: 14)
                             .contentShape(Circle())
@@ -524,13 +490,16 @@ struct OrbitMacInspectorView: View {
         .overlay(
             OrbitMiddleClickCatcher {
                 if !tab.isPinned {
-                    confirmAndCloseWorkbenchTab(tab)
+                    requestCloseWorkbenchTab(tab)
                 }
             }
         )
-        .draggable(tab.id) {
+        .onDrag {
+            draggedTabId = tab.id
+            return NSItemProvider(object: tab.id as NSString)
+        } preview: {
             HStack(spacing: 5) {
-                Image(systemName: iconName(for: tab))
+                Image(systemName: Self.iconName(for: tab))
                     .font(.system(size: 11))
                 Text(tab.title)
                     .font(.system(size: 11, weight: .medium))
@@ -538,30 +507,20 @@ struct OrbitMacInspectorView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(palette.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .onAppear { draggedTabId = tab.id }
         }
-        .dropDestination(for: String.self) { items, location in
-            let width = max(24, tabWidthsById[tab.id] ?? 80)
-            let insertAfter = location.x >= (width * 0.5)
-            defer {
-                draggedTabId = nil
-                dropTargetTabId = nil
-            }
-            guard let sourceId = items.first, sourceId != tab.id else { return false }
-            store.sidePanel.reorderTabs(sourceId: sourceId, targetId: tab.id, insertAfter: insertAfter)
-            return true
-        } isTargeted: { targeted in
-            if targeted {
-                dropTargetTabId = tab.id
-                if let firstId = store.sidePanel.tabs.first?.id, tab.id == firstId {
-                    dropInsertAfter = false
-                } else {
-                    dropInsertAfter = true
+        .onDrop(
+            of: [.plainText, .utf8PlainText, .text],
+            delegate: OrbitInspectorTabDropDelegate(
+                targetTabId: tab.id,
+                tabWidth: max(24, tabWidthsById[tab.id] ?? 80),
+                draggedTabId: $draggedTabId,
+                dropTargetTabId: $dropTargetTabId,
+                dropInsertAfter: $dropInsertAfter,
+                onReorder: { sourceId, targetId, insertAfter in
+                    store.sidePanel.reorderTabs(sourceId: sourceId, targetId: targetId, insertAfter: insertAfter)
                 }
-            } else if dropTargetTabId == tab.id {
-                dropTargetTabId = nil
-            }
-        }
+            )
+        )
         .contextMenu {
             Button(tab.isPinned ? OrbitL10n.tr("Unpin Tab") : OrbitL10n.tr("Pin Tab")) {
                 store.sidePanel.togglePinTab(id: tab.id)
@@ -575,10 +534,7 @@ struct OrbitMacInspectorView: View {
             }
             Divider()
             Button(OrbitL10n.tr("Close Tab")) {
-                if tab.isPinned {
-                    store.sidePanel.setTabPinned(false, id: tab.id)
-                }
-                confirmAndCloseWorkbenchTab(tab)
+                requestCloseWorkbenchTab(tab, unpinOnConfirm: tab.isPinned)
             }
             if openTabCount > 1 {
                 Button(OrbitL10n.tr("Close Other Tabs")) {
@@ -600,7 +556,7 @@ struct OrbitMacInspectorView: View {
                     NSPasteboard.general.setString(rel.isEmpty ? path : rel, forType: .string)
                     store.showToast(OrbitL10n.tr("Copied relative path"), style: .info)
                 }
-                if let localFinderPath {
+                if let localFinderPath = OrbitInspectorTabScopeContext.localFilesystemPath(for: path, tab: tab, store: store) {
                     Button(OrbitL10n.tr("Reveal in Finder")) {
                         _ = OrbitExternalEditorService.revealInFinder(localFinderPath)
                     }
@@ -627,7 +583,7 @@ struct OrbitMacInspectorView: View {
                 }
             )
         } else {
-            tabContent(for: activeTab, slot: 0, palette: palette)
+            tabContent(for: activeTab, slot: 0, scopeKey: scopeKey, palette: palette)
         }
     }
 
@@ -638,7 +594,7 @@ struct OrbitMacInspectorView: View {
             Circle()
                 .fill(isFocusedSlot ? palette.fgSecondary : palette.fgFaint.opacity(0.45))
                 .frame(width: 5, height: 5)
-            Image(systemName: iconName(for: tab))
+            Image(systemName: Self.iconName(for: tab))
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(palette.fgMuted)
             Text(tab.title)
@@ -679,10 +635,17 @@ struct OrbitMacInspectorView: View {
     // MARK: - Strict Per-Tab & Per-Slot Workbench Content Router (`P1-INSP-02`)
 
     @ViewBuilder
-    private func tabContent(for tab: OrbitSidePanelTab?, slot: Int, palette: OrbitPalette) -> some View {
+    private func tabContent(
+        for tab: OrbitSidePanelTab?,
+        slot: Int,
+        scopeKey: String,
+        palette: OrbitPalette
+    ) -> some View {
+        let tabIdentity = "\(scopeKey)::\(slot)::\(tab?.id ?? "overview")"
         switch tab?.kind ?? .overview {
         case .overview:
             overviewPane(tab: tab, palette: palette)
+                .id(tabIdentity)
         case .review:
             OrbitMacReviewWorkbenchView(
                 store: store,
@@ -691,6 +654,7 @@ struct OrbitMacInspectorView: View {
                 paneSlot: slot,
                 initialSelectedPath: tab?.targetId
             )
+            .id(tabIdentity)
         case .files:
             OrbitMacFilesExplorerView(
                 store: store,
@@ -698,6 +662,7 @@ struct OrbitMacInspectorView: View {
                 tab: tab,
                 paneSlot: slot
             )
+            .id(tabIdentity)
         case .fileViewer:
             if let path = tab?.targetId, !path.isEmpty {
                 OrbitMacCodeEditorView(
@@ -711,6 +676,7 @@ struct OrbitMacInspectorView: View {
                     tab: tab,
                     paneSlot: slot
                 )
+                .id(tabIdentity)
             } else {
                 OrbitMacFilesExplorerView(
                     store: store,
@@ -718,8 +684,10 @@ struct OrbitMacInspectorView: View {
                     tab: tab,
                     paneSlot: slot
                 )
+                .id(tabIdentity)
             }
         case .terminal:
+            // Backed by OrbitTerminalSurfaceRegistry so live PTY NSView never reloads on tab switch.
             OrbitMacTerminalWorkbenchView(
                 store: store,
                 preferences: preferences,
@@ -737,6 +705,7 @@ struct OrbitMacInspectorView: View {
                 tab: tab,
                 paneSlot: slot
             )
+            .id(tabIdentity)
         case .peerSplit:
             OrbitMacPeerSplitWorkbenchView(
                 store: store,
@@ -745,6 +714,7 @@ struct OrbitMacInspectorView: View {
                 tab: tab,
                 paneSlot: slot
             )
+            .id(tabIdentity)
         case .sideQuestion:
             OrbitMacSideQuestionWorkbenchView(
                 store: store,
@@ -753,6 +723,7 @@ struct OrbitMacInspectorView: View {
                 tab: tab,
                 paneSlot: slot
             )
+            .id(tabIdentity)
         case .board:
             OrbitMacWorkspaceBoardWorkbenchView(
                 store: store,
@@ -760,6 +731,7 @@ struct OrbitMacInspectorView: View {
                 tab: tab,
                 paneSlot: slot
             )
+            .id(tabIdentity)
         case .scripts:
             OrbitMacScriptsWorkbenchView(
                 store: store,
@@ -767,6 +739,7 @@ struct OrbitMacInspectorView: View {
                 tab: tab,
                 paneSlot: slot
             )
+            .id(tabIdentity)
         case .artifacts:
             OrbitMacArtifactsWorkbenchView(
                 store: store,
@@ -775,7 +748,9 @@ struct OrbitMacInspectorView: View {
                 tab: tab,
                 paneSlot: slot
             )
+            .id(tabIdentity)
         case .browser:
+            // Backed by OrbitMacBrowserSurfaceRegistry so WKWebView DOM never reloads on tab switch.
             OrbitMacBrowserWorkbenchView(
                 store: store,
                 preferences: preferences,
@@ -817,7 +792,8 @@ struct OrbitMacInspectorView: View {
         let activeGoal = OrbitMacStageOverviewLogic.activeGoal(for: agentId, in: hostDetail)
         let armedTimers = OrbitMacStageOverviewLogic.armedTimers(for: agentId, in: hostDetail)
         let artifacts = store.artifacts(hostId: hostId, workspaceId: scope.workspaceId)
-        let reviewBranch = store.gitReview(hostId: hostId, cwd: scope.validCwd, staged: false)?.branch ?? store.activeBranch
+        let reviewBranch = store.gitReview(hostId: hostId, cwd: scope.validCwd, staged: false)?.branch
+            ?? scopedAgent?.worktreeBranch
 
         VStack(spacing: 0) {
             OrbitInspectorPaneHeader(palette: palette) {
@@ -873,7 +849,7 @@ struct OrbitMacInspectorView: View {
                                     palette: palette,
                                     monospaced: true
                                 )
-                                if let branch = reviewBranch {
+                                if let branch = reviewBranch, !branch.isEmpty {
                                     metadataRow(OrbitL10n.tr("Branch"), value: branch, palette: palette, monospaced: true)
                                 }
                             }
@@ -895,12 +871,12 @@ struct OrbitMacInspectorView: View {
                     }
 
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                        quickCard(title: "Review", icon: "arrow.left.arrow.right", kind: .review, palette: palette)
-                        quickCard(title: "Files", icon: "folder", kind: .files, palette: palette)
-                        quickCard(title: "Terminal", icon: "terminal", kind: .terminal, palette: palette)
-                        quickCard(title: "Side Question", icon: "bubble.left.and.text.bubble.right", kind: .sideQuestion, palette: palette)
-                        quickCard(title: "Board", icon: "rectangle.3.group", kind: .board, palette: palette)
-                        quickCard(title: "Artifacts", icon: "sparkles.rectangle.stack", kind: .artifacts, palette: palette)
+                        quickCard(title: "Review", icon: "arrow.left.arrow.right", kind: .review, scope: scope, palette: palette)
+                        quickCard(title: "Files", icon: "folder", kind: .files, scope: scope, palette: palette)
+                        quickCard(title: "Terminal", icon: "terminal", kind: .terminal, scope: scope, palette: palette)
+                        quickCard(title: "Side Question", icon: "bubble.left.and.text.bubble.right", kind: .sideQuestion, scope: scope, palette: palette)
+                        quickCard(title: "Board", icon: "rectangle.3.group", kind: .board, scope: scope, palette: palette)
+                        quickCard(title: "Artifacts", icon: "sparkles.rectangle.stack", kind: .artifacts, scope: scope, palette: palette)
                     }
 
                     if !subagents.isEmpty {
@@ -909,21 +885,23 @@ struct OrbitMacInspectorView: View {
                             .foregroundStyle(palette.fgMuted)
                         VStack(spacing: 4) {
                             ForEach(subagents.prefix(8)) { item in
-                                Button {
+                                OrbitOverviewHoverButton(cornerRadius: 7, palette: palette) {
                                     if let childId = item.childAgentId {
-                                        store.openInspectorTab(
+                                        scope.openInspectorTab(
                                             .subagent,
                                             title: item.title,
                                             targetId: "\(item.hostId)::\(childId)",
-                                            parentAgentId: agentId
+                                            parentAgentId: agentId,
+                                            store: store
                                         )
                                     } else {
-                                        store.openInspectorTab(
+                                        scope.openInspectorTab(
                                             .subagent,
                                             title: item.title,
                                             targetId: item.id,
                                             providerSubagentId: item.providerSubagentId,
-                                            parentAgentId: agentId
+                                            parentAgentId: agentId,
+                                            store: store
                                         )
                                     }
                                 } label: {
@@ -946,9 +924,7 @@ struct OrbitMacInspectorView: View {
                                     }
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
-                                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -1000,8 +976,8 @@ struct OrbitMacInspectorView: View {
                             .foregroundStyle(palette.fgMuted)
                         VStack(spacing: 4) {
                             ForEach(artifacts.prefix(6), id: \.artifactId) { item in
-                                Button {
-                                    store.openInspectorTab(.artifacts, title: item.title, targetId: item.artifactId)
+                                OrbitOverviewHoverButton(cornerRadius: 7, palette: palette) {
+                                    scope.openInspectorTab(.artifacts, title: item.title, targetId: item.artifactId, store: store)
                                 } label: {
                                     HStack(spacing: 6) {
                                         Image(systemName: "sparkles.rectangle.stack")
@@ -1018,9 +994,7 @@ struct OrbitMacInspectorView: View {
                                     }
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
-                                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -1031,8 +1005,8 @@ struct OrbitMacInspectorView: View {
                             .foregroundStyle(palette.fgMuted)
                         VStack(spacing: 4) {
                             ForEach(diffs, id: \.path) { file in
-                                Button {
-                                    store.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: file.path)
+                                OrbitOverviewHoverButton(cornerRadius: 7, palette: palette) {
+                                    scope.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: file.path, store: store)
                                 } label: {
                                     HStack(spacing: 6) {
                                         Image(systemName: OrbitFileTreeModel.sfSymbolName(forFilename: OrbitPathLogic.basename(file.path)))
@@ -1054,9 +1028,7 @@ struct OrbitMacInspectorView: View {
                                     }
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
-                                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -1067,129 +1039,7 @@ struct OrbitMacInspectorView: View {
         }
     }
 
-    // MARK: - Memoized O(1)-Per-Pill Subagent & Peer Avatar Lookup
-
-    private func buildSubagentAvatarLookup(for tabs: [OrbitSidePanelTab]) -> [String: ResolvedTabAvatarInfo] {
-        let relevantTabs = tabs.filter { $0.kind == .subagent || $0.kind == .peerSplit }
-        guard !relevantTabs.isEmpty else { return [:] }
-
-        let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
-        var subagentGroupCache: [String: (items: [OrbitOverviewSubagentItem], avatars: [String: OrbitSubagentAvatarAsset])] = [:]
-        var peerGroupCache: [String: [String: OrbitSubagentAvatarAsset]] = [:]
-        var out: [String: ResolvedTabAvatarInfo] = [:]
-        out.reserveCapacity(relevantTabs.count)
-
-        for tab in relevantTabs {
-            let parsedTarget: (hostId: String?, agentId: String?) = {
-                guard let raw = tab.targetId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-                    return (nil, nil)
-                }
-                if let range = raw.range(of: "::") {
-                    return (String(raw[..<range.lowerBound]), String(raw[range.upperBound...]))
-                }
-                return (nil, raw)
-            }()
-
-            let resolvedHostId = parsedTarget.hostId
-                ?? tab.hostId
-                ?? store.activeInspectorScope?.hostId
-                ?? store.activeScope?.hostId
-                ?? store.fleet.selectedHostId
-                ?? store.fleet.hosts.first?.hostId
-                ?? ""
-            let targetAgentId = parsedTarget.agentId
-            let providerSubId = tab.providerSubagentId?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            if tab.kind == .subagent {
-                let parentId = tab.parentAgentId ?? store.activeScope?.agentId ?? ""
-                let parentHostId = tab.parentHostId ?? tab.hostId ?? store.activeScope?.hostId ?? resolvedHostId
-                if !parentId.isEmpty, !parentHostId.isEmpty {
-                    let groupKey = "\(parentHostId)::\(parentId)"
-                    let group: (items: [OrbitOverviewSubagentItem], avatars: [String: OrbitSubagentAvatarAsset])
-                    if let cached = subagentGroupCache[groupKey] {
-                        group = cached
-                    } else {
-                        let insights = store.stagePool.existingStore(
-                            for: OrbitSessionScopeKey(hostId: parentHostId, agentId: parentId)
-                        )?.insights?.subagents ?? []
-                        let collected = OrbitMacStageOverviewLogic.collectSubagents(
-                            hostId: parentHostId,
-                            parentAgentId: parentId,
-                            hostDetailsById: store.fleet.hostDetailsById,
-                            hostsById: hostsById,
-                            insightsSubagents: insights
-                        )
-                        let assigned = OrbitMacStageOverviewLogic.assignSubagentAvatars(collected)
-                        group = (collected, assigned)
-                        subagentGroupCache[groupKey] = group
-                    }
-
-                    if let match = group.items.first(where: { item in
-                        if let targetAgentId, !targetAgentId.isEmpty,
-                           item.childAgentId == targetAgentId || item.rawEntryId == targetAgentId {
-                            return true
-                        }
-                        if let providerSubId, !providerSubId.isEmpty,
-                           item.providerSubagentId == providerSubId || item.rawEntryId == providerSubId {
-                            return true
-                        }
-                        return false
-                    }) {
-                        out[tab.id] = ResolvedTabAvatarInfo(
-                            seed: match.avatarSeed,
-                            asset: group.avatars[match.id],
-                            status: match.avatarStatus
-                        )
-                        continue
-                    }
-                }
-            }
-
-            if let detail = store.fleet.hostDetailsById[resolvedHostId],
-               let targetAgentId, !targetAgentId.isEmpty,
-               let card = detail.agents.first(where: { $0.agentId == targetAgentId }) {
-                let status: OrbitSubagentAvatarStatus = {
-                    if card.isAwaitingPermission { return .awaitingPermission }
-                    if card.isForegroundRunning || card.isRunning { return .running }
-                    let lower = card.statusLabel.lowercased()
-                    if lower.contains("err") || lower.contains("fail") { return .failed }
-                    if lower.contains("cancel") || lower.contains("stop") { return .canceled }
-                    return tab.kind == .peerSplit ? .idle : .completed
-                }()
-                var assignedAsset: OrbitSubagentAvatarAsset? = nil
-                if tab.kind == .peerSplit, !card.workspaceId.isEmpty {
-                    let wsKey = "\(resolvedHostId)::\(card.workspaceId)"
-                    let peerMap: [String: OrbitSubagentAvatarAsset]
-                    if let cached = peerGroupCache[wsKey] {
-                        peerMap = cached
-                    } else {
-                        let peers = detail.agents.filter { $0.workspaceId == card.workspaceId && $0.archivedAtRfc3339 == nil }
-                        let computed = OrbitSubagentAvatarRoster.assign(seeds: peers.map(\.agentId))
-                        peerGroupCache[wsKey] = computed
-                        peerMap = computed
-                    }
-                    assignedAsset = peerMap[card.agentId]
-                }
-                out[tab.id] = ResolvedTabAvatarInfo(seed: card.agentId, asset: assignedAsset, status: status)
-                continue
-            }
-
-            let fallbackSeed = targetAgentId ?? providerSubId ?? tab.title
-            out[tab.id] = ResolvedTabAvatarInfo(
-                seed: fallbackSeed,
-                asset: nil,
-                status: tab.kind == .peerSplit ? .idle : .completed
-            )
-        }
-        return out
-    }
-
-    // MARK: - Helpers & Lifecycle
-
-    private func openTabAndHideLaunchpad(_ kind: OrbitSidePanelTabKind, title: String, scopeKey: String) {
-        store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
-        store.openInspectorTab(kind, title: title)
-    }
+    // MARK: - Helpers & Non-Blocking Queued Dirty-Close Lifecycle
 
     private func toggleSplitPane(
         openTabs: [OrbitSidePanelTab],
@@ -1207,7 +1057,10 @@ struct OrbitMacInspectorView: View {
         }
     }
 
-    private func dirtyDraftLookup(for tab: OrbitSidePanelTab) -> (key: String, content: String, scope: OrbitInspectorTabScopeContext)? {
+    static func dirtyFileCacheKeys(
+        for tab: OrbitSidePanelTab,
+        store: OrbitMacAppStore
+    ) -> (rawKey: String, normKey: String?, scope: OrbitInspectorTabScopeContext)? {
         guard tab.kind == .fileViewer,
               let path = tab.targetId, !path.isEmpty else {
             return nil
@@ -1216,33 +1069,54 @@ struct OrbitMacInspectorView: View {
         guard !scope.hostId.isEmpty else { return nil }
         let cwd = scope.effectiveCwd
         let rawKey = OrbitMacAppStore.filePreviewCacheKey(hostId: scope.hostId, cwd: cwd, path: path)
-        if let content = store.ui.dirtyFileDraftsByKey[rawKey] {
-            return (rawKey, content, scope)
-        }
         let relPath = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(path, cwd: cwd)
-        if !relPath.isEmpty && relPath != path {
-            let normKey = OrbitMacAppStore.filePreviewCacheKey(hostId: scope.hostId, cwd: cwd, path: relPath)
-            if let content = store.ui.dirtyFileDraftsByKey[normKey] {
-                return (normKey, content, scope)
-            }
+        let normKey: String? = (!relPath.isEmpty && relPath != path)
+            ? OrbitMacAppStore.filePreviewCacheKey(hostId: scope.hostId, cwd: cwd, path: relPath)
+            : nil
+        return (rawKey, normKey, scope)
+    }
+
+    private func isFileTabDirty(_ tab: OrbitSidePanelTab) -> Bool {
+        guard let keys = Self.dirtyFileCacheKeys(for: tab, store: store) else { return false }
+        if store.ui.hasDirtyFileDraft(forKey: keys.rawKey) {
+            return true
+        }
+        if let normKey = keys.normKey, store.ui.hasDirtyFileDraft(forKey: normKey) {
+            return true
+        }
+        return false
+    }
+
+    private func dirtyDraftLookup(
+        for tab: OrbitSidePanelTab
+    ) -> (key: String, content: String, scope: OrbitInspectorTabScopeContext)? {
+        guard let keys = Self.dirtyFileCacheKeys(for: tab, store: store) else { return nil }
+        if let content = store.ui.dirtyFileDraft(forKey: keys.rawKey) {
+            return (keys.rawKey, content, keys.scope)
+        }
+        if let normKey = keys.normKey, let content = store.ui.dirtyFileDraft(forKey: normKey) {
+            return (normKey, content, keys.scope)
         }
         return nil
     }
 
-    private func isFileTabDirty(_ tab: OrbitSidePanelTab) -> Bool {
-        dirtyDraftLookup(for: tab) != nil
-    }
-
-    private func quickCard(title: String, icon: String, kind: OrbitSidePanelTabKind, palette: OrbitPalette) -> some View {
-        Button {
+    private func quickCard(
+        title: String,
+        icon: String,
+        kind: OrbitSidePanelTabKind,
+        scope: OrbitInspectorTabScopeContext,
+        palette: OrbitPalette
+    ) -> some View {
+        OrbitOverviewHoverButton(cornerRadius: 8, palette: palette) {
             if kind == .sideQuestion {
-                store.openInspectorTab(
+                scope.openInspectorTab(
                     .sideQuestion,
                     title: "/btw",
-                    threadKey: OrbitMacSidePanelLaunchpadView.allocateFreshBtwThreadKey()
+                    threadKey: OrbitMacSidePanelLaunchpadView.allocateFreshBtwThreadKey(),
+                    store: store
                 )
             } else {
-                store.openInspectorTab(kind, title: OrbitL10n.tr(title))
+                scope.openInspectorTab(kind, title: OrbitL10n.tr(title), store: store)
             }
         } label: {
             HStack(spacing: 6) {
@@ -1256,128 +1130,150 @@ struct OrbitMacInspectorView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 0.5)
-            )
         }
-        .buttonStyle(.plain)
     }
 
-    private func confirmAndCloseWorkbenchTab(_ tab: OrbitSidePanelTab) {
-        guard let dirty = dirtyDraftLookup(for: tab),
-              let path = tab.targetId else {
-            closeWorkbenchTab(tab)
+    private func requestCloseWorkbenchTab(
+        _ tab: OrbitSidePanelTab,
+        unpinOnConfirm: Bool = false,
+        unsplitOnConfirm: Bool = false
+    ) {
+        if isFileTabDirty(tab) {
+            let item = PendingDirtyTabClose(
+                tab: tab,
+                unpinOnConfirm: unpinOnConfirm,
+                unsplitOnConfirm: unsplitOnConfirm
+            )
+            if let existingIdx = pendingUnsavedCloseQueue.firstIndex(where: { $0.id == tab.id }) {
+                pendingUnsavedCloseQueue[existingIdx] = item
+            } else {
+                pendingUnsavedCloseQueue.append(item)
+            }
+            focusTabForDirtyReview(tab)
             return
         }
+        finalizeConfirmedTabClose(tab, unpin: unpinOnConfirm, unsplit: unsplitOnConfirm)
+    }
 
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = OrbitL10n.fmt("Save changes to \"%@\"?", OrbitPathLogic.basename(path))
-        alert.informativeText = OrbitL10n.tr("Your unsaved edits will be lost if you close this tab without saving.")
-        alert.addButton(withTitle: OrbitL10n.tr("Save & Close"))
-        alert.addButton(withTitle: OrbitL10n.tr("Discard Changes"))
-        alert.addButton(withTitle: OrbitL10n.tr("Cancel"))
+    private func focusTabForDirtyReview(_ tab: OrbitSidePanelTab) {
+        if store.sidePanel.splitSecondaryTab?.id == tab.id {
+            store.workbench.focusedInspectorSlot = 1
+        } else {
+            let scopeKey = store.activeInspectorScope?.storageKey ?? "__draft__"
+            store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
+            store.sidePanel.selectTab(id: tab.id)
+            store.workbench.focusedInspectorSlot = 0
+        }
+    }
 
-        let handleChoice: (NSApplication.ModalResponse) -> Void = { response in
-            switch response {
-            case .alertFirstButtonReturn:
-                let etag = store.ui.filePreviewsByKey[dirty.key]?.etag
-                Task { @MainActor in
-                    let result = await OrbitInspectorTabScopeContext.saveWorkspaceFileScoped(
-                        store: store,
-                        hostId: dirty.scope.hostId,
-                        cwd: dirty.scope.effectiveCwd,
-                        path: path,
-                        content: dirty.content,
-                        expectedEtag: etag
-                    )
-                    switch result {
-                    case .success:
-                        closeWorkbenchTab(tab)
-                    case let .failure(error):
-                        store.sidePanel.selectTab(id: tab.id)
-                        store.showToast(error.localizedDescription, style: .error)
-                    }
-                }
-            case .alertSecondButtonReturn:
-                store.ui.removeDirtyFileDraft(forKey: dirty.key)
-                closeWorkbenchTab(tab)
-            default:
-                break
+    private func saveAndFinalizePendingClose(_ pending: PendingDirtyTabClose) {
+        guard let dirty = dirtyDraftLookup(for: pending.tab),
+              let path = pending.tab.targetId else {
+            pendingUnsavedCloseQueue.removeAll { $0.id == pending.id }
+            finalizeConfirmedTabClose(pending.tab, unpin: pending.unpinOnConfirm, unsplit: pending.unsplitOnConfirm)
+            advanceToNextPendingDirtyTab()
+            return
+        }
+        let etag = store.ui.filePreviewsByKey[dirty.key]?.etag
+        isSavingPendingDirtyTab = true
+        Task { @MainActor in
+            defer { isSavingPendingDirtyTab = false }
+            let result = await OrbitInspectorTabScopeContext.saveWorkspaceFileScoped(
+                store: store,
+                hostId: dirty.scope.hostId,
+                cwd: dirty.scope.effectiveCwd,
+                path: path,
+                content: dirty.content,
+                expectedEtag: etag
+            )
+            switch result {
+            case .success:
+                pendingUnsavedCloseQueue.removeAll { $0.id == pending.id }
+                finalizeConfirmedTabClose(pending.tab, unpin: pending.unpinOnConfirm, unsplit: pending.unsplitOnConfirm)
+                advanceToNextPendingDirtyTab()
+            case let .failure(error):
+                focusTabForDirtyReview(pending.tab)
+                store.showToast(error.localizedDescription, style: .error)
             }
         }
+    }
 
-        if let hostWindow = NSApp.keyWindow ?? NSApp.mainWindow {
-            alert.beginSheetModal(for: hostWindow) { response in
-                Task { @MainActor in
-                    handleChoice(response)
-                }
+    private func discardAndFinalizePendingClose(_ pending: PendingDirtyTabClose) {
+        if let keys = Self.dirtyFileCacheKeys(for: pending.tab, store: store) {
+            store.ui.removeDirtyFileDraft(forKey: keys.rawKey)
+            if let normKey = keys.normKey {
+                store.ui.removeDirtyFileDraft(forKey: normKey)
             }
-        } else {
-            handleChoice(.alertThirdButtonReturn)
+        }
+        pendingUnsavedCloseQueue.removeAll { $0.id == pending.id }
+        finalizeConfirmedTabClose(pending.tab, unpin: pending.unpinOnConfirm, unsplit: pending.unsplitOnConfirm)
+        advanceToNextPendingDirtyTab()
+    }
+
+    private func advanceToNextPendingDirtyTab() {
+        while let next = pendingUnsavedCloseQueue.first {
+            let stillOpen = store.sidePanel.tabs.contains(where: { $0.id == next.tab.id })
+            if !stillOpen {
+                pendingUnsavedCloseQueue.removeFirst()
+                continue
+            }
+            if !isFileTabDirty(next.tab) {
+                pendingUnsavedCloseQueue.removeFirst()
+                finalizeConfirmedTabClose(next.tab, unpin: next.unpinOnConfirm, unsplit: next.unsplitOnConfirm)
+                continue
+            }
+            focusTabForDirtyReview(next.tab)
+            break
+        }
+    }
+
+    private func finalizeConfirmedTabClose(_ tab: OrbitSidePanelTab, unpin: Bool, unsplit: Bool) {
+        if unsplit && store.sidePanel.splitSecondaryTab?.id == tab.id {
+            store.sidePanel.setSplitSecondaryTab(id: nil)
+            store.workbench.focusedInspectorSlot = 0
+        }
+        if unpin && tab.isPinned {
+            store.sidePanel.setTabPinned(false, id: tab.id)
+        }
+        closeWorkbenchTab(tab)
+    }
+
+    private func closeBatchOfTabsSafely(_ removable: [OrbitSidePanelTab]) {
+        let dirtyTabs = removable.filter { isFileTabDirty($0) }
+        for cleanTab in removable where !isFileTabDirty(cleanTab) {
+            closeWorkbenchTab(cleanTab)
+        }
+        guard !dirtyTabs.isEmpty else { return }
+        for dirtyTab in dirtyTabs {
+            let item = PendingDirtyTabClose(
+                tab: dirtyTab,
+                unpinOnConfirm: false,
+                unsplitOnConfirm: store.sidePanel.splitSecondaryTab?.id == dirtyTab.id
+            )
+            if !pendingUnsavedCloseQueue.contains(where: { $0.id == dirtyTab.id }) {
+                pendingUnsavedCloseQueue.append(item)
+            }
+        }
+        if let first = pendingUnsavedCloseQueue.first {
+            focusTabForDirtyReview(first.tab)
         }
     }
 
     private func closeOtherTabsSafely(keepingId tabId: String) {
-        let openTabs = store.sidePanel.tabs
-        let removable = openTabs.filter { $0.id != tabId && !$0.isPinned }
-        let dirtyTabs = removable.filter { isFileTabDirty($0) }
-        if dirtyTabs.isEmpty {
-            for tab in removable {
-                cleanupResourcesForClosingTab(tab)
-            }
-            store.sidePanel.closeOtherTabs(keepingId: tabId)
-        } else {
-            for tab in removable where !isFileTabDirty(tab) {
-                closeWorkbenchTab(tab)
-            }
-            if let firstDirty = dirtyTabs.first {
-                store.sidePanel.selectTab(id: firstDirty.id)
-                confirmAndCloseWorkbenchTab(firstDirty)
-            }
-        }
+        let removable = store.sidePanel.tabs.filter { $0.id != tabId && !$0.isPinned }
+        closeBatchOfTabsSafely(removable)
     }
 
     private func closeTabsToRightSafely(ofId tabId: String) {
         let openTabs = store.sidePanel.tabs
         guard let pivot = openTabs.firstIndex(where: { $0.id == tabId }), pivot + 1 < openTabs.count else { return }
         let removable = openTabs[(pivot + 1)...].filter { !$0.isPinned }
-        let dirtyTabs = removable.filter { isFileTabDirty($0) }
-        if dirtyTabs.isEmpty {
-            for tab in removable {
-                cleanupResourcesForClosingTab(tab)
-            }
-            store.sidePanel.closeTabsToRight(ofId: tabId)
-        } else {
-            for tab in removable where !isFileTabDirty(tab) {
-                closeWorkbenchTab(tab)
-            }
-            if let firstDirty = dirtyTabs.first {
-                store.sidePanel.selectTab(id: firstDirty.id)
-                confirmAndCloseWorkbenchTab(firstDirty)
-            }
-        }
+        closeBatchOfTabsSafely(removable)
     }
 
     private func closeAllUnpinnedTabsSafely() {
         let removable = store.sidePanel.tabs.filter { !$0.isPinned }
-        let dirtyTabs = removable.filter { isFileTabDirty($0) }
-        if dirtyTabs.isEmpty {
-            for tab in removable {
-                cleanupResourcesForClosingTab(tab)
-            }
-            store.sidePanel.closeAllUnpinnedTabs()
-        } else {
-            for tab in removable where !isFileTabDirty(tab) {
-                closeWorkbenchTab(tab)
-            }
-            if let firstDirty = dirtyTabs.first {
-                store.sidePanel.selectTab(id: firstDirty.id)
-                confirmAndCloseWorkbenchTab(firstDirty)
-            }
-        }
+        closeBatchOfTabsSafely(removable)
     }
 
     private func cleanupResourcesForClosingTab(_ tab: OrbitSidePanelTab) {
@@ -1439,7 +1335,7 @@ struct OrbitMacInspectorView: View {
         }
     }
 
-    private func iconName(for tab: OrbitSidePanelTab) -> String {
+    static func iconName(for tab: OrbitSidePanelTab) -> String {
         if tab.kind == .fileViewer, let path = tab.targetId, !path.isEmpty {
             return OrbitFileTreeModel.sfSymbolName(forFilename: OrbitPathLogic.basename(path))
         }
@@ -1473,63 +1369,303 @@ struct OrbitMacInspectorView: View {
     }
 }
 
-// MARK: - Split Sash, Middle-Click Catcher & Tab Pill Helpers
+// MARK: - Accurate Left/Right Half Tab Reorder `DropDelegate` (`P1-INSP-02`)
 
-private struct OrbitMacSplitSashView: View {
+private struct OrbitInspectorTabDropDelegate: DropDelegate {
+    let targetTabId: String
+    let tabWidth: CGFloat
+    @Binding var draggedTabId: String?
+    @Binding var dropTargetTabId: String?
+    @Binding var dropInsertAfter: Bool
+    let onReorder: (_ sourceId: String, _ targetId: String, _ insertAfter: Bool) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        if let draggedTabId, !draggedTabId.isEmpty {
+            return draggedTabId != targetTabId
+        }
+        return info.hasItemsConforming(to: [.plainText, .utf8PlainText, .text])
+    }
+
+    func dropEntered(info: DropInfo) {
+        updateIndicator(for: info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        updateIndicator(for: info)
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        if dropTargetTabId == targetTabId {
+            dropTargetTabId = nil
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let insertAfter = info.location.x >= (max(24, tabWidth) * 0.5)
+        let knownSource = draggedTabId
+        draggedTabId = nil
+        dropTargetTabId = nil
+
+        if let sourceId = knownSource, !sourceId.isEmpty, sourceId != targetTabId {
+            onReorder(sourceId, targetTabId, insertAfter)
+            return true
+        }
+
+        guard let provider = info.itemProviders(for: [.plainText, .utf8PlainText, .text]).first else {
+            return false
+        }
+        let destId = targetTabId
+        let callback = onReorder
+        provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let raw = object as? NSString else { return }
+            let sourceId = (raw as String).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sourceId.isEmpty, sourceId != destId else { return }
+            Task { @MainActor in
+                callback(sourceId, destId, insertAfter)
+            }
+        }
+        return true
+    }
+
+    private func updateIndicator(for info: DropInfo) {
+        if let draggedTabId, draggedTabId == targetTabId {
+            if dropTargetTabId == targetTabId {
+                dropTargetTabId = nil
+            }
+            return
+        }
+        let nextInsertAfter = info.location.x >= (max(24, tabWidth) * 0.5)
+        if dropTargetTabId != targetTabId {
+            dropTargetTabId = targetTabId
+        }
+        if dropInsertAfter != nextInsertAfter {
+            dropInsertAfter = nextInsertAfter
+        }
+    }
+}
+
+// MARK: - Subscription-Isolated Tab Strip Leaf Views (`P2-PERF-05`)
+
+private struct OrbitInspectorCatalogMenuView: View {
+    @Bindable var store: OrbitMacAppStore
+    let scopeKey: String
+    let hasSecondaryTab: Bool
     let palette: OrbitPalette
-    let totalWidth: CGFloat
-    let currentRatio: Double
-    let onDragRatio: (Double) -> Void
-    let onEndRatio: (Double) -> Void
-    let onResetRatio: () -> Void
 
-    @State private var isHovered: Bool = false
-    @State private var dragStartRatio: Double?
+    private var hasWorkspaceScripts: Bool {
+        let scope = OrbitInspectorTabScopeContext.resolve(tab: store.sidePanel.activeTab, store: store)
+        if let wsId = scope.workspaceId, !wsId.isEmpty {
+            if !store.workspaceScripts(hostId: scope.hostId, workspaceId: wsId).isEmpty {
+                return true
+            }
+        }
+        return !store.activeWorkspaceScripts.isEmpty
+    }
+
+    private var catalogTabs: [(kind: OrbitSidePanelTabKind, title: String, icon: String)] {
+        var list: [(kind: OrbitSidePanelTabKind, title: String, icon: String)] = [
+            (.review, "Review", "arrow.left.arrow.right"),
+            (.files, "Files", "folder"),
+            (.terminal, "Terminal", "terminal"),
+            (.sideQuestion, "Side Question", "bubble.left.and.text.bubble.right"),
+            (.board, "Board", "rectangle.3.group"),
+            (.artifacts, "Artifacts", "sparkles.rectangle.stack"),
+            (.browser, "Browser", "globe"),
+            (.overview, "Overview", "list.bullet"),
+        ]
+        if hasWorkspaceScripts {
+            list.insert((.scripts, "Services", "play.square.stack"), at: 5)
+        }
+        return list
+    }
 
     var body: some View {
-        ZStack {
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(width: 0.5)
-            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                .fill(isHovered ? palette.fgSecondary : palette.fgFaint.opacity(0.45))
-                .frame(width: isHovered ? 3 : 2, height: 28)
-        }
-        .frame(maxHeight: .infinity)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            if hovering && !isHovered {
-                isHovered = true
-                NSCursor.resizeLeftRight.push()
-            } else if !hovering && isHovered {
-                isHovered = false
-                NSCursor.pop()
-            }
-        }
-        .onDisappear {
-            if isHovered {
-                isHovered = false
-                NSCursor.pop()
-            }
-        }
-        .onTapGesture(count: 2) {
-            onResetRatio()
-        }
-        .gesture(
-            DragGesture(minimumDistance: 1)
-                .onChanged { value in
-                    let base = dragStartRatio ?? currentRatio
-                    if dragStartRatio == nil { dragStartRatio = base }
-                    let delta = Double(value.translation.width / max(1, totalWidth))
-                    onDragRatio(OrbitSidePanelScopeModel.clampSplitRatio(base + delta))
+        Menu {
+            let scope = OrbitInspectorTabScopeContext.resolve(tab: store.sidePanel.activeTab, store: store)
+            ForEach(catalogTabs, id: \.kind) { entry in
+                Button {
+                    store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
+                    if entry.kind == .sideQuestion {
+                        scope.openInspectorTab(
+                            .sideQuestion,
+                            title: "/btw",
+                            threadKey: OrbitMacSidePanelLaunchpadView.allocateFreshBtwThreadKey(),
+                            store: store
+                        )
+                    } else {
+                        scope.openInspectorTab(entry.kind, title: OrbitL10n.tr(entry.title), store: store)
+                    }
+                } label: {
+                    Label(OrbitL10n.tr(entry.title), systemImage: entry.icon)
                 }
-                .onEnded { value in
-                    let base = dragStartRatio ?? currentRatio
-                    dragStartRatio = nil
-                    let delta = Double(value.translation.width / max(1, totalWidth))
-                    onEndRatio(OrbitSidePanelScopeModel.clampSplitRatio(base + delta))
+            }
+            Divider()
+            Button {
+                _ = store.reopenLastClosedSideTab()
+            } label: {
+                Label(OrbitL10n.tr("Reopen Closed Tab (⌘⇧T)"), systemImage: "arrow.uturn.backward")
+            }
+            if hasSecondaryTab {
+                Button {
+                    store.sidePanel.setSplitSecondaryTab(id: nil)
+                } label: {
+                    Label(OrbitL10n.tr("Close Split Pane"), systemImage: "rectangle")
                 }
+            }
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(palette.fgFaint)
+                .frame(width: 14, height: 22)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(OrbitL10n.tr("Open Specific Workbench Tab"))
+    }
+}
+
+private struct OrbitInspectorTabAvatarView: View {
+    @Bindable var store: OrbitMacAppStore
+    let tab: OrbitSidePanelTab
+
+    private struct ResolvedTabAvatarInfo {
+        let seed: String
+        let asset: OrbitSubagentAvatarAsset?
+        let status: OrbitSubagentAvatarStatus
+    }
+
+    var body: some View {
+        let info = resolveAvatarInfo()
+        OrbitSubagentAvatarView(
+            seed: info.seed,
+            size: 16,
+            assetOverride: info.asset,
+            status: info.status
         )
+    }
+
+    private func resolveAvatarInfo() -> ResolvedTabAvatarInfo {
+        let parsedTarget: (hostId: String?, agentId: String?) = {
+            guard let raw = tab.targetId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return (nil, nil)
+            }
+            if let range = raw.range(of: "::") {
+                return (String(raw[..<range.lowerBound]), String(raw[range.upperBound...]))
+            }
+            return (nil, raw)
+        }()
+
+        let resolvedHostId = parsedTarget.hostId
+            ?? tab.hostId
+            ?? store.activeInspectorScope?.hostId
+            ?? store.activeScope?.hostId
+            ?? store.fleet.selectedHostId
+            ?? store.fleet.hosts.first?.hostId
+            ?? ""
+        let targetAgentId = parsedTarget.agentId
+        let providerSubId = tab.providerSubagentId?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if tab.kind == .subagent {
+            let parentId = tab.parentAgentId ?? store.activeScope?.agentId ?? ""
+            let parentHostId = tab.parentHostId ?? tab.hostId ?? store.activeScope?.hostId ?? resolvedHostId
+            if !parentId.isEmpty, !parentHostId.isEmpty {
+                let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
+                let insights = store.stagePool.existingStore(
+                    for: OrbitSessionScopeKey(hostId: parentHostId, agentId: parentId)
+                )?.insights?.subagents ?? []
+                let collected = OrbitMacStageOverviewLogic.collectSubagents(
+                    hostId: parentHostId,
+                    parentAgentId: parentId,
+                    hostDetailsById: store.fleet.hostDetailsById,
+                    hostsById: hostsById,
+                    insightsSubagents: insights
+                )
+                let assigned = OrbitMacStageOverviewLogic.assignSubagentAvatars(collected)
+                if let match = collected.first(where: { item in
+                    if let targetAgentId, !targetAgentId.isEmpty,
+                       item.childAgentId == targetAgentId || item.rawEntryId == targetAgentId {
+                        return true
+                    }
+                    if let providerSubId, !providerSubId.isEmpty,
+                       item.providerSubagentId == providerSubId || item.rawEntryId == providerSubId {
+                        return true
+                    }
+                    return false
+                }) {
+                    return ResolvedTabAvatarInfo(
+                        seed: match.avatarSeed,
+                        asset: assigned[match.id],
+                        status: match.avatarStatus
+                    )
+                }
+            }
+        }
+
+        if let detail = store.fleet.hostDetailsById[resolvedHostId],
+           let targetAgentId, !targetAgentId.isEmpty,
+           let card = detail.agents.first(where: { $0.agentId == targetAgentId }) {
+            let status: OrbitSubagentAvatarStatus = {
+                if card.isAwaitingPermission { return .awaitingPermission }
+                if card.isForegroundRunning || card.isRunning { return .running }
+                let lower = card.statusLabel.lowercased()
+                if lower.contains("err") || lower.contains("fail") { return .failed }
+                if lower.contains("cancel") || lower.contains("stop") { return .canceled }
+                return tab.kind == .peerSplit ? .idle : .completed
+            }()
+            var assignedAsset: OrbitSubagentAvatarAsset? = nil
+            if tab.kind == .peerSplit, !card.workspaceId.isEmpty {
+                let peers = detail.agents.filter { $0.workspaceId == card.workspaceId && $0.archivedAtRfc3339 == nil }
+                let computed = OrbitSubagentAvatarRoster.assign(seeds: peers.map(\.agentId))
+                assignedAsset = computed[card.agentId]
+            }
+            return ResolvedTabAvatarInfo(seed: card.agentId, asset: assignedAsset, status: status)
+        }
+
+        let fallbackSeed = targetAgentId ?? providerSubId ?? tab.title
+        return ResolvedTabAvatarInfo(
+            seed: fallbackSeed,
+            asset: nil,
+            status: tab.kind == .peerSplit ? .idle : .completed
+        )
+    }
+}
+
+private struct OrbitInspectorTabDirtyDotView: View {
+    @Bindable var store: OrbitMacAppStore
+    let tab: OrbitSidePanelTab
+    let isUnseen: Bool
+    let palette: OrbitPalette
+
+    private var isDirty: Bool {
+        guard tab.kind == .fileViewer,
+              let keys = OrbitMacInspectorView.dirtyFileCacheKeys(for: tab, store: store) else {
+            return false
+        }
+        if store.ui.hasDirtyFileDraft(forKey: keys.rawKey) {
+            return true
+        }
+        if let normKey = keys.normKey, store.ui.hasDirtyFileDraft(forKey: normKey) {
+            return true
+        }
+        return false
+    }
+
+    var body: some View {
+        if isDirty {
+            Circle()
+                .fill(palette.warning)
+                .frame(width: 6, height: 6)
+                .help(OrbitL10n.tr("Unsaved changes"))
+        } else {
+            OrbitInspectorTabLiveDot(
+                store: store,
+                tab: tab,
+                isUnseen: isUnseen,
+                palette: palette
+            )
+        }
     }
 }
 
@@ -1629,6 +1765,31 @@ private struct OrbitInspectorTabLiveDot: View {
                 .fill(palette.accentSky)
                 .frame(width: 6, height: 6)
         }
+    }
+}
+
+private struct OrbitOverviewHoverButton<Label: View>: View {
+    let cornerRadius: CGFloat
+    let palette: OrbitPalette
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            label()
+                .background(
+                    isHovered ? palette.subtleFill : palette.elevated,
+                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(isHovered ? palette.borderStrong : palette.hairline, lineWidth: 0.5)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 

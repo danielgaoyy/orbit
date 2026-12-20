@@ -217,13 +217,13 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                         Text(
                             hiddenLineCount == 1
                                 ? OrbitL10n.tr("Show 1 more line")
                                 : OrbitL10n.fmt("Show %d more lines", hiddenLineCount)
                         )
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                     }
                     .foregroundStyle(palette.fgSecondary)
                     .frame(maxWidth: .infinity)
@@ -259,10 +259,10 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: isEffectivelyExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(palette.fgFaint)
                         Text(displayLanguage)
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
                             .foregroundStyle(palette.fgMuted)
                         Text("· \(totalLineCount) \(OrbitL10n.tr("lines"))")
                             .font(.system(size: 11, design: .monospaced).monospacedDigit())
@@ -275,7 +275,7 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
                 .help(isEffectivelyExpanded ? OrbitL10n.tr("Collapse code block") : OrbitL10n.tr("Expand code block"))
             } else {
                 Text(displayLanguage)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
             }
@@ -307,7 +307,7 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
                     triggerTerminal(code: snippet.cleanedCommand, execute: false)
                 } label: { isHovered in
                     HStack(spacing: 3.5) {
-                        OrbitLucideIcon(terminalFeedback == "paste" ? .check : .terminal, size: 11.5)
+                        OrbitLucideIcon(terminalFeedback == "paste" ? .check : .terminal, size: 12)
                         if !snippet.safeToAutoExecute && !compact {
                             Text(terminalFeedback == "paste" ? OrbitL10n.tr("Pasted") : OrbitL10n.tr("Paste to Terminal"))
                                 .font(.system(size: 11, weight: .medium))
@@ -482,7 +482,7 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
             return rawLines.map { sub in
                 var plain = AttributedString(sub.isEmpty ? " " : String(sub))
                 plain.font = .system(size: codeFontSize, design: .monospaced)
-                plain.foregroundColor = Color(nsColor: .labelColor)
+                plain.foregroundColor = palette.fgPrimary
                 OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &plain)
                 return plain
             }
@@ -517,7 +517,7 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
             if sliceLines.isEmpty {
                 var plain = AttributedString(sliceRaw)
                 plain.font = .system(size: codeFontSize, design: .monospaced)
-                plain.foregroundColor = Color(nsColor: .labelColor)
+                plain.foregroundColor = palette.fgPrimary
                 OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &plain)
                 return plain
             }

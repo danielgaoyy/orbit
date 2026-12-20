@@ -38,7 +38,7 @@ final class OrbitCodeEditorCursorState {
 final class OrbitCodeEditorGutterRulerView: NSRulerView {
     weak var editorTextView: OrbitCodeEditorTextView?
     var palette: OrbitPalette = .raycastObsidian
-    var codeFont: NSFont = .monospacedSystemFont(ofSize: 12.5, weight: .regular)
+    var codeFont: NSFont = .monospacedSystemFont(ofSize: 13, weight: .regular)
     var activeLine: Int = 1
     var focusRange: ClosedRange<Int>? = nil
     var diagnosticsByLine: [Int: [OrbitEditorDiagnostic]] = [:]
@@ -358,7 +358,7 @@ final class OrbitCodeEditorTextView: NSTextView {
               let tc = textContainer else { return }
 
         let caretOrigin = caretDrawPoint(at: anchor, lm: lm, tc: tc)
-        let baseFont = font ?? .monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        let baseFont = font ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
         let italicDescriptor = baseFont.fontDescriptor.withSymbolicTraits(.italic)
         let ghostFont = NSFont(descriptor: italicDescriptor, size: baseFont.pointSize) ?? baseFont
         let ghostColor = NSColor(palette.fgMuted).withAlphaComponent(0.68)
@@ -1012,7 +1012,7 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                 object: scrollView.contentView,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.handleScrollBoundsDidChange()
                 }
             }
@@ -1021,7 +1021,7 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                 object: scrollView.contentView,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     guard let self, let tv = self.textView, let sv = self.scrollView else { return }
                     self.syncViewportSizing(for: tv, scrollView: sv, wordWrap: self.parent.wordWrap)
                     self.gutterView?.needsDisplay = true

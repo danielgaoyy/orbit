@@ -16,6 +16,51 @@ final class OrbitMacSidebarActionRouter {
     /// Lazily recorded when an active `.draggable` session starts so hover drop indicators can
     /// render at `.top` (`.before`) vs `.bottom` (`.after`) and suppress no-op self/adjacent indicators.
     var activeDragPayload: OrbitSidebarDragPayload?
+    private let dragLifecycleMonitor = OrbitEventMonitorHolder()
+
+    func clearActiveDragPayload() {
+        activeDragPayload = nil
+        dragLifecycleMonitor.invalidate()
+    }
+
+    private func armDragLifecycleMonitor() {
+        dragLifecycleMonitor.installLocal(matching: [.leftMouseUp, .mouseMoved, .keyDown]) { [weak self] event in
+            let shouldClear: Bool = {
+                switch event.type {
+                case .leftMouseUp:
+                    return true
+                case .keyDown:
+                    return event.keyCode == 53 // Escape cancels AppKit drag session
+                case .mouseMoved:
+                    return (NSEvent.pressedMouseButtons & 1) == 0
+                default:
+                    return false
+                }
+            }()
+            if shouldClear {
+                MainActor.assumeIsolated {
+                    self?.clearActiveDragPayload()
+                }
+            }
+            return event
+        }
+    }
+
+    private func presentConfirmationAlert(
+        _ alert: NSAlert,
+        onResponse: @escaping @MainActor (NSApplication.ModalResponse) -> Void
+    ) {
+        if let anchorWindow = OrbitProjectFolderPicker.resolveSheetAnchorWindow(),
+           anchorWindow.attachedSheet == nil {
+            alert.beginSheetModal(for: anchorWindow) { response in
+                Task { @MainActor in
+                    onResponse(response)
+                }
+            }
+        } else {
+            onResponse(alert.runModal())
+        }
+    }
 
     func bind(
         store: OrbitMacAppStore,
@@ -319,8 +364,12 @@ final class OrbitMacSidebarActionRouter {
         let deleteBtn = alert.addButton(withTitle: OrbitL10n.tr("Delete Permanently"))
         deleteBtn.hasDestructiveAction = true
         alert.addButton(withTitle: OrbitL10n.tr("Cancel"))
-        if alert.runModal() == .alertFirstButtonReturn {
-            store?.deleteConversationPermanently(hostId: model.hostId, agentId: model.agentId)
+        let hostId = model.hostId
+        let agentId = model.agentId
+        presentConfirmationAlert(alert) { [weak self] response in
+            if response == .alertFirstButtonReturn {
+                self?.store?.deleteConversationPermanently(hostId: hostId, agentId: agentId)
+            }
         }
     }
 
@@ -391,38 +440,12 @@ final class OrbitMacSidebarActionRouter {
 
     // MARK: External Editors (Full Local OrbitExternalEditorService + Safe Remote SSH Mapping)
 
-    private static func editorId(for ffiKind: FfiExternalEditorKind) -> String {
-        switch ffiKind {
-        case .cursor: return "cursor"
-        case .vsCode: return "vscode"
-        case .zed: return "zed"
-        case .terminal: return "terminal"
-        case .fileManager: return "finder"
-        }
-    }
-
     /// Maps an editor identifier to an SSH-capable `FfiExternalEditorKind` without ever falsely
     /// mapping non-Cursor editors (like Xcode, Antigravity, Sublime, Ghostty, iTerm2, Warp) to `.cursor`.
     func resolveRemoteSshEditorKind(preferredEditorId: String?) -> FfiExternalEditorKind {
-        let raw = (preferredEditorId ?? preferences?.preferredExternalEditor ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        switch raw {
-        case "cursor":
-            return .cursor
-        case "vscode", "code", "vs_code":
-            return .vsCode
-        case "zed":
-            return .zed
-        case "terminal", "ghostty", "iterm2", "warp":
-            return .terminal
-        default:
-            let installedIds = Set(OrbitExternalEditorService.detectInstalledEditors().map(\.id))
-            if installedIds.contains("vscode") { return .vsCode }
-            if installedIds.contains("cursor") { return .cursor }
-            if installedIds.contains("zed") { return .zed }
-            return .terminal
-        }
+        OrbitExternalEditorService.resolveRemoteSshEditorKind(
+            preferredEditorId: preferredEditorId ?? preferences?.preferredExternalEditor
+        )
     }
 
     func openInExternalEditor(
@@ -432,32 +455,17 @@ final class OrbitMacSidebarActionRouter {
         isLocalHost: Bool,
         sshAlias: String?
     ) {
-        if isLocalHost {
-            let resolvedId = editorId
-                ?? editor.map(Self.editorId(for:))
-                ?? preferences?.preferredExternalEditor
-            if !OrbitExternalEditorService.open(path: cwd, line: nil, preferredEditorId: resolvedId) {
-                store?.showToast(OrbitL10n.tr("No external editor found"), style: .warning)
-            }
-            return
-        }
-
         guard let store else { return }
-        guard let desktop = store.session?.desktop else {
-            store.showToast(OrbitL10n.tr("Orbit Core is not ready yet"), style: .warning)
-            return
-        }
-        let chosen = editor ?? resolveRemoteSshEditorKind(preferredEditorId: editorId)
-        Task { @MainActor [weak store] in
-            do {
-                try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try desktop.openInEditor(editor: chosen, cwd: cwd, sshTarget: sshAlias)
-                }
-            } catch {
-                store?.lastActionError = error.localizedDescription
-                store?.showToast(error.localizedDescription, style: .error)
-            }
-        }
+        OrbitExternalEditorService.openWorkspaceOrFile(
+            store: store,
+            preferences: preferences,
+            pathOrCwd: cwd,
+            line: nil,
+            explicitIsLocalHost: isLocalHost,
+            explicitSshAlias: sshAlias,
+            explicitEditorId: editorId,
+            explicitFfiKind: editor
+        )
     }
 
     func revealInFinder(path: String) {
@@ -494,13 +502,15 @@ final class OrbitMacSidebarActionRouter {
         archiveBtn.hasDestructiveAction = true
         alert.addButton(withTitle: OrbitL10n.tr("Cancel"))
 
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            store?.hideOrDeleteProject(project, archiveConversations: false)
-        case .alertSecondButtonReturn:
-            store?.hideOrDeleteProject(project, archiveConversations: true)
-        default:
-            break
+        presentConfirmationAlert(alert) { [weak self] response in
+            switch response {
+            case .alertFirstButtonReturn:
+                self?.store?.hideOrDeleteProject(project, archiveConversations: false)
+            case .alertSecondButtonReturn:
+                self?.store?.hideOrDeleteProject(project, archiveConversations: true)
+            default:
+                break
+            }
         }
     }
 
@@ -564,12 +574,17 @@ final class OrbitMacSidebarActionRouter {
         )
         alert.addButton(withTitle: OrbitL10n.tr("Merge"))
         alert.addButton(withTitle: OrbitL10n.tr("Cancel"))
-        if alert.runModal() == .alertFirstButtonReturn {
-            store?.mergeWorkspaces(
-                hostId: source.hostId,
-                sourceWorkspaceId: source.workspaceId,
-                targetWorkspaceId: target.workspaceId
-            )
+        let hostId = source.hostId
+        let sourceWorkspaceId = source.workspaceId
+        let targetWorkspaceId = target.workspaceId
+        presentConfirmationAlert(alert) { [weak self] response in
+            if response == .alertFirstButtonReturn {
+                self?.store?.mergeWorkspaces(
+                    hostId: hostId,
+                    sourceWorkspaceId: sourceWorkspaceId,
+                    targetWorkspaceId: targetWorkspaceId
+                )
+            }
         }
     }
 
@@ -606,12 +621,16 @@ final class OrbitMacSidebarActionRouter {
         let archiveBtn = alert.addButton(withTitle: OrbitL10n.tr("Archive Workspace"))
         archiveBtn.hasDestructiveAction = true
         alert.addButton(withTitle: OrbitL10n.tr("Cancel"))
-        if alert.runModal() == .alertFirstButtonReturn {
-            store?.archiveWorkspace(
-                hostId: model.hostId,
-                workspaceId: model.workspaceId,
-                keepAgentsUnclassified: false
-            )
+        let hostId = model.hostId
+        let workspaceId = model.workspaceId
+        presentConfirmationAlert(alert) { [weak self] response in
+            if response == .alertFirstButtonReturn {
+                self?.store?.archiveWorkspace(
+                    hostId: hostId,
+                    workspaceId: workspaceId,
+                    keepAgentsUnclassified: false
+                )
+            }
         }
     }
 
@@ -651,6 +670,7 @@ final class OrbitMacSidebarActionRouter {
             return ""
         }
         activeDragPayload = payload
+        armDragLifecycleMonitor()
         return payload.encodeWireString()
     }
 
@@ -661,6 +681,7 @@ final class OrbitMacSidebarActionRouter {
             sortOrderKey: model.sortOrderKey
         )
         activeDragPayload = payload
+        armDragLifecycleMonitor()
         return payload.encodeWireString()
     }
 
@@ -796,7 +817,7 @@ final class OrbitMacSidebarActionRouter {
 
     @discardableResult
     func handleDrop(wireStrings: [String], ontoConversation target: OrbitSidebarConversationRowModel) -> Bool {
-        activeDragPayload = nil
+        clearActiveDragPayload()
         guard let store,
               let first = wireStrings.first,
               let payload = OrbitSidebarDragPayload.decode(from: first) else {
@@ -865,7 +886,7 @@ final class OrbitMacSidebarActionRouter {
 
     @discardableResult
     func handleDrop(wireStrings: [String], ontoWorkspace target: OrbitSidebarWorkspaceHeaderModel) -> Bool {
-        activeDragPayload = nil
+        clearActiveDragPayload()
         guard let store,
               let first = wireStrings.first,
               let payload = OrbitSidebarDragPayload.decode(from: first) else {
@@ -894,7 +915,7 @@ final class OrbitMacSidebarActionRouter {
         projectId: String,
         workspaceId: String
     ) -> Bool {
-        activeDragPayload = nil
+        clearActiveDragPayload()
         guard let store,
               let first = wireStrings.first,
               let payload = OrbitSidebarDragPayload.decode(from: first),
@@ -916,7 +937,7 @@ final class OrbitMacSidebarActionRouter {
 
     @discardableResult
     func handleDrop(wireStrings: [String], ontoProject target: OrbitSidebarProjectHeaderModel) -> Bool {
-        activeDragPayload = nil
+        clearActiveDragPayload()
         guard let store,
               let first = wireStrings.first,
               let payload = OrbitSidebarDragPayload.decode(from: first) else {
@@ -967,6 +988,9 @@ final class OrbitMacSidebarActionRouter {
             rawIds = parsedWs.visibleMembers.map(\.item.agent.agentId)
         } else {
             rawIds = parsedProj.unclassified.map(\.item.agent.agentId)
+        }
+        guard store?.fleet.sort == .manual else {
+            return rawIds
         }
         return OrbitMacSidebarPresentation.applyManualOrder(
             rawIds,

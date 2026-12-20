@@ -21,7 +21,7 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
         var title: String {
             switch self {
             case .cliHarnesses: return OrbitL10n.tr("CLI Harnesses")
-            case .acpAndProfiles: return OrbitL10n.tr("ACP & Profiles")
+            case .acpAndProfiles: return OrbitL10n.tr("Agent Harnesses & Profiles")
             case .runtimeConfig: return OrbitL10n.tr("Runtime")
             case .personalRouter: return OrbitL10n.tr("Personal Router")
             }
@@ -91,6 +91,10 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
 
     private var resolvedHostId: String? {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
+    }
+
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: resolvedHostId, store: store)
     }
 
     private var hostDetail: FfiHostDetail? {
@@ -222,6 +226,11 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                 .onChange(of: cachedHarnessesJson) { _, nextJson in
                     decodeHarnessesJson(nextJson)
                 }
+                .onChange(of: hostDetail != nil) { _, hasDetail in
+                    if hasDetail && (!hasHydratedRuntimeConfig || fullProfilesById.isEmpty) {
+                        Task { @MainActor in await hydrateRuntimeAndProfiles(hostId: hid) }
+                    }
+                }
                 .task(id: "\(isSettingsVisible)::\(hid)") {
                     guard isSettingsVisible else { return }
                     await loadRouterData(hostId: hid)
@@ -229,7 +238,7 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
             } else {
                 OrbitSettingsEmptyHostPlaceholder(
                     title: OrbitL10n.tr("No Host Selected"),
-                    subtitle: OrbitL10n.tr("Connect a host to manage CLI harnesses, ACP runtimes, profiles, and Personal Router.")
+                    subtitle: OrbitL10n.tr("Connect a host to manage CLI harnesses, custom agents, profiles, and Personal Router.")
                 )
             }
         }
@@ -357,21 +366,8 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
 
         Section {
             let acpAgents = (hostDetail?.acpAgents ?? []).filter { showUninstalledAcp || $0.installed }
-            HStack {
-                Button {
-                    Task { @MainActor in await refreshAcpAgents(hostId: hostId) }
-                } label: {
-                    Label(OrbitL10n.tr("Refresh ACP Agents"), systemImage: "arrow.clockwise")
-                }
-                .controlSize(.small)
-                Spacer()
-                Toggle(OrbitL10n.tr("Show unavailable"), isOn: $showUninstalledAcp)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 12))
-            }
-
             if acpAgents.isEmpty {
-                Text(OrbitL10n.tr("No installed ACP agents found on this host."))
+                Text(OrbitL10n.tr("No installed custom agents found on this host."))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             } else {
@@ -430,7 +426,13 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                 }
             }
         } header: {
-            Text(OrbitL10n.tr("ACP Agents"))
+            HStack {
+                Text(OrbitL10n.tr("Custom Agents"))
+                Spacer()
+                Toggle(OrbitL10n.tr("Show unavailable"), isOn: $showUninstalledAcp)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 12))
+            }
         }
     }
 
@@ -451,31 +453,95 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
     }
 
     private func reloadAllFromHost(hostId: String) async {
-        await store.refreshSettingsAndAutomations(for: .providers, hostId: hostId)
-        decodeHarnessesJson(store.cliHarnessesJson(forHostId: hostId))
-        await loadRouterData(hostId: hostId)
+        let capturedHostId = hostId
+        await store.refreshSettingsAndAutomations(for: .providers, hostId: capturedHostId)
+        guard isCurrentHost(capturedHostId) else { return }
+        decodeHarnessesJson(store.cliHarnessesJson(forHostId: capturedHostId))
+        await loadRouterData(hostId: capturedHostId)
+    }
+
+    private func hydrateRuntimeAndProfiles(hostId: String) async {
+        let capturedHostId = hostId
+        guard let desktop = store.session?.desktop else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in
+                do {
+                    let decoded = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                        let raw = try desktop.getOrchestrationConfigJson(hostId: capturedHostId)
+                        guard let data = raw.data(using: .utf8) else {
+                            throw CocoaError(.coderInvalidValue)
+                        }
+                        return try JSONDecoder().decode(WireOrchestrationConfig.self, from: data)
+                    }
+                    guard self.isCurrentHost(capturedHostId) else { return }
+                    self.runtimeConfig = decoded
+                    self.hasHydratedRuntimeConfig = true
+                } catch {}
+            }
+            group.addTask { @MainActor in
+                do {
+                    let decodedProfiles = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                        let raw = try desktop.listProfilesJson(hostId: capturedHostId)
+                        guard let data = raw.data(using: .utf8) else {
+                            throw CocoaError(.coderInvalidValue)
+                        }
+                        return try JSONDecoder().decode([OrbitWireAgentProfile].self, from: data)
+                    }
+                    guard self.isCurrentHost(capturedHostId) else { return }
+                    let prefix = "\(capturedHostId)::"
+                    self.fullProfilesById = self.fullProfilesById.filter { !$0.key.hasPrefix(prefix) }
+                    for profile in decodedProfiles {
+                        self.fullProfilesById[self.fullProfileKey(hostId: capturedHostId, profileId: profile.profile_id)] = profile
+                    }
+                    let summaries = decodedProfiles.map { profile in
+                        OrbitMacAgentProfileSummary(
+                            profileId: profile.profile_id,
+                            name: profile.name,
+                            provider: profile.provider,
+                            acpAgentId: profile.acp_agent_id,
+                            model: profile.model,
+                            effort: profile.effort,
+                            fastMode: profile.fast_mode,
+                            mode: profile.mode,
+                            whenToUse: profile.when_to_use
+                        )
+                    }
+                    self.store.registerHostProfiles(summaries, forHostId: capturedHostId)
+                } catch {}
+            }
+        }
     }
 
     private func loadRouterData(hostId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isLoadingRouter = true
         errorMessage = nil
         hasHydratedRuntimeConfig = false
         runtimeConfig = WireOrchestrationConfig()
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isLoadingRouter = false
+            }
+        }
 
         await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in
+                await self.hydrateRuntimeAndProfiles(hostId: capturedHostId)
+            }
             group.addTask { @MainActor in
                 do {
                     let hosts = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
                         try core.discoverFleetRouterHosts()
                     }
-                    guard self.resolvedHostId == hostId else { return }
+                    guard self.isCurrentHost(capturedHostId) else { return }
                     self.fleetRouterHosts = hosts
                 } catch {}
                 let sel = await OrbitCoreExecutor.shared.run(lane: .utility) {
                     core.getPrimaryRouterSelection()
                 }
-                guard self.resolvedHostId == hostId else { return }
+                guard self.isCurrentHost(capturedHostId) else { return }
                 self.primarySelection = sel
                 if let sel, self.store.sidebarPrefs.primaryRouterHostId == nil {
                     self.store.sidebarPrefs.primaryRouterHostId = sel.hostId
@@ -484,14 +550,13 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
             group.addTask { @MainActor in
                 do {
                     let status = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                        try core.getRouterConfig(hostId: hostId)
+                        try core.getRouterConfig(hostId: capturedHostId)
                     }
-                    guard self.resolvedHostId == hostId else { return }
+                    guard self.isCurrentHost(capturedHostId) else { return }
                     self.applyRouterSnapshot(status)
                 } catch {}
             }
         }
-        isLoadingRouter = false
     }
 
     private func applyRouterSnapshot(_ snap: RouterStatusSnapshot) {
@@ -510,75 +575,87 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
     }
 
     private func updateHarnesses(hostId: String, harnessIds: [String]) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isUpdatingHarnesses = true
         updatingHarnessId = harnessIds.count == 1 ? harnessIds.first : nil
         defer {
-            isUpdatingHarnesses = false
-            updatingHarnessId = nil
+            if isCurrentHost(capturedHostId) {
+                isUpdatingHarnesses = false
+                updatingHarnessId = nil
+            }
         }
         do {
             let encodedIds = try JSONEncoder().encode(harnessIds)
             let idsJson = String(data: encodedIds, encoding: .utf8) ?? "[]"
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.updateCliHarnessesJson(
-                    hostId: hostId,
+                    hostId: capturedHostId,
                     harnessIdsJson: idsJson,
                     includeAcp: true,
                     refreshModels: true
                 )
             }
+            guard isCurrentHost(capturedHostId) else { return }
             if let data = raw.data(using: .utf8) {
                 updateReport = try JSONDecoder().decode(WireCliHarnessUpdateReport.self, from: data)
             }
-            await reloadAllFromHost(hostId: hostId)
+            await reloadAllFromHost(hostId: capturedHostId)
+            guard isCurrentHost(capturedHostId) else { return }
             store.showToast(OrbitL10n.tr("CLI harness update finished"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func refreshModelsNow(hostId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isRefreshingModels = true
-        defer { isRefreshingModels = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isRefreshingModels = false
+            }
+        }
         do {
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.refreshProviderModelsNowJson(hostId: hostId, forceRefresh: true)
+                try core.refreshProviderModelsNowJson(hostId: capturedHostId, forceRefresh: true)
             }
-            await store.fleet.refreshHostDetail(hostId: hostId, core: core)
+            await store.fleet.refreshHostDetail(hostId: capturedHostId, core: core)
+            guard isCurrentHost(capturedHostId) else { return }
             store.showToast(OrbitL10n.tr("Refreshed provider model catalogs"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
-    private func refreshAcpAgents(hostId: String) async {
-        guard let core = store.session?.core else { return }
-        await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            core.refreshAcpAgents(hostId: hostId)
-        }
-        await store.fleet.refreshHostDetail(hostId: hostId, core: core)
-        store.showToast(OrbitL10n.tr("Refreshed ACP agents"), style: .info)
-    }
-
     private func probeAcpAgent(hostId: String, agentId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         probingAcpId = agentId
-        defer { probingAcpId = nil }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                probingAcpId = nil
+            }
+        }
         do {
             let result = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.testAcpAgent(hostId: hostId, agentId: agentId, cwd: nil)
+                try core.testAcpAgent(hostId: capturedHostId, agentId: agentId, cwd: nil)
             }
+            guard isCurrentHost(capturedHostId) else { return }
             acpProbeResultById[agentId] = result
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func saveProfile(hostId: String, profile: OrbitWireAgentProfile) async throws {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
         var resolvedProfile = profile
         if resolvedProfile.profile_id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -588,10 +665,9 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
         let encoded = try JSONEncoder().encode(resolvedProfile)
         guard let json = String(data: encoded, encoding: .utf8) else { return }
         try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-            try desktop.upsertProfileJson(hostId: hostId, profileJson: json)
+            try desktop.upsertProfileJson(hostId: capturedHostId, profileJson: json)
         }
-        fullProfilesById[fullProfileKey(hostId: hostId, profileId: resolvedProfile.profile_id)] = resolvedProfile
-        var current = store.composerParity.profilesByHost[hostId] ?? []
+        var current = store.composerParity.profilesByHost[capturedHostId] ?? []
         let summary = OrbitMacAgentProfileSummary(
             profileId: resolvedProfile.profile_id,
             name: resolvedProfile.name,
@@ -608,29 +684,39 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
         } else {
             current.append(summary)
         }
-        store.registerHostProfiles(current, forHostId: hostId)
+        store.registerHostProfiles(current, forHostId: capturedHostId)
+        guard isCurrentHost(capturedHostId) else { return }
+        fullProfilesById[fullProfileKey(hostId: capturedHostId, profileId: resolvedProfile.profile_id)] = resolvedProfile
         store.showToast(OrbitL10n.tr("Saved agent profile"), style: .success)
     }
 
     private func deleteProfile(hostId: String, profile: OrbitMacAgentProfileSummary) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
-        defer { deleteTargetProfile = nil }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                deleteTargetProfile = nil
+            }
+        }
         do {
             try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.deleteProfile(hostId: hostId, profileId: profile.profileId)
+                try desktop.deleteProfile(hostId: capturedHostId, profileId: profile.profileId)
             }
-            fullProfilesById.removeValue(forKey: fullProfileKey(hostId: hostId, profileId: profile.profileId))
-            var current = store.composerParity.profilesByHost[hostId] ?? []
+            var current = store.composerParity.profilesByHost[capturedHostId] ?? []
             current.removeAll { $0.profileId == profile.profileId }
-            store.registerHostProfiles(current, forHostId: hostId)
+            store.registerHostProfiles(current, forHostId: capturedHostId)
+            guard isCurrentHost(capturedHostId) else { return }
+            fullProfilesById.removeValue(forKey: fullProfileKey(hostId: capturedHostId, profileId: profile.profileId))
             store.showToast(OrbitL10n.tr("Deleted agent profile"), style: .info)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func saveRuntimeConfig(hostId: String) async {
+        let capturedHostId = hostId
         guard hasHydratedRuntimeConfig else {
             let msg = OrbitL10n.tr("Cannot save host runtime settings before the host's current configuration is hydrated.")
             errorMessage = msg
@@ -639,22 +725,29 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
         }
         guard let desktop = store.session?.desktop else { return }
         isSavingRuntime = true
-        defer { isSavingRuntime = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSavingRuntime = false
+            }
+        }
         let snapshot = runtimeConfig
         do {
             let encoded = try JSONEncoder().encode(snapshot)
             guard let json = String(data: encoded, encoding: .utf8) else { return }
             try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.updateOrchestrationConfigJson(hostId: hostId, configJson: json)
+                try desktop.updateOrchestrationConfigJson(hostId: capturedHostId, configJson: json)
             }
+            guard isCurrentHost(capturedHostId) else { return }
             store.showToast(OrbitL10n.tr("Saved host runtime settings"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func setPrimaryRouterHost(_ cap: RouterHostCapabilities) async {
+        let capturedHostId = resolvedHostId
         guard let core = store.session?.core else { return }
         let selection = FfiPrimaryRouterSelection(
             hostId: cap.hostId,
@@ -665,19 +758,26 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
             let saved = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.setPrimaryRouterSelection(selection: selection)
             }
-            primarySelection = saved ?? selection
             store.sidebarPrefs.primaryRouterHostId = cap.hostId
+            guard isCurrentHost(capturedHostId) else { return }
+            primarySelection = saved ?? selection
             store.showToast(OrbitL10n.fmt("Primary Router set to %@", cap.hostName), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func saveRouterConfig(hostId: String, activate: Bool) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isSavingRouter = true
-        defer { isSavingRouter = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSavingRouter = false
+            }
+        }
         let cleanModel = routerDraftModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSoul = routerDraftSoulPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanWebhook = routerDraftWebhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -702,35 +802,39 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
         do {
             let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.updateRouterConfig(
-                    hostId: hostId,
+                    hostId: capturedHostId,
                     config: config,
                     externalWebhookSecret: cleanSecret.isEmpty ? nil : cleanSecret,
                     activate: activate
                 )
             }
-            applyRouterSnapshot(updated)
             if activate {
-                store.sidebarPrefs.primaryRouterHostId = hostId
+                store.sidebarPrefs.primaryRouterHostId = capturedHostId
             }
+            guard isCurrentHost(capturedHostId) else { return }
+            applyRouterSnapshot(updated)
             store.showToast(
                 activate ? OrbitL10n.tr("Personal Router activated") : OrbitL10n.tr("Saved Personal Router config"),
                 style: .success
             )
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func exportBridgeConfig(hostId: String) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.exportHermesBridgeConfigJson(hostId: hostId)
+                try desktop.exportHermesBridgeConfigJson(hostId: capturedHostId)
             }
-            guard let data = raw.data(using: .utf8) else { return }
+            guard isCurrentHost(capturedHostId), let data = raw.data(using: .utf8) else { return }
             bridgeBundle = try JSONDecoder().decode(OrbitWireHermesBridgeBundle.self, from: data)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

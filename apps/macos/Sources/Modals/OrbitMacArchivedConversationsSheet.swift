@@ -93,7 +93,8 @@ public struct OrbitMacArchivedConversationsSheet: View {
                             .font(.system(size: 12))
                             .foregroundStyle(palette.fgFaint)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .orbitPointingHandCursor()
                 }
             }
             .padding(.horizontal, 10)
@@ -216,7 +217,8 @@ public struct OrbitMacArchivedConversationsSheet: View {
                         .frame(width: 26, height: 26)
                         .background(palette.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
                 .help(OrbitL10n.tr("Delete Permanently"))
             }
             .padding(.horizontal, 12)

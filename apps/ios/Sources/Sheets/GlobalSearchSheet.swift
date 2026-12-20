@@ -75,7 +75,7 @@ struct GlobalSearchSheet: View {
             .onSubmit(of: .search) {
                 triggerSearch(queryText, immediate: true)
             }
-            .onChange(of: queryText) { next in
+            .onChange(of: queryText) { _, next in
                 if isHydratingInitialQuery {
                     isHydratingInitialQuery = false
                     return

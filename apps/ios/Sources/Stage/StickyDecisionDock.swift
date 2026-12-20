@@ -439,7 +439,7 @@ struct StickyDecisionDock: View {
             OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
             value: hasAnyDockContent
         )
-        .onChange(of: queueIds) { nextIds in
+        .onChange(of: queueIds) { _, nextIds in
             if focusedIndex >= nextIds.count {
                 focusedIndex = max(0, nextIds.count - 1)
             }
@@ -462,7 +462,7 @@ struct StickyDecisionDock: View {
                 clearTransitionGuard()
             }
         }
-        .onChange(of: scopeKey) { _ in
+        .onChange(of: scopeKey) {
             focusedIndex = 0
             cancelAllTimers()
         }
@@ -879,11 +879,11 @@ struct PermissionApprovalCard: View {
             radius: OrbitDockMetrics.cardShadowRadius,
             y: OrbitDockMetrics.cardShadowY
         )
-        .onChange(of: requestId) { _ in
+        .onChange(of: requestId) {
             showDetails = false
             cachedInspectPayload = nil
         }
-        .onChange(of: detail) { newDetail in
+        .onChange(of: detail) { _, newDetail in
             if showDetails {
                 cachedInspectPayload = (newDetail, Self.buildInspectPayload(for: newDetail))
             } else {
@@ -1161,7 +1161,7 @@ struct QuestionDecisionCard: View {
             radius: OrbitDockMetrics.cardShadowRadius,
             y: OrbitDockMetrics.cardShadowY
         )
-        .onChange(of: requestId) { _ in
+        .onChange(of: requestId) {
             focusedQuestionId = nil
             selectedByQuestion = [:]
             customInputByQuestion = [:]

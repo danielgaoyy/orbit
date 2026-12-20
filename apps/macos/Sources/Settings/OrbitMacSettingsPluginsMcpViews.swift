@@ -76,6 +76,10 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
     }
 
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: resolvedHostId, store: store)
+    }
+
     private var effectiveMcpCwd: String? {
         guard mcpProjectScopeEnabled else { return nil }
         let trimmedCheck = mcpProjectCwd.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -481,64 +485,76 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
     }
 
     private func loadActiveTab(hostId: String, forcePluginsReload: Bool) async {
+        let capturedHostId = hostId
         errorMessage = nil
         switch activeTab {
         case .wasmPlugins:
             if forcePluginsReload {
                 isLoading = true
-                await reloadPluginsFromHost(hostId: hostId)
-                isLoading = false
+                await reloadPluginsFromHost(hostId: capturedHostId)
+                if isCurrentHost(capturedHostId) { isLoading = false }
             }
         case .mcpServers:
             isLoading = true
-            await loadMcpServers(hostId: hostId)
-            isLoading = false
+            await loadMcpServers(hostId: capturedHostId)
+            if isCurrentHost(capturedHostId) { isLoading = false }
         case .imChannels:
             isLoading = true
-            await loadImChannels(hostId: hostId)
-            isLoading = false
+            await loadImChannels(hostId: capturedHostId)
+            if isCurrentHost(capturedHostId) { isLoading = false }
         }
     }
 
     private func loadMcpServers(hostId: String) async {
+        let capturedHostId = hostId
+        let capturedCwd = effectiveMcpCwd
         guard let core = store.session?.core else { return }
-        let cwd = effectiveMcpCwd
         do {
             let loaded = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try core.listExternalMcpServers(hostId: hostId, cwd: cwd)
+                try core.listExternalMcpServers(hostId: capturedHostId, cwd: capturedCwd)
             }
-            guard !Task.isCancelled, resolvedHostId == hostId else { return }
+            guard !Task.isCancelled, isCurrentHost(capturedHostId), effectiveMcpCwd == capturedCwd else { return }
             mcpServers = loaded
         } catch is CancellationError {
             return
         } catch {
-            guard resolvedHostId == hostId else { return }
+            guard isCurrentHost(capturedHostId), effectiveMcpCwd == capturedCwd else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func toggleMcpServer(hostId: String, server: FfiExternalMcpServerRecord, enabled: Bool) async {
+        let capturedHostId = hostId
+        let capturedCwd = effectiveMcpCwd
         guard let core = store.session?.core else { return }
-        let cwd = effectiveMcpCwd
         do {
-            mcpServers = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.toggleExternalMcpServer(hostId: hostId, serverId: server.id, enabled: enabled, cwd: cwd)
+            let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.toggleExternalMcpServer(hostId: capturedHostId, serverId: server.id, enabled: enabled, cwd: capturedCwd)
             }
+            guard isCurrentHost(capturedHostId), effectiveMcpCwd == capturedCwd else { return }
+            mcpServers = updated
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func probeMcpServer(hostId: String, server: FfiExternalMcpServerRecord) async {
+        let capturedHostId = hostId
+        let capturedCwd = effectiveMcpCwd
         guard let desktop = store.session?.desktop else { return }
         probingServerId = server.id
-        defer { probingServerId = nil }
-        let cwd = effectiveMcpCwd
+        defer {
+            if isCurrentHost(capturedHostId) {
+                probingServerId = nil
+            }
+        }
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.probeExternalMcpServerJson(hostId: hostId, serverId: server.id, cwd: cwd)
+                try desktop.probeExternalMcpServerJson(hostId: capturedHostId, serverId: server.id, cwd: capturedCwd)
             }
+            guard isCurrentHost(capturedHostId) else { return }
             if let data = raw.data(using: .utf8) {
                 let decoded = try JSONDecoder().decode(OrbitWireMcpProbeResult.self, from: data)
                 liveProbeByServerId[server.id] = decoded
@@ -553,103 +569,128 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
                 }
             }
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func saveMcpServer(hostId: String, req: OrbitWireUpsertExternalMcpServerRequest) async throws {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
         let encoded = try JSONEncoder().encode(req)
         guard let json = String(data: encoded, encoding: .utf8) else { return }
         _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
             try desktop.upsertExternalMcpServerJson(reqJson: json)
         }
-        await loadMcpServers(hostId: hostId)
+        guard isCurrentHost(capturedHostId) else { return }
+        await loadMcpServers(hostId: capturedHostId)
+        guard isCurrentHost(capturedHostId) else { return }
         store.showToast(OrbitL10n.tr("Saved MCP server"), style: .success)
     }
 
     private func deleteMcpServer(hostId: String, server: FfiExternalMcpServerRecord) async {
+        let capturedHostId = hostId
+        let capturedCwd = effectiveMcpCwd
         guard let desktop = store.session?.desktop else { return }
-        defer { deleteMcpServerTarget = nil }
-        let cwd = effectiveMcpCwd
+        defer {
+            if isCurrentHost(capturedHostId) {
+                deleteMcpServerTarget = nil
+            }
+        }
         do {
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.deleteExternalMcpServerJson(hostId: hostId, serverId: server.id, cwd: cwd)
+                try desktop.deleteExternalMcpServerJson(hostId: capturedHostId, serverId: server.id, cwd: capturedCwd)
             }
-            await loadMcpServers(hostId: hostId)
+            guard isCurrentHost(capturedHostId) else { return }
+            await loadMcpServers(hostId: capturedHostId)
+            guard isCurrentHost(capturedHostId) else { return }
             store.showToast(OrbitL10n.tr("Deleted MCP server"), style: .info)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func reloadPluginsFromHost(hostId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         do {
             let list = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try core.listPlugins(hostId: hostId)
+                try core.listPlugins(hostId: capturedHostId)
             }
             guard !Task.isCancelled else { return }
-            store.installedPluginsByHost[hostId] = list
+            store.installedPluginsByHost[capturedHostId] = list
         } catch is CancellationError {
             return
         } catch {
-            guard resolvedHostId == hostId else { return }
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func installPlugin(hostId: String, sourcePath: String, enable: Bool) async throws {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
         _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-            try desktop.installPluginJson(hostId: hostId, sourcePath: sourcePath, enable: enable)
+            try desktop.installPluginJson(hostId: capturedHostId, sourcePath: sourcePath, enable: enable)
         }
-        await reloadPluginsFromHost(hostId: hostId)
+        await reloadPluginsFromHost(hostId: capturedHostId)
+        guard isCurrentHost(capturedHostId) else { return }
         store.showToast(OrbitL10n.tr("Installed WASM plugin"), style: .success)
     }
 
     private func uninstallPlugin(hostId: String, pluginId: String) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
-        defer { uninstallPluginTarget = nil }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                uninstallPluginTarget = nil
+            }
+        }
         do {
             try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.uninstallPlugin(hostId: hostId, pluginId: pluginId)
+                try desktop.uninstallPlugin(hostId: capturedHostId, pluginId: pluginId)
             }
-            await reloadPluginsFromHost(hostId: hostId)
+            await reloadPluginsFromHost(hostId: capturedHostId)
+            guard isCurrentHost(capturedHostId) else { return }
             store.showToast(OrbitL10n.tr("Uninstalled plugin"), style: .info)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func loadImChannels(hostId: String) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try desktop.listImChannelsJson(hostId: hostId)
+                try desktop.listImChannelsJson(hostId: capturedHostId)
             }
-            guard !Task.isCancelled, resolvedHostId == hostId else { return }
+            guard !Task.isCancelled, isCurrentHost(capturedHostId) else { return }
             if let data = raw.data(using: .utf8) {
                 imSnapshot = try JSONDecoder().decode(OrbitWireImChannelsSnapshot.self, from: data)
             }
         } catch is CancellationError {
             return
         } catch {
-            guard resolvedHostId == hostId else { return }
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func saveImChannel(hostId: String, req: OrbitWireUpsertImChannelRequest) async throws {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
         let encoded = try JSONEncoder().encode(req)
         guard let json = String(data: encoded, encoding: .utf8) else { return }
         let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-            try desktop.upsertImChannelJson(hostId: hostId, reqJson: json)
+            try desktop.upsertImChannelJson(hostId: capturedHostId, reqJson: json)
         }
+        guard isCurrentHost(capturedHostId) else { return }
         if let data = raw.data(using: .utf8) {
             imSnapshot = try JSONDecoder().decode(OrbitWireImChannelsSnapshot.self, from: data)
         }
@@ -657,17 +698,24 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
     }
 
     private func deleteImChannel(hostId: String, channelId: String) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
-        defer { deleteImChannelTarget = nil }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                deleteImChannelTarget = nil
+            }
+        }
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.deleteImChannelJson(hostId: hostId, channelId: channelId)
+                try desktop.deleteImChannelJson(hostId: capturedHostId, channelId: channelId)
             }
+            guard isCurrentHost(capturedHostId) else { return }
             if let data = raw.data(using: .utf8) {
                 imSnapshot = try JSONDecoder().decode(OrbitWireImChannelsSnapshot.self, from: data)
             }
             store.showToast(OrbitL10n.tr("Deleted IM channel"), style: .info)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

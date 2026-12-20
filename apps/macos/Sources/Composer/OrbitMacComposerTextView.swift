@@ -1,4 +1,5 @@
 import AppKit
+import OrbitAppleDesign
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -49,6 +50,7 @@ final class OrbitMacComposerTextView: NSTextView {
 
     private var lastReportedHeight: CGFloat = OrbitMacComposerLogic.minEditorHeight
     private var lastAppliedFontSize: CGFloat = 0
+    private var lastAppliedContentFontFamily: String? = nil
     private var lastMeasuredUtf16Length: Int = 0
     private var lastMeasuredWidth: CGFloat = 0
     private var lastReportedMarkedTextState: Bool = false
@@ -93,16 +95,24 @@ final class OrbitMacComposerTextView: NSTextView {
         registerForDraggedTypes([.fileURL])
     }
 
-    /// Updates `font` and `typingAttributes` strictly when `fontSize` actually changes (avoiding
-    /// AppKit text-storage attribute churn and layout invalidation on every keystroke).
-    /// Returns `true` when the font changed so callers can force a wrapped-height re-measure.
+    /// Updates `font` and `typingAttributes` strictly when `fontSize` or `contentFontFamily`
+    /// actually changes (avoiding AppKit text-storage attribute churn and layout invalidation on
+    /// every keystroke). Returns `true` when the font changed so callers can force a re-measure.
     @discardableResult
-    func applyFontIfNeeded(_ fontSize: CGFloat) -> Bool {
-        guard abs(fontSize - lastAppliedFontSize) > 0.01 else { return false }
+    func applyFontIfNeeded(_ fontSize: CGFloat, contentFontFamily: String? = nil) -> Bool {
+        let normalizedFamily = OrbitFontFamilySettings.normalizeFamilyName(contentFontFamily)
+        guard abs(fontSize - lastAppliedFontSize) > 0.01 || normalizedFamily != lastAppliedContentFontFamily else {
+            return false
+        }
         lastAppliedFontSize = fontSize
+        lastAppliedContentFontFamily = normalizedFamily
         lastEditWasPureInsertion = false
         lastHighlightedText = ""
-        let resolvedFont = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        let resolvedFont = OrbitPlatformDensity.resolveNSFont(
+            family: normalizedFamily,
+            size: fontSize,
+            weight: .regular
+        )
         font = resolvedFont
         typingAttributes = [
             .font: resolvedFont,
@@ -215,7 +225,11 @@ final class OrbitMacComposerTextView: NSTextView {
 
         let length = storage.length
         let resolvedPointSize = max(12, lastAppliedFontSize > 0 ? lastAppliedFontSize : 14)
-        let baseFont = font ?? NSFont.systemFont(ofSize: resolvedPointSize, weight: .regular)
+        let baseFont = font ?? OrbitPlatformDensity.resolveNSFont(
+            family: lastAppliedContentFontFamily,
+            size: resolvedPointSize,
+            weight: .regular
+        )
         let fullRange = NSRange(location: 0, length: length)
         let baseAttrs: [NSAttributedString.Key: Any] = [
             .font: baseFont,
@@ -228,8 +242,13 @@ final class OrbitMacComposerTextView: NSTextView {
             storage.setAttributes(baseAttrs, range: fullRange)
             if !targets.isEmpty {
                 let spans = OrbitMacComposerLogic.findInlineMentionSpans(in: current, mentions: targets)
+                let highlightFont = OrbitPlatformDensity.resolveNSFont(
+                    family: lastAppliedContentFontFamily,
+                    size: baseFont.pointSize,
+                    weight: .medium
+                )
                 let highlightAttrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: baseFont.pointSize, weight: .medium),
+                    .font: highlightFont,
                     .foregroundColor: NSColor.controlAccentColor,
                     .backgroundColor: NSColor.controlAccentColor.withAlphaComponent(0.12),
                 ]
@@ -627,6 +646,14 @@ final class OrbitMacComposerTextView: NSTextView {
         if handleClipboardImageOrFilePaste(from: pb) {
             return
         }
+        // Collapse giant plain-text pastes (>= 60 lines or >= 4800 chars) so multi-thousand-line
+        // `⇧⌥⌘V` pastes never stall `@MainActor` text layout.
+        if let onLargeTextPasted,
+           let pastedString = pb.string(forType: .string),
+           Self.shouldCollapseLargePaste(pastedString),
+           onLargeTextPasted(pastedString) {
+            return
+        }
         super.pasteAsPlainText(sender)
     }
 
@@ -858,6 +885,7 @@ struct OrbitMacComposerEditorHost: View {
     @Bindable var store: OrbitMacAppStore
     let placeholderText: String
     let readingFontSize: CGFloat
+    var contentFontFamily: String? = nil
     let sendOnEnter: Bool
     let focusNonce: Int
     let cursorRequest: OrbitComposerCursorRequest?
@@ -898,7 +926,15 @@ struct OrbitMacComposerEditorHost: View {
         ZStack(alignment: .topLeading) {
             if showPlaceholder {
                 Text(placeholderText)
-                    .font(.system(size: readingFontSize, weight: .regular))
+                    .font(
+                        Font(
+                            OrbitPlatformDensity.resolveNSFont(
+                                family: contentFontFamily,
+                                size: readingFontSize,
+                                weight: .regular
+                            )
+                        )
+                    )
                     .foregroundStyle(Color(nsColor: .placeholderTextColor))
                     .padding(.leading, OrbitMacComposerLogic.editorCaretClearancePadding)
                     .padding(.top, 4)
@@ -917,6 +953,7 @@ struct OrbitMacComposerEditorHost: View {
                 minHeight: editorHeightBounds.min,
                 maxHeight: editorHeightBounds.max,
                 fontSize: readingFontSize,
+                contentFontFamily: contentFontFamily,
                 sendOnEnter: sendOnEnter,
                 focusNonce: focusNonce,
                 inlineMentionTargets: inlineMentionTargets,
@@ -963,6 +1000,7 @@ struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
     let minHeight: CGFloat
     let maxHeight: CGFloat
     let fontSize: CGFloat
+    var contentFontFamily: String? = nil
     let sendOnEnter: Bool
     let focusNonce: Int
     let inlineMentionTargets: [OrbitInlineMentionTarget]
@@ -1055,7 +1093,7 @@ struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
         }
 
         textView.sendOnEnter = sendOnEnter
-        _ = textView.applyFontIfNeeded(fontSize)
+        _ = textView.applyFontIfNeeded(fontSize, contentFontFamily: contentFontFamily)
         coordinator.lastAppliedSendOnEnter = sendOnEnter
         coordinator.lastSyncedText = textView.string
 
@@ -1074,7 +1112,7 @@ struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
             textView.sendOnEnter = sendOnEnter
         }
         let boundsChanged = textView.updateHeightBounds(minHeight: minHeight, maxHeight: maxHeight)
-        let fontChanged = textView.applyFontIfNeeded(fontSize)
+        let fontChanged = textView.applyFontIfNeeded(fontSize, contentFontFamily: contentFontFamily)
 
         // Fast-path skip O(L) `textView.string` bridge when `text` matches what the coordinator
         // already echoed from `textDidChange` or `unmarkText` (standard 120Hz typing path).

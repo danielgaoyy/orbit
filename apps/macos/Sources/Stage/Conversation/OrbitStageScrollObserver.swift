@@ -1,0 +1,902 @@
+import AppKit
+import QuartzCore
+import SwiftUI
+
+// MARK: - Isolated Scroll Observer Bridge (Prevents 32ms `stageStore.revision`/`latestSeq` Root Re-Evaluation)
+
+struct OrbitMacStageScrollObserverBridge: View {
+    @Bindable var store: OrbitMacAppStore
+    let stageStore: OrbitStageStore?
+    @Bindable var controller: OrbitMacStageConversationController
+    let scopeKey: String
+    let anchorRegistry: OrbitMacStageTurnAnchorRegistry
+    let onFallbackScrollToTurn: (String) -> Void
+
+    var body: some View {
+        let currentTurns = stageStore?.turns ?? []
+        let orderedKeys = stageStore?.cachedOrderedTurnKeys ?? currentTurns.map(\.key)
+        let revision = stageStore?.revision ?? 0
+        let latestSeq = stageStore?.latestSeq ?? 0
+        let oldestLoadedSeq = stageStore?.oldestLoadedSeq ?? 0
+        let prependCommitVersion = stageStore?.prependCommitVersion ?? 0
+        let isLoadingOlder = stageStore?.isLoadingOlderTurns ?? false
+        let canPaginateTop = (stageStore?.effectiveHasOlderHistory ?? false) && !isLoadingOlder
+
+        OrbitMacScrollViewObserver(
+            scopeKey: scopeKey,
+            turnsCount: currentTurns.count,
+            contentRevision: revision,
+            latestSeq: latestSeq,
+            oldestLoadedSeq: oldestLoadedSeq,
+            prependCommitVersion: prependCommitVersion,
+            canPaginateTop: canPaginateTop,
+            isLoadingOlderTurns: isLoadingOlder,
+            scrollToBottomNonce: controller.scrollToBottomNonce,
+            scrollToTurnKey: controller.scrollToTurnKey,
+            scrollToTurnNonce: controller.scrollToTurnNonce,
+            orderedTurnKeys: orderedKeys,
+            anchorRegistry: anchorRegistry,
+            onNearBottomChanged: { nearBottom in
+                if controller.isNearBottom != nearBottom {
+                    controller.isNearBottom = nearBottom
+                }
+            },
+            onActiveTurnChanged: { activeKey in
+                if controller.activeVisibleTurnKey != activeKey {
+                    controller.activeVisibleTurnKey = activeKey
+                }
+            },
+            onVisibleTurnRangeChanged: { nextRange in
+                if controller.visibleTurnRange != nextRange {
+                    controller.visibleTurnRange = nextRange
+                }
+            },
+            onFallbackScrollToTurn: onFallbackScrollToTurn,
+            onReachedTop: {
+                guard let stageStore,
+                      stageStore.effectiveHasOlderHistory,
+                      !stageStore.isLoadingOlderTurns,
+                      let core = store.session?.core else {
+                    return
+                }
+                Task { @MainActor in
+                    await stageStore.loadOlderTurns(core: core)
+                }
+            }
+        )
+    }
+}
+
+// MARK: - AppKit NSScrollView Observer Probe (Exact Bottom Pinning, Content-Shrink Pin Preservation & Prepend)
+
+@MainActor
+private final class OrbitMacScrollProbeView: NSView {
+    var onHierarchyChanged: ((NSView) -> Void)?
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        onHierarchyChanged?(self)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onHierarchyChanged?(self)
+    }
+}
+
+struct OrbitMacScrollViewObserver: NSViewRepresentable {
+    static func isContentShrinkBoundsClamp(
+        heightDelta: CGFloat,
+        deltaFromLast: CGFloat,
+        distanceFromBottom: CGFloat,
+        hasUpwardWheelIntent: Bool
+    ) -> Bool {
+        heightDelta < -0.5
+            && !hasUpwardWheelIntent
+            && (distanceFromBottom <= 4.0 || deltaFromLast >= heightDelta - 2.0)
+    }
+
+    let scopeKey: String
+    let turnsCount: Int
+    let contentRevision: UInt64
+    let latestSeq: UInt64
+    let oldestLoadedSeq: UInt64
+    let prependCommitVersion: UInt64
+    let canPaginateTop: Bool
+    let isLoadingOlderTurns: Bool
+    let scrollToBottomNonce: Int
+    let scrollToTurnKey: String?
+    let scrollToTurnNonce: Int
+    let orderedTurnKeys: [String]
+    let anchorRegistry: OrbitMacStageTurnAnchorRegistry
+    let onNearBottomChanged: (Bool) -> Void
+    let onActiveTurnChanged: (String?) -> Void
+    let onVisibleTurnRangeChanged: (ClosedRange<Int>?) -> Void
+    let onFallbackScrollToTurn: (String) -> Void
+    let onReachedTop: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let probe = OrbitMacScrollProbeView(frame: .zero)
+        probe.isHidden = true
+        let coordinator = context.coordinator
+        probe.onHierarchyChanged = { [weak coordinator] view in
+            coordinator?.handleProbeHierarchyChanged(view)
+        }
+        coordinator.syncFromSwiftUI(self, probeView: probe)
+        return probe
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.syncFromSwiftUI(self, probeView: nsView)
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var observedScrollView: NSScrollView?
+        private weak var observedDocumentView: NSView?
+        private var boundsObserver: NSObjectProtocol?
+        private var docFrameObserver: NSObjectProtocol?
+        private var willLiveScrollObserver: NSObjectProtocol?
+        private var didLiveScrollObserver: NSObjectProtocol?
+
+        private var onNearBottom: ((Bool) -> Void)?
+        private var onActiveTurnChanged: ((String?) -> Void)?
+        private var onVisibleTurnRangeChanged: ((ClosedRange<Int>?) -> Void)?
+        private var onFallbackScrollToTurn: ((String) -> Void)?
+        private var onTop: (() -> Void)?
+        private var orderedTurnKeys: [String] = []
+        private var anchorRegistry: OrbitMacStageTurnAnchorRegistry?
+
+        private var lastScopeKey: String = ""
+        private var lastTurnsCount: Int = 0
+        private var lastContentRevision: UInt64 = 0
+        private var lastLatestSeq: UInt64 = 0
+        private var lastOldestLoadedSeq: UInt64 = 0
+        private var lastPrependVersion: UInt64 = 0
+        private var lastScrollToBottomNonce: Int = 0
+        private var lastScrollToTurnNonce: Int = 0
+
+        private var lastKnownContentHeight: CGFloat = 0
+        private var lastKnownOriginY: CGFloat = 0
+        private var lastReportedNearBottom: Bool = true
+        private var lastReportedActiveTurnKey: String?
+        private var lastReportedVisibleRange: ClosedRange<Int>?
+
+        private var isPinnedToBottom: Bool = true
+        private var isLiveScrolling: Bool = false
+        private var programmaticScrollDepth: Int = 0
+        private var isProgrammaticScroll: Bool { programmaticScrollDepth > 0 }
+        private var isRestoringPrepend: Bool = false
+        private var initialScrollSettled: Bool = false
+        private var canPaginateTop: Bool = false
+        private var lastIsLoadingOlderTurns: Bool = false
+        private var topPaginationLatched: Bool = false
+        private var initialScrollToken: UInt64 = 0
+
+        private struct PrependSnapshot {
+            let anchorTurnKey: String?
+            let anchorPrevMinY: CGFloat
+            let anchorIntraOffsetY: CGFloat
+            let prevHeight: CGFloat
+            let prevOriginY: CGFloat
+            let token: UInt64
+        }
+
+        private var prePrependSnapshot: PrependSnapshot?
+        private var pendingPrepend: PrependSnapshot?
+        private var prependToken: UInt64 = 0
+
+        deinit {
+            if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
+            if let docFrameObserver { NotificationCenter.default.removeObserver(docFrameObserver) }
+            if let willLiveScrollObserver { NotificationCenter.default.removeObserver(willLiveScrollObserver) }
+            if let didLiveScrollObserver { NotificationCenter.default.removeObserver(didLiveScrollObserver) }
+        }
+
+        func syncFromSwiftUI(_ rep: OrbitMacScrollViewObserver, probeView: NSView) {
+            onNearBottom = rep.onNearBottomChanged
+            onActiveTurnChanged = rep.onActiveTurnChanged
+            onVisibleTurnRangeChanged = rep.onVisibleTurnRangeChanged
+            onFallbackScrollToTurn = rep.onFallbackScrollToTurn
+            onTop = rep.onReachedTop
+            anchorRegistry = rep.anchorRegistry
+
+            attachIfNeeded(to: probeView)
+            reattachDocumentObserverIfNeeded()
+
+            let scopeChanged = rep.scopeKey != lastScopeKey
+            let prependChanged = !scopeChanged && rep.prependCommitVersion != lastPrependVersion
+            let oldestChanged = !scopeChanged && rep.oldestLoadedSeq != lastOldestLoadedSeq
+            let prevTurnsCount = lastTurnsCount
+            let turnsCountChanged = rep.turnsCount != lastTurnsCount
+            let contentChanged = !scopeChanged && !prependChanged && (
+                turnsCountChanged
+                    || rep.contentRevision != lastContentRevision
+                    || rep.latestSeq != lastLatestSeq
+            )
+            let explicitScrollBottom = rep.scrollToBottomNonce != lastScrollToBottomNonce
+            let explicitScrollTurn = rep.scrollToTurnNonce != lastScrollToTurnNonce
+            let loadingFinished = lastIsLoadingOlderTurns && !rep.isLoadingOlderTurns
+            canPaginateTop = rep.canPaginateTop
+            lastIsLoadingOlderTurns = rep.isLoadingOlderTurns
+
+            let keysChanged = scopeChanged
+                || turnsCountChanged
+                || prependChanged
+                || oldestChanged
+                || orderedTurnKeys.first != rep.orderedTurnKeys.first
+                || orderedTurnKeys.last != rep.orderedTurnKeys.last
+                || (contentChanged && orderedTurnKeys != rep.orderedTurnKeys)
+            if keysChanged {
+                orderedTurnKeys = rep.orderedTurnKeys
+                rep.anchorRegistry.prune(keeping: Set(rep.orderedTurnKeys))
+            }
+
+            lastScopeKey = rep.scopeKey
+            lastTurnsCount = rep.turnsCount
+            lastContentRevision = rep.contentRevision
+            lastLatestSeq = rep.latestSeq
+            lastOldestLoadedSeq = rep.oldestLoadedSeq
+            lastPrependVersion = rep.prependCommitVersion
+            lastScrollToBottomNonce = rep.scrollToBottomNonce
+            lastScrollToTurnNonce = rep.scrollToTurnNonce
+
+            if prependChanged || oldestChanged || loadingFinished {
+                topPaginationLatched = false
+            }
+
+            if scopeChanged {
+                initialScrollSettled = false
+                topPaginationLatched = false
+                isPinnedToBottom = true
+                isRestoringPrepend = false
+                prePrependSnapshot = nil
+                pendingPrepend = nil
+                lastReportedNearBottom = true
+                lastReportedActiveTurnKey = nil
+                lastReportedVisibleRange = nil
+                DispatchQueue.main.async { [weak self] in
+                    self?.onNearBottom?(true)
+                    self?.onVisibleTurnRangeChanged?(nil)
+                }
+                if rep.turnsCount > 0 {
+                    scheduleInitialBottomSettle(for: rep.scopeKey)
+                }
+                return
+            }
+
+            if explicitScrollBottom {
+                cancelPendingPrepend()
+                isPinnedToBottom = true
+                publishNearBottom(true)
+                scheduleScrollToBottom(animated: true)
+                return
+            }
+
+            if explicitScrollTurn, let targetKey = rep.scrollToTurnKey {
+                cancelPendingPrepend()
+                scrollToTurn(key: targetKey)
+                return
+            }
+
+            if prependChanged {
+                beginPrependCompensation()
+                return
+            }
+
+            if !initialScrollSettled && prevTurnsCount == 0 && rep.turnsCount > 0 {
+                isPinnedToBottom = true
+                scheduleInitialBottomSettle(for: rep.scopeKey)
+                return
+            }
+
+            if contentChanged && isPinnedToBottom && !isLiveScrolling && !isRestoringPrepend {
+                if let docHeight = observedScrollView?.documentView?.frame.height,
+                   abs(docHeight - lastKnownContentHeight) > 0.5 {
+                    followBottomForwardIfPinned()
+                }
+            }
+        }
+
+        func handleProbeHierarchyChanged(_ view: NSView) {
+            if let scrollView = view.enclosingScrollView {
+                let wasAttached = observedScrollView === scrollView
+                installObservers(on: scrollView)
+                if !wasAttached && !initialScrollSettled && lastTurnsCount > 0 {
+                    scheduleInitialBottomSettle(for: lastScopeKey)
+                }
+            }
+        }
+
+        private func attachIfNeeded(to view: NSView) {
+            if observedScrollView != nil { return }
+            if let immediateScrollView = view.enclosingScrollView {
+                installObservers(on: immediateScrollView)
+                return
+            }
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view, let scrollView = view.enclosingScrollView else { return }
+                let wasAttached = self.observedScrollView === scrollView
+                self.installObservers(on: scrollView)
+                if !wasAttached && !self.initialScrollSettled && self.lastTurnsCount > 0 {
+                    self.scheduleInitialBottomSettle(for: self.lastScopeKey)
+                }
+            }
+        }
+
+        private func installObservers(on scrollView: NSScrollView) {
+            guard observedScrollView !== scrollView else { return }
+            if let old = boundsObserver { NotificationCenter.default.removeObserver(old) }
+            if let old = willLiveScrollObserver { NotificationCenter.default.removeObserver(old) }
+            if let old = didLiveScrollObserver { NotificationCenter.default.removeObserver(old) }
+
+            observedScrollView = scrollView
+            scrollView.contentView.postsBoundsChangedNotifications = true
+
+            boundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleBoundsDidChange()
+                }
+            }
+
+            willLiveScrollObserver = NotificationCenter.default.addObserver(
+                forName: NSScrollView.willStartLiveScrollNotification,
+                object: scrollView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isLiveScrolling = true
+                    self.cancelPendingPrepend()
+                }
+            }
+
+            didLiveScrollObserver = NotificationCenter.default.addObserver(
+                forName: NSScrollView.didEndLiveScrollNotification,
+                object: scrollView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isLiveScrolling = false
+                    self.handleBoundsDidChange()
+                }
+            }
+
+            reattachDocumentObserverIfNeeded()
+        }
+
+        private func reattachDocumentObserverIfNeeded() {
+            guard let docView = observedScrollView?.documentView else { return }
+            guard observedDocumentView !== docView else { return }
+            if let old = docFrameObserver {
+                NotificationCenter.default.removeObserver(old)
+            }
+            observedDocumentView = docView
+            docView.postsFrameChangedNotifications = true
+            docFrameObserver = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: docView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleDocumentFrameDidChange()
+                }
+            }
+            lastKnownContentHeight = docView.frame.height
+            lastKnownOriginY = observedScrollView?.contentView.bounds.origin.y ?? 0
+        }
+
+        private func publishNearBottom(_ nearBottom: Bool) {
+            guard nearBottom != lastReportedNearBottom else { return }
+            lastReportedNearBottom = nearBottom
+            DispatchQueue.main.async { [weak self] in
+                self?.onNearBottom?(nearBottom)
+            }
+        }
+
+        private func publishActiveTurn(_ turnKey: String?) {
+            guard turnKey != lastReportedActiveTurnKey else { return }
+            lastReportedActiveTurnKey = turnKey
+            DispatchQueue.main.async { [weak self] in
+                self?.onActiveTurnChanged?(turnKey)
+            }
+        }
+
+        private func publishVisibleTurnRange(_ range: ClosedRange<Int>?) {
+            if let prev = lastReportedVisibleRange, let next = range {
+                if abs(prev.lowerBound - next.lowerBound) < 2 && abs(prev.upperBound - next.upperBound) < 2 {
+                    return
+                }
+            } else if lastReportedVisibleRange == nil && range == nil {
+                return
+            }
+            lastReportedVisibleRange = range
+            DispatchQueue.main.async { [weak self] in
+                self?.onVisibleTurnRangeChanged?(range)
+            }
+        }
+
+        private func publishReachedTop() {
+            DispatchQueue.main.async { [weak self] in
+                self?.onTop?()
+            }
+        }
+
+        private func cancelPendingPrepend() {
+            prePrependSnapshot = nil
+            pendingPrepend = nil
+            isRestoringPrepend = false
+        }
+
+        private func makeGeometry(scrollView: NSScrollView, docView: NSView) -> OrbitMacStageScrollGeometry {
+            let clipView = scrollView.contentView
+            let insets = clipView.contentInsets
+            return OrbitMacStageScrollGeometry(
+                documentHeight: docView.frame.height,
+                visibleHeight: clipView.bounds.height,
+                contentOriginY: clipView.bounds.origin.y,
+                topInset: insets.top,
+                bottomInset: insets.bottom,
+                isFlipped: docView.isFlipped
+            )
+        }
+
+        private func scheduleInitialBottomSettle(for expectedScope: String) {
+            initialScrollToken &+= 1
+            let token = initialScrollToken
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.initialScrollToken == token, self.lastScopeKey == expectedScope else { return }
+                let firstPassOk = self.performScrollToBottom(animated: false, allowLayoutPass: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                    guard let self, self.initialScrollToken == token, self.lastScopeKey == expectedScope else { return }
+                    var settled = firstPassOk
+                    if self.isPinnedToBottom && !self.isLiveScrolling {
+                        if self.performScrollToBottom(animated: false, allowLayoutPass: true) {
+                            settled = true
+                        }
+                    } else if (self.observedScrollView?.documentView?.frame.height ?? 0) > 0 {
+                        settled = true
+                    }
+                    if settled {
+                        self.initialScrollSettled = true
+                        self.updateActiveTurnFromCurrentBounds()
+                    }
+                }
+            }
+        }
+
+        private func scheduleScrollToBottom(animated: Bool) {
+            DispatchQueue.main.async { [weak self] in
+                self?.performScrollToBottom(animated: animated, allowLayoutPass: true)
+            }
+        }
+
+        @discardableResult
+        private func performScrollToBottom(animated: Bool, allowLayoutPass: Bool = true) -> Bool {
+            guard let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return false }
+            if allowLayoutPass {
+                scrollView.layoutSubtreeIfNeeded()
+            }
+            guard docView.frame.height > 0 else { return false }
+            let clipView = scrollView.contentView
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            let targetY = geometry.bottomOriginY
+
+            isPinnedToBottom = true
+            programmaticScrollDepth += 1
+            if animated {
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    clipView.animator().setBoundsOrigin(NSPoint(x: 0, y: targetY))
+                }, completionHandler: { [weak self, weak scrollView] in
+                    Task { @MainActor [weak self, weak scrollView] in
+                        guard let self else { return }
+                        self.programmaticScrollDepth = max(0, self.programmaticScrollDepth - 1)
+                        guard let scrollView else { return }
+                        scrollView.reflectScrolledClipView(scrollView.contentView)
+                        self.lastKnownContentHeight = scrollView.documentView?.frame.height ?? self.lastKnownContentHeight
+                        self.lastKnownOriginY = scrollView.contentView.bounds.origin.y
+                        self.publishNearBottom(true)
+                        self.updateActiveTurnFromCurrentBounds()
+                    }
+                })
+            } else {
+                clipView.setBoundsOrigin(NSPoint(x: 0, y: targetY))
+                scrollView.reflectScrolledClipView(clipView)
+                lastKnownContentHeight = docView.frame.height
+                lastKnownOriginY = clipView.bounds.origin.y
+                programmaticScrollDepth = max(0, programmaticScrollDepth - 1)
+                publishNearBottom(true)
+                updateActiveTurnFromCurrentBounds()
+            }
+            return true
+        }
+
+        private func followBottomForwardIfPinned() {
+            guard isPinnedToBottom,
+                  !isLiveScrolling,
+                  !isRestoringPrepend,
+                  !isProgrammaticScroll,
+                  let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return }
+            let clipView = scrollView.contentView
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            guard let forwardY = geometry.forwardAutoFollowOriginY else {
+                lastKnownContentHeight = docView.frame.height
+                lastKnownOriginY = clipView.bounds.origin.y
+                updateActiveTurn(using: geometry)
+                return
+            }
+            programmaticScrollDepth += 1
+            clipView.setBoundsOrigin(NSPoint(x: 0, y: forwardY))
+            scrollView.reflectScrolledClipView(clipView)
+            lastKnownContentHeight = docView.frame.height
+            lastKnownOriginY = clipView.bounds.origin.y
+            programmaticScrollDepth = max(0, programmaticScrollDepth - 1)
+            publishNearBottom(true)
+            let updatedGeometry = makeGeometry(scrollView: scrollView, docView: docView)
+            updateActiveTurn(using: updatedGeometry)
+        }
+
+        private func scrollToTurn(key: String) {
+            isPinnedToBottom = false
+            if anchorRegistry?.frame(for: key) == nil {
+                observedScrollView?.layoutSubtreeIfNeeded()
+            }
+            guard let scrollView = observedScrollView,
+                  let docView = scrollView.documentView,
+                  let frame = anchorRegistry?.frame(for: key) else {
+                programmaticScrollDepth += 1
+                onFallbackScrollToTurn?(key)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.observedScrollView?.layoutSubtreeIfNeeded()
+                    self.programmaticScrollDepth = max(0, self.programmaticScrollDepth - 1)
+                    self.handleBoundsDidChange()
+                }
+                return
+            }
+            let clipView = scrollView.contentView
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            let targetY = geometry.originYForTurn(frameMinY: frame.minY, topPadding: 16)
+            programmaticScrollDepth += 1
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                clipView.animator().setBoundsOrigin(NSPoint(x: 0, y: targetY))
+            }, completionHandler: { [weak self, weak scrollView] in
+                Task { @MainActor [weak self, weak scrollView] in
+                    guard let self else { return }
+                    self.programmaticScrollDepth = max(0, self.programmaticScrollDepth - 1)
+                    guard let scrollView else { return }
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                    self.handleBoundsDidChange()
+                }
+            })
+        }
+
+        private func capturePrePrependSnapshot(scrollView: NSScrollView, docView: NSView, token: UInt64) -> PrependSnapshot {
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            let topY = geometry.distanceFromTop
+            var anchorKey: String?
+            var anchorPrevMinY: CGFloat = 0
+            var intraOffset: CGFloat = 0
+            if let anchorRegistry {
+                if let resolved = OrbitMacStageLogic.resolveActiveVisibleTurnKey(
+                    framesByKey: anchorRegistry.framesByKey,
+                    orderedTurnKeys: orderedTurnKeys,
+                    viewportAnchorY: topY + 24
+                ), let rect = anchorRegistry.frame(for: resolved) {
+                    anchorKey = resolved
+                    anchorPrevMinY = rect.minY
+                    intraOffset = topY - rect.minY
+                }
+            }
+            return PrependSnapshot(
+                anchorTurnKey: anchorKey,
+                anchorPrevMinY: anchorPrevMinY,
+                anchorIntraOffsetY: intraOffset,
+                prevHeight: docView.frame.height,
+                prevOriginY: geometry.contentOriginY,
+                token: token
+            )
+        }
+
+        private func beginPrependCompensation() {
+            guard let scrollView = observedScrollView,
+                  let docView = scrollView.documentView,
+                  lastKnownContentHeight > 0 else { return }
+            prependToken &+= 1
+            let token = prependToken
+            let snapshot: PrependSnapshot
+            if let captured = prePrependSnapshot {
+                snapshot = PrependSnapshot(
+                    anchorTurnKey: captured.anchorTurnKey,
+                    anchorPrevMinY: captured.anchorPrevMinY,
+                    anchorIntraOffsetY: captured.anchorIntraOffsetY,
+                    prevHeight: captured.prevHeight,
+                    prevOriginY: captured.prevOriginY,
+                    token: token
+                )
+                prePrependSnapshot = nil
+            } else {
+                snapshot = capturePrePrependSnapshot(scrollView: scrollView, docView: docView, token: token)
+            }
+            isPinnedToBottom = false
+            isRestoringPrepend = true
+            pendingPrepend = snapshot
+
+            _ = tryApplyPendingPrependCompensation(in: scrollView, clearAfterApply: false)
+
+            DispatchQueue.main.async { [weak self, weak scrollView] in
+                guard let self, let pending = self.pendingPrepend, pending.token == token else { return }
+                guard let scrollView, let docView = scrollView.documentView else {
+                    self.pendingPrepend = nil
+                    self.isRestoringPrepend = false
+                    return
+                }
+                scrollView.layoutSubtreeIfNeeded()
+                let heightSettled = docView.frame.height > pending.prevHeight + 1.0
+                let anchorSettled: Bool = {
+                    guard let key = pending.anchorTurnKey,
+                          let rect = self.anchorRegistry?.frame(for: key) else {
+                        return false
+                    }
+                    return rect.height > 0 && rect.minY > pending.anchorPrevMinY + 1.0
+                }()
+                if heightSettled || anchorSettled {
+                    _ = self.tryApplyPendingPrependCompensation(in: scrollView, clearAfterApply: true)
+                    self.updateActiveTurnFromCurrentBounds()
+                } else {
+                    DispatchQueue.main.async { [weak self, weak scrollView] in
+                        guard let self, let pending2 = self.pendingPrepend, pending2.token == token else { return }
+                        if let scrollView {
+                            scrollView.layoutSubtreeIfNeeded()
+                            _ = self.tryApplyPendingPrependCompensation(in: scrollView, clearAfterApply: true)
+                        } else {
+                            self.pendingPrepend = nil
+                            self.isRestoringPrepend = false
+                        }
+                        self.updateActiveTurnFromCurrentBounds()
+                    }
+                }
+            }
+        }
+
+        @discardableResult
+        private func tryApplyPendingPrependCompensation(
+            in scrollView: NSScrollView,
+            clearAfterApply: Bool
+        ) -> Bool {
+            guard let pending = pendingPrepend,
+                  let docView = scrollView.documentView else { return false }
+            let clipView = scrollView.contentView
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+
+            let targetY: CGFloat?
+            if let anchorKey = pending.anchorTurnKey,
+               let rect = anchorRegistry?.frame(for: anchorKey),
+               rect.height > 0,
+               rect.minY > pending.anchorPrevMinY + 1.0 {
+                let desiredTopY = rect.minY + pending.anchorIntraOffsetY
+                let desiredOriginY = geometry.isFlipped
+                    ? (geometry.minOriginY + desiredTopY)
+                    : (geometry.maxOriginY - desiredTopY)
+                let clamped = min(geometry.maxOriginY, max(geometry.minOriginY, desiredOriginY))
+                if abs(clamped - clipView.bounds.origin.y) > 0.5 {
+                    targetY = clamped
+                } else {
+                    targetY = nil
+                }
+            } else {
+                let delta = docView.frame.height - pending.prevHeight
+                if delta > 1.0 {
+                    targetY = geometry.compensatedOriginYAfterPrepend(
+                        previousOriginY: pending.prevOriginY,
+                        addedHeight: delta
+                    )
+                } else {
+                    targetY = nil
+                }
+            }
+
+            if let targetY {
+                programmaticScrollDepth += 1
+                clipView.setBoundsOrigin(NSPoint(x: 0, y: targetY))
+                scrollView.reflectScrolledClipView(clipView)
+                programmaticScrollDepth = max(0, programmaticScrollDepth - 1)
+                lastKnownContentHeight = docView.frame.height
+                lastKnownOriginY = clipView.bounds.origin.y
+            }
+            if clearAfterApply {
+                pendingPrepend = nil
+                isRestoringPrepend = false
+            }
+            return targetY != nil
+        }
+
+        private func handleDocumentFrameDidChange() {
+            guard let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return }
+            if pendingPrepend != nil {
+                _ = tryApplyPendingPrependCompensation(in: scrollView, clearAfterApply: false)
+                return
+            }
+            if !initialScrollSettled && lastTurnsCount > 0 && isPinnedToBottom {
+                performScrollToBottom(animated: false, allowLayoutPass: false)
+                return
+            }
+            if isPinnedToBottom && !isLiveScrolling && !isRestoringPrepend && !isProgrammaticScroll {
+                followBottomForwardIfPinned()
+                return
+            }
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            lastKnownContentHeight = docView.frame.height
+            lastKnownOriginY = geometry.contentOriginY
+            publishNearBottom(geometry.isNearBottom)
+        }
+
+        private func handleBoundsDidChange() {
+            guard !isRestoringPrepend,
+                  !isProgrammaticScroll,
+                  let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return }
+
+            let currentDocHeight = docView.frame.height
+            let heightDelta = currentDocHeight - lastKnownContentHeight
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            let deltaFromLast = geometry.isFlipped
+                ? (geometry.contentOriginY - lastKnownOriginY)
+                : (lastKnownOriginY - geometry.contentOriginY)
+            let hasUpwardWheelIntent: Bool = {
+                guard geometry.scrollableHeight > 16,
+                      let ev = NSApp?.currentEvent,
+                      ev.type == .scrollWheel,
+                      ev.window === scrollView.window else {
+                    return false
+                }
+                return ev.scrollingDeltaY > 0.5
+            }()
+            // Distinguish AppKit `NSClipView` bounds clamping on content shrink (e.g. `OrbitMacStepGroupDisclosure`
+            // auto-collapsing 300ms after tool finish, or `DecisionDock` shrinking after approval) from genuine
+            // user upward scroll so `isPinnedToBottom` is NEVER detached by shrinking content!
+            let isContentShrinkClamp = OrbitMacScrollViewObserver.isContentShrinkBoundsClamp(
+                heightDelta: heightDelta,
+                deltaFromLast: deltaFromLast,
+                distanceFromBottom: geometry.distanceFromBottom,
+                hasUpwardWheelIntent: hasUpwardWheelIntent
+            )
+            let movedUpward = (deltaFromLast < -1.5 && !isContentShrinkClamp) || hasUpwardWheelIntent
+            let movedDownward = deltaFromLast > 0.5 && !hasUpwardWheelIntent
+
+            if movedUpward {
+                isPinnedToBottom = false
+            } else if (movedDownward || geometry.scrollableHeight <= 16) && geometry.isInPinReengageZone {
+                isPinnedToBottom = true
+            }
+
+            lastKnownContentHeight = currentDocHeight
+            lastKnownOriginY = geometry.contentOriginY
+
+            publishNearBottom(geometry.isNearBottom)
+            updateActiveTurn(using: geometry)
+
+            if geometry.distanceFromTop > OrbitMacStageLogic.topPaginateThresholdPx + 60 {
+                topPaginationLatched = false
+            } else if canPaginateTop
+                && !topPaginationLatched
+                && geometry.shouldTriggerTopPagination(initialScrollSettled: initialScrollSettled) {
+                topPaginationLatched = true
+                prePrependSnapshot = capturePrePrependSnapshot(
+                    scrollView: scrollView,
+                    docView: docView,
+                    token: prependToken
+                )
+                publishReachedTop()
+            }
+        }
+
+        private func updateActiveTurnFromCurrentBounds() {
+            guard let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return }
+            updateActiveTurn(using: makeGeometry(scrollView: scrollView, docView: docView))
+        }
+
+        private func updateActiveTurn(using geometry: OrbitMacStageScrollGeometry) {
+            guard let anchorRegistry, !orderedTurnKeys.isEmpty else { return }
+            let anchorY = geometry.distanceFromTop + min(160, geometry.visibleHeight * 0.25)
+            let resolved = OrbitMacStageLogic.resolveActiveVisibleTurnKey(
+                framesByKey: anchorRegistry.framesByKey,
+                orderedTurnKeys: orderedTurnKeys,
+                viewportAnchorY: anchorY
+            )
+            publishActiveTurn(resolved)
+
+            if orderedTurnKeys.count > 48 {
+                let range = resolveVisibleTurnIndexRange(
+                    framesByKey: anchorRegistry.framesByKey,
+                    orderedTurnKeys: orderedTurnKeys,
+                    topY: geometry.distanceFromTop,
+                    bottomY: geometry.distanceFromTop + geometry.visibleHeight
+                )
+                publishVisibleTurnRange(range)
+            } else if lastReportedVisibleRange != nil {
+                publishVisibleTurnRange(nil)
+            }
+        }
+
+        private func resolveVisibleTurnIndexRange(
+            framesByKey: [String: CGRect],
+            orderedTurnKeys: [String],
+            topY: CGFloat,
+            bottomY: CGFloat
+        ) -> ClosedRange<Int>? {
+            let count = orderedTurnKeys.count
+            guard count > 0, !framesByKey.isEmpty else { return nil }
+
+            var lo = 0
+            var hi = count - 1
+            var firstVisible: Int?
+            var missing = false
+            while lo <= hi {
+                let mid = (lo + hi) >> 1
+                guard let rect = framesByKey[orderedTurnKeys[mid]] else {
+                    missing = true
+                    break
+                }
+                if rect.maxY >= topY {
+                    firstVisible = mid
+                    hi = mid - 1
+                } else {
+                    lo = mid + 1
+                }
+            }
+            if !missing, let startIdx = firstVisible {
+                var endIdx = startIdx
+                var elo = startIdx
+                var ehi = count - 1
+                while elo <= ehi {
+                    let mid = (elo + ehi) >> 1
+                    guard let rect = framesByKey[orderedTurnKeys[mid]] else {
+                        missing = true
+                        break
+                    }
+                    if rect.minY <= bottomY {
+                        endIdx = mid
+                        elo = mid + 1
+                    } else {
+                        ehi = mid - 1
+                    }
+                }
+                if !missing {
+                    return startIdx...max(startIdx, endIdx)
+                }
+            }
+
+            var firstIdx: Int?
+            var lastIdx: Int?
+            for (idx, key) in orderedTurnKeys.enumerated() {
+                guard let rect = framesByKey[key] else { continue }
+                if rect.maxY >= topY && rect.minY <= bottomY {
+                    if firstIdx == nil { firstIdx = idx }
+                    lastIdx = idx
+                }
+            }
+            if let firstIdx, let lastIdx {
+                return firstIdx...lastIdx
+            }
+            return nil
+        }
+    }
+}

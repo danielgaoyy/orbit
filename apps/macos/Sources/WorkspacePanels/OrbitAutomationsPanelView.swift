@@ -133,57 +133,57 @@ public struct OrbitMacAutomationsView: View {
             ?? ""
     }
 
-    private var allSchedules: [(hostId: String, hostName: String, schedule: FfiScheduleSpec)] {
+    private var allSchedules: [(key: String, hostId: String, hostName: String, schedule: FfiScheduleSpec)] {
         filteredHostEntries.flatMap { entry in
             entry.detail.schedules
                 .filter { $0.kind == .schedule }
-                .map { (entry.id, entry.hostName, $0) }
+                .map { ("\(entry.id)::\($0.scheduleId)", entry.id, entry.hostName, $0) }
         }
     }
 
-    private var allHeartbeats: [(hostId: String, hostName: String, schedule: FfiScheduleSpec)] {
+    private var allHeartbeats: [(key: String, hostId: String, hostName: String, schedule: FfiScheduleSpec)] {
         filteredHostEntries.flatMap { entry in
             entry.detail.schedules
                 .filter { $0.kind == .heartbeat }
-                .map { (entry.id, entry.hostName, $0) }
+                .map { ("\(entry.id)::\($0.scheduleId)", entry.id, entry.hostName, $0) }
         }
     }
 
-    private var allTriggers: [(hostId: String, hostName: String, baseUrl: String, trigger: OrbitEventTriggerRecord)] {
+    private var allTriggers: [(key: String, hostId: String, hostName: String, baseUrl: String, trigger: OrbitEventTriggerRecord)] {
         filteredHostEntries.flatMap { entry in
             let snap = triggerSnapshotsByHost[entry.id]
-            return (snap?.triggers ?? []).map { (entry.id, entry.hostName, snap?.baseWebhookUrl ?? "", $0) }
+            return (snap?.triggers ?? []).map { ("\(entry.id)::\($0.triggerId)", entry.id, entry.hostName, snap?.baseWebhookUrl ?? "", $0) }
         }
     }
 
-    private var allTriggerDeliveries: [(hostId: String, hostName: String, delivery: OrbitEventTriggerDelivery)] {
+    private var allTriggerDeliveries: [(key: String, hostId: String, hostName: String, delivery: OrbitEventTriggerDelivery)] {
         filteredHostEntries.flatMap { entry in
-            (triggerSnapshotsByHost[entry.id]?.recentDeliveries ?? []).map { (entry.id, entry.hostName, $0) }
+            (triggerSnapshotsByHost[entry.id]?.recentDeliveries ?? []).map { ("\(entry.id)::\($0.deliveryId)", entry.id, entry.hostName, $0) }
         }
         .sorted { $0.delivery.receivedAtMs > $1.delivery.receivedAtMs }
     }
 
-    private var allGoals: [(hostId: String, hostName: String, goal: FfiGoalRunRecord)] {
+    private var allGoals: [(key: String, hostId: String, hostName: String, goal: FfiGoalRunRecord)] {
         filteredHostEntries.flatMap { entry in
-            entry.detail.goalRuns.map { (entry.id, entry.hostName, $0) }
+            entry.detail.goalRuns.map { ("\(entry.id)::\($0.goalId)", entry.id, entry.hostName, $0) }
         }
     }
 
-    private var allTimers: [(hostId: String, hostName: String, timer: FfiConditionalTimerRecord)] {
+    private var allTimers: [(key: String, hostId: String, hostName: String, timer: FfiConditionalTimerRecord)] {
         filteredHostEntries.flatMap { entry in
-            entry.detail.conditionalTimers.map { (entry.id, entry.hostName, $0) }
+            entry.detail.conditionalTimers.map { ("\(entry.id)::\($0.timerId)", entry.id, entry.hostName, $0) }
         }
     }
 
-    private var allMonitors: [(hostId: String, hostName: String, monitor: FfiMonitorWatchRecord)] {
+    private var allMonitors: [(key: String, hostId: String, hostName: String, monitor: FfiMonitorWatchRecord)] {
         filteredHostEntries.flatMap { entry in
-            entry.detail.monitorWatches.map { (entry.id, entry.hostName, $0) }
+            entry.detail.monitorWatches.map { ("\(entry.id)::\($0.monitorId)", entry.id, entry.hostName, $0) }
         }
     }
 
-    private var allWorkflows: [(hostId: String, hostName: String, workflow: FfiWorkflowRunRecord)] {
+    private var allWorkflows: [(key: String, hostId: String, hostName: String, workflow: FfiWorkflowRunRecord)] {
         filteredHostEntries.flatMap { entry in
-            entry.detail.workflowRuns.map { (entry.id, entry.hostName, $0) }
+            entry.detail.workflowRuns.map { ("\(entry.id)::\($0.runId)", entry.id, entry.hostName, $0) }
         }
         .sorted { $0.workflow.updatedAtMs > $1.workflow.updatedAtMs }
     }
@@ -239,17 +239,6 @@ public struct OrbitMacAutomationsView: View {
                     }
 
                     Spacer(minLength: 8)
-
-                    if activeTab == .triggers {
-                        OrbitMacPillButton(
-                            title: OrbitL10n.tr("Refresh"),
-                            systemImage: "arrow.clockwise"
-                        ) {
-                            Task { @MainActor in
-                                await loadTriggersForVisibleHosts()
-                            }
-                        }
-                    }
                 }
 
                 // Multi-Host Filter Strip
@@ -310,9 +299,14 @@ public struct OrbitMacAutomationsView: View {
         }
         .background(palette.canvas)
         .environment(\.orbitPalette, palette)
-        .task(id: "\(activeTab.rawValue)|\(selectedHostFilterId ?? "all")|\(allHostEntries.count)") {
-            if activeTab == .triggers {
-                await loadTriggersForVisibleHosts()
+        .task(id: "\(selectedHostFilterId ?? "all")|\(allHostEntries.map { "\($0.id):\($0.isOnline)" }.joined(separator: ","))") {
+            await loadTriggersForVisibleHosts()
+        }
+        .onChange(of: activeTab) { _, nextTab in
+            if nextTab == .triggers {
+                Task { @MainActor in
+                    await loadTriggersForVisibleHosts()
+                }
             }
         }
         // Sheets
@@ -528,7 +522,7 @@ public struct OrbitMacAutomationsView: View {
                     .font(.system(size: 12, weight: selected ? .semibold : .medium))
                 if count > 0 {
                     Text("\(count)")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .monospacedDigit()
                         .foregroundStyle(selected ? palette.fgPrimary : palette.fgMuted)
                         .padding(.horizontal, 5)
@@ -570,7 +564,7 @@ public struct OrbitMacAutomationsView: View {
                         .frame(width: 6, height: 6)
                 }
                 Text(label)
-                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                     .lineLimit(1)
             }
             .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
@@ -617,11 +611,11 @@ public struct OrbitMacAutomationsView: View {
                     HStack(spacing: 4) {
                         Text(filter.title)
                         Text("\(count)")
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 10, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(palette.fgMuted)
                     }
-                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? palette.fgPrimary : palette.fgSecondary)
                     .padding(.horizontal, 10)
                     .frame(height: 26)
@@ -674,13 +668,13 @@ public struct OrbitMacAutomationsView: View {
                                 }
 
                                 Text(template.prompt)
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: 12))
                                     .foregroundStyle(palette.fgSecondary)
                                     .lineLimit(2)
 
                                 HStack {
                                     Text(template.cronExpr)
-                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(palette.fgMuted)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
@@ -713,7 +707,7 @@ public struct OrbitMacAutomationsView: View {
                 )
             } else {
                 VStack(spacing: 10) {
-                    ForEach(filteredSchedules, id: \.schedule.scheduleId) { entry in
+                    ForEach(filteredSchedules, id: \.key) { entry in
                         scheduleCard(entry: entry, multiHost: multiHost, palette: palette)
                     }
                 }
@@ -724,7 +718,7 @@ public struct OrbitMacAutomationsView: View {
         if !allHeartbeats.isEmpty {
             sectionBlock(title: OrbitL10n.tr("Agent Heartbeats"), count: allHeartbeats.count, palette: palette) {
                 VStack(spacing: 8) {
-                    ForEach(allHeartbeats, id: \.schedule.scheduleId) { entry in
+                    ForEach(allHeartbeats, id: \.key) { entry in
                         OrbitMacSurfaceCard(cornerRadius: 10) {
                             HStack(spacing: 12) {
                                 Image(systemName: "heart.text.square")
@@ -787,11 +781,11 @@ public struct OrbitMacAutomationsView: View {
 
     @ViewBuilder
     private func scheduleCard(
-        entry: (hostId: String, hostName: String, schedule: FfiScheduleSpec),
+        entry: (key: String, hostId: String, hostName: String, schedule: FfiScheduleSpec),
         multiHost: Bool,
         palette: OrbitPalette
     ) -> some View {
-        let key = "\(entry.hostId)::\(entry.schedule.scheduleId)"
+        let key = entry.key
         let isExpanded = expandedScheduleHistoryKeys.contains(key)
         let runs = scheduleRunsByKey[key] ?? []
         let isLoadingRuns = scheduleRunsLoadingKeys.contains(key)
@@ -806,7 +800,7 @@ public struct OrbitMacAutomationsView: View {
                                 OrbitProviderIcon(provider: provider, size: 14)
                             }
                             Text(entry.schedule.name)
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(palette.fgPrimary)
                                 .lineLimit(1)
                             statusPill(
@@ -826,7 +820,7 @@ public struct OrbitMacAutomationsView: View {
                                 .padding(.vertical, 2)
                                 .background(palette.recessed, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                             Text(OrbitAutomationsProviderCatalog.describeCronExpression(entry.schedule.cronExpr))
-                                .font(.system(size: 11.5))
+                                .font(.system(size: 12))
                                 .foregroundStyle(palette.fgMuted)
                                 .lineLimit(1)
                         }
@@ -910,7 +904,7 @@ public struct OrbitMacAutomationsView: View {
                                 pendingDeleteSchedule = (entry.hostId, entry.schedule)
                             } label: {
                                 Image(systemName: "trash")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(palette.danger)
                                     .frame(width: 26, height: 26)
                                     .background(palette.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -941,10 +935,10 @@ public struct OrbitMacAutomationsView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(palette.fgFaint)
                         Text(OrbitL10n.tr("Run History"))
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(palette.fgSecondary)
                         if let lastRun = entry.schedule.lastRunAtRfc3339,
                            !OrbitAutomationsTimeHelpers.formatShortTimestamp(lastRun).isEmpty
@@ -966,7 +960,7 @@ public struct OrbitMacAutomationsView: View {
                     if let runsError, !runsError.isEmpty {
                         HStack(spacing: 8) {
                             Text(runsError)
-                                .font(.system(size: 11.5))
+                                .font(.system(size: 12))
                                 .foregroundStyle(palette.danger)
                             Spacer()
                             OrbitMacPillButton(title: OrbitL10n.tr("Retry")) {
@@ -979,7 +973,7 @@ public struct OrbitMacAutomationsView: View {
                         .background(palette.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     } else if runs.isEmpty && !isLoadingRuns {
                         Text(OrbitL10n.tr("No runs recorded yet."))
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 12))
                             .foregroundStyle(palette.fgMuted)
                             .padding(.vertical, 4)
                     } else {
@@ -1075,7 +1069,7 @@ public struct OrbitMacAutomationsView: View {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text(OrbitL10n.tr("Loading event triggers…"))
-                            .font(.system(size: 12.5))
+                            .font(.system(size: 13))
                             .foregroundStyle(palette.fgMuted)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1101,7 +1095,7 @@ public struct OrbitMacAutomationsView: View {
                 }
             } else {
                 VStack(spacing: 10) {
-                    ForEach(allTriggers, id: \.trigger.triggerId) { entry in
+                    ForEach(allTriggers, id: \.key) { entry in
                         triggerCard(entry: entry, multiHost: multiHost, palette: palette)
                     }
                 }
@@ -1137,7 +1131,7 @@ public struct OrbitMacAutomationsView: View {
 
                     if showAllDeliveriesDisclosure {
                         VStack(spacing: 6) {
-                            ForEach(Array(allTriggerDeliveries.prefix(25)), id: \.delivery.deliveryId) { item in
+                            ForEach(Array(allTriggerDeliveries.prefix(25)), id: \.key) { item in
                                 deliveryRow(
                                     hostId: item.hostId,
                                     hostName: item.hostName,
@@ -1156,11 +1150,11 @@ public struct OrbitMacAutomationsView: View {
 
     @ViewBuilder
     private func triggerCard(
-        entry: (hostId: String, hostName: String, baseUrl: String, trigger: OrbitEventTriggerRecord),
+        entry: (key: String, hostId: String, hostName: String, baseUrl: String, trigger: OrbitEventTriggerRecord),
         multiHost: Bool,
         palette: OrbitPalette
     ) -> some View {
-        let key = "\(entry.hostId)::\(entry.trigger.triggerId)"
+        let key = entry.key
         let fullWebhookUrl = entry.baseUrl.isEmpty
             ? entry.trigger.webhookPath
             : "\(entry.baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/")))\(entry.trigger.webhookPath)"
@@ -1175,14 +1169,14 @@ public struct OrbitMacAutomationsView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 7) {
                             Label(entry.trigger.source.displayName, systemImage: entry.trigger.source.systemImage)
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(palette.fgPrimary)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2.5)
                                 .background(palette.subtleFill, in: Capsule())
 
                             Text(entry.trigger.name)
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(palette.fgPrimary)
                                 .lineLimit(1)
 
@@ -1212,7 +1206,7 @@ public struct OrbitMacAutomationsView: View {
                                 store.showToast(OrbitL10n.tr("Copied webhook URL"), style: .info)
                             } label: {
                                 Image(systemName: copiedWebhookKey == key ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 10.5, weight: .medium))
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(copiedWebhookKey == key ? palette.direct : palette.fgMuted)
                             }
                             .buttonStyle(.plain)
@@ -1240,13 +1234,13 @@ public struct OrbitMacAutomationsView: View {
                             }
                             if entry.trigger.triggerCount > 0 {
                                 Text("\(entry.trigger.triggerCount) \(OrbitL10n.tr("events"))")
-                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(palette.fgMuted)
                             }
                             let rel = OrbitAutomationsTimeHelpers.formatRelativeMs(entry.trigger.lastTriggeredAtMs)
                             if !rel.isEmpty {
-                                Text("· \(rel) \(OrbitL10n.tr("ago"))")
-                                    .font(.system(size: 10.5))
+                                Text("· \(rel)")
+                                    .font(.system(size: 11))
                                     .foregroundStyle(palette.fgFaint)
                             }
                         }
@@ -1291,7 +1285,7 @@ public struct OrbitMacAutomationsView: View {
                             pendingDeleteTrigger = (entry.hostId, entry.trigger)
                         } label: {
                             Image(systemName: "trash")
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(palette.danger)
                                 .frame(width: 26, height: 26)
                                 .background(palette.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -1315,13 +1309,13 @@ public struct OrbitMacAutomationsView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(palette.fgFaint)
                         Text(OrbitL10n.tr("Delivery Logs"))
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(palette.fgSecondary)
                         Text("\(triggerDeliveries.count)")
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(palette.fgFaint)
                         Spacer()
@@ -1333,7 +1327,7 @@ public struct OrbitMacAutomationsView: View {
                 if isExpanded {
                     if triggerDeliveries.isEmpty {
                         Text(OrbitL10n.tr("No deliveries received yet. Click Test to simulate a sample event."))
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 12))
                             .foregroundStyle(palette.fgMuted)
                             .padding(.vertical, 3)
                     } else {
@@ -1380,13 +1374,13 @@ public struct OrbitMacAutomationsView: View {
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(palette.fgPrimary)
                     if !rel.isEmpty {
-                        Text("· \(rel) \(OrbitL10n.tr("ago"))")
-                            .font(.system(size: 10.5))
+                        Text("· \(rel)")
+                            .font(.system(size: 11))
                             .foregroundStyle(palette.fgFaint)
                     }
                     if multiHost {
                         Text("· \(hostName)")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(palette.fgFaint)
                     }
                 }
@@ -1468,8 +1462,8 @@ public struct OrbitMacAutomationsView: View {
                 emptyCard(OrbitL10n.tr("No active monitor watches"), palette: palette)
             } else {
                 VStack(spacing: 8) {
-                    ForEach(allMonitors, id: \.monitor.monitorId) { entry in
-                        let key = "\(entry.hostId)::\(entry.monitor.monitorId)"
+                    ForEach(allMonitors, id: \.key) { entry in
+                        let key = entry.key
                         let isActive = entry.monitor.status == .active || entry.monitor.status == .paused
                         let isStopping = stoppingMonitorKeys.contains(key)
 
@@ -1495,7 +1489,7 @@ public struct OrbitMacAutomationsView: View {
                                     }
 
                                     Text(monitorDetailDescription(entry.monitor.kind))
-                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .font(.system(size: 12, design: .monospaced))
                                         .foregroundStyle(palette.fgMuted)
                                         .lineLimit(2)
 
@@ -1547,7 +1541,7 @@ public struct OrbitMacAutomationsView: View {
     @ViewBuilder
     private func goalsListBody(nowMs: Int64, multiHost: Bool, palette: OrbitPalette) -> some View {
         VStack(spacing: 10) {
-            ForEach(allGoals, id: \.goal.goalId) { entry in
+            ForEach(allGoals, id: \.key) { entry in
                 let goal = entry.goal
                 let isPaused = goal.status == .paused
                 let isLive = goal.status == .running || goal.status == .verifying
@@ -1587,7 +1581,7 @@ public struct OrbitMacAutomationsView: View {
                                 }
 
                                 Text(goal.objective)
-                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(palette.fgPrimary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
@@ -1657,12 +1651,12 @@ public struct OrbitMacAutomationsView: View {
                         if !goal.criteria.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("\(OrbitL10n.tr("Success Criteria")) (\(passedCriteria)/\(goal.criteria.count))")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(palette.fgMuted)
                                 ForEach(goal.criteria, id: \.id) { criterion in
                                     HStack(alignment: .top, spacing: 6) {
                                         Image(systemName: criterion.passed ? "checkmark.circle.fill" : "circle")
-                                            .font(.system(size: 11.5))
+                                            .font(.system(size: 12))
                                             .foregroundStyle(criterion.passed ? palette.direct : palette.fgFaint)
                                             .padding(.top, 1)
                                         Text(criterion.label)
@@ -1681,7 +1675,7 @@ public struct OrbitMacAutomationsView: View {
                         if let verifyCmd = goal.verifyCommand, !verifyCmd.isEmpty {
                             HStack(spacing: 6) {
                                 Image(systemName: "terminal")
-                                    .font(.system(size: 10.5))
+                                    .font(.system(size: 11))
                                     .foregroundStyle(palette.fgMuted)
                                 Text(verifyCmd)
                                     .font(.system(size: 11, design: .monospaced))
@@ -1702,7 +1696,7 @@ public struct OrbitMacAutomationsView: View {
                         {
                             HStack(alignment: .top, spacing: 7) {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: 12))
                                     .foregroundStyle(palette.warning)
                                     .padding(.top, 1)
                                 Text(reason)
@@ -1729,7 +1723,7 @@ public struct OrbitMacAutomationsView: View {
     @ViewBuilder
     private func timersListBody(nowMs: Int64, multiHost: Bool, palette: OrbitPalette) -> some View {
         VStack(spacing: 8) {
-            ForEach(allTimers, id: \.timer.timerId) { entry in
+            ForEach(allTimers, id: \.key) { entry in
                 let timer = entry.timer
                 let isArmed = timer.state == .armed
                 let countdown = isArmed
@@ -1742,7 +1736,7 @@ public struct OrbitMacAutomationsView: View {
                             Image(systemName: "alarm")
                                 .font(.system(size: 12, weight: .medium))
                             Text(countdown)
-                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                 .monospacedDigit()
                         }
                         .foregroundStyle(isArmed ? palette.accentSky : palette.fgMuted)
@@ -1843,7 +1837,7 @@ public struct OrbitMacAutomationsView: View {
                 }
             } else {
                 VStack(spacing: 12) {
-                    ForEach(allWorkflows, id: \.workflow.runId) { entry in
+                    ForEach(allWorkflows, id: \.key) { entry in
                         workflowRunCard(entry: entry, multiHost: multiHost, palette: palette)
                     }
                 }
@@ -1853,12 +1847,12 @@ public struct OrbitMacAutomationsView: View {
 
     @ViewBuilder
     private func workflowRunCard(
-        entry: (hostId: String, hostName: String, workflow: FfiWorkflowRunRecord),
+        entry: (key: String, hostId: String, hostName: String, workflow: FfiWorkflowRunRecord),
         multiHost: Bool,
         palette: OrbitPalette
     ) -> some View {
         let wf = entry.workflow
-        let key = "\(entry.hostId)::\(wf.runId)"
+        let key = entry.key
         let isActive = wf.status == .pending || wf.status == .running
         let isCollapsed = collapsedWorkflowKeys.contains(key)
         let showAllSteps = expandedAllStepsWorkflowKeys.contains(key)
@@ -1872,7 +1866,7 @@ public struct OrbitMacAutomationsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 7) {
                             Label(workflowKindLabel(wf.kind), systemImage: workflowKindIcon(wf.kind))
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(palette.fgPrimary)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2.5)
@@ -1895,7 +1889,7 @@ public struct OrbitMacAutomationsView: View {
 
                         HStack(spacing: 8) {
                             Text("\(succeededCount)/\(wf.steps.count) \(OrbitL10n.tr("steps succeeded"))")
-                                .font(.system(size: 11.5, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundStyle(palette.fgSecondary)
                             if !wf.workspaceCwd.isEmpty {
@@ -1980,7 +1974,7 @@ public struct OrbitMacAutomationsView: View {
                                     ? OrbitL10n.tr("Show fewer steps")
                                     : OrbitL10n.fmt("Show all %d steps", wf.steps.count)
                             )
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(palette.fgMuted)
                         }
                         .buttonStyle(.plain)
@@ -2019,7 +2013,7 @@ public struct OrbitMacAutomationsView: View {
                 OrbitProviderIcon(provider: step.provider, size: 13)
 
                 Text(step.name.isEmpty ? step.stepId : step.name)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
 
@@ -2036,7 +2030,7 @@ public struct OrbitMacAutomationsView: View {
 
                 if let durationLabel {
                     Text(durationLabel)
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(palette.fgFaint)
                 }
@@ -2046,12 +2040,12 @@ public struct OrbitMacAutomationsView: View {
             HStack(spacing: 6) {
                 if let model = step.model, !model.isEmpty {
                     Text(model)
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.fgMuted)
                         .lineLimit(1)
                 } else {
                     Text(OrbitAutomationsProviderCatalog.label(for: OrbitAutomationsProviderCatalog.slug(for: step.provider)))
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(palette.fgMuted)
                 }
 
@@ -2066,7 +2060,7 @@ public struct OrbitMacAutomationsView: View {
                                 .foregroundStyle(palette.fgFaint)
                         }
                     }
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                 }
 
@@ -2167,7 +2161,7 @@ public struct OrbitMacAutomationsView: View {
     private func emptyCard(_ message: String, palette: OrbitPalette) -> some View {
         OrbitMacSurfaceCard(cornerRadius: 10, fill: palette.subtleFill) {
             Text(message)
-                .font(.system(size: 12.5))
+                .font(.system(size: 13))
                 .foregroundStyle(palette.fgMuted)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 14)
@@ -2178,7 +2172,7 @@ public struct OrbitMacAutomationsView: View {
     @ViewBuilder
     private func statusPill(_ label: String, color: Color) -> some View {
         Text(label)
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(color)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
@@ -2188,7 +2182,7 @@ public struct OrbitMacAutomationsView: View {
     @ViewBuilder
     private func metaChip(_ label: String, palette: OrbitPalette) -> some View {
         Text(label)
-            .font(.system(size: 10.5, weight: .medium))
+            .font(.system(size: 11, weight: .medium))
             .foregroundStyle(palette.fgSecondary)
             .lineLimit(1)
             .padding(.horizontal, 6)

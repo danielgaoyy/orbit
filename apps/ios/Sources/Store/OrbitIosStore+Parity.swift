@@ -441,12 +441,16 @@ extension OrbitIosStore {
     }
 
     public func refreshPersonalAgentBriefingState(openIfDiscovered: Bool = false) {
+        guard let coreRef = core else { return }
+        let capturedEpoch = hostSelectionEpoch
         let targetPrimary = syncedPrimaryRouterSelection?.hostId
             ?? primaryRouterCandidate?.hostId
         Task { @MainActor [weak self] in
             guard let self else { return }
             let fetched = await self.fetchPersonalAgentBriefing(primaryRouterHostId: targetPrimary)
-            guard let fetched else { return }
+            guard self.core === coreRef,
+                  self.hostSelectionEpoch == capturedEpoch,
+                  let fetched else { return }
             self.personalAgentBriefing = fetched
             if openIfDiscovered,
                self.isShowingPersonalAgentSetup,
@@ -1021,12 +1025,16 @@ extension OrbitIosStore {
 
     public func refreshPushDevices() {
         guard let core, let hid = selectedHostId else { return }
+        let hostEpoch = hostSelectionEpoch
         pushBusy = true
         Task { @MainActor [weak self] in
-            let snap: FfiPushDevicesSnapshot? = await Task.detached(priority: .userInitiated) {
+            let snap: FfiPushDevicesSnapshot? = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                 try? core.listPushDevices(hostId: hid)
-            }.value
-            guard let self else { return }
+            }
+            guard let self,
+                  self.core === core,
+                  self.selectedHostId == hid,
+                  self.hostSelectionEpoch == hostEpoch else { return }
             self.pushBusy = false
             if let snap {
                 self.pushDevicesSnapshot = snap
@@ -1036,6 +1044,7 @@ extension OrbitIosStore {
 
     public func updatePushPreferences(_ prefs: PushPreferences) {
         guard let core, let hid = selectedHostId else { return }
+        let hostEpoch = hostSelectionEpoch
         pushBusy = true
         let req = UpdatePushPreferencesRequest(
             preferences: prefs,
@@ -1044,35 +1053,48 @@ extension OrbitIosStore {
         )
         Task { @MainActor [weak self] in
             do {
-                let snap: FfiPushDevicesSnapshot = try await Task.detached(priority: .userInitiated) {
+                let snap: FfiPushDevicesSnapshot = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     try core.updatePushPreferences(hostId: hid, req: req)
-                }.value
-                guard let self else { return }
+                }
+                guard let self,
+                      self.core === core,
+                      self.selectedHostId == hid,
+                      self.hostSelectionEpoch == hostEpoch else { return }
                 self.pushBusy = false
                 self.pushDevicesSnapshot = snap
                 self.hapticLight()
             } catch {
-                self?.pushBusy = false
-                self?.lastError = OrbitErrorFormatter.humanize(error)
+                guard let self,
+                      self.core === core,
+                      self.selectedHostId == hid,
+                      self.hostSelectionEpoch == hostEpoch else { return }
+                self.pushBusy = false
+                self.lastError = OrbitErrorFormatter.humanize(error)
             }
         }
     }
 
     public func sendTestPushNotification() {
         guard let core, let hid = selectedHostId else { return }
+        let hostEpoch = hostSelectionEpoch
         pushBusy = true
         Task { @MainActor [weak self] in
             guard let self else { return }
             let deviceId = await self.resolvePushDeviceId()
             do {
-                let res: PushTestResultView = try await Task.detached(priority: .userInitiated) {
+                let res: PushTestResultView = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     try core.testPushNotification(hostId: hid, deviceId: deviceId)
-                }.value
-                guard self.core === core else { return }
+                }
+                guard self.core === core,
+                      self.selectedHostId == hid,
+                      self.hostSelectionEpoch == hostEpoch else { return }
                 self.pushBusy = false
                 self.hapticSuccess()
                 self.showToast("\(res.delivered)/\(res.attempted) · \(res.detail)")
             } catch {
+                guard self.core === core,
+                      self.selectedHostId == hid,
+                      self.hostSelectionEpoch == hostEpoch else { return }
                 self.pushBusy = false
                 self.lastError = OrbitErrorFormatter.humanize(error)
             }
@@ -1165,6 +1187,8 @@ extension OrbitIosStore {
             || (chosen.hasPendingAsyncWork && manager.isActivityActive
                 && manager.lastPresentedSession?.hostId == target.host.hostId
                 && manager.lastPresentedSession?.agentId == agent.agentId)
+        let resolvedTurnStartedAtMs: Int64? = agent.foregroundStartedAtMs
+            ?? (isActive ? stageState.agentStage?.turns.last?.startedAtMs : nil)
         manager.submitPresentation(.session(.init(
             hostId: target.host.hostId,
             hostName: OrbitFormatters.compactHostLabel(for: target.host, in: hosts),
@@ -1173,7 +1197,8 @@ extension OrbitIosStore {
             providerLabel: agent.providerLabel,
             statusLabel: agent.statusLabel,
             isRunning: effectivelyRunning,
-            pendingDecisionCount: pending
+            pendingDecisionCount: pending,
+            turnStartedAtMs: resolvedTurnStartedAtMs
         )))
     }
 
@@ -1214,11 +1239,16 @@ extension OrbitIosStore {
             activeSessionUsage = nil
             return
         }
+        let hostEpoch = hostSelectionEpoch
         Task { @MainActor [weak self] in
-            let usage: SessionUsage? = await Task.detached(priority: .utility) {
+            let usage: SessionUsage? = await OrbitCoreExecutor.shared.run(lane: .utility) {
                 try? core.getSessionUsage(hostId: hid, agentId: aid)
-            }.value
-            guard let self, self.selectedHostId == hid, self.selectedAgentId == aid else { return }
+            }
+            guard let self,
+                  self.core === core,
+                  self.hostSelectionEpoch == hostEpoch,
+                  self.selectedHostId == hid,
+                  self.selectedAgentId == aid else { return }
             self.activeSessionUsage = usage
         }
     }
@@ -1326,12 +1356,15 @@ extension OrbitIosStore {
         }
         usageInsightsFetchEpoch &+= 1
         let epoch = usageInsightsFetchEpoch
+        let hostEpoch = hostSelectionEpoch
         Task { @MainActor [weak self] in
             guard let self else { return }
             let snapshot: FfiUsageInsightsSnapshot? = await self.runOnCoreRpcQueue {
                 try? core.getUsageInsights(hostId: hid, days: targetDays)
             }
-            guard self.usageInsightsFetchEpoch == epoch,
+            guard self.core === core,
+                  self.hostSelectionEpoch == hostEpoch,
+                  self.usageInsightsFetchEpoch == epoch,
                   self.selectedHostId == hid,
                   self.usageInsightsDays == targetDays else {
                 return
@@ -1353,61 +1386,62 @@ extension OrbitIosStore {
         let busySnap = isActiveAgentTurnBusy
         let useServerQueue = currentHostDetail?.host.supportsServerQueue == true
         hapticLight()
-        coreWriteQueue.async { [weak self] in
-            let composed = core.composePrompt(
-                req: FfiComposePromptRequest(
-                    provider: providerSnap,
-                    rawText: "/compact",
-                    explicitDirective: .compact,
-                    hostId: hid,
-                    cwd: cwdSnap,
-                    contexts: [],
-                    quotes: [],
-                    pastes: []
-                )
+        Task { @MainActor [weak self] in
+            let item = QueuedPromptItem(
+                text: "/compact",
+                slashDirective: .compact,
+                attachedContexts: [],
+                quotedDiffSnippets: []
             )
-            guard !composed.isEmpty else { return }
-            if busySnap {
-                let item = QueuedPromptItem(
-                    text: "/compact",
-                    slashDirective: .compact,
-                    attachedContexts: [],
-                    quotedDiffSnippets: []
+            let composed: FfiComposedPrompt = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                let composed = core.composePrompt(
+                    req: FfiComposePromptRequest(
+                        provider: providerSnap,
+                        rawText: "/compact",
+                        explicitDirective: .compact,
+                        hostId: hid,
+                        cwd: cwdSnap,
+                        contexts: [],
+                        quotes: [],
+                        pastes: []
+                    )
                 )
-                if useServerQueue {
-                    _ = core.enqueuePrompt(
+                guard !composed.isEmpty else { return composed }
+                if busySnap {
+                    if useServerQueue {
+                        _ = core.enqueuePrompt(
+                            hostId: hid,
+                            agentId: aid,
+                            prompt: composed.wirePrompt,
+                            displayPrompt: composed.displayPrompt,
+                            badges: composed.badges,
+                            queueId: item.id
+                        )
+                    }
+                } else {
+                    core.sendPromptWithMeta(
                         hostId: hid,
                         agentId: aid,
                         prompt: composed.wirePrompt,
                         displayPrompt: composed.displayPrompt,
-                        badges: composed.badges,
-                        queueId: item.id
+                        badges: composed.badges
                     )
                 }
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let key = "\(hid)::\(aid)"
-                    var queue = self.queuedPromptsByAgent[key] ?? []
-                    queue.append(item)
-                    self.queuedPromptsByAgent[key] = queue
-                    self.showToast("Queued /compact after current turn")
-                }
+                return composed
+            }
+            guard let self, self.core === core, !composed.isEmpty else { return }
+            if busySnap {
+                let key = "\(hid)::\(aid)"
+                var queue = self.queuedPromptsByAgent[key] ?? []
+                queue.append(item)
+                self.queuedPromptsByAgent[key] = queue
+                self.showToast("Queued /compact after current turn")
             } else {
-                core.sendPromptWithMeta(
-                    hostId: hid,
-                    agentId: aid,
-                    prompt: composed.wirePrompt,
-                    displayPrompt: composed.displayPrompt,
-                    badges: composed.badges
-                )
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if aid == self.selectedAgentId {
-                        self.reloadAgentStage(hostId: hid, agentId: aid)
-                    }
-                    self.timelineChangedSubject.send((hostId: hid, agentId: aid))
-                    self.showToast("Compacting context…")
+                if self.selectedHostId == hid && aid == self.selectedAgentId {
+                    self.reloadAgentStage(hostId: hid, agentId: aid)
                 }
+                self.timelineChangedSubject.send((hostId: hid, agentId: aid))
+                self.showToast("Compacting context…")
             }
         }
     }

@@ -470,4 +470,74 @@ final class OrbitSidePanelScopeTests: XCTestCase {
         XCTAssertEqual(reopenedTerminal?.id, "term:1")
         XCTAssertEqual(reopenedTerminal?.cwd, worktreeCwd)
     }
+
+    @MainActor
+    func testPinnedOrderGuardUserBackgroundOpenMruCleanupAndCrossHostRemoveSubagentTabs() {
+        let store = OrbitSidePanelScopeStore(defaults: nil)
+        store.setActiveScope(hostId: "host-a", agentId: "ag-root")
+
+        // 1. Pinned-order guard: `reorderTabs` must NEVER place an unpinned tab before a pinned tab.
+        store.openTab(OrbitSidePanelTab(id: "pinned-1", kind: .review, title: "Review", isPinned: true))
+        store.openTab(OrbitSidePanelTab(id: "pinned-2", kind: .files, title: "Files", isPinned: true))
+        store.openTab(OrbitSidePanelTab(id: "unpinned-1", kind: .terminal, title: "Term 1"))
+        store.openTab(OrbitSidePanelTab(id: "unpinned-2", kind: .browser, title: "Docs"))
+        XCTAssertEqual(store.tabs.map(\.id), ["pinned-1", "pinned-2", "unpinned-1", "unpinned-2"])
+
+        store.reorderTabs(sourceId: "unpinned-2", targetId: "pinned-1", insertAfter: false)
+        XCTAssertEqual(
+            Array(store.tabs.prefix(2).map(\.id)),
+            ["pinned-1", "pinned-2"],
+            "Unpinned tab must never land before pinned tabs"
+        )
+        XCTAssertEqual(store.tabs.map(\.id), ["pinned-1", "pinned-2", "unpinned-2", "unpinned-1"])
+
+        // Pinned tab dragged past unpinned tab clamps inside the pinned prefix.
+        store.reorderTabs(sourceId: "pinned-1", targetId: "unpinned-1", insertAfter: true)
+        XCTAssertEqual(store.tabs.map(\.id), ["pinned-2", "pinned-1", "unpinned-2", "unpinned-1"])
+
+        // 2. `activate: false` honored even when `source == .user` (e.g., Cmd+Click background tab open).
+        store.selectTab(id: "pinned-2")
+        XCTAssertEqual(store.activeTab?.id, "pinned-2")
+        store.openTab(
+            OrbitSidePanelTab(id: "bg-file", kind: .fileViewer, title: "Main.swift", targetId: "Main.swift"),
+            source: .user,
+            activate: false
+        )
+        XCTAssertTrue(store.isOpen)
+        XCTAssertEqual(store.activeTab?.id, "pinned-2", "User background open (activate: false) must preserve active tab")
+        XCTAssertTrue(store.tabs.contains(where: { $0.id == "bg-file" }))
+
+        // 3. `mruTabIds` remaps optimistic subagent IDs cleanly and strips removed subagent IDs.
+        store.openTab(
+            OrbitSidePanelTab(id: "subagent:opt_worker", kind: .subagent, title: "Worker", targetId: "opt_worker")
+        )
+        XCTAssertEqual(store.activeState.mruTabIds.first, "subagent:opt_worker")
+        store.remapOptimisticScope(hostId: "host-a", oldAgentId: "opt_worker", newAgentId: "ag_worker")
+        XCTAssertFalse(store.activeState.mruTabIds.contains("subagent:opt_worker"))
+        XCTAssertTrue(store.activeState.mruTabIds.contains("subagent:ag_worker"))
+
+        // 4. Cross-host `removeSubagentTabs` checks `(tab.hostId ?? scope.hostId) == cleanHost`.
+        store.openTab(
+            OrbitSidePanelTab(
+                id: "peer:ag_worker",
+                kind: .peerSplit,
+                title: "Remote Peer",
+                targetId: "ag_worker",
+                hostId: "host-b"
+            )
+        )
+        // Removing `ag_worker` on `host-a` removes ONLY `host-a`'s subagent tab and keeps `host-b`'s peer tab!
+        store.removeSubagentTabs(hostId: "host-a", agentId: "ag_worker")
+        XCTAssertFalse(store.tabs.contains(where: { $0.id == "subagent:ag_worker" }))
+        XCTAssertFalse(store.activeState.mruTabIds.contains("subagent:ag_worker"))
+        XCTAssertTrue(
+            store.tabs.contains(where: { $0.id == "peer:ag_worker" && $0.hostId == "host-b" }),
+            "Cross-host peer tab on host-b must not be deleted when pruning host-a"
+        )
+
+        // Removing `ag_worker` on `host-b` finds and removes the cross-host tab hosted inside `host-a`'s scope!
+        store.removeSubagentTabs(hostId: "host-b", agentId: "ag_worker")
+        XCTAssertFalse(store.tabs.contains(where: { $0.id == "peer:ag_worker" }))
+        XCTAssertFalse(store.activeState.mruTabIds.contains("peer:ag_worker"))
+    }
 }

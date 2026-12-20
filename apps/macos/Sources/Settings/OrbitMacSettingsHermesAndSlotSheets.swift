@@ -293,7 +293,7 @@ struct OrbitHermesCredentialsSectionContent: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(OrbitL10n.tr("External Hermes Gateway Bridge"))
                         .font(.system(size: 13, weight: .medium))
-                    Text(OrbitL10n.tr("Export MCP HTTP YAML, ACP toolset config, SOUL.md, and SKILL.md snippets for connecting an external Hermes Gateway."))
+                    Text(OrbitL10n.tr("Export MCP HTTP YAML, bridge toolset config, SOUL.md, and SKILL.md snippets for connecting an external Hermes Gateway."))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }

@@ -152,8 +152,16 @@ public struct OrbitMacWorktreeHandoffSheet: View {
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(palette.fgMuted)
                                 TextField(OrbitL10n.tr("e.g. feat/handoff-branch"), text: $branchName)
-                                    .textFieldStyle(.roundedBorder)
+                                    .textFieldStyle(.plain)
                                     .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(palette.hairline, lineWidth: 0.5)
+                                    )
                                     .disabled(isExecuting)
                             }
                         }
@@ -317,7 +325,7 @@ public struct OrbitMacWorktreeHandoffSheet: View {
                                     .background(palette.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             } else {
                                 OrbitMacSurfaceCard(cornerRadius: 10, fill: palette.elevated) {
-                                    VStack(spacing: 0) {
+                                    LazyVStack(spacing: 0) {
                                         ForEach(Array(preview.files.enumerated()), id: \.offset) { idx, file in
                                             if idx > 0 { OrbitMacHairline() }
                                             HStack(spacing: 8) {
@@ -326,7 +334,7 @@ public struct OrbitMacWorktreeHandoffSheet: View {
                                                     .foregroundStyle(fileStatusColor(file, palette: palette))
                                                     .frame(width: 22, alignment: .center)
                                                 Text(file.path)
-                                                    .font(.system(size: 11.5, design: .monospaced))
+                                                    .font(.system(size: 12, design: .monospaced))
                                                     .foregroundStyle(palette.fgPrimary)
                                                     .lineLimit(1)
                                                     .truncationMode(.middle)
@@ -340,10 +348,10 @@ public struct OrbitMacWorktreeHandoffSheet: View {
                                                         .background(palette.warning.opacity(0.16), in: Capsule())
                                                 }
                                                 Text("+\(file.insertions)")
-                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .font(.system(size: 11, design: .monospaced))
                                                     .foregroundStyle(palette.added)
                                                 Text("-\(file.deletions)")
-                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .font(.system(size: 11, design: .monospaced))
                                                     .foregroundStyle(palette.removed)
                                             }
                                             .padding(.horizontal, 10)
@@ -406,7 +414,7 @@ public struct OrbitMacWorktreeHandoffSheet: View {
             Image(systemName: "arrow.triangle.branch")
                 .font(.system(size: 10))
             Text(label)
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
                 .lineLimit(1)
         }
         .foregroundStyle(palette.fgPrimary)
@@ -438,6 +446,7 @@ public struct OrbitMacWorktreeHandoffSheet: View {
             return
         }
         isLoadingPreview = true
+        outcome = nil
         errorMessage = nil
         allowThreeWayConflicts = false
         defer { isLoadingPreview = false }

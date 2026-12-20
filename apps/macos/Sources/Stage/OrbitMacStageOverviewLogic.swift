@@ -1190,7 +1190,7 @@ public enum OrbitMacStageOverviewLogic {
         return (cleanPath.isEmpty ? hostPort : "\(hostPort)\(cleanPath)", hostPort)
     }
 
-    private struct CachedRfc3339Formatters {
+    private struct CachedRfc3339Formatters: @unchecked Sendable {
         let fractional: ISO8601DateFormatter
         let standard: ISO8601DateFormatter
     }

@@ -593,7 +593,7 @@ extension OrbitMacAppStore {
         case .claudeCode: return "claude_code"
         case .codex: return "codex"
         case .antigravity: return "antigravity"
-        case .openCode: return "open_code"
+        case .openCode: return "opencode"
         case .geminiCli: return "gemini_cli"
         case .cursorAgent: return "cursor_agent"
         case .copilot: return "copilot"

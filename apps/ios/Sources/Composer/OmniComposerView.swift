@@ -478,7 +478,7 @@ struct OmniComposerView: View {
                         maxSelectionCount: 8,
                         matching: .images
                     )
-                    .onChange(of: selectedPhotoItems) { items in
+                    .onChange(of: selectedPhotoItems) { _, items in
                         handlePickedPhotos(items)
                     }
             }
@@ -582,7 +582,7 @@ struct OmniComposerView: View {
             .presentationBackground(palette.canvas)
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
-            .onChange(of: currentDraftScope) { _ in
+            .onChange(of: currentDraftScope) {
                 extraDirDraft = ""
                 isExtraDirsSheetPresented = false
             }
@@ -594,7 +594,7 @@ struct OmniComposerView: View {
             }
             .ignoresSafeArea()
         }
-        .onChange(of: isComposerModalPresented) { presented in
+        .onChange(of: isComposerModalPresented) { _, presented in
             store.isComposerModalPresented = presented
         }
         #if DEBUG
@@ -633,7 +633,7 @@ struct OmniComposerView: View {
             voiceController.invalidate()
             store.isComposerModalPresented = false
         }
-        .onChange(of: currentDraftScope) { _ in
+        .onChange(of: currentDraftScope) {
             dismissedTriggerSignature = nil
             clearAutocompleteState(clearMentionCache: true)
             voiceController.invalidate()
@@ -644,7 +644,7 @@ struct OmniComposerView: View {
             queueContentHeight = 0
             refreshAutocompleteCache()
         }
-        .onChange(of: store.activeQueuedPrompts.map(\.id)) { ids in
+        .onChange(of: store.activeQueuedPrompts.map(\.id)) { _, ids in
             let idSet = Set(ids)
             if let expandedId = expandedQueuedPromptId, !idSet.contains(expandedId) {
                 expandedQueuedPromptId = nil
@@ -662,14 +662,14 @@ struct OmniComposerView: View {
                 queueContentHeight = 0
             }
         }
-        .onChange(of: isQueueGestureActive) { active in
+        .onChange(of: isQueueGestureActive) { _, active in
             // System gesture cancellation (e.g. incoming call, scroll conflict, sheet dismiss)
             // must discard the drag safely rather than committing an unintended reorder.
             if !active && draggedQueueItemId != nil {
                 resetQueueDragState()
             }
         }
-        .onChange(of: sqliteScopeFingerprint) { _ in
+        .onChange(of: sqliteScopeFingerprint) {
             composer.activateSqliteDraftScope(
                 hostId: store.selectedHostId,
                 agentId: store.selectedAgentId,
@@ -678,7 +678,7 @@ struct OmniComposerView: View {
                 store: store
             )
         }
-        .onChange(of: scenePhase) { phase in
+        .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
                 if voiceController.isRecording {
                     voiceController.stopRecording(discard: false)
@@ -687,7 +687,7 @@ struct OmniComposerView: View {
                 composer.flushSqliteDraftNow(store: store)
             }
         }
-        .onChange(of: composer.text) { newText in
+        .onChange(of: composer.text) { _, newText in
             let utf16Len = newText.utf16.count
             if !composer.isFocused || cursorUtf16Offset > utf16Len {
                 cursorUtf16Offset = utf16Len
@@ -696,7 +696,7 @@ struct OmniComposerView: View {
         }
         .onChange(
             of: "\(composer.text.utf16.count):\(composer.text.hashValue):\(cursorUtf16Offset):\(store.activeCwd):\(store.composerWorkspaceId ?? ""):\(store.workspaceFilesList.count):\(store.gitReview != nil ? 1 : 0)"
-        ) { _ in
+        ) {
             refreshAutocompleteCache()
         }
     }
@@ -985,7 +985,7 @@ struct OmniComposerView: View {
                     GeometryReader { geo in
                         Color.clear
                             .onAppear { queueContentHeight = geo.size.height }
-                            .onChange(of: geo.size.height) { newHeight in
+                            .onChange(of: geo.size.height) { _, newHeight in
                                 if abs(newHeight - queueContentHeight) > 0.5 {
                                     queueContentHeight = newHeight
                                 }
@@ -993,7 +993,7 @@ struct OmniComposerView: View {
                     }
                 }
             }
-            .onChange(of: draggedQueueTargetIndex) { targetIdx in
+            .onChange(of: draggedQueueTargetIndex) { _, targetIdx in
                 guard canScrollTray, draggedQueueItemId != nil, queuedList.indices.contains(targetIdx) else { return }
                 let targetId = queuedList[targetIdx].id
                 OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
@@ -1108,7 +1108,7 @@ struct OmniComposerView: View {
             GeometryReader { geo in
                 Color.clear
                     .onAppear { queueRowHeights[item.id] = geo.size.height }
-                    .onChange(of: geo.size.height) { newHeight in
+                    .onChange(of: geo.size.height) { _, newHeight in
                         if abs((queueRowHeights[item.id] ?? 0) - newHeight) > 0.5 {
                             queueRowHeights[item.id] = newHeight
                         }
@@ -2920,7 +2920,8 @@ private final class OrbitComposerThumbnailCache {
         }
         let task = Task<UIImage?, Never> {
             await Task.detached(priority: .userInitiated) {
-                UIImage(data: data)
+                guard let raw = UIImage(data: data) else { return nil }
+                return await raw.byPreparingForDisplay() ?? raw
             }.value
         }
         inflightTasks[key] = task

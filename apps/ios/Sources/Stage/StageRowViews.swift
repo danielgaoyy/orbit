@@ -2189,7 +2189,7 @@ enum OrbitStageRowBuilder {
                     case "svg": return .svg
                     case "graphviz", "dot": return .graphviz
                     default:
-                        return contentHash.isEmpty ? detectDiagramKind(language: language, source: rawCode) : nil
+                        return contentHash.isEmpty ? OrbitDiagramClassifier.detect(language: language, source: rawCode) : nil
                     }
                 }()
                 if let diagramKind = resolvedDiagramKind {
@@ -2627,12 +2627,42 @@ enum OrbitStageRowBuilder {
 @MainActor
 final class StageRowExpansionStore: ObservableObject {
     private var groups: [String: StageGroupExpansion] = [:]
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pruneToUserCustomizedOnly()
+            }
+        }
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
 
     fileprivate func group(for id: String) -> StageGroupExpansion {
         if let group = groups[id] { return group }
+        if groups.count >= 512 {
+            pruneToUserCustomizedOnly()
+        }
         let group = StageGroupExpansion()
         groups[id] = group
         return group
+    }
+
+    /// Prunes entries without an explicit user toggle (or trims to <= 128 on memory pressure).
+    func pruneToUserCustomizedOnly() {
+        groups = groups.filter { $0.value.userExpanded != nil }
+        if groups.count > 128 {
+            groups.removeAll()
+        }
     }
 
     func reset() {
@@ -3111,7 +3141,7 @@ private struct StageRowStepGroupHostView: View {
         )
         .equatable()
         .onAppear { expansion.expandByDefaultIfNeeded(shouldDefaultExpand) }
-        .onChange(of: shouldDefaultExpand) { next in
+        .onChange(of: shouldDefaultExpand) { _, next in
             expansion.expandByDefaultIfNeeded(next)
         }
     }
@@ -3134,27 +3164,24 @@ private struct ScopedStageFilePreviewRequest: Identifiable, Equatable {
 private struct ScopedStageFilePreviewSheet: View {
     let request: ScopedStageFilePreviewRequest
     let readFile: @MainActor (_ hostId: String, _ cwd: String, _ path: String) async -> OrbitScopedOutcome<FfiWorkspaceFile>
+    let highlightCode: @MainActor (_ language: String, _ code: String) async -> FfiHighlightedCode?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var file: FfiWorkspaceFile? = nil
     @State private var decodedImage: UIImage? = nil
     @State private var isDecodingImage: Bool = false
-    @State private var textLines: [String] = []
-    @State private var highlightedByLine: [Int: [FfiHighlightedToken]] = [:]
+    @State private var codeModel = OrbitVirtualCodeModel()
+    @State private var codeModelVersion: UInt64 = 0
+    @State private var highlightGeneration: UInt64 = 0
     @State private var errorMessage: String? = nil
     @State private var isLoading: Bool = true
-    @State private var didJumpToTargetLine: Bool = false
 
     private var targetLineRange: ClosedRange<Int>? {
         guard let start = request.line, start > 0 else { return nil }
         let end = max(start, request.endLine ?? start)
         return start...end
-    }
-
-    private var lineNumberColumnWidth: CGFloat {
-        let digits = max(2, String(max(textLines.count, 1)).count)
-        return CGFloat(digits) * 8 + 8
     }
 
     private static func formatBytes(_ bytes: UInt64) -> String {
@@ -3163,52 +3190,26 @@ private struct ScopedStageFilePreviewSheet: View {
         return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
     }
 
-    nonisolated private static func decodeBoundedBase64Image(_ base64: String, maxPixelSize: Int = 2560) -> UIImage? {
+    nonisolated private static func decodeBoundedBase64Image(_ base64: String, maxPixelSize: Int = 2560) async -> UIImage? {
         guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) else {
             return nil
         }
-        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-            ]
-            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                return UIImage(cgImage: cgImage)
+        let rawImage: UIImage? = {
+            if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+                ]
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                    return UIImage(cgImage: cgImage)
+                }
             }
-        }
-        return UIImage(data: data)
-    }
-
-    private func attributedLine(index: Int, raw: String) -> AttributedString {
-        let lineNum = index + 1
-        guard let tokens = highlightedByLine[lineNum], !tokens.isEmpty else {
-            var plain = AttributedString(raw.isEmpty ? " " : raw)
-            plain.foregroundColor = palette.fgPrimary
-            return plain
-        }
-        var combined = AttributedString()
-        for token in tokens {
-            guard !token.text.isEmpty else { continue }
-            var piece = AttributedString(token.text)
-            let hex = palette.isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
-            piece.foregroundColor = hex.isEmpty ? palette.fgPrimary : Color(hex: hex)
-            if token.bold && token.italic {
-                piece.font = OrbitTypography.codeItalic(.semibold)
-            } else if token.bold {
-                piece.font = OrbitTypography.code(.semibold)
-            } else if token.italic {
-                piece.font = OrbitTypography.codeItalic(.regular)
-            }
-            combined.append(piece)
-        }
-        if combined.characters.isEmpty {
-            var empty = AttributedString(" ")
-            empty.foregroundColor = palette.fgPrimary
-            return empty
-        }
-        return combined
+            return UIImage(data: data)
+        }()
+        guard let rawImage else { return nil }
+        return await rawImage.byPreparingForDisplay() ?? rawImage
     }
 
     var body: some View {
@@ -3300,8 +3301,8 @@ private struct ScopedStageFilePreviewSheet: View {
                                         .font(OrbitTypography.meta(.regular))
                                         .foregroundStyle(palette.fgMuted)
                                         .monospacedDigit()
-                                    if !textLines.isEmpty {
-                                        Text("· \(OrbitL10n.fmt("%d lines", textLines.count))")
+                                    if codeModel.lineCount > 0 {
+                                        Text("· \(OrbitL10n.fmt("%d lines", codeModel.lineCount))")
                                             .font(OrbitTypography.meta(.regular))
                                             .foregroundStyle(palette.fgMuted)
                                             .monospacedDigit()
@@ -3316,7 +3317,7 @@ private struct ScopedStageFilePreviewSheet: View {
                                             .monospacedDigit()
                                     }
                                     Spacer(minLength: 0)
-                                    if let target = request.line, target > textLines.count {
+                                    if let target = request.line, target > codeModel.lineCount {
                                         Text(OrbitL10n.fmt("Line %d is outside the loaded preview.", target))
                                             .font(OrbitTypography.meta(.regular))
                                             .foregroundStyle(palette.warning)
@@ -3329,58 +3330,40 @@ private struct ScopedStageFilePreviewSheet: View {
                                 OrbitHairline()
                             }
 
-                            ScrollViewReader { proxy in
-                                ScrollView(.vertical, showsIndicators: true) {
-                                    ScrollView(.horizontal, showsIndicators: true) {
-                                        LazyVStack(alignment: .leading, spacing: 0) {
-                                            ForEach(textLines.indices, id: \.self) { idx in
-                                                let lineNum = idx + 1
-                                                let isTargeted = targetLineRange?.contains(lineNum) ?? false
-                                                HStack(alignment: .top, spacing: OrbitSpacing.sm) {
-                                                    Text("\(lineNum)")
-                                                        .font(OrbitTypography.code(.regular))
-                                                        .foregroundStyle(isTargeted ? palette.fgPrimary : palette.fgMuted)
-                                                        .monospacedDigit()
-                                                        .frame(width: lineNumberColumnWidth, alignment: .trailing)
-                                                        .accessibilityHidden(true)
-
-                                                    Text(attributedLine(index: idx, raw: textLines[idx]))
-                                                        .font(OrbitTypography.code(.regular))
-                                                        .textSelection(.enabled)
-                                                        .fixedSize(horizontal: true, vertical: false)
-                                                }
-                                                .padding(.horizontal, OrbitSpacing.md)
-                                                .padding(.vertical, 2)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .background(
-                                                    isTargeted
-                                                        ? palette.primary.opacity(palette.isDark ? 0.14 : 0.08)
-                                                        : Color.clear
-                                                )
-                                                .overlay(alignment: .leading) {
-                                                    if isTargeted {
-                                                        Rectangle()
-                                                            .fill(palette.primary)
-                                                            .frame(width: 2)
-                                                    }
-                                                }
-                                                .id(lineNum)
-                                            }
-                                        }
-                                        .padding(.vertical, OrbitSpacing.sm)
-                                    }
-                                }
-                                .onAppear {
-                                    guard !didJumpToTargetLine,
-                                          let target = request.line,
-                                          target > 0,
-                                          target <= textLines.count else {
+                            OrbitCodeTableView(
+                                model: codeModel,
+                                modelVersion: codeModelVersion,
+                                path: file.path,
+                                language: file.language,
+                                targetStartLine: targetLineRange?.lowerBound,
+                                targetEndLine: targetLineRange?.upperBound,
+                                isLoadingNextChunk: false,
+                                canLoadNextChunk: false,
+                                hasTerminalPreview: false,
+                                palette: palette,
+                                dynamicTypeSize: dynamicTypeSize,
+                                onRequestHighlightPage: { pageIdx, codeSlice, expectedGen in
+                                    let lang = file.language
+                                    let lowerLang = lang.lowercased()
+                                    guard lowerLang != "text", lowerLang != "plaintext", !codeSlice.isEmpty else {
+                                        codeModel.markPageHighlighted(pageIdx)
                                         return
                                     }
-                                    didJumpToTargetLine = true
-                                    proxy.scrollTo(target, anchor: .center)
-                                }
-                            }
+                                    Task { @MainActor in
+                                        let result = await highlightCode(lang, codeSlice)
+                                        guard expectedGen == highlightGeneration else { return }
+                                        if let result, !result.lines.isEmpty {
+                                            codeModel.applyHighlightedPage(pageIndex: pageIdx, lines: result.lines)
+                                        } else {
+                                            codeModel.markPageHighlighted(pageIdx)
+                                        }
+                                        codeModelVersion &+= 1
+                                    }
+                                },
+                                onRequestNextChunk: {},
+                                highlightGeneration: highlightGeneration
+                            )
+                            .background(palette.code)
                         }
                     }
                 } else {
@@ -3406,9 +3389,7 @@ private struct ScopedStageFilePreviewSheet: View {
                 file = nil
                 decodedImage = nil
                 isDecodingImage = false
-                textLines = []
-                highlightedByLine = [:]
-                didJumpToTargetLine = false
+                highlightGeneration &+= 1
 
                 let outcome = await readFile(request.hostId, request.cwd, request.path)
                 guard !Task.isCancelled else { return }
@@ -3421,27 +3402,20 @@ private struct ScopedStageFilePreviewSheet: View {
                 case let .success(loaded):
                     file = loaded
                     if loaded.contentKind == "text" {
-                        let content = loaded.content
-                        let rawHighlights = loaded.highlightedLines
-                        let prepared = await Task.detached(priority: .userInitiated) { () -> ([String], [Int: [FfiHighlightedToken]]) in
-                            let split = content.components(separatedBy: .newlines)
-                            var map: [Int: [FfiHighlightedToken]] = [:]
-                            map.reserveCapacity(rawHighlights.count)
-                            for hl in rawHighlights {
-                                map[Int(hl.lineNumber)] = hl.tokens
-                            }
-                            return (split, map)
-                        }.value
-                        guard !Task.isCancelled else { return }
-                        textLines = prepared.0
-                        highlightedByLine = prepared.1
+                        let freshModel = OrbitVirtualCodeModel()
+                        freshModel.reset(
+                            content: loaded.content,
+                            initialHighlighted: loaded.highlightedLines
+                        )
+                        codeModel = freshModel
+                        codeModelVersion &+= 1
                         isLoading = false
                     } else if loaded.contentKind == "image" {
                         isLoading = false
                         isDecodingImage = true
                         let base64 = loaded.content
                         let img = await Task.detached(priority: .userInitiated) {
-                            Self.decodeBoundedBase64Image(base64)
+                            await Self.decodeBoundedBase64Image(base64)
                         }.value
                         guard !Task.isCancelled else { return }
                         decodedImage = img
@@ -3980,7 +3954,7 @@ struct StageScopedConversationView: View {
                 }
                 .environment(\.orbitManualDisclosureHandler, disclosureHandler)
                 .modifier(ScopedScrollPhaseObserverModifier(isInteracting: $isScrollPhaseInteracting))
-                .onChange(of: isScrollPhaseInteracting) { interacting in
+                .onChange(of: isScrollPhaseInteracting) { _, interacting in
                     if !interacting && isBottomAnchorVisible {
                         wasPinnedToBottom = true
                     }
@@ -4019,22 +3993,22 @@ struct StageScopedConversationView: View {
                     coalescedFollowTask?.cancel()
                     coalescedFollowTask = nil
                 }
-                .onChange(of: currentProjection) { nextProjection in
+                .onChange(of: currentProjection) { _, nextProjection in
                     syncProjectionIfNeeded(using: nextProjection)
                 }
-                .onChange(of: currentPermissionsKey) { nextPermissions in
+                .onChange(of: currentPermissionsKey) { _, nextPermissions in
                     if cachedPermissionsKey != nextPermissions {
                         cachedPendingPermissionIds = Set(nextPermissions)
                         cachedPermissionsKey = nextPermissions
                     }
                 }
-                .onChange(of: currentHostsKey) { _ in
+                .onChange(of: currentHostsKey) {
                     syncHostDisplayNamesIfNeeded()
                 }
-                .onChange(of: currentActionsKey) { _ in
+                .onChange(of: currentActionsKey) {
                     syncActionsIfNeeded()
                 }
-                .onChange(of: scopeKey) { _ in
+                .onChange(of: scopeKey) {
                     expansionStore.reset()
                     cachedProjectionKey = ""
                     cachedActionsScopeKey = ""
@@ -4047,10 +4021,10 @@ struct StageScopedConversationView: View {
                     coalescedFollowTask = nil
                     scheduleInitialScroll(proxy: proxy)
                 }
-                .onChange(of: contentRevisionToken) { _ in
+                .onChange(of: contentRevisionToken) {
                     scheduleCoalescedScopedFollow(proxy: proxy)
                 }
-                .onChange(of: activityWave) { _ in
+                .onChange(of: activityWave) {
                     scheduleCoalescedScopedFollow(proxy: proxy)
                 }
                 .overlay(alignment: .bottom) {
@@ -4110,6 +4084,15 @@ struct StageScopedConversationView: View {
                         hostId: reqHostId,
                         cwd: reqCwd,
                         path: path
+                    )
+                },
+                highlightCode: { [weak storeRef] language, code in
+                    guard let storeRef else { return nil }
+                    return await storeRef.highlightWorkspaceCode(
+                        language: language,
+                        code: code,
+                        maxLines: UInt32(OrbitVirtualCodeModel.highlightPageLines),
+                        plainLineNumbers: []
                     )
                 }
             )

@@ -202,21 +202,28 @@ extension OrbitIosStore {
         return curatedWorkspaces(forHostId: hid, rootCwd: activeProjectRoot)
     }
 
+    /// Pure in-memory board lookup (never spawns FFI tasks during SwiftUI `body`).
     public func workspaceBoard(for workspaceId: String, hostId: String? = nil) -> FfiWorkspaceBoardSnapshot? {
         let resolvedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hid = (resolvedHost?.isEmpty == false) ? resolvedHost : selectedHostId
         guard let hid, !hid.isEmpty, !workspaceId.isEmpty else { return nil }
+        let key = WorkspaceEventsKey(hostId: hid, workspaceId: workspaceId)
         if let snap = detail(forHostId: hid)?.workspaceBoards[workspaceId] {
             return snap
         }
-        let key = WorkspaceEventsKey(hostId: hid, workspaceId: workspaceId)
-        scheduleWorkspaceBoardRefresh(for: workspaceId, hostId: hid)
         return workspaceBoardsCache[key]
     }
 
-    func scheduleWorkspaceBoardRefresh(for workspaceId: String, hostId: String) {
+    public func scheduleWorkspaceBoardRefresh(for workspaceId: String, hostId: String, force: Bool = false) {
         guard let core, !hostId.isEmpty, !workspaceId.isEmpty else { return }
         let key = WorkspaceEventsKey(hostId: hostId, workspaceId: workspaceId)
+        if !force {
+            if detail(forHostId: hostId)?.workspaceBoards[workspaceId] != nil
+                || workspaceBoardsCache[key] != nil
+                || absentWorkspaceBoardKeys.contains(key) {
+                return
+            }
+        }
         guard !inflightWorkspaceBoardKeys.contains(key) else { return }
         inflightWorkspaceBoardKeys.insert(key)
         Task { @MainActor [weak self] in
@@ -226,24 +233,29 @@ extension OrbitIosStore {
             guard let self else { return }
             self.inflightWorkspaceBoardKeys.remove(key)
             guard self.core === core, self.hosts.contains(where: { $0.hostId == hostId }) else { return }
-            if let snap, self.workspaceBoardsCache[key] != snap {
-                self.workspaceBoardsCache[key] = snap
+            if let snap {
+                self.absentWorkspaceBoardKeys.remove(key)
+                if self.workspaceBoardsCache[key] != snap {
+                    self.workspaceBoardsCache[key] = snap
+                }
+            } else {
+                // Negative-cache tombstone so workspaces without `BOARD.md` never re-query in loops.
+                self.absentWorkspaceBoardKeys.insert(key)
             }
         }
     }
 
+    /// Pure in-memory workspace events lookup (never spawns FFI tasks or mutates recency during SwiftUI `body`).
     public func workspaceEvents(for workspaceId: String, hostId: String? = nil) -> [FfiWorkspaceEvent] {
         guard let hid = hostId ?? selectedHostId, !hid.isEmpty else { return [] }
         let key = WorkspaceEventsKey(hostId: hid, workspaceId: workspaceId)
-        if workspaceEventsCache[key] != nil { touchWorkspaceEvents(key) }
-        scheduleWorkspaceEventsRefresh(for: workspaceId, hostId: hid)
         return detail(forHostId: hid)?.workspaceEvents[workspaceId] ?? workspaceEventsCache[key] ?? []
     }
 
+    /// Pure in-memory conflict count lookup (never spawns FFI tasks during SwiftUI `body`).
     public func cachedWorkspaceConflictCount(for workspaceId: String, hostId: String? = nil) -> Int {
         guard let hid = hostId ?? selectedHostId, !hid.isEmpty else { return 0 }
         let key = WorkspaceEventsKey(hostId: hid, workspaceId: workspaceId)
-        scheduleWorkspaceEventsRefresh(for: workspaceId, hostId: hid)
         return workspaceConflictCounts[key] ?? 0
     }
 
@@ -435,6 +447,7 @@ extension OrbitIosStore {
         let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
         guard let core, let hid = resolvedHost else { return }
+        absentWorkspaceBoardKeys.remove(WorkspaceEventsKey(hostId: hid, workspaceId: workspaceId))
         coreWriteQueue.async {
             core.fetchWorkspaceBoard(hostId: hid, workspaceId: workspaceId)
             core.fetchWorkspaceEvents(hostId: hid, workspaceId: workspaceId, limit: 60)
@@ -450,6 +463,7 @@ extension OrbitIosStore {
         let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
         guard let core, let hid = resolvedHost else { return }
+        absentWorkspaceBoardKeys.remove(WorkspaceEventsKey(hostId: hid, workspaceId: workspaceId))
         coreWriteQueue.async {
             core.updateWorkspaceBoard(
                 hostId: hid,
@@ -773,12 +787,13 @@ extension OrbitIosStore {
         if pendingArchiveUndo?.agentId == agentId && pendingArchiveUndo?.hostId == hid {
             pendingArchiveUndo = nil
         }
-        coreWriteQueue.async { [weak self] in
-            core.unarchiveAgent(hostId: hid, agentId: agentId)
-            Task { @MainActor [weak self] in
-                self?.reloadHostDetail(hid)
-                self?.refreshSidebar()
+        Task { @MainActor [weak self] in
+            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                core.unarchiveAgent(hostId: hid, agentId: agentId)
             }
+            guard let self, self.core === core else { return }
+            self.reloadHostDetail(hid)
+            self.refreshSidebar()
         }
         hapticSuccess()
         showToast(OrbitL10n.tr("Conversation restored"))

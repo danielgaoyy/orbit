@@ -42,6 +42,10 @@ public struct OrbitMacSettingsTaskRoutingView: View {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
     }
 
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: resolvedHostId, store: store)
+    }
+
     private var hostDetail: FfiHostDetail? {
         guard let hid = resolvedHostId else { return nil }
         return store.fleet.detail(forHostId: hid)
@@ -245,6 +249,11 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                     }
                 )) {
                     Text(OrbitL10n.tr("Auto")).tag("__auto__")
+                    if !selectedProvider.isEmpty
+                        && selectedProvider != "__auto__"
+                        && !availableProviderSlugs.contains(selectedProvider) {
+                        Text(OrbitSettingsProviderCatalog.providerLabel(selectedProvider)).tag(selectedProvider)
+                    }
                     ForEach(availableProviderSlugs, id: \.self) { slug in
                         Text(OrbitSettingsProviderCatalog.providerLabel(slug)).tag(slug)
                     }
@@ -266,6 +275,9 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                         }
                     )) {
                         Text(OrbitL10n.tr("Provider Default")).tag("")
+                        if !selectedModel.isEmpty && !catalogModels.contains(where: { $0.id == selectedModel }) {
+                            Text(selectedModel).tag(selectedModel)
+                        }
                         ForEach(catalogModels, id: \.id) { spec in
                             Text(spec.label.isEmpty ? spec.id : spec.label).tag(spec.id)
                         }
@@ -392,6 +404,11 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                     }
                 )) {
                     Text(OrbitL10n.tr("Auto")).tag("__auto__")
+                    if !selectedProvider.isEmpty
+                        && selectedProvider != "__auto__"
+                        && !availableProviderSlugs.contains(selectedProvider) {
+                        Text(OrbitSettingsProviderCatalog.providerLabel(selectedProvider)).tag(selectedProvider)
+                    }
                     ForEach(availableProviderSlugs, id: \.self) { provSlug in
                         Text(OrbitSettingsProviderCatalog.providerLabel(provSlug)).tag(provSlug)
                     }
@@ -416,6 +433,9 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                         }
                     )) {
                         Text(OrbitL10n.tr("Auto Model")).tag("")
+                        if !selectedModel.isEmpty && !catalogModels.contains(where: { $0.id == selectedModel }) {
+                            Text(selectedModel).tag(selectedModel)
+                        }
                         ForEach(catalogModels, id: \.id) { spec in
                             Text(spec.label.isEmpty ? spec.id : spec.label).tag(spec.id)
                         }
@@ -647,73 +667,90 @@ public struct OrbitMacSettingsTaskRoutingView: View {
     }
 
     private func reloadPolicyFromHost(hostId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isLoading = true
         errorMessage = nil
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isLoading = false
+            }
+        }
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try core.getTaskRoutingPolicyJson(hostId: hostId)
+                try core.getTaskRoutingPolicyJson(hostId: capturedHostId)
             }
-            store.taskRoutingPolicyJsonByHost[hostId] = raw
-            if resolvedHostId == hostId {
-                decodeSnapshotJson(raw)
-            }
+            store.taskRoutingPolicyJsonByHost[capturedHostId] = raw
+            guard isCurrentHost(capturedHostId) else { return }
+            decodeSnapshotJson(raw)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
         }
-        isLoading = false
     }
 
     private func saveCurrentPolicy(hostId: String) async {
+        let capturedHostId = hostId
         do {
             let encoded = try JSONEncoder().encode(buildWirePolicy())
             guard let json = String(data: encoded, encoding: .utf8) else { return }
-            await saveRawJson(hostId: hostId, json: json)
+            await saveRawJson(hostId: capturedHostId, json: json)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func saveRawJson(hostId: String, json: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isSaving = true
         errorMessage = nil
-        defer { isSaving = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSaving = false
+            }
+        }
         do {
             let updatedRaw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.updateTaskRoutingPolicyJson(hostId: hostId, policyJson: json)
+                try core.updateTaskRoutingPolicyJson(hostId: capturedHostId, policyJson: json)
             }
-            store.taskRoutingPolicyJsonByHost[hostId] = updatedRaw
-            if resolvedHostId == hostId {
-                decodeSnapshotJson(updatedRaw)
-            }
+            store.taskRoutingPolicyJsonByHost[capturedHostId] = updatedRaw
+            guard isCurrentHost(capturedHostId) else { return }
+            decodeSnapshotJson(updatedRaw)
             store.showToast(OrbitL10n.tr("Saved Task Routing policy"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func pullRecommended(hostId: String, resetCustom: Bool) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isPullingRecommended = true
         errorMessage = nil
-        defer { isPullingRecommended = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isPullingRecommended = false
+            }
+        }
         let urlArg = customSourceUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let updatedRaw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.refreshRecommendedTaskRoutingJson(
-                    hostId: hostId,
+                    hostId: capturedHostId,
                     sourceUrl: urlArg.isEmpty ? nil : urlArg,
                     resetCustomOverrides: resetCustom
                 )
             }
-            store.taskRoutingPolicyJsonByHost[hostId] = updatedRaw
-            if resolvedHostId == hostId {
-                decodeSnapshotJson(updatedRaw)
-            }
+            store.taskRoutingPolicyJsonByHost[capturedHostId] = updatedRaw
+            guard isCurrentHost(capturedHostId) else { return }
+            decodeSnapshotJson(updatedRaw)
             store.showToast(OrbitL10n.tr("Applied recommended 10-role routing"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

@@ -57,13 +57,13 @@ struct OrbitMobileApp: App {
                 }
                 clearAppIconBadge()
             }
-            .onChange(of: store.isCoreReady) { isReady in
+            .onChange(of: store.isCoreReady) { _, isReady in
                 if isReady {
                     appDelegate.flushIfReady()
                 }
             }
         }
-        .onChange(of: scenePhase) { newPhase in
+        .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .active:
                 clearAppIconBadge()
@@ -158,14 +158,14 @@ private struct OrbitThemedRootContainer: View {
         .onAppear {
             syncWindowAppearance()
         }
-        .onChange(of: appearanceMode) { newMode in
+        .onChange(of: appearanceMode) { _, newMode in
             let nextPalette = newMode.resolvedPalette(systemScheme: systemColorScheme)
             OrbitWindowAppearanceSync.apply(style: newMode.userInterfaceStyle, palette: nextPalette)
         }
-        .onChange(of: resolvedPalette) { newPalette in
+        .onChange(of: resolvedPalette) { _, newPalette in
             OrbitWindowAppearanceSync.apply(style: appearanceMode.userInterfaceStyle, palette: newPalette)
         }
-        .onChange(of: scenePhase) { newPhase in
+        .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 syncWindowAppearance()
             }

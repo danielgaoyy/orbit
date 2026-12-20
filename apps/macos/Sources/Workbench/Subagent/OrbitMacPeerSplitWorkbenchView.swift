@@ -194,7 +194,7 @@ struct OrbitMacPeerSplitWorkbenchView: View {
                     help: OrbitL10n.tr("Open Mission Board"),
                     palette: palette
                 ) {
-                    store.openInspectorTab(.board, title: OrbitL10n.tr("Board"))
+                    scopeCtx.openInspectorTab(.board, title: OrbitL10n.tr("Board"), store: store)
                 }
 
                 if let scope {
@@ -227,6 +227,7 @@ struct OrbitMacPeerSplitWorkbenchView: View {
                     isBusy: isBusy,
                     palette: palette
                 )
+                .id(scope.storageKey)
             } else {
                 OrbitInspectorStateView(
                     kind: .empty,
@@ -389,12 +390,14 @@ struct OrbitMacPeerSplitWorkbenchView: View {
 
     private func swapWithMainStage(peerScope: OrbitSessionScopeKey) {
         let previousMain = store.activeScope
+        let scopeCtx = OrbitInspectorTabScopeContext.resolve(tab: tab, paneSlot: paneSlot, store: store)
         store.selectSession(hostId: peerScope.hostId, agentId: peerScope.agentId)
         if let previousMain, previousMain != peerScope {
-            store.openInspectorTab(
+            scopeCtx.openInspectorTab(
                 .peerSplit,
                 title: OrbitL10n.tr("Peer"),
-                targetId: "\(previousMain.hostId)::\(previousMain.agentId)"
+                targetId: "\(previousMain.hostId)::\(previousMain.agentId)",
+                store: store
             )
         }
     }

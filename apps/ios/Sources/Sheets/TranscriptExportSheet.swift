@@ -3,6 +3,8 @@ import SwiftUI
 /// Native Transcript Export sheet powered by `exportAgentTranscript` + native `ShareLink`.
 struct TranscriptExportSheet: View {
     @ObservedObject var store: OrbitIosStore
+    var hostId: String? = nil
+    var agentId: String? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
@@ -28,10 +30,20 @@ struct TranscriptExportSheet: View {
         let url: URL
     }
 
+    private var resolvedHostId: String? {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (explicit?.isEmpty == false) ? explicit : store.selectedHostId
+    }
+
+    private var resolvedAgentId: String? {
+        let explicit = agentId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (explicit?.isEmpty == false) ? explicit : store.selectedAgentId
+    }
+
     private var exportScope: ExportScope {
         ExportScope(
-            hostId: store.selectedHostId,
-            agentId: store.selectedAgentId,
+            hostId: resolvedHostId,
+            agentId: resolvedAgentId,
             options: FfiExportOptions(
                 format: format,
                 includeThinking: includeThinking,
@@ -54,7 +66,7 @@ struct TranscriptExportSheet: View {
 
     var body: some View {
         let activeExport = currentExport
-        let canTriggerExport = store.selectedAgentId != nil || store.hasDemoStageOverlay || store.isDemoChatMode
+        let canTriggerExport = resolvedAgentId != nil || store.hasDemoStageOverlay || store.isDemoChatMode
         let isRefreshSecondary = activeExport != nil
         let isActionDisabled = isExporting || !canTriggerExport
 
@@ -73,7 +85,7 @@ struct TranscriptExportSheet: View {
                                 Text("HTML").tag(FfiExportFormat.html)
                             }
                             .pickerStyle(.segmented)
-                            .onChange(of: format) { _ in
+                            .onChange(of: format) {
                                 OrbitHaptics.trigger(.selection)
                             }
                         }
@@ -251,7 +263,7 @@ struct TranscriptExportSheet: View {
                 }
                 runExport()
             }
-            .onChange(of: exportScope) { _ in runExport() }
+            .onChange(of: exportScope) { runExport() }
             .onDisappear {
                 exportTask?.cancel()
                 exportTask = nil

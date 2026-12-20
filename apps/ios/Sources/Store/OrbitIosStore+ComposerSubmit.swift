@@ -713,20 +713,25 @@ extension OrbitIosStore {
         let cwd = activeCwd
         let wsId = composerWorkspaceId
         let aid = selectedAgentId
-        coreReadQueue.async { [weak self] in
-            let ranked = core.rankMentionCandidatesWithWorkspace(
-                hostId: hid,
-                cwd: cwd,
-                query: query,
-                limit: limit,
-                workspaceId: wsId,
-                activeAgentId: aid
-            )
-            Task { @MainActor [weak self] in
-                guard let self, self.mentionRankGen == gen, self.selectedHostId == hid,
-                      self.selectedAgentId == aid, self.activeCwd == cwd, self.composerWorkspaceId == wsId else { return }
-                completion(ranked)
+        Task { @MainActor [weak self] in
+            let ranked: [FfiMentionCandidate] = await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+                core.rankMentionCandidatesWithWorkspace(
+                    hostId: hid,
+                    cwd: cwd,
+                    query: query,
+                    limit: limit,
+                    workspaceId: wsId,
+                    activeAgentId: aid
+                )
             }
+            guard let self,
+                  self.core === core,
+                  self.mentionRankGen == gen,
+                  self.selectedHostId == hid,
+                  self.selectedAgentId == aid,
+                  self.activeCwd == cwd,
+                  self.composerWorkspaceId == wsId else { return }
+            completion(ranked)
         }
     }
 
@@ -855,66 +860,70 @@ extension OrbitIosStore {
         let providerSnap = selectedProvider
         let cwdSnap = activeCwd
         let inputs = buildFfiComposerInputs(contexts: mergedContexts, quotes: draftQuotes)
-        coreWriteQueue.async { [weak self] in
-            let preview = core.composePrompt(
-                req: FfiComposePromptRequest(
-                    provider: providerSnap,
-                    rawText: draftText,
-                    explicitDirective: draftDirective?.ffiValue,
-                    hostId: hid,
-                    cwd: cwdSnap,
-                    contexts: inputs.contexts,
-                    quotes: inputs.quotes,
-                    pastes: inputs.pastes
+        let hostEpoch = hostSelectionEpoch
+        Task { @MainActor [weak self] in
+            let outcome: (preview: FfiComposedPrompt, startedGoal: FfiGoalRunRecord?) = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                let preview = core.composePrompt(
+                    req: FfiComposePromptRequest(
+                        provider: providerSnap,
+                        rawText: draftText,
+                        explicitDirective: draftDirective?.ffiValue,
+                        hostId: hid,
+                        cwd: cwdSnap,
+                        contexts: inputs.contexts,
+                        quotes: inputs.quotes,
+                        pastes: inputs.pastes
+                    )
                 )
-            )
-            guard !preview.isEmpty, !preview.isBtw else {
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.removeQueuedPrompt(item, inKey: key)
-                    if preview.isBtw {
-                        self.showToast(OrbitL10n.tr("Side question (/btw) cannot be queued"))
+                guard !preview.isEmpty, !preview.isBtw else {
+                    return (preview, nil)
+                }
+                var startedGoal: FfiGoalRunRecord? = nil
+                if preview.effectiveDirective == .goal {
+                    let obj = preview.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !obj.isEmpty {
+                        startedGoal = try? core.startGoal(
+                            req: StartGoalRunRequest(
+                                hostId: hid,
+                                agentId: aid,
+                                objective: obj,
+                                criteria: [],
+                                verifyCommand: nil,
+                                maxIterations: nil,
+                                maxDurationSecs: nil,
+                                replaceExisting: skipGoalReplaceConfirm,
+                                dispatchInitialPrompt: false
+                            )
+                        )
                     }
+                }
+                if useServerQueue {
+                    _ = core.enqueuePrompt(
+                        hostId: hid,
+                        agentId: aid,
+                        prompt: preview.wirePrompt,
+                        displayPrompt: preview.displayPrompt,
+                        badges: preview.badges,
+                        queueId: item.id
+                    )
+                }
+                return (preview, startedGoal)
+            }
+            guard let self, self.core === core else { return }
+            guard !outcome.preview.isEmpty, !outcome.preview.isBtw else {
+                self.removeQueuedPrompt(item, inKey: key)
+                if outcome.preview.isBtw {
+                    self.showToast(OrbitL10n.tr("Side question (/btw) cannot be queued"))
                 }
                 return
             }
-            var startedGoal: FfiGoalRunRecord? = nil
-            if preview.effectiveDirective == .goal {
-                let obj = preview.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !obj.isEmpty {
-                    startedGoal = try? core.startGoal(
-                        req: StartGoalRunRequest(
-                            hostId: hid,
-                            agentId: aid,
-                            objective: obj,
-                            criteria: [],
-                            verifyCommand: nil,
-                            maxIterations: nil,
-                            maxDurationSecs: nil,
-                            replaceExisting: skipGoalReplaceConfirm,
-                            dispatchInitialPrompt: false
-                        )
-                    )
-                }
-            }
-            if useServerQueue {
-                _ = core.enqueuePrompt(
-                    hostId: hid,
-                    agentId: aid,
-                    prompt: preview.wirePrompt,
-                    displayPrompt: preview.displayPrompt,
-                    badges: preview.badges,
-                    queueId: item.id
-                )
-            }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let record = startedGoal {
+            if let record = outcome.startedGoal {
+                if self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch {
                     self.upsertGoalRecord(record)
-                    self.reloadHostDetail(hid)
                 }
-                self.showToast(OrbitL10n.tr("Queued next prompt"))
+                self.reloadHostDetail(hid)
             }
+            self.showToast(OrbitL10n.tr("Queued next prompt"))
         }
     }
 
@@ -985,36 +994,61 @@ extension OrbitIosStore {
         queuedPromptsByAgent[key] = updated
 
         if currentHostDetail?.host.supportsServerQueue == true, let core = core {
-            let composed = composePromptDraft(
-                hostId: hid,
-                rawInput: combined.text,
-                explicitDirective: combined.slashDirective,
+            let providerSnap = selectedProvider
+            let cwdSnap = activeCwd
+            let inputs = buildFfiComposerInputs(
                 contexts: combined.attachedContexts,
                 quotes: combined.quotedDiffSnippets
             )
             mutateOptimisticServerQueue(hostId: hid, agentId: aid) { serverList in
                 serverList.removeAll { $0.queueId == nextItem.id }
-                if let composed, let firstIdx = serverList.firstIndex(where: { $0.queueId == item.id }) {
+                if let firstIdx = serverList.firstIndex(where: { $0.queueId == item.id }) {
                     serverList[firstIdx] = FfiQueuedPrompt(
                         queueId: combined.id,
-                        displayText: composed.displayPrompt,
-                        badges: composed.badges,
+                        displayText: combined.text,
+                        badges: combined.badges,
                         createdAtRfc3339: serverList[firstIdx].createdAtRfc3339
                     )
                 }
             }
-            coreWriteQueue.async {
-                core.removeQueuedPrompt(hostId: hid, agentId: aid, queueId: nextItem.id)
-                if let composed {
-                    core.removeQueuedPrompt(hostId: hid, agentId: aid, queueId: item.id)
-                    _ = core.enqueuePrompt(
-                        hostId: hid,
-                        agentId: aid,
-                        prompt: composed.wirePrompt,
-                        displayPrompt: composed.displayPrompt,
-                        badges: composed.badges,
-                        queueId: combined.id
+            Task { @MainActor [weak self] in
+                let composed: FfiComposedPrompt = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                    let composed = core.composePrompt(
+                        req: FfiComposePromptRequest(
+                            provider: providerSnap,
+                            rawText: combined.text,
+                            explicitDirective: combined.slashDirective?.ffiValue,
+                            hostId: hid,
+                            cwd: cwdSnap,
+                            contexts: inputs.contexts,
+                            quotes: inputs.quotes,
+                            pastes: inputs.pastes
+                        )
                     )
+                    core.removeQueuedPrompt(hostId: hid, agentId: aid, queueId: nextItem.id)
+                    if !composed.isEmpty {
+                        core.removeQueuedPrompt(hostId: hid, agentId: aid, queueId: item.id)
+                        _ = core.enqueuePrompt(
+                            hostId: hid,
+                            agentId: aid,
+                            prompt: composed.wirePrompt,
+                            displayPrompt: composed.displayPrompt,
+                            badges: composed.badges,
+                            queueId: combined.id
+                        )
+                    }
+                    return composed
+                }
+                guard let self, self.core === core, !composed.isEmpty else { return }
+                self.mutateOptimisticServerQueue(hostId: hid, agentId: aid) { serverList in
+                    if let firstIdx = serverList.firstIndex(where: { $0.queueId == combined.id }) {
+                        serverList[firstIdx] = FfiQueuedPrompt(
+                            queueId: combined.id,
+                            displayText: composed.displayPrompt,
+                            badges: composed.badges,
+                            createdAtRfc3339: serverList[firstIdx].createdAtRfc3339
+                        )
+                    }
                 }
             }
         }
@@ -1327,7 +1361,7 @@ extension OrbitIosStore {
             case let .file(path):
                 ffiContexts.append(.workspaceFile(path: path))
             case let .gitDiff(staged, label):
-                let diffText: String? = (staged == gitStagedMode) ? gitReview?.rawDiff : nil
+                let diffText: String? = (staged == gitStagedMode) ? activeScopedGitReview?.rawDiff : nil
                 ffiContexts.append(.gitDiff(staged: staged, label: label, diffText: diffText))
             case let .terminalOutput(label, content):
                 ffiContexts.append(.terminalOutput(label: label, content: content))
@@ -1399,7 +1433,7 @@ extension OrbitIosStore {
         let providerSnap = selectedProvider
         let cwdSnap = activeCwd
         let stagedModeSnap = gitStagedMode
-        let shouldRefreshGitDiff = gitReview == nil || !OrbitPathLogic.areCanonicalPathsEqual(gitReview?.cwd ?? "", cwdSnap)
+        let shouldRefreshGitDiff = activeScopedGitReview == nil || !OrbitPathLogic.areCanonicalPathsEqual(activeScopedGitReview?.cwd ?? "", cwdSnap)
         let inputs = buildFfiComposerInputs(contexts: contexts, quotes: quotes)
         let needsGitDiff = explicitDirective == .review
             || OrbitComposerLogic.matchesLeadingSlashCommand(rawInput, command: "/review")
@@ -1441,7 +1475,9 @@ extension OrbitIosStore {
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if let refreshedGitReview {
+                if let refreshedGitReview,
+                   self.selectedHostId == hid,
+                   OrbitPathLogic.areCanonicalPathsEqual(self.activeCwd, cwdSnap) {
                     self.gitReview = refreshedGitReview
                 }
                 guard !composed.isEmpty else { return }

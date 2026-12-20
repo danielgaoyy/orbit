@@ -21,9 +21,28 @@ private enum OrbitPtyInputMode: String, CaseIterable, Identifiable {
 /// Persists pending line-mode drafts per `(hostId, slot)` across Raw/Line toggles,
 /// slot switches, and sheet dismiss/reopen cycles (H-42).
 @MainActor
-private final class OrbitPtyDraftStore {
+final class OrbitPtyDraftStore {
     static let shared = OrbitPtyDraftStore()
     private var draftsByKey: [String: String] = [:]
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pruneOnMemoryWarning()
+            }
+        }
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
 
     private func key(hostId: String, slot: UInt8) -> String {
         "\(hostId)::\(slot)"
@@ -40,7 +59,22 @@ private final class OrbitPtyDraftStore {
         if text.isEmpty {
             draftsByKey.removeValue(forKey: k)
         } else {
+            if draftsByKey.count >= 64 {
+                draftsByKey.removeAll()
+            }
             draftsByKey[k] = text
+        }
+    }
+
+    func purgeHost(_ hostId: String) {
+        guard !hostId.isEmpty else { return }
+        let prefix = "\(hostId)::"
+        draftsByKey = draftsByKey.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    func pruneOnMemoryWarning() {
+        if draftsByKey.count > 8 {
+            draftsByKey.removeAll()
         }
     }
 }
@@ -808,7 +842,7 @@ struct NativePtySheet: View {
             isRawKeyboardFocused = false
             isInputFocused = false
         }
-        .onChange(of: scenePhase) { phase in
+        .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 saveSlotLocalState(for: activeSlot)
                 runtime.poll.cancelPendingSleep()
@@ -817,10 +851,10 @@ struct NativePtySheet: View {
                 runtime.poll.wake()
             }
         }
-        .onChange(of: palette) { _ in
+        .onChange(of: palette) {
             rebuildCachedRowsForTheme()
         }
-        .onChange(of: store.hostSelectionEpoch) { _ in
+        .onChange(of: store.hostSelectionEpoch) {
             // Strict cross-host reset (H-47)
             let outgoingHostId = activeScope?.hostId ?? ""
             saveSlotLocalState(for: activeSlot, hostId: outgoingHostId)
@@ -835,14 +869,14 @@ struct NativePtySheet: View {
             isScrolledUp = false
             restoreSlotLocalState(for: activeSlot)
         }
-        .onChange(of: terminalState.screenGeneration) { _ in
+        .onChange(of: terminalState.screenGeneration) {
             guard scenePhase == .active else { return }
             runtime.poll.wake()
         }
-        .onChange(of: terminals) { _ in
+        .onChange(of: terminals) {
             attachNewlyCreatedTerminal()
         }
-        .onChange(of: hostTerminalAttachment) { attachment in
+        .onChange(of: hostTerminalAttachment) { _, attachment in
             guard let attachment, !bindingSlots.contains(attachment.slot),
                   pendingSpawn?.slot != attachment.slot,
                   let state = slotStates[attachment.slot],
@@ -1363,7 +1397,7 @@ struct NativePtySheet: View {
                             isNearBottom: $isNearBottom
                         )
                     )
-                    .onChange(of: renderTick) { _ in
+                    .onChange(of: renderTick) {
                         if !isScrolledUp {
                             proxy.scrollTo("pty-bottom", anchor: .bottom)
                         }
@@ -1437,7 +1471,7 @@ struct NativePtySheet: View {
                     resizeActiveSlot(cols: grid.cols, rows: grid.rows)
                 }
             }
-            .onChange(of: geo.size) { newSize in
+            .onChange(of: geo.size) { _, newSize in
                 let w = max(120, newSize.width - insetPad)
                 let h = max(80, newSize.height - insetPad)
                 let grid = computeGridSize(width: w, height: h)
@@ -2141,7 +2175,7 @@ struct NativePtySheet: View {
               let core = store.core else { return }
         let slot = activeSlot
         let poll = runtime.poll
-        store.coreWriteQueue.async {
+        store.coreWriteQueue.async { [weak poll] in
             core.sendTerminalBytes(hostId: scope.hostId, slot: slot, bytes: bytes)
             Task { @MainActor [weak poll] in
                 poll?.wake()
@@ -2158,7 +2192,7 @@ struct NativePtySheet: View {
         let slot = activeSlot
         let poll = runtime.poll
         // Serialize on coreWriteQueue alongside sendTerminalBytes to preserve strict FIFO keystroke ordering (I22-07).
-        store.coreWriteQueue.async {
+        store.coreWriteQueue.async { [weak poll] in
             core.sendTerminalKeysSlot(hostId: scope.hostId, slot: slot, keys: keys)
             Task { @MainActor [weak poll] in
                 poll?.wake()

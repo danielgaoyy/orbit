@@ -91,6 +91,10 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
     }
 
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: resolvedHostId, store: store)
+    }
+
     private var cachedSandboxPolicy: FfiSandboxPolicy? {
         store.sandboxPolicy(forHostId: resolvedHostId)
     }
@@ -224,7 +228,15 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
     }
 
     private func applySandboxPolicy(_ policy: FfiSandboxPolicy?) {
-        guard let policy else { return }
+        guard let policy else {
+            sandboxMode = .workspaceWrite
+            sandboxAllowNetwork = false
+            sandboxWritableRoots = []
+            sandboxDeniedReadPaths = []
+            sandboxAllowedDomains = []
+            sandboxDeniedDomains = []
+            return
+        }
         sandboxMode = policy.mode
         sandboxAllowNetwork = policy.allowNetwork
         sandboxWritableRoots = policy.writableRoots
@@ -293,11 +305,12 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
 
                 if isLocalHost {
                     Button(OrbitL10n.tr("Browse…")) {
+                        let capturedHostId = hostId
                         Task { @MainActor in
                             if let chosen = await OrbitSettingsFilePanel.chooseOpenPath(
                                 canChooseDirectories: true,
                                 canChooseFiles: false
-                            ), !sandboxWritableRoots.contains(chosen) {
+                            ), isCurrentHost(capturedHostId), !sandboxWritableRoots.contains(chosen) {
                                 sandboxWritableRoots.append(chosen)
                             }
                         }
@@ -340,11 +353,12 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
 
                 if isLocalHost {
                     Button(OrbitL10n.tr("Browse…")) {
+                        let capturedHostId = hostId
                         Task { @MainActor in
                             if let chosen = await OrbitSettingsFilePanel.chooseOpenPath(
                                 canChooseDirectories: true,
                                 canChooseFiles: true
-                            ), !sandboxDeniedReadPaths.contains(chosen) {
+                            ), isCurrentHost(capturedHostId), !sandboxDeniedReadPaths.contains(chosen) {
                                 sandboxDeniedReadPaths.append(chosen)
                             }
                         }
@@ -608,51 +622,63 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
     }
 
     private func reloadAllFromHost(hostId: String) async {
-        await store.refreshSettingsAndAutomations(for: .sandbox, hostId: hostId)
-        applySandboxPolicy(store.sandboxPolicy(forHostId: hostId))
-        await loadGuardianAndPermissionRules(hostId: hostId)
+        let capturedHostId = hostId
+        await store.refreshSettingsAndAutomations(for: .sandbox, hostId: capturedHostId)
+        guard isCurrentHost(capturedHostId) else { return }
+        applySandboxPolicy(store.sandboxPolicy(forHostId: capturedHostId))
+        await loadGuardianAndPermissionRules(hostId: capturedHostId)
     }
 
     private func loadGuardianAndPermissionRules(hostId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isLoading = true
         errorMessage = nil
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isLoading = false
+            }
+        }
 
         await withTaskGroup(of: Void.self) { group in
             group.addTask { @MainActor in
                 do {
                     let snap = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                        try core.getGuardianConfig(hostId: hostId)
+                        try core.getGuardianConfig(hostId: capturedHostId)
                     }
-                    guard self.resolvedHostId == hostId else { return }
+                    guard self.isCurrentHost(capturedHostId) else { return }
                     self.guardianConfig = snap.config
                     self.guardianAudits = snap.recentAudits
                 } catch {
-                    guard self.resolvedHostId == hostId else { return }
+                    guard self.isCurrentHost(capturedHostId) else { return }
                     self.errorMessage = error.localizedDescription
                 }
             }
             group.addTask { @MainActor in
                 do {
                     let rules = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                        try core.listPermissionRules(hostId: hostId, projectCwd: nil)
+                        try core.listPermissionRules(hostId: capturedHostId, projectCwd: nil)
                     }
-                    guard self.resolvedHostId == hostId else { return }
+                    guard self.isCurrentHost(capturedHostId) else { return }
                     self.rawPermissionRules = rules
                 } catch {
-                    guard self.resolvedHostId == hostId else { return }
+                    guard self.isCurrentHost(capturedHostId) else { return }
                     self.errorMessage = error.localizedDescription
                 }
             }
         }
-        isLoading = false
     }
 
     private func saveSandboxPolicy(hostId: String, resetToDefault: Bool) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core, let desktop = store.session?.desktop else { return }
         isSaving = true
         errorMessage = nil
-        defer { isSaving = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSaving = false
+            }
+        }
         do {
             let payloadJson: String?
             if resetToDefault {
@@ -677,72 +703,94 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
                 payloadJson = String(data: encoded, encoding: .utf8)
             }
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.updateSandboxConfigJson(hostId: hostId, sandboxPolicyJson: payloadJson)
+                try desktop.updateSandboxConfigJson(hostId: capturedHostId, sandboxPolicyJson: payloadJson)
             }
             let refreshed = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try core.getSandboxConfig(hostId: hostId)
+                try core.getSandboxConfig(hostId: capturedHostId)
             }
-            store.sandboxPolicyByHost[hostId] = refreshed
-            if resolvedHostId == hostId {
-                applySandboxPolicy(refreshed)
-            }
+            store.sandboxPolicyByHost[capturedHostId] = refreshed
+            guard isCurrentHost(capturedHostId) else { return }
+            applySandboxPolicy(refreshed)
             store.showToast(OrbitL10n.tr("Updated Sandbox policy"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func saveGuardianConfig(hostId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isSaving = true
         errorMessage = nil
-        defer { isSaving = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSaving = false
+            }
+        }
         let config = guardianConfig
         do {
             let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.updateGuardianConfig(hostId: hostId, config: config)
+                try core.updateGuardianConfig(hostId: capturedHostId, config: config)
             }
+            guard isCurrentHost(capturedHostId) else { return }
             guardianConfig = updated.config
             guardianAudits = updated.recentAudits
             store.showToast(OrbitL10n.tr("Updated Guardian policy"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func upsertPermissionRule(hostId: String, input: UpsertPermissionRuleInput) async throws {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isSaving = true
-        defer { isSaving = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSaving = false
+            }
+        }
         _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-            try core.upsertPermissionRule(hostId: hostId, rule: input)
+            try core.upsertPermissionRule(hostId: capturedHostId, rule: input)
         }
-        rawPermissionRules = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-            try core.listPermissionRules(hostId: hostId, projectCwd: nil)
+        let refreshed = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+            try core.listPermissionRules(hostId: capturedHostId, projectCwd: nil)
         }
+        guard isCurrentHost(capturedHostId) else { return }
+        rawPermissionRules = refreshed
         store.showToast(OrbitL10n.tr("Saved permission rule"), style: .success)
     }
 
     private func deletePermissionRule(hostId: String, ruleId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isSaving = true
         errorMessage = nil
-        defer { isSaving = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSaving = false
+            }
+        }
         do {
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.deletePermissionRule(hostId: hostId, ruleId: ruleId)
+                try core.deletePermissionRule(hostId: capturedHostId, ruleId: ruleId)
             }
+            guard isCurrentHost(capturedHostId) else { return }
             rawPermissionRules.removeAll { $0.id == ruleId }
             store.showToast(OrbitL10n.tr("Deleted permission rule"), style: .info)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func revokeAllAlwaysAllowRules(hostId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         let idsToDelete = rawPermissionRules
             .filter { $0.source == .alwaysAllowGrant }
@@ -750,16 +798,22 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
         guard !idsToDelete.isEmpty else { return }
         isSaving = true
         errorMessage = nil
-        defer { isSaving = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSaving = false
+            }
+        }
         do {
             try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 for id in idsToDelete {
-                    _ = try core.deletePermissionRule(hostId: hostId, ruleId: id)
+                    _ = try core.deletePermissionRule(hostId: capturedHostId, ruleId: id)
                 }
             }
+            guard isCurrentHost(capturedHostId) else { return }
             rawPermissionRules.removeAll { idsToDelete.contains($0.id) }
             store.showToast(OrbitL10n.fmt("Revoked %d Always-Allow rule(s)", idsToDelete.count), style: .info)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

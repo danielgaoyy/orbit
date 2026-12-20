@@ -88,10 +88,11 @@ struct OrbitLifecycleHookEditorSheet: View {
                 TextField(OrbitL10n.tr("Hook Name"), text: $name)
                 Picker(OrbitL10n.tr("Scope"), selection: $scope) {
                     Text(OrbitL10n.tr("User Global")).tag("user_global")
-                    if hasProjectCwd {
+                    if hasProjectCwd || scope == "project_orbit" {
                         Text(OrbitL10n.tr("Project (.orbit/hooks.json)")).tag("project_orbit")
                     }
                 }
+                .disabled(existing != nil || !hasProjectCwd)
                 Picker(OrbitL10n.tr("Lifecycle Event"), selection: $event) {
                     ForEach(OrbitLifecycleHooksTab.canonicalHookEvents, id: \.slug) { ev in
                         Text(ev.label).tag(ev.slug)

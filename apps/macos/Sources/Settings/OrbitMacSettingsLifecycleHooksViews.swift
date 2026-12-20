@@ -111,6 +111,7 @@ struct OrbitLifecycleHooksTab: View {
     @State private var deleteTarget: OrbitWireLifecycleHookRule?
     @State private var isConfirmingTrustProjectHooks: Bool = false
     @State private var isLogsExpanded: Bool = false
+    @State private var liveScopeKey: String = ""
 
     static let canonicalHookEvents: [(slug: String, label: String, samplePayload: String)] = [
         ("session_start", "Session Start", "{\n  \"provider\": \"codex\",\n  \"target\": \"codex\"\n}"),
@@ -125,6 +126,15 @@ struct OrbitLifecycleHooksTab: View {
 
     private var effectiveProjectCwd: String? {
         (cwd.isEmpty || cwd == "~") ? nil : cwd
+    }
+
+    private var currentScopeKey: String {
+        "\(hostId)::\(effectiveProjectCwd ?? "")"
+    }
+
+    private func isCurrentScope(hostId capturedHostId: String, cwd capturedCwd: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: capturedHostId, store: store)
+            && liveScopeKey == "\(capturedHostId)::\(capturedCwd ?? "")"
     }
 
     var body: some View {
@@ -144,10 +154,10 @@ struct OrbitLifecycleHooksTab: View {
 
             OrbitSettingsScrollContainer(highlightedSettingId: highlightedSettingId, jumpNonce: jumpNonce) {
                 Form {
-                    if let projectCwd = effectiveProjectCwd {
-                        let trusted = snapshot?.project_hooks_trusted ?? false
-                        Section {
-                            HStack(spacing: 10) {
+                    Section {
+                        HStack(spacing: 10) {
+                            if let projectCwd = effectiveProjectCwd {
+                                let trusted = snapshot?.project_hooks_trusted ?? false
                                 Image(systemName: trusted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                                     .font(.system(size: 16))
                                     .foregroundStyle(trusted ? palette.direct : palette.warning)
@@ -171,22 +181,31 @@ struct OrbitLifecycleHooksTab: View {
                                     }
                                 }
                                 .controlSize(.small)
-
-                                Button {
-                                    editingHook = nil
-                                    isEditorOpen = true
-                                } label: {
-                                    Label(OrbitL10n.tr("New Hook"), systemImage: "plus")
+                            } else {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(OrbitL10n.tr("Global Lifecycle Hooks"))
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text(OrbitL10n.tr("Manage global ~/.orbit/hooks.json rules across all 8 agent lifecycle events."))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .orbitSettingsScrollAnchor("hooks.addHook", highlightedId: highlightedSettingId)
+                                Spacer()
                             }
-                        } header: {
-                            Text(OrbitL10n.tr("Project Hooks Security Posture"))
+
+                            Button {
+                                editingHook = nil
+                                isEditorOpen = true
+                            } label: {
+                                Label(OrbitL10n.tr("New Hook"), systemImage: "plus")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .orbitSettingsScrollAnchor("hooks.addHook", highlightedId: highlightedSettingId)
                         }
-                        .orbitSettingsScrollAnchor("hooks.title", highlightedId: highlightedSettingId)
+                    } header: {
+                        Text(OrbitL10n.tr("Lifecycle Hooks & Security Posture"))
                     }
+                    .orbitSettingsScrollAnchor("hooks.title", highlightedId: highlightedSettingId)
 
                     let hooks = snapshot?.hooks ?? []
                     ForEach(Self.canonicalHookEvents, id: \.slug) { ev in
@@ -204,24 +223,14 @@ struct OrbitLifecycleHooksTab: View {
 
                     if hooks.isEmpty {
                         Section {
-                            HStack {
-                                Text(
-                                    isLoading
-                                        ? OrbitL10n.tr("Loading lifecycle hooks…")
-                                        : OrbitL10n.tr("No lifecycle hooks configured across the 8 hook events yet.")
-                                )
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                                Spacer()
-                                Button(OrbitL10n.tr("Add First Hook")) {
-                                    editingHook = nil
-                                    isEditorOpen = true
-                                }
-                                .controlSize(.small)
-                                .orbitSettingsScrollAnchor("hooks.addHook", highlightedId: highlightedSettingId)
-                            }
+                            Text(
+                                isLoading
+                                    ? OrbitL10n.tr("Loading lifecycle hooks…")
+                                    : OrbitL10n.tr("No lifecycle hooks configured across the 8 hook events yet.")
+                            )
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
                         }
-                        .orbitSettingsScrollAnchor("hooks.title", highlightedId: highlightedSettingId)
                     }
 
                     let executions = snapshot?.recent_executions ?? []
@@ -294,7 +303,14 @@ struct OrbitLifecycleHooksTab: View {
                 )
             }
         }
+        .onAppear {
+            liveScopeKey = currentScopeKey
+        }
+        .onChange(of: currentScopeKey) { _, next in
+            liveScopeKey = next
+        }
         .task(id: "\(isSettingsVisible)::\(hostId)::\(cwd)") {
+            liveScopeKey = currentScopeKey
             guard isSettingsVisible else { return }
             await loadHooks()
         }
@@ -387,50 +403,62 @@ struct OrbitLifecycleHooksTab: View {
 
     private func loadHooks() async {
         guard let desktop = store.session?.desktop else { return }
+        let capturedHostId = hostId
+        let capturedCwd = effectiveProjectCwd
         isLoading = true
         errorMessage = nil
-        let hid = hostId
-        let targetCwd = effectiveProjectCwd
+        defer {
+            if isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) {
+                isLoading = false
+            }
+        }
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try desktop.listLifecycleHooksJson(hostId: hid, cwd: targetCwd)
+                try desktop.listLifecycleHooksJson(hostId: capturedHostId, cwd: capturedCwd)
             }
+            guard !Task.isCancelled, isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             if let data = raw.data(using: .utf8) {
                 snapshot = try JSONDecoder().decode(WireLifecycleHooksSnapshot.self, from: data)
             }
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
         }
-        isLoading = false
     }
 
     private func setProjectTrust(_ trusted: Bool) async {
-        guard let desktop = store.session?.desktop, let targetCwd = effectiveProjectCwd else { return }
-        let hid = hostId
+        guard let desktop = store.session?.desktop, let capturedCwd = effectiveProjectCwd else { return }
+        let capturedHostId = hostId
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.setProjectHooksTrustJson(hostId: hid, cwd: targetCwd, trusted: trusted)
+                try desktop.setProjectHooksTrustJson(hostId: capturedHostId, cwd: capturedCwd, trusted: trusted)
             }
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             if let data = raw.data(using: .utf8),
                let updated = try? JSONDecoder().decode(WireLifecycleHooksSnapshot.self, from: data) {
                 snapshot = updated
             } else {
                 await loadHooks()
             }
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             store.showToast(
                 trusted ? OrbitL10n.tr("Trusted project hooks") : OrbitL10n.tr("Revoked project hook trust"),
                 style: trusted ? .success : .warning
             )
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func toggleHookInline(_ rule: OrbitWireLifecycleHookRule) async {
+        let capturedHostId = hostId
+        let capturedCwd = effectiveProjectCwd
         do {
             try await upsertHook(rule)
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
@@ -438,40 +466,49 @@ struct OrbitLifecycleHooksTab: View {
 
     private func upsertHook(_ rule: OrbitWireLifecycleHookRule) async throws {
         guard let desktop = store.session?.desktop else { return }
-        let hid = hostId
-        let targetCwd = effectiveProjectCwd
+        let capturedHostId = hostId
+        let capturedCwd = effectiveProjectCwd
         let data = try JSONEncoder().encode(rule)
         guard let hookJson = String(data: data, encoding: .utf8) else { return }
         let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-            try desktop.upsertLifecycleHookJson(hostId: hid, cwd: targetCwd, hookJson: hookJson)
+            try desktop.upsertLifecycleHookJson(hostId: capturedHostId, cwd: capturedCwd, hookJson: hookJson)
         }
+        guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
         if let rData = raw.data(using: .utf8),
            let updated = try? JSONDecoder().decode(WireLifecycleHooksSnapshot.self, from: rData) {
             snapshot = updated
         } else {
             await loadHooks()
         }
+        guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
         store.showToast(OrbitL10n.tr("Saved lifecycle hook"), style: .success)
     }
 
     private func deleteHook(_ hook: OrbitWireLifecycleHookRule) async {
         guard let desktop = store.session?.desktop else { return }
-        defer { deleteTarget = nil }
-        let hid = hostId
-        let targetCwd = effectiveProjectCwd
+        let capturedHostId = hostId
+        let capturedCwd = effectiveProjectCwd
+        defer {
+            if isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) {
+                deleteTarget = nil
+            }
+        }
         let scopeJson = OrbitSettingsProviderCatalog.jsonQuoted(hook.scope)
         do {
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.deleteLifecycleHookJson(
-                    hostId: hid,
-                    cwd: targetCwd,
+                    hostId: capturedHostId,
+                    cwd: capturedCwd,
                     hookId: hook.id,
                     scopeJson: scopeJson
                 )
             }
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             await loadHooks()
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             store.showToast(OrbitL10n.tr("Deleted lifecycle hook"), style: .info)
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

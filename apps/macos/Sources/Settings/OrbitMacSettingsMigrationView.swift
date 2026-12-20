@@ -68,6 +68,10 @@ struct OrbitMacSettingsMigrationView: View {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
     }
 
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: effectiveHostId, store: store)
+    }
+
     private var isHostOnline: Bool {
         OrbitSettingsHostScope.isHostOnline(effectiveHostId, store: store)
     }
@@ -234,7 +238,7 @@ struct OrbitMacSettingsMigrationView: View {
                                             .font(.system(size: 12, weight: .medium))
                                             .lineLimit(1)
                                         Text(item.destination)
-                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .font(.system(size: 11, design: .monospaced))
                                             .foregroundStyle(palette.fgMuted)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
@@ -313,7 +317,7 @@ struct OrbitMacSettingsMigrationView: View {
     }
 
     private func runDryRunPreview() async {
-        guard let targetHostId = effectiveHostId,
+        guard let capturedHostId = effectiveHostId,
               let desktop = store.session?.desktop else { return }
         isInspecting = true
         errorMessage = nil
@@ -322,30 +326,35 @@ struct OrbitMacSettingsMigrationView: View {
         let cwdArg = targetWorkspaceCwd
         let conflictJson = "\"\(conflictStrategy)\""
         let keySnapshot = currentPreviewKey
-        defer { isInspecting = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isInspecting = false
+            }
+        }
 
         do {
             let rawJson = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.inspectExternalIdeMigrationJson(
-                    hostId: targetHostId,
+                    hostId: capturedHostId,
                     source: sourceArg,
                     cwd: cwdArg,
                     conflictJson: conflictJson
                 )
             }
-            guard effectiveHostId == targetHostId else { return }
+            guard isCurrentHost(capturedHostId) else { return }
             let decoded = Self.decodeMigrationItems(from: rawJson)
             previewKey = keySnapshot
             previewWireItems = decoded
             didExecuteCurrentPreview = false
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func executeMigration() async {
-        guard let targetHostId = effectiveHostId,
+        guard let capturedHostId = effectiveHostId,
               let desktop = store.session?.desktop,
               let confirmedPreview = activePreviewItems else { return }
         isExecuting = true
@@ -355,18 +364,22 @@ struct OrbitMacSettingsMigrationView: View {
         let conflictJson = "\"\(conflictStrategy)\""
         let keySnapshot = currentPreviewKey
         let previewDomain = confirmedPreview.map { $0.toDomainItem() }
-        defer { isExecuting = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isExecuting = false
+            }
+        }
 
         do {
             let rawJson = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.executeExternalIdeMigrationJson(
-                    hostId: targetHostId,
+                    hostId: capturedHostId,
                     source: sourceArg,
                     cwd: cwdArg,
                     conflictJson: conflictJson
                 )
             }
-            guard effectiveHostId == targetHostId else { return }
+            guard isCurrentHost(capturedHostId) else { return }
             let resultWire = Self.decodeMigrationItems(from: rawJson)
             let resultDomain = resultWire.map { $0.toDomainItem() }
             previewKey = keySnapshot
@@ -381,6 +394,7 @@ struct OrbitMacSettingsMigrationView: View {
                 style: unexpectedOverwrites.isEmpty ? .success : .warning
             )
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

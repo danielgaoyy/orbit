@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import AVKit
 import Foundation
+import ImageIO
 import PDFKit
 import SwiftUI
 
@@ -36,7 +37,7 @@ struct OrbitAnimatedNSImageView: NSViewRepresentable {
 final class OrbitScrollPanMonitorNSView: NSView {
     var isZoomed: Bool = false
     var onScrollPan: ((CGSize) -> Void)?
-    private var monitor: Any?
+    private let monitorHolder = OrbitEventMonitorHolder()
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
@@ -47,13 +48,13 @@ final class OrbitScrollPanMonitorNSView: NSView {
         if window != nil {
             installMonitorIfNeeded()
         } else {
-            removeMonitor()
+            monitorHolder.invalidate()
         }
     }
 
     private func installMonitorIfNeeded() {
-        guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+        guard !monitorHolder.isActive else { return }
+        monitorHolder.installLocal(matching: .scrollWheel) { [weak self] event in
             guard let self,
                   self.isZoomed,
                   let win = self.window,
@@ -75,26 +76,6 @@ final class OrbitScrollPanMonitorNSView: NSView {
             return nil
         }
     }
-
-    private func removeMonitor() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
-    }
-
-    deinit {
-        if let monitor {
-            let box = OrbitMediaSendableTransferBox(value: monitor)
-            if Thread.isMainThread {
-                NSEvent.removeMonitor(box.value)
-            } else {
-                DispatchQueue.main.async {
-                    NSEvent.removeMonitor(box.value)
-                }
-            }
-        }
-    }
 }
 
 struct OrbitMediaScrollPanCaptureView: NSViewRepresentable {
@@ -114,7 +95,7 @@ struct OrbitMediaScrollPanCaptureView: NSViewRepresentable {
     }
 }
 
-// MARK: - Filmstrip Thumbnail, PDFKit & AVKit Bridges
+// MARK: - Filmstrip Thumbnail (Zero-Copy `CGImageSourceCreateWithURL` for Local `file://`), PDFKit & AVKit Bridges
 
 struct OrbitGalleryFilmstripThumb: View {
     let item: OrbitMacMediaPreviewItem
@@ -144,21 +125,39 @@ struct OrbitGalleryFilmstripThumb: View {
             }
 
             do {
-                let data: Data
                 if let inlineBytes = item.inMemoryImageData, !inlineBytes.isEmpty {
-                    data = inlineBytes
-                } else {
-                    let targetURL = item.previewURL
-                        ?? OrbitMacMediaURLHelper.imagePreviewURL(from: item.resolvedURL, maxEdge: 160, quality: 75)
-                        ?? item.resolvedURL
-                    if targetURL.isFileURL {
-                        data = try await OrbitMacMediaPreviewSheetView.runCancellableDetached(priority: .utility) {
-                            try Data(contentsOf: targetURL, options: [.mappedIfSafe])
-                        }
-                    } else {
-                        data = try await OrbitBoundedHTTPDataFetcher.fetch(url: targetURL, maxBytes: 8 * 1024 * 1024)
+                    let cg = try await OrbitMacMediaPreviewSheetView.runCancellableDetached(priority: .utility) {
+                        OrbitMacMediaPreviewSheetView.eagerlyDecodeCGImage(from: inlineBytes, maxThumbnailPixels: 160)
                     }
+                    guard !Task.isCancelled else { return }
+                    if let cg {
+                        let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                        OrbitMediaThumbnailCache.shared.store(img, for: cacheKey)
+                        thumbImage = img
+                    }
+                    return
                 }
+
+                let targetURL = item.previewURL
+                    ?? OrbitMacMediaURLHelper.imagePreviewURL(from: item.resolvedURL, maxEdge: 160, quality: 75)
+                    ?? item.resolvedURL
+
+                if targetURL.isFileURL {
+                    // Zero-copy ImageIO URL source decode (reads header + embedded/downsampled scanlines only).
+                    let cg = try await OrbitMacMediaPreviewSheetView.runCancellableDetached(priority: .utility) {
+                        try Task.checkCancellation()
+                        return OrbitMacMediaPreviewSheetView.eagerlyDecodeCGImage(at: targetURL, maxThumbnailPixels: 160)
+                    }
+                    guard !Task.isCancelled else { return }
+                    if let cg {
+                        let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                        OrbitMediaThumbnailCache.shared.store(img, for: cacheKey)
+                        thumbImage = img
+                    }
+                    return
+                }
+
+                let data = try await OrbitBoundedHTTPDataFetcher.fetch(url: targetURL, maxBytes: 8 * 1024 * 1024)
                 guard !Task.isCancelled else { return }
                 let cg: CGImage? = try await OrbitMacMediaPreviewSheetView.runCancellableDetached(priority: .utility) {
                     OrbitMacMediaPreviewSheetView.eagerlyDecodeCGImage(from: data, maxThumbnailPixels: 160)
@@ -179,23 +178,19 @@ struct OrbitGalleryFilmstripThumb: View {
     }
 }
 
-struct OrbitPDFPageNavCommand: Equatable {
-    enum Direction: Equatable {
-        case previous
-        case next
-    }
-    let id: UUID = UUID()
-    let direction: Direction
-}
-
 struct OrbitPDFKitView: NSViewRepresentable {
     let document: PDFDocument
     @Binding var currentPage: Int
     @Binding var pageCount: Int
-    @Binding var navCommand: OrbitPDFPageNavCommand?
+    let prevPageNonce: UInt64
+    let nextPageNonce: UInt64
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
+        Coordinator(
+            parent: self,
+            initialPrevNonce: prevPageNonce,
+            initialNextNonce: nextPageNonce
+        )
     }
 
     func makeNSView(context: Context) -> PDFView {
@@ -215,18 +210,15 @@ struct OrbitPDFKitView: NSViewRepresentable {
             nsView.document = document
             context.coordinator.syncPageState(from: nsView)
         }
-        if let cmd = navCommand, context.coordinator.lastHandledCommandId != cmd.id {
-            context.coordinator.lastHandledCommandId = cmd.id
-            switch cmd.direction {
-            case .previous:
-                nsView.goToPreviousPage(nil)
-            case .next:
-                nsView.goToNextPage(nil)
-            }
+        if context.coordinator.lastPrevPageNonce != prevPageNonce {
+            context.coordinator.lastPrevPageNonce = prevPageNonce
+            nsView.goToPreviousPage(nil)
             context.coordinator.syncPageState(from: nsView)
-            DispatchQueue.main.async {
-                navCommand = nil
-            }
+        }
+        if context.coordinator.lastNextPageNonce != nextPageNonce {
+            context.coordinator.lastNextPageNonce = nextPageNonce
+            nsView.goToNextPage(nil)
+            context.coordinator.syncPageState(from: nsView)
         }
     }
 
@@ -237,18 +229,24 @@ struct OrbitPDFKitView: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject {
         var parent: OrbitPDFKitView
-        var lastHandledCommandId: UUID?
-        nonisolated(unsafe) private var observer: NSObjectProtocol?
+        var lastPrevPageNonce: UInt64
+        var lastNextPageNonce: UInt64
+        private let observerHolder = OrbitNotificationObserverHolder()
 
-        init(parent: OrbitPDFKitView) {
+        init(
+            parent: OrbitPDFKitView,
+            initialPrevNonce: UInt64,
+            initialNextNonce: UInt64
+        ) {
             self.parent = parent
+            self.lastPrevPageNonce = initialPrevNonce
+            self.lastNextPageNonce = initialNextNonce
         }
 
         func observe(pdfView: PDFView) {
-            stopObserving()
             syncPageState(from: pdfView)
-            observer = NotificationCenter.default.addObserver(
-                forName: Notification.Name.PDFViewPageChanged,
+            observerHolder.replaceSingle(
+                name: Notification.Name.PDFViewPageChanged,
                 object: pdfView,
                 queue: .main
             ) { [weak self, weak pdfView] _ in
@@ -277,16 +275,7 @@ struct OrbitPDFKitView: NSViewRepresentable {
         }
 
         func stopObserving() {
-            if let observer {
-                NotificationCenter.default.removeObserver(observer)
-                self.observer = nil
-            }
-        }
-
-        deinit {
-            if let observer {
-                NotificationCenter.default.removeObserver(observer)
-            }
+            observerHolder.invalidate()
         }
     }
 }

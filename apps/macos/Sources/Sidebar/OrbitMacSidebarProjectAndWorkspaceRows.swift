@@ -491,7 +491,7 @@ struct OrbitMacWorkspaceHeaderRow: View, Equatable {
         switch model.signal {
         case .conflict:
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(palette.warning)
         case .awaitingPermission:
             Circle()
@@ -509,7 +509,7 @@ struct OrbitMacWorkspaceHeaderRow: View, Equatable {
                 .frame(width: 6.5, height: 6.5)
         case .timer:
             Image(systemName: "alarm")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(palette.fgFaint)
         case .idle:
             Image(systemName: model.isWorktree ? "arrow.triangle.branch" : "square.stack.3d.up")
@@ -641,12 +641,12 @@ struct OrbitMacWorkspacePeerPopoverView: View {
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(model.title)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
                     if let branch = model.gitBranch, !branch.isEmpty {
                         Text(branch)
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(palette.fgFaint)
                             .lineLimit(1)
                     }
@@ -659,7 +659,7 @@ struct OrbitMacWorkspacePeerPopoverView: View {
                     router.openWorkspaceMissionBoard(model)
                 } label: {
                     Image(systemName: "rectangle.3.group")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
                         .frame(width: 24, height: 24)
                 }
@@ -671,7 +671,7 @@ struct OrbitMacWorkspacePeerPopoverView: View {
                     router.toggleWorkspaceExpanded(model)
                 } label: {
                     Image(systemName: model.isCollapsed ? "list.bullet.indent" : "list.bullet")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
                         .frame(width: 24, height: 24)
                 }
@@ -683,7 +683,7 @@ struct OrbitMacWorkspacePeerPopoverView: View {
                     router.spawnWorkspacePeer(model: model)
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(palette.fgPrimary)
                         .frame(width: 24, height: 24)
                 }
@@ -699,7 +699,7 @@ struct OrbitMacWorkspacePeerPopoverView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(palette.warning)
                     Text(OrbitL10n.tr("Workspace conflict detected"))
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -776,26 +776,26 @@ struct OrbitMacWorkspacePeerPopoverView: View {
                                     VStack(alignment: .leading, spacing: 1) {
                                         HStack(spacing: 4) {
                                             Text(title)
-                                                .font(.system(size: 12.5, weight: (isSelected || isUnread) ? .medium : .regular))
+                                                .font(.system(size: 13, weight: (isSelected || isUnread) ? .medium : .regular))
                                                 .foregroundStyle(palette.fgPrimary)
                                                 .lineLimit(1)
                                             if let handle = conv.agent.handle, !handle.isEmpty {
                                                 Text(handle.hasPrefix("@") ? handle : "@\(handle)")
-                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .font(.system(size: 11, design: .monospaced))
                                                     .foregroundStyle(palette.fgFaint)
                                                     .lineLimit(1)
                                             }
                                         }
                                         Text("\(conv.agent.providerLabel) · \(conv.agent.statusLabel)")
-                                            .font(.system(size: 10.5))
+                                            .font(.system(size: 11))
                                             .foregroundStyle(palette.fgMuted)
                                             .lineLimit(1)
                                     }
                                     Spacer(minLength: 4)
                                     if conv.agent.isRunningOrAsync {
-                                        OrbitMacSidebarSpinner(size: 11.5)
+                                        OrbitMacSidebarSpinner(size: 12)
                                     } else if let epoch = OrbitMacSidebarPresentation.parseRfc3339EpochSec(conv.agent.updatedAtRfc3339) {
-                                        OrbitSidebarRelativeTimeText(epochSec: epoch, fontSize: 10.5)
+                                        OrbitSidebarRelativeTimeText(epochSec: epoch, fontSize: 11)
                                     }
                                 }
                                 .padding(.horizontal, 8)

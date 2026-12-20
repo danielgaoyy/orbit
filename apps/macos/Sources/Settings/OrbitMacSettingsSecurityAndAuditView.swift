@@ -68,6 +68,10 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
     }
 
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: resolvedHostId, store: store)
+    }
+
     private var hostCard: FfiHostCard? {
         OrbitSettingsHostScope.hostCard(for: resolvedHostId, store: store)
     }
@@ -393,51 +397,56 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
     }
 
     private func loadAudit(hostId: String) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
+        verification = nil
+        auditEvents = []
+        nextAfterSeq = nil
+        expandedEventId = nil
         isLoading = true
         errorMessage = nil
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isLoading = false
+            }
+        }
         do {
             let statusRaw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try desktop.getAuditChainStatusJson(hostId: hostId)
+                try desktop.getAuditChainStatusJson(hostId: capturedHostId)
             }
-            guard resolvedHostId == hostId else {
-                isLoading = false
-                return
-            }
+            guard isCurrentHost(capturedHostId) else { return }
             if let data = statusRaw.data(using: .utf8) {
                 verification = try JSONDecoder().decode(WireAuditChainVerification.self, from: data)
             }
             let exportRaw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try desktop.exportAuditChainJson(hostId: hostId, afterSeq: 0)
+                try desktop.exportAuditChainJson(hostId: capturedHostId, afterSeq: 0)
             }
-            guard resolvedHostId == hostId else {
-                isLoading = false
-                return
-            }
+            guard isCurrentHost(capturedHostId) else { return }
             if let data = exportRaw.data(using: .utf8) {
                 let page = try JSONDecoder().decode(WireAuditChainExportView.self, from: data)
                 auditEvents = parseAuditJsonl(page.jsonl)
                 nextAfterSeq = page.next_after_seq
             }
         } catch {
-            guard resolvedHostId == hostId else {
-                isLoading = false
-                return
-            }
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
         }
-        isLoading = false
     }
 
     private func loadMoreAuditEvents(hostId: String, afterSeq: UInt64) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isLoading = false
+            }
+        }
         do {
             let exportRaw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try desktop.exportAuditChainJson(hostId: hostId, afterSeq: afterSeq)
+                try desktop.exportAuditChainJson(hostId: capturedHostId, afterSeq: afterSeq)
             }
-            guard resolvedHostId == hostId else { return }
+            guard isCurrentHost(capturedHostId) else { return }
             if let data = exportRaw.data(using: .utf8) {
                 let page = try JSONDecoder().decode(WireAuditChainExportView.self, from: data)
                 let more = parseAuditJsonl(page.jsonl)
@@ -445,28 +454,34 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
                 nextAfterSeq = page.next_after_seq
             }
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func exportAuditJsonlViaSavePanel(hostId: String) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
-        let safeHost = (hostCard?.displayName ?? hostId)
+        let safeHost = (hostCard?.displayName ?? capturedHostId)
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: " ", with: "-")
 
         guard let destUrl = await OrbitSettingsFilePanel.chooseSaveDestination(
             title: OrbitL10n.tr("Export Cryptographic Audit Chain"),
             defaultFilename: "orbit-audit-\(safeHost).jsonl"
-        ) else {
+        ), isCurrentHost(capturedHostId) else {
             return
         }
 
         isExporting = true
         errorMessage = nil
         exportWarningMessage = nil
-        defer { isExporting = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isExporting = false
+            }
+        }
 
         do {
             let maxPages = Self.maxAuditExportPages
@@ -477,7 +492,7 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
                 var cappedSeq: UInt64? = nil
 
                 while pagesFetched < maxPages {
-                    let raw = try desktop.exportAuditChainJson(hostId: hostId, afterSeq: cursor)
+                    let raw = try desktop.exportAuditChainJson(hostId: capturedHostId, afterSeq: cursor)
                     guard let data = raw.data(using: .utf8) else { break }
                     let page = try JSONDecoder().decode(WireAuditChainExportView.self, from: data)
                     let trimmed = page.jsonl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -500,6 +515,7 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
 
             guard let data = exportOutcome.jsonl.data(using: .utf8) else { return }
             try await OrbitSettingsSecureExport.writePrivateFile(data: data, to: destUrl)
+            guard isCurrentHost(capturedHostId) else { return }
 
             if let cappedSeq = exportOutcome.cappedAtSeq {
                 let warn = OrbitL10n.fmt(
@@ -518,14 +534,16 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
                 )
             }
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func exportDiagnosticBundleViaSavePanel(hostId: String) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
-        let safeHost = (hostCard?.displayName ?? hostId)
+        let safeHost = (hostCard?.displayName ?? capturedHostId)
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: " ", with: "-")
 
@@ -533,20 +551,25 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
             title: OrbitL10n.tr("Export Diagnostic Bundle"),
             defaultFilename: "orbit-diagnostics-\(safeHost).json",
             allowedContentTypes: [.json]
-        ) else {
+        ), isCurrentHost(capturedHostId) else {
             return
         }
 
         isExporting = true
         errorMessage = nil
-        defer { isExporting = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isExporting = false
+            }
+        }
 
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.exportDiagnosticBundleJson(hostId: hostId)
+                try desktop.exportDiagnosticBundleJson(hostId: capturedHostId)
             }
             guard let data = raw.data(using: .utf8) else { return }
             try await OrbitSettingsSecureExport.writePrivateFile(data: data, to: destUrl)
+            guard isCurrentHost(capturedHostId) else { return }
             store.showToast(
                 OrbitL10n.fmt("Exported diagnostics to %@", destUrl.lastPathComponent),
                 style: .success,
@@ -554,6 +577,7 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
                 actionKind: .revealInFinder(destUrl.path)
             )
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

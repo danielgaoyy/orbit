@@ -34,6 +34,10 @@ struct OrbitMacSettingsVoiceView: View {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
     }
 
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: effectiveHostId, store: store)
+    }
+
     private var isHostOnline: Bool {
         OrbitSettingsHostScope.isHostOnline(effectiveHostId, store: store)
     }
@@ -76,24 +80,14 @@ struct OrbitMacSettingsVoiceView: View {
                     .disabled(!isHostOnline || isSaving)
                     .orbitSettingsScrollAnchor("voice.enableTitle", highlightedId: highlightedSettingId)
 
-                    HStack(spacing: 8) {
-                        Picker(OrbitL10n.tr("Input Microphone"), selection: $selectedMicId) {
-                            Text(OrbitL10n.tr("System Default Microphone")).tag("default")
-                            ForEach(availableMics, id: \.id) { mic in
-                                Text(mic.name).tag(mic.id)
-                            }
+                    Picker(OrbitL10n.tr("Input Microphone"), selection: $selectedMicId) {
+                        Text(OrbitL10n.tr("System Default Microphone")).tag("default")
+                        ForEach(availableMics, id: \.id) { mic in
+                            Text(mic.name).tag(mic.id)
                         }
-                        .onChange(of: selectedMicId) { _, next in
-                            UserDefaults.standard.set(next, forKey: Self.selectedMicDefaultsKey)
-                        }
-
-                        Button {
-                            refreshMicrophones()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .controlSize(.small)
-                        .help(OrbitL10n.tr("Refresh connected microphones"))
+                    }
+                    .onChange(of: selectedMicId) { _, next in
+                        UserDefaults.standard.set(next, forKey: Self.selectedMicDefaultsKey)
                     }
                     .orbitSettingsScrollAnchor("voice.microphoneTitle", highlightedId: highlightedSettingId)
 
@@ -140,6 +134,9 @@ struct OrbitMacSettingsVoiceView: View {
             if !visible {
                 ttsPreviewPlayer.stop()
             }
+        }
+        .onChange(of: effectiveHostId) { _, _ in
+            ttsPreviewPlayer.stop()
         }
         .onDisappear {
             ttsPreviewPlayer.stop()
@@ -668,7 +665,7 @@ struct OrbitMacSettingsVoiceView: View {
 
     private func reloadVoiceConfigFromHost() async {
         guard isHostOnline,
-              let targetHostId = effectiveHostId,
+              let capturedHostId = effectiveHostId,
               let desktop = store.session?.desktop else {
             if !cachedHostVoiceJson.isEmpty {
                 decodeVoiceSnapshot(cachedHostVoiceJson)
@@ -678,12 +675,13 @@ struct OrbitMacSettingsVoiceView: View {
         errorMessage = nil
         do {
             let json = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try desktop.getVoiceConfigJson(hostId: targetHostId)
+                try desktop.getVoiceConfigJson(hostId: capturedHostId)
             }
-            guard effectiveHostId == targetHostId else { return }
-            store.voiceConfigJsonByHost[targetHostId] = json
+            store.voiceConfigJsonByHost[capturedHostId] = json
+            guard isCurrentHost(capturedHostId) else { return }
             decodeVoiceSnapshot(json)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -699,7 +697,7 @@ struct OrbitMacSettingsVoiceView: View {
     }
 
     private func saveVoiceConfig() async {
-        guard let targetHostId = effectiveHostId,
+        guard let capturedHostId = effectiveHostId,
               let desktop = store.session?.desktop else { return }
         var normalized = config
         if let url = normalized.openai_endpoint_url?.trimmingCharacters(in: .whitespacesAndNewlines) {
@@ -712,58 +710,70 @@ struct OrbitMacSettingsVoiceView: View {
 
         isSaving = true
         errorMessage = nil
-        defer { isSaving = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSaving = false
+            }
+        }
         do {
             let data = try JSONEncoder().encode(normalized)
             let payload = String(decoding: data, as: UTF8.self)
             let updatedJson = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.updateVoiceConfigJson(hostId: targetHostId, configJson: payload)
+                try desktop.updateVoiceConfigJson(hostId: capturedHostId, configJson: payload)
             }
-            store.voiceConfigJsonByHost[targetHostId] = updatedJson
-            if effectiveHostId == targetHostId {
-                decodeVoiceSnapshot(updatedJson)
-            }
+            store.voiceConfigJsonByHost[capturedHostId] = updatedJson
+            guard isCurrentHost(capturedHostId) else { return }
+            decodeVoiceSnapshot(updatedJson)
             store.showToast(OrbitL10n.tr("Updated Voice configuration"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func downloadVoiceModel(_ modelId: String) async {
-        guard let targetHostId = effectiveHostId, let desktop = store.session?.desktop else { return }
+        guard let capturedHostId = effectiveHostId, let desktop = store.session?.desktop else { return }
         busyModelId = modelId
         errorMessage = nil
-        defer { busyModelId = nil }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                busyModelId = nil
+            }
+        }
         do {
             let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.downloadVoiceModelJson(hostId: targetHostId, modelId: modelId)
+                try desktop.downloadVoiceModelJson(hostId: capturedHostId, modelId: modelId)
             }
-            store.voiceConfigJsonByHost[targetHostId] = updated
-            if effectiveHostId == targetHostId {
-                decodeVoiceSnapshot(updated)
-            }
+            store.voiceConfigJsonByHost[capturedHostId] = updated
+            guard isCurrentHost(capturedHostId) else { return }
+            decodeVoiceSnapshot(updated)
             store.showToast(OrbitL10n.fmt("Downloaded voice model %@", modelId), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func deleteVoiceModel(_ modelId: String) async {
-        guard let targetHostId = effectiveHostId, let desktop = store.session?.desktop else { return }
+        guard let capturedHostId = effectiveHostId, let desktop = store.session?.desktop else { return }
         busyModelId = modelId
         errorMessage = nil
-        defer { busyModelId = nil }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                busyModelId = nil
+            }
+        }
         do {
             let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.deleteVoiceModelJson(hostId: targetHostId, modelId: modelId)
+                try desktop.deleteVoiceModelJson(hostId: capturedHostId, modelId: modelId)
             }
-            store.voiceConfigJsonByHost[targetHostId] = updated
-            if effectiveHostId == targetHostId {
-                decodeVoiceSnapshot(updated)
-            }
+            store.voiceConfigJsonByHost[capturedHostId] = updated
+            guard isCurrentHost(capturedHostId) else { return }
+            decodeVoiceSnapshot(updated)
             store.showToast(OrbitL10n.fmt("Removed voice model %@", modelId), style: .info)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
         }
     }

@@ -17,6 +17,30 @@ public enum OrbitMacPaletteAction: Equatable, Sendable {
 enum OrbitMacPaletteHelpers {
     private static let quickOpenRecentsKey = "orbit.macos.quickOpenRecents.v1"
 
+    /// Boosts exact, prefix, and word-boundary prefix matches so typing `"settings"`, `"terminal"`,
+    /// or a filename immediately promotes the matching target above weaker substring matches.
+    static func titleExactOrPrefixBoost(query: String, title: String, isCommand: Bool) -> Int {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty, !t.isEmpty else { return 0 }
+
+        let cmdBonus = isCommand ? 130 : 0
+        if t == q {
+            return 340 + cmdBonus
+        }
+        if t.hasPrefix(q) {
+            return 230 + cmdBonus
+        }
+        let words = t.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        if words.contains(where: { $0 == q }) {
+            return 210 + cmdBonus
+        }
+        if words.contains(where: { $0.hasPrefix(q) }) {
+            return 145 + (isCommand ? 85 : 0)
+        }
+        return 0
+    }
+
     /// Extracts a fuzzy search needle and optional 1-based line number from queries like
     /// `#OrbitMacAppStore.swift:120`, `src/main.rs:42:8`, or `README.md#L15`.
     static func parseFileQueryAndLine(_ raw: String) -> (query: String, line: Int?) {

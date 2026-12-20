@@ -87,7 +87,8 @@ struct OrbitMacSheetHeader: View {
                     .frame(width: 24, height: 24)
                     .background(palette.subtleFill, in: Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitMacTactilePlainButtonStyle())
+            .orbitPointingHandCursor(!isCloseDisabled)
             .disabled(isCloseDisabled)
             .opacity(isCloseDisabled ? 0.45 : 1.0)
             .keyboardShortcut(.cancelAction)

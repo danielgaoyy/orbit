@@ -73,6 +73,10 @@ public final class OrbitMacQuickOpenPanel: NSPanel {
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if let chord = OrbitMacShortcutController.keyChord(from: event) {
+            if chord == OrbitKeyChord(key: "W", modifiers: [.mod]) {
+                dismiss()
+                return true
+            }
             if chord == store.shortcuts.effectiveChord(for: .quickOpenFile) {
                 dismiss()
                 return true
@@ -140,7 +144,7 @@ public final class OrbitMacQuickOpenPanel: NSPanel {
     }
 }
 
-private struct OrbitMacQuickOpenItem: Identifiable, Equatable {
+private struct OrbitMacQuickOpenItem: Identifiable, Equatable, Sendable {
     let id: String
     let path: String
     let basename: String
@@ -154,6 +158,8 @@ private struct OrbitMacQuickOpenItem: Identifiable, Equatable {
 }
 
 private struct OrbitMacQuickOpenContentView: View {
+    private static let offMainScoringFileThreshold = 2_500
+
     @Bindable var store: OrbitMacAppStore
     let openNonce: Int
     let onOpenFile: (_ path: String, _ line: Int?) -> Void
@@ -164,6 +170,8 @@ private struct OrbitMacQuickOpenContentView: View {
     @State private var selectedIndex: Int = 0
     @State private var recents: [String] = OrbitMacPaletteHelpers.loadQuickOpenRecents()
     @State private var items: [OrbitMacQuickOpenItem] = []
+    @State private var scoringTask: Task<Void, Never>?
+    @State private var scoringGeneration: UInt64 = 0
 
     private var resolvedPalette: OrbitPalette {
         if let prefs = store.windowPreferences {
@@ -215,12 +223,10 @@ private struct OrbitMacQuickOpenContentView: View {
                         .background(palette.accentSky.opacity(palette.isDark ? 0.20 : 0.12), in: Capsule())
                 }
 
-                Text("⌘P")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.fgFaint)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                OrbitMacKbdBadge(
+                    store.shortcuts.effectiveChord(for: .quickOpenFile).macDisplayString,
+                    compact: true
+                )
             }
             .padding(.horizontal, 16)
             .frame(height: 48)
@@ -254,6 +260,7 @@ private struct OrbitMacQuickOpenContentView: View {
                                     palette: palette,
                                     onSelect: { openSelected(item, line: parsed.line) }
                                 )
+                                .equatable()
                                 .id(item.id)
                             }
                         }
@@ -269,19 +276,37 @@ private struct OrbitMacQuickOpenContentView: View {
 
             OrbitMacHairline()
 
-            HStack {
+            HStack(spacing: 8) {
                 Text(OrbitPathLogic.shortPath(store.activeCwd))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(palette.fgFaint)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 8)
-                Text("↑↓ \(OrbitL10n.tr("Navigate")) · ↵ \(OrbitL10n.tr("Open")) · :line")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.fgFaint)
+                HStack(spacing: 10) {
+                    HStack(spacing: 4) {
+                        OrbitMacKbdBadge(keys: ["↑", "↓"], compact: true)
+                        Text(OrbitL10n.tr("Navigate"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.fgFaint)
+                    }
+                    HStack(spacing: 4) {
+                        OrbitMacKbdBadge("↵", compact: true)
+                        Text(OrbitL10n.tr("Open"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.fgFaint)
+                    }
+                    HStack(spacing: 4) {
+                        OrbitMacKbdBadge(keys: [":line"], compact: true)
+                        Text(OrbitL10n.tr("Line"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.fgFaint)
+                    }
+                }
+                .lineLimit(1)
             }
             .padding(.horizontal, 14)
-            .frame(height: 32)
+            .frame(height: 34)
         }
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -292,6 +317,10 @@ private struct OrbitMacQuickOpenContentView: View {
             recents = OrbitMacPaletteHelpers.loadQuickOpenRecents()
             OrbitMacPaletteHelpers.requestActiveWorkspaceFiles(store: store)
             recomputeItems(resetSelection: true)
+        }
+        .onDisappear {
+            scoringTask?.cancel()
+            scoringTask = nil
         }
         .onChange(of: openNonce) { _, _ in
             query = ""
@@ -316,25 +345,108 @@ private struct OrbitMacQuickOpenContentView: View {
         onOpenFile(item.path, line)
     }
 
+    private func applyScoredItems(
+        _ nextItems: [OrbitMacQuickOpenItem],
+        previousSelectedId: String?,
+        resetSelection: Bool
+    ) {
+        items = nextItems
+        if let previousSelectedId,
+           let preservedIdx = nextItems.firstIndex(where: { $0.id == previousSelectedId }) {
+            selectedIndex = preservedIdx
+        } else if resetSelection {
+            selectedIndex = 0
+        } else {
+            selectedIndex = nextItems.isEmpty ? 0 : min(selectedIndex, nextItems.count - 1)
+        }
+    }
+
+    private nonisolated static func scoreNonEmptyQueryFiles(
+        files: [String],
+        query: String,
+        recents: [String],
+        gitStatus: [String: String],
+        limit: Int = 60
+    ) -> [OrbitMacQuickOpenItem]? {
+        let recentSet = Set(recents)
+        var out: [OrbitMacQuickOpenItem] = []
+        out.reserveCapacity(min(files.count, 80))
+
+        for (idx, path) in files.enumerated() {
+            if (idx & 511) == 0, Task.isCancelled {
+                return nil
+            }
+            let base = OrbitPathLogic.basename(path)
+            let baseMatch = OrbitFuzzyMatcher.fuzzyMatch(query: query, target: base)
+            let pathMatch = OrbitFuzzyMatcher.fuzzyMatch(query: query, target: path)
+            guard baseMatch != nil || pathMatch != nil else { continue }
+
+            let dir = (path as NSString).deletingLastPathComponent
+            let dirHint = (dir.isEmpty || dir == ".") ? "" : dir
+            let isRecent = recentSet.contains(path)
+            let recencyBonus = OrbitFuzzyMatcher.paletteRecencyBonus(id: path, recents: recents)
+            let status = gitStatus[path]
+            let dirMatchIndices: [Int]? = {
+                guard baseMatch == nil, !dirHint.isEmpty else { return nil }
+                return OrbitFuzzyMatcher.fuzzyMatch(query: query, target: dirHint)?.indices
+            }()
+            let exactOrPrefixBoost = OrbitMacPaletteHelpers.titleExactOrPrefixBoost(
+                query: query,
+                title: base,
+                isCommand: false
+            )
+            let score = max((baseMatch?.score ?? -10_000) + 45, pathMatch?.score ?? -10_000)
+                + exactOrPrefixBoost
+                + recencyBonus
+
+            out.append(
+                OrbitMacQuickOpenItem(
+                    id: path,
+                    path: path,
+                    basename: base,
+                    directoryHint: dirHint,
+                    icon: OrbitMacPaletteHelpers.fileSymbol(for: path),
+                    gitStatus: status,
+                    isRecent: isRecent,
+                    basenameMatchIndices: baseMatch?.indices,
+                    pathMatchIndices: dirMatchIndices,
+                    score: score
+                )
+            )
+        }
+
+        if Task.isCancelled { return nil }
+        out.sort { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.path.localizedCaseInsensitiveCompare(rhs.path) == .orderedAscending
+        }
+        return Array(out.prefix(limit))
+    }
+
     private func recomputeItems(resetSelection: Bool) {
+        scoringTask?.cancel()
+        scoringTask = nil
+        scoringGeneration &+= 1
+        let generation = scoringGeneration
+
         let previousSelectedId: String? = (!resetSelection && items.indices.contains(selectedIndex))
             ? items[selectedIndex].id
             : nil
         let files = OrbitMacPaletteHelpers.resolvedWorkspaceFiles(store: store)
         let parsed = OrbitMacPaletteHelpers.parseFileQueryAndLine(query)
         let gitStatus = OrbitMacPaletteHelpers.gitStatusMap(from: store.activeGitReview)
-        let recentSet = Set(recents)
+        let recentsSnapshot = recents
+        let recentSet = Set(recentsSnapshot)
 
-        let nextItems: [OrbitMacQuickOpenItem]
         if parsed.query.isEmpty {
             // O(N) top-60 pick without sorting 10k+ workspace paths on `@MainActor`.
             let topPaths = OrbitMacPaletteHelpers.selectTopEmptyQueryFiles(
                 files: files,
-                recents: recents,
+                recents: recentsSnapshot,
                 gitStatus: gitStatus,
                 limit: 60
             )
-            nextItems = topPaths.map { path in
+            let nextItems = topPaths.map { path in
                 let base = OrbitPathLogic.basename(path)
                 let dir = (path as NSString).deletingLastPathComponent
                 let dirHint = (dir.isEmpty || dir == ".") ? "" : dir
@@ -353,58 +465,39 @@ private struct OrbitMacQuickOpenContentView: View {
                     score: (isRecent ? 1000 : 0) + (status != nil ? 20 : 0)
                 )
             }
-        } else {
-            var out: [OrbitMacQuickOpenItem] = []
-            out.reserveCapacity(min(files.count, 80))
-
-            for path in files {
-                let base = OrbitPathLogic.basename(path)
-                let baseMatch = OrbitFuzzyMatcher.fuzzyMatch(query: parsed.query, target: base)
-                let pathMatch = OrbitFuzzyMatcher.fuzzyMatch(query: parsed.query, target: path)
-                guard baseMatch != nil || pathMatch != nil else { continue }
-
-                let dir = (path as NSString).deletingLastPathComponent
-                let dirHint = (dir.isEmpty || dir == ".") ? "" : dir
-                let isRecent = recentSet.contains(path)
-                let recencyBonus = OrbitFuzzyMatcher.paletteRecencyBonus(id: path, recents: recents)
-                let status = gitStatus[path]
-                let dirMatchIndices: [Int]? = {
-                    guard baseMatch == nil, !dirHint.isEmpty else { return nil }
-                    return OrbitFuzzyMatcher.fuzzyMatch(query: parsed.query, target: dirHint)?.indices
-                }()
-                let score = max((baseMatch?.score ?? -10_000) + 45, pathMatch?.score ?? -10_000) + recencyBonus
-
-                out.append(
-                    OrbitMacQuickOpenItem(
-                        id: path,
-                        path: path,
-                        basename: base,
-                        directoryHint: dirHint,
-                        icon: OrbitMacPaletteHelpers.fileSymbol(for: path),
-                        gitStatus: status,
-                        isRecent: isRecent,
-                        basenameMatchIndices: baseMatch?.indices,
-                        pathMatchIndices: dirMatchIndices,
-                        score: score
-                    )
-                )
-            }
-
-            out.sort { lhs, rhs in
-                if lhs.score != rhs.score { return lhs.score > rhs.score }
-                return lhs.path.localizedCaseInsensitiveCompare(rhs.path) == .orderedAscending
-            }
-            nextItems = Array(out.prefix(60))
+            applyScoredItems(nextItems, previousSelectedId: previousSelectedId, resetSelection: resetSelection)
+            return
         }
 
-        items = nextItems
-        if let previousSelectedId,
-           let preservedIdx = nextItems.firstIndex(where: { $0.id == previousSelectedId }) {
-            selectedIndex = preservedIdx
-        } else if resetSelection {
-            selectedIndex = 0
-        } else {
-            selectedIndex = nextItems.isEmpty ? 0 : min(selectedIndex, nextItems.count - 1)
+        let needle = parsed.query
+        if files.count <= Self.offMainScoringFileThreshold {
+            let nextItems = Self.scoreNonEmptyQueryFiles(
+                files: files,
+                query: needle,
+                recents: recentsSnapshot,
+                gitStatus: gitStatus
+            ) ?? []
+            applyScoredItems(nextItems, previousSelectedId: previousSelectedId, resetSelection: resetSelection)
+            return
+        }
+
+        // Offload >2,500-file non-empty fuzzy scoring to a cancellable worker task so typing stays 120Hz.
+        scoringTask = Task { @MainActor in
+            let worker = Task.detached(priority: .userInitiated) {
+                Self.scoreNonEmptyQueryFiles(
+                    files: files,
+                    query: needle,
+                    recents: recentsSnapshot,
+                    gitStatus: gitStatus
+                )
+            }
+            let scored = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, scoringGeneration == generation, let scored else { return }
+            applyScoredItems(scored, previousSelectedId: previousSelectedId, resetSelection: resetSelection)
         }
     }
 }
@@ -415,6 +508,8 @@ private struct OrbitMacQuickOpenRowView: View, Equatable {
     let isSelected: Bool
     let palette: OrbitPalette
     let onSelect: () -> Void
+
+    @State private var isHovered: Bool = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.item == rhs.item
@@ -484,15 +579,28 @@ private struct OrbitMacQuickOpenRowView: View, Equatable {
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(palette.accentSky)
                 }
+
+                if isSelected {
+                    OrbitMacKbdBadge("↵", compact: true)
+                }
             }
             .padding(.horizontal, 10)
             .frame(height: 40)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? palette.activeRowFill : Color.clear)
+                    .fill(isSelected ? palette.activeRowFill : (isHovered ? palette.subtleFill : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? palette.link.opacity(palette.isDark ? 0.28 : 0.22) : Color.clear,
+                        lineWidth: 0.75
+                    )
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor()
+        .onHover { isHovered = $0 }
     }
 }

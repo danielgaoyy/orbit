@@ -498,7 +498,7 @@ public struct OrbitPersonalAgentSetupCard: View {
                             "Coordinate work across your fleet, pre-review routine approvals, and wake you only when a decision needs your judgment."
                         )
                     )
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 13))
                     .foregroundStyle(palette.fgSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
@@ -510,7 +510,7 @@ public struct OrbitPersonalAgentSetupCard: View {
                     ProgressView()
                         .controlSize(.small)
                     Text(OrbitL10n.tr("Discovering fleet hosts and agent capabilities…"))
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 13))
                         .foregroundStyle(palette.fgMuted)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -527,13 +527,13 @@ public struct OrbitPersonalAgentSetupCard: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(OrbitL10n.tr("Router Host").uppercased())
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .tracking(0.5)
                                 .foregroundStyle(palette.fgMuted)
                             Spacer()
                             if isRecommendedSelected {
                                 Text(OrbitL10n.tr("Recommended"))
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(palette.direct)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
@@ -568,7 +568,7 @@ public struct OrbitPersonalAgentSetupCard: View {
                                     .foregroundStyle(palette.fgPrimary)
                                 Spacer()
                                 Text(target.online ? OrbitL10n.tr("Online") : OrbitL10n.tr("Offline"))
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: 12))
                                     .foregroundStyle(target.online ? palette.direct : palette.fgMuted)
                             }
                         }
@@ -602,7 +602,7 @@ public struct OrbitPersonalAgentSetupCard: View {
                            !reason.isEmpty
                         {
                             Text(reason)
-                                .font(.system(size: 11.5))
+                                .font(.system(size: 12))
                                 .foregroundStyle(palette.fgMuted)
                         }
                     }
@@ -612,7 +612,7 @@ public struct OrbitPersonalAgentSetupCard: View {
                     // Provider Picker Row
                     HStack(spacing: 10) {
                         Text(OrbitL10n.tr("Engine"))
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(palette.fgSecondary)
                         Spacer()
                         Picker(OrbitL10n.tr("Engine"), selection: $selectedProviderSlug) {
@@ -637,7 +637,7 @@ public struct OrbitPersonalAgentSetupCard: View {
                         .font(.system(size: 13))
                         .foregroundStyle(palette.fgMuted)
                     Text(OrbitL10n.tr("No online hosts available. Connect or pair a host in Settings first."))
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 13))
                         .foregroundStyle(palette.fgMuted)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -648,7 +648,7 @@ public struct OrbitPersonalAgentSetupCard: View {
             if let errorMessage, !errorMessage.isEmpty {
                 HStack(alignment: .top, spacing: 7) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(palette.danger)
                         .padding(.top, 1)
                     Text(errorMessage)
@@ -703,7 +703,7 @@ public struct OrbitPersonalAgentSetupCard: View {
                 Button(action: onOpenSettings) {
                     HStack(spacing: 6) {
                         Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                         Text(OrbitL10n.tr("Configure Advanced Router Settings"))
                             .font(.system(size: 12, weight: .medium))
                     }
@@ -716,7 +716,7 @@ public struct OrbitPersonalAgentSetupCard: View {
         }
         .padding(22)
         .frame(maxWidth: 460)
-        .orbitLiquidGlassSurface(cornerRadius: 16, interactive: false)
+        .modifier(OrbitOverviewSurfaceModifier(isDocked: true, cornerRadius: 16, palette: palette))
         .animation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion), value: isDiscovering)
         .task(id: store.fleet.hosts.count) {
             await discoverHosts()
@@ -733,13 +733,13 @@ public struct OrbitPersonalAgentSetupCard: View {
     ) -> some View {
         HStack(spacing: 4) {
             if let lucide {
-                OrbitLucideIcon(lucide, size: 10.5)
+                OrbitLucideIcon(lucide, size: 11)
             } else if let icon {
                 Image(systemName: icon)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 10, weight: .medium))
             }
             Text(label)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .lineLimit(1)
         }
         .foregroundStyle(accent ?? palette.fgSecondary)
@@ -1050,6 +1050,8 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
 
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
+    public let showsAwayBanner: Bool
+    public let isDocked: Bool
     public let onClose: (() -> Void)?
     public let onOpenSettings: (() -> Void)?
 
@@ -1077,11 +1079,15 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
     public init(
         store: OrbitMacAppStore,
         preferences: OrbitMacWindowPreferences,
+        showsAwayBanner: Bool = true,
+        isDocked: Bool = true,
         onClose: (() -> Void)? = nil,
         onOpenSettings: (() -> Void)? = nil
     ) {
         self.store = store
         self.preferences = preferences
+        self.showsAwayBanner = showsAwayBanner
+        self.isDocked = isDocked
         self.onClose = onClose
         self.onOpenSettings = onOpenSettings
     }
@@ -1183,11 +1189,11 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
         }()
 
         let waitingItems = briefing?.waiting ?? []
-        let activeMonitors: [(hostId: String, monitor: FfiMonitorWatchRecord)] = {
-            var list: [(String, FfiMonitorWatchRecord)] = []
+        let activeMonitors: [(key: String, hostId: String, monitor: FfiMonitorWatchRecord)] = {
+            var list: [(String, String, FfiMonitorWatchRecord)] = []
             for (hostId, detail) in store.fleet.hostDetailsById {
                 for mon in detail.monitorWatches where mon.status == .active || mon.status == .paused {
-                    list.append((hostId, mon))
+                    list.append(("\(hostId)::\(mon.monitorId)", hostId, mon))
                 }
             }
             return list
@@ -1214,7 +1220,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
             // Rail Header
             HStack(spacing: 6) {
                 Image(systemName: OrbitMacSidebarNavIcon.personalAgent)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.fgPrimary)
                 Text(OrbitL10n.tr("Briefing"))
                     .font(.system(size: 13, weight: .semibold))
@@ -1224,7 +1230,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                 if let counts = briefing?.counts {
                     if counts.needsYou > 0 {
                         Text("\(counts.needsYou)")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(palette.warning)
                             .padding(.horizontal, 6)
@@ -1238,7 +1244,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                 if let onOpenSettings {
                     Button(action: onOpenSettings) {
                         Image(systemName: "gearshape")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(palette.fgMuted)
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
@@ -1267,12 +1273,14 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
 
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 10) {
-                    // Section 1: Away Banner
-                    OrbitPersonalAgentAwayBanner(
-                        store: store,
-                        preferences: preferences,
-                        activityEntries: filteredActivity
-                    )
+                    // Section 1: Away Banner (omitted when primary column already renders it)
+                    if showsAwayBanner {
+                        OrbitPersonalAgentAwayBanner(
+                            store: store,
+                            preferences: preferences,
+                            activityEntries: filteredActivity
+                        )
+                    }
 
                     // Section 2: Needs You (Safety-Gated Allow / Deny + PA Recommendation + Batch Low-Risk)
                     briefingSection(
@@ -1293,7 +1301,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                             ProgressView().controlSize(.mini)
                                         }
                                         Text(OrbitL10n.fmt("Approve %d Low-Risk", lowRiskBatchTotal))
-                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .font(.system(size: 11, weight: .semibold))
                                     }
                                     .foregroundStyle(palette.direct)
                                     .padding(.horizontal, 7)
@@ -1441,7 +1449,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                         }
                                     } label: {
                                         Text(OrbitL10n.tr("Archive Done"))
-                                            .font(.system(size: 10.5, weight: .medium))
+                                            .font(.system(size: 11, weight: .medium))
                                             .foregroundStyle(palette.fgMuted)
                                     }
                                     .buttonStyle(.plain)
@@ -1510,7 +1518,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.mini)
                                 Text(OrbitL10n.tr("Loading router activity…"))
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: 12))
                                     .foregroundStyle(palette.fgMuted)
                             }
                             .padding(.horizontal, 8)
@@ -1607,7 +1615,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                                 .lineLimit(1)
                                             if host.isPersonalAgentHost {
                                                 Image(systemName: OrbitMacSidebarNavIcon.personalAgent)
-                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .font(.system(size: 10, weight: .semibold))
                                                     .foregroundStyle(palette.direct)
                                             }
                                             Spacer(minLength: 0)
@@ -1642,7 +1650,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
             }
         }
         .frame(width: Self.railWidth)
-        .orbitLiquidGlassSurface(cornerRadius: 14, interactive: false)
+        .modifier(OrbitOverviewSurfaceModifier(isDocked: isDocked, cornerRadius: 14, palette: palette))
         .environment(\.orbitPalette, palette)
         .task(id: activityTriggerSignature) {
             await triggerActivityRefresh(force: false)
@@ -1652,7 +1660,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
     @ViewBuilder
     private func waitingListBody(
         waitingItems: [FfiBriefingWaitItem],
-        activeMonitors: [(hostId: String, monitor: FfiMonitorWatchRecord)],
+        activeMonitors: [(key: String, hostId: String, monitor: FfiMonitorWatchRecord)],
         nowMs: Int64,
         palette: OrbitPalette
     ) -> some View {
@@ -1681,7 +1689,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                     nowMs: nowMs
                                 )
                                 Text(countdown)
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                     .monospacedDigit()
                                     .foregroundStyle(palette.accentSky)
                                     .padding(.horizontal, 5)
@@ -1754,7 +1762,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                 }
             }
 
-            ForEach(activeMonitors, id: \.monitor.monitorId) { entry in
+            ForEach(activeMonitors, id: \.key) { entry in
                 HStack(alignment: .top, spacing: 7) {
                     Image(systemName: "waveform.path.ecg")
                         .font(.system(size: 11, weight: .medium))
@@ -1822,11 +1830,11 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                             .animation(OrbitMotion.resolve(OrbitMacDisclosureMotion.curve, reduceMotion: reduceMotion), value: isCollapsed)
                             .frame(width: 10)
                         Text(title.uppercased())
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .tracking(0.55)
                             .foregroundStyle(accent ?? palette.fgMuted)
                         Text("\(count)")
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(palette.fgFaint)
                     }
@@ -1849,7 +1857,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
     @ViewBuilder
     private func quietEmptyRow(_ message: String, palette: OrbitPalette) -> some View {
         Text(message)
-            .font(.system(size: 11.5))
+            .font(.system(size: 12))
             .foregroundStyle(palette.fgFaint)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 8)
@@ -1869,7 +1877,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                     .font(.system(size: 11, weight: .medium))
                 Spacer()
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
             }
             .foregroundStyle(palette.fgMuted)
             .padding(.horizontal, 8)
@@ -1890,9 +1898,9 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
         Button(action: action) {
             HStack(spacing: 3) {
                 Image(systemName: icon)
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
             }
             .foregroundStyle(tint ?? palette.fgSecondary)
             .padding(.horizontal, 7)
@@ -2082,7 +2090,7 @@ private struct OrbitBriefingDecisionCard: View {
             // Summary
             if !decision.summary.isEmpty {
                 Text(decision.summary)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(palette.fgSecondary)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2124,19 +2132,19 @@ private struct OrbitBriefingDecisionCard: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
                         Image(systemName: OrbitMacSidebarNavIcon.personalAgent)
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                         Text(
                             recAllow
                                 ? OrbitL10n.tr("PA recommends Allow")
                                 : OrbitL10n.tr("PA recommends Deny")
                         )
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundStyle(recColor)
 
                     if !rec.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(rec.reason)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(palette.fgSecondary)
                             .lineLimit(2)
                     }
@@ -2182,7 +2190,7 @@ private struct OrbitBriefingDecisionCard: View {
 
                     Button(action: onOpen) {
                         Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(palette.fgMuted)
                             .frame(width: 24, height: 24)
                     }
@@ -2192,7 +2200,7 @@ private struct OrbitBriefingDecisionCard: View {
                     Button(action: onOpen) {
                         HStack(spacing: 4) {
                             Image(systemName: "eye")
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(.system(size: 11, weight: .medium))
                             Text(OrbitL10n.tr("Open to Review"))
                                 .font(.system(size: 11, weight: .semibold))
                         }
@@ -2281,17 +2289,17 @@ private struct OrbitBriefingWorkerRow: View {
                         OrbitProviderIcon(provider: provider, size: 11)
                         if let lineage = item.lineage, !lineage.isEmpty {
                             Text(lineage)
-                                .font(.system(size: 10.5))
+                                .font(.system(size: 11))
                                 .foregroundStyle(palette.fgMuted)
                                 .lineLimit(1)
                         } else if !stepPreview.isEmpty {
                             Text(stepPreview)
-                                .font(.system(size: 10.5))
+                                .font(.system(size: 11))
                                 .foregroundStyle(palette.fgMuted)
                                 .lineLimit(1)
                         } else if let model, !model.isEmpty {
                             Text(model)
-                                .font(.system(size: 10.5, design: .monospaced))
+                                .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(palette.fgFaint)
                                 .lineLimit(1)
                         }
@@ -2305,7 +2313,7 @@ private struct OrbitBriefingWorkerRow: View {
                         if let onHarvest {
                             Button(action: onHarvest) {
                                 Image(systemName: "tray.and.arrow.down")
-                                    .font(.system(size: 10.5, weight: .medium))
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(palette.direct)
                                     .frame(width: 22, height: 22)
                                     .background(palette.direct.opacity(0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -2316,7 +2324,7 @@ private struct OrbitBriefingWorkerRow: View {
                         if let onArchive {
                             Button(action: onArchive) {
                                 Image(systemName: "archivebox")
-                                    .font(.system(size: 10.5, weight: .medium))
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(palette.fgMuted)
                                     .frame(width: 22, height: 22)
                                     .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -2339,53 +2347,6 @@ private struct OrbitBriefingWorkerRow: View {
         .onHover { isHovered = $0 }
         .onTapGesture(perform: onOpen)
         .help(item.lineage ?? item.worker.title)
-    }
-}
-
-private struct OrbitBriefingPulseDot: View {
-    let color: Color
-    let reduceMotion: Bool
-
-    @State private var isPulsing: Bool = false
-
-    private var shouldAnimate: Bool {
-        !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
-    }
-
-    var body: some View {
-        ZStack {
-            if !reduceMotion {
-                Circle()
-                    .fill(color.opacity(isPulsing ? 0.0 : 0.35))
-                    .frame(width: isPulsing ? 12 : 6, height: isPulsing ? 12 : 6)
-            }
-            Circle()
-                .fill(color)
-                .frame(width: 6, height: 6)
-        }
-        .frame(width: 12, height: 12)
-        .onAppear {
-            syncAnimation(active: shouldAnimate)
-        }
-        .onChange(of: shouldAnimate) { _, active in
-            syncAnimation(active: active)
-        }
-        .onDisappear {
-            isPulsing = false
-        }
-    }
-
-    private func syncAnimation(active: Bool) {
-        if active {
-            isPulsing = false
-            withAnimation(.easeOut(duration: 1.3).repeatForever(autoreverses: false)) {
-                isPulsing = true
-            }
-        } else {
-            withAnimation(nil) {
-                isPulsing = false
-            }
-        }
     }
 }
 
@@ -2418,7 +2379,7 @@ private struct OrbitBriefingActivityRow: View {
                         .background(decisionColor.opacity(0.11), in: Capsule())
 
                     Text(entry.summary.isEmpty ? entry.agentTitle : entry.summary)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
 
@@ -2445,14 +2406,14 @@ private struct OrbitBriefingActivityRow: View {
                     }
                     HStack(spacing: 6) {
                         Text(entry.agentTitle.isEmpty ? entry.actor : entry.agentTitle)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(palette.fgMuted)
                             .lineLimit(1)
                         Spacer()
                         if let aid = entry.agentId, !aid.isEmpty {
                             Button(OrbitL10n.tr("Open"), action: onOpenSession)
                                 .buttonStyle(.plain)
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(palette.fgPrimary)
                         }
                     }

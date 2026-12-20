@@ -37,7 +37,6 @@ struct OrbitMacSettingsGeneralView: View {
     @State private var cliError: String? = nil
 
     @State private var installedEditors: [OrbitExternalEditorInfo] = []
-    @State private var isScanningEditors: Bool = false
     @State private var customBranchPrefix: String = ""
     @State private var branchPrefixValidationError: String? = nil
     @FocusState private var isCustomBranchPrefixFocused: Bool
@@ -54,6 +53,10 @@ struct OrbitMacSettingsGeneralView: View {
 
     private var effectiveHostId: String? {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
+    }
+
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: effectiveHostId, store: store)
     }
 
     private var isHostOnline: Bool {
@@ -433,27 +436,14 @@ struct OrbitMacSettingsGeneralView: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                Picker(
-                    OrbitL10n.tr("Preferred External Editor"),
-                    selection: $preferences.preferredExternalEditor
-                ) {
-                    Text(OrbitL10n.tr("Auto-Detect Installed Editor")).tag("")
-                    ForEach(installedEditors.filter { !$0.isTerminal }) { editor in
-                        Label(editor.name, systemImage: editor.systemSymbolName).tag(editor.id)
-                    }
+            Picker(
+                OrbitL10n.tr("Preferred External Editor"),
+                selection: $preferences.preferredExternalEditor
+            ) {
+                Text(OrbitL10n.tr("Auto-Detect Installed Editor")).tag("")
+                ForEach(installedEditors.filter { !$0.isTerminal }) { editor in
+                    Label(editor.name, systemImage: editor.systemSymbolName).tag(editor.id)
                 }
-                Button {
-                    Task { @MainActor in await loadInstalledEditors(force: true) }
-                } label: {
-                    if isScanningEditors {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-                .controlSize(.small)
-                .help(OrbitL10n.tr("Re-scan installed macOS editors"))
             }
             .orbitSettingsScrollAnchor("settings.externalEditor", highlightedId: highlightedSettingId)
         }
@@ -462,7 +452,7 @@ struct OrbitMacSettingsGeneralView: View {
     // MARK: Workspace Language Servers (LSP)
 
     private var lspServersSection: some View {
-        Section(OrbitL10n.tr("Workspace Language Servers (LSP)")) {
+        Section {
             if !isHostOnline {
                 Text(OrbitL10n.tr("Connect a host to inspect workspace Language Servers."))
                     .font(.caption)
@@ -553,6 +543,14 @@ struct OrbitMacSettingsGeneralView: View {
                     }
                 }
             }
+        } header: {
+            HStack {
+                Text(OrbitL10n.tr("Workspace Language Servers (LSP)"))
+                Spacer()
+                if let host = OrbitSettingsHostScope.hostCard(for: effectiveHostId, store: store) {
+                    OrbitSettingsStatusBadge(text: host.displayName, tone: .neutral)
+                }
+            }
         }
         .orbitSettingsScrollAnchor("settings.subTabLsp", highlightedId: highlightedSettingId)
     }
@@ -602,8 +600,6 @@ struct OrbitMacSettingsGeneralView: View {
     }
 
     private func loadInstalledEditors(force: Bool) async {
-        isScanningEditors = true
-        defer { isScanningEditors = false }
         installedEditors = await OrbitExternalEditorService.detectInstalledEditorsAsync(forceRefresh: force)
     }
 
@@ -624,7 +620,7 @@ struct OrbitMacSettingsGeneralView: View {
     @discardableResult
     private func loadLspServers() async -> Bool {
         guard isHostOnline,
-              let targetHostId = effectiveHostId,
+              let capturedHostId = effectiveHostId,
               !selectedLspWorkspace.isEmpty,
               let desktop = store.session?.desktop else {
             lspServers = []
@@ -636,9 +632,9 @@ struct OrbitMacSettingsGeneralView: View {
         let cwd = selectedLspWorkspace
         do {
             let rawJson = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try desktop.listLspServersJson(hostId: targetHostId, cwd: cwd)
+                try desktop.listLspServersJson(hostId: capturedHostId, cwd: cwd)
             }
-            guard !Task.isCancelled, effectiveHostId == targetHostId, selectedLspWorkspace == cwd else {
+            guard !Task.isCancelled, isCurrentHost(capturedHostId), selectedLspWorkspace == cwd else {
                 return false
             }
             var hasStarting = false
@@ -650,7 +646,7 @@ struct OrbitMacSettingsGeneralView: View {
             isLoadingLsp = false
             return hasStarting
         } catch {
-            guard !Task.isCancelled, effectiveHostId == targetHostId, selectedLspWorkspace == cwd else {
+            guard !Task.isCancelled, isCurrentHost(capturedHostId), selectedLspWorkspace == cwd else {
                 return false
             }
             lspError = error.localizedDescription
@@ -660,18 +656,22 @@ struct OrbitMacSettingsGeneralView: View {
     }
 
     private func restartLspServer(serverId: String) async {
-        guard let targetHostId = effectiveHostId,
+        guard let capturedHostId = effectiveHostId,
               !selectedLspWorkspace.isEmpty,
               let desktop = store.session?.desktop else { return }
         restartingLspId = serverId
         lspError = nil
         let cwd = selectedLspWorkspace
-        defer { restartingLspId = nil }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                restartingLspId = nil
+            }
+        }
         do {
             let rawJson = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.restartLspServerJson(hostId: targetHostId, cwd: cwd, serverId: serverId)
+                try desktop.restartLspServerJson(hostId: capturedHostId, cwd: cwd, serverId: serverId)
             }
-            guard !Task.isCancelled, effectiveHostId == targetHostId, selectedLspWorkspace == cwd else { return }
+            guard !Task.isCancelled, isCurrentHost(capturedHostId), selectedLspWorkspace == cwd else { return }
             if let data = rawJson.data(using: .utf8),
                let decoded = try? JSONDecoder().decode([OrbitLspServerRecord].self, from: data) {
                 lspServers = decoded
@@ -681,7 +681,7 @@ struct OrbitMacSettingsGeneralView: View {
             }
             store.showToast(OrbitL10n.tr("Restarted language server"), style: .success)
         } catch {
-            guard !Task.isCancelled, effectiveHostId == targetHostId, selectedLspWorkspace == cwd else { return }
+            guard !Task.isCancelled, isCurrentHost(capturedHostId), selectedLspWorkspace == cwd else { return }
             lspError = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

@@ -88,13 +88,15 @@ extension OrbitIosStore {
         )
     }
 
-    /// Returns `true` iff the store has not switched hosts since `scope` was captured.
+    /// Returns `true` iff the request scope remains valid (`selectedHostId` + `hostSelectionEpoch`
+    /// match for implicit-host calls, or explicit `hostId` still exists in the current core fleet).
     public func isScopeCurrent(_ scope: OrbitHostRequestScope) -> Bool {
-        guard hostSelectionEpoch == scope.hostEpoch else { return false }
+        guard core != nil else { return false }
         if scope.requiresSelectedHostMatch {
+            guard hostSelectionEpoch == scope.hostEpoch else { return false }
             return selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines) == scope.hostId
         }
-        return true
+        return hosts.contains(where: { $0.hostId == scope.hostId })
     }
 
     /// Resolves the target working directory without leaking `selectedHost`'s `activeCwd`

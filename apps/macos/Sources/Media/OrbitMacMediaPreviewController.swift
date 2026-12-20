@@ -1,7 +1,190 @@
 import AppKit
 import AVFoundation
+import AVKit
 import Foundation
+import PDFKit
 import SwiftUI
+
+// MARK: - Unified Media Preview Key Router (Shared by Window & In-Window Lightbox Controllers)
+
+@MainActor
+enum OrbitMacMediaPreviewKeyRouter {
+    static func handleKeyDown(
+        _ event: NSEvent,
+        state: OrbitMacMediaPreviewControllerState,
+        activeItem: OrbitMacMediaPreviewItem?,
+        window: NSWindow,
+        onClose: () -> Void
+    ) -> NSEvent? {
+        // Never intercept keys while an attached sheet (e.g. Save-As NSSavePanel) is open.
+        guard window.attachedSheet == nil, window.sheetParent == nil else {
+            return event
+        }
+        // Yield to active CJK IME composition or editable text inputs inside the window.
+        if let inputClient = window.firstResponder as? NSTextInputClient, inputClient.hasMarkedText() {
+            return event
+        }
+        if isEditableTextInput(window.firstResponder) {
+            return event
+        }
+
+        let modality = activeItem?.modality
+        let mods = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .intersection([.command, .control, .option, .shift])
+        let modsWithoutShift = mods.subtracting([.shift])
+
+        // 1. Command-modified shortcuts (`⌘C` Copy Image, `⌘S` Save, `⌘+`/`⌘-`/`⌘0` Zoom)
+        if modsWithoutShift == [.command], let chars = event.charactersIgnoringModifiers?.lowercased() {
+            switch chars {
+            case "c" where mods == [.command] && modality == .image:
+                state.send(.copyImage)
+                return nil
+            case "s" where mods == [.command]:
+                state.send(.saveAs)
+                return nil
+            case "+", "=":
+                if modality == .image {
+                    state.send(.zoomIn)
+                    return nil
+                }
+                return event
+            case "-", "_":
+                if modality == .image {
+                    state.send(.zoomOut)
+                    return nil
+                }
+                return event
+            case "0" where mods == [.command] && modality == .image:
+                state.send(.resetZoom)
+                return nil
+            default:
+                return event
+            }
+        }
+
+        // 2. Unmodified navigation & playback keys (`Esc`, `Space`, `←`, `→`)
+        if mods.isEmpty {
+            switch event.keyCode {
+            case 53: // Escape
+                onClose()
+                return nil
+
+            case 49: // Space: let PDFView scroll; toggle video/audio play/pause; Quick Look close on image/unknown
+                if modality == .pdf {
+                    return event
+                }
+                if modality == .video || modality == .audio {
+                    state.send(.togglePlayPause)
+                    return nil
+                }
+                onClose()
+                return nil
+
+            case 123: // Left arrow
+                if shouldYieldHorizontalArrows(in: window, modality: modality) {
+                    return event
+                }
+                if state.gallery.count > 1 {
+                    state.send(.previousItem)
+                    return nil
+                }
+
+            case 124: // Right arrow
+                if shouldYieldHorizontalArrows(in: window, modality: modality) {
+                    return event
+                }
+                if state.gallery.count > 1 {
+                    state.send(.nextItem)
+                    return nil
+                }
+
+            default:
+                break
+            }
+        }
+
+        // 3. Bare zoom keys (`+`/`=`/`-`/`_`/`0`) on image previews
+        if modality == .image, modsWithoutShift.isEmpty, let chars = event.charactersIgnoringModifiers {
+            switch chars {
+            case "+", "=":
+                state.send(.zoomIn)
+                return nil
+            case "-", "_":
+                state.send(.zoomOut)
+                return nil
+            case "0" where mods.isEmpty:
+                state.send(.resetZoom)
+                return nil
+            default:
+                break
+            }
+        }
+
+        return event
+    }
+
+    private static func isEditableTextInput(_ responder: NSResponder?) -> Bool {
+        if let tv = responder as? NSTextView {
+            return tv.isEditable
+        }
+        if let tf = responder as? NSTextField {
+            return tf.isEditable
+        }
+        if let text = responder as? NSText {
+            return text.isEditable
+        }
+        return false
+    }
+
+    /// Yields `←` / `→` to `AVPlayerView` (scrubbing / inline playback controls) or `PDFView`
+    /// whenever the user has an active text selection inside the PDF document.
+    private static func shouldYieldHorizontalArrows(
+        in window: NSWindow,
+        modality: OrbitMacMediaModality?
+    ) -> Bool {
+        var cursor: NSResponder? = window.firstResponder
+        while let node = cursor {
+            if node is AVPlayerView {
+                return true
+            }
+            if let pdfView = node as? PDFView,
+               let selected = pdfView.currentSelection?.string,
+               !selected.isEmpty {
+                return true
+            }
+            if NSStringFromClass(type(of: node)).contains("AVPlayer") {
+                return true
+            }
+            if let view = node as? NSView {
+                cursor = view.superview
+            } else {
+                break
+            }
+        }
+
+        if modality == .pdf,
+           let root = window.contentView,
+           let pdfView = findDescendant(ofType: PDFView.self, in: root),
+           let selected = pdfView.currentSelection?.string,
+           !selected.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private static func findDescendant<T: NSView>(ofType type: T.Type, in view: NSView) -> T? {
+        if let matched = view as? T {
+            return matched
+        }
+        for subview in view.subviews {
+            if let found = findDescendant(ofType: type, in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+}
 
 // MARK: - Floating Native Lightbox Window Controller (`isReleasedWhenClosed = false`)
 
@@ -16,7 +199,7 @@ final class OrbitMacMediaPreviewWindowController: NSWindowController, NSWindowDe
     private var activePlayer: AVPlayer?
     private var currentItem: OrbitMacMediaPreviewItem?
     private var previewState = OrbitMacMediaPreviewControllerState()
-    nonisolated(unsafe) private var keyEventMonitor: Any?
+    private let keyEventMonitor = OrbitEventMonitorHolder()
 
     init(
         preferences: OrbitMacWindowPreferences,
@@ -52,16 +235,7 @@ final class OrbitMacMediaPreviewWindowController: NSWindowController, NSWindowDe
     }
 
     deinit {
-        if let monitor = keyEventMonitor {
-            let box = OrbitMediaSendableTransferBox(value: monitor)
-            if Thread.isMainThread {
-                NSEvent.removeMonitor(box.value)
-            } else {
-                DispatchQueue.main.async {
-                    NSEvent.removeMonitor(box.value)
-                }
-            }
-        }
+        keyEventMonitor.invalidate()
     }
 
     func present(items: [OrbitMacMediaPreviewItem], initialIndex: Int = 0) {
@@ -87,7 +261,7 @@ final class OrbitMacMediaPreviewWindowController: NSWindowController, NSWindowDe
 
     func present(item: OrbitMacMediaPreviewItem) {
         teardownActiveMedia()
-        removeKeyMonitor()
+        keyEventMonitor.invalidate()
 
         let gallery = item.effectiveGalleryItems
         let initialIdx = item.clampedInitialIndex
@@ -163,7 +337,7 @@ final class OrbitMacMediaPreviewWindowController: NSWindowController, NSWindowDe
     }
 
     func windowWillClose(_ notification: Notification) {
-        removeKeyMonitor()
+        keyEventMonitor.invalidate()
         teardownActiveMedia()
         currentItem = nil
         // Release NSHostingController & decoded NSImage/PDFDocument RAM immediately on close.
@@ -177,87 +351,20 @@ final class OrbitMacMediaPreviewWindowController: NSWindowController, NSWindowDe
     }
 
     private func installKeyMonitor() {
-        removeKeyMonitor()
-        keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, let win = self.window, win.isKeyWindow else { return event }
-            let mods = event.modifierFlags.intersection([.command, .control, .option])
-
-            if mods == [.command], let chars = event.charactersIgnoringModifiers?.lowercased() {
-                switch chars {
-                case "c" where self.currentItem?.modality == .image:
-                    self.previewState.send(.copyImage)
-                    return nil
-                case "s":
-                    self.previewState.send(.saveAs)
-                    return nil
-                case "+", "=":
-                    if self.currentItem?.modality == .image {
-                        self.previewState.send(.zoomIn)
-                        return nil
-                    }
-                    return event
-                case "-", "_":
-                    if self.currentItem?.modality == .image {
-                        self.previewState.send(.zoomOut)
-                        return nil
-                    }
-                    return event
-                case "0" where self.currentItem?.modality == .image:
-                    self.previewState.send(.resetZoom)
-                    return nil
-                default:
-                    return event
-                }
+        keyEventMonitor.installLocal(matching: .keyDown) { [weak self] event in
+            guard let self,
+                  let win = self.window,
+                  win.isKeyWindow,
+                  (event.window == nil || event.window === win) else {
+                return event
             }
-
-            guard mods.isEmpty else { return event }
-
-            switch event.keyCode {
-            case 123: // Left arrow
-                if self.previewState.gallery.count > 1 {
-                    self.previewState.send(.previousItem)
-                    return nil
-                }
-            case 124: // Right arrow
-                if self.previewState.gallery.count > 1 {
-                    self.previewState.send(.nextItem)
-                    return nil
-                }
-            case 49: // Space
-                if let modality = self.currentItem?.modality, modality == .video || modality == .audio {
-                    self.previewState.send(.togglePlayPause)
-                    return nil
-                }
-            case 53: // Escape
-                self.close()
-                return nil
-            default:
-                break
-            }
-
-            if self.currentItem?.modality == .image, let chars = event.charactersIgnoringModifiers {
-                switch chars {
-                case "+", "=":
-                    self.previewState.send(.zoomIn)
-                    return nil
-                case "-", "_":
-                    self.previewState.send(.zoomOut)
-                    return nil
-                case "0":
-                    self.previewState.send(.resetZoom)
-                    return nil
-                default:
-                    break
-                }
-            }
-            return event
-        }
-    }
-
-    private func removeKeyMonitor() {
-        if let keyEventMonitor {
-            NSEvent.removeMonitor(keyEventMonitor)
-            self.keyEventMonitor = nil
+            return OrbitMacMediaPreviewKeyRouter.handleKeyDown(
+                event,
+                state: self.previewState,
+                activeItem: self.currentItem,
+                window: win,
+                onClose: { [weak self] in self?.close() }
+            )
         }
     }
 
@@ -307,7 +414,7 @@ final class OrbitMacInWindowMediaLightboxController {
     @ObservationIgnored private let onSaveItem: (OrbitMacMediaPreviewItem, URL) -> Void
     @ObservationIgnored private var activePlayer: AVPlayer?
     @ObservationIgnored private var currentItem: OrbitMacMediaPreviewItem?
-    @ObservationIgnored nonisolated(unsafe) private var keyEventMonitor: Any?
+    @ObservationIgnored private let keyEventMonitor = OrbitEventMonitorHolder()
 
     init(
         hostWindow: NSWindow? = nil,
@@ -318,23 +425,14 @@ final class OrbitMacInWindowMediaLightboxController {
     }
 
     deinit {
-        if let monitor = keyEventMonitor {
-            let box = OrbitMediaSendableTransferBox(value: monitor)
-            if Thread.isMainThread {
-                NSEvent.removeMonitor(box.value)
-            } else {
-                DispatchQueue.main.async {
-                    NSEvent.removeMonitor(box.value)
-                }
-            }
-        }
+        keyEventMonitor.invalidate()
     }
 
     var currentInitialPlayer: AVPlayer? { activePlayer }
 
     func present(item: OrbitMacMediaPreviewItem) {
         teardownActiveMedia()
-        removeKeyMonitor()
+        keyEventMonitor.invalidate()
 
         let gallery = item.effectiveGalleryItems
         let initialIdx = item.clampedInitialIndex
@@ -359,7 +457,7 @@ final class OrbitMacInWindowMediaLightboxController {
 
     func dismiss() {
         guard isPresented else { return }
-        removeKeyMonitor()
+        keyEventMonitor.invalidate()
         teardownActiveMedia()
         isPresented = false
         currentItem = nil
@@ -424,97 +522,24 @@ final class OrbitMacInWindowMediaLightboxController {
     }
 
     private func installKeyMonitor() {
-        removeKeyMonitor()
-        keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyEventMonitor.installLocal(matching: .keyDown) { [weak self] event in
             guard let self, self.isPresented else { return event }
-            if let hostWindow = self.hostWindow, event.window != nil, event.window !== hostWindow {
+            guard let targetWindow = self.hostWindow ?? event.window ?? NSApp.keyWindow else {
                 return event
             }
-            let mods = event.modifierFlags.intersection([.command, .control, .option])
-
-            // Command-modified shortcuts (`⌘C` Copy Image, `⌘S` Save, `⌘+`/`⌘-`/`⌘0` Zoom)
-            if mods == [.command], let chars = event.charactersIgnoringModifiers?.lowercased() {
-                switch chars {
-                case "c" where self.currentItem?.modality == .image:
-                    self.previewState.send(.copyImage)
-                    return nil
-                case "s":
-                    self.previewState.send(.saveAs)
-                    return nil
-                case "+", "=":
-                    if self.currentItem?.modality == .image {
-                        self.previewState.send(.zoomIn)
-                        return nil
-                    }
-                    return event
-                case "-", "_":
-                    if self.currentItem?.modality == .image {
-                        self.previewState.send(.zoomOut)
-                        return nil
-                    }
-                    return event
-                case "0" where self.currentItem?.modality == .image:
-                    self.previewState.send(.resetZoom)
-                    return nil
-                default:
+            if let hostWindow = self.hostWindow {
+                guard hostWindow.isKeyWindow else { return event }
+                if let eventWindow = event.window, eventWindow !== hostWindow {
                     return event
                 }
             }
-
-            guard mods.isEmpty else { return event }
-            switch event.keyCode {
-            case 53: // Escape
-                self.dismiss()
-                return nil
-            case 49: // Space: let PDFView scroll; toggle video/audio play/pause; dismiss image Quick Look
-                if let modality = self.currentItem?.modality {
-                    if modality == .pdf {
-                        return event
-                    }
-                    if modality == .video || modality == .audio {
-                        self.previewState.send(.togglePlayPause)
-                        return nil
-                    }
-                }
-                self.dismiss()
-                return nil
-            case 123: // Left arrow
-                if self.previewState.gallery.count > 1 {
-                    self.previewState.send(.previousItem)
-                    return nil
-                }
-            case 124: // Right arrow
-                if self.previewState.gallery.count > 1 {
-                    self.previewState.send(.nextItem)
-                    return nil
-                }
-            default:
-                break
-            }
-
-            if self.currentItem?.modality == .image, let chars = event.charactersIgnoringModifiers {
-                switch chars {
-                case "+", "=":
-                    self.previewState.send(.zoomIn)
-                    return nil
-                case "-", "_":
-                    self.previewState.send(.zoomOut)
-                    return nil
-                case "0":
-                    self.previewState.send(.resetZoom)
-                    return nil
-                default:
-                    break
-                }
-            }
-            return event
-        }
-    }
-
-    private func removeKeyMonitor() {
-        if let keyEventMonitor {
-            NSEvent.removeMonitor(keyEventMonitor)
-            self.keyEventMonitor = nil
+            return OrbitMacMediaPreviewKeyRouter.handleKeyDown(
+                event,
+                state: self.previewState,
+                activeItem: self.currentItem,
+                window: targetWindow,
+                onClose: { [weak self] in self?.dismiss() }
+            )
         }
     }
 }

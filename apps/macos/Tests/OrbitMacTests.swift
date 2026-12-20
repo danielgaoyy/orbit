@@ -8249,4 +8249,300 @@ final class OrbitMacTests: XCTestCase {
         store.ui.settingsHostId = "remote-gpu-host"
         XCTAssertEqual(store.effectiveSettingsHostId, "remote-gpu-host")
     }
+
+    @MainActor
+    func testPass2RefactorInvariantsScrollPinFooterMediaNotificationsOptimisticReconcileAndComposer() throws {
+        // 1. P2-STAGE-01: Content-shrink AppKit bounds clamp preserves bottom pin; genuine upward scroll detaches it.
+        XCTAssertTrue(
+            OrbitMacScrollViewObserver.isContentShrinkBoundsClamp(
+                heightDelta: -180,
+                deltaFromLast: -180,
+                distanceFromBottom: 0,
+                hasUpwardWheelIntent: false
+            ),
+            "Auto-collapsing step group shrinking document height by 180pt must NOT detach bottom pin"
+        )
+        XCTAssertFalse(
+            OrbitMacScrollViewObserver.isContentShrinkBoundsClamp(
+                heightDelta: -180,
+                deltaFromLast: -180,
+                distanceFromBottom: 0,
+                hasUpwardWheelIntent: true
+            ),
+            "Explicit upward wheel gesture during shrink must detach bottom pin"
+        )
+        XCTAssertFalse(
+            OrbitMacScrollViewObserver.isContentShrinkBoundsClamp(
+                heightDelta: 0,
+                deltaFromLast: -40,
+                distanceFromBottom: 40,
+                hasUpwardWheelIntent: false
+            ),
+            "Scrolling upward while document height is unchanged must detach bottom pin"
+        )
+
+        // 2. P2-STAGE-03: `resolveTurnFooter` falls back to `maxTurnSeq` when `forkUpToSeq == nil`
+        //    and suppresses footer when a turn has no visible body.
+        let replyItem = FfiTimelineItem.assistantMessage(
+            seq: 42,
+            itemId: "msg_42",
+            text: "Done refactoring.",
+            streaming: false,
+            blocks: [],
+            timestampMs: 1_700_000_042
+        )
+        let zeroCounts = FfiTurnWorkCounts(
+            editedFileCount: 0,
+            createdFileCount: 0,
+            commandCount: 0,
+            readFileCount: 0,
+            searchCount: 0,
+            subagentCount: 0,
+            mcpServerCount: 0,
+            otherToolCount: 0,
+            thoughtCount: 0,
+            narrationCount: 0,
+            actionSteps: 0,
+            totalSteps: 0,
+            failedCount: 0,
+            deniedCount: 0,
+            unrecoveredFailureCount: 0,
+            additions: 0,
+            deletions: 0
+        )
+        let settledTurnNoExplicitFork = FfiStageTurn(
+            key: "turn_42",
+            turnIndex: 0,
+            anchorSeq: 41,
+            userPrompt: nil,
+            agentMessage: nil,
+            isCompactionCommand: false,
+            foldedSteps: [],
+            workCounts: zeroCounts,
+            workSummaryLabel: "",
+            workSummaryLiveLabel: "",
+            workSummaryLiveDetail: nil,
+            workSummaryIncludesFailure: false,
+            thoughtDurationMs: nil,
+            workDurationMs: nil,
+            turnDurationMs: 500,
+            terminalReply: replyItem,
+            lastAssistantReply: replyItem,
+            notices: [],
+            compactions: [],
+            liveSegments: [.assistantMessage(key: "seg_42", item: replyItem)],
+            turnDiffs: [],
+            hasError: false,
+            hasUnrecoveredError: false,
+            hasActiveItem: false,
+            startedAtMs: 1_700_000_000,
+            completedAtMs: 1_700_000_042,
+            latestActivityMs: 1_700_000_042,
+            latestVisibleProgressMs: 1_700_000_042
+        )
+        let footer = try XCTUnwrap(
+            OrbitMacStageLogic.resolveTurnFooter(
+                turn: settledTurnNoExplicitFork,
+                isTurnActive: false,
+                isLastTurn: false,
+                canFork: true
+            )
+        )
+        XCTAssertTrue(footer.showFork, "Settled historical turn must show Fork Here using fallback max seq")
+        XCTAssertEqual(footer.forkUpToSeq, 42)
+
+        let emptyTurn = FfiStageTurn(
+            key: "turn_empty",
+            turnIndex: 1,
+            anchorSeq: 50,
+            userPrompt: nil,
+            agentMessage: nil,
+            isCompactionCommand: false,
+            foldedSteps: [],
+            workCounts: zeroCounts,
+            workSummaryLabel: "",
+            workSummaryLiveLabel: "",
+            workSummaryLiveDetail: nil,
+            workSummaryIncludesFailure: false,
+            thoughtDurationMs: nil,
+            workDurationMs: nil,
+            turnDurationMs: nil,
+            terminalReply: nil,
+            lastAssistantReply: nil,
+            notices: [],
+            compactions: [],
+            liveSegments: [],
+            turnDiffs: [],
+            hasError: false,
+            hasUnrecoveredError: false,
+            hasActiveItem: false,
+            startedAtMs: 1_700_000_050,
+            completedAtMs: 1_700_000_051,
+            latestActivityMs: 1_700_000_051,
+            latestVisibleProgressMs: 1_700_000_051
+        )
+        XCTAssertNil(
+            OrbitMacStageLogic.resolveTurnFooter(turn: emptyTurn, isTurnActive: false, isLastTurn: true, canFork: true),
+            "Body-less turn must never render an orphan footer bar"
+        )
+
+        // 3. P2-MEDIA-01: Zoomed (3.0x) Lightbox image rect extends outside unzoomed fit bounds for full-viewport hit testing.
+        let rect3x = OrbitMacMediaPreviewGeometry.transformedImageRect(
+            viewportSize: CGSize(width: 1000, height: 800),
+            fitSize: CGSize(width: 400, height: 300),
+            zoom: 3.0,
+            pan: CGSize(width: 40, height: -20),
+            verticalBias: 10
+        )
+        XCTAssertEqual(rect3x.width, 1200, accuracy: 0.5)
+        XCTAssertEqual(rect3x.height, 900, accuracy: 0.5)
+        XCTAssertTrue(rect3x.contains(CGPoint(x: 920, y: 120)), "Outer viewport regions of a 3x zoomed image must register as inside image bounds")
+
+        // 4. P2-SHELL-05: Foreground notification suppression fails open (never suppresses) without unobstructed workspace window.
+        XCTAssertFalse(
+            OrbitMacNotificationController.shouldSuppressForegroundNotification(
+                isAppActive: true,
+                hasUnobstructedWorkspaceWindow: false,
+                activeVisibleSession: (hostId: "h1", agentId: "ag_1"),
+                targetHostId: "h1",
+                targetAgentId: "ag_1"
+            )
+        )
+        XCTAssertFalse(
+            OrbitMacNotificationController.shouldSuppressForegroundNotification(
+                isAppActive: true,
+                hasUnobstructedWorkspaceWindow: true,
+                activeVisibleSession: nil,
+                targetHostId: "h1",
+                targetAgentId: "ag_1"
+            )
+        )
+        XCTAssertTrue(
+            OrbitMacNotificationController.shouldSuppressForegroundNotification(
+                isAppActive: true,
+                hasUnobstructedWorkspaceWindow: true,
+                activeVisibleSession: (hostId: "h1", agentId: "ag_1"),
+                targetHostId: "h1",
+                targetAgentId: "ag_1"
+            )
+        )
+
+        // 5. P2-STATE-01 & P2-STATE-09: `reconcileReplacedOptimisticAgents` migrates opt_* -> ag_* end-to-end,
+        //    and `ui.dirtyFileKeys` only bumps `dirtyFileDraftsVersion` on clean <-> dirty transitions!
+        let store = OrbitMacAppStore()
+        let hostCard = FfiHostCard(
+            hostId: "h1",
+            displayName: "Local Mac",
+            hostname: "localhost",
+            customName: nil,
+            sshAlias: nil,
+            routeMode: .auto,
+            remoteDaemonPort: 6868,
+            customDirectEndpoint: nil,
+            viaSshTunnel: false,
+            lastPingMs: 1,
+            daemonVersion: "0.16.3",
+            daemonProtocolVersion: 2,
+            clientProtocolVersion: 2,
+            osArch: "macos-arm64",
+            daemonPubkeyB64: "",
+            directEndpoints: [],
+            relayUrl: nil,
+            connectionState: .onlineDirect,
+            lastError: nil,
+            availableProviders: [.claudeCode],
+            workspaceCount: 1,
+            agentCount: 1,
+            pendingApprovalCount: 0,
+            supportsServerQueue: true,
+            isLocal: true,
+            meshParticipate: false
+        )
+        let optScope = OrbitSessionScopeKey(hostId: "h1", agentId: "opt_123")
+        let realScope = OrbitSessionScopeKey(hostId: "h1", agentId: "ag_real_456")
+        store.fleet.selectSession(hostId: "h1", agentId: "opt_123", cwd: "/tmp/repo")
+        store.sidePanel.openTab(
+            OrbitSidePanelTab(id: "review::opt", kind: .review, title: "Review"),
+            in: optScope,
+            source: .user
+        )
+        let detail = FfiHostDetail(
+            revision: 2,
+            host: hostCard,
+            discoveredProjects: [],
+            directoryListing: nil,
+            providerCatalogs: [],
+            workspaces: [],
+            agents: [],
+            archivedAgents: [],
+            lastCreatedAgentId: "ag_real_456",
+            replacedOptimisticAgents: ["opt_123": "ag_real_456"],
+            quotas: [],
+            terminals: [],
+            activeTerminalId: nil,
+            activeTerminalSlot: 1,
+            schedules: [],
+            providerSubagents: [:],
+            gitReposByCwd: [:],
+            workspaceBoards: [:],
+            workspaceEvents: [:],
+            workspaceOrganizeStatus: [:],
+            acpAgents: [],
+            artifacts: [],
+            conditionalTimers: [],
+            goalRuns: [],
+            monitorWatches: [],
+            workflowRuns: []
+        )
+        store.reconcileReplacedOptimisticAgents(forHostId: "h1", detail: detail)
+        XCTAssertEqual(store.fleet.selectedAgentId, "ag_real_456")
+        XCTAssertNil(store.sidePanel.model.scopes[optScope])
+        XCTAssertEqual(store.sidePanel.model.scopes[realScope]?.tabs.first?.kind, .review)
+
+        let versionBefore = store.ui.dirtyFileDraftsVersion
+        store.ui.setDirtyFileDraft("draft v1", forKey: "h1::/tmp/repo::main.swift")
+        let versionAfterDirty = store.ui.dirtyFileDraftsVersion
+        XCTAssertEqual(versionAfterDirty, versionBefore + 1)
+        store.ui.setDirtyFileDraft("draft v2 keystroke", forKey: "h1::/tmp/repo::main.swift")
+        XCTAssertEqual(
+            store.ui.dirtyFileDraftsVersion,
+            versionAfterDirty,
+            "Subsequent keystrokes on an already-dirty file must NOT bump dirtyFileDraftsVersion"
+        )
+        _ = store.ui.removeDirtyFileDraft(forKey: "h1::/tmp/repo::main.swift")
+        XCTAssertEqual(store.ui.dirtyFileDraftsVersion, versionAfterDirty + 1)
+
+        // 6. P2-COMP-04: `/goal` rejects empty submission while `/review`, `/compact`, `/btw` allow it.
+        XCTAssertFalse(OrbitMacComposerLogic.directiveChipPresentation(for: .goal).allowsEmptySubmission)
+        XCTAssertTrue(OrbitMacComposerLogic.directiveChipPresentation(for: .review).allowsEmptySubmission)
+        XCTAssertTrue(OrbitMacComposerLogic.directiveChipPresentation(for: .compact).allowsEmptySubmission)
+        XCTAssertTrue(OrbitMacComposerLogic.directiveChipPresentation(for: .btw).allowsEmptySubmission)
+
+        // 7. P2-SEC-01: Compound/piped/redirect shell commands are classified at least `.high`,
+        //    and force-push / pipe-to-shell are `.critical`.
+        XCTAssertEqual(
+            OrbitShellRiskAnalyzer.assessRisk(title: "Run shell", commandOrPath: "echo ok | sh", toolName: "bash"),
+            .critical
+        )
+        XCTAssertEqual(
+            OrbitShellRiskAnalyzer.assessRisk(title: "Run shell", commandOrPath: "ls && rm -rf /tmp/foo", toolName: "bash"),
+            .critical
+        )
+        XCTAssertEqual(
+            OrbitShellRiskAnalyzer.assessRisk(title: "Run shell", commandOrPath: "git push --force-with-lease origin main", toolName: "bash"),
+            .critical
+        )
+        XCTAssertEqual(
+            OrbitShellRiskAnalyzer.assessRisk(title: "Run shell", commandOrPath: "echo a && echo b", toolName: "bash"),
+            .high
+        )
+        XCTAssertEqual(
+            OrbitShellRiskAnalyzer.assessRisk(title: "Run shell", commandOrPath: "git status", toolName: "bash"),
+            .medium
+        )
+        XCTAssertEqual(
+            OrbitShellRiskAnalyzer.assessRisk(title: "Read file", commandOrPath: "README.md", toolName: "read_file"),
+            .low
+        )
+    }
 }

@@ -133,6 +133,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
     var onAskSideQuestion: ((String) -> Void)? = nil
     var onResolvePermissionCheckpoint: ((String, String, String, String) async -> Bool)? = nil
 
+    @Environment(\.orbitPalette) private var palette
     @State private var hoverState = OrbitTurnHoverState()
 
     static func == (lhs: OrbitMacStageTurnCardView, rhs: OrbitMacStageTurnCardView) -> Bool {
@@ -185,6 +186,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
         let footer = OrbitMacStageLogic.resolveTurnFooter(
             turn: turn,
             isTurnActive: isTurnActive,
+            isLastTurn: isLastTurn,
             canFork: router.onRequestFork != nil
         )
         let needsTrailingActivity = OrbitMacStageLogic.resolveNeedsTrailingActivity(
@@ -444,7 +446,8 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                     message: message,
                     retry: retry,
                     timestampMs: timestampMs,
-                    isTurnActive: isTurnActive
+                    isTurnActive: isTurnActive,
+                    highlightQuery: highlightQuery
                 )
             }
 
@@ -464,8 +467,8 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                 .scaleEffect(0.78)
                 .frame(width: 12, height: 12)
             Text(label)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.fgSecondary)
             if let startedAtMs {
                 OrbitMacLiveElapsedLabel(startedAtMs: startedAtMs)
             }
@@ -500,14 +503,55 @@ struct OrbitMacUserPromptBubble: View, Equatable {
     @Environment(\.orbitPalette) private var palette
     @State private var hoverState = OrbitTurnHoverState()
 
+    private struct SettledPromptIdentity: Equatable {
+        let seq: UInt64
+        let id: String
+        let textBytes: Int
+        let displayBytes: Int
+        let badgeCount: Int
+        let blockCount: Int
+    }
+
+    private static func settledIdentity(_ item: FfiTimelineItem) -> SettledPromptIdentity? {
+        switch item {
+        case let .userPrompt(seq, messageId, text, displayText, _, badges, _, blocks, _) where seq > 0:
+            return SettledPromptIdentity(
+                seq: seq,
+                id: messageId ?? "",
+                textBytes: text.utf8.count,
+                displayBytes: displayText.utf8.count,
+                badgeCount: badges.count,
+                blockCount: blocks.count
+            )
+        case let .agentMessage(seq, itemId, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, _, cleanText, blocks, _) where seq > 0:
+            return SettledPromptIdentity(
+                seq: seq,
+                id: itemId,
+                textBytes: text.utf8.count,
+                displayBytes: (cleanText ?? "").utf8.count,
+                badgeCount: 0,
+                blockCount: blocks.count
+            )
+        default:
+            return nil
+        }
+    }
+
     static func == (lhs: OrbitMacUserPromptBubble, rhs: OrbitMacUserPromptBubble) -> Bool {
-        lhs.router === rhs.router
+        guard lhs.router === rhs.router
             && lhs.allowRewind == rhs.allowRewind
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.cwd == rhs.cwd
-            && lhs.density == rhs.density
-            && lhs.presentation == rhs.presentation
-            && lhs.item == rhs.item
+            && lhs.density == rhs.density else {
+            return false
+        }
+        if let lId = Self.settledIdentity(lhs.item),
+           let rId = Self.settledIdentity(rhs.item) {
+            return lId == rId
+                && lhs.presentation.cleanText.utf8.count == rhs.presentation.cleanText.utf8.count
+                && lhs.presentation.deliveryStatus == rhs.presentation.deliveryStatus
+        }
+        return lhs.presentation == rhs.presentation && lhs.item == rhs.item
     }
 
     private var promptSeq: UInt64? {
@@ -607,7 +651,7 @@ struct OrbitMacUserPromptBubble: View, Equatable {
                         Text(OrbitL10n.fmt("From %@", sourceTitle))
                             .font(.system(size: 11, weight: .medium))
                         Image(systemName: "arrow.up.right")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(.system(size: 10, weight: .medium))
                     }
                     .foregroundStyle(palette.fgMuted)
                 }
@@ -621,9 +665,9 @@ struct OrbitMacUserPromptBubble: View, Equatable {
 
             if let delivery = presentation.deliveryStatus, delivery == .queued || delivery == .dropped {
                 Text(delivery == .dropped ? OrbitL10n.tr("Dropped") : OrbitL10n.tr("Queued"))
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(
-                        delivery == .dropped ? Color(nsColor: .systemRed) : Color(nsColor: .systemOrange)
+                        delivery == .dropped ? palette.danger : palette.warning
                     )
             }
         }
@@ -653,7 +697,7 @@ struct OrbitMacUserPromptBubble: View, Equatable {
         let isClickableMedia = (kind == .pdf || kind == .audio || kind == .video) && !target.isEmpty
 
         let chipLabel = HStack(spacing: 5) {
-            OrbitLucideIcon(OrbitMacStageLogic.lucideGlyph(for: kind, label: badge.label), size: 12.5)
+            OrbitLucideIcon(OrbitMacStageLogic.lucideGlyph(for: kind, label: badge.label), size: 12)
                 .foregroundStyle(palette.fgMuted)
             Text(badge.label)
                 .font(.system(size: 12, weight: .medium, design: (kind == .file || kind == .folder) ? .monospaced : .default))
@@ -722,7 +766,7 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
                 if let slash = presentation.slashDirective {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(slash)
-                            .font(.system(size: max(12, density.scaledReadingFontSize - 1.5), weight: .semibold, design: .monospaced))
+                            .font(.system(size: max(12, round(density.scaledReadingFontSize - 2)), weight: .semibold, design: .monospaced))
                             .foregroundStyle(palette.link)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -778,7 +822,7 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
                     }
                 } label: {
                     Text(isExpanded ? OrbitL10n.tr("Show less") : OrbitL10n.tr("Show more"))
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.link)
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
@@ -786,16 +830,16 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10.5)
+        .padding(.vertical, 10)
         .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(palette.surfaceBubble)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 }
 
@@ -822,7 +866,7 @@ private struct OrbitMacPromptHoverToolbar: View {
                 OrbitMacGhostActionButton(horizontalPadding: 4) {
                     onRequestRewind(seq, presentation.cleanText)
                 } label: { isRewindHovered in
-                    OrbitLucideIcon(.undo2, size: 12.5)
+                    OrbitLucideIcon(.undo2, size: 12)
                         .foregroundStyle(
                             isRewindHovered ? palette.fgPrimary : palette.fgMuted
                         )
@@ -941,10 +985,10 @@ private struct OrbitMacPromptImageThumb: View {
 
     private var placeholderThumb: some View {
         ZStack {
-            Color(nsColor: .quaternarySystemFill)
+            palette.subtleFill
             Image(systemName: "photo")
                 .font(.system(size: 16, weight: .regular))
-                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                .foregroundStyle(palette.fgMuted)
         }
     }
 }
@@ -982,7 +1026,7 @@ struct OrbitMacTurnChangesBar: View {
                     .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
 
                 Text(titleText)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -998,15 +1042,15 @@ struct OrbitMacTurnChangesBar: View {
                                 .foregroundStyle(palette.removed)
                         }
                     }
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced).monospacedDigit())
+                    .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
                 }
 
                 HStack(spacing: 2) {
                     Text(OrbitL10n.tr("Review"))
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                 }
-                .font(.system(size: 11.5))
+                .font(.system(size: 12))
                 .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
             }
             .padding(.horizontal, 11)
@@ -1052,7 +1096,9 @@ struct OrbitMacTurnFooterView: View {
                 OrbitMacStageCopyButton(text: replyText)
             }
 
-            if footer.showFork, let onRequestFork = router.onRequestFork {
+            if footer.showFork,
+               let onRequestFork = router.onRequestFork,
+               (isLastTurn || footer.forkUpToSeq != nil) {
                 let targetSeq: UInt64? = isLastTurn ? nil : footer.forkUpToSeq
                 if canForkWorktree {
                     Menu {
@@ -1067,7 +1113,7 @@ struct OrbitMacTurnFooterView: View {
                             Label(OrbitL10n.tr("Fork in new worktree"), systemImage: "point.3.connected.trianglepath.dotted")
                         }
                     } label: {
-                        OrbitLucideIcon(.gitBranch, size: 12.5)
+                        OrbitLucideIcon(.gitBranch, size: 12)
                             .foregroundStyle(
                                 isForkHovered ? palette.fgPrimary : palette.fgMuted
                             )
@@ -1091,7 +1137,7 @@ struct OrbitMacTurnFooterView: View {
                     OrbitMacGhostActionButton(horizontalPadding: 4) {
                         onRequestFork(targetSeq, false)
                     } label: { isHovered in
-                        OrbitLucideIcon(.gitBranch, size: 12.5)
+                        OrbitLucideIcon(.gitBranch, size: 12)
                             .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
                     }
                     .help(OrbitL10n.tr("Fork conversation from here"))
@@ -1113,6 +1159,7 @@ struct OrbitMacRelativeTimestampLabel: View {
     let timestampMs: Int64
     var isVisible: Bool = true
 
+    @Environment(\.orbitPalette) private var palette
     @State private var fullTooltip: String = ""
     @State private var subscribed: Bool = false
 
@@ -1134,7 +1181,7 @@ struct OrbitMacRelativeTimestampLabel: View {
 
         Text(OrbitMacStageLogic.formatRelativeTime(timestampMs: timestampMs, nowMs: nowMs))
             .font(.system(size: 11).monospacedDigit())
-            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+            .foregroundStyle(palette.fgMuted)
             .help(fullTooltip)
             .onAppear {
                 refreshTooltipIfVisible()
@@ -1196,6 +1243,7 @@ private final class OrbitStreamingGrowthTracker {
 private struct OrbitMacStreamingSilenceRow: View {
     let textLength: Int
 
+    @Environment(\.orbitPalette) private var palette
     @State private var tracker = OrbitStreamingGrowthTracker()
     @State private var isSilent: Bool = false
     @State private var silentSinceMs: Int64 = 0
@@ -1212,8 +1260,8 @@ private struct OrbitMacStreamingSilenceRow: View {
                         .scaleEffect(0.72)
                         .frame(width: 11, height: 11)
                     Text(OrbitL10n.tr("Waiting for response…"))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
                     OrbitMacLiveElapsedLabel(startedAtMs: silentSinceMs)
                 }
                 .padding(.top, 2)
@@ -1260,18 +1308,17 @@ struct OrbitMacStageOverviewActivityWaveView: View {
     let model: OrbitStageOverviewActivityWave
     let onOpenOverview: (OrbitOverviewSectionID) -> Void
 
+    @Environment(\.orbitPalette) private var palette
     @State private var isHovered: Bool = false
 
     var body: some View {
         let isAlert = model.hasApprovalAlert
         let borderColor: Color = isAlert
-            ? Color(nsColor: .systemOrange).opacity(isHovered ? 0.65 : 0.45)
-            : Color(nsColor: .separatorColor).opacity(0.5)
+            ? palette.warning.opacity(isHovered ? 0.65 : 0.45)
+            : (isHovered ? palette.borderDefault : palette.hairline)
         let fillColor: Color = isAlert
-            ? Color(nsColor: .systemOrange).opacity(isHovered ? 0.14 : 0.09)
-            : (isHovered
-                ? Color(nsColor: .quaternarySystemFill)
-                : Color(nsColor: .controlBackgroundColor).opacity(0.6))
+            ? palette.warning.opacity(isHovered ? 0.14 : 0.09)
+            : (isHovered ? palette.activeRowFill : palette.elevated)
 
         Button {
             onOpenOverview(model.primarySection)
@@ -1279,7 +1326,7 @@ struct OrbitMacStageOverviewActivityWaveView: View {
             HStack(spacing: 8) {
                 if isAlert {
                     OrbitLucideIcon(.shieldAlert, size: 13)
-                        .foregroundStyle(Color(nsColor: .systemOrange))
+                        .foregroundStyle(palette.warning)
                 } else if model.hasRunningWork {
                     ProgressView()
                         .controlSize(.mini)
@@ -1287,22 +1334,22 @@ struct OrbitMacStageOverviewActivityWaveView: View {
                         .frame(width: 12, height: 12)
                 } else {
                     OrbitLucideIcon(.timer, size: 13)
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .foregroundStyle(palette.fgMuted)
                 }
 
                 Text(model.headline)
                     .font(.system(size: 12, weight: isAlert ? .semibold : .medium))
                     .foregroundStyle(
                         isAlert
-                            ? Color(nsColor: .labelColor)
-                            : (isHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor))
+                            ? palette.fgPrimary
+                            : (isHovered ? palette.fgPrimary : palette.fgSecondary)
                     )
                     .lineLimit(1)
 
                 if let detail = model.detail, !detail.isEmpty {
                     Text("· \(detail)")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.fgMuted)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -1310,9 +1357,9 @@ struct OrbitMacStageOverviewActivityWaveView: View {
                 Spacer(minLength: 4)
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(
-                        isAlert ? Color(nsColor: .systemOrange) : Color(nsColor: .tertiaryLabelColor)
+                        isAlert ? palette.warning : palette.fgMuted
                     )
             }
             .padding(.horizontal, 10)
@@ -1333,24 +1380,26 @@ struct OrbitMacForkedFromBanner: View {
     let canJump: Bool
     let onJump: () -> Void
 
+    @Environment(\.orbitPalette) private var palette
+
     var body: some View {
         HStack(spacing: 6) {
             OrbitLucideIcon(.gitBranch, size: 12)
-                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                .foregroundStyle(palette.fgMuted)
             if canJump {
                 Button {
                     onJump()
                 } label: {
                     Text(OrbitL10n.fmt("Forked from %@", parentTitle))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.fgSecondary)
                         .lineLimit(1)
                 }
                 .buttonStyle(.link)
             } else {
                 Text(OrbitL10n.fmt("Forked from %@", parentTitle))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
             }
             Spacer()

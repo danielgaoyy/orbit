@@ -49,6 +49,7 @@ struct OrbitMacArtifactsWorkbenchView: View {
     // History revision diff comparison state
     @State private var revisionComparison: OrbitArtifactRevisionComparison? = nil
     @State private var isLoadingRevisionDiff: Bool = false
+    @State private var headerWidth: CGFloat = 420
 
     private var scope: OrbitInspectorTabScopeContext {
         OrbitInspectorTabScopeContext.resolve(tab: tab, paneSlot: paneSlot, store: store)
@@ -273,12 +274,14 @@ struct OrbitMacArtifactsWorkbenchView: View {
         .onChange(of: selectedArtifactId) { _, _ in
             mcpBridgeState.pendingConfirmation = nil
             mcpBridgeState.unboundToolFallback = nil
+            mcpBridgeState.requestedHeight = nil
             revisionComparison = nil
             showDeleteConfirm = false
         }
         .onChange(of: activeDetail?.summary.artifactId) { _, _ in
             mcpBridgeState.pendingConfirmation = nil
             mcpBridgeState.unboundToolFallback = nil
+            mcpBridgeState.requestedHeight = nil
             revisionComparison = nil
             showDeleteConfirm = false
         }
@@ -312,7 +315,7 @@ struct OrbitMacArtifactsWorkbenchView: View {
         return "\(detail.summary.artifactId)::v\(detail.summary.version)::\(detail.content.utf8.count)"
     }
 
-    // MARK: - Single Quiet 36pt Header
+    // MARK: - Responsive Quiet Header (`36pt` Wide / Compact 2-Row Below `380pt`)
 
     @ViewBuilder
     private func artifactsHeader(
@@ -325,43 +328,71 @@ struct OrbitMacArtifactsWorkbenchView: View {
         let displayTitle = detail?.summary.title ?? activeSummary?.title ?? OrbitL10n.tr("Artifacts")
         let displayKind = detail?.summary.kind ?? activeSummary?.kind
         let displayVersion = detail?.summary.version ?? activeSummary?.version
+        let isCompactHeader = detail != nil && headerWidth < 380
 
-        OrbitInspectorPaneHeader(palette: palette) {
-            if artifacts.count > 1 {
-                Menu {
-                    ForEach(artifacts, id: \.artifactId) { item in
-                        Button {
-                            selectArtifact(item.artifactId, scope: scope)
-                        } label: {
-                            Label("\(item.title) (v\(item.version))", systemImage: sfSymbolForArtifactKind(item.kind))
+        VStack(spacing: 0) {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    artifactPickerPill(
+                        displayTitle: displayTitle,
+                        displayKind: displayKind,
+                        displayVersion: displayVersion,
+                        artifacts: artifacts,
+                        scope: scope,
+                        palette: palette
+                    )
+
+                    Spacer(minLength: 4)
+
+                    if let detail {
+                        if !isCompactHeader {
+                            artifactModeSegmentedControl(palette: palette)
                         }
+                        artifactActionsOverflowMenu(detail: detail, palette: palette)
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: displayKind.map(sfSymbolForArtifactKind) ?? "sparkles.rectangle.stack")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(palette.fgSecondary)
-                        Text(displayTitle)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
-                        if let ver = displayVersion {
-                            Text("v\(ver)")
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .padding(.horizontal, 7)
-                    .frame(height: 24)
-                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-            } else {
+                .frame(height: 24)
+
+                if isCompactHeader, detail != nil {
+                    HStack(spacing: 0) {
+                        artifactModeSegmentedControl(palette: palette)
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                GeometryReader { geo in
+                    palette.drawer
+                        .onAppear { headerWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { _, nextWidth in headerWidth = nextWidth }
+                }
+            )
+
+            OrbitMacHairline()
+        }
+    }
+
+    @ViewBuilder
+    private func artifactPickerPill(
+        displayTitle: String,
+        displayKind: FfiArtifactKind?,
+        displayVersion: UInt32?,
+        artifacts: [FfiArtifactSummary],
+        scope: OrbitInspectorTabScopeContext,
+        palette: OrbitPalette
+    ) -> some View {
+        if artifacts.count > 1 {
+            Menu {
+                ForEach(artifacts, id: \.artifactId) { item in
+                    Button {
+                        selectArtifact(item.artifactId, scope: scope)
+                    } label: {
+                        Label("\(item.title) (v\(item.version))", systemImage: sfSymbolForArtifactKind(item.kind))
+                    }
+                }
+            } label: {
                 HStack(spacing: 5) {
                     Image(systemName: displayKind.map(sfSymbolForArtifactKind) ?? "sparkles.rectangle.stack")
                         .font(.system(size: 11, weight: .medium))
@@ -375,61 +406,87 @@ struct OrbitMacArtifactsWorkbenchView: View {
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(palette.fgMuted)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(palette.subtleFill, in: Capsule())
                     }
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            if let detail {
-                OrbitInspectorSegmentedControl(
-                    segments: [
-                        .init(id: .preview, value: .preview, label: OrbitL10n.tr("Preview")),
-                        .init(id: .source, value: .source, label: OrbitL10n.tr("Source")),
-                        .init(id: .history, value: .history, label: OrbitL10n.tr("History")),
-                    ],
-                    selection: $viewMode,
-                    palette: palette
-                )
-
-                Menu {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(detail.content, forType: .string)
-                        store.showToast(OrbitL10n.tr("Copied artifact content"), style: .info)
-                    } label: {
-                        Label(OrbitL10n.tr("Copy Content"), systemImage: "doc.on.doc")
-                    }
-
-                    Button {
-                        downloadArtifact(detail)
-                    } label: {
-                        Label(OrbitL10n.tr("Save Artifact As…"), systemImage: "arrow.down.circle")
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        showDeleteConfirm = true
-                    } label: {
-                        Label(OrbitL10n.tr("Delete Artifact…"), systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 12, weight: .medium))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(palette.fgMuted)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help(OrbitL10n.tr("Artifact Actions"))
+                .padding(.horizontal, 7)
+                .frame(height: 24)
+                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+        } else {
+            HStack(spacing: 5) {
+                Image(systemName: displayKind.map(sfSymbolForArtifactKind) ?? "sparkles.rectangle.stack")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
+                Text(displayTitle)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
+                if let ver = displayVersion {
+                    Text("v\(ver)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.fgMuted)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(palette.subtleFill, in: Capsule())
+                }
             }
         }
+    }
+
+    @ViewBuilder
+    private func artifactModeSegmentedControl(palette: OrbitPalette) -> some View {
+        OrbitInspectorSegmentedControl(
+            segments: [
+                .init(id: .preview, value: .preview, label: OrbitL10n.tr("Preview")),
+                .init(id: .source, value: .source, label: OrbitL10n.tr("Source")),
+                .init(id: .history, value: .history, label: OrbitL10n.tr("History")),
+            ],
+            selection: $viewMode,
+            palette: palette
+        )
+    }
+
+    @ViewBuilder
+    private func artifactActionsOverflowMenu(detail: FfiArtifactDetail, palette: OrbitPalette) -> some View {
+        Menu {
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(detail.content, forType: .string)
+                store.showToast(OrbitL10n.tr("Copied artifact content"), style: .info)
+            } label: {
+                Label(OrbitL10n.tr("Copy Content"), systemImage: "doc.on.doc")
+            }
+
+            Button {
+                downloadArtifact(detail)
+            } label: {
+                Label(OrbitL10n.tr("Save Artifact As…"), systemImage: "arrow.down.circle")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                showDeleteConfirm = true
+            } label: {
+                Label(OrbitL10n.tr("Delete Artifact…"), systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.fgMuted)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(OrbitL10n.tr("Artifact Actions"))
     }
 
     private func selectArtifact(_ artifactId: String, scope: OrbitInspectorTabScopeContext) {
@@ -630,7 +687,8 @@ struct OrbitMacArtifactsWorkbenchView: View {
                     density: preferences.density,
                     compact: false,
                     store: store,
-                    cacheKey: "art-md::\(contentKey)"
+                    cacheKey: "art-md::\(contentKey)",
+                    scope: scope
                 )
                 .padding(14)
             }
@@ -638,16 +696,14 @@ struct OrbitMacArtifactsWorkbenchView: View {
 
         case .html, .mcpApp:
             let isMcpApp = detail.summary.kind == .mcpApp
-            OrbitMcpAppWebView(
+            mcpAppWebPreviewContainer(
                 htmlContent: detail.content,
                 contentKey: contentKey,
-                hostId: scope.hostId,
+                scope: scope,
                 artifactId: detail.summary.artifactId,
                 artifactVersion: detail.summary.version,
-                isDark: palette.isDark,
-                enableMcpBridge: isMcpApp,
-                desktop: isMcpApp ? store.desktopBridge : nil,
-                bridgeState: mcpBridgeState
+                isMcpApp: isMcpApp,
+                palette: palette
             )
             .id("mcp-web::\(isMcpApp ? "mcp" : "html")")
 
@@ -687,16 +743,14 @@ struct OrbitMacArtifactsWorkbenchView: View {
                     palette: palette
                 )
             } else if OrbitSandboxedWebPolicy.looksLikeInlineHtml(detail.content) && (lang == "html" || mime.contains("html")) {
-                OrbitMcpAppWebView(
+                mcpAppWebPreviewContainer(
                     htmlContent: detail.content,
                     contentKey: contentKey,
-                    hostId: scope.hostId,
+                    scope: scope,
                     artifactId: detail.summary.artifactId,
                     artifactVersion: detail.summary.version,
-                    isDark: palette.isDark,
-                    enableMcpBridge: false,
-                    desktop: nil,
-                    bridgeState: mcpBridgeState
+                    isMcpApp: false,
+                    palette: palette
                 )
             } else if detail.content.utf8.count > 65_536 {
                 OrbitReadOnlyArtifactTextView(
@@ -707,6 +761,38 @@ struct OrbitMacArtifactsWorkbenchView: View {
                 )
             } else {
                 highlightedCodePreview(detail: detail, palette: palette)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func mcpAppWebPreviewContainer(
+        htmlContent: String,
+        contentKey: String,
+        scope: OrbitInspectorTabScopeContext,
+        artifactId: String,
+        artifactVersion: UInt32,
+        isMcpApp: Bool,
+        palette: OrbitPalette
+    ) -> some View {
+        GeometryReader { geo in
+            let viewportHeight = max(160, geo.size.height)
+            let requested = mcpBridgeState.requestedHeight.map { min(4_000, max(160, $0)) }
+            let targetHeight = max(viewportHeight, requested ?? viewportHeight)
+
+            ScrollView(.vertical, showsIndicators: (requested ?? 0) > viewportHeight) {
+                OrbitMcpAppWebView(
+                    htmlContent: htmlContent,
+                    contentKey: contentKey,
+                    hostId: scope.hostId,
+                    artifactId: artifactId,
+                    artifactVersion: artifactVersion,
+                    isDark: palette.isDark,
+                    enableMcpBridge: isMcpApp,
+                    desktop: isMcpApp ? store.desktopBridge : nil,
+                    bridgeState: mcpBridgeState
+                )
+                .frame(width: max(120, geo.size.width), height: targetHeight)
             }
         }
     }
@@ -1089,7 +1175,7 @@ struct OrbitMacArtifactsWorkbenchView: View {
                                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                                         .foregroundStyle(prefixColor)
                                     Text(line.text.isEmpty ? " " : line.text)
-                                        .font(.system(size: 12.5, design: .monospaced))
+                                        .font(.system(size: 12, design: .monospaced))
                                         .foregroundStyle(palette.fgPrimary)
                                         .textSelection(.enabled)
                                 }
@@ -1298,17 +1384,15 @@ private struct OrbitSafeSvgArtifactView: View {
     let palette: OrbitPalette
     let bridgeState: OrbitMcpAppBridgeState
 
-    var body: some View {
-        let sanitized = OrbitSafeSvgRenderingLogic.sanitizeSvgMarkup(svgContent)
-        let nsImg = sanitized.data(using: .utf8).flatMap { NSImage(data: $0) }
-        let useWebKit = OrbitSafeSvgRenderingLogic.requiresWebKitFallback(
-            sanitizedSvg: sanitized,
-            nsImage: nsImg
-        )
-        let hasSvgTag = sanitized.lowercased().contains("<svg")
+    @State private var cachedContentKey: String = ""
+    @State private var cachedSanitizedSvg: String = ""
+    @State private var cachedNsImage: NSImage? = nil
+    @State private var cachedUseWebKit: Bool = false
+    @State private var cachedHasSvgTag: Bool = false
 
+    var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            if !useWebKit, let img = nsImg {
+            if !cachedUseWebKit, let img = cachedNsImage {
                 ScrollView([.horizontal, .vertical]) {
                     let baseSize = img.size.width > 0 && img.size.height > 0
                         ? img.size
@@ -1321,21 +1405,22 @@ private struct OrbitSafeSvgArtifactView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .background(palette.canvas)
-            } else if hasSvgTag {
-                let zoomedHtml = OrbitSafeSvgRenderingLogic.buildZoomedSvgDocument(
-                    sanitizedSvg: sanitized,
-                    zoom: zoom,
+            } else if cachedHasSvgTag {
+                let baseHtml = OrbitSafeSvgRenderingLogic.buildZoomedSvgDocument(
+                    sanitizedSvg: cachedSanitizedSvg,
+                    zoom: 1.0,
                     isDark: palette.isDark
                 )
                 OrbitMcpAppWebView(
-                    htmlContent: zoomedHtml,
-                    contentKey: "svg::\(contentKey)::\(Int((zoom * 100).rounded()))::\(palette.isDark)",
+                    htmlContent: baseHtml,
+                    contentKey: "svg::\(contentKey)::\(palette.isDark)",
                     hostId: hostId,
                     artifactId: artifactId,
                     artifactVersion: artifactVersion,
                     isDark: palette.isDark,
                     enableMcpBridge: false,
                     allowInlineScripts: false,
+                    svgZoom: zoom,
                     desktop: nil,
                     bridgeState: bridgeState
                 )
@@ -1382,6 +1467,19 @@ private struct OrbitSafeSvgArtifactView: View {
             .padding(.vertical, 6)
             .orbitLiquidGlassSurface(cornerRadius: 14, interactive: true)
             .padding(12)
+        }
+        .onChange(of: contentKey, initial: true) { _, nextKey in
+            guard nextKey != cachedContentKey else { return }
+            cachedContentKey = nextKey
+            let sanitized = OrbitSafeSvgRenderingLogic.sanitizeSvgMarkup(svgContent)
+            let img = sanitized.data(using: .utf8).flatMap { NSImage(data: $0) }
+            cachedSanitizedSvg = sanitized
+            cachedNsImage = img
+            cachedUseWebKit = OrbitSafeSvgRenderingLogic.requiresWebKitFallback(
+                sanitizedSvg: sanitized,
+                nsImage: img
+            )
+            cachedHasSvgTag = sanitized.lowercased().contains("<svg")
         }
     }
 }

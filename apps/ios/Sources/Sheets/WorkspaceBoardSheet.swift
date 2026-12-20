@@ -3,7 +3,7 @@ import SwiftUI
 
 // MARK: - Persistent Scoped Board Draft Store (H-43)
 
-private struct OrbitBoardDraft: Equatable {
+struct OrbitBoardDraft: Equatable {
     let content: String
     let baseRevision: UInt64
 }
@@ -12,9 +12,28 @@ private struct OrbitBoardDraft: Equatable {
 /// across sheet dismiss/reopen and inspector tab switches so remote edits made while away still
 /// trigger optimistic CAS conflict detection instead of silent clobbering (H-43).
 @MainActor
-private final class OrbitBoardDraftStore {
+final class OrbitBoardDraftStore {
     static let shared = OrbitBoardDraftStore()
     private var drafts: [String: OrbitBoardDraft] = [:]
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pruneOnMemoryWarning()
+            }
+        }
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
 
     private func key(hostId: String, workspaceId: String) -> String {
         "\(hostId)::\(workspaceId)"
@@ -27,6 +46,9 @@ private final class OrbitBoardDraftStore {
 
     func save(hostId: String, workspaceId: String, content: String, baseRevision: UInt64) {
         guard !hostId.isEmpty, !workspaceId.isEmpty else { return }
+        if drafts.count >= 64 {
+            drafts.removeAll()
+        }
         drafts[key(hostId: hostId, workspaceId: workspaceId)] = OrbitBoardDraft(
             content: content,
             baseRevision: baseRevision
@@ -36,6 +58,18 @@ private final class OrbitBoardDraftStore {
     func clear(hostId: String, workspaceId: String) {
         guard !hostId.isEmpty, !workspaceId.isEmpty else { return }
         drafts.removeValue(forKey: key(hostId: hostId, workspaceId: workspaceId))
+    }
+
+    func purgeHost(_ hostId: String) {
+        guard !hostId.isEmpty else { return }
+        let prefix = "\(hostId)::"
+        drafts = drafts.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    func pruneOnMemoryWarning() {
+        if drafts.count > 8 {
+            drafts.removeAll()
+        }
     }
 
     static func mergeConflictDraft(remoteContent: String, localDraft: String) -> String {
@@ -626,15 +660,15 @@ struct WorkspaceBoardPanel: View {
                 Task { await loadFallbackBoardAndEvents(force: false) }
             }
         }
-        .onChange(of: eventsSyncKey) { _ in
+        .onChange(of: eventsSyncKey) {
             recomputeDerivedEventSnapshots()
         }
-        .onChange(of: boardEditorTab) { nextTab in
+        .onChange(of: boardEditorTab) { _, nextTab in
             if nextTab == .preview {
                 isBoardEditorFocused = false
             }
         }
-        .onChange(of: boardScope) { _ in
+        .onChange(of: boardScope) {
             // Persist the draft in the workspace it was opened from before rebinding the editor.
             persistCurrentDraftIfEditing()
             isBoardEditorFocused = false
@@ -664,7 +698,7 @@ struct WorkspaceBoardPanel: View {
             recomputeDerivedEventSnapshots()
             restorePersistedDraftIfNeeded()
         }
-        .onChange(of: board?.revision) { _ in
+        .onChange(of: board?.revision) {
             if !isEditingRawBoard {
                 let latest = board?.content ?? ""
                 rawBoardDraft = latest
@@ -1251,7 +1285,7 @@ struct WorkspaceBoardPanel: View {
                                     .strokeBorder(palette.hairline, lineWidth: 0.5)
                             )
                             .disabled(isSavingBoard)
-                            .onChange(of: rawBoardDraft) { _ in
+                            .onChange(of: rawBoardDraft) {
                                 persistCurrentDraftIfEditing()
                             }
                     } else {

@@ -1795,6 +1795,7 @@ enum OrbitScopedGitCoordinator {
         cwd: String
     ) async -> [OrbitGitBranchRecord] {
         guard let desktop = store.desktopBridge, !hostId.isEmpty, !cwd.isEmpty else { return [] }
+        let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hostId, cwd: cwd)
         do {
             let json = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
                 try desktop.gitListBranchesJson(hostId: hostId, cwd: cwd)
@@ -1809,11 +1810,11 @@ enum OrbitScopedGitCoordinator {
                     worktreePath: $0.checked_out_worktree_path
                 )
             }
-            store.workbench.activeGitBranches = mapped
+            store.workbench.gitBranchesByWorkspaceKey[wsKey] = mapped
             return mapped
         } catch {
             store.lastActionError = error.localizedDescription
-            return store.workbench.activeGitBranches
+            return store.workbench.gitBranchesByWorkspaceKey[wsKey] ?? []
         }
     }
 
@@ -1911,14 +1912,8 @@ enum OrbitScopedGitCoordinator {
         hostId: String,
         cwd: String
     ) async -> FfiPrStatusView? {
-        guard let core = store.session?.core, !hostId.isEmpty, !cwd.isEmpty else { return nil }
-        do {
-            return try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try core.gitPrStatus(hostId: hostId, cwd: cwd)
-            }
-        } catch {
-            return nil
-        }
+        guard !hostId.isEmpty, !cwd.isEmpty else { return nil }
+        return await store.fetchGitPrStatus(hostId: hostId, cwd: cwd)
     }
 
     static func refreshStashesAndConflicts(
@@ -1929,6 +1924,7 @@ enum OrbitScopedGitCoordinator {
         guard let core = store.session?.core, !hostId.isEmpty, !cwd.isEmpty else {
             return ([], [], nil)
         }
+        let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hostId, cwd: cwd)
         async let stashesTask: [GitStashEntry] = {
             (try? await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
                 try core.gitStashList(hostId: hostId, cwd: cwd).entries
@@ -1945,9 +1941,13 @@ enum OrbitScopedGitCoordinator {
             }
         }()
         let (stashes, conflicts, rebase) = await (stashesTask, conflictsTask, rebaseTask)
-        store.activeGitStashes = stashes
-        store.activeGitConflicts = conflicts
-        store.workbench.activeGitRebaseStatus = rebase
+        store.workbench.gitStashesByWorkspaceKey[wsKey] = stashes
+        store.workbench.gitConflictsByWorkspaceKey[wsKey] = conflicts
+        if let rebase {
+            store.workbench.gitRebaseStatusByWorkspaceKey[wsKey] = rebase
+        } else {
+            store.workbench.gitRebaseStatusByWorkspaceKey.removeValue(forKey: wsKey)
+        }
         return (stashes, conflicts, rebase)
     }
 }

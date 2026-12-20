@@ -469,7 +469,7 @@ struct ModelPickerPopoverView: View {
             cacheFallbackCatalogIfNeeded(for: store.selectedProvider)
             store.refreshProviderModels(force: false)
         }
-        .onChange(of: store.selectedProvider) { nextProvider in
+        .onChange(of: store.selectedProvider) { _, nextProvider in
             if browsedProvider != nextProvider {
                 browsedProvider = nextProvider
                 cacheFallbackCatalogIfNeeded(for: nextProvider)
@@ -799,62 +799,6 @@ private struct ModelPickerContentView: View, Equatable {
         .padding(.horizontal, Self.innerHorizontalPadding)
         .padding(.vertical, -6)
         .accessibilityElement(children: .contain)
-    }
-
-    // MARK: - Compact Desktop-Style Model List (Symmetric 44pt+ Rows)
-
-    private var modelRowsStack: some View {
-        VStack(alignment: .leading, spacing: Self.rowSpacing) {
-            ForEach(snapshot.rows) { row in
-                let effortText = row.resolvedEffort.map(OrbitLocalEffortCatalog.label(for:))
-                Button {
-                    onSelectModel(row)
-                } label: {
-                    HStack(spacing: 8) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(row.label)
-                                .font(.system(size: min(modelLabelSize, 20), weight: row.isModelActive ? .medium : .regular))
-                                .monospacedDigit()
-                                .foregroundStyle(row.isModelActive ? palette.fgPrimary : palette.fgPrimary.opacity(0.86))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-
-                            if let effortText {
-                                Text(effortText)
-                                    .font(.system(size: min(effortLabelSize, 18), weight: .regular))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .layoutPriority(1)
-                            }
-                        }
-
-                        Spacer(minLength: 6)
-
-                        if row.isModelActive {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(palette.fgPrimary)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .padding(.horizontal, Self.innerHorizontalPadding)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: rowHeight, alignment: .center)
-                }
-                .buttonStyle(
-                    ModelPickerRowButtonStyle(
-                        isActive: row.isModelActive,
-                        activeFill: palette.activeRowFill.opacity(0.85),
-                        pressedFill: palette.subtleFill
-                    )
-                )
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(effortText.map { "\(row.label), \($0)" } ?? row.label)
-                .accessibilityAddTraits(row.isModelActive ? .isSelected : [])
-            }
-        }
-        .padding(.horizontal, Self.outerHorizontalPadding)
     }
 
     // MARK: - Pinned Native Thinking Control

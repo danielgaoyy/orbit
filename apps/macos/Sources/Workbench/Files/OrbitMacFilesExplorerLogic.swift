@@ -3,6 +3,39 @@ import Foundation
 import OrbitAppleLogic
 import SwiftUI
 
+// MARK: - Preserved 120Hz Workspace Files Filter Logic (Unit Tested by `OrbitMacTests`)
+
+public enum OrbitMacFilesExplorerLogic {
+    /// Early-exit case-insensitive file filter capping matches at `limit` (stops scanning large
+    /// 10,000-file repos the instant 250 unique matches are found instead of filtering the full array).
+    public static func filterFiles(_ files: [String], query: String, limit: Int = 250) -> [String] {
+        guard limit > 0, !files.isEmpty else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var out: [String] = []
+        out.reserveCapacity(min(limit, files.count))
+        var seen: Set<String> = []
+        seen.reserveCapacity(min(limit, files.count))
+
+        if trimmed.isEmpty {
+            for path in files {
+                guard seen.insert(path).inserted else { continue }
+                out.append(path)
+                if out.count >= limit { break }
+            }
+            return out
+        }
+
+        for path in files {
+            if path.range(of: trimmed, options: .caseInsensitive) != nil {
+                guard seen.insert(path).inserted else { continue }
+                out.append(path)
+                if out.count >= limit { break }
+            }
+        }
+        return out
+    }
+}
+
 // MARK: - Hierarchical Workspace Files Explorer Logic (Pure, 120Hz, Equatable)
 
 public enum OrbitFileIconTone: String, Equatable, Hashable, Sendable {

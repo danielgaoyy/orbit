@@ -74,7 +74,13 @@ final class OrbitMacComposerThumbnailCache: @unchecked Sendable {
               let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return NSImage(data: data)
         }
-        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width / 2, height: cgImage.height / 2))
+        return NSImage(
+            cgImage: cgImage,
+            size: NSSize(
+                width: max(1, CGFloat(cgImage.width) * 0.5),
+                height: max(1, CGFloat(cgImage.height) * 0.5)
+            )
+        )
     }
 
     static func downsampleThumbnail(fromFileURL url: URL, maxPixelSize: CGFloat = 96) -> NSImage? {
@@ -88,7 +94,47 @@ final class OrbitMacComposerThumbnailCache: @unchecked Sendable {
               let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return NSImage(contentsOf: url)
         }
-        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width / 2, height: cgImage.height / 2))
+        return NSImage(
+            cgImage: cgImage,
+            size: NSSize(
+                width: max(1, CGFloat(cgImage.width) * 0.5),
+                height: max(1, CGFloat(cgImage.height) * 0.5)
+            )
+        )
+    }
+
+    /// Resolves local filesystem image paths against `baseCwd` instead of `FileManager.default`'s
+    /// process working directory (`/`), preserving trailing spaces in valid POSIX paths.
+    static func resolveLocalFilePath(_ rawPath: String, baseCwd: String) -> String? {
+        guard !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let lower = rawPath.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return nil
+        }
+        if lower.hasPrefix("file://"),
+           let fileUrl = URL(string: rawPath),
+           fileUrl.isFileURL {
+            return fileUrl.path
+        }
+        if rawPath.hasPrefix("~") {
+            return (rawPath as NSString).expandingTildeInPath
+        }
+        if rawPath.hasPrefix("/") {
+            return rawPath
+        }
+        guard !baseCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let expandedBase = baseCwd.hasPrefix("~")
+            ? (baseCwd as NSString).expandingTildeInPath
+            : baseCwd
+        guard expandedBase.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: expandedBase, isDirectory: true)
+            .appendingPathComponent(rawPath)
+            .standardizedFileURL
+            .path
     }
 }
 
@@ -104,6 +150,7 @@ struct OrbitMacComposerContextTrayView: View {
     let onRetryRichAttachment: (String) -> Void
     let onRemoveInlineMention: (String) -> Void
 
+    @Environment(\.orbitPalette) private var palette
     @State private var activePreviewTarget: OrbitComposerTextPreviewTarget? = nil
 
     private var effectiveHostId: String? {
@@ -195,6 +242,7 @@ struct OrbitMacComposerContextTrayView: View {
         }
         .popover(item: $activePreviewTarget, arrowEdge: .top) { target in
             OrbitMacComposerTextPreviewPopover(target: target)
+                .environment(\.orbitPalette, palette)
         }
     }
 
@@ -332,6 +380,7 @@ private struct OrbitMacComposerImageThumbView: View {
                 )
             }
             .buttonStyle(.plain)
+            .orbitPointingHandCursor(!item.isUploading)
             .help(tooltipText)
 
             Button(action: onRemove) {
@@ -341,6 +390,7 @@ private struct OrbitMacComposerImageThumbView: View {
                     .foregroundStyle(Color(nsColor: .labelColor), Color(nsColor: .windowBackgroundColor))
             }
             .buttonStyle(.plain)
+            .orbitPointingHandCursor()
             .offset(x: 4, y: -4)
             .opacity(isHovered || hasError ? 1 : 0.001)
             .accessibilityLabel(OrbitL10n.fmt("Remove %@", item.displayName))
@@ -360,9 +410,13 @@ private struct OrbitMacComposerImageThumbView: View {
            let cachedInline = OrbitMacComposerThumbnailCache.shared.image(forKey: "inline::\(item.id)") {
             return cachedInline
         }
-        let path = (item.referencePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !path.isEmpty {
-            let cacheKey = "\(resolvedHostId ?? "local")::\(path)"
+        if let rawPath = item.referencePath,
+           !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let isLocalHost = resolvedHostId.map { store.isHostLocal($0) } ?? store.isActiveHostLocal
+            let canonicalPath = isLocalHost
+                ? (OrbitMacComposerThumbnailCache.resolveLocalFilePath(rawPath, baseCwd: store.activeCwd) ?? rawPath)
+                : rawPath
+            let cacheKey = "\(resolvedHostId ?? "local")::\(canonicalPath)"
             return OrbitMacComposerThumbnailCache.shared.image(forKey: cacheKey)
         }
         return nil
@@ -402,21 +456,30 @@ private struct OrbitMacComposerImageThumbView: View {
             }
         }
 
-        let path = (item.referencePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !path.isEmpty else { return }
+        guard let rawPath = item.referencePath,
+              !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
 
         let targetHostId = scopedHostId ?? store.activeComposerHostId
-        let cacheKey = "\(targetHostId ?? "local")::\(path)"
+        let isLocalHost = targetHostId.map { store.isHostLocal($0) } ?? store.isActiveHostLocal
+        let resolvedLocalPath = isLocalHost
+            ? OrbitMacComposerThumbnailCache.resolveLocalFilePath(rawPath, baseCwd: store.activeCwd)
+            : nil
+        let cacheKey = "\(targetHostId ?? "local")::\(resolvedLocalPath ?? rawPath)"
         if let cached = OrbitMacComposerThumbnailCache.shared.image(forKey: cacheKey) {
             loadedThumbnail = cached
             loadFailed = false
             return
         }
 
-        let isLocalHost = targetHostId.map { store.isHostLocal($0) } ?? store.isActiveHostLocal
-        if isLocalHost, FileManager.default.fileExists(atPath: path) {
+        if isLocalHost,
+           let resolvedLocalPath,
+           FileManager.default.fileExists(atPath: resolvedLocalPath) {
             let localImg: NSImage? = await Task.detached(priority: .utility) {
-                OrbitMacComposerThumbnailCache.downsampleThumbnail(fromFileURL: URL(fileURLWithPath: path))
+                OrbitMacComposerThumbnailCache.downsampleThumbnail(
+                    fromFileURL: URL(fileURLWithPath: resolvedLocalPath)
+                )
             }.value
             guard !Task.isCancelled else { return }
             if let localImg {
@@ -434,9 +497,10 @@ private struct OrbitMacComposerImageThumbView: View {
             return
         }
         let cwd = store.activeCwd.isEmpty ? "~" : store.activeCwd
+        let mediaPath = rawPath
         do {
             let resolved: FfiMediaUrl = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try core.resolveMediaUrl(hostId: resolvedHostId, cwd: cwd, path: path)
+                try core.resolveMediaUrl(hostId: resolvedHostId, cwd: cwd, path: mediaPath)
             }
             guard !Task.isCancelled, let url = URL(string: resolved.url) else {
                 loadFailed = true
@@ -556,18 +620,18 @@ private struct OrbitMacComposerRichAttachmentChip: View {
                             .frame(width: 12, height: 12)
                     } else if hasError {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(Color(nsColor: .systemRed))
                     } else {
                         Image(systemName: chipPresentation.sfSymbol)
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                     }
 
                     Text(chipPresentation.title)
                         .font(
                             .system(
-                                size: 11.5,
+                                size: 12,
                                 weight: .medium,
                                 design: chipPresentation.isMonospaced ? .monospaced : .default
                             )
@@ -587,6 +651,7 @@ private struct OrbitMacComposerRichAttachmentChip: View {
             }
             .buttonStyle(.plain)
             .disabled(!hasError && chipPresentation.onTap == nil)
+            .orbitPointingHandCursor(hasError || chipPresentation.onTap != nil)
 
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
@@ -597,6 +662,7 @@ private struct OrbitMacComposerRichAttachmentChip: View {
                     )
             }
             .buttonStyle(.plain)
+            .orbitPointingHandCursor()
             .onHover { hovering in
                 isRemoveHovered = hovering
             }
@@ -755,37 +821,53 @@ private struct OrbitMacComposerInlineMentionChip: View {
     let mention: OrbitComposerInlineMentionRecord
     let onRemove: () -> Void
 
+    @Environment(\.orbitPalette) private var palette
     @State private var isRemoveHovered: Bool = false
+
+    private var normalizedKind: String {
+        let raw = mention.kind.lowercased()
+        if raw == "file" || raw == "mention" {
+            let stripped = Self.stripDecorations(mention.token).lowercased()
+            if stripped.hasPrefix("branch:") { return "git_branch" }
+            if stripped.hasPrefix("commit:") { return "git_commit" }
+            if stripped.hasPrefix("subagent:") { return "subagent" }
+            if stripped.hasPrefix("artifact:") { return "artifact" }
+            if stripped.hasPrefix("folder:") { return "folder" }
+            if stripped.hasPrefix("skill:") { return "skill" }
+            if stripped.hasPrefix("web:") { return "web" }
+        }
+        return raw
+    }
 
     var body: some View {
         HStack(spacing: 5) {
-            if mention.kind == "code_symbol" {
+            if normalizedKind == "code_symbol" {
                 let glyphMeta = OrbitSymbolMentionsLogic.symbolKindGlyph(mention.symbolKind ?? "symbol")
                 Text(glyphMeta.glyph)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .foregroundStyle(palette.fgSecondary)
                     .frame(width: 15, height: 15)
                     .background(
-                        Color(nsColor: .controlBackgroundColor),
+                        palette.recessed,
                         in: RoundedRectangle(cornerRadius: 4, style: .continuous)
                     )
                 Text(mention.symbolName ?? mention.label ?? mention.token)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
                 if let startLine = mention.startLine, startLine > 0 {
                     Text(":L\(startLine)")
                         .font(.system(size: 10, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                        .foregroundStyle(palette.fgMuted)
                 }
             } else {
                 Image(systemName: symbolForMentionKind)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(tintForMentionKind)
                 Text(displayTitle)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
             }
 
@@ -794,10 +876,11 @@ private struct OrbitMacComposerInlineMentionChip: View {
                     .font(.system(size: 12))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(
-                        isRemoveHovered ? Color(nsColor: .secondaryLabelColor) : Color(nsColor: .tertiaryLabelColor)
+                        isRemoveHovered ? palette.fgSecondary : palette.fgFaint
                     )
             }
             .buttonStyle(.plain)
+            .orbitPointingHandCursor()
             .onHover { hovering in
                 isRemoveHovered = hovering
             }
@@ -806,50 +889,121 @@ private struct OrbitMacComposerInlineMentionChip: View {
         .padding(.leading, 8)
         .padding(.trailing, 5)
         .frame(height: 24)
-        .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
+        .background(palette.subtleFill, in: Capsule())
         .overlay(
-            Capsule().strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.5)
+            Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5)
         )
         .help(mention.title ?? mention.path ?? mention.url ?? mention.token)
     }
 
     private var symbolForMentionKind: String {
-        switch mention.kind {
+        switch normalizedKind {
         case "folder": return "folder"
+        case "git_branch": return "arrow.triangle.branch"
+        case "git_commit": return "point.3.connected.trianglepath.dotted"
         case "git_diff": return "arrow.left.arrow.right.square"
         case "git_staged_diff", "staged": return "doc.badge.plus"
         case "terminal_output", "terminal": return "apple.terminal"
         case "pr": return "arrow.triangle.pull"
         case "web": return "globe"
-        case "workspace_peer", "subagent": return "sparkles"
+        case "subagent": return "cpu"
+        case "workspace_peer":
+            return Self.stripDecorations(mention.token).lowercased() == "all" ? "person.2" : "sparkles"
         case "artifact": return "square.stack.3d.up"
         case "skill": return "sparkles"
-        case "path_rule": return "checklist"
+        case "path_rule": return "book.closed"
         default:
             return OrbitMacComposerSemanticIcon.sfSymbol(forFilePath: mention.path ?? mention.token)
         }
     }
 
+    private var tintForMentionKind: Color {
+        switch normalizedKind {
+        case "subagent", "workspace_peer":
+            return palette.accentSky
+        case "git_branch", "git_commit", "git_diff", "git_staged_diff", "staged", "pr":
+            return palette.fgSecondary
+        default:
+            return palette.fgSecondary
+        }
+    }
+
     private var displayTitle: String {
-        switch mention.kind {
+        switch normalizedKind {
+        case "git_branch":
+            let raw = (mention.path?.isEmpty == false ? mention.path : nil)
+                ?? (mention.label?.isEmpty == false ? mention.label : nil)
+                ?? mention.token
+            let clean = Self.stripPrefix("branch:", from: Self.stripDecorations(raw ?? mention.token))
+            return clean.isEmpty ? mention.token : clean
+        case "git_commit":
+            let raw = (mention.path?.isEmpty == false ? mention.path : nil)
+                ?? (mention.label?.isEmpty == false ? mention.label : nil)
+                ?? mention.token
+            let clean = Self.stripPrefix("commit:", from: Self.stripDecorations(raw ?? mention.token))
+            if clean.count >= 12, clean.allSatisfy(\.isHexDigit) {
+                return String(clean.prefix(8))
+            }
+            return clean.isEmpty ? mention.token : clean
+        case "subagent":
+            if let label = mention.label, !label.isEmpty,
+               !label.lowercased().hasPrefix("@subagent:") {
+                return label
+            }
+            let raw = (mention.path?.isEmpty == false ? mention.path : nil) ?? mention.token
+            let clean = Self.stripPrefix("subagent:", from: Self.stripDecorations(raw))
+            return clean.isEmpty ? mention.token : clean
+        case "artifact":
+            if let label = mention.label, !label.isEmpty,
+               !label.lowercased().hasPrefix("@artifact:") {
+                return label
+            }
+            let clean = Self.stripPrefix("artifact:", from: Self.stripDecorations(mention.token))
+            return clean.isEmpty ? mention.token : clean
+        case "skill":
+            let raw = (mention.label?.isEmpty == false ? mention.label : nil) ?? mention.token
+            let clean = Self.stripPrefix("skill:", from: Self.stripDecorations(raw))
+            return clean.isEmpty ? mention.token : "/\(clean)"
         case "pr":
             if let num = mention.number { return "#\(num)" }
-            return mention.token
+            return mention.label ?? mention.token
         case "web":
             return mention.label ?? OrbitInlineMentionsLogic.shortWebUrlLabel(mention.url ?? mention.token)
         case "folder":
-            return "\(mention.path ?? mention.token)/"
+            let raw = (mention.path?.isEmpty == false ? mention.path : nil) ?? mention.token
+            let clean = Self.stripPrefix("folder:", from: Self.stripDecorations(raw))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return clean.isEmpty ? mention.token : "\(clean)/"
         case "file":
             return OrbitPathLogic.basename(mention.path ?? mention.token)
         default:
             return mention.label ?? mention.token
         }
     }
+
+    private static func stripDecorations(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("@") {
+            value = String(value.dropFirst())
+        }
+        if value.count >= 2 && value.hasPrefix("\"") && value.hasSuffix("\"") {
+            value = String(value.dropFirst().dropLast())
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func stripPrefix(_ prefix: String, from raw: String) -> String {
+        if raw.lowercased().hasPrefix(prefix.lowercased()) {
+            return String(raw.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return raw
+    }
 }
 
 private struct OrbitMacComposerTextPreviewPopover: View {
     let target: OrbitComposerTextPreviewTarget
 
+    @Environment(\.orbitPalette) private var palette
     @State private var copied: Bool = false
 
     var body: some View {
@@ -857,13 +1011,13 @@ private struct OrbitMacComposerTextPreviewPopover: View {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(target.title)
-                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
                     if !target.subtitle.isEmpty {
                         Text(target.subtitle)
                             .font(.system(size: 11))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            .foregroundStyle(palette.fgSecondary)
                             .lineLimit(1)
                     }
                 }
@@ -886,28 +1040,29 @@ private struct OrbitMacComposerTextPreviewPopover: View {
                         copied ? OrbitL10n.tr("Copied") : OrbitL10n.tr("Copy"),
                         systemImage: copied ? "checkmark" : "doc.on.doc"
                     )
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .orbitPointingHandCursor()
             }
 
             ScrollView([.vertical, .horizontal]) {
                 Text(target.content)
                     .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .foregroundStyle(palette.fgPrimary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
             }
             .frame(minWidth: 380, maxWidth: 540, minHeight: 160, maxHeight: 320)
             .background(
-                OrbitPalette.raycastObsidian.code.opacity(0.18),
+                palette.recessed,
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.4), lineWidth: 0.5)
+                    .strokeBorder(palette.borderDefault, lineWidth: 0.5)
             )
         }
         .padding(12)

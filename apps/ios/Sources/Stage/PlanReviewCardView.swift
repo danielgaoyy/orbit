@@ -479,7 +479,7 @@ struct PlanReviewCardView: View {
         .onDisappear {
             if editor != nil { isEditorPresented.wrappedValue = false }
         }
-        .onChange(of: plan.requestId) { _ in
+        .onChange(of: plan.requestId) {
             if editor != nil {
                 editor = nil
                 isEditorPresented.wrappedValue = false
@@ -837,7 +837,7 @@ struct OrbitBoundedDockScroll<Content: View>: View {
                     GeometryReader { geo in
                         Color.clear
                             .onAppear { recordMeasuredHeight(geo.size.height) }
-                            .onChange(of: geo.size.height) { next in
+                            .onChange(of: geo.size.height) { _, next in
                                 recordMeasuredHeight(next)
                             }
                     }
@@ -1051,10 +1051,10 @@ struct SessionPlanShelfView: View {
                     isExpanded = false
                 }
             }
-            .onChange(of: eval.versionKey) { _ in
+            .onChange(of: eval.versionKey) {
                 store.markActivePlanObservedLiveIfNeeded()
             }
-            .onChange(of: store.isActiveAgentTurnBusy) { busy in
+            .onChange(of: store.isActiveAgentTurnBusy) { _, busy in
                 store.markActivePlanObservedLiveIfNeeded()
                 if !busy {
                     withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
@@ -1062,7 +1062,7 @@ struct SessionPlanShelfView: View {
                     }
                 }
             }
-            .onChange(of: eval.allSettled) { settled in
+            .onChange(of: eval.allSettled) { _, settled in
                 if settled {
                     withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
                         isExpanded = false

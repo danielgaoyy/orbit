@@ -4570,6 +4570,163 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             )
         }
     }
+
+    func testWaveB6Pass2InvariantsLiveActivityComposerCodeTableOnChangeAndMonolithSplit() throws {
+        let testFileUrl = URL(fileURLWithPath: #filePath)
+        let iosRootUrl = testFileUrl.deletingLastPathComponent().deletingLastPathComponent()
+        let sourcesUrl = iosRootUrl.appendingPathComponent("Sources", isDirectory: true)
+        let fm = FileManager.default
+        let storeUrl = sourcesUrl.appendingPathComponent("Store/OrbitIosStore.swift")
+        guard fm.fileExists(atPath: storeUrl.path) else {
+            // Running inside a packaged simulator/device test bundle without host checkout access.
+            return
+        }
+
+        func readSource(_ relativePath: String) throws -> String {
+            try String(contentsOf: sourcesUrl.appendingPathComponent(relativePath), encoding: .utf8)
+        }
+
+        // 1. Release version sync invariant: `public var appShortVersion: String` MUST remain in `OrbitIosStore.swift`.
+        let storeSource = try readSource("Store/OrbitIosStore.swift")
+        try checkTrue(
+            storeSource.contains("public var appShortVersion: String"),
+            "appShortVersion must remain in OrbitIosStore.swift for version sync scripts"
+        )
+        try checkTrue(
+            storeSource.contains("Bundle.main.infoDictionary?[\"CFBundleShortVersionString\"] as? String ??"),
+            "OrbitIosStore.swift must retain CFBundleShortVersionString fallback anchor"
+        )
+
+        // 2. Scoped `diffTotals` + `activeHost` + `resetSelectedHostTransientProjections()` + explicit-host `isScopeCurrent`.
+        try checkTrue(
+            storeSource.contains("if let review = activeScopedGitReview, !review.diffFiles.isEmpty"),
+            "diffTotals must read activeScopedGitReview to prevent cross-CWD/cross-host leak"
+        )
+        try checkTrue(
+            storeSource.contains("agentStageHostId == selectedHostId"),
+            "diffTotals / effectiveGitDiffFiles must guard sessionTurnDiffs with agentStageHostId == selectedHostId"
+        )
+        try checkTrue(
+            storeSource.contains("func resetSelectedHostTransientProjections()"),
+            "OrbitIosStore must centralize host transient projection reset"
+        )
+        let harmonyParitySource = try readSource("Store/OrbitIosStore+HarmonyParity.swift")
+        try checkTrue(
+            harmonyParitySource.contains("requiresSelectedHostMatch"),
+            "OrbitHostRequestScope / isScopeCurrent must distinguish explicit-host vs selected-host scopes"
+        )
+
+        // 3. `OrbitLiveActivityManager` lock-screen grace-window preservation + `turnStartedAtMs` elapsed timer.
+        let liveActivitySource = try readSource("App/OrbitLiveActivityManager.swift")
+        try checkTrue(
+            liveActivitySource.contains("case parkForBackground"),
+            "OrbitLiveActivityManager must support in-place parkForBackground during inter-turn grace hold"
+        )
+        try checkTrue(
+            liveActivitySource.contains("wasInInterTurnGraceHold"),
+            "flushPendingPresentationForBackground must preserve active Live Activity during inter-turn grace window"
+        )
+        try checkTrue(
+            liveActivitySource.contains("turnStartedAtMs: Int64?"),
+            "OrbitLiveActivitySession / syncSessionState must forward turnStartedAtMs for lock-screen elapsed timer"
+        )
+
+        // 4. `ComposerTextView` synchronous text flush before Return / autocomplete confirm.
+        let composerTextSource = try readSource("Composer/ComposerTextView.swift")
+        try checkTrue(
+            composerTextSource.contains("func flushLiveTextIfNeeded("),
+            "ComposerTextView Coordinator must expose synchronous flushLiveTextIfNeeded"
+        )
+        try checkTrue(
+            composerTextSource.contains("coordinator?.flushLiveTextIfNeeded(from:"),
+            "ComposerTextView must synchronously flush live UITextView text before onSubmit / onAutocompleteConfirm"
+        )
+
+        // 5. 2D virtualized `OrbitCodeTableView` / `OrbitVirtualizedDiffTableView` adoption across diff & file views.
+        try checkTrue(
+            fm.fileExists(atPath: sourcesUrl.appendingPathComponent("Sheets/OrbitCodeTableView.swift").path),
+            "Shared OrbitCodeTableView.swift must exist"
+        )
+        let gitDiffSource = try readSource("Sheets/GitDiffSheet.swift")
+        let stageRowsSource = try readSource("Stage/StageRowViews.swift")
+        let workspaceFilesSource = try readSource("Sheets/WorkspaceFilesSheet.swift")
+        try checkTrue(gitDiffSource.contains("OrbitVirtualizedDiffTableView("), "GitDiffSheet must adopt OrbitVirtualizedDiffTableView")
+        try checkTrue(stageRowsSource.contains("OrbitCodeTableView("), "StageRowViews must adopt OrbitCodeTableView")
+        try checkTrue(workspaceFilesSource.contains("OrbitCodeTableView("), "WorkspaceFilesSheet must adopt OrbitCodeTableView")
+
+        // 6. Zero infinite FFI task storms on `scheduleRuns` & `workspaceBoard` getters.
+        let schedulesSource = try readSource("Store/OrbitIosStore+Schedules.swift")
+        let workspacesSource = try readSource("Store/OrbitIosStore+Workspaces.swift")
+        try checkTrue(schedulesSource.contains("scheduleRunsCacheKey(hostId:"), "scheduleRunsCache must be keyed by hostId + scheduleId")
+        try checkTrue(workspacesSource.contains("absentWorkspaceBoardKeys"), "workspaceBoard must negative-cache missing BOARD.md tombstones")
+
+        // 7. Zero deprecated iOS 17 `onChange(of:perform:)` or single-argument `.onChange(of:)` closures across `apps/ios/Sources/`.
+        let performRegex = try NSRegularExpression(pattern: #"\.onChange\s*\([^)]*,\s*perform:"#)
+        let singleArgRegex = try NSRegularExpression(
+            pattern: #"\.onChange\s*\(\s*of:[^\n]+\)\s*\{\s*(?:_|[A-Za-z][A-Za-z0-9_]*)\s+in\b"#
+        )
+        let enumerator = fm.enumerator(
+            at: sourcesUrl,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )
+        var deprecatedOnChangeHits: [String] = []
+        while let fileUrl = enumerator?.nextObject() as? URL {
+            guard fileUrl.pathExtension == "swift" else { continue }
+            let text = try String(contentsOf: fileUrl, encoding: .utf8)
+            let rel = fileUrl.path.replacingOccurrences(of: sourcesUrl.path + "/", with: "")
+            for (index, rawLine) in text.components(separatedBy: .newlines).enumerated() {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("//") { continue }
+                let nsLine = rawLine as NSString
+                let fullRange = NSRange(location: 0, length: nsLine.length)
+                if performRegex.firstMatch(in: rawLine, range: fullRange) != nil
+                    || singleArgRegex.firstMatch(in: rawLine, range: fullRange) != nil {
+                    deprecatedOnChangeHits.append("\(rel):\(index + 1)")
+                }
+            }
+        }
+        try checkEqual(
+            deprecatedOnChangeHits,
+            [],
+            "Deprecated iOS 17 onChange(of:perform:) / 1-arg closures must be 0"
+        )
+
+        // 8. Clean modular decomposition of the 4 former >4,200L monoliths (all files < 1,350L).
+        let decomposedFiles = [
+            "Stage/StageTurnView.swift",
+            "Stage/StageTurnActionsAndFooter.swift",
+            "Stage/StageTurnPromptViews.swift",
+            "Stage/StageTurnStepGroupViews.swift",
+            "Stage/StageTurnStepRowView.swift",
+            "Stage/StageTurnCardsAndNotices.swift",
+            "Navigation/AdaptiveWorkspaceShell.swift",
+            "Navigation/WorkspaceHeaderContextAndMenus.swift",
+            "Navigation/CompactDrawerTransition.swift",
+            "Navigation/WorkspaceTopBarAndInspector.swift",
+            "Navigation/PersonalAgentBriefingRailView.swift",
+            "Sheets/SettingsSubpages.swift",
+            "Sheets/SettingsCloudSyncAndPairPages.swift",
+            "Sheets/SettingsAgentsModelsPage.swift",
+            "Sheets/SettingsPermissionsGuardianPage.swift",
+            "Sheets/SettingsUsageQuotasPage.swift",
+            "Sheets/AutomationsSheet.swift",
+            "Sheets/AutomationsSheetModels.swift",
+            "Sheets/AutomationsScheduleDetailPages.swift",
+            "Sheets/AutomationsRuntimeDetailPages.swift",
+            "Sheets/AutomationsCreatePage.swift"
+        ]
+        for rel in decomposedFiles {
+            let fullUrl = sourcesUrl.appendingPathComponent(rel)
+            try checkTrue(fm.fileExists(atPath: fullUrl.path), "Expected decomposed iOS module \(rel)")
+            let lineCount = try String(contentsOf: fullUrl, encoding: .utf8)
+                .components(separatedBy: .newlines).count
+            try checkTrue(
+                lineCount < 1_350,
+                "Decomposed iOS module \(rel) should stay < 1350 lines, got \(lineCount)"
+            )
+        }
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -4685,6 +4842,7 @@ enum OrbitLogicCliMain {
             ("testWaveB6PerCwdSqliteDraftScopingDeliveryGateAndWorkspaceSyncReconciliation", suite.testWaveB6PerCwdSqliteDraftScopingDeliveryGateAndWorkspaceSyncReconciliation),
             ("testWaveB6CrossHostSubagentArchiveKeysIncrementalFindAndCoreExecutorLanes", suite.testWaveB6CrossHostSubagentArchiveKeysIncrementalFindAndCoreExecutorLanes),
             ("testWaveB6IosSourceInvariantsPlanApprovalTableGridMemoryEvictionAndStoreModularity", suite.testWaveB6IosSourceInvariantsPlanApprovalTableGridMemoryEvictionAndStoreModularity),
+            ("testWaveB6Pass2InvariantsLiveActivityComposerCodeTableOnChangeAndMonolithSplit", suite.testWaveB6Pass2InvariantsLiveActivityComposerCodeTableOnChangeAndMonolithSplit),
         ]
 
         var passed = 0

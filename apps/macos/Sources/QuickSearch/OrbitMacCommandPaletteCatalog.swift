@@ -827,14 +827,14 @@ extension OrbitMacCommandPaletteContentView {
                 if isNeedsAttention || agent.isAwaitingPermission {
                     return agent.attentionLabel ?? OrbitL10n.tr("Approval")
                 }
-                if agent.isForegroundRunning || agent.isRunning {
+                if agent.isRunningOrAsync {
                     return OrbitL10n.tr("Running")
                 }
                 return OrbitMacPaletteHelpers.relativeTimestamp(from: agent.updatedAtRfc3339)
             }()
             let tone: OrbitMacPaletteRow.BadgeTone = {
                 if isNeedsAttention || agent.isAwaitingPermission { return .warning }
-                if agent.isForegroundRunning || agent.isRunning { return .success }
+                if agent.isRunningOrAsync { return .success }
                 return .neutral
             }()
             let targetSection: OrbitMacPaletteSectionKind = (isNeedsAttention || agent.isAwaitingPermission)
@@ -1073,25 +1073,7 @@ extension OrbitMacCommandPaletteContentView {
     /// Boosts exact, prefix, and word-boundary prefix matches so typing `"settings"` or `"terminal"`
     /// immediately promotes the matching command / target above weaker substring matches.
     static func titleExactOrPrefixBoost(query: String, title: String, isCommand: Bool) -> Int {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty, !t.isEmpty else { return 0 }
-
-        let cmdBonus = isCommand ? 130 : 0
-        if t == q {
-            return 340 + cmdBonus
-        }
-        if t.hasPrefix(q) {
-            return 230 + cmdBonus
-        }
-        let words = t.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-        if words.contains(where: { $0 == q }) {
-            return 210 + cmdBonus
-        }
-        if words.contains(where: { $0.hasPrefix(q) }) {
-            return 145 + (isCommand ? 85 : 0)
-        }
-        return 0
+        OrbitMacPaletteHelpers.titleExactOrPrefixBoost(query: query, title: title, isCommand: isCommand)
     }
 
     func rankRows(_ rows: [OrbitMacPaletteRow], query: String, limit: Int) -> [OrbitMacPaletteRow] {
@@ -1279,6 +1261,8 @@ struct OrbitMacPaletteRowView: View, Equatable {
     let palette: OrbitPalette
     let onSelect: () -> Void
 
+    @State private var isHovered: Bool = false
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row && lhs.isSelected == rhs.isSelected && lhs.palette == rhs.palette
     }
@@ -1344,7 +1328,7 @@ struct OrbitMacPaletteRowView: View, Equatable {
             .padding(.vertical, row.markedSnippet == nil ? 7 : 8)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? palette.activeRowFill : Color.clear)
+                    .fill(isSelected ? palette.activeRowFill : (isHovered ? palette.subtleFill : Color.clear))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1359,6 +1343,7 @@ struct OrbitMacPaletteRowView: View, Equatable {
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
         .orbitPointingHandCursor()
+        .onHover { isHovered = $0 }
     }
 
     @ViewBuilder

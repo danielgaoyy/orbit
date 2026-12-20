@@ -192,7 +192,7 @@ private struct SessionTurnDiffsFallbackBridge: View {
             .onAppear {
                 onUpdate(stageState.agentStage?.sessionTurnDiffs ?? [])
             }
-            .onChange(of: digest) { _ in
+            .onChange(of: digest) {
                 onUpdate(stageState.agentStage?.sessionTurnDiffs ?? [])
             }
     }
@@ -662,16 +662,16 @@ private struct GitDiffWorkspacePanel: View {
             pendingJumpTask?.cancel()
             pendingJumpTask = nil
         }
-        .onChange(of: projectionKey) { _ in
+        .onChange(of: projectionKey) {
             syncProjectionIfNeeded()
         }
-        .onChange(of: store.hostSelectionEpoch) { _ in resetScopedReview() }
-        .onChange(of: targetHostId) { _ in resetScopedReview() }
-        .onChange(of: requestedCwd) { newCwd in
+        .onChange(of: store.hostSelectionEpoch) { resetScopedReview() }
+        .onChange(of: targetHostId) { resetScopedReview() }
+        .onChange(of: requestedCwd) { _, newCwd in
             guard newCwd != scopedCwd else { return }
             resetScopedReview()
         }
-        .onChange(of: store.gitReviewScope) { _ in
+        .onChange(of: store.gitReviewScope) {
             refreshTask?.cancel()
             refreshTask = Task {
                 await refreshScopedGitReview(triggerRemote: true)
@@ -686,8 +686,7 @@ private struct GitDiffWorkspacePanel: View {
                         .replacingOccurrences(of: " ", with: "-")
                         .replacingOccurrences(of: "\n", with: "")
                         .replacingOccurrences(of: "\r", with: "")
-                    let shellEscaped = sanitized.replacingOccurrences(of: "'", with: "'\\''")
-                    runScopedGitCommandInTerminal("checkout -b '\(shellEscaped)'")
+                    Task { await checkoutBranchScoped(branch: sanitized, create: true) }
                 }
                 newBranchName = ""
             }
@@ -1085,7 +1084,7 @@ private struct GitDiffWorkspacePanel: View {
                         isBranchAlertPresented = true
                     }
                     Button(OrbitL10n.tr("Checkout main")) {
-                        runScopedGitCommandInTerminal("checkout main")
+                        Task { await checkoutBranchScoped(branch: "main", create: false) }
                     }
                 } label: {
                     HStack(spacing: 5) {
@@ -1608,7 +1607,9 @@ private struct GitDiffWorkspacePanel: View {
             Spacer(minLength: OrbitSpacing.xs)
             Button {
                 localError = nil
-                store.gitWriteError = nil
+                if matchesStoreTarget {
+                    store.gitWriteError = nil
+                }
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
@@ -1960,7 +1961,7 @@ private struct GitDiffWorkspacePanel: View {
                         .onAppear {
                             jumpToRequestedDiffFileIfNeeded(proxy: proxy)
                         }
-                        .onChange(of: store.jumpToDiffFilePath) { _ in
+                        .onChange(of: store.jumpToDiffFilePath) {
                             jumpToRequestedDiffFileIfNeeded(proxy: proxy)
                         }
                     }
@@ -2121,22 +2122,46 @@ private struct GitDiffWorkspacePanel: View {
 
     // MARK: - Scoped Race-Guarded Git Review Fetch & Mutations (H-41, H-47)
 
-    private func runScopedGitCommandInTerminal(_ arguments: String) {
-        guard !currentTargetHostId.isEmpty else { return }
-        let hostId = currentTargetHostId
+    private func checkoutBranchScoped(branch: String, create: Bool) async {
+        let cleanBranch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanBranch.isEmpty,
+              !isMutating,
+              let scope = activeScope ?? captureTargetScope(),
+              store.isScopeCurrent(scope) else { return }
         let cwd = currentTargetCwd
-        guard !cwd.isEmpty, !cwd.contains(where: \.isNewline) else { return }
-        let escapedCwd = cwd.replacingOccurrences(of: "'", with: "'\\''")
-        let shellCwd = cwd == "~" ? "~" : "'\(escapedCwd)'"
-        onClose()
-        store.openTerminal(inCwd: cwd, hostId: hostId)
-        guard let scope = store.captureHostScope(hostId: hostId) else { return }
-        Task {
-            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
-            guard store.isScopeCurrent(scope),
-                  OrbitPathLogic.areCanonicalPathsEqual(store.activeCwd, cwd) else { return }
-            _ = await store.runScopedCoreRpc(hostId: hostId) { core, hid in
-                core.sendTerminalKeys(hostId: hid, keys: "git -C \(shellCwd) \(arguments)\r")
+        guard !cwd.isEmpty else { return }
+
+        collabMetadataGeneration &+= 1
+        isMutating = true
+        localError = nil
+        defer { isMutating = false }
+
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            _ = try core.desktopBridge().gitCheckoutBranchJson(
+                hostId: hid,
+                cwd: cwd,
+                branch: cleanBranch,
+                create: create,
+                startPoint: nil
+            )
+        }
+        guard isCurrentGitTarget(scope, cwd: cwd) else { return }
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+            OrbitHaptics.trigger(.warning)
+        case .success:
+            OrbitHaptics.trigger(.success)
+            store.showToast(OrbitL10n.fmt("Switched to %@", cleanBranch))
+            if matchesStoreTarget {
+                store.refreshGitReview()
+                store.refreshGitWriteMetadata()
+            }
+            await refreshScopedGitReview(triggerRemote: true)
+            if isCurrentGitTarget(scope, cwd: cwd) {
+                await refreshScopedCollabMetadata()
             }
         }
     }
@@ -2722,8 +2747,11 @@ private struct DiffFileSectionCard: View {
     var onRequestDiscard: (() -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var showAllLines = false
     @State private var currentHunkCursor = -1
+    @State private var virtualJumpRow: Int? = nil
+    @State private var virtualJumpNonce: UInt64 = 0
 
     private let initialLineCap = 120
 
@@ -2844,7 +2872,12 @@ private struct DiffFileSectionCard: View {
                             if didExpandCap {
                                 showAllLines = true
                             }
-                            onJumpToHunk(targetOffset, didExpandCap)
+                            if (showAllLines || didExpandCap) && file.lines.count > OrbitVirtualizedDiffTableView.virtualizationThreshold {
+                                virtualJumpRow = targetOffset
+                                virtualJumpNonce &+= 1
+                            } else {
+                                onJumpToHunk(targetOffset, didExpandCap)
+                            }
                         } label: {
                             Label(
                                 OrbitL10n.fmt("Jump Next Hunk (%d hunks)", hunkOffsets.count),
@@ -2879,17 +2912,33 @@ private struct DiffFileSectionCard: View {
             if isExpanded {
                 OrbitHairline()
 
-                ScrollView(.horizontal, showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(displayedLines.enumerated()), id: \.offset) { offset, line in
-                            diffLineRow(line, gutterWidth: gutterW, minRowWidth: availableWidth)
-                                .id("diff-hunk-\(file.path)-\(offset)")
+                if displayedLines.count > OrbitVirtualizedDiffTableView.virtualizationThreshold {
+                    let boundedHeight = min(max(360, CGFloat(displayedLines.count) * 21), 540)
+                    OrbitVirtualizedDiffTableView(
+                        path: file.path,
+                        lines: Array(displayedLines),
+                        gutterDigits: gutterDigits,
+                        jumpToRow: virtualJumpRow,
+                        jumpNonce: virtualJumpNonce,
+                        palette: palette,
+                        dynamicTypeSize: dynamicTypeSize,
+                        onQuoteLine: onQuoteLine
+                    )
+                    .frame(height: boundedHeight)
+                    .background(palette.code)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(displayedLines.enumerated()), id: \.offset) { offset, line in
+                                diffLineRow(line, gutterWidth: gutterW, minRowWidth: availableWidth)
+                                    .id("diff-hunk-\(file.path)-\(offset)")
+                            }
                         }
+                        .frame(minWidth: availableWidth, alignment: .leading)
                     }
-                    .frame(minWidth: availableWidth, alignment: .leading)
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .background(palette.code)
                 }
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                .background(palette.code)
 
                 if hasCappedRemainingLines {
                     OrbitHairline()

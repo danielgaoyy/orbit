@@ -24,7 +24,7 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
     case globalSearch
     case personalRouter
     case personalAgentBriefing
-    case transcriptExport
+    case transcriptExport(hostId: String? = nil, agentId: String? = nil)
     case subagentsList
 
     public var id: String {
@@ -48,7 +48,7 @@ public enum OrbitSheetDestination: Identifiable, Equatable {
         case .globalSearch: return "globalSearch"
         case .personalRouter: return "personalRouter"
         case .personalAgentBriefing: return "personalAgentBriefing"
-        case .transcriptExport: return "transcriptExport"
+        case let .transcriptExport(hid, aid): return Self.scopedID("transcriptExport", hid, aid)
         case .subagentsList: return "subagentsList"
         }
     }

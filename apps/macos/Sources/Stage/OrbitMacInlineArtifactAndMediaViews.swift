@@ -15,6 +15,7 @@ struct OrbitMacInlineArtifactCard: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered: Bool = false
+    @State private var cachedSummary: FfiArtifactSummary? = nil
 
     init(
         store: OrbitMacAppStore,
@@ -57,7 +58,7 @@ struct OrbitMacInlineArtifactCard: View {
             ?? targetStore.fleet.hosts.first?.hostId
     }
 
-    private var matchedSummary: FfiArtifactSummary? {
+    private func lookupMatchedSummary() -> FfiArtifactSummary? {
         guard let targetStore = resolvedStore else { return nil }
         let artifacts: [FfiArtifactSummary] = {
             if let hId = resolvedHostId,
@@ -81,13 +82,13 @@ struct OrbitMacInlineArtifactCard: View {
 
     private var displayTitle: String {
         if let title = directive.title, !title.isEmpty { return title }
-        if let summary = matchedSummary, !summary.title.isEmpty { return summary.title }
+        if let summary = cachedSummary, !summary.title.isEmpty { return summary.title }
         if let id = directive.id, !id.isEmpty { return id }
         return OrbitL10n.tr("Artifact")
     }
 
     private var subtitleText: String {
-        if let summary = matchedSummary {
+        if let summary = cachedSummary {
             if let lang = summary.language, !lang.isEmpty {
                 return "\(OrbitL10n.tr("Artifact")) · \(lang)"
             }
@@ -105,7 +106,7 @@ struct OrbitMacInlineArtifactCard: View {
     }
 
     private var iconName: String {
-        let lowerUri = (directive.resourceUri ?? matchedSummary?.mimeType ?? "").lowercased()
+        let lowerUri = (directive.resourceUri ?? cachedSummary?.mimeType ?? "").lowercased()
         if lowerUri.contains("html") || lowerUri.contains("ui://") {
             return "macwindow"
         }
@@ -135,7 +136,7 @@ struct OrbitMacInlineArtifactCard: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(displayTitle)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
                     Text(subtitleText)
@@ -166,20 +167,35 @@ struct OrbitMacInlineArtifactCard: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .onAppear {
+            if cachedSummary == nil {
+                cachedSummary = lookupMatchedSummary()
+            }
+        }
+        .onChange(of: directive) { _, _ in
+            cachedSummary = lookupMatchedSummary()
+        }
         .help(OrbitL10n.fmt("Open artifact %@", displayTitle))
     }
 
     private func openArtifactInInspector() {
         guard let targetStore = resolvedStore else { return }
-        let targetId = directive.id ?? matchedSummary?.artifactId ?? directive.resourceUri
+        let summary = lookupMatchedSummary() ?? cachedSummary
+        cachedSummary = summary
+        let resolvedTitle: String = {
+            if let title = directive.title, !title.isEmpty { return title }
+            if let summary, !summary.title.isEmpty { return summary.title }
+            return displayTitle
+        }()
+        let targetId = directive.id ?? summary?.artifactId ?? directive.resourceUri
         let targetHost = resolvedHostId
         targetStore.openInspectorTab(
             .artifacts,
-            title: displayTitle,
+            title: resolvedTitle,
             targetId: targetId,
             explicitHostId: targetHost
         )
-        if let artifactId = directive.id ?? matchedSummary?.artifactId, !artifactId.isEmpty {
+        if let artifactId = directive.id ?? summary?.artifactId, !artifactId.isEmpty {
             Task { @MainActor in
                 await targetStore.loadArtifactDetail(artifactId: artifactId)
             }
@@ -203,6 +219,7 @@ struct OrbitMacInlineMediaPlayerView: View {
 
     @State private var resolvedURL: URL?
     @State private var posterURL: URL?
+    @State private var posterImage: NSImage?
     @State private var didResolve: Bool = false
     @State private var isPlayerActivated: Bool = false
     @State private var player: AVPlayer?
@@ -304,17 +321,10 @@ struct OrbitMacInlineMediaPlayerView: View {
             Color.black.opacity(0.92)
             if isPlayerActivated, let player {
                 OrbitInlineVideoLayerView(player: player)
-            } else if let posterURL {
-                AsyncImage(url: posterURL) { phase in
-                    switch phase {
-                    case let .success(image):
-                        image
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                    default:
-                        videoPosterPlaceholder
-                    }
-                }
+            } else if let posterImage {
+                Image(nsImage: posterImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
             } else {
                 videoPosterPlaceholder
             }
@@ -345,7 +355,7 @@ struct OrbitMacInlineMediaPlayerView: View {
                 .font(.system(size: 26))
                 .foregroundStyle(Color.white.opacity(0.45))
             Text(displayTitle)
-                .font(.system(size: 11.5))
+                .font(.system(size: 12))
                 .foregroundStyle(Color.white.opacity(0.65))
                 .lineLimit(1)
         }
@@ -358,7 +368,7 @@ struct OrbitMacInlineMediaPlayerView: View {
                     activateAndTogglePlay()
                 } label: {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(palette.onPrimary)
                         .frame(width: 26, height: 26)
                         .background(palette.primary, in: Circle())
@@ -370,7 +380,7 @@ struct OrbitMacInlineMediaPlayerView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 5) {
                         Image(systemName: modality.symbolName)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(palette.fgMuted)
                         Text(displayTitle)
                             .font(.system(size: 12, weight: .medium))
@@ -380,14 +390,14 @@ struct OrbitMacInlineMediaPlayerView: View {
                     }
                     if let loadError {
                         Text(loadError)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(palette.warning)
                             .lineLimit(1)
                     } else {
                         let cur = OrbitMacMediaURLHelper.formatDuration(displayedSeconds)
                         let tot = duration > 0 ? OrbitMacMediaURLHelper.formatDuration(duration) : "--:--"
                         Text("\(cur) / \(tot)")
-                            .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
+                            .font(.system(size: 11, design: .monospaced).monospacedDigit())
                             .foregroundStyle(palette.fgMuted)
                     }
                 }
@@ -402,8 +412,8 @@ struct OrbitMacInlineMediaPlayerView: View {
                     HStack(spacing: 4) {
                         Image(systemName: justCited ? "checkmark" : "quote.opening")
                             .font(.system(size: 10, weight: .semibold))
-                        Text(justCited ? OrbitL10n.tr("Cited") : "Cite [\(stamp)]")
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
+                        Text(justCited ? OrbitL10n.tr("Cited") : OrbitL10n.fmt("Cite [%@]", stamp))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
                     }
                     .foregroundStyle(justCited ? palette.added : palette.fgPrimary)
                     .padding(.horizontal, 7)
@@ -463,6 +473,7 @@ struct OrbitMacInlineMediaPlayerView: View {
         scrubPosition = 0
         resolvedURL = nil
         posterURL = nil
+        posterImage = nil
         didResolve = false
         loadError = nil
         let url: URL?
@@ -477,12 +488,21 @@ struct OrbitMacInlineMediaPlayerView: View {
         }
         guard !Task.isCancelled else { return }
         resolvedURL = url
-        if let url, modality == .video {
-            posterURL = OrbitMacMediaURLHelper.videoPosterURL(from: url, maxEdge: 960)
-        }
         didResolve = true
         if url == nil {
             loadError = OrbitL10n.tr("Media unavailable")
+        }
+        if let url, modality == .video,
+           let pURL = OrbitMacMediaURLHelper.videoPosterURL(from: url, maxEdge: 960) {
+            posterURL = pURL
+            if let cached = OrbitStageImageCache.shared.cachedImage(for: pURL, maxPixelDimension: 960) {
+                posterImage = cached
+            } else {
+                let loaded = await OrbitStageImageCache.shared.loadImage(url: pURL, maxPixelDimension: 960)
+                if !Task.isCancelled {
+                    posterImage = loaded
+                }
+            }
         }
     }
 

@@ -30,6 +30,7 @@ private final class OrbitQRCodeCache: @unchecked Sendable {
     }()
 
     func cgImage(for payload: String, correctionLevel: String) -> CGImage? {
+        OrbitDesignCacheManager.ensureRegistered()
         guard !payload.isEmpty, let data = payload.data(using: .utf8) else {
             return nil
         }
@@ -62,6 +63,24 @@ private final class OrbitQRCodeCache: @unchecked Sendable {
         cache.setObject(OrbitQRCodeCGImageBox(cgImage), forKey: cacheKey)
         return cgImage
     }
+
+    func removeAllObjects() {
+        cache.removeAllObjects()
+    }
+}
+
+/// Shared CoreImage (`CIQRCodeGenerator`) QR code generator & cache controller.
+public enum OrbitQRCodeGenerator {
+    public static func cgImage(
+        for payload: String,
+        correctionLevel: String = "M"
+    ) -> CGImage? {
+        OrbitQRCodeCache.shared.cgImage(for: payload, correctionLevel: correctionLevel)
+    }
+
+    public static func purgeCache() {
+        OrbitQRCodeCache.shared.removeAllObjects()
+    }
 }
 
 /// Cross-platform SwiftUI QR code view backed by CoreImage (`CIQRCodeGenerator`) with crisp
@@ -93,7 +112,7 @@ public struct OrbitQRCodeView: View, Equatable {
         for payload: String,
         correctionLevel: String = "M"
     ) -> CGImage? {
-        OrbitQRCodeCache.shared.cgImage(for: payload, correctionLevel: correctionLevel)
+        OrbitQRCodeGenerator.cgImage(for: payload, correctionLevel: correctionLevel)
     }
 
     public var body: some View {

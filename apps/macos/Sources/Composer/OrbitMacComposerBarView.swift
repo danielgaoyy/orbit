@@ -174,6 +174,7 @@ struct OrbitMacComposerBarView: View {
                         store: store,
                         placeholderText: placeholderText,
                         readingFontSize: preferences.density.readingFontSize,
+                        contentFontFamily: preferences.fontFamilies.contentFontFamily,
                         sendOnEnter: preferences.sendOnEnter,
                         focusNonce: focusNonce &+ localFocusNonce,
                         cursorRequest: cursorRequest,
@@ -313,7 +314,8 @@ struct OrbitMacComposerBarView: View {
                             profiles: mappedDraftProfiles,
                             selectedProfileId: store.composerParity.draftProfileId,
                             onSelectProfile: { option in
-                                store.selectComposerProfile(option.id)
+                                let nextId = (store.composerParity.draftProfileId == option.id) ? nil : option.id
+                                store.selectComposerProfile(nextId)
                             }
                         )
                     }
@@ -338,7 +340,7 @@ struct OrbitMacComposerBarView: View {
                                 voiceController.stopSpeaking()
                             } label: { isHovered in
                                 Image(systemName: "speaker.slash.fill")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
                             }
                             .help(OrbitL10n.tr("Stop Speech Playback"))
@@ -466,9 +468,6 @@ struct OrbitMacComposerBarView: View {
             pendingClipboardUploads.removeAll()
             store.hydrateRichAttachmentsFromComposerDraftIfNeeded(forDraftKey: nextKey)
         }
-        .onChange(of: richAttachments.count) { _, _ in
-            reconcilePendingClipboardUploads(with: richAttachments)
-        }
         .onDisappear {
             if voiceController.isRecording || voiceController.isStartingRecording {
                 voiceController.cancelRecording()
@@ -517,14 +516,14 @@ struct OrbitMacComposerBarView: View {
         } label: {
             OrbitMacComposerMenuPill {
                 Image(systemName: OrbitMacComposerLogic.permissionModeSymbol(normalizedActive))
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                 Text(OrbitMacComposerLogic.permissionModeLabel(normalizedActive))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
             }
         }
@@ -557,10 +556,16 @@ struct OrbitMacComposerBarView: View {
         case .send:
             submitNow(steerOverride: nil)
         case .queue:
-            let altFlip = NSEvent.modifierFlags.contains(.command)
+            let flags = NSEvent.modifierFlags
+            let altFlip = preferences.sendOnEnter
+                ? flags.contains(.command)
+                : (flags.contains(.command) && flags.contains(.shift))
             submitNow(steerOverride: altFlip ? true : false)
         case .steer:
-            let altFlip = NSEvent.modifierFlags.contains(.command)
+            let flags = NSEvent.modifierFlags
+            let altFlip = preferences.sendOnEnter
+                ? flags.contains(.command)
+                : (flags.contains(.command) && flags.contains(.shift))
             submitNow(steerOverride: altFlip ? false : true)
         }
     }
@@ -906,20 +911,59 @@ struct OrbitMacComposerBarView: View {
         if records.contains(where: { $0.token == insertedToken }) {
             return
         }
+        let unwrappedTokenPayload: String = {
+            var payload = insertedToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if payload.hasPrefix("@") {
+                payload = String(payload.dropFirst())
+            }
+            if payload.count >= 2 && payload.hasPrefix("\"") && payload.hasSuffix("\"") {
+                payload = String(payload.dropFirst().dropLast())
+            }
+            return payload
+        }()
+
         let kind: String = {
             switch item.kind {
-            case .codeSymbol: return "code_symbol"
-            case .folder, .folderHint: return "folder"
-            case .gitDiff: return "git_diff"
-            case .gitStagedDiff: return "git_staged_diff"
-            case .terminalOutput: return "terminal_output"
-            case .pullRequest: return "pr"
-            case .web, .webHint: return "web"
-            case .agentHandle, .subagent: return "workspace_peer"
-            case .artifact: return "artifact"
-            case .pathRule: return "path_rule"
-            case .skill: return "skill"
-            default: return "file"
+            case .codeSymbol:
+                return "code_symbol"
+            case .file:
+                return "file"
+            case .folder, .folderHint:
+                return "folder"
+            case .agentHandle:
+                return "workspace_peer"
+            case .subagent:
+                return "subagent"
+            case .artifact:
+                return "artifact"
+            case .gitBranch:
+                return "git_branch"
+            case .gitCommit:
+                return "git_commit"
+            case .gitDiff:
+                return "git_diff"
+            case .gitStagedDiff:
+                return "git_staged_diff"
+            case .pullRequest:
+                return "pr"
+            case .terminalOutput:
+                return "terminal_output"
+            case .skill:
+                return "skill"
+            case .pathRule:
+                return "path_rule"
+            case .web, .webHint:
+                return "web"
+            case .generic, .slashCommand:
+                let lower = unwrappedTokenPayload.lowercased()
+                if lower.hasPrefix("branch:") { return "git_branch" }
+                if lower.hasPrefix("commit:") { return "git_commit" }
+                if lower.hasPrefix("subagent:") { return "subagent" }
+                if lower.hasPrefix("artifact:") { return "artifact" }
+                if lower.hasPrefix("folder:") { return "folder" }
+                if lower.hasPrefix("skill:") { return "skill" }
+                if lower.hasPrefix("web:") { return "web" }
+                return "file"
             }
         }()
 
@@ -980,28 +1024,62 @@ struct OrbitMacComposerBarView: View {
             return
         }
 
-        let unwrappedTokenPayload: String = {
-            var payload = insertedToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            if payload.hasPrefix("@") {
-                payload = String(payload.dropFirst())
+        func stripCaseInsensitivePrefix(_ prefix: String, from raw: String) -> String {
+            if raw.lowercased().hasPrefix(prefix.lowercased()) {
+                return String(raw.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            if payload.count >= 2 && payload.hasPrefix("\"") && payload.hasSuffix("\"") {
-                payload = String(payload.dropFirst().dropLast())
-            }
-            return payload
-        }()
-        let rawPath: String = {
+            return raw
+        }
+
+        let rawPath: String? = {
             if let fp = item.filePath, !fp.isEmpty {
                 return fp
             }
-            if kind == "folder", unwrappedTokenPayload.lowercased().hasPrefix("folder:") {
-                return String(unwrappedTokenPayload.dropFirst(7))
+            switch kind {
+            case "folder":
+                return stripCaseInsensitivePrefix("folder:", from: unwrappedTokenPayload)
+            case "web":
+                return stripCaseInsensitivePrefix("web:", from: unwrappedTokenPayload)
+            case "git_branch":
+                return stripCaseInsensitivePrefix("branch:", from: unwrappedTokenPayload)
+            case "git_commit":
+                return stripCaseInsensitivePrefix("commit:", from: unwrappedTokenPayload)
+            case "subagent":
+                return stripCaseInsensitivePrefix("subagent:", from: unwrappedTokenPayload)
+            case "artifact":
+                return stripCaseInsensitivePrefix("artifact:", from: unwrappedTokenPayload)
+            case "skill":
+                return nil
+            case "git_diff", "git_staged_diff", "pr", "workspace_peer":
+                return nil
+            default:
+                return unwrappedTokenPayload
             }
-            if kind == "web", unwrappedTokenPayload.lowercased().hasPrefix("web:") {
-                return String(unwrappedTokenPayload.dropFirst(4))
-            }
-            return unwrappedTokenPayload
         }()
+
+        let cleanLabel: String = {
+            let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch kind {
+            case "git_branch":
+                let stripped = stripCaseInsensitivePrefix("@branch:", from: trimmedTitle)
+                return stripped.isEmpty ? (rawPath ?? trimmedTitle) : stripped
+            case "git_commit":
+                let stripped = stripCaseInsensitivePrefix("@commit:", from: trimmedTitle)
+                return stripped.isEmpty ? (rawPath ?? trimmedTitle) : stripped
+            case "subagent":
+                let stripped = stripCaseInsensitivePrefix("@subagent:", from: trimmedTitle)
+                return stripped.isEmpty ? (rawPath ?? trimmedTitle) : stripped
+            case "artifact":
+                let stripped = stripCaseInsensitivePrefix("@artifact:", from: trimmedTitle)
+                return stripped.isEmpty ? (rawPath ?? trimmedTitle) : stripped
+            case "skill":
+                let stripped = stripCaseInsensitivePrefix("@skill:", from: trimmedTitle)
+                return stripped.isEmpty ? trimmedTitle : stripped
+            default:
+                return trimmedTitle
+            }
+        }()
+
         let prNumber: Int? = {
             guard kind == "pr" else { return nil }
             let digits = unwrappedTokenPayload
@@ -1022,7 +1100,7 @@ struct OrbitMacComposerBarView: View {
             token: insertedToken,
             kind: kind,
             path: rawPath,
-            label: item.title,
+            label: cleanLabel,
             symbolName: kind == "code_symbol" ? item.title : nil,
             symbolKind: item.symbolKind,
             startLine: item.startLine,
@@ -1125,12 +1203,6 @@ struct OrbitMacComposerBarView: View {
         pendingClipboardUploads.removeAll { $0.id == id }
     }
 
-    private func reconcilePendingClipboardUploads(with attachments: [OrbitMacRichAttachment]) {
-        guard !pendingClipboardUploads.isEmpty else { return }
-        let stagedNames = Set(attachments.map(\.displayName))
-        pendingClipboardUploads.removeAll { stagedNames.contains($0.displayName) }
-    }
-
     private func handleDropProviders(_ providers: [NSItemProvider]) -> Bool {
         let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
         guard !fileProviders.isEmpty else { return false }
@@ -1167,8 +1239,10 @@ struct OrbitMacComposerBarView: View {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        if panel.runModal() == .OK, !panel.urls.isEmpty {
-            handleFilesDropped(panel.urls)
+        let capturedDraftKey = store.composer.activeDraftKey
+        OrbitMacOpenPanelPresenter.present(panel) { urls in
+            guard store.composer.activeDraftKey == capturedDraftKey else { return }
+            handleFilesDropped(urls)
         }
     }
 
@@ -1227,17 +1301,55 @@ struct OrbitMacComposerBarView: View {
     }
 
     private func insertTriggerPrefix(_ prefix: String) {
+        autocompleteState.clearDismissal()
+        autocompleteState.selectedIndex = 0
+
+        if prefix == "/" {
+            if store.activeComposerSlashDirective != nil {
+                store.setComposerSlashDirective(nil)
+            }
+            let current = store.composer.text
+            let nextText: String
+            if current.isEmpty {
+                nextText = "/"
+            } else if current.hasPrefix("/ ") || current == "/" {
+                nextText = current
+            } else if current.first?.isWhitespace == true {
+                nextText = "/" + current
+            } else {
+                nextText = "/ " + current
+            }
+            store.composer.text = nextText
+            let caretOffset = 1
+            requestCursorMove(to: caretOffset)
+            localFocusNonce &+= 1
+            store.scheduleComposerDraftPersist()
+            handleActiveTokenChanged(
+                OrbitComposerCompletionParser.activeToken(
+                    in: nextText,
+                    cursorUtf16Offset: caretOffset
+                )
+            )
+            return
+        }
+
         let current = store.composer.text
         let needsLeadingSpace = !current.isEmpty
             && !current.hasSuffix(" ")
             && !current.hasSuffix("\n")
         let insertion = needsLeadingSpace ? " \(prefix)" : prefix
-        store.composer.text = current + insertion
-        requestCursorMove(to: (store.composer.text as NSString).length)
-        autocompleteState.clearDismissal()
-        autocompleteState.selectedIndex = 0
+        let nextText = current + insertion
+        let caretOffset = (nextText as NSString).length
+        store.composer.text = nextText
+        requestCursorMove(to: caretOffset)
         localFocusNonce &+= 1
         store.scheduleComposerDraftPersist()
+        handleActiveTokenChanged(
+            OrbitComposerCompletionParser.activeToken(
+                in: nextText,
+                cursorUtf16Offset: caretOffset
+            )
+        )
     }
 
     private func submitNow(steerOverride: Bool?) {
@@ -1297,24 +1409,25 @@ private struct OrbitMacDirectiveTokenChip: View, Equatable {
             Button(action: onFocus) {
                 HStack(spacing: 4) {
                     Image(systemName: presentation.sfSymbol)
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(
                             presentation.isPlanTint
                                 ? Color(nsColor: .controlAccentColor)
                                 : Color(nsColor: .secondaryLabelColor)
                         )
                     Text(presentation.displayLabel)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(Color(nsColor: .labelColor))
                         .lineLimit(1)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .orbitPointingHandCursor()
 
             Button(action: onClear) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(
                         isHovered ? Color(nsColor: .labelColor) : Color(nsColor: .tertiaryLabelColor)
                     )
@@ -1322,6 +1435,7 @@ private struct OrbitMacDirectiveTokenChip: View, Equatable {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .orbitPointingHandCursor()
             .accessibilityLabel(OrbitL10n.fmt("Remove /%@ directive", presentation.displayLabel))
         }
         .padding(.leading, 8)
@@ -1377,7 +1491,7 @@ private struct OrbitMacVoiceRecordingStripView: View {
             .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: audioLevel)
 
             Text(OrbitMacVoiceDictationController.formatDuration(ms: elapsedMs))
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
                 .monospacedDigit()
                 .foregroundStyle(Color(nsColor: .secondaryLabelColor))
 
@@ -1401,6 +1515,7 @@ private struct OrbitMacVoiceRecordingStripView: View {
                     .background(Color(nsColor: .quaternarySystemFill), in: Circle())
             }
             .buttonStyle(.plain)
+            .orbitPointingHandCursor()
             .help("\(OrbitL10n.tr("Cancel Recording")) (Esc)")
         }
         .padding(.horizontal, 14)
@@ -1427,7 +1542,7 @@ private struct OrbitMacPersonalAgentProcessingPill: View {
                     .fill(Color(nsColor: .secondaryLabelColor))
                     .frame(width: 6, height: 6)
                 Text(OrbitL10n.tr("Processing"))
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(isHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor))
             }
             .padding(.horizontal, 10)
@@ -1438,6 +1553,7 @@ private struct OrbitMacPersonalAgentProcessingPill: View {
             )
         }
         .buttonStyle(.plain)
+        .orbitPointingHandCursor()
         .onHover { hovering in
             isHovered = hovering
         }
@@ -1475,6 +1591,7 @@ private struct OrbitMacComposerActionCircleButton: View {
         .controlSize(.regular)
         .tint(tintForState(isRedStop: isRedStop, isQuietVoiceIdle: isQuietVoiceIdle))
         .disabled(isMutedDisabled || state.isSubmitting)
+        .orbitPointingHandCursor(!(isMutedDisabled || state.isSubmitting))
         .accessibilityLabel(state.accessibilityLabel)
         .help(state.tooltip)
     }
@@ -1499,9 +1616,9 @@ private struct OrbitMacComposerActionCircleButton: View {
         case .stop, .paProcessing:
             return 10
         case .voice:
-            return isVoiceRecording ? 10 : 11.5
+            return isVoiceRecording ? 10 : 12
         case .send, .queue, .steer:
-            return 11.5
+            return 12
         }
     }
 
@@ -1556,7 +1673,7 @@ private struct OrbitMacComposerAttachIconLabel: View {
 
     var body: some View {
         Image(systemName: "plus")
-            .font(.system(size: 12.5, weight: .medium))
+            .font(.system(size: 13, weight: .medium))
             .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
             .frame(width: 26, height: 26)
             .background(

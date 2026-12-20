@@ -205,7 +205,7 @@ public struct WorkspaceScriptsSheet: View {
                 clearPendingToggle()
                 await refreshScripts()
             }
-            .onChange(of: scriptSnapshot) { snapshot in
+            .onChange(of: scriptSnapshot) { _, snapshot in
                 if hasConfirmedList, let snapshot {
                     confirmedScripts = snapshot
                 }

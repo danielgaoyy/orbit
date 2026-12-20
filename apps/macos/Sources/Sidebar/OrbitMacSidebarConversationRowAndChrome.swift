@@ -89,11 +89,11 @@ struct OrbitMacConversationRow: View, Equatable {
                         }
 
                         if model.isRunning {
-                            OrbitMacSidebarSpinner(size: 12.5)
+                            OrbitMacSidebarSpinner(size: 12)
                                 .accessibilityLabel(OrbitL10n.tr("Running"))
                         } else if model.hasUnsentDraft {
                             Text(OrbitL10n.tr("Draft"))
-                                .font(.system(size: max(9.5, sizing.metaFontSize - 0.5), weight: .medium))
+                                .font(.system(size: max(10, sizing.metaFontSize), weight: .medium))
                                 .foregroundStyle(palette.warning)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
@@ -303,12 +303,12 @@ struct OrbitMacSidebarLeftGlyphSlot: View {
                     .frame(width: 6, height: 6)
             case .timerIcon:
                 Image(systemName: "alarm")
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.fgFaint)
                     .help(OrbitL10n.tr("Timer armed"))
             case .worktreeIcon:
                 Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.fgFaint)
                     .help(worktreeBranch ?? "Worktree")
             case .none:
@@ -507,7 +507,7 @@ extension View {
 // MARK: - Visibility-Gated GPU-Composited Monochrome Activity Spinner
 
 struct OrbitMacSidebarSpinner: View {
-    var size: CGFloat = 12.5
+    var size: CGFloat = 12
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

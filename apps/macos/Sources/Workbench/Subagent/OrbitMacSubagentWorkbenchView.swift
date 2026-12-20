@@ -23,6 +23,7 @@ struct OrbitMacSubagentWorkbenchView: View {
     @State private var isLineagePopoverOpen: Bool = false
     @State private var providerTurns: [FfiStageTurn] = []
     @State private var isLoadingProviderTurns: Bool = false
+    @State private var loadedProviderSubagentKey: String = ""
     @State private var providerRouter: OrbitMacStageActionRouter
 
     @Environment(\.colorScheme) private var colorScheme
@@ -43,20 +44,61 @@ struct OrbitMacSubagentWorkbenchView: View {
         self.parentAgentId = parentAgentId ?? tab?.parentAgentId
         self.tab = tab
         self.paneSlot = paneSlot
-        self._providerRouter = State(initialValue: OrbitMacStageActionRouter(
-            onOpenFile: { path in
-                store.openInspectorTab(.fileViewer, title: OrbitPathLogic.basename(path), targetId: path)
+        let initialHost = tab?.hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initialCwd = tab?.cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self._providerRouter = State(
+            initialValue: Self.makeProviderRouter(
+                store: store,
+                hostId: initialHost,
+                cwd: initialCwd
+            )
+        )
+    }
+
+    @MainActor
+    private static func makeProviderRouter(
+        store: OrbitMacAppStore,
+        hostId: String?,
+        cwd: String?
+    ) -> OrbitMacStageActionRouter {
+        let cleanHost = (hostId?.isEmpty == false) ? hostId : nil
+        let cleanCwd = (cwd?.isEmpty == false) ? cwd : nil
+        return OrbitMacStageActionRouter(
+            onOpenFile: { [weak store] path in
+                store?.openInspectorTab(
+                    .fileViewer,
+                    title: OrbitPathLogic.basename(path),
+                    targetId: path,
+                    explicitHostId: cleanHost,
+                    explicitCwd: cleanCwd
+                )
             },
-            onOpenDiff: { path in
-                store.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: path)
+            onOpenDiff: { [weak store] path in
+                store?.openInspectorTab(
+                    .review,
+                    title: OrbitL10n.tr("Review"),
+                    targetId: path,
+                    explicitHostId: cleanHost,
+                    explicitCwd: cleanCwd
+                )
             },
             onOpenLink: { raw in
                 if let url = URL(string: raw), OrbitSandboxedWebPolicy.isAllowedNavigationURL(url, isInlineHtmlMode: false) {
                     NSWorkspace.shared.open(url)
                 }
             },
-            store: store
-        ))
+            store: store,
+            onOpenFileAtLine: { [weak store] path, line, endLine, col in
+                store?.openFileAtLocation(
+                    path: path,
+                    line: line,
+                    endLine: endLine,
+                    column: col,
+                    hostId: cleanHost,
+                    cwd: cleanCwd
+                )
+            }
+        )
     }
 
     private func resolveTargetScope(rawTarget: String?) -> (hostId: String, agentId: String) {
@@ -488,6 +530,7 @@ struct OrbitMacSubagentWorkbenchView: View {
                     isBusy: isRunning,
                     palette: palette
                 )
+                .id(scope.storageKey)
             } else if let provId = selection.providerSubagentId,
                       let pId = selection.parentAgentId,
                       !parentHostId.isEmpty {
@@ -528,13 +571,34 @@ struct OrbitMacSubagentWorkbenchView: View {
             activeOverrideParentAgentId = nil
             activeOverrideParentHostId = nil
         }
+        .onChange(of: "\(hostId)::\(scopeCtx.effectiveCwd)", initial: true) { _, _ in
+            providerRouter = Self.makeProviderRouter(
+                store: store,
+                hostId: hostId,
+                cwd: scopeCtx.validCwd ?? scopeCtx.effectiveCwd
+            )
+        }
+        .onChange(of: "\(parentHostId)::\(selection.parentAgentId ?? "")::\(selection.providerSubagentId ?? "")") { _, nextKey in
+            if nextKey != loadedProviderSubagentKey {
+                providerTurns = []
+                isLoadingProviderTurns = selection.providerSubagentId != nil
+                loadedProviderSubagentKey = nextKey
+            }
+        }
         // Re-query provider-native subagent turns on every parent `TimelineChanged` (`parentStageRevision` / `parentStageLatestSeq`)!
         .task(id: "prov::\(parentHostId)::\(selection.parentAgentId ?? "")::\(selection.providerSubagentId ?? "")::\(hostDetailRevision)::\(parentStageRevision)::\(parentStageLatestSeq)") {
             guard let provId = selection.providerSubagentId,
                   let pId = selection.parentAgentId,
                   !parentHostId.isEmpty,
                   let core = store.session?.core else {
+                providerTurns = []
+                isLoadingProviderTurns = false
                 return
+            }
+            let currentKey = "\(parentHostId)::\(pId)::\(provId)"
+            if currentKey != loadedProviderSubagentKey {
+                providerTurns = []
+                loadedProviderSubagentKey = currentKey
             }
             if providerTurns.isEmpty {
                 isLoadingProviderTurns = true

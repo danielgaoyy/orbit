@@ -69,7 +69,7 @@ struct OrbitEditorPDFKitView: NSViewRepresentable {
                 object: pdfView,
                 queue: .main
             ) { [weak self, weak pdfView] _ in
-                Task { @MainActor [weak self, weak pdfView] in
+                MainActor.assumeIsolated {
                     guard let self, let pdfView else { return }
                     self.syncPageState(from: pdfView)
                 }
@@ -313,7 +313,7 @@ struct OrbitMacAnsiLogViewerView: View {
                                     .foregroundStyle(palette.fgFaint)
                                     .frame(minWidth: 34, alignment: .trailing)
 
-                                Text(attributedAnsiLine(entry.line))
+                                Text(OrbitAnsiAttributedRenderer.render(line: entry.line, fontSize: fontSize, palette: palette))
                                     .font(.system(size: fontSize, design: .monospaced))
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: !wrapLines, vertical: true)
@@ -347,47 +347,6 @@ struct OrbitMacAnsiLogViewerView: View {
                 parsedLines = parsed
             }
         }
-    }
-
-    private func attributedAnsiLine(_ line: OrbitParsedAnsiLogLine) -> AttributedString {
-        guard let spans = line.spans, !spans.isEmpty else {
-            var plain = AttributedString(line.plain.isEmpty ? " " : line.plain)
-            plain.swiftUI.foregroundColor = palette.fgPrimary
-            return plain
-        }
-        var out = AttributedString()
-        for span in spans where !span.text.isEmpty {
-            var piece = AttributedString(span.text)
-            if let style = span.style {
-                if let fg = style.fg {
-                    let hex = OrbitAnsiParser.resolveColorHex(fg, isDark: isDark)
-                    piece.swiftUI.foregroundColor = Color(hex: hex).opacity(style.dim ? 0.6 : 1.0)
-                } else {
-                    piece.swiftUI.foregroundColor = style.dim ? palette.fgMuted : palette.fgPrimary
-                }
-                if let bg = style.bg {
-                    let hex = OrbitAnsiParser.resolveColorHex(bg, isDark: isDark)
-                    piece.swiftUI.backgroundColor = Color(hex: hex).opacity(0.32)
-                }
-                if style.bold && style.italic {
-                    piece.swiftUI.font = .system(size: fontSize, weight: .bold, design: .monospaced).italic()
-                } else if style.bold {
-                    piece.swiftUI.font = .system(size: fontSize, weight: .bold, design: .monospaced)
-                } else if style.italic {
-                    piece.swiftUI.font = .system(size: fontSize, weight: .regular, design: .monospaced).italic()
-                }
-                if style.underline {
-                    piece.swiftUI.underlineStyle = .single
-                }
-                if style.strike {
-                    piece.swiftUI.strikethroughStyle = .single
-                }
-            } else {
-                piece.swiftUI.foregroundColor = palette.fgPrimary
-            }
-            out.append(piece)
-        }
-        return out
     }
 }
 
@@ -459,8 +418,9 @@ struct OrbitMacFimSettingsPopoverView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
                 TextField("http://127.0.0.1:11434/api/generate", text: $settings.endpointUrl)
-                    .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(palette.fgPrimary)
+                    .orbitQuietFieldChrome(palette: palette, height: 24, cornerRadius: 5, horizontalPadding: 7)
             }
 
             HStack(spacing: 8) {
@@ -469,8 +429,9 @@ struct OrbitMacFimSettingsPopoverView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
                     TextField("qwen2.5-coder:7b", text: $settings.model)
-                        .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(palette.fgPrimary)
+                        .orbitQuietFieldChrome(palette: palette, height: 24, cornerRadius: 5, horizontalPadding: 7)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -478,9 +439,10 @@ struct OrbitMacFimSettingsPopoverView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
                     TextField("350", value: $settings.debounceMs, format: .number)
-                        .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11, design: .monospaced))
-                        .frame(width: 60)
+                        .foregroundStyle(palette.fgPrimary)
+                        .orbitQuietFieldChrome(palette: palette, height: 24, cornerRadius: 5, horizontalPadding: 7)
+                        .frame(width: 64)
                 }
             }
 
@@ -491,8 +453,9 @@ struct OrbitMacFimSettingsPopoverView: View {
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(palette.fgMuted)
                         TextField("ORBIT_FIM_API_KEY", text: $settings.apiKeyEnv)
-                            .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(palette.fgPrimary)
+                            .orbitQuietFieldChrome(palette: palette, height: 24, cornerRadius: 5, horizontalPadding: 7)
                     }
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 3) {
@@ -500,16 +463,18 @@ struct OrbitMacFimSettingsPopoverView: View {
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(palette.fgMuted)
                             TextField("128", value: $settings.maxTokens, format: .number)
-                                .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.fgPrimary)
+                                .orbitQuietFieldChrome(palette: palette, height: 24, cornerRadius: 5, horizontalPadding: 7)
                         }
                         VStack(alignment: .leading, spacing: 3) {
                             Text(OrbitL10n.tr("Timeout (ms)"))
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(palette.fgMuted)
                             TextField("1800", value: $settings.timeoutMs, format: .number)
-                                .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.fgPrimary)
+                                .orbitQuietFieldChrome(palette: palette, height: 24, cornerRadius: 5, horizontalPadding: 7)
                         }
                     }
                     Toggle(OrbitL10n.tr("Allow Fast CLI Fallback"), isOn: $settings.allowFastCliFallback)

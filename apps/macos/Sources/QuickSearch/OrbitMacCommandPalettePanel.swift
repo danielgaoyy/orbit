@@ -10,6 +10,7 @@ public final class OrbitMacCommandPalettePanel: NSPanel {
     private let preferences: OrbitMacWindowPreferences
     private let onAction: (OrbitMacPaletteAction) -> Void
     private let onOpenQuickOpen: (() -> Void)?
+    private let onEnsureWorkspaceWindow: (() -> Void)?
     private var openNonce: Int = 0
     private var initialPrefix: String = ""
     private weak var lastParentWindow: NSWindow?
@@ -25,12 +26,14 @@ public final class OrbitMacCommandPalettePanel: NSPanel {
         store: OrbitMacAppStore,
         preferences: OrbitMacWindowPreferences,
         onAction: @escaping (OrbitMacPaletteAction) -> Void,
-        onOpenQuickOpen: (() -> Void)? = nil
+        onOpenQuickOpen: (() -> Void)? = nil,
+        onEnsureWorkspaceWindow: (() -> Void)? = nil
     ) {
         self.store = store
         self.preferences = preferences
         self.onAction = onAction
         self.onOpenQuickOpen = onOpenQuickOpen
+        self.onEnsureWorkspaceWindow = onEnsureWorkspaceWindow
 
         let panelRect = NSRect(x: 0, y: 0, width: 660, height: 470)
         let visualEffect = NSVisualEffectView(frame: panelRect)
@@ -85,6 +88,10 @@ public final class OrbitMacCommandPalettePanel: NSPanel {
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if let chord = OrbitMacShortcutController.keyChord(from: event) {
+            if chord == OrbitKeyChord(key: "W", modifiers: [.mod]) {
+                dismiss()
+                return true
+            }
             if chord == store.shortcuts.effectiveChord(for: .commandPalette) {
                 dismiss()
                 return true
@@ -148,6 +155,7 @@ public final class OrbitMacCommandPalettePanel: NSPanel {
         }
         let panel = fallbackQuickOpenPanel ?? OrbitMacQuickOpenPanel(store: store) { [weak self] path, line in
             guard let self else { return }
+            self.onEnsureWorkspaceWindow?()
             OrbitMacPaletteHelpers.openFileInInspector(
                 store: self.store,
                 preferences: self.preferences,
@@ -171,6 +179,9 @@ public final class OrbitMacCommandPalettePanel: NSPanel {
             },
             onOpenQuickOpen: { [weak self] in
                 self?.openQuickOpenPanelFromPalette()
+            },
+            onEnsureWorkspaceWindow: { [weak self] in
+                self?.onEnsureWorkspaceWindow?()
             },
             onDismiss: { [weak self] in
                 self?.orderOut(nil)
@@ -370,6 +381,7 @@ struct OrbitMacCommandPaletteContentView: View {
     let initialPrefix: String
     let onPaletteAction: (OrbitMacPaletteAction) -> Void
     let onOpenQuickOpen: () -> Void
+    let onEnsureWorkspaceWindow: () -> Void
     let onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -391,6 +403,7 @@ struct OrbitMacCommandPaletteContentView: View {
         initialPrefix: String,
         onPaletteAction: @escaping (OrbitMacPaletteAction) -> Void,
         onOpenQuickOpen: @escaping () -> Void,
+        onEnsureWorkspaceWindow: @escaping () -> Void = {},
         onDismiss: @escaping () -> Void
     ) {
         self.store = store
@@ -399,6 +412,7 @@ struct OrbitMacCommandPaletteContentView: View {
         self.initialPrefix = initialPrefix
         self.onPaletteAction = onPaletteAction
         self.onOpenQuickOpen = onOpenQuickOpen
+        self.onEnsureWorkspaceWindow = onEnsureWorkspaceWindow
         self.onDismiss = onDismiss
         self._query = State(initialValue: initialPrefix)
     }
@@ -499,6 +513,7 @@ struct OrbitMacCommandPaletteContentView: View {
                                             palette: palette,
                                             onSelect: { execute(row) }
                                         )
+                                        .equatable()
                                         .id(row.id)
                                     }
                                 }
@@ -779,15 +794,18 @@ struct OrbitMacCommandPaletteContentView: View {
 
         case .toggleOverview:
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.toggleOverviewPanel(preferences: preferences)
 
         case .openWorkspaceDirectory:
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.ui.isWorkspaceDirectoryOpen = true
             store.ui.workspaceDirectoryFocusNonce &+= 1
 
         case .nextAttention:
             onDismiss()
+            onEnsureWorkspaceWindow()
             _ = store.jumpToNextAttentionItem()
 
         case .quickOpenFile:
@@ -795,30 +813,36 @@ struct OrbitMacCommandPaletteContentView: View {
 
         case let .openInspectorTab(kind, title):
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.openInspectorTab(kind, title: title)
 
         case .openWorktreeHandoff:
             onDismiss()
+            onEnsureWorkspaceWindow()
             if let scope = store.activeScope {
-                store.openWorktreeHandoffSheet(hostId: scope.hostId, agentId: scope.agentId)
+                store.openWorktreeHandoffSheet(hostId: scope.hostId, agentId: scope.agentId, direction: nil)
             } else {
                 store.showToast(OrbitL10n.tr("Select a conversation first"), style: .info)
             }
 
         case .openExportTranscript:
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.openExportTranscriptSheet()
 
         case .openCopyCodeBlocks:
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.openCopyCodeBlocksSheet()
 
         case .openPairingQr:
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.openPairingQrSheet()
 
         case .openArchivedSheet:
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.ui.isArchivedSheetPresented = true
 
         case .restartLocalDaemon:
@@ -833,10 +857,12 @@ struct OrbitMacCommandPaletteContentView: View {
 
         case .openAutomations:
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.openAutomations()
 
         case .openPersonalAgent:
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.openPersonalAgent()
 
         case let .switchTheme(mode):
@@ -845,10 +871,12 @@ struct OrbitMacCommandPaletteContentView: View {
 
         case let .forkConversation(worktree):
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.forkActiveSession(upToSeq: nil, worktree: worktree)
 
         case .cyclePermissionMode:
             onDismiss()
+            onEnsureWorkspaceWindow()
             let modes = OrbitMacComposerLogic.standardPermissionModes
             let current = store.effectiveComposerMode
             if let idx = modes.firstIndex(of: current) {
@@ -862,19 +890,18 @@ struct OrbitMacCommandPaletteContentView: View {
 
         case .toggleFastMode:
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.setComposerFastMode(!store.effectiveComposerFastMode)
 
         case let .stepWorkspaceSession(delta):
             onDismiss()
+            onEnsureWorkspaceWindow()
             _ = store.stepWorkspaceSession(delta: delta)
 
         case .reopenClosedInspectorTab:
             onDismiss()
-            if store.sidePanel.reopenLastClosedTab() != nil,
-               !store.sidePanel.isOpen,
-               let scope = store.activeInspectorScope {
-                store.sidePanel.setOpen(true, in: scope)
-            }
+            onEnsureWorkspaceWindow()
+            _ = store.reopenLastClosedSideTab()
 
         case .addProjectFolder:
             onDismiss()
@@ -892,6 +919,7 @@ struct OrbitMacCommandPaletteContentView: View {
 
         case .openOnboarding:
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.ui.isOnboardingPresented = true
 
         case .checkForUpdates:
@@ -903,6 +931,7 @@ struct OrbitMacCommandPaletteContentView: View {
 
         case .undoLastArchive:
             onDismiss()
+            onEnsureWorkspaceWindow()
             _ = store.undoLastArchive()
 
         case let .openExternalEditor(editorId, ffiKind, label, _):
@@ -919,6 +948,7 @@ struct OrbitMacCommandPaletteContentView: View {
 
         case let .openWorkspaceFile(path, line):
             onDismiss()
+            onEnsureWorkspaceWindow()
             _ = OrbitMacPaletteHelpers.recordQuickOpenRecent(path: path)
             OrbitMacPaletteHelpers.openFileInInspector(
                 store: store,
@@ -929,10 +959,12 @@ struct OrbitMacCommandPaletteContentView: View {
 
         case let .jumpToMessage(hostId, agentId, seq):
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.selectSession(hostId: hostId, agentId: agentId, jumpToSeq: seq)
 
         case let .unarchiveAndOpen(hostId, agentId):
             onDismiss()
+            onEnsureWorkspaceWindow()
             store.unarchiveConversation(hostId: hostId, agentId: agentId)
         }
     }
@@ -943,45 +975,13 @@ struct OrbitMacCommandPaletteContentView: View {
             store.showToast(OrbitL10n.tr("Connect a host before adding a project"), style: .warning)
             return
         }
-
-        // Remote host: open Orbit's Remote Folder Picker sheet instead of a local macOS NSOpenPanel!
-        if !store.isHostLocal(targetHostId) {
-            store.remoteFolderPickerHostId = targetHostId
-            return
-        }
-
-        let candidateCwd = store.activeCwd
-        Task { @MainActor in
-            let directoryURL: URL? = await Task.detached(priority: .userInitiated) {
-                let trimmed = candidateCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, trimmed != "~" else { return nil }
-                let expanded = (trimmed as NSString).expandingTildeInPath
-                let url = URL(fileURLWithPath: expanded, isDirectory: true)
-                var isDir: ObjCBool = false
-                return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
-                    ? url
-                    : nil
-            }.value
-
-            guard store.session != nil else { return }
-            let panel = NSOpenPanel()
-            panel.canChooseFiles = false
-            panel.canChooseDirectories = true
-            panel.allowsMultipleSelection = false
-            panel.canCreateDirectories = true
-            panel.directoryURL = directoryURL
-            panel.prompt = OrbitL10n.tr("Add Project")
-            panel.message = OrbitL10n.tr("Choose a project folder to add to Orbit")
-
-            let response: NSApplication.ModalResponse
-            if let hostWindow = NSApp.mainWindow ?? NSApp.windows.first(where: { $0.windowController is MainWorkspaceWindowController && $0.isVisible }) {
-                response = await panel.beginSheetModal(for: hostWindow)
-            } else {
-                response = panel.runModal()
-            }
-            guard response == .OK, let selectedURL = panel.url, store.session != nil else { return }
-            await store.addProjectDirectory(hostId: targetHostId, directory: selectedURL.path)
-        }
+        onEnsureWorkspaceWindow()
+        OrbitProjectFolderPicker.presentForHost(
+            store: store,
+            hostId: targetHostId,
+            candidateCwd: store.activeCwd,
+            onEnsureWorkspaceWindow: onEnsureWorkspaceWindow
+        )
     }
 
     private func openActiveWorkspaceInEditor(
@@ -989,45 +989,14 @@ struct OrbitMacCommandPaletteContentView: View {
         ffiKind: FfiExternalEditorKind?,
         label: String
     ) {
-        let cwd = store.activeCwd
-        if store.isActiveHostLocal {
-            if OrbitExternalEditorService.open(
-                path: cwd,
-                line: nil,
-                preferredEditorId: editorId ?? preferences.preferredExternalEditor
-            ) {
-                store.showToast(OrbitL10n.fmt("Opened in %@", label), style: .success)
-            } else {
-                store.showToast(OrbitL10n.fmt("%@ is not installed on this Mac", label), style: .warning)
-            }
-            return
-        }
-
-        let activeHost = store.fleet.activeHost
-        let sshTarget = activeHost?.sshAlias
-        let resolvedKind: FfiExternalEditorKind = {
-            if let ffiKind { return ffiKind }
-            switch editorId {
-            case "ghostty", "iterm2", "warp", "terminal":
-                return .terminal
-            default:
-                return .terminal
-            }
-        }()
-        guard let desktop = store.session?.desktop else {
-            store.showToast(OrbitL10n.tr("Orbit Core is not ready yet"), style: .warning)
-            return
-        }
-        Task { @MainActor in
-            do {
-                try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try desktop.openInEditor(editor: resolvedKind, cwd: cwd, sshTarget: sshTarget)
-                }
-                store.showToast(OrbitL10n.fmt("Opened in %@", label), style: .success)
-            } catch {
-                store.lastActionError = error.localizedDescription
-                store.showToast(error.localizedDescription, style: .error)
-            }
-        }
+        OrbitExternalEditorService.openWorkspaceOrFile(
+            store: store,
+            preferences: preferences,
+            pathOrCwd: store.activeCwd,
+            line: nil,
+            explicitEditorId: editorId,
+            explicitFfiKind: ffiKind,
+            showSuccessToastLabel: label
+        )
     }
 }

@@ -171,7 +171,7 @@ struct OrbitHermesBridgeExportSheet: View {
 
     private enum SnippetTab: String, CaseIterable, Identifiable {
         case mcpYaml = "MCP YAML"
-        case acpToolset = "ACP Toolset"
+        case acpToolset = "Bridge Toolset"
         case soulMd = "SOUL.md"
         case skillMd = "SKILL.md"
         var id: String { rawValue }

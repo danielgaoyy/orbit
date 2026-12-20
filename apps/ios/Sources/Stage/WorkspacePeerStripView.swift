@@ -331,7 +331,7 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                         proxy.scrollTo(snapshot.agentId, anchor: .center)
                     }
                 }
-                .onChange(of: snapshot.agentId) { nextId in
+                .onChange(of: snapshot.agentId) { _, nextId in
                     guard !nextId.isEmpty else { return }
                     withAnimation(.easeOut(duration: 0.18)) {
                         proxy.scrollTo(nextId, anchor: .center)

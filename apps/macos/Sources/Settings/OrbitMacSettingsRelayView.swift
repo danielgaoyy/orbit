@@ -37,9 +37,17 @@ struct OrbitMacSettingsRelayView: View {
     @State private var showConfirmApplyFleet: Bool = false
 
     private static let initialVisibleSshCount: Int = 12
+    private static let stripFleetTokenRegex = try? NSRegularExpression(
+        pattern: #"([?&])ft=[^&#]*(&?)"#,
+        options: [.caseInsensitive]
+    )
 
     private var effectiveHostId: String? {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
+    }
+
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: effectiveHostId, store: store)
     }
 
     private var effectiveHost: FfiHostCard? {
@@ -98,7 +106,7 @@ struct OrbitMacSettingsRelayView: View {
                         HStack {
                             LabeledContent(OrbitL10n.tr("Host ID")) {
                                 Text(host.hostId)
-                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(palette.fgSecondary)
                                     .textSelection(.enabled)
                             }
@@ -138,7 +146,7 @@ struct OrbitMacSettingsRelayView: View {
                         if let activeRelay = host.relayUrl, !activeRelay.isEmpty {
                             LabeledContent(OrbitL10n.tr("Active Relay")) {
                                 Text(OrbitSettingsPasteboard.redactRelayURL(activeRelay))
-                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(palette.fgSecondary)
                             }
                         }
@@ -302,10 +310,10 @@ struct OrbitMacSettingsRelayView: View {
             HStack(spacing: 8) {
                 TextField(OrbitL10n.tr("Cloudflare Hostname (optional)"), text: $cfPublicHostname)
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
                 SecureField(OrbitL10n.tr("Cloudflare Tunnel Token (optional)"), text: $cfTunnelToken)
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
             }
 
             if store.sshHosts.isEmpty {
@@ -437,7 +445,7 @@ struct OrbitMacSettingsRelayView: View {
         }
 
         var stripped = trimmed
-        if let regex = try? NSRegularExpression(pattern: #"([?&])ft=[^&#]*(&?)"#, options: [.caseInsensitive]) {
+        if let regex = Self.stripFleetTokenRegex {
             let nsRange = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
             stripped = regex.stringByReplacingMatches(in: stripped, options: [], range: nsRange, withTemplate: "$1")
             if stripped.hasSuffix("?") || stripped.hasSuffix("&") {
@@ -515,62 +523,87 @@ struct OrbitMacSettingsRelayView: View {
     }
 
     private func saveHostRelay(hostId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         let url = composedRelayUrl()
         guard !url.isEmpty else { return }
         isSavingRelay = true
         relayError = nil
-        defer { isSavingRelay = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSavingRelay = false
+            }
+        }
         do {
             try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.updateHostRelay(hostId: hostId, relayUrl: url)
+                try core.updateHostRelay(hostId: capturedHostId, relayUrl: url)
             }
-            applyRelayUrlToInputs(url)
             await store.fleet.refreshOverview(core: core)
+            guard isCurrentHost(capturedHostId) else { return }
+            applyRelayUrlToInputs(url)
             store.showToast(OrbitL10n.tr("Saved Relay URL"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             relayError = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func clearHostRelay(hostId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isSavingRelay = true
         relayError = nil
-        defer { isSavingRelay = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSavingRelay = false
+            }
+        }
         do {
             try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.updateHostRelay(hostId: hostId, relayUrl: nil)
+                try core.updateHostRelay(hostId: capturedHostId, relayUrl: nil)
             }
-            applyRelayUrlToInputs(nil)
             await store.fleet.refreshOverview(core: core)
+            guard isCurrentHost(capturedHostId) else { return }
+            applyRelayUrlToInputs(nil)
             store.showToast(OrbitL10n.tr("Cleared custom Relay URL"), style: .info)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             relayError = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func applyRelayToFleet() async {
+        let capturedHostId = effectiveHostId
         let url = composedRelayUrl()
         guard !url.isEmpty else { return }
         isSavingRelay = true
         relayError = nil
-        defer { isSavingRelay = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSavingRelay = false
+            }
+        }
         await store.applyRelayUrlToFleet(url)
+        guard isCurrentHost(capturedHostId) else { return }
         applyRelayUrlToInputs(url)
     }
 
     private func testHostConnection(host: FfiHostCard) async {
+        let capturedHostId = host.hostId
         guard let core = store.session?.core else { return }
         isTestingConnection = true
         testStatusMessage = nil
-        defer { isTestingConnection = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isTestingConnection = false
+            }
+        }
 
         await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            core.connectHost(hostId: host.hostId)
-            core.refreshHost(hostId: host.hostId)
+            core.connectHost(hostId: capturedHostId)
+            core.refreshHost(hostId: capturedHostId)
         }
         do {
             try await Task.sleep(nanoseconds: 1_200_000_000)
@@ -581,7 +614,8 @@ struct OrbitMacSettingsRelayView: View {
             core.fleetOverview()
         }
         store.fleet.applyOverview(overview)
-        if let updated = overview.hosts.first(where: { $0.hostId == host.hostId }) {
+        guard isCurrentHost(capturedHostId) else { return }
+        if let updated = overview.hosts.first(where: { $0.hostId == capturedHostId }) {
             let label = OrbitSettingsHostBadge.transportLabel(for: updated)
             if OrbitSettingsHostBadge.isOnline(updated) {
                 let pingPart = updated.lastPingMs.map { " · \($0) ms" } ?? ""
@@ -596,11 +630,16 @@ struct OrbitMacSettingsRelayView: View {
     }
 
     private func deploySshRelay(ssh: FfiSshHostItem) async {
+        let capturedHostId = effectiveHostId
         guard let desktop = store.session?.desktop else { return }
         let pubkeys = allFleetPubkeys
         deployingSshAlias = "ssh:\(ssh.alias)"
         relayError = nil
-        defer { deployingSshAlias = nil }
+        defer {
+            if capturedHostId == nil || isCurrentHost(capturedHostId) {
+                deployingSshAlias = nil
+            }
+        }
         do {
             let provisionedUrl = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.provisionSshRelay(
@@ -610,11 +649,12 @@ struct OrbitMacSettingsRelayView: View {
                     allowedPubkeys: pubkeys
                 )
             }
-            applyRelayUrlToInputs(provisionedUrl)
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.applyRelayToAllHosts(rawRelayUrl: provisionedUrl)
             }
             await store.refreshFleetAndActiveStage()
+            guard capturedHostId == nil || isCurrentHost(capturedHostId) else { return }
+            applyRelayUrlToInputs(provisionedUrl)
             testStatusMessage = OrbitL10n.fmt(
                 "Deployed & applied SSH relay: %@",
                 OrbitSettingsPasteboard.redactRelayURL(provisionedUrl)
@@ -622,19 +662,25 @@ struct OrbitMacSettingsRelayView: View {
             testStatusTone = .success
             store.showToast(OrbitL10n.tr("SSH Relay deployed to fleet"), style: .success)
         } catch {
+            guard capturedHostId == nil || isCurrentHost(capturedHostId) else { return }
             relayError = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func deployCloudflareRelay(ssh: FfiSshHostItem) async {
+        let capturedHostId = effectiveHostId
         guard let desktop = store.session?.desktop else { return }
         let pubkeys = allFleetPubkeys
         let hostname = cfPublicHostname.trimmingCharacters(in: .whitespacesAndNewlines)
         let token = cfTunnelToken.trimmingCharacters(in: .whitespacesAndNewlines)
         deployingSshAlias = "cf:\(ssh.alias)"
         relayError = nil
-        defer { deployingSshAlias = nil }
+        defer {
+            if capturedHostId == nil || isCurrentHost(capturedHostId) {
+                deployingSshAlias = nil
+            }
+        }
         do {
             let provisionedUrl = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.provisionCloudflareTunnelRelay(
@@ -645,12 +691,13 @@ struct OrbitMacSettingsRelayView: View {
                     tunnelToken: token.isEmpty ? nil : token
                 )
             }
-            cfTunnelToken = ""
-            applyRelayUrlToInputs(provisionedUrl)
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.applyRelayToAllHosts(rawRelayUrl: provisionedUrl)
             }
             await store.refreshFleetAndActiveStage()
+            guard capturedHostId == nil || isCurrentHost(capturedHostId) else { return }
+            cfTunnelToken = ""
+            applyRelayUrlToInputs(provisionedUrl)
             testStatusMessage = OrbitL10n.fmt(
                 "Deployed Cloudflare Tunnel relay: %@",
                 OrbitSettingsPasteboard.redactRelayURL(provisionedUrl)
@@ -658,6 +705,7 @@ struct OrbitMacSettingsRelayView: View {
             testStatusTone = .success
             store.showToast(OrbitL10n.tr("Cloudflare Tunnel Relay deployed"), style: .success)
         } catch {
+            guard capturedHostId == nil || isCurrentHost(capturedHostId) else { return }
             relayError = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

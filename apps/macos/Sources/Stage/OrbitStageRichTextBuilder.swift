@@ -78,7 +78,11 @@ public enum OrbitStageRichTextBuilder {
         let italic: Bool
     }
 
-    private static let fontVariantCache = OSAllocatedUnfairLock<[FontVariantKey: NSFont]>(initialState: [:])
+    private struct SendableFontBox: @unchecked Sendable {
+        let font: NSFont
+    }
+
+    private static let fontVariantCache = OSAllocatedUnfairLock<[FontVariantKey: SendableFontBox]>(initialState: [:])
 
     private static func cachedFontVariant(base: NSFont, bold: Bool, italic: Bool) -> NSFont {
         guard bold || italic else { return base }
@@ -88,7 +92,7 @@ public enum OrbitStageRichTextBuilder {
             bold: bold,
             italic: italic
         )
-        if let hit = fontVariantCache.withLock({ $0[key] }) {
+        if let hit = fontVariantCache.withLock({ $0[key]?.font }) {
             return hit
         }
         var traits: NSFontDescriptor.SymbolicTraits = base.fontDescriptor.symbolicTraits
@@ -96,11 +100,12 @@ public enum OrbitStageRichTextBuilder {
         if italic { traits.insert(.italic) }
         let descriptor = base.fontDescriptor.withSymbolicTraits(traits)
         let converted = NSFont(descriptor: descriptor, size: base.pointSize) ?? base
+        let boxed = SendableFontBox(font: converted)
         fontVariantCache.withLock { cache in
             if cache.count >= 256 {
                 cache.removeAll(keepingCapacity: true)
             }
-            cache[key] = converted
+            cache[key] = boxed
         }
         return converted
     }

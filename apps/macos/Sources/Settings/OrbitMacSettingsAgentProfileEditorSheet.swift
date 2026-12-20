@@ -44,6 +44,54 @@ struct OrbitWireAgentProfile: Codable, Equatable, Sendable {
     var mcp_policy: OrbitWireMcpToolPolicy
     var created_at: String
     var updated_at: String
+
+    init(
+        profile_id: String,
+        name: String,
+        provider: String,
+        acp_agent_id: String? = nil,
+        model: String? = nil,
+        effort: String? = nil,
+        fast_mode: Bool = false,
+        mode: String = "accept_edits",
+        when_to_use: String = "",
+        system_prompt_append: String? = nil,
+        mcp_policy: OrbitWireMcpToolPolicy = OrbitWireMcpToolPolicy(),
+        created_at: String,
+        updated_at: String
+    ) {
+        self.profile_id = profile_id
+        self.name = name
+        self.provider = provider
+        self.acp_agent_id = acp_agent_id
+        self.model = model
+        self.effort = effort
+        self.fast_mode = fast_mode
+        self.mode = mode
+        self.when_to_use = when_to_use
+        self.system_prompt_append = system_prompt_append
+        self.mcp_policy = mcp_policy
+        self.created_at = created_at
+        self.updated_at = updated_at
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let fallbackNow = OrbitSettingsFormatters.currentIso8601Timestamp()
+        profile_id = try c.decode(String.self, forKey: .profile_id)
+        name = try c.decode(String.self, forKey: .name)
+        provider = try c.decode(String.self, forKey: .provider)
+        acp_agent_id = try c.decodeIfPresent(String.self, forKey: .acp_agent_id)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        fast_mode = try c.decodeIfPresent(Bool.self, forKey: .fast_mode) ?? false
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "accept_edits"
+        when_to_use = try c.decodeIfPresent(String.self, forKey: .when_to_use) ?? ""
+        system_prompt_append = try c.decodeIfPresent(String.self, forKey: .system_prompt_append)
+        mcp_policy = try c.decodeIfPresent(OrbitWireMcpToolPolicy.self, forKey: .mcp_policy) ?? OrbitWireMcpToolPolicy()
+        created_at = try c.decodeIfPresent(String.self, forKey: .created_at) ?? fallbackNow
+        updated_at = try c.decodeIfPresent(String.self, forKey: .updated_at) ?? fallbackNow
+    }
 }
 
 struct OrbitAgentProfileEditorSheet: View {

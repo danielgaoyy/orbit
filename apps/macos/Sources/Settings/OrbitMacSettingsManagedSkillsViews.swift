@@ -59,6 +59,14 @@ struct OrbitSkillsManagementTab: View {
     @State private var editorIsFork: Bool = false
     @State private var isImportSheetOpen: Bool = false
     @State private var deleteTarget: FfiManagedSkillRecord?
+    @State private var liveScopeKey: String = ""
+
+    private var currentScopeKey: String { "\(hostId)::\(cwd)" }
+
+    private func isCurrentScope(hostId capturedHostId: String, cwd capturedCwd: String) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: capturedHostId, store: store)
+            && liveScopeKey == "\(capturedHostId)::\(capturedCwd)"
+    }
 
     private static let bundledOrchestrationSkills: [(id: String, name: String, slash: String, desc: String)] = [
         ("orbit-orchestrate", "Orbit Orchestrate", "/orbit", "Decompose complex work across specialist subagents."),
@@ -142,15 +150,16 @@ struct OrbitSkillsManagementTab: View {
                                 .textFieldStyle(.roundedBorder)
                             Picker(OrbitL10n.tr("Source"), selection: $sourceFilter) {
                                 Text(OrbitL10n.tr("All Sources")).tag("all")
-                                Text("Orbit User").tag("orbit_user")
-                                Text("Orbit Project").tag("orbit_project")
-                                Text("Claude").tag("claude_user")
+                                Text(OrbitL10n.tr("Orbit User")).tag("orbit_user")
+                                Text(OrbitL10n.tr("Orbit Project")).tag("orbit_project")
+                                Text(OrbitL10n.tr("Claude User")).tag("claude_user")
+                                Text(OrbitL10n.tr("Claude Project")).tag("claude_project")
                                 Text("Codex").tag("codex_user")
                                 Text("Antigravity").tag("antigravity_user")
-                                Text("Built-in").tag("builtin")
+                                Text(OrbitL10n.tr("Built-in")).tag("builtin")
                             }
                             .labelsHidden()
-                            .frame(width: 145)
+                            .frame(width: 155)
 
                             Button(OrbitL10n.tr("Import…")) {
                                 isImportSheetOpen = true
@@ -239,7 +248,14 @@ struct OrbitSkillsManagementTab: View {
                 .formStyle(.grouped)
             }
         }
+        .onAppear {
+            liveScopeKey = currentScopeKey
+        }
+        .onChange(of: currentScopeKey) { _, next in
+            liveScopeKey = next
+        }
         .task(id: "\(isSettingsVisible)::\(hostId)::\(cwd)") {
+            liveScopeKey = currentScopeKey
             guard isSettingsVisible else { return }
             await loadSkills()
         }
@@ -309,33 +325,49 @@ struct OrbitSkillsManagementTab: View {
 
     private func loadSkills() async {
         guard let core = store.session?.core else { return }
+        let capturedHostId = hostId
+        let capturedCwd = cwd
         isLoading = true
         errorMessage = nil
-        let hid = hostId
-        let targetCwd: String? = (cwd.isEmpty || cwd == "~") ? nil : cwd
-        do {
-            skills = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try core.listManagedSkills(hostId: hid, cwd: targetCwd)
+        defer {
+            if isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) {
+                isLoading = false
             }
+        }
+        let targetCwd: String? = (capturedCwd.isEmpty || capturedCwd == "~") ? nil : capturedCwd
+        do {
+            let loaded = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                try core.listManagedSkills(hostId: capturedHostId, cwd: targetCwd)
+            }
+            guard !Task.isCancelled, isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
+            skills = loaded
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
         }
-        isLoading = false
     }
 
     private func syncAllBundledOrchestrationSkills() async {
         guard let desktop = store.session?.desktop else { return }
+        let capturedHostId = hostId
+        let capturedCwd = cwd
         isSyncingOrchestration = true
-        defer { isSyncingOrchestration = false }
-        let hid = hostId
+        defer {
+            if isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) {
+                isSyncingOrchestration = false
+            }
+        }
         let ids = Self.bundledOrchestrationSkills.map(\.id)
         do {
             try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.syncOrchestrationSkills(hostId: hid, skillIds: ids)
+                try desktop.syncOrchestrationSkills(hostId: capturedHostId, skillIds: ids)
             }
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             await loadSkills()
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             store.showToast(OrbitL10n.tr("Synced bundled orchestration skills"), style: .success)
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
@@ -343,14 +375,17 @@ struct OrbitSkillsManagementTab: View {
 
     private func toggleSkill(_ skill: FfiManagedSkillRecord, enabled: Bool) async {
         guard let desktop = store.session?.desktop else { return }
-        let hid = hostId
-        let targetCwd: String? = (cwd.isEmpty || cwd == "~") ? nil : cwd
+        let capturedHostId = hostId
+        let capturedCwd = cwd
+        let targetCwd: String? = (capturedCwd.isEmpty || capturedCwd == "~") ? nil : capturedCwd
         do {
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.toggleManagedSkillJson(hostId: hid, skillId: skill.id, enabled: enabled, cwd: targetCwd)
+                try desktop.toggleManagedSkillJson(hostId: capturedHostId, skillId: skill.id, enabled: enabled, cwd: targetCwd)
             }
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             await loadSkills()
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
@@ -358,12 +393,14 @@ struct OrbitSkillsManagementTab: View {
 
     private func openSkillEditor(_ skill: FfiManagedSkillRecord, isFork: Bool) async {
         guard let desktop = store.session?.desktop else { return }
-        let hid = hostId
-        let targetCwd: String? = (cwd.isEmpty || cwd == "~") ? nil : cwd
+        let capturedHostId = hostId
+        let capturedCwd = cwd
+        let targetCwd: String? = (capturedCwd.isEmpty || capturedCwd == "~") ? nil : capturedCwd
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.readManagedSkillJson(hostId: hid, skillId: skill.id, cwd: targetCwd)
+                try desktop.readManagedSkillJson(hostId: capturedHostId, skillId: skill.id, cwd: targetCwd)
             }
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             if let data = raw.data(using: .utf8) {
                 let view = try JSONDecoder().decode(WireManagedSkillContent.self, from: data)
                 editorInitialSkill = skill
@@ -373,6 +410,7 @@ struct OrbitSkillsManagementTab: View {
                 isCreateOrEditSheetOpen = true
             }
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
@@ -380,38 +418,54 @@ struct OrbitSkillsManagementTab: View {
 
     private func upsertSkill(_ req: OrbitWireUpsertManagedSkillRequest) async throws {
         guard let desktop = store.session?.desktop else { return }
+        let capturedHostId = hostId
+        let capturedCwd = cwd
         let data = try JSONEncoder().encode(req)
         guard let json = String(data: data, encoding: .utf8) else { return }
         _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
             try desktop.upsertManagedSkillJson(reqJson: json)
         }
+        guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
         await loadSkills()
+        guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
         store.showToast(OrbitL10n.tr("Saved managed skill"), style: .success)
     }
 
     private func importSkill(_ req: OrbitWireImportManagedSkillRequest) async throws {
         guard let desktop = store.session?.desktop else { return }
+        let capturedHostId = hostId
+        let capturedCwd = cwd
         let data = try JSONEncoder().encode(req)
         guard let json = String(data: data, encoding: .utf8) else { return }
         _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
             try desktop.importManagedSkillJson(reqJson: json)
         }
+        guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
         await loadSkills()
+        guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
         store.showToast(OrbitL10n.tr("Imported skill"), style: .success)
     }
 
     private func deleteSkill(_ skill: FfiManagedSkillRecord) async {
         guard let desktop = store.session?.desktop else { return }
-        defer { deleteTarget = nil }
-        let hid = hostId
-        let targetCwd: String? = (cwd.isEmpty || cwd == "~") ? nil : cwd
+        let capturedHostId = hostId
+        let capturedCwd = cwd
+        defer {
+            if isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) {
+                deleteTarget = nil
+            }
+        }
+        let targetCwd: String? = (capturedCwd.isEmpty || capturedCwd == "~") ? nil : capturedCwd
         do {
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.deleteManagedSkillJson(hostId: hid, skillId: skill.id, cwd: targetCwd)
+                try desktop.deleteManagedSkillJson(hostId: capturedHostId, skillId: skill.id, cwd: targetCwd)
             }
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             await loadSkills()
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             store.showToast(OrbitL10n.tr("Deleted skill"), style: .info)
         } catch {
+            guard isCurrentScope(hostId: capturedHostId, cwd: capturedCwd) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
@@ -439,6 +493,15 @@ private struct OrbitManagedSkillEditorSheet: View {
     @State private var isSaving: Bool = false
     @State private var sheetError: String? = nil
 
+    private var isLockedExistingEdit: Bool {
+        existing != nil && !isFork
+    }
+
+    private var hasValidProjectCwd: Bool {
+        let trimmed = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed != "~"
+    }
+
     init(
         hostId: String,
         cwd: String,
@@ -456,7 +519,15 @@ private struct OrbitManagedSkillEditorSheet: View {
         self.isFork = isFork
         self.onSave = onSave
         self.onCancel = onCancel
-        _scope = State(initialValue: existing?.source == .orbitProject ? "project" : "user")
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validProject = !trimmedCwd.isEmpty && trimmedCwd != "~"
+        let resolvedScope: String
+        if existing != nil && !isFork {
+            resolvedScope = existing?.source == .orbitProject ? "project" : "user"
+        } else {
+            resolvedScope = (existing?.source == .orbitProject && validProject) ? "project" : "user"
+        }
+        _scope = State(initialValue: resolvedScope)
         _name = State(initialValue: isFork ? "\(existing?.name ?? "Skill") (Custom)" : (existing?.name ?? ""))
         _slug = State(initialValue: isFork ? "\(existing?.slug ?? "skill")-custom" : (existing?.slug ?? ""))
         _description = State(initialValue: existing?.description ?? "")
@@ -468,6 +539,7 @@ private struct OrbitManagedSkillEditorSheet: View {
         let _ = l10n.revision
         let canSubmit = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !slug.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (scope != "project" || hasValidProjectCwd || isLockedExistingEdit)
 
         VStack(alignment: .leading, spacing: 14) {
             Text(
@@ -486,7 +558,16 @@ private struct OrbitManagedSkillEditorSheet: View {
             Form {
                 Picker(OrbitL10n.tr("Target Scope"), selection: $scope) {
                     Text(OrbitL10n.tr("User (~/.orbit/skills)")).tag("user")
-                    Text(OrbitL10n.tr("Project (.orbit/skills)")).tag("project")
+                    if hasValidProjectCwd || scope == "project" {
+                        Text(OrbitL10n.tr("Project (.orbit/skills)")).tag("project")
+                            .disabled(!hasValidProjectCwd)
+                    }
+                }
+                .disabled(isLockedExistingEdit || (!hasValidProjectCwd && scope == "user"))
+                .onChange(of: scope) { _, next in
+                    if next == "project" && !hasValidProjectCwd && !isLockedExistingEdit {
+                        scope = "user"
+                    }
                 }
                 TextField(OrbitL10n.tr("Name"), text: $name)
                     .onChange(of: name) { _, next in
@@ -495,6 +576,7 @@ private struct OrbitManagedSkillEditorSheet: View {
                         }
                     }
                 TextField(OrbitL10n.tr("Slug"), text: $slug)
+                    .disabled(isLockedExistingEdit)
                 TextField(OrbitL10n.tr("Description"), text: $description)
                 Toggle(OrbitL10n.tr("Enabled"), isOn: $enabled)
                 VStack(alignment: .leading, spacing: 4) {
@@ -565,9 +647,15 @@ private struct OrbitImportManagedSkillSheet: View {
     @State private var isSaving: Bool = false
     @State private var sheetError: String? = nil
 
+    private var hasValidProjectCwd: Bool {
+        let trimmed = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed != "~"
+    }
+
     var body: some View {
         let _ = l10n.revision
         let trimmedSource = sourceMarkdownOrPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canImport = !trimmedSource.isEmpty && (scope != "project" || hasValidProjectCwd)
 
         VStack(alignment: .leading, spacing: 14) {
             Text(OrbitL10n.tr("Import Managed Skill"))
@@ -582,7 +670,15 @@ private struct OrbitImportManagedSkillSheet: View {
             Form {
                 Picker(OrbitL10n.tr("Target Scope"), selection: $scope) {
                     Text(OrbitL10n.tr("User (~/.orbit/skills)")).tag("user")
-                    Text(OrbitL10n.tr("Project (.orbit/skills)")).tag("project")
+                    if hasValidProjectCwd {
+                        Text(OrbitL10n.tr("Project (.orbit/skills)")).tag("project")
+                    }
+                }
+                .disabled(!hasValidProjectCwd)
+                .onChange(of: scope) { _, next in
+                    if next == "project" && !hasValidProjectCwd {
+                        scope = "user"
+                    }
                 }
                 TextField(OrbitL10n.tr("Slug Override (optional)"), text: $slugOverride)
                 VStack(alignment: .leading, spacing: 4) {
@@ -630,7 +726,7 @@ private struct OrbitImportManagedSkillSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(trimmedSource.isEmpty || isSaving)
+                .disabled(!canImport || isSaving)
             }
         }
         .padding(20)

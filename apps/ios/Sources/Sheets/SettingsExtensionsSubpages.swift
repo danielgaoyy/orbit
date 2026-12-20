@@ -325,7 +325,7 @@ private struct OrbitExtensionScopeControls: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(minHeight: OrbitSpacing.hitTarget)
-                .onChange(of: includeBinding.wrappedValue) { _ in
+                .onChange(of: includeBinding.wrappedValue) {
                     OrbitHaptics.trigger(.selection)
                 }
                 .orbitSubpageClearRow()

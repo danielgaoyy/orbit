@@ -5,6 +5,80 @@ import WebKit
 
 // MARK: - Diagram Renderer Environment Key
 
+/// Pure-Swift fast prefix pre-filter + bounded `NSCache` memoization in front of UniFFI `detectDiagramKind`
+/// so streaming Markdown code blocks (`swift`, `rust`, `ts`, `json`, `bash`, etc.) never cross the FFI
+/// boundary on `@MainActor`, and unlabeled/diagram fences classify once in O(1).
+enum OrbitDiagramClassifier {
+    private final class KindBox: NSObject {
+        let kind: FfiDiagramKind?
+        init(_ kind: FfiDiagramKind?) { self.kind = kind }
+    }
+
+    private static let memoCache: NSCache<NSString, KindBox> = {
+        let cache = NSCache<NSString, KindBox>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    private static let nonDiagramLanguages: Set<String> = [
+        "swift", "rust", "rs", "python", "py", "typescript", "ts", "tsx",
+        "javascript", "js", "jsx", "json", "jsonc", "json5", "yaml", "yml",
+        "toml", "ini", "bash", "sh", "zsh", "shell", "console", "fish",
+        "c", "h", "cpp", "cxx", "cc", "hpp", "objc", "objective-c",
+        "java", "kotlin", "kt", "kts", "go", "sql", "sqlite",
+        "css", "scss", "less", "diff", "patch", "markdown", "md", "mdx",
+        "ets", "arkts", "ruby", "rb", "php", "csharp", "cs", "fsharp",
+        "lua", "zig", "elixir", "erlang", "haskell", "ocaml", "scala",
+        "r", "dart", "dockerfile", "makefile", "cmake", "protobuf", "proto",
+        "graphql", "gql", "hcl", "terraform", "tf", "nix", "powershell",
+        "ps1", "bat", "cmd", "text", "txt", "plaintext", "log", "csv"
+    ]
+
+    private static let candidateLeadingTokens: [String] = [
+        "<svg", "<?xml", "<!--",
+        "graph", "digraph", "strict",
+        "flowchart", "sequencediagram", "classdiagram", "statediagram",
+        "erdiagram", "gantt", "pie", "gitgraph", "mindmap", "timeline",
+        "journey", "quadrantchart", "xychart", "sankey", "block",
+        "packet", "architecture", "kanban", "c4context", "c4container",
+        "c4component", "c4dynamic", "c4deployment", "zenuml", "requirementdiagram",
+        "%%", "---", "/*", "//", "#"
+    ]
+
+    static func detect(language: String, source: String) -> FfiDiagramKind? {
+        let lowerLang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lowerLang {
+        case "mermaid", "mmd":
+            return .mermaid
+        case "graphviz", "dot", "gv":
+            return .graphviz
+        case "svg":
+            return .svg
+        default:
+            break
+        }
+        if !lowerLang.isEmpty && nonDiagramLanguages.contains(lowerLang) {
+            return nil
+        }
+
+        let trimmed = source.drop(while: { $0.isWhitespace })
+        guard !trimmed.isEmpty else { return nil }
+        let headLower = String(trimmed.prefix(48)).lowercased()
+        guard candidateLeadingTokens.contains(where: { headLower.hasPrefix($0) }) else {
+            return nil
+        }
+
+        let prefixSample = String(trimmed.prefix(256))
+        let memoKey = "\(lowerLang)::\(source.utf8.count)::\(source.hashValue)::\(prefixSample)" as NSString
+        if let hit = memoCache.object(forKey: memoKey) {
+            return hit.kind
+        }
+        let detected = detectDiagramKind(language: language, source: source)
+        memoCache.setObject(KindBox(detected), forKey: memoKey)
+        return detected
+    }
+}
+
 private struct OrbitDiagramRendererKey: EnvironmentKey {
     static let defaultValue: (@Sendable (FfiDiagramKind, String, Bool) async -> FfiRenderDiagramView?)? = nil
 }

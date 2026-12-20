@@ -64,6 +64,16 @@ public final class OrbitAvatarRasterizer: @unchecked Sendable {
 
     private init() {}
 
+    /// Purges all cached avatar bitmaps, 2.5D layer sprites, and compiled SVG paths.
+    public func purgeCache() {
+        bitmaps.removeAllObjects()
+        spriteCache.removeAllObjects()
+        pathLock.lock()
+        pathsByAssetId.removeAll(keepingCapacity: false)
+        eyesCenterByAssetId.removeAll(keepingCapacity: false)
+        pathLock.unlock()
+    }
+
     public func cachedPaths(for asset: OrbitSubagentAvatarAsset) -> [CGPath] {
         pathLock.lock()
         defer { pathLock.unlock() }
@@ -113,8 +123,8 @@ public final class OrbitAvatarRasterizer: @unchecked Sendable {
         displayScale: CGFloat = 2.0,
         isDark: Bool
     ) -> CGImage? {
-        let safeScale = max(displayScale, 1.0)
-        let pixels = max(1, Int((max(size, 1.0) * safeScale).rounded()))
+        OrbitDesignCacheManager.ensureRegistered()
+        let pixels = OrbitRasterPixelClamp.clampedPixels(size: size, displayScale: displayScale, defaultSize: 24)
         let key = "\(asset.id):\(pixels):\(isDark ? 1 : 0)" as NSString
         if let cached = bitmaps.object(forKey: key) {
             return cached
@@ -167,8 +177,8 @@ public final class OrbitAvatarRasterizer: @unchecked Sendable {
         size: CGFloat,
         displayScale: CGFloat = 2.0
     ) -> OrbitAvatarLayerSprites {
-        let safeScale = max(displayScale, 1.0)
-        let pixels = max(1, Int((max(size, 1.0) * safeScale).rounded()))
+        OrbitDesignCacheManager.ensureRegistered()
+        let pixels = OrbitRasterPixelClamp.clampedPixels(size: size, displayScale: displayScale, defaultSize: 24)
         let key = "\(asset.id):\(pixels)" as NSString
         if let cached = spriteCache.object(forKey: key) {
             return cached.sprites

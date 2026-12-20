@@ -452,7 +452,7 @@ struct CreateWorkspaceSheet: View {
                                 }
                                 .pickerStyle(.segmented)
                                 .disabled(!isGitRepo)
-                                .onChange(of: isolation) { _ in
+                                .onChange(of: isolation) {
                                     OrbitHaptics.trigger(.selection)
                                 }
 
@@ -478,7 +478,7 @@ struct CreateWorkspaceSheet: View {
                                         Text(OrbitL10n.tr("PR")).tag(FfiWorktreeCreateMode.checkoutPr)
                                     }
                                     .pickerStyle(.segmented)
-                                    .onChange(of: worktreeMode) { _ in
+                                    .onChange(of: worktreeMode) {
                                         OrbitHaptics.trigger(.selection)
                                     }
 
@@ -844,7 +844,7 @@ struct WorktreeHandoffSheet: View {
                         }
                         .pickerStyle(.segmented)
                         .disabled(isExecuting)
-                        .onChange(of: direction) { _ in
+                        .onChange(of: direction) {
                             OrbitHaptics.trigger(.selection)
                         }
                         .padding(OrbitSpacing.md)
@@ -863,7 +863,7 @@ struct WorktreeHandoffSheet: View {
                         }
                         .pickerStyle(.segmented)
                         .disabled(isExecuting)
-                        .onChange(of: mode) { _ in
+                        .onChange(of: mode) {
                             OrbitHaptics.trigger(.selection)
                         }
                         .padding(OrbitSpacing.md)
@@ -1004,7 +1004,7 @@ struct WorktreeHandoffSheet: View {
                 executeTask?.cancel()
                 executeTask = nil
             }
-            .onChange(of: store.hostSelectionEpoch) { _ in
+            .onChange(of: store.hostSelectionEpoch) {
                 previewGeneration &+= 1
                 preview = nil
                 errorMessage = nil

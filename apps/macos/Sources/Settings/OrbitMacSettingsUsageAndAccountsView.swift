@@ -70,6 +70,10 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
     }
 
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: resolvedHostId, store: store)
+    }
+
     private var hostDetail: FfiHostDetail? {
         guard let hid = resolvedHostId else { return nil }
         return store.fleet.detail(forHostId: hid)
@@ -609,107 +613,139 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
     // MARK: Async RPCs (Deduplicated — Root Hydrates HostDetail)
 
     private func loadUsageAndSlots(hostId: String) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isLoading = true
         errorMessage = nil
         let days = UInt32(selectedDays)
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isLoading = false
+            }
+        }
 
         await withTaskGroup(of: Void.self) { group in
             group.addTask { @MainActor in
                 do {
                     let insights = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                        try core.getUsageInsights(hostId: hostId, days: days)
+                        try core.getUsageInsights(hostId: capturedHostId, days: days)
                     }
-                    guard self.resolvedHostId == hostId else { return }
+                    guard self.isCurrentHost(capturedHostId) else { return }
                     self.usageInsights = insights
                 } catch {
-                    guard self.resolvedHostId == hostId else { return }
+                    guard self.isCurrentHost(capturedHostId) else { return }
                     self.errorMessage = error.localizedDescription
                 }
             }
             group.addTask { @MainActor in
                 do {
                     let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                        try core.listAccountSlotsJson(hostId: hostId)
+                        try core.listAccountSlotsJson(hostId: capturedHostId)
                     }
-                    guard self.resolvedHostId == hostId, let data = raw.data(using: .utf8) else { return }
+                    guard self.isCurrentHost(capturedHostId), let data = raw.data(using: .utf8) else { return }
                     let decoded = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
                     self.accountsSnapshot = decoded
                 } catch {
-                    guard self.resolvedHostId == hostId else { return }
+                    guard self.isCurrentHost(capturedHostId) else { return }
                     self.errorMessage = error.localizedDescription
                 }
             }
         }
-        isLoading = false
     }
 
     private func refreshQuotasNow(hostId: String) async {
+        let capturedHostId = hostId
         isRefreshingQuotas = true
-        defer { isRefreshingQuotas = false }
-        await store.refreshActiveHostQuotas(hostId: hostId)
-        await loadUsageAndSlots(hostId: hostId)
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isRefreshingQuotas = false
+            }
+        }
+        await store.refreshActiveHostQuotas(hostId: capturedHostId)
+        guard isCurrentHost(capturedHostId) else { return }
+        await loadUsageAndSlots(hostId: capturedHostId)
+        guard isCurrentHost(capturedHostId) else { return }
         store.showToast(OrbitL10n.tr("Quotas refreshed"), style: .success)
     }
 
     private func saveFailoverPolicy(hostId: String, policy: OrbitWireAccountFailoverPolicy) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isMutatingSlots = true
-        defer { isMutatingSlots = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isMutatingSlots = false
+            }
+        }
         do {
             let encoded = try JSONEncoder().encode(policy)
             guard let json = String(data: encoded, encoding: .utf8) else { return }
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.setAccountFailoverPolicyJson(hostId: hostId, policyJson: json)
+                try core.setAccountFailoverPolicyJson(hostId: capturedHostId, policyJson: json)
             }
+            guard isCurrentHost(capturedHostId) else { return }
             if let data = raw.data(using: .utf8) {
                 accountsSnapshot = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
             }
             store.showToast(OrbitL10n.tr("Updated failover policy"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func setDefaultSlot(hostId: String, provider: String, slotId: String, scope: String?) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isMutatingSlots = true
-        defer { isMutatingSlots = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isMutatingSlots = false
+            }
+        }
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 if let scope {
                     return try core.setDefaultAccountSlotWithScopeJson(
-                        hostId: hostId,
+                        hostId: capturedHostId,
                         provider: provider,
                         slotId: slotId,
                         migrationScope: scope
                     )
                 }
-                return try core.setDefaultAccountSlotJson(hostId: hostId, provider: provider, slotId: slotId)
+                return try core.setDefaultAccountSlotJson(hostId: capturedHostId, provider: provider, slotId: slotId)
             }
+            guard isCurrentHost(capturedHostId) else { return }
             if let data = raw.data(using: .utf8) {
                 accountsSnapshot = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
             }
             store.showToast(OrbitL10n.tr("Updated default account"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func renameSlot(hostId: String, slot: OrbitWireProviderAccountSlot, newLabel: String) async throws {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isMutatingSlots = true
-        defer { isMutatingSlots = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isMutatingSlots = false
+            }
+        }
         let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
             try core.renameAccountSlotJson(
-                hostId: hostId,
+                hostId: capturedHostId,
                 provider: slot.provider,
                 slotId: slot.slot_id,
                 label: newLabel
             )
         }
+        guard isCurrentHost(capturedHostId) else { return }
         if let data = raw.data(using: .utf8) {
             accountsSnapshot = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
         }
@@ -717,53 +753,71 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
     }
 
     private func deleteSlot(hostId: String, slot: OrbitWireProviderAccountSlot) async {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isMutatingSlots = true
         defer {
-            isMutatingSlots = false
-            deleteTargetSlot = nil
+            if isCurrentHost(capturedHostId) {
+                isMutatingSlots = false
+                deleteTargetSlot = nil
+            }
         }
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.deleteAccountSlotJson(hostId: hostId, provider: slot.provider, slotId: slot.slot_id)
+                try core.deleteAccountSlotJson(hostId: capturedHostId, provider: slot.provider, slotId: slot.slot_id)
             }
+            guard isCurrentHost(capturedHostId) else { return }
             if let data = raw.data(using: .utf8) {
                 accountsSnapshot = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
             }
             store.showToast(OrbitL10n.tr("Deleted account slot"), style: .info)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func createManualSlot(hostId: String, provider: String, label: String, isolationKind: String) async throws {
+        let capturedHostId = hostId
         guard let core = store.session?.core else { return }
         isMutatingSlots = true
-        defer { isMutatingSlots = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isMutatingSlots = false
+            }
+        }
         _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
             try core.createAccountSlotJson(
-                hostId: hostId,
+                hostId: capturedHostId,
                 provider: provider,
                 label: label,
                 isolationKind: isolationKind
             )
         }
-        await loadUsageAndSlots(hostId: hostId)
+        guard isCurrentHost(capturedHostId) else { return }
+        await loadUsageAndSlots(hostId: capturedHostId)
+        guard isCurrentHost(capturedHostId) else { return }
         store.showToast(OrbitL10n.tr("Created account slot"), style: .success)
     }
 
     private func exportHermesBridge(hostId: String) async {
+        let capturedHostId = hostId
         guard let desktop = store.session?.desktop else { return }
         isExportingBridge = true
-        defer { isExportingBridge = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isExportingBridge = false
+            }
+        }
         do {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.exportHermesBridgeConfigJson(hostId: hostId)
+                try desktop.exportHermesBridgeConfigJson(hostId: capturedHostId)
             }
-            guard let data = raw.data(using: .utf8) else { return }
+            guard isCurrentHost(capturedHostId), let data = raw.data(using: .utf8) else { return }
             hermesBridgeBundle = try JSONDecoder().decode(OrbitWireHermesBridgeBundle.self, from: data)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

@@ -153,7 +153,7 @@ struct PersonalAgentSetupCardView: View {
                 store.openPersonalAgent(hostId: existing.hostId, agentId: existing.agentId)
             }
         }
-        .onChange(of: store.resolvedPersonalAgentRef) { nextRef in
+        .onChange(of: store.resolvedPersonalAgentRef) { _, nextRef in
             if let nextRef {
                 store.openPersonalAgent(hostId: nextRef.hostId, agentId: nextRef.agentId)
             }

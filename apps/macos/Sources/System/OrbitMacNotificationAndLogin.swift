@@ -31,6 +31,12 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
     private var deliveredApprovalIdentifiersByRequestId: [String: Set<String>] = [:]
     private var deliveredApprovalRequestIdsByScope: [String: Set<String>] = [:]
 
+    /// True whenever Notification Center currently holds one or more tracked approval banners.
+    /// Allows `OrbitMacAppDelegate.observeApprovalsAndDockBadge()` to short-circuit in O(1) when idle.
+    public var hasDeliveredApprovals: Bool {
+        !deliveredApprovalIdentifiersByRequestId.isEmpty || !deliveredApprovalRequestIdsByScope.isEmpty
+    }
+
     private static var isRunningUnderXCTest: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
@@ -102,20 +108,56 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
         }
     }
 
-    private func isTargetSessionCurrentlyFocused(hostId: String, agentId: String?) -> Bool {
-        let isAppVisibleAndFocused = (NSApp?.isActive == true) && (NSApp?.keyWindow?.isVisible == true)
-        guard isAppVisibleAndFocused else {
+    /// Pure foreground suppression decision: NEVER defaults to `true` (focused) when no
+    /// unobstructed workspace window is visible or when `activeVisibleSession` is `nil`.
+    public static func shouldSuppressForegroundNotification(
+        isAppActive: Bool,
+        hasUnobstructedWorkspaceWindow: Bool,
+        activeVisibleSession: (hostId: String, agentId: String)?,
+        targetHostId: String,
+        targetAgentId: String?
+    ) -> Bool {
+        guard isAppActive, hasUnobstructedWorkspaceWindow, let active = activeVisibleSession else {
             return false
         }
-        let targetHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let targetAgent = agentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !targetHost.isEmpty, !targetAgent.isEmpty, let provider = activeVisibleSessionProvider {
-            guard let active = provider() else {
-                return false
-            }
+        let targetHost = targetHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetAgent = targetAgentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !targetHost.isEmpty && !targetAgent.isEmpty {
             return active.hostId == targetHost && active.agentId == targetAgent
         }
+        if !targetHost.isEmpty {
+            return active.hostId == targetHost
+        }
         return true
+    }
+
+    private static func hasUnobstructedVisibleWorkspaceWindow() -> Bool {
+        guard NSApp?.isActive == true,
+              let keyWin = NSApp?.keyWindow,
+              !(keyWin is NSPanel),
+              keyWin.isVisible,
+              !keyWin.isMiniaturized,
+              keyWin.occlusionState.contains(.visible),
+              keyWin.attachedSheet == nil,
+              keyWin.sheetParent == nil,
+              let controller = keyWin.windowController as? MainWorkspaceWindowController,
+              !controller.isMediaLightboxPresented else {
+            return false
+        }
+        return true
+    }
+
+    private func isTargetSessionCurrentlyFocused(hostId: String, agentId: String?) -> Bool {
+        let isAppActive = NSApp?.isActive == true
+        let hasWorkspace = Self.hasUnobstructedVisibleWorkspaceWindow()
+        let activeSession = activeVisibleSessionProvider?()
+        return Self.shouldSuppressForegroundNotification(
+            isAppActive: isAppActive,
+            hasUnobstructedWorkspaceWindow: hasWorkspace,
+            activeVisibleSession: activeSession,
+            targetHostId: hostId,
+            targetAgentId: agentId
+        )
     }
 
     private static func riskRank(_ level: OrbitPermissionRiskLevel) -> Int {
@@ -463,8 +505,7 @@ public final class OrbitMacNotificationController: NSObject, UNUserNotificationC
                 return visibleOptions
             }
             guard let self else {
-                let isAppVisibleAndFocused = (NSApp?.isActive == true) && (NSApp?.keyWindow?.isVisible == true)
-                return isAppVisibleAndFocused ? [] : visibleOptions
+                return visibleOptions
             }
             if self.isTargetSessionCurrentlyFocused(hostId: hostId, agentId: agentId) {
                 return []

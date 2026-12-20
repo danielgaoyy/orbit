@@ -156,10 +156,12 @@ public struct OrbitMacComposerPlanShelfView: View {
 
     private struct PlanDerivationKey: Equatable {
         let scope: String
+        let stageMetadataVersion: UInt64
         let auxRevision: UInt64
-        let fallbackTurnRevision: UInt64
         let outlineVersion: UInt64
         let totalTurnCount: UInt32
+        let loadedTurnCount: Int
+        let prependCommitVersion: UInt64
         let insightsPlanSteps: [SessionPlanStepView]
         let activityMode: OrbitPlanActivityMode
     }
@@ -201,16 +203,19 @@ public struct OrbitMacComposerPlanShelfView: View {
                 hasActiveGoal: activeGoal != nil
             )
         )
-        // Observe `stageStore.revision` strictly when `insightsPlanSteps` is empty so mid-turn
-        // fallback `TodoWrite` / `update_plan` tool calls update live while avoiding 30Hz text-delta
-        // invalidations when authoritative `insights.planSteps` is populated.
-        let fallbackTurnRevision: UInt64 = insightsPlanSteps.isEmpty ? stageStore.revision : 0
+        // NEVER read `stageStore.revision` or `stageStore.turns` inside `body`: in normal plan-less
+        // conversations (`insightsPlanSteps.isEmpty == true`), observing `revision` or `turns` would
+        // invalidate this view 30×/sec on every streamed prose token. `orbit-client-core` increments
+        // `auxRevision` whenever tool calls or `insights.planSteps` mutate, and `cachedOrderedTurnKeys`
+        // mirrors `turns.count` under `@ObservationIgnored`.
         let derivationKey = PlanDerivationKey(
             scope: scope,
+            stageMetadataVersion: stageStore.stageMetadataVersion,
             auxRevision: stageStore.auxRevision,
-            fallbackTurnRevision: fallbackTurnRevision,
             outlineVersion: stageStore.outlineVersion,
             totalTurnCount: stageStore.totalTurnCount,
+            loadedTurnCount: stageStore.cachedOrderedTurnKeys.count,
+            prependCommitVersion: stageStore.prependCommitVersion,
             insightsPlanSteps: insightsPlanSteps,
             activityMode: activityMode
         )
@@ -239,7 +244,9 @@ public struct OrbitMacComposerPlanShelfView: View {
                             guard !hasPendingDecisions else { return }
                             let next = OrbitPlanShelfModel.toggledOpen(preference: pref, plan: plan)
                             storedPreference = next
-                            store.composerParity.planShelfCache.save(scope: scope, preference: next)
+                            if store.composerParity.planShelfCache.get(scope: scope) != next {
+                                store.composerParity.planShelfCache.save(scope: scope, preference: next)
+                            }
                         } label: {
                             HStack(spacing: 8) {
                                 OrbitMacPlanProgressRing(
@@ -252,7 +259,7 @@ public struct OrbitMacComposerPlanShelfView: View {
                                 )
 
                                 Text(OrbitL10n.tr("Plan"))
-                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(palette.fgPrimary)
 
                                 if !isOpen {
@@ -261,7 +268,7 @@ public struct OrbitMacComposerPlanShelfView: View {
                                         .foregroundStyle(palette.fgFaint)
 
                                     Text(summaryText)
-                                        .font(.system(size: 12.5))
+                                        .font(.system(size: 13))
                                         .foregroundStyle(
                                             plan.hasFailure
                                                 ? palette.danger
@@ -297,6 +304,7 @@ public struct OrbitMacComposerPlanShelfView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(hasPendingDecisions)
+                        .orbitPointingHandCursor(!hasPendingDecisions)
 
                         if plan.canDismiss {
                             Button {
@@ -305,16 +313,19 @@ public struct OrbitMacComposerPlanShelfView: View {
                                 next.open = false
                                 OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                                     storedPreference = next
-                                    store.composerParity.planShelfCache.save(scope: scope, preference: next)
+                                    if store.composerParity.planShelfCache.get(scope: scope) != next {
+                                        store.composerParity.planShelfCache.save(scope: scope, preference: next)
+                                    }
                                 }
                             } label: {
                                 Image(systemName: "xmark")
-                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(palette.fgMuted)
                                     .frame(width: 22, height: 22)
                                     .background(palette.subtleFill.opacity(isHeaderHovered ? 1 : 0.6), in: Circle())
                             }
                             .buttonStyle(.plain)
+                            .orbitPointingHandCursor()
                             .padding(.trailing, 8)
                             .help(OrbitL10n.tr("Dismiss Plan Checklist"))
                         }
@@ -413,7 +424,9 @@ public struct OrbitMacComposerPlanShelfView: View {
         if storedPreference != reconciled {
             storedPreference = reconciled
         }
-        store.composerParity.planShelfCache.save(scope: key.scope, preference: reconciled)
+        if store.composerParity.planShelfCache.get(scope: key.scope) != reconciled {
+            store.composerParity.planShelfCache.save(scope: key.scope, preference: reconciled)
+        }
     }
 }
 
@@ -441,11 +454,13 @@ private struct OrbitMacPlanProgressRing: View, Equatable {
 
             if allSettled {
                 Image(systemName: "checkmark")
-                    .font(.system(size: 7.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
+                    .scaleEffect(0.75)
                     .foregroundStyle(palette.direct)
             } else if hasFailure {
                 Image(systemName: "exclamationmark")
-                    .font(.system(size: 7.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
+                    .scaleEffect(0.75)
                     .foregroundStyle(palette.danger)
             } else if isRunning {
                 Circle()
@@ -469,14 +484,14 @@ private struct OrbitMacPlanStepRowView: View, Equatable {
 
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text(row.title)
-                    .font(.system(size: 12.5, weight: row.state == .running ? .medium : .regular))
+                    .font(.system(size: 13, weight: row.state == .running ? .medium : .regular))
                     .foregroundStyle(titleColor)
                     .strikethrough(row.state == .completed || row.state == .skipped, color: palette.fgFaint)
                     .fixedSize(horizontal: false, vertical: true)
 
                 if let suffix = inlineStateLabel {
                     Text("(\(suffix))")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(row.state == .failed ? palette.danger : palette.fgMuted)
                 }
             }
@@ -507,7 +522,7 @@ private struct OrbitMacPlanStepRowView: View, Equatable {
                 .foregroundStyle(palette.direct)
         case .skipped:
             Image(systemName: "minus.circle")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(palette.fgFaint)
         case .failed:
             Image(systemName: "exclamationmark.circle.fill")
@@ -550,10 +565,19 @@ public struct OrbitMacComposerGoalShelfView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var cachedScopeKey: String = ""
+    @State private var cachedLatestAnchorSeq: Int64? = nil
     @State private var storedPreference: OrbitGoalShelfPreference?
     @State private var isHovered: Bool = false
     @State private var isActionBusy: Bool = false
     @State private var autoDismissTask: Task<Void, Never>?
+
+    private struct GoalAnchorKey: Equatable {
+        let scope: String
+        let stageMetadataVersion: UInt64
+        let outlineVersion: UInt64
+        let totalTurnCount: UInt32
+        let lastTurnKey: String?
+    }
 
     public init(
         store: OrbitMacAppStore,
@@ -575,7 +599,14 @@ public struct OrbitMacComposerGoalShelfView: View {
         let hasPendingDecisions = (stageStore?.pendingPermissions.isEmpty == false)
             || (stageStore?.pendingQuestions.isEmpty == false)
             || (stageStore?.pendingPlanApproval != nil)
-        let latestAnchorSeq: Int64? = stageStore?.turns.last.map { Int64(min($0.anchorSeq, UInt64(Int64.max))) }
+        let anchorKey = GoalAnchorKey(
+            scope: scope,
+            stageMetadataVersion: stageStore?.stageMetadataVersion ?? 0,
+            outlineVersion: stageStore?.outlineVersion ?? 0,
+            totalTurnCount: stageStore?.totalTurnCount ?? 0,
+            lastTurnKey: stageStore?.cachedOrderedTurnKeys.last
+        )
+        let latestAnchorSeq: Int64? = (cachedScopeKey == scope) ? cachedLatestAnchorSeq : nil
         let shelfRecord = goal.map(Self.toShelfRecord)
         let baselinePref = (cachedScopeKey == scope ? storedPreference : nil)
             ?? store.composerParity.goalShelfCache.get(scope: scope)
@@ -618,14 +649,16 @@ public struct OrbitMacComposerGoalShelfView: View {
                             }
                             cachedScopeKey = scope
                             storedPreference = next
-                            store.composerParity.goalShelfCache.save(scope: scope, preference: next)
+                            if store.composerParity.goalShelfCache.get(scope: scope) != next {
+                                store.composerParity.goalShelfCache.save(scope: scope, preference: next)
+                            }
                         } label: {
                             HStack(spacing: 7) {
                                 goalStatusIcon(for: goal.status, palette: palette)
                                     .frame(width: 15, height: 15)
 
                                 Text(goalStatusLabel(for: goal.status))
-                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(goalStatusColor(for: goal.status, palette: palette))
 
                                 if !isOpen {
@@ -634,7 +667,7 @@ public struct OrbitMacComposerGoalShelfView: View {
                                         .foregroundStyle(palette.fgFaint)
 
                                     Text(collapsedSummary)
-                                        .font(.system(size: 12.5))
+                                        .font(.system(size: 13))
                                         .foregroundStyle(
                                             isFailed ? palette.danger.opacity(0.92) : (isCanceled ? palette.fgMuted : palette.fgSecondary)
                                         )
@@ -646,7 +679,7 @@ public struct OrbitMacComposerGoalShelfView: View {
 
                                 if totalCount > 0 {
                                     Text("\(passedCount)/\(totalCount)")
-                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
                                         .monospacedDigit()
                                         .foregroundStyle(
                                             isFailed ? palette.danger : (passedCount == totalCount ? palette.direct : palette.fgMuted)
@@ -658,7 +691,7 @@ public struct OrbitMacComposerGoalShelfView: View {
 
                                 if goal.maxIterations > 0 {
                                     Text("\(goal.currentIteration)/\(goal.maxIterations)")
-                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .font(.system(size: 11, design: .monospaced))
                                         .monospacedDigit()
                                         .foregroundStyle(palette.fgFaint)
                                 }
@@ -678,6 +711,7 @@ public struct OrbitMacComposerGoalShelfView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(hasPendingDecisions)
+                        .orbitPointingHandCursor(!hasPendingDecisions)
 
                         // Inline Control Buttons
                         HStack(spacing: 2) {
@@ -750,7 +784,7 @@ public struct OrbitMacComposerGoalShelfView: View {
                         ScrollView(.vertical, showsIndicators: true) {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text(goal.objective)
-                                    .font(.system(size: 12.5))
+                                    .font(.system(size: 13))
                                     .foregroundStyle(palette.fgPrimary)
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -764,7 +798,7 @@ public struct OrbitMacComposerGoalShelfView: View {
                                         VStack(alignment: .leading, spacing: 2) {
                                             if let reason = goal.pauseReason, !reason.isEmpty {
                                                 Text(reason)
-                                                    .font(.system(size: 11.5, weight: .medium))
+                                                    .font(.system(size: 12, weight: .medium))
                                                     .foregroundStyle(palette.fgPrimary)
                                             }
                                             if !goal.pausedByUser {
@@ -821,10 +855,10 @@ public struct OrbitMacComposerGoalShelfView: View {
                                         if let cmd = goal.verifyCommand, !cmd.isEmpty {
                                             HStack(spacing: 6) {
                                                 Image(systemName: "terminal")
-                                                    .font(.system(size: 10.5, weight: .medium))
+                                                    .font(.system(size: 11, weight: .medium))
                                                     .foregroundStyle(palette.fgMuted)
                                                 Text("$ \(cmd)")
-                                                    .font(.system(size: 11.5, design: .monospaced))
+                                                    .font(.system(size: 12, design: .monospaced))
                                                     .foregroundStyle(palette.fgSecondary)
                                                     .lineLimit(1)
                                                     .truncationMode(.middle)
@@ -832,7 +866,7 @@ public struct OrbitMacComposerGoalShelfView: View {
                                                 if let exitCode = goal.lastVerifyExitCode {
                                                     let ok = exitCode == 0
                                                     Text("exit \(exitCode)")
-                                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
                                                         .foregroundStyle(ok ? palette.direct : palette.danger)
                                                         .padding(.horizontal, 6)
                                                         .padding(.vertical, 2)
@@ -894,7 +928,14 @@ public struct OrbitMacComposerGoalShelfView: View {
                 isHovered = false
                 isActionBusy = false
                 cachedScopeKey = nextScope
+                cachedLatestAnchorSeq = stageStore?.turns.last.map { Int64(min($0.anchorSeq, UInt64(Int64.max))) }
                 storedPreference = store.composerParity.goalShelfCache.get(scope: nextScope)
+            }
+        }
+        .onChange(of: anchorKey, initial: true) { _, _ in
+            let nextAnchor = stageStore?.turns.last.map { Int64(min($0.anchorSeq, UInt64(Int64.max))) }
+            if cachedLatestAnchorSeq != nextAnchor {
+                cachedLatestAnchorSeq = nextAnchor
             }
         }
         .task(id: syncId) {
@@ -902,7 +943,9 @@ public struct OrbitMacComposerGoalShelfView: View {
             if storedPreference != effectivePref {
                 storedPreference = effectivePref
             }
-            store.composerParity.goalShelfCache.save(scope: scope, preference: effectivePref)
+            if store.composerParity.goalShelfCache.get(scope: scope) != effectivePref {
+                store.composerParity.goalShelfCache.save(scope: scope, preference: effectivePref)
+            }
         }
         .onChange(of: shouldAutoDismiss, initial: true) { _, eligible in
             autoDismissTask?.cancel()
@@ -981,7 +1024,7 @@ public struct OrbitMacComposerGoalShelfView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(primaryText)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(isFailed ? palette.fgPrimary : palette.fgSecondary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1030,7 +1073,9 @@ public struct OrbitMacComposerGoalShelfView: View {
             if cachedScopeKey == scope {
                 storedPreference = next
             }
-            store.composerParity.goalShelfCache.save(scope: scope, preference: next)
+            if store.composerParity.goalShelfCache.get(scope: scope) != next {
+                store.composerParity.goalShelfCache.save(scope: scope, preference: next)
+            }
         }
         store.persistDismissedGoalId(goalId)
     }
@@ -1052,11 +1097,11 @@ public struct OrbitMacComposerGoalShelfView: View {
             }
         case .paused:
             Image(systemName: "pause.circle.fill")
-                .font(.system(size: 12.5))
+                .font(.system(size: 13))
                 .foregroundStyle(palette.warning)
         case .succeeded:
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 12.5))
+                .font(.system(size: 13))
                 .foregroundStyle(palette.direct)
         case .failed:
             Image(systemName: "exclamationmark.triangle.fill")
@@ -1145,7 +1190,7 @@ private struct OrbitMacGoalCriterionRow: View, Equatable {
     var body: some View {
         HStack(alignment: .top, spacing: 7) {
             Image(systemName: criterion.passed ? "checkmark.circle.fill" : "circle")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(criterion.passed ? palette.direct : palette.fgFaint)
                 .padding(.top, 1.5)
             Text(criterion.label)
@@ -1171,7 +1216,7 @@ struct OrbitShelfIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(tint ?? (isHovered ? palette.fgPrimary : palette.fgMuted))
                 .frame(width: 22, height: 22)
                 .background(
@@ -1181,6 +1226,7 @@ struct OrbitShelfIconButton: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+        .orbitPointingHandCursor(!disabled)
         .help(tooltip)
         .onHover { isHovered = $0 }
     }
@@ -1244,10 +1290,10 @@ public struct OrbitMacEditGoalSheet: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(OrbitL10n.tr("Edit Autonomous Goal"))
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(pal.fgPrimary)
                     Text(OrbitL10n.tr("Adjust objective, criteria, verification command, or run budget."))
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(pal.fgMuted)
                 }
 
@@ -1261,6 +1307,7 @@ public struct OrbitMacEditGoalSheet: View {
                         .background(pal.subtleFill, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .orbitPointingHandCursor(!isSaving)
                 .keyboardShortcut(.cancelAction)
                 .disabled(isSaving)
             }
@@ -1306,7 +1353,7 @@ public struct OrbitMacEditGoalSheet: View {
                         }
 
                         TextEditor(text: $criteriaText)
-                            .font(.system(size: 12.5))
+                            .font(.system(size: 13))
                             .foregroundStyle(pal.fgPrimary)
                             .scrollContentBackground(.hidden)
                             .padding(8)
@@ -1354,7 +1401,7 @@ public struct OrbitMacEditGoalSheet: View {
                                 Spacer()
                                 Stepper(value: $maxIterations, in: 1...200) {
                                     Text("\(maxIterations)")
-                                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                         .monospacedDigit()
                                         .foregroundStyle(pal.fgPrimary)
                                         .frame(minWidth: 34, alignment: .trailing)
@@ -1376,7 +1423,7 @@ public struct OrbitMacEditGoalSheet: View {
                                 Spacer()
                                 Stepper(value: $maxDurationMinutes, in: 5...1_440, step: 5) {
                                     Text(OrbitGoalShelfModel.formatGoalDuration(totalSeconds: Int64(maxDurationMinutes) * 60))
-                                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                         .monospacedDigit()
                                         .foregroundStyle(pal.fgPrimary)
                                         .frame(minWidth: 52, alignment: .trailing)
@@ -1501,10 +1548,10 @@ public struct OrbitMacReplaceGoalConfirmSheet: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(OrbitL10n.tr("Replace Active Goal?"))
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(pal.fgPrimary)
                     Text(OrbitL10n.tr("Starting a new goal will cancel the current autonomous loop."))
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(pal.fgMuted)
                 }
 
@@ -1519,10 +1566,10 @@ public struct OrbitMacReplaceGoalConfirmSheet: View {
                 OrbitMacSurfaceCard(cornerRadius: 9, fill: pal.recessed) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(OrbitL10n.tr("Current Goal"))
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(pal.fgMuted)
                         Text(request.currentGoal.objective)
-                            .font(.system(size: 12.5))
+                            .font(.system(size: 13))
                             .foregroundStyle(pal.fgSecondary)
                             .lineLimit(3)
                     }
@@ -1533,10 +1580,10 @@ public struct OrbitMacReplaceGoalConfirmSheet: View {
                 OrbitMacSurfaceCard(cornerRadius: 9, fill: pal.elevated) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(OrbitL10n.tr("New Goal"))
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(pal.accentSky)
                         Text(request.newObjective)
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(pal.fgPrimary)
                             .lineLimit(4)
                     }

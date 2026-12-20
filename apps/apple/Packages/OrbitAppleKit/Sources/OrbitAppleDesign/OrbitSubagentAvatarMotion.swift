@@ -309,9 +309,9 @@ final class OrbitAvatarRigLayerController {
         displayScale: CGFloat,
         isDark: Bool
     ) {
-        let safeScale = max(displayScale, 1.0)
-        let safeSize = max(size, 1.0)
-        let pixels = max(1, Int((safeSize * safeScale).rounded()))
+        let safeScale = OrbitRasterPixelClamp.clampedDisplayScale(displayScale, defaultScale: 2.0)
+        let safeSize = OrbitRasterPixelClamp.clampedPointSize(size, defaultSize: 24)
+        let pixels = OrbitRasterPixelClamp.clampedPixels(size: safeSize, displayScale: safeScale, defaultSize: 24)
         let signature = SpriteSignature(assetId: asset.id, pixelSize: pixels, isDark: isDark)
 
         let needsSprites = renderedSignature != signature
@@ -604,6 +604,9 @@ public final class OrbitAnimatedAvatarNSView: NSView {
         )
 
         if let clipView = enclosingScrollView?.contentView {
+            if !clipView.postsBoundsChangedNotifications {
+                clipView.postsBoundsChangedNotifications = true
+            }
             observerTokens.append(
                 center.addObserver(forName: NSView.boundsDidChangeNotification, object: clipView, queue: .main, using: syncBlock)
             )
@@ -722,7 +725,12 @@ private final class OrbitAnimatedAvatarUIView: UIView {
 
     private func syncAnimationVisibility() {
         let appActive = UIApplication.shared.applicationState != .background
-        let visible = desiredMotionMode != nil && window != nil && !isHidden && alpha > 0 && appActive
+        let inViewport: Bool = {
+            guard let window, bounds.width > 0, bounds.height > 0 else { return false }
+            let rectInWindow = convert(bounds, to: window)
+            return !rectInWindow.isNull && !rectInWindow.isEmpty && window.bounds.intersects(rectInWindow)
+        }()
+        let visible = desiredMotionMode != nil && !isHidden && alpha > 0 && appActive && inViewport
         rig.syncAnimations(mode: desiredMotionMode, size: configuredSize, isVisible: visible)
     }
 

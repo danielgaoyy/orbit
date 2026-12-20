@@ -119,6 +119,14 @@ public final class OrbitLucideIconRenderer: @unchecked Sendable {
 
     private init() {}
 
+    /// Purges all cached Lucide template bitmaps and compiled SVG paths.
+    public func purgeCache() {
+        imageCache.removeAllObjects()
+        pathLock.lock()
+        compiledPaths.removeAll(keepingCapacity: false)
+        pathLock.unlock()
+    }
+
     public func cgPath(for glyph: OrbitLucideGlyph) -> CGPath {
         pathLock.lock()
         defer { pathLock.unlock() }
@@ -136,10 +144,9 @@ public final class OrbitLucideIconRenderer: @unchecked Sendable {
         displayScale: CGFloat = 2.0,
         strokeWidth: CGFloat = 1.75
     ) -> CGImage? {
-        let safeSize = max(size, 1.0)
-        let safeScale = max(displayScale, 1.0)
-        let safeStroke = max(strokeWidth, 0.5)
-        let pixelSize = max(1, Int((safeSize * safeScale).rounded()))
+        OrbitDesignCacheManager.ensureRegistered()
+        let safeStroke = OrbitRasterPixelClamp.clampedStrokeWidth(strokeWidth, defaultWidth: 1.75)
+        let pixelSize = OrbitRasterPixelClamp.clampedPixels(size: size, displayScale: displayScale, defaultSize: 13)
         let strokeBucket = Int((safeStroke * 100.0).rounded())
         let key = "\(glyph.rawValue):\(pixelSize):\(strokeBucket)" as NSString
 

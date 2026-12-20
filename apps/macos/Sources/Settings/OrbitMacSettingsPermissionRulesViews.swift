@@ -151,8 +151,10 @@ struct OrbitPermissionRulesSections: View {
                                         text: rule.source == .alwaysAllowGrant ? OrbitL10n.tr("Always Allow") : OrbitL10n.tr("Manual"),
                                         tone: rule.source == .alwaysAllowGrant ? .info : .neutral
                                     )
-                                    OrbitSettingsStatusBadge(text: rule.toolKind.rawValue)
-                                    OrbitSettingsStatusBadge(text: rule.patternKind.rawValue)
+                                    OrbitSettingsStatusBadge(text: Self.toolBadgeLabel(rule.toolKind))
+                                    OrbitSettingsStatusBadge(
+                                        text: Self.patternBadgeLabel(rawKind: raw?.patternKind, fallback: rule.patternKind)
+                                    )
                                     if let prov = rule.provider, !prov.isEmpty {
                                         OrbitSettingsStatusBadge(text: OrbitSettingsProviderCatalog.providerLabel(prov))
                                     }
@@ -208,6 +210,36 @@ struct OrbitPermissionRulesSections: View {
         case .commandPrefix, .exactCommand: return .commandPrefix
         case .pathGlob: return .pathGlob
         case .toolName: return .toolName
+        }
+    }
+
+    private static func toolBadgeLabel(_ kind: OrbitPermissionRuleToolKind) -> String {
+        switch kind {
+        case .shell: return OrbitL10n.tr("Shell")
+        case .fileWrite: return OrbitL10n.tr("File Write")
+        case .fileRead: return OrbitL10n.tr("File Read")
+        case .mcpTool: return OrbitL10n.tr("MCP Tool")
+        case .network: return OrbitL10n.tr("Network")
+        case .any: return OrbitL10n.tr("Any Tool")
+        }
+    }
+
+    private static func patternBadgeLabel(
+        rawKind: PermissionRulePatternKind?,
+        fallback: OrbitPermissionRulePatternKind
+    ) -> String {
+        if let rawKind {
+            switch rawKind {
+            case .exactCommand: return OrbitL10n.tr("Exact")
+            case .commandPrefix: return OrbitL10n.tr("Command Prefix")
+            case .pathGlob: return OrbitL10n.tr("Path Glob")
+            case .toolName: return OrbitL10n.tr("Tool Name")
+            }
+        }
+        switch fallback {
+        case .commandPrefix: return OrbitL10n.tr("Command Prefix")
+        case .pathGlob: return OrbitL10n.tr("Path Glob")
+        case .toolName: return OrbitL10n.tr("Tool Name")
         }
     }
 }

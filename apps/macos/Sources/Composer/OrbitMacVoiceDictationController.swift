@@ -1239,7 +1239,8 @@ public final class OrbitMacVoiceDictationController {
         let effectiveVoiceId = voiceId ?? preferredVoiceId
         let boundedText = String(trimmed.prefix(2_500))
 
-        if let desktop = store.session?.desktop,
+        if isVoiceEnabledForHost,
+           let desktop = store.session?.desktop,
            let hostId = store.activeScope?.hostId
                ?? store.activeComposerHostId
                ?? store.fleet.selectedHostId
@@ -1252,8 +1253,18 @@ public final class OrbitMacVoiceDictationController {
                         language: effectiveLanguage,
                         voiceId: effectiveVoiceId
                     )
+                    let loweredRaw = rawJson.lowercased()
+                    if loweredRaw.contains("voice_tts_disabled")
+                        || loweredRaw.contains("voice_client_tts_required") {
+                        return nil
+                    }
                     guard let data = rawJson.data(using: .utf8) else { return nil }
                     let speech = try JSONDecoder().decode(OrbitMacVoiceSpeechResult.self, from: data)
+                    if let backend = speech.backendUsed?.lowercased(),
+                       (backend.contains("voice_tts_disabled") || backend.contains("voice_client_tts_required")) {
+                        return nil
+                    }
+                    guard !speech.audioWavBase64.isEmpty else { return nil }
                     return Data(base64Encoded: speech.audioWavBase64)
                 }
                 guard self.playbackGeneration == gen, !Task.isCancelled else { return }
@@ -1269,17 +1280,13 @@ public final class OrbitMacVoiceDictationController {
                 }
             } catch {
                 guard self.playbackGeneration == gen, !Task.isCancelled else { return }
-                let desc = error.localizedDescription.lowercased()
-                if desc.contains("voice_tts_disabled") {
-                    store.showToast(OrbitL10n.tr("Voice TTS is disabled on this host"), style: .info)
-                    return
-                }
-                // Fall back to native macOS AVSpeechSynthesizer cleanly within the same generation.
+                // Including `voice_tts_disabled` and `voice_client_tts_required`: fall through directly
+                // to native macOS `AVSpeechSynthesizer` within the same playback generation.
             }
         }
 
         guard self.playbackGeneration == gen, !Task.isCancelled else { return }
-        startNativeSpeech(trimmed, language: language, generation: gen)
+        startNativeSpeech(trimmed, language: effectiveLanguage, generation: gen)
     }
 
     public func stopSpeaking() {

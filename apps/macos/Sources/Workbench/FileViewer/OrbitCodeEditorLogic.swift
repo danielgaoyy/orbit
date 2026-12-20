@@ -596,7 +596,7 @@ public enum OrbitCodeEditorEditingLogic {
 // MARK: - Pure Code Editor Logic (O(log N) UTF-16 Math, Incremental Offsets, Viewport Windowing, Lazy 250-Line Chunks)
 
 public enum OrbitCodeEditorLogic {
-    public static let largeFileLineThreshold = 600
+    public static let largeFileLineThreshold = 250
     public static let highlightViewportOverscanLines = 120
     public static let syntaxHighlightChunkSize = 250
 

@@ -383,13 +383,31 @@ struct McpServerEditorSheet: View {
             }
 
             Form {
-                TextField(OrbitL10n.tr("Server Name"), text: $name)
-                Picker(OrbitL10n.tr("Scope"), selection: $scope) {
-                    Text(OrbitL10n.tr("Global (Orbit User)")).tag("user")
-                    Text(OrbitL10n.tr("Project (.mcp.json)")).tag("project")
+                if existing != nil {
+                    LabeledContent(OrbitL10n.tr("Server Name")) {
+                        Text(name)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent(OrbitL10n.tr("Scope")) {
+                        OrbitSettingsStatusBadge(
+                            text: scope == "project"
+                                ? OrbitL10n.tr("Project (.mcp.json)")
+                                : OrbitL10n.tr("Global (Orbit User)")
+                        )
+                    }
+                } else {
+                    TextField(OrbitL10n.tr("Server Name"), text: $name)
+                        .disabled(existing != nil)
+                    Picker(OrbitL10n.tr("Scope"), selection: $scope) {
+                        Text(OrbitL10n.tr("Global (Orbit User)")).tag("user")
+                        Text(OrbitL10n.tr("Project (.mcp.json)")).tag("project")
+                    }
+                    .disabled(existing != nil)
                 }
                 if scope == "project" {
                     TextField(OrbitL10n.tr("Project Directory"), text: $projectCwd)
+                        .disabled(existing != nil)
                 }
                 Toggle(OrbitL10n.tr("Enabled"), isOn: $enabled)
 

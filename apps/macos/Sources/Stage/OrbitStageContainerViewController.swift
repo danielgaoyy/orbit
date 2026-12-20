@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import os
 import SwiftUI
 
 // MARK: - AppKit Stage Container (Native macOS Conversation Stream + Floating Composer + Pending Decisions)
@@ -15,6 +16,7 @@ final class OrbitStageContainerViewController: NSViewController {
     private let overviewHostState = OrbitStageOverviewHostState()
     private let bottomDockHostState = OrbitStageBottomDockHostState()
     private let emptyStateHostState = OrbitStageEmptyStateHostState()
+    private let overviewPopoverMonitor = OrbitOverviewPopoverDismissMonitorBox()
 
     private var conversationHostingView: NSHostingView<OrbitMacStageConversationView>?
     private var workspacePanelHostingView: NSHostingView<OrbitMacWorkspacePanelsView>?
@@ -50,6 +52,10 @@ final class OrbitStageContainerViewController: NSViewController {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        overviewPopoverMonitor.stop()
     }
 
     override func loadView() {
@@ -210,6 +216,7 @@ final class OrbitStageContainerViewController: NSViewController {
         super.viewDidDisappear()
         isObserving = false
         observationGeneration &+= 1
+        overviewPopoverMonitor.stop()
         outlineRailModel.resetTransientState()
         outlineRailHostingView?.teardownEventMonitor()
     }
@@ -339,6 +346,7 @@ final class OrbitStageContainerViewController: NSViewController {
         if abs(overviewHostState.maxHeight - layout.maxHeight) > 1.0 {
             overviewHostState.maxHeight = layout.maxHeight
         }
+        syncOverviewPopoverDismissMonitor(layout: layout)
 
         let targetEmptyX = -layout.reserveWidth * 0.5
         if emptyStateCenterXConstraint?.constant != targetEmptyX {
@@ -485,6 +493,70 @@ final class OrbitStageContainerViewController: NSViewController {
         }
     }
 
+    private func syncOverviewPopoverDismissMonitor(layout: OrbitOverviewDockLayout) {
+        let shouldMonitor = isObserving
+            && !layout.canDock
+            && layout.isVisible
+            && store.isOverviewPopoverOpen
+            && store.workspacePanel == .conversation
+        if shouldMonitor {
+            overviewPopoverMonitor.start { [weak self] event in
+                self?.handleOverviewPopoverEvent(event) ?? event
+            }
+        } else {
+            overviewPopoverMonitor.stop()
+        }
+    }
+
+    private func handleOverviewPopoverEvent(_ event: NSEvent) -> NSEvent? {
+        guard let win = view.window,
+              event.window === win,
+              win.attachedSheet == nil,
+              !lastOverviewCanDock,
+              store.isOverviewPopoverOpen,
+              store.workspacePanel == .conversation else {
+            return event
+        }
+
+        switch event.type {
+        case .keyDown:
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard event.keyCode == 53, mods.isEmpty else { return event }
+            if let textView = win.firstResponder as? NSTextView, textView.hasMarkedText() {
+                return event
+            }
+            if conversationController.isFindOpen,
+               let fieldView = win.firstResponder as? NSView,
+               let convHost = conversationHostingView,
+               fieldView.isDescendant(of: convHost),
+               fieldView is NSText {
+                return event
+            }
+            store.toggleOverviewPanel(preferences: preferences, openOverride: false)
+            return nil
+
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            if let overviewHost = overviewPanelHostingView, !overviewHost.isHidden {
+                let ptInOverview = overviewHost.convert(event.locationInWindow, from: nil)
+                if overviewHost.bounds.contains(ptInOverview) {
+                    return event
+                }
+            }
+            let ptInRoot = view.convert(event.locationInWindow, from: nil)
+            let minContentY = view.isFlipped ? view.safeAreaInsets.top : 0
+            let maxContentY = view.isFlipped
+                ? view.bounds.height
+                : max(0, view.bounds.height - view.safeAreaInsets.top)
+            if ptInRoot.y >= minContentY && ptInRoot.y <= maxContentY {
+                store.toggleOverviewPanel(preferences: preferences, openOverride: false)
+            }
+            return event
+
+        default:
+            return event
+        }
+    }
+
     private func resolvedConversationScrollView() -> NSScrollView? {
         if let cached = cachedConversationScrollView,
            cached.window != nil,
@@ -512,6 +584,53 @@ final class OrbitStageContainerViewController: NSViewController {
 }
 
 // MARK: - Persistent Host State Boxes & Decoupled Stage Subviews
+
+private final class OrbitOverviewPopoverDismissMonitorBox: Sendable {
+    private struct TokenBox: @unchecked Sendable {
+        let token: Any
+    }
+
+    private let lock = OSAllocatedUnfairLock<TokenBox?>(initialState: nil)
+
+    func start(handler: @escaping @MainActor (NSEvent) -> NSEvent?) {
+        let shouldInstall = lock.withLock { $0 == nil }
+        guard shouldInstall else { return }
+        guard let installed = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown],
+            handler: { event in
+                MainActor.assumeIsolated {
+                    handler(event)
+                }
+            }
+        ) else {
+            return
+        }
+        let duplicate: TokenBox? = lock.withLock { state in
+            if state == nil {
+                state = TokenBox(token: installed)
+                return nil
+            }
+            return TokenBox(token: installed)
+        }
+        if let duplicate {
+            NSEvent.removeMonitor(duplicate.token)
+        }
+    }
+
+    func stop() {
+        let prev = lock.withLock { state -> TokenBox? in
+            defer { state = nil }
+            return state
+        }
+        if let prev {
+            NSEvent.removeMonitor(prev.token)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+}
 
 @MainActor
 @Observable
@@ -544,17 +663,17 @@ private struct OrbitStageEmptyStateView: View {
                         .controlSize(.small)
                     Text(OrbitL10n.tr("Starting Orbit Core…"))
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .foregroundStyle(palette.fgSecondary)
                 case let .failed(message):
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 24))
-                        .foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(palette.danger)
                     Text(OrbitL10n.tr("Failed to open local Orbit store"))
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .foregroundStyle(palette.fgPrimary)
                     Text(message)
                         .font(.system(size: 12))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .foregroundStyle(palette.fgSecondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 420)
                     Button(OrbitL10n.tr("Retry")) {
@@ -588,7 +707,7 @@ private struct OrbitStageEmptyStateView: View {
                         if !store.activeCwd.isEmpty {
                             HStack(spacing: 6) {
                                 Text(OrbitPathLogic.shortPath(store.activeCwd))
-                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(palette.fgMuted)
                                 if let branch = store.activeBranch?.trimmingCharacters(in: .whitespacesAndNewlines),
                                    !branch.isEmpty {
@@ -598,13 +717,13 @@ private struct OrbitStageEmptyStateView: View {
                                     OrbitLucideIcon(.gitBranch, size: 11)
                                         .foregroundStyle(palette.fgMuted)
                                     Text(branch)
-                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .font(.system(size: 12, design: .monospaced))
                                         .foregroundStyle(palette.fgMuted)
                                         .lineLimit(1)
                                 }
                             }
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 3.5)
+                            .padding(.vertical, 4)
                             .background(palette.elevated, in: Capsule())
                             .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
                         }
@@ -650,7 +769,24 @@ private struct OrbitStageBottomDockView: View {
 
         OrbitLiquidGlassGroup(spacing: 10) {
             VStack(spacing: 10) {
-                if let scope = store.activeScope, let stageStore = store.activeStageStore {
+                if !store.isDraftNewSession,
+                   let scope = store.activeScope,
+                   let stageStore = store.activeStageStore {
+                    OrbitMacStageLiveStallBanner(
+                        store: store,
+                        stageStore: stageStore,
+                        scope: scope
+                    )
+                    .frame(maxWidth: preferences.density.stageMaxReadingWidth)
+
+                    OrbitMacStageFailoverDock(
+                        store: store,
+                        preferences: preferences,
+                        hostId: scope.hostId,
+                        agentId: scope.agentId
+                    )
+                    .frame(maxWidth: preferences.density.stageMaxReadingWidth)
+
                     OrbitMacStagePendingDecisionsDeck(
                         store: store,
                         preferences: preferences,

@@ -19,6 +19,7 @@ public struct OrbitMacExportTranscriptSheet: View {
     @State private var isLoading: Bool = false
     @State private var isSaving: Bool = false
     @State private var copiedFeedback: Bool = false
+    @State private var copiedResetTask: Task<Void, Never>?
     @State private var errorMessage: String?
 
     public init(
@@ -127,7 +128,7 @@ public struct OrbitMacExportTranscriptSheet: View {
                                 : exported.content
                             ScrollView {
                                 Text(excerpt)
-                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(palette.fgSecondary)
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -161,12 +162,14 @@ public struct OrbitMacExportTranscriptSheet: View {
                     OrbitMacModalFormat.copyToPasteboard(content)
                     copiedFeedback = true
                     store.showToast(OrbitL10n.tr("Copied transcript to clipboard"), style: .success)
-                    Task { @MainActor in
+                    copiedResetTask?.cancel()
+                    copiedResetTask = Task { @MainActor in
                         do {
                             try await Task.sleep(nanoseconds: 1_600_000_000)
                         } catch {
                             return
                         }
+                        guard !Task.isCancelled else { return }
                         copiedFeedback = false
                     }
                 }
@@ -195,6 +198,10 @@ public struct OrbitMacExportTranscriptSheet: View {
         .background(palette.canvas)
         .environment(\.orbitPalette, palette)
         .interactiveDismissDisabled(isSaving)
+        .onDisappear {
+            copiedResetTask?.cancel()
+            copiedResetTask = nil
+        }
         .task(id: reloadKey) {
             await refreshPreview()
         }
@@ -312,6 +319,11 @@ private struct OrbitMacCopyableCodeBlock: Identifiable, Equatable {
     let code: String
 }
 
+@MainActor
+private final class OrbitWeakSheetWindowBox {
+    weak var window: NSWindow?
+}
+
 public struct OrbitMacCopyCodeBlocksSheet: View {
     @Bindable var store: OrbitMacAppStore
     let request: OrbitMacScopedSessionSheetRequest
@@ -322,7 +334,8 @@ public struct OrbitMacCopyCodeBlocksSheet: View {
     @State private var selectedIds: Set<String> = []
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
-    @State private var keyMonitor: Any?
+    @State private var keyMonitorHolder = OrbitEventMonitorHolder()
+    @State private var sheetWindowBox = OrbitWeakSheetWindowBox()
 
     public init(
         store: OrbitMacAppStore,
@@ -407,7 +420,7 @@ public struct OrbitMacCopyCodeBlocksSheet: View {
                                         .buttonStyle(.plain)
 
                                         Text(block.language.isEmpty ? "text" : block.language)
-                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                             .foregroundStyle(palette.fgPrimary)
                                             .padding(.horizontal, 7)
                                             .padding(.vertical, 2)
@@ -436,7 +449,7 @@ public struct OrbitMacCopyCodeBlocksSheet: View {
                                     }
 
                                     Text(block.preview)
-                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .font(.system(size: 12, design: .monospaced))
                                         .foregroundStyle(palette.fgSecondary)
                                         .lineLimit(4)
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -494,6 +507,11 @@ public struct OrbitMacCopyCodeBlocksSheet: View {
         }
         .frame(width: 600, height: 520)
         .background(palette.canvas)
+        .background(
+            OrbitWindowReaderView { win in
+                sheetWindowBox.window = win
+            }
+        )
         .environment(\.orbitPalette, palette)
         .task(id: request.id) {
             await loadCodeBlocks()
@@ -507,12 +525,23 @@ public struct OrbitMacCopyCodeBlocksSheet: View {
     }
 
     private func installShortcutMonitor() {
-        removeShortcutMonitor()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard !blocks.isEmpty else { return event }
-            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        keyMonitorHolder.installLocal(matching: .keyDown) { event in
+            // Scope 1–9 / ⌘1–⌘9 strictly to this sheet's own key window (zero cross-window hijack).
+            guard let sheetWindow = sheetWindowBox.window,
+                  sheetWindow.isKeyWindow,
+                  event.window === sheetWindow,
+                  sheetWindow.attachedSheet == nil,
+                  !blocks.isEmpty else {
+                return event
+            }
+            if let inputClient = sheetWindow.firstResponder as? NSTextInputClient, inputClient.hasMarkedText() {
+                return event
+            }
+            let mods = event.modifierFlags
+                .intersection(.deviceIndependentFlagsMask)
+                .intersection([.command, .control, .option, .shift])
             guard mods.isEmpty || mods == [.command] else { return event }
-            if mods.isEmpty, event.window?.firstResponder is NSTextView {
+            if mods.isEmpty, sheetWindow.firstResponder is NSTextView {
                 return event
             }
             guard let chars = event.charactersIgnoringModifiers,
@@ -528,10 +557,7 @@ public struct OrbitMacCopyCodeBlocksSheet: View {
     }
 
     private func removeShortcutMonitor() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
+        keyMonitorHolder.invalidate()
     }
 
     private func toggleSelection(_ id: String) {

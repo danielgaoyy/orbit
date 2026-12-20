@@ -66,6 +66,7 @@ private final class OrbitAutocompleteFloatingPanel: NSPanel {
 @MainActor
 private final class OrbitAutocompleteAnchorNSView: NSView {
     var onGeometryChanged: (() -> Void)?
+    var onHierarchyChanged: (() -> Void)?
     var onWindowChanged: ((NSWindow?) -> Void)?
 
     override func layout() {
@@ -78,10 +79,20 @@ private final class OrbitAutocompleteAnchorNSView: NSView {
         onGeometryChanged?()
     }
 
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        onHierarchyChanged?()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        onHierarchyChanged?()
         onWindowChanged?(window)
     }
+}
+
+private struct OrbitWeakNSViewBox {
+    weak var view: NSView?
 }
 
 private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
@@ -102,6 +113,9 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
         coordinator.anchorView = view
         view.onGeometryChanged = { [weak coordinator] in
             coordinator?.repositionIfVisible()
+        }
+        view.onHierarchyChanged = { [weak coordinator] in
+            coordinator?.refreshAncestorGeometryObservers()
         }
         view.onWindowChanged = { [weak coordinator] newWindow in
             coordinator?.handleWindowChanged(newWindow)
@@ -124,6 +138,7 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: OrbitAutocompleteAnchorNSView, coordinator: Coordinator) {
         nsView.onGeometryChanged = nil
+        nsView.onHierarchyChanged = nil
         nsView.onWindowChanged = nil
         coordinator.teardown()
     }
@@ -132,12 +147,25 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
     final class Coordinator {
         weak var anchorView: OrbitAutocompleteAnchorNSView?
         private weak var observedWindow: NSWindow?
+        private weak var observedState: OrbitMacComposerAutocompleteState?
+        private weak var lastStore: OrbitMacAppStore?
+        private weak var lastPreferences: OrbitMacWindowPreferences?
+        private var lastOnSelect: ((OrbitComposerCompletionItem, OrbitComposerActiveToken) -> Void)?
         private var windowObservers: [NSObjectProtocol] = []
+        private var observedAncestors: [OrbitWeakNSViewBox] = []
+        private var ancestorObservers: [NSObjectProtocol] = []
         private var panel: OrbitAutocompleteFloatingPanel?
         private var hostingView: NSHostingView<OrbitMacComposerAutocompleteStrip>?
         private var currentIsVisible: Bool = false
         private var lastLayoutVersion: Int = 0
         private var pendingRepositionScheduled: Bool = false
+
+        private func isWindowEligibleToPresent(_ parentWindow: NSWindow) -> Bool {
+            parentWindow.isVisible
+                && parentWindow.isKeyWindow
+                && !parentWindow.isMiniaturized
+                && parentWindow.attachedSheet == nil
+        }
 
         func sync(
             isVisible: Bool,
@@ -151,17 +179,56 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
             let versionChanged = lastLayoutVersion != layoutVersion
             currentIsVisible = isVisible
             lastLayoutVersion = layoutVersion
+            observedState = state
+            lastStore = store
+            lastPreferences = preferences
+            lastOnSelect = onSelect
 
-            guard isVisible,
-                  let anchor = anchorView,
-                  let parentWindow = anchor.window,
-                  parentWindow.isVisible else {
+            guard let anchor = anchorView,
+                  let parentWindow = anchor.window else {
                 hidePanel()
                 return
             }
 
             observeWindowIfNeeded(parentWindow)
+            refreshAncestorGeometryObservers()
 
+            guard isVisible else {
+                hidePanel()
+                return
+            }
+
+            if parentWindow.isMiniaturized || parentWindow.attachedSheet != nil {
+                hidePanel()
+                DispatchQueue.main.async { [weak state] in
+                    state?.dismissCurrent()
+                }
+                return
+            }
+
+            guard isWindowEligibleToPresent(parentWindow) else {
+                hidePanel()
+                return
+            }
+
+            presentOrUpdatePanel(
+                parentWindow: parentWindow,
+                store: store,
+                state: state,
+                preferences: preferences,
+                onSelect: onSelect,
+                scheduleDeferred: visibilityChanged || versionChanged
+            )
+        }
+
+        private func presentOrUpdatePanel(
+            parentWindow: NSWindow,
+            store: OrbitMacAppStore,
+            state: OrbitMacComposerAutocompleteState,
+            preferences: OrbitMacWindowPreferences,
+            onSelect: @escaping (OrbitComposerCompletionItem, OrbitComposerActiveToken) -> Void,
+            scheduleDeferred: Bool
+        ) {
             let strip = OrbitMacComposerAutocompleteStrip(
                 store: store,
                 state: state,
@@ -192,19 +259,61 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
             if !activePanel.isVisible {
                 activePanel.orderFront(nil)
             }
-            if visibilityChanged || versionChanged {
+            if scheduleDeferred {
                 scheduleDeferredReposition()
             }
+        }
+
+        private func refreshPresentationForWindowState() {
+            guard currentIsVisible,
+                  let state = observedState,
+                  state.isVisible,
+                  let anchor = anchorView,
+                  let parentWindow = anchor.window else {
+                hidePanel()
+                return
+            }
+            if parentWindow.isMiniaturized || parentWindow.attachedSheet != nil {
+                state.dismissCurrent()
+                currentIsVisible = false
+                hidePanel()
+                return
+            }
+            guard isWindowEligibleToPresent(parentWindow),
+                  let store = lastStore,
+                  let preferences = lastPreferences,
+                  let onSelect = lastOnSelect else {
+                hidePanel()
+                return
+            }
+            presentOrUpdatePanel(
+                parentWindow: parentWindow,
+                store: store,
+                state: state,
+                preferences: preferences,
+                onSelect: onSelect,
+                scheduleDeferred: true
+            )
+        }
+
+        private func dismissStateAndHidePanel() {
+            if let state = observedState, state.isVisible {
+                state.dismissCurrent()
+            }
+            currentIsVisible = false
+            hidePanel()
         }
 
         func handleWindowChanged(_ newWindow: NSWindow?) {
             if let newWindow {
                 observeWindowIfNeeded(newWindow)
+                refreshAncestorGeometryObservers()
                 if currentIsVisible {
-                    scheduleDeferredReposition()
+                    refreshPresentationForWindowState()
                 }
             } else {
                 hidePanel()
+                clearAncestorGeometryObservers()
                 clearWindowObservers()
             }
         }
@@ -216,6 +325,7 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
 
         func teardown() {
             currentIsVisible = false
+            clearAncestorGeometryObservers()
             clearWindowObservers()
             if let panel {
                 panel.parent?.removeChildWindow(panel)
@@ -240,7 +350,9 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.pendingRepositionScheduled = false
-                if self.currentIsVisible {
+                if self.currentIsVisible,
+                   let parentWindow = self.anchorView?.window,
+                   self.isWindowEligibleToPresent(parentWindow) {
                     self.repositionNow()
                 }
             }
@@ -250,6 +362,7 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
             guard currentIsVisible,
                   let anchor = anchorView,
                   let parentWindow = anchor.window,
+                  isWindowEligibleToPresent(parentWindow),
                   let activePanel = panel,
                   let host = hostingView else {
                 return
@@ -295,6 +408,61 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
             }
         }
 
+        /// Observes `frameDidChangeNotification` / `boundsDidChangeNotification` up the entire
+        /// enclosing dock & split-view ancestor chain so shelf height changes or split-divider X
+        /// shifts reposition the child `NSPanel` synchronously on the exact layout pass.
+        func refreshAncestorGeometryObservers() {
+            var chain: [NSView] = []
+            var cursor = anchorView?.superview
+            while let current = cursor {
+                chain.append(current)
+                cursor = current.superview
+            }
+
+            let matchesExisting = chain.count == observedAncestors.count
+                && zip(chain, observedAncestors).allSatisfy { $0 === $1.view }
+            guard !matchesExisting else { return }
+
+            clearAncestorGeometryObservers()
+            guard !chain.isEmpty else { return }
+
+            observedAncestors = chain.map { OrbitWeakNSViewBox(view: $0) }
+            let nc = NotificationCenter.default
+            for ancestor in chain {
+                if !ancestor.postsFrameChangedNotifications {
+                    ancestor.postsFrameChangedNotifications = true
+                }
+                ancestorObservers.append(
+                    nc.addObserver(forName: NSView.frameDidChangeNotification, object: ancestor, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            self?.repositionIfVisible()
+                        }
+                    }
+                )
+                if ancestor is NSClipView {
+                    if !ancestor.postsBoundsChangedNotifications {
+                        ancestor.postsBoundsChangedNotifications = true
+                    }
+                    ancestorObservers.append(
+                        nc.addObserver(forName: NSView.boundsDidChangeNotification, object: ancestor, queue: .main) { [weak self] _ in
+                            MainActor.assumeIsolated {
+                                self?.repositionIfVisible()
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        private func clearAncestorGeometryObservers() {
+            let nc = NotificationCenter.default
+            for token in ancestorObservers {
+                nc.removeObserver(token)
+            }
+            ancestorObservers.removeAll()
+            observedAncestors.removeAll()
+        }
+
         private func observeWindowIfNeeded(_ window: NSWindow) {
             guard observedWindow !== window else { return }
             clearWindowObservers()
@@ -315,16 +483,44 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
                 }
             )
             windowObservers.append(
+                nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.refreshPresentationForWindowState()
+                    }
+                }
+            )
+            windowObservers.append(
                 nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        self?.hidePanel()
+                        self?.dismissStateAndHidePanel()
+                    }
+                }
+            )
+            windowObservers.append(
+                nc.addObserver(forName: NSWindow.willMiniaturizeNotification, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.dismissStateAndHidePanel()
+                    }
+                }
+            )
+            windowObservers.append(
+                nc.addObserver(forName: NSWindow.willBeginSheetNotification, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.dismissStateAndHidePanel()
+                    }
+                }
+            )
+            windowObservers.append(
+                nc.addObserver(forName: NSWindow.didEndSheetNotification, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.refreshPresentationForWindowState()
                     }
                 }
             )
             windowObservers.append(
                 nc.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        self?.hidePanel()
+                        self?.dismissStateAndHidePanel()
                     }
                 }
             )
@@ -398,11 +594,11 @@ private struct OrbitMacComposerAutocompleteActiveContent: View {
                                     .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                             } else {
                                 Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(palette.fgMuted)
                                 Text(OrbitL10n.tr("composer.noMentionMatches", defaultValue: "No matching files or symbols"))
                                     .font(.system(size: 12))
-                                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                    .foregroundStyle(palette.fgSecondary)
                             }
                             Spacer(minLength: 0)
                         }
@@ -529,18 +725,23 @@ private struct OrbitAutocompleteSectionHeader: View, Equatable {
     let title: String
     let showTopDivider: Bool
 
+    @Environment(\.orbitPalette) private var palette
+
+    static func == (lhs: OrbitAutocompleteSectionHeader, rhs: OrbitAutocompleteSectionHeader) -> Bool {
+        lhs.title == rhs.title && lhs.showTopDivider == rhs.showTopDivider
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if showTopDivider {
-                Divider()
-                    .opacity(0.45)
+                OrbitMacHairline()
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
             }
             Text(title.uppercased())
                 .font(.system(size: 10, weight: .semibold))
                 .tracking(0.5)
-                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                .foregroundStyle(palette.fgFaint)
                 .padding(.horizontal, 10)
                 .padding(.top, showTopDivider ? 3 : 4)
                 .padding(.bottom, 2)
@@ -548,19 +749,15 @@ private struct OrbitAutocompleteSectionHeader: View, Equatable {
     }
 }
 
-private struct OrbitAutocompleteRowView: View, Equatable {
+private struct OrbitAutocompleteRowView: View {
     let item: OrbitComposerCompletionItem
     let isSelected: Bool
     let isModeActive: Bool
     let isFastOnRow: Bool
     let onSelect: () -> Void
 
-    static func == (lhs: OrbitAutocompleteRowView, rhs: OrbitAutocompleteRowView) -> Bool {
-        lhs.item == rhs.item
-            && lhs.isSelected == rhs.isSelected
-            && lhs.isModeActive == rhs.isModeActive
-            && lhs.isFastOnRow == rhs.isFastOnRow
-    }
+    @Environment(\.orbitPalette) private var palette
+    @State private var isHovered: Bool = false
 
     var body: some View {
         Button(action: onSelect) {
@@ -572,25 +769,25 @@ private struct OrbitAutocompleteRowView: View, Equatable {
                         Text(item.title)
                             .font(
                                 .system(
-                                    size: 12.5,
+                                    size: 13,
                                     weight: .semibold,
                                     design: (item.trigger == .slash || item.kind == .codeSymbol) ? .monospaced : .default
                                 )
                             )
-                            .foregroundStyle(Color(nsColor: .labelColor))
+                            .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
 
                         if let argHint = item.argumentHint, !argHint.isEmpty {
                             Text(argHint)
                                 .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                                .foregroundStyle(palette.fgFaint)
                                 .lineLimit(1)
                         }
 
                         if item.kind == .codeSymbol, let container = item.symbolContainer, !container.isEmpty {
                             Text(container)
-                                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                                .font(.system(size: 11, weight: .regular, design: .monospaced))
+                                .foregroundStyle(palette.fgFaint)
                                 .lineLimit(1)
                         }
                     }
@@ -599,11 +796,11 @@ private struct OrbitAutocompleteRowView: View, Equatable {
                         Text(item.subtitle)
                             .font(
                                 .system(
-                                    size: 10.5,
+                                    size: 11,
                                     design: (item.kind == .file || item.kind == .codeSymbol) ? .monospaced : .default
                                 )
                             )
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            .foregroundStyle(palette.fgSecondary)
                             .lineLimit(1)
                             .truncationMode(item.kind == .file ? .head : .tail)
                     }
@@ -615,34 +812,28 @@ private struct OrbitAutocompleteRowView: View, Equatable {
                     if isModeActive {
                         Image(systemName: "checkmark")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: .controlAccentColor))
+                            .foregroundStyle(palette.fgPrimary)
                     }
 
                     if isFastOnRow {
                         Text(OrbitL10n.tr("composer.slashStateOn", defaultValue: "On"))
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: .controlAccentColor))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.fgPrimary)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(
-                                Color(nsColor: .controlAccentColor).opacity(0.16),
-                                in: Capsule()
-                            )
+                            .background(palette.subtleFill, in: Capsule())
                             .overlay(
-                                Capsule().strokeBorder(
-                                    Color(nsColor: .controlAccentColor).opacity(0.35),
-                                    lineWidth: 0.5
-                                )
+                                Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5)
                             )
                     }
 
                     if let badge = item.badge, !badge.isEmpty {
                         Text(badge)
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundStyle(badgeForegroundColor(badge))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
+                            .background(palette.subtleFill, in: Capsule())
                     }
                 }
             }
@@ -650,11 +841,17 @@ private struct OrbitAutocompleteRowView: View, Equatable {
             .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? Color(nsColor: .systemFill) : Color.clear)
+                    .fill(
+                        isSelected
+                            ? palette.activeRowFill
+                            : (isHovered ? palette.subtleFill : Color.clear)
+                    )
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .orbitPointingHandCursor()
+        .onHover { isHovered = $0 }
         .help(item.symbolSignature ?? (item.subtitle.isEmpty ? item.title : "\(item.title) — \(item.subtitle)"))
     }
 
@@ -663,18 +860,12 @@ private struct OrbitAutocompleteRowView: View, Equatable {
         if item.kind == .codeSymbol {
             let meta = OrbitSymbolMentionsLogic.symbolKindGlyph(item.symbolKind ?? "symbol")
             Text(meta.glyph)
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(
-                    isSelected ? Color(nsColor: .controlAccentColor) : Color(nsColor: .secondaryLabelColor)
-                )
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
                 .frame(width: 18, height: 18)
                 .background(
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(
-                            isSelected
-                                ? Color(nsColor: .controlAccentColor).opacity(0.14)
-                                : Color(nsColor: .quaternarySystemFill)
-                        )
+                        .fill(isSelected ? palette.activeRowFill : palette.subtleFill)
                 )
         } else {
             Image(systemName: item.iconName)
@@ -686,36 +877,28 @@ private struct OrbitAutocompleteRowView: View, Equatable {
 
     private var iconTintColor: Color {
         if isSelected || isModeActive || isFastOnRow {
-            return Color(nsColor: .controlAccentColor)
+            return palette.fgPrimary
         }
         if item.trigger == .slash, let group = item.slashGroup {
             switch group {
-            case .session:
-                return Color(nsColor: .systemIndigo).opacity(0.85)
-            case .workflows:
-                return Color(nsColor: .systemBlue).opacity(0.85)
-            case .orchestration:
-                return Color(nsColor: .systemPurple).opacity(0.85)
-            case .tools:
-                return Color(nsColor: .systemTeal).opacity(0.85)
-            case .skills:
-                return Color(nsColor: .systemOrange).opacity(0.85)
-            case .commands:
-                return Color(nsColor: .secondaryLabelColor)
+            case .session, .workflows, .orchestration:
+                return palette.fgSecondary
+            case .tools, .skills, .commands:
+                return palette.fgMuted
             }
         }
-        return Color(nsColor: .secondaryLabelColor)
+        return isHovered ? palette.fgPrimary : palette.fgSecondary
     }
 
     private func badgeForegroundColor(_ badge: String) -> Color {
         if item.kind == .file, let git = item.gitStatus, !git.isEmpty {
             switch git.uppercased() {
-            case "M": return Color(nsColor: .systemOrange)
-            case "A", "?": return Color(nsColor: .systemGreen)
-            case "D": return Color(nsColor: .systemRed)
+            case "M": return palette.warning
+            case "A", "?": return palette.added
+            case "D": return palette.removed
             default: break
             }
         }
-        return Color(nsColor: .secondaryLabelColor)
+        return palette.fgMuted
     }
 }

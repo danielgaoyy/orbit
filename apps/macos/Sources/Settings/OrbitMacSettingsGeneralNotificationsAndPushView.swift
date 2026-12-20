@@ -36,6 +36,10 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
     }
 
+    private func isCurrentHost(_ capturedHostId: String?) -> Bool {
+        OrbitSettingsHostScope.isActiveHost(capturedHostId, resolvedHostId: effectiveHostId, store: store)
+    }
+
     private var isHostOnline: Bool {
         OrbitSettingsHostScope.isHostOnline(effectiveHostId, store: store)
     }
@@ -238,7 +242,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
     // MARK: Mobile Push Devices, Triggers, Quiet Hours & Push Gateway
 
     private var mobilePushDevicesSection: some View {
-        Section(OrbitL10n.tr("Mobile Push Devices")) {
+        Section {
             if let pushError {
                 OrbitSettingsFeedbackBanner(message: pushError, tone: .danger) {
                     self.pushError = nil
@@ -481,7 +485,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                                     }
                                 }
                                 Text(device.maskedToken)
-                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(palette.fgMuted)
                                     .lineLimit(1)
                                 if let err = device.lastError, !err.isEmpty {
@@ -518,6 +522,14 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                 Text(OrbitL10n.tr("No push devices registered yet."))
                     .font(.caption)
                     .foregroundStyle(palette.fgMuted)
+            }
+        } header: {
+            HStack {
+                Text(OrbitL10n.tr("Mobile Push Devices"))
+                Spacer()
+                if let host = OrbitSettingsHostScope.hostCard(for: effectiveHostId, store: store) {
+                    OrbitSettingsStatusBadge(text: host.displayName, tone: .neutral)
+                }
             }
         }
     }
@@ -581,22 +593,26 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
 
     private func loadPushDevices() async {
         guard isHostOnline,
-              let targetHostId = effectiveHostId,
+              let capturedHostId = effectiveHostId,
               let core = store.session?.core else {
             pushSnapshot = nil
             return
         }
         isLoadingPush = true
         pushError = nil
-        defer { isLoadingPush = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isLoadingPush = false
+            }
+        }
         do {
             let fetched = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try core.listPushDevices(hostId: targetHostId)
+                try core.listPushDevices(hostId: capturedHostId)
             }
-            guard !Task.isCancelled, effectiveHostId == targetHostId else { return }
+            guard !Task.isCancelled, isCurrentHost(capturedHostId) else { return }
             applyPushSnapshot(fetched)
         } catch {
-            guard !Task.isCancelled, effectiveHostId == targetHostId else { return }
+            guard !Task.isCancelled, isCurrentHost(capturedHostId) else { return }
             pushError = error.localizedDescription
         }
     }
@@ -612,7 +628,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
         current: FfiPushPreferences,
         mutate: (inout PushPreferences) -> Void
     ) async {
-        guard let targetHostId = effectiveHostId, let core = store.session?.core else { return }
+        guard let capturedHostId = effectiveHostId, let core = store.session?.core else { return }
         var next = PushPreferences(
             enabled: current.enabled,
             notifyPermissionRequired: current.notifyPermissionRequired,
@@ -635,21 +651,26 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
         )
         do {
             let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.updatePushPreferences(hostId: targetHostId, req: req)
+                try core.updatePushPreferences(hostId: capturedHostId, req: req)
             }
-            guard effectiveHostId == targetHostId else { return }
+            guard isCurrentHost(capturedHostId) else { return }
             applyPushSnapshot(updated)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             pushError = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func savePushGatewaySettings(current: FfiPushPreferences) async {
-        guard let targetHostId = effectiveHostId, let core = store.session?.core else { return }
+        guard let capturedHostId = effectiveHostId, let core = store.session?.core else { return }
         isSavingPushGateway = true
         pushError = nil
-        defer { isSavingPushGateway = false }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isSavingPushGateway = false
+            }
+        }
 
         let cleanUrl = pushGatewayUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = pushGatewayTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -677,45 +698,53 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
         )
         do {
             let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.updatePushPreferences(hostId: targetHostId, req: req)
+                try core.updatePushPreferences(hostId: capturedHostId, req: req)
             }
-            guard effectiveHostId == targetHostId else { return }
+            guard isCurrentHost(capturedHostId) else { return }
             applyPushSnapshot(updated)
             store.showToast(OrbitL10n.tr("Saved push gateway settings"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             pushError = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func sendTestPush(deviceId: String) async {
-        guard let targetHostId = effectiveHostId, let core = store.session?.core else { return }
+        guard let capturedHostId = effectiveHostId, let core = store.session?.core else { return }
         testingPushDeviceId = deviceId
-        defer { testingPushDeviceId = nil }
+        defer {
+            if isCurrentHost(capturedHostId) {
+                testingPushDeviceId = nil
+            }
+        }
         do {
             let result = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.testPushNotification(hostId: targetHostId, deviceId: deviceId)
+                try core.testPushNotification(hostId: capturedHostId, deviceId: deviceId)
             }
+            guard isCurrentHost(capturedHostId) else { return }
             store.showToast(
                 "\(OrbitL10n.tr("Push test")): \(result.delivered)/\(result.attempted) · \(result.detail)",
                 style: result.delivered > 0 ? .success : .warning
             )
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             pushError = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }
     }
 
     private func unregisterPushDevice(deviceId: String) async {
-        guard let targetHostId = effectiveHostId, let core = store.session?.core else { return }
+        guard let capturedHostId = effectiveHostId, let core = store.session?.core else { return }
         do {
             let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.unregisterPushDevice(hostId: targetHostId, deviceId: deviceId)
+                try core.unregisterPushDevice(hostId: capturedHostId, deviceId: deviceId)
             }
-            guard effectiveHostId == targetHostId else { return }
+            guard isCurrentHost(capturedHostId) else { return }
             applyPushSnapshot(updated)
             store.showToast(OrbitL10n.tr("Unregistered push device"), style: .success)
         } catch {
+            guard isCurrentHost(capturedHostId) else { return }
             pushError = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

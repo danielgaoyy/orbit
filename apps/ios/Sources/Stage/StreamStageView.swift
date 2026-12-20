@@ -1879,7 +1879,7 @@ struct StreamStageView: View {
                                 withTransaction(tx) { bottomDockHeight = nextHeight }
                             }
                         }
-                        .onChange(of: dockGeo.size.height) { newHeight in
+                        .onChange(of: dockGeo.size.height) { _, newHeight in
                             let nextHeight = showFloatingComposerDock ? newHeight : 0
                             if abs(bottomDockHeight - nextHeight) > 0.5 {
                                 var tx = Transaction()
@@ -1920,7 +1920,7 @@ struct StreamStageView: View {
                             withTransaction(tx) { topChromeHeight = clamped }
                         }
                     }
-                    .onChange(of: chromeGeo.size.height) { newHeight in
+                    .onChange(of: chromeGeo.size.height) { _, newHeight in
                         let clamped = hasTopPinnedChromeContainer ? max(0, newHeight) : 0
                         if abs(topChromeHeight - clamped) > 0.5 {
                             var tx = Transaction()
@@ -1986,27 +1986,33 @@ struct StreamStageView: View {
             recomputeFindMatchingTurnKeys()
             publishDockHeight()
         }
-        .onChange(of: rowProjectionInput, perform: updateRowProjection)
+        .onChange(of: rowProjectionInput) { _, nextInput in
+            updateRowProjection(nextInput)
+        }
         .onReceive(store.composerState.$isAutocompleteActive.removeDuplicates()) { active in
             if isAutocompleteActive != active { isAutocompleteActive = active }
         }
-        .onChange(of: store.hosts, perform: updateHostDisplayNames)
-        .onChange(of: store.cachedGlobalPendingDecisions, perform: updateLivePermissionIds)
-        .onChange(of: projectSearchQuery) { _ in
+        .onChange(of: store.hosts) { _, nextHosts in
+            updateHostDisplayNames(nextHosts)
+        }
+        .onChange(of: store.cachedGlobalPendingDecisions) { _, nextDecisions in
+            updateLivePermissionIds(nextDecisions)
+        }
+        .onChange(of: projectSearchQuery) {
             recomputeFilteredLaunchpadProjects()
         }
-        .onChange(of: store.launchpadProjects) { projects in
+        .onChange(of: store.launchpadProjects) { _, projects in
             if projects.count <= 8 && isProjectPickerPresented {
                 isProjectPickerPresented = false
             }
             recomputeFilteredLaunchpadProjects()
         }
-        .onChange(of: store.isStageFindBarVisible) { visible in
+        .onChange(of: store.isStageFindBarVisible) { _, visible in
             activeFindMatchIdx = 0
             recomputeFindMatchingTurnKeys()
             isFindFieldFocused = visible
         }
-        .onChange(of: store.stageFindQuery) { query in
+        .onChange(of: store.stageFindQuery) { _, query in
             activeFindMatchIdx = 0
             recomputeFindMatchingTurnKeys()
             if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -2018,7 +2024,7 @@ struct StreamStageView: View {
 
     private var stageWithNavigationObservers: some View {
         stageWithCoreObservers
-        .onChange(of: sessionKey) { _ in
+        .onChange(of: sessionKey) {
             cancelOlderPrefetch()
             expansionStore.reset()
             rewindRequest = nil
@@ -2031,32 +2037,32 @@ struct StreamStageView: View {
             activeFindMatchIdx = 0
             recomputeFindMatchingTurnKeys()
         }
-        .onChange(of: stageState.agentStage?.revision) { _ in
+        .onChange(of: stageState.agentStage?.revision) {
             if store.isStageFindBarVisible {
                 recomputeFindMatchingTurnKeys(incrementalOnly: true)
             }
         }
-        .onChange(of: stageState.prependCommitVersion) { _ in
+        .onChange(of: stageState.prependCommitVersion) {
             if store.isStageFindBarVisible {
                 recomputeFindMatchingTurnKeys(incrementalOnly: true)
             }
         }
-        .onChange(of: hasTopPinnedChromeContainer) { visible in
+        .onChange(of: hasTopPinnedChromeContainer) { _, visible in
             if !visible && topChromeHeight != 0 {
                 topChromeHeight = 0
             }
             publishTopChromeHeight()
         }
-        .onChange(of: topChromeHeight) { _ in
+        .onChange(of: topChromeHeight) {
             publishTopChromeHeight()
         }
-        .onChange(of: store.selectedAgentId) { _ in
+        .onChange(of: store.selectedAgentId) {
             onScrolledFromTopChanged?(false)
         }
-        .onChange(of: store.selectedHostId) { _ in
+        .onChange(of: store.selectedHostId) {
             onScrolledFromTopChanged?(false)
         }
-        .onChange(of: store.isShowingGlobalOverview) { showing in
+        .onChange(of: store.isShowingGlobalOverview) { _, showing in
             if showing {
                 if store.isStageFindBarVisible { store.isStageFindBarVisible = false }
                 if !store.stageFindQuery.isEmpty { store.stageFindQuery = "" }
@@ -2064,7 +2070,7 @@ struct StreamStageView: View {
             }
             onScrolledFromTopChanged?(false)
         }
-        .onChange(of: store.isDraftNewSession) { draft in
+        .onChange(of: store.isDraftNewSession) { _, draft in
             if draft {
                 if store.isStageFindBarVisible { store.isStageFindBarVisible = false }
                 if !store.stageFindQuery.isEmpty { store.stageFindQuery = "" }
@@ -2076,28 +2082,28 @@ struct StreamStageView: View {
 
     var body: some View {
         stageWithNavigationObservers
-        .onChange(of: store.isShowingPersonalAgentSetup) { showing in
+        .onChange(of: store.isShowingPersonalAgentSetup) { _, showing in
             if showing {
                 if store.isStageFindBarVisible { store.isStageFindBarVisible = false }
                 if !store.stageFindQuery.isEmpty { store.stageFindQuery = "" }
                 isFindFieldFocused = false
             }
         }
-        .onChange(of: turns.isEmpty) { isEmpty in
+        .onChange(of: turns.isEmpty) { _, isEmpty in
             if isEmpty {
                 onScrolledFromTopChanged?(false)
             }
         }
         .onDisappear(perform: handleStageDisappear)
-        .onChange(of: bottomDockHeight) { _ in publishDockHeight() }
-        .onChange(of: showFloatingComposerDock) { visible in
+        .onChange(of: bottomDockHeight) { publishDockHeight() }
+        .onChange(of: showFloatingComposerDock) { _, visible in
             if !visible {
                 bottomDockHeight = 0
                 composerHeight = 0
             }
             publishDockHeight()
         }
-        .onChange(of: store.jumpToTurnKey) { turnKey in
+        .onChange(of: store.jumpToTurnKey) { _, turnKey in
             guard let turnKey else { return }
             store.jumpToTurnKey = nil
             pendingScrollTargetTurnKey = turnKey
@@ -2246,9 +2252,7 @@ struct StreamStageView: View {
 
     private func activeEmptyOrHydratingState(topInset: CGFloat, bottomInset: CGFloat) -> some View {
         GeometryReader { viewport in
-            let centeredHeight = usesNativeScrollContentMargins
-                ? max(0, viewport.size.height - topInset - bottomInset)
-                : viewport.size.height
+            let centeredHeight = max(0, viewport.size.height - topInset - bottomInset)
 
             ScrollView {
                 VStack(spacing: OrbitSpacing.md) {
@@ -2791,9 +2795,7 @@ struct StreamStageView: View {
 
     private func newSessionZeroState(topInset: CGFloat, bottomInset: CGFloat) -> some View {
         GeometryReader { geo in
-            let centeredHeight = usesNativeScrollContentMargins
-                ? max(0, geo.size.height - topInset - bottomInset)
-                : geo.size.height
+            let centeredHeight = max(0, geo.size.height - topInset - bottomInset - OrbitSpacing.md)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 0) {
@@ -2873,7 +2875,7 @@ struct StreamStageView: View {
             .onAppear {
                 store.requestGitReposInspection(for: store.activeCwd)
             }
-            .onChange(of: store.activeCwd) { nextCwd in
+            .onChange(of: store.activeCwd) { _, nextCwd in
                 store.requestGitReposInspection(for: nextCwd)
             }
         }
@@ -3440,6 +3442,7 @@ private struct StageTurnStreamView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showDebouncedOlderSpinner = false
     @State private var scrollOwnerToken: UInt64 = 0
+    @State private var previousOldestLoadedSeq: UInt64 = 0
 
     private let bottomAnchorId = "bottom_anchor"
 
@@ -3535,9 +3538,13 @@ private struct StageTurnStreamView: View {
                     await onPullToRefresh()
                 }
                 .onAppear {
+                    previousOldestLoadedSeq = stageState.oldestLoadedSeq
                     scrollOwnerToken = scrollController.claimOwnership(forSessionId: sessionKey.ownershipId)
                     configureScrollControllerCallbacks(proxy: proxy)
                     scrollToInitialPosition(proxy: proxy)
+                }
+                .onChange(of: sessionKey) { _, _ in
+                    previousOldestLoadedSeq = stageState.oldestLoadedSeq
                 }
                 .onDisappear {
                     if scrollController.releaseOwnershipAndClearCallbacks(ifOwnerToken: scrollOwnerToken) {
@@ -3545,7 +3552,7 @@ private struct StageTurnStreamView: View {
                         turnActions.onManualDisclosureToggle = nil
                     }
                 }
-                .onChange(of: outerGeo.size.height) { [previousHeight = outerGeo.size.height] height in
+                .onChange(of: outerGeo.size.height) { previousHeight, height in
                     if height < previousHeight {
                         // Keep automatic viewport shrink compensation non-animated so it stays locked 1:1
                         // instead of competing with delayed follow retries.
@@ -3553,7 +3560,7 @@ private struct StageTurnStreamView: View {
                     }
                     scrollController.checkViewportAfterLayout()
                 }
-                .onChange(of: bottomDockHeight) { [previousHeight = bottomDockHeight] height in
+                .onChange(of: bottomDockHeight) { previousHeight, height in
                     if OrbitDockLayoutLogic.shouldRestoreBottomAnchorAfterDockGrowth(
                         wasPinnedToBottom: wasPinnedToBottom,
                         oldDockHeight: previousHeight,
@@ -3566,14 +3573,15 @@ private struct StageTurnStreamView: View {
                 .onReceive(stageState.$prependCommitVersion.removeDuplicates().dropFirst()) { _ in
                     restoreReadingAnchor(proxy: proxy)
                 }
-                .onReceive(stageState.$oldestLoadedSeq) { seq in
-                    // Captures pre-layout anchor on delta/slice commits and handles full-read fallbacks
-                    // that widen history without incrementing prependCommitVersion.
-                    if seq > 0 && seq < stageState.oldestLoadedSeq {
+                .onReceive(stageState.$oldestLoadedSeq.removeDuplicates()) { seq in
+                    // Track `previousOldestLoadedSeq` explicitly instead of relying on `@Published` `willSet` lag.
+                    let prev = previousOldestLoadedSeq
+                    previousOldestLoadedSeq = seq
+                    if prev > 0 && seq > 0 && seq < prev {
                         restoreReadingAnchor(proxy: proxy)
                     }
                 }
-                .onChange(of: pendingScrollTargetTurnKey) { targetKey in
+                .onChange(of: pendingScrollTargetTurnKey) { _, targetKey in
                     guard let key = targetKey else { return }
                     pendingScrollTargetTurnKey = nil
                     wasPinnedToBottom = false
@@ -3585,7 +3593,7 @@ private struct StageTurnStreamView: View {
                         proxy.scrollTo(targetRowId, anchor: .center)
                     }
                 }
-                .onChange(of: stageState.agentStage?.latestSeq) { _ in
+                .onChange(of: stageState.agentStage?.latestSeq) {
                     scheduleBottomFollow(proxy: proxy)
                 }
                 .onReceive(stageState.$userPromptSubmittedVersion.dropFirst()) { _ in
@@ -3601,16 +3609,16 @@ private struct StageTurnStreamView: View {
                         proxy.scrollTo(bottomAnchorId, anchor: .bottom)
                     }
                 }
-                .onChange(of: rowsVersion) { _ in
+                .onChange(of: rowsVersion) {
                     scheduleBottomFollow(proxy: proxy)
                 }
-                .onChange(of: rows.last?.id) { _ in
+                .onChange(of: rows.last?.id) {
                     scheduleBottomFollow(proxy: proxy)
                 }
-                .onChange(of: activityWaveSummary) { _ in
+                .onChange(of: activityWaveSummary) {
                     scheduleBottomFollow(proxy: proxy)
                 }
-                .onChange(of: isForegroundModalActive) { active in
+                .onChange(of: isForegroundModalActive) { _, active in
                     if active { scrollController.cancelBottomFollow() }
                     else { scheduleBottomFollow(proxy: proxy) }
                 }

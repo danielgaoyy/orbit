@@ -27,6 +27,7 @@ public struct OrbitMacPersonalAgentOverviewView: View {
 
         GeometryReader { geo in
             let canDockRail = geo.size.width >= 860
+            let primaryShowsAwayBanner = store.resolvedPersonalAgentRef != nil
 
             if canDockRail {
                 HStack(spacing: 0) {
@@ -36,6 +37,8 @@ public struct OrbitMacPersonalAgentOverviewView: View {
                     OrbitMacPersonalAgentBriefingRail(
                         store: store,
                         preferences: preferences,
+                        showsAwayBanner: !primaryShowsAwayBanner,
+                        isDocked: true,
                         onOpenSettings: onOpenSettings
                     )
                     .padding(.vertical, 14)
@@ -48,6 +51,8 @@ public struct OrbitMacPersonalAgentOverviewView: View {
                         OrbitMacPersonalAgentBriefingRail(
                             store: store,
                             preferences: preferences,
+                            showsAwayBanner: !primaryShowsAwayBanner,
+                            isDocked: true,
                             onOpenSettings: onOpenSettings
                         )
                     }

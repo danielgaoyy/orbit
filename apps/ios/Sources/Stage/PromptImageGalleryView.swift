@@ -54,6 +54,49 @@ final class OrbitPromptImageCache {
     private var mediaUrlResolver: (@Sendable (_ hostId: String, _ cwd: String, _ path: String) -> URL?)?
     private var fallbackFileReader: (@Sendable (_ hostId: String, _ cwd: String, _ path: String) async -> FfiWorkspaceFile?)?
     var activeHostId: String = ""
+    var localHostIds: Set<String> = []
+
+    nonisolated static func isPathInsideAppSandboxContainer(
+        _ path: String,
+        sandboxRoots: [String]? = nil
+    ) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return false }
+        let normalizedTarget = URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath().path
+        let roots: [String] = sandboxRoots ?? {
+            var collected: [String] = [NSTemporaryDirectory()]
+            let fm = FileManager.default
+            if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first?.path {
+                collected.append(caches)
+            }
+            if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.path {
+                collected.append(appSupport)
+            }
+            return collected
+        }()
+        for rawRoot in roots where !rawRoot.isEmpty {
+            let normRoot = URL(fileURLWithPath: rawRoot).standardizedFileURL.resolvingSymlinksInPath().path
+            guard !normRoot.isEmpty, normRoot != "/" else { continue }
+            if normalizedTarget == normRoot || normalizedTarget.hasPrefix(normRoot + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated static func canReadLocalFilesystemPath(
+        _ path: String,
+        hostId: String,
+        localHostIds: Set<String>,
+        sandboxRoots: [String]? = nil
+    ) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return false }
+        if !hostId.isEmpty && localHostIds.contains(hostId) {
+            return true
+        }
+        return isPathInsideAppSandboxContainer(trimmed, sandboxRoots: sandboxRoots)
+    }
 
     func configureMediaUrlResolver(
         _ resolver: @escaping @Sendable (_ hostId: String, _ cwd: String, _ path: String) -> URL?
@@ -155,10 +198,17 @@ final class OrbitPromptImageCache {
         }
 
         let resolvedDirectUrl = resolvedMediaUrl(hostId: hostId, cwd: cwd, path: trimmedPath)
+        let allowDirectLocalRead = Self.canReadLocalFilesystemPath(
+            trimmedPath,
+            hostId: hostId,
+            localHostIds: localHostIds
+        )
 
         let task = Task<UIImage?, Never> {
-            // Fast local-path check via streaming ImageIO URL source (no full-file Data copy in RAM).
-            if trimmedPath.hasPrefix("/") {
+            // Fast local-path check via streaming ImageIO URL source (restricted strictly to the iOS
+            // app's own sandbox container or a genuinely local host so remote `/tmp/...` paths never
+            // collide with unrelated files on the local device).
+            if allowDirectLocalRead {
                 let localDecoded: UIImage? = await Task.detached(priority: .userInitiated) {
                     let url = URL(fileURLWithPath: trimmedPath)
                     guard FileManager.default.isReadableFile(atPath: trimmedPath) else {
@@ -903,7 +953,7 @@ private struct ZoomablePromptImagePage: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
-        .onChange(of: isActivePage) { active in
+        .onChange(of: isActivePage) { _, active in
             if !active {
                 if zoomScale != 1.0 || panOffset != .zero || dragTranslation != .zero {
                     zoomScale = 1.0
@@ -917,7 +967,7 @@ private struct ZoomablePromptImagePage: View {
                 }
             }
         }
-        .onChange(of: keepDecodedImage) { shouldKeep in
+        .onChange(of: keepDecodedImage) { _, shouldKeep in
             if !shouldKeep && image != nil {
                 // Release strong reference on distant pages (>1 away) so NSCache can evict under memory pressure.
                 if previewThumbnail == nil {

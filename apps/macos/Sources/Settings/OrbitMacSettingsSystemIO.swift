@@ -64,6 +64,16 @@ enum OrbitSettingsFilePanel {
 // MARK: - Pasteboard, Private 0o600 Atomic Export & URL Guard
 
 enum OrbitSettingsPasteboard {
+    private static let redactRelayPatterns: [(regex: NSRegularExpression, replacement: String)] = [
+        (#"([?&])ft=[^&#]*"#, "$1ft=***"),
+        (#"([?&])token=[^&#]*"#, "$1token=***"),
+    ].compactMap { pattern, replacement in
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        return (regex, replacement)
+    }
+
     @MainActor
     static func copy(_ value: String) {
         let pb = NSPasteboard.general
@@ -73,15 +83,14 @@ enum OrbitSettingsPasteboard {
 
     static func redactRelayURL(_ raw: String) -> String {
         var result = raw
-        let patterns = [
-            (#"([?&])ft=[^&#]*"#, "$1ft=***"),
-            (#"([?&])token=[^&#]*"#, "$1token=***"),
-        ]
-        for (pattern, replacement) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                let range = NSRange(result.startIndex..<result.endIndex, in: result)
-                result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: replacement)
-            }
+        for item in redactRelayPatterns {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = item.regex.stringByReplacingMatches(
+                in: result,
+                options: [],
+                range: range,
+                withTemplate: item.replacement
+            )
         }
         return result
     }

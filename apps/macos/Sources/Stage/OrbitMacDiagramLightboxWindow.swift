@@ -1,6 +1,7 @@
 import AppKit
 import Observation
 import OrbitAppleDesign
+import os
 import SwiftUI
 
 // MARK: - Native Diagram Lightbox NSWindow (`25%–400%` Pinch/Scroll Zoom + Drag Pan + Source View)
@@ -52,7 +53,7 @@ public final class OrbitMacDiagramLightboxWindow: NSWindow, NSWindowDelegate {
     private let diagramLanguage: String
     private let onToast: ((String, Bool) -> Void)?
     private var highResSnapshotTask: Task<Void, Never>?
-    nonisolated(unsafe) private var eventMonitor: Any?
+    private let eventMonitorBox = OrbitDiagramEventMonitorBox()
 
     public static func present(
         title: String,
@@ -142,16 +143,7 @@ public final class OrbitMacDiagramLightboxWindow: NSWindow, NSWindowDelegate {
     }
 
     deinit {
-        if let monitor = eventMonitor {
-            let box = OrbitDiagramCleanupBox(value: monitor)
-            if Thread.isMainThread {
-                NSEvent.removeMonitor(box.value)
-            } else {
-                DispatchQueue.main.async {
-                    NSEvent.removeMonitor(box.value)
-                }
-            }
-        }
+        eventMonitorBox.invalidate()
     }
 
     public func windowWillClose(_ notification: Notification) {
@@ -166,52 +158,81 @@ public final class OrbitMacDiagramLightboxWindow: NSWindow, NSWindowDelegate {
 
     private func installMonitors() {
         removeMonitors()
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
-            guard let self, self.isKeyWindow else { return event }
-            if event.type == .scrollWheel {
-                // Allow normal vertical scrolling when viewing raw diagram source.
-                guard !self.interactionState.showSource else { return event }
-                let delta = event.scrollingDeltaY
-                if abs(delta) > 0.01 {
-                    let factor: CGFloat = event.hasPreciseScrollingDeltas ? (1.0 + delta * 0.008) : (1.0 + delta * 0.08)
-                    let clamped = min(4.0, max(0.25, self.interactionState.zoom * factor))
-                    self.interactionState.zoom = clamped
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify, .keyDown]) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, self.isKeyWindow else { return event }
+                switch event.type {
+                case .magnify:
+                    guard !self.interactionState.showSource else { return event }
+                    let factor = max(0.25, 1.0 + event.magnification)
+                    self.interactionState.zoom = min(4.0, max(0.25, self.interactionState.zoom * factor))
                     return nil
-                }
-            } else if event.type == .keyDown {
-                let mods = event.modifierFlags.intersection([.command, .control, .option])
-                guard mods.isEmpty else { return event }
-                if event.keyCode == 53 { // Esc
-                    self.close()
-                    return nil
-                }
-                guard !self.interactionState.showSource else { return event }
-                if let chars = event.charactersIgnoringModifiers {
-                    switch chars {
-                    case "+", "=":
-                        self.interactionState.zoom = min(4.0, self.interactionState.zoom + 0.25)
+
+                case .scrollWheel:
+                    // Allow normal scrolling when viewing raw diagram source.
+                    guard !self.interactionState.showSource else { return event }
+                    let flags = event.modifierFlags.intersection([.command, .option])
+                    if !flags.isEmpty {
+                        let rawDelta = event.hasPreciseScrollingDeltas
+                            ? event.scrollingDeltaY
+                            : (event.scrollingDeltaY * 10.0)
+                        if abs(rawDelta) > 0.01 {
+                            let factor = exp(rawDelta * 0.005)
+                            self.interactionState.zoom = min(4.0, max(0.25, self.interactionState.zoom * factor))
+                        }
                         return nil
-                    case "-", "_":
-                        self.interactionState.zoom = max(0.25, self.interactionState.zoom - 0.25)
+                    } else {
+                        let dx = event.hasPreciseScrollingDeltas
+                            ? event.scrollingDeltaX
+                            : (event.scrollingDeltaX * 8.0)
+                        let dy = event.hasPreciseScrollingDeltas
+                            ? event.scrollingDeltaY
+                            : (event.scrollingDeltaY * 8.0)
+                        if abs(dx) > 0.01 || abs(dy) > 0.01 {
+                            self.interactionState.pan = CGSize(
+                                width: self.interactionState.pan.width + dx,
+                                height: self.interactionState.pan.height + dy
+                            )
+                        }
                         return nil
-                    case "0":
-                        self.interactionState.zoom = 1.0
-                        self.interactionState.pan = .zero
-                        return nil
-                    default:
-                        break
                     }
+
+                case .keyDown:
+                    let mods = event.modifierFlags.intersection([.command, .control, .option])
+                    guard mods.isEmpty else { return event }
+                    if event.keyCode == 53 { // Esc
+                        self.close()
+                        return nil
+                    }
+                    guard !self.interactionState.showSource else { return event }
+                    if let chars = event.charactersIgnoringModifiers {
+                        switch chars {
+                        case "+", "=":
+                            self.interactionState.zoom = min(4.0, self.interactionState.zoom + 0.25)
+                            return nil
+                        case "-", "_":
+                            self.interactionState.zoom = max(0.25, self.interactionState.zoom - 0.25)
+                            return nil
+                        case "0":
+                            self.interactionState.zoom = 1.0
+                            self.interactionState.pan = .zero
+                            return nil
+                        default:
+                            break
+                        }
+                    }
+                    return event
+
+                default:
+                    return event
                 }
             }
-            return event
         }
+        eventMonitorBox.store(monitor)
     }
 
     private func removeMonitors() {
-        if let monitor = eventMonitor {
-            NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
-        }
+        eventMonitorBox.invalidate()
     }
 
     private func promptSaveSVG() {
@@ -242,8 +263,44 @@ public final class OrbitMacDiagramLightboxWindow: NSWindow, NSWindowDelegate {
     }
 }
 
-private struct OrbitDiagramCleanupBox<T>: @unchecked Sendable {
-    let value: T
+private final class OrbitDiagramEventMonitorBox: Sendable {
+    private struct TokenBox: @unchecked Sendable {
+        let token: Any
+    }
+
+    private let lock = OSAllocatedUnfairLock<TokenBox?>(initialState: nil)
+
+    func store(_ monitor: Any?) {
+        let next = monitor.map(TokenBox.init)
+        let prev = lock.withLock { state -> TokenBox? in
+            defer { state = next }
+            return state
+        }
+        Self.remove(prev)
+    }
+
+    func invalidate() {
+        let prev = lock.withLock { state -> TokenBox? in
+            defer { state = nil }
+            return state
+        }
+        Self.remove(prev)
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    private static func remove(_ box: TokenBox?) {
+        guard let box else { return }
+        if Thread.isMainThread {
+            NSEvent.removeMonitor(box.token)
+        } else {
+            DispatchQueue.main.async {
+                NSEvent.removeMonitor(box.token)
+            }
+        }
+    }
 }
 
 private struct OrbitMacDiagramLightboxContentView: View {
@@ -335,14 +392,14 @@ private struct OrbitMacDiagramLightboxContentView: View {
                         copiedMode == "svg" ? OrbitL10n.tr("Copied") : OrbitL10n.tr("Copy SVG"),
                         systemImage: copiedMode == "svg" ? "checkmark" : "doc.on.doc"
                     )
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(copiedMode == "svg" ? palette.added : palette.fgSecondary)
                 }
                 .buttonStyle(.borderless)
 
                 Button(action: onSaveSVG) {
                     Label(OrbitL10n.tr("Save SVG…"), systemImage: "square.and.arrow.down")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                 }
                 .buttonStyle(.borderless)
 
@@ -354,7 +411,7 @@ private struct OrbitMacDiagramLightboxContentView: View {
                             copiedMode == "source" ? OrbitL10n.tr("Copied") : OrbitL10n.tr("Copy Source"),
                             systemImage: copiedMode == "source" ? "checkmark" : "doc.on.doc"
                         )
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(copiedMode == "source" ? palette.added : palette.fgSecondary)
                     }
                     .buttonStyle(.borderless)
@@ -369,7 +426,7 @@ private struct OrbitMacDiagramLightboxContentView: View {
                         state.showSource ? OrbitL10n.tr("Diagram") : OrbitL10n.tr("Source"),
                         systemImage: state.showSource ? "eye" : "chevron.left.forwardslash.chevron.right"
                     )
-                    .font(.system(size: 11.5, weight: state.showSource ? .semibold : .regular))
+                    .font(.system(size: 12, weight: state.showSource ? .semibold : .regular))
                     .foregroundStyle(state.showSource ? palette.fgPrimary : palette.fgSecondary)
                 }
                 .buttonStyle(.borderless)
@@ -385,7 +442,7 @@ private struct OrbitMacDiagramLightboxContentView: View {
             if state.showSource {
                 ScrollView([.vertical, .horizontal], showsIndicators: true) {
                     Text(rawSource)
-                        .font(.system(size: 12.5, design: .monospaced))
+                        .font(.system(size: 13, design: .monospaced))
                         .foregroundStyle(palette.fgPrimary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)

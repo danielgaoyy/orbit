@@ -716,7 +716,7 @@ struct OrbitMacKbdBadge: View {
         HStack(spacing: compact ? 2 : 3) {
             ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
                 Text(key)
-                    .font(.system(size: compact ? 9.5 : 10, weight: .medium, design: .monospaced))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundStyle(palette.fgSecondary)
                     .padding(.horizontal, key.count == 1 ? (compact ? 4 : 4.5) : (compact ? 5 : 6))
                     .frame(minWidth: compact ? 16 : 18, minHeight: compact ? 16 : 18)
@@ -781,15 +781,14 @@ final class OrbitMacKbdTooltipController {
     private var panel: NSPanel?
     private var showTask: Task<Void, Never>?
     private var activeToken: UUID?
-    private var observerTokens: [NSObjectProtocol] = []
-    private var activeEventMonitor: Any?
+    private let dismissalObservers = OrbitNotificationObserverHolder()
+    private let transientInputMonitor = OrbitEventMonitorHolder()
 
     private init() {
         installDismissalObservers()
     }
 
     private func installDismissalObservers() {
-        let center = NotificationCenter.default
         let names: [Notification.Name] = [
             NSScrollView.willStartLiveScrollNotification,
             NSWindow.willMoveNotification,
@@ -799,18 +798,17 @@ final class OrbitMacKbdTooltipController {
             NSApplication.didResignActiveNotification,
         ]
         for name in names {
-            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            dismissalObservers.observe(name: name, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.hide()
                 }
             }
-            observerTokens.append(token)
         }
     }
 
     private func installTransientInputMonitorIfNeeded() {
-        guard activeEventMonitor == nil else { return }
-        activeEventMonitor = NSEvent.addLocalMonitorForEvents(
+        guard !transientInputMonitor.isActive else { return }
+        transientInputMonitor.installLocal(
             matching: [.keyDown, .scrollWheel, .leftMouseDown, .rightMouseDown]
         ) { [weak self] event in
             self?.hide()
@@ -819,10 +817,7 @@ final class OrbitMacKbdTooltipController {
     }
 
     private func removeTransientInputMonitor() {
-        if let monitor = activeEventMonitor {
-            NSEvent.removeMonitor(monitor)
-            activeEventMonitor = nil
-        }
+        transientInputMonitor.invalidate()
     }
 
     private struct TooltipContentView: View {
@@ -833,7 +828,7 @@ final class OrbitMacKbdTooltipController {
         var body: some View {
             HStack(spacing: 7) {
                 Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
                 if let shortcut, !shortcut.isEmpty {

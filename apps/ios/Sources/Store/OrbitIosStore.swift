@@ -14,7 +14,12 @@ public final class OrbitIosStore: ObservableObject {
 
     // Fleet & Host State
     @Published public internal(set) var hosts: [FfiHostCard] = [] {
-        didSet { refreshCachedActiveScheduleCount() }
+        didSet {
+            refreshCachedActiveScheduleCount()
+            OrbitPromptImageCache.shared.localHostIds = Set(
+                hosts.lazy.filter(\.isLocal).map(\.hostId)
+            )
+        }
     }
     @Published public internal(set) var projects: [FfiClientProject] = []
     @Published public internal(set) var projectOrder: [String] = []
@@ -223,7 +228,9 @@ public final class OrbitIosStore: ObservableObject {
     var workspaceEventRecency: [WorkspaceEventsKey] = []
     @Published var workspaceEventsCache: [WorkspaceEventsKey: [FfiWorkspaceEvent]] = [:]
     @Published var workspaceBoardsCache: [WorkspaceEventsKey: FfiWorkspaceBoardSnapshot] = [:]
+    var absentWorkspaceBoardKeys: Set<WorkspaceEventsKey> = []
     var inflightWorkspaceBoardKeys: Set<WorkspaceEventsKey> = []
+    var inflightScheduleRunKeys: Set<String> = []
     var workspaceConflictCounts: [WorkspaceEventsKey: Int] = [:]
     var workspaceFileLoadEpoch: UInt64 = 0
     @Published public internal(set) var hostDefaultComposerSelections: [String: OrbitHostDefaultComposerSelection] = [:]
@@ -255,7 +262,7 @@ public final class OrbitIosStore: ObservableObject {
     public let composerDomainStore = OrbitComposerDomainStore()
     public let timelineChangedSubject = PassthroughSubject<(hostId: String, agentId: String), Never>()
     public let hostChangedSubject = PassthroughSubject<String, Never>()
-    @Published internal(set) var pendingSheetDestinations: [OrbitSheetDestination] = []
+    @Published var pendingSheetDestinations: [OrbitSheetDestination] = []
     public var pendingSheetDestination: OrbitSheetDestination? { pendingSheetDestinations.first }
     @Published public var isDemoChatMode: Bool = false
     @Published public var stageFindQuery: String = ""
@@ -500,6 +507,9 @@ public final class OrbitIosStore: ObservableObject {
     var hasPendingStageFetch = false
     var pendingFullStageFetch = false
     var isAppInBackground = false
+    var needsForegroundResync = false
+    var needsForegroundUiPrefsResync = false
+    var backgroundChangedHostIds: Set<String> = []
     var foregroundGeneration: UInt64 = 0
     var isBatchingModelSelection = false
     var needsModelSelectionRefreshAfterBatch = false
@@ -1022,21 +1032,31 @@ public final class OrbitIosStore: ObservableObject {
         if !workspaceFileCache.isEmpty { workspaceFileCache = [:] }
         if !workspaceEventsCache.isEmpty { workspaceEventsCache = [:] }
         if !workspaceBoardsCache.isEmpty { workspaceBoardsCache = [:] }
+        absentWorkspaceBoardKeys.removeAll()
         if !subagentTimelinesCache.isEmpty { subagentTimelinesCache = [:] }
         if !scheduleRunsCache.isEmpty { scheduleRunsCache = [:] }
+        inflightScheduleRunKeys.removeAll()
         if isGitRepoCache.count > 32 { isGitRepoCache = [:] }
         if !gitReposInspectionCache.isEmpty { gitReposInspectionCache = [:] }
         if !failedUploadPayloadsByContextId.isEmpty { failedUploadPayloadsByContextId = [:] }
         if !composerUploadStates.isEmpty { composerUploadStates = [:] }
+        OrbitBoardDraftStore.shared.pruneOnMemoryWarning()
+        OrbitPtyDraftStore.shared.pruneOnMemoryWarning()
     }
 
     // MARK: - Computed Helpers
 
     public var activeHost: FfiHostCard? {
-        if let hid = selectedHostId {
-            return hosts.first(where: { $0.hostId == hid }) ?? currentHostDetail?.host
+        guard let hid = selectedHostId, !hid.isEmpty else {
+            return nil
         }
-        return hosts.first
+        if let found = hosts.first(where: { $0.hostId == hid }) {
+            return found
+        }
+        if let detailHost = currentHostDetail?.host, detailHost.hostId == hid {
+            return detailHost
+        }
+        return nil
     }
 
     public var activeAgent: FfiAgentCard? {
@@ -1350,9 +1370,18 @@ public final class OrbitIosStore: ObservableObject {
         return localList
     }
 
+    public var activeScopedGitReview: FfiGitReview? {
+        guard let hid = selectedHostId,
+              let review = gitReview,
+              review.hostId == hid,
+              OrbitPathLogic.areCanonicalPathsEqual(review.cwd, activeCwd) else {
+            return nil
+        }
+        return review
+    }
+
     public var activeGitBranch: String? {
-        if let review = gitReview, review.hostId == selectedHostId,
-           OrbitPathLogic.areCanonicalPathsEqual(review.cwd, activeCwd),
+        if let review = activeScopedGitReview,
            let branch = review.branch, !branch.isEmpty {
             return branch
         }
@@ -1370,12 +1399,15 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public var diffTotals: (additions: UInt32, deletions: UInt32, fileCount: Int) {
-        if let review = gitReview, !review.diffFiles.isEmpty {
+        if let review = activeScopedGitReview, !review.diffFiles.isEmpty {
             let add = review.diffFiles.reduce(UInt32(0)) { OrbitNumericSafety.saturatingAdd($0, $1.additions) }
             let del = review.diffFiles.reduce(UInt32(0)) { OrbitNumericSafety.saturatingAdd($0, $1.deletions) }
             return (add, del, review.diffFiles.count)
         }
-        if let turnDiffs = agentStage?.sessionTurnDiffs, !turnDiffs.isEmpty {
+        if selectedAgentId != nil,
+           agentStageHostId == selectedHostId,
+           let turnDiffs = agentStage?.sessionTurnDiffs,
+           !turnDiffs.isEmpty {
             let add = turnDiffs.reduce(UInt32(0)) { OrbitNumericSafety.saturatingAdd($0, $1.additions) }
             let del = turnDiffs.reduce(UInt32(0)) { OrbitNumericSafety.saturatingAdd($0, $1.deletions) }
             return (add, del, turnDiffs.count)
@@ -1531,11 +1563,12 @@ public final class OrbitIosStore: ObservableObject {
     public func togglePinThread(hostId: String, agentId: String) {
         hapticLight()
         guard let core else { return }
-        coreWriteQueue.async { [weak self] in
-            _ = core.togglePinAgent(hostId: hostId, agentId: agentId)
-            Task { @MainActor [weak self] in
-                self?.refreshSidebar()
+        Task { @MainActor [weak self] in
+            await OrbitCoreExecutor.shared.run(lane: .localStore) {
+                _ = core.togglePinAgent(hostId: hostId, agentId: agentId)
             }
+            guard let self, self.core === core else { return }
+            self.refreshSidebar()
         }
     }
 
@@ -1907,10 +1940,19 @@ public final class OrbitIosStore: ObservableObject {
         isAppInBackground = false
         foregroundGeneration &+= 1
         let generation = foregroundGeneration
+        let hadBackgroundResync = needsForegroundResync
+        let dirtyPrefs = needsForegroundUiPrefsResync
+        let dirtyHosts = backgroundChangedHostIds
+        needsForegroundResync = false
+        needsForegroundUiPrefsResync = false
+        backgroundChangedHostIds.removeAll()
         refreshPasteboardAvailability()
         guard let core else {
             pendingForegroundAfterCoreReady = true
             return
+        }
+        if dirtyPrefs {
+            hydrateUiPreferencesFromCore()
         }
         if let host = activeHost, host.connectionState != .disconnected, let agentId = selectedAgentId {
             reloadAgentStage(hostId: host.hostId, agentId: agentId)
@@ -1924,13 +1966,28 @@ public final class OrbitIosStore: ObservableObject {
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
                     guard let self, self.foregroundGeneration == generation, !self.isAppInBackground else { return }
+                    var hostsToReload = dirtyHosts
                     if let host = self.selectedHostId {
-                        self.reloadHostDetail(host)
+                        hostsToReload.insert(host)
                         if self.isHostOnlineWithDraftSync(host) {
                             self.reconcileRemoteSyncedComposerDrafts(forHostId: host)
                         }
                     }
+                    for hid in hostsToReload {
+                        self.reloadHostDetail(hid)
+                    }
                     self.reloadFleet()
+                    if hadBackgroundResync {
+                        self.refreshSidebar()
+                        if let host = self.selectedHostId {
+                            if self.isGitReviewStale || self.isWorkspaceFilesStale {
+                                self.scheduleCoalescedGitAndFilesRefresh(hostId: host)
+                            }
+                            if self.activeSheet?.isPty == true {
+                                self.scheduleCoalescedTerminalRefresh(hostId: host)
+                            }
+                        }
+                    }
                 }
             }
             let localUri = core.discoverLocalDaemonUri()
@@ -1950,10 +2007,42 @@ public final class OrbitIosStore: ObservableObject {
         UIApplication.shared.endBackgroundTask(token)
     }
 
+    private func cancelPendingBackgroundUiReloadWorkItems() {
+        if pendingTimelineRefreshWorkItem != nil || isTimelineRefreshCoalescing {
+            pendingTimelineRefreshWorkItem?.cancel()
+            pendingTimelineRefreshWorkItem = nil
+            isTimelineRefreshCoalescing = false
+            needsForegroundResync = true
+        }
+        if pendingFleetHostCoalesceWorkItem != nil || pendingFleetReloadNeeded || !pendingHostDetailRefreshIds.isEmpty {
+            pendingFleetHostCoalesceWorkItem?.cancel()
+            pendingFleetHostCoalesceWorkItem = nil
+            backgroundChangedHostIds.formUnion(pendingHostDetailRefreshIds)
+            pendingHostDetailRefreshIds.removeAll()
+            pendingFleetReloadNeeded = false
+            pendingCloudSyncRefreshNeeded = false
+            needsForegroundResync = true
+        }
+        if pendingGitRefreshWorkItem != nil {
+            pendingGitRefreshWorkItem?.cancel()
+            pendingGitRefreshWorkItem = nil
+            isGitReviewStale = true
+            isWorkspaceFilesStale = true
+            needsForegroundResync = true
+        }
+        if pendingTerminalRefreshWorkItem != nil || pendingTerminalDeltaHostId != nil {
+            pendingTerminalRefreshWorkItem?.cancel()
+            pendingTerminalRefreshWorkItem = nil
+            pendingTerminalDeltaHostId = nil
+            needsForegroundResync = true
+        }
+    }
+
     public func onBackground() {
         isAppInBackground = true
         foregroundGeneration &+= 1
         pendingForegroundAfterCoreReady = false
+        cancelPendingBackgroundUiReloadWorkItems()
         saveCurrentComposerDraft()
         flushPersistedComposerDraftsNow()
         guard let core else { return }
@@ -2276,6 +2365,34 @@ public final class OrbitIosStore: ObservableObject {
     // MARK: - Core Event Handling
 
     func handleCoreEvent(_ event: FfiCoreEvent) {
+        if isAppInBackground {
+            needsForegroundResync = true
+            switch event {
+            case .fleetChanged:
+                break
+            case let .hostChanged(_, hostId):
+                backgroundChangedHostIds.insert(hostId)
+                if let key = openProviderTimelineByHost[hostId] {
+                    dirtyProviderTimelines.insert(key)
+                }
+            case let .timelineChanged(_, hostId, agentId):
+                stageState.signalOlderHistory(hostId: hostId, agentId: agentId)
+                backgroundChangedHostIds.insert(hostId)
+            case let .gitChanged(_, hostId, _):
+                if hostId == selectedHostId {
+                    isGitReviewStale = true
+                    isWorkspaceFilesStale = true
+                }
+            case .terminalChanged:
+                break
+            case let .composerDraftChanged(_, hostId, _):
+                backgroundChangedHostIds.insert(hostId)
+            case .uiPreferencesChanged:
+                needsForegroundUiPrefsResync = true
+            }
+            return
+        }
+
         switch event {
         case .fleetChanged:
             scheduleCoalescedFleetHostReload(
@@ -3537,6 +3654,7 @@ public final class OrbitIosStore: ObservableObject {
             draftWorktreeRepoPath = nil
             gitReview = nil
             terminalScreen = nil
+            resetSelectedHostTransientProjections()
             if let hostDefault = hostDefaultComposerSelections[hostId] {
                 selectedProvider = hostDefault.provider
                 selectedModel = hostDefault.modelId
@@ -4501,6 +4619,7 @@ public final class OrbitIosStore: ObservableObject {
         currentHostDetail = hostDetailsByHostId[clean]
         gitReview = nil
         terminalScreen = nil
+        resetSelectedHostTransientProjections()
         if let hostDefault = hostDefaultComposerSelections[clean] {
             selectedProvider = hostDefault.provider
             selectedModel = hostDefault.modelId
@@ -4781,8 +4900,10 @@ public final class OrbitIosStore: ObservableObject {
             ?? activeAgent?.title
             ?? "Conversation"
         if let core {
-            coreWriteQueue.async {
-                core.archiveAgent(hostId: hid, agentId: agentId)
+            Task {
+                await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                    core.archiveAgent(hostId: hid, agentId: agentId)
+                }
             }
         }
         if selectedAgentId == agentId && hid == selectedHostId {
@@ -4827,12 +4948,13 @@ public final class OrbitIosStore: ObservableObject {
             UserDefaults.standard.set(Array(archivedSubagentKeys), forKey: Self.archivedSubagentsDefaultsKey)
         }
         if let core {
-            coreWriteQueue.async { [weak self] in
-                core.unarchiveAgent(hostId: undo.hostId, agentId: undo.agentId)
-                Task { @MainActor [weak self] in
-                    self?.reloadHostDetail(undo.hostId)
-                    self?.refreshSidebar()
+            Task { @MainActor [weak self] in
+                await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                    core.unarchiveAgent(hostId: undo.hostId, agentId: undo.agentId)
                 }
+                guard let self, self.core === core else { return }
+                self.reloadHostDetail(undo.hostId)
+                self.refreshSidebar()
             }
         }
         hapticSuccess()
@@ -5136,62 +5258,68 @@ public final class OrbitIosStore: ObservableObject {
     public func pairHost(uri: String) -> Bool {
         let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        guard let core else {
-            lastError = OrbitL10n.tr("Orbit core is not ready.")
-            hapticWarning()
-            return false
-        }
-        do {
-            let card = try core.pairHost(pairingUri: trimmed)
-            lastError = nil
-            hapticSuccess()
-            reloadFleet()
-            selectHost(card.hostId)
-            showToast(OrbitL10n.fmt("Connected to %@", card.displayName))
+        guard core != nil else {
+            pendingLaunchPairUri = trimmed
             return true
-        } catch {
-            lastError = OrbitErrorFormatter.humanize(error)
-            hapticWarning()
-            return false
         }
+        pairHostAsync(uri: trimmed, onResult: { [weak self] ok, err in
+            guard let self else { return }
+            if ok {
+                if self.activeSheet == .qrPair {
+                    self.activeSheet = nil
+                }
+            } else if let err {
+                self.lastError = err
+                self.showToast(err, isWarning: true)
+            }
+        })
+        return true
     }
 
-    public func pairHostAsync(uri: String, onComplete: ((Bool) -> Void)? = nil) {
+    public func pairHostAsync(
+        uri: String,
+        onComplete: ((Bool) -> Void)? = nil,
+        onResult: ((Bool, String?) -> Void)? = nil
+    ) {
         let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             onComplete?(false)
+            onResult?(false, nil)
             return
         }
         guard let core else {
             pendingLaunchPairUri = trimmed
             onComplete?(true)
+            onResult?(true, nil)
             return
         }
-        coreWriteQueue.async { [weak self] in
+        Task { @MainActor [weak self] in
             do {
-                let card = try core.pairHost(pairingUri: trimmed)
-                Task { @MainActor [weak self] in
-                    guard let self else {
-                        onComplete?(false)
-                        return
-                    }
-                    self.lastError = nil
-                    self.hapticSuccess()
-                    self.reloadFleet()
-                    self.selectHost(card.hostId)
-                    self.showToast(OrbitL10n.fmt("Connected to %@", card.displayName))
-                    onComplete?(true)
+                let card: FfiHostCard = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                    try core.pairHost(pairingUri: trimmed)
                 }
-            } catch {
-                Task { @MainActor [weak self] in
-                    guard let self else {
-                        onComplete?(false)
-                        return
-                    }
-                    self.lastError = OrbitErrorFormatter.humanize(error)
-                    self.hapticWarning()
+                guard let self, self.core === core else {
                     onComplete?(false)
+                    onResult?(false, nil)
+                    return
                 }
+                self.lastError = nil
+                self.hapticSuccess()
+                self.reloadFleet()
+                self.selectHost(card.hostId)
+                self.showToast(OrbitL10n.fmt("Connected to %@", card.displayName))
+                onComplete?(true)
+                onResult?(true, nil)
+            } catch {
+                let msg = OrbitErrorFormatter.humanize(error)
+                if let self {
+                    if onResult == nil {
+                        self.lastError = msg
+                    }
+                    self.hapticWarning()
+                }
+                onComplete?(false)
+                onResult?(false, msg)
             }
         }
     }
@@ -5270,15 +5398,22 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public func removeHost(_ hostId: String) {
-        do {
-            guard let core else { return }
-            try core.removeHost(hostId: hostId)
-            purgeHostCaches(hostId)
-            reloadFleet()
-            hapticMedium()
-            showToast(OrbitL10n.tr("Removed host"))
-        } catch {
-            lastError = OrbitErrorFormatter.humanize(error)
+        guard let core else { return }
+        Task { @MainActor [weak self] in
+            do {
+                try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                    try core.removeHost(hostId: hostId)
+                }
+                guard let self, self.core === core else { return }
+                self.purgeHostCaches(hostId)
+                self.reloadFleet()
+                self.hapticMedium()
+                self.showToast(OrbitL10n.tr("Removed host"))
+            } catch {
+                guard let self, self.core === core else { return }
+                self.lastError = OrbitErrorFormatter.humanize(error)
+                self.hapticWarning()
+            }
         }
     }
 
@@ -5287,7 +5422,39 @@ public final class OrbitIosStore: ObservableObject {
         if cachedActiveScheduleCount != count { cachedActiveScheduleCount = count }
     }
 
+    func resetSelectedHostTransientProjections() {
+        if !goalRuns.isEmpty { goalRuns = [] }
+        if !monitorWatches.isEmpty { monitorWatches = [] }
+        if !conditionalTimers.isEmpty { conditionalTimers = [] }
+        if !workflowRuns.isEmpty { workflowRuns = [] }
+        if !permissionRules.isEmpty { permissionRules = [] }
+        if guardianConfigSnapshot != nil { guardianConfigSnapshot = nil }
+        if automationsLoading { automationsLoading = false }
+        if gitPrStatus != nil { gitPrStatus = nil }
+        if !gitStashes.isEmpty { gitStashes = [] }
+        if !gitConflicts.isEmpty { gitConflicts = [] }
+        if gitRebaseStatus != nil { gitRebaseStatus = nil }
+        if gitWriteBusy { gitWriteBusy = false }
+        if gitWriteError != nil { gitWriteError = nil }
+        gitWriteMetadataGeneration &+= 1
+        if pushDevicesSnapshot != nil { pushDevicesSnapshot = nil }
+        if pushBusy { pushBusy = false }
+        if !scheduleRunsCache.isEmpty { scheduleRunsCache = [:] }
+        inflightScheduleRunKeys.removeAll()
+        if personalAgentBriefing != nil { personalAgentBriefing = nil }
+    }
+
     func purgeHostCaches(_ hostId: String) {
+        if selectedHostId == hostId {
+            resetSelectedHostTransientProjections()
+        }
+        let schedulePrefix = "\(hostId)\u{1F}"
+        let filteredSchedules = scheduleRunsCache.filter {
+            !$0.key.hasPrefix(schedulePrefix)
+        }
+        if scheduleRunsCache != filteredSchedules {
+            scheduleRunsCache = filteredSchedules
+        }
         stageState.evictCachedSessions(hostId: hostId)
         onlineDraftSyncHostIds.remove(hostId)
         remoteSyncedComposerScopesByHost.removeValue(forKey: hostId)
@@ -5321,6 +5488,8 @@ public final class OrbitIosStore: ObservableObject {
         workspaceEventRecency.removeAll { $0.hostId == hostId }
         workspaceConflictCounts = workspaceConflictCounts.filter { $0.key.hostId != hostId }
         inflightWorkspaceBoardKeys = inflightWorkspaceBoardKeys.filter { $0.hostId != hostId }
+        absentWorkspaceBoardKeys = absentWorkspaceBoardKeys.filter { $0.hostId != hostId }
+        inflightScheduleRunKeys = inflightScheduleRunKeys.filter { !$0.hasPrefix("\(hostId)\u{1F}") }
         let boards = workspaceBoardsCache.filter { $0.key.hostId != hostId }
         if workspaceBoardsCache != boards { workspaceBoardsCache = boards }
         let events = workspaceEventsCache.filter { $0.key.hostId != hostId }
@@ -5340,6 +5509,8 @@ public final class OrbitIosStore: ObservableObject {
         }
         if pendingTerminalDeltaHostId == hostId { pendingTerminalDeltaHostId = nil }
         terminalState.purge(hostId: hostId)
+        OrbitBoardDraftStore.shared.purgeHost(hostId)
+        OrbitPtyDraftStore.shared.purgeHost(hostId)
         backgroundDecisionCache = backgroundDecisionCache.filter { $0.key.hostId != hostId }
         sideQuestionHydrationTokens = sideQuestionHydrationTokens.filter { !$0.key.hasPrefix(prefix) }
         for key in Array(sideQuestionsByScope.keys) where key.hasPrefix(prefix) {
@@ -5862,8 +6033,12 @@ public final class OrbitIosStore: ObservableObject {
 
     /// Merges staged, unstaged, and untracked changes accurately per `OrbitGitReviewScope`.
     public func effectiveGitDiffFiles(for scope: OrbitGitReviewScope) -> [FfiDiffFile] {
-        guard let review = gitReview else {
-            if scope != .staged, let sessionDiffs = agentStage?.sessionTurnDiffs, !sessionDiffs.isEmpty {
+        guard let review = activeScopedGitReview else {
+            if scope != .staged,
+               selectedAgentId != nil,
+               agentStageHostId == selectedHostId,
+               let sessionDiffs = agentStage?.sessionTurnDiffs,
+               !sessionDiffs.isEmpty {
                 return sessionDiffs
             }
             return []
@@ -6365,27 +6540,27 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public func hapticLight() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        OrbitHaptics.trigger(.light)
     }
 
     public func hapticSelection() {
-        UISelectionFeedbackGenerator().selectionChanged()
+        OrbitHaptics.trigger(.selection)
     }
 
     public func hapticMedium() {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        OrbitHaptics.trigger(.action)
     }
 
     public func hapticRigid() {
-        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+        OrbitHaptics.trigger(.action)
     }
 
     public func hapticSuccess() {
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        OrbitHaptics.trigger(.success)
     }
 
     public func hapticWarning() {
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        OrbitHaptics.trigger(.warning)
     }
 
     // MARK: - App Short Version (Release Version Sync Anchor)
@@ -6394,43 +6569,25 @@ public final class OrbitIosStore: ObservableObject {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.16.3"
     }
 
-    // MARK: - Native Diagram Rendering & Bounded Cache
-
-    var diagramRenderCache: [String: FfiRenderDiagramView] = [:]
-    var diagramRenderCacheOrder: [String] = []
-    let diagramRenderCacheLimit = 96
+    // MARK: - Native Diagram Rendering Unified onto OrbitDiagramDiskCache
 
     public func renderDiagram(
         kind: FfiDiagramKind,
         source: String,
         isDark: Bool
     ) async -> FfiRenderDiagramView? {
-        let key = "\(kind)::\(isDark ? "dark" : "light")::\(source)"
-        if let hit = diagramRenderCache[key] {
-            if let pos = diagramRenderCacheOrder.firstIndex(of: key) {
-                diagramRenderCacheOrder.remove(at: pos)
-                diagramRenderCacheOrder.append(key)
-            }
+        let hashKey = OrbitDiagramDiskCache.hashKey(kind: kind, isDark: isDark, rawCode: source)
+        if let hit = OrbitDiagramDiskCache.shared.cachedRenderInMemory(hashKey: hashKey) {
             return hit
         }
         guard let coreRef = core else { return nil }
         let theme: FfiDiagramTheme = isDark ? .dark : .light
-        let result = await Task.detached(priority: .userInitiated) {
+        let result = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             coreRef.renderDiagram(
                 req: FfiRenderDiagramRequest(kind: kind, source: source, theme: theme)
             )
-        }.value
-        if diagramRenderCache[key] == nil,
-           diagramRenderCacheOrder.count >= diagramRenderCacheLimit,
-           let oldest = diagramRenderCacheOrder.first {
-            diagramRenderCacheOrder.removeFirst()
-            diagramRenderCache.removeValue(forKey: oldest)
         }
-        if let pos = diagramRenderCacheOrder.firstIndex(of: key) {
-            diagramRenderCacheOrder.remove(at: pos)
-        }
-        diagramRenderCacheOrder.append(key)
-        diagramRenderCache[key] = result
+        OrbitDiagramDiskCache.shared.storeRender(result, hashKey: hashKey)
         return result
     }
 

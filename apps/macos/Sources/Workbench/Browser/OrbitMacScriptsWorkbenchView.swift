@@ -168,9 +168,9 @@ struct OrbitMacScriptsWorkbenchView: View {
                     if let proxyUrl = script.proxyUrl, !proxyUrl.isEmpty, script.status == .running {
                         Button {
                             if !scope.isLocalHost, let port = script.port {
-                                openTunneledPreview(scriptName: script.name, port: port, hostId: scope.hostId)
+                                openTunneledPreview(scriptName: script.name, port: port, scope: scope)
                             } else {
-                                store.openInspectorTab(.browser, title: script.name, targetId: proxyUrl)
+                                scope.openInspectorTab(.browser, title: script.name, targetId: proxyUrl, store: store)
                             }
                         } label: {
                             HStack(spacing: 4) {
@@ -203,7 +203,7 @@ struct OrbitMacScriptsWorkbenchView: View {
                     if !scope.isLocalHost, let port = script.port, script.status == .running {
                         let isTunneling = tunnelingScriptNames.contains(script.name)
                         Button {
-                            openTunneledPreview(scriptName: script.name, port: port, hostId: scope.hostId)
+                            openTunneledPreview(scriptName: script.name, port: port, scope: scope)
                         } label: {
                             HStack(spacing: 4) {
                                 if isTunneling {
@@ -242,7 +242,7 @@ struct OrbitMacScriptsWorkbenchView: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            store.openInspectorTab(.terminal, title: script.name, targetId: tid)
+                            scope.openInspectorTab(.terminal, title: script.name, targetId: tid, store: store)
                         } label: {
                             Label(OrbitL10n.tr("Terminal"), systemImage: "terminal")
                                 .font(.system(size: 11, weight: .medium))
@@ -357,13 +357,13 @@ struct OrbitMacScriptsWorkbenchView: View {
         }
     }
 
-    private func openTunneledPreview(scriptName: String, port: UInt16, hostId: String) {
-        guard !hostId.isEmpty else { return }
+    private func openTunneledPreview(scriptName: String, port: UInt16, scope: OrbitInspectorTabScopeContext) {
+        guard !scope.hostId.isEmpty else { return }
         tunnelingScriptNames.insert(scriptName)
         Task { @MainActor in
             defer { tunnelingScriptNames.remove(scriptName) }
-            if let localUrl = await store.openRemotePreviewTunnel(hostId: hostId, port: port), !localUrl.isEmpty {
-                store.openInspectorTab(.browser, title: scriptName, targetId: localUrl)
+            if let localUrl = await store.openRemotePreviewTunnel(hostId: scope.hostId, port: port), !localUrl.isEmpty {
+                scope.openInspectorTab(.browser, title: scriptName, targetId: localUrl, store: store)
             }
         }
     }
@@ -389,7 +389,7 @@ private struct OrbitScriptAnsiLogTailView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
                         ForEach(Array(parsedLines.enumerated()), id: \.offset) { _, line in
-                            Text(ansiAttributedString(line))
+                            Text(OrbitAnsiAttributedRenderer.render(line: line, fontSize: 11, palette: palette))
                                 .textSelection(.enabled)
                         }
                     }
@@ -422,53 +422,17 @@ private struct OrbitScriptAnsiLogTailView: View {
         if !localTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             rawText = localTail
         } else {
-            let remoteLines = await store.fetchHostTerminalScrollbackLines(hostId: hostId)
+            let remoteLines = await store.fetchTerminalScrollbackLines(hostId: hostId, terminalId: terminalId)
             rawText = remoteLines.suffix(40).joined(separator: "\n")
         }
         guard !Task.isCancelled else { return }
-        let parsed = OrbitAnsiParser.parseLogLines(rawText)
+        let parsed = await Task.detached(priority: .utility) {
+            OrbitAnsiParser.parseLogLines(rawText)
+        }.value
+        guard !Task.isCancelled else { return }
         if parsed != parsedLines {
             parsedLines = parsed
         }
-    }
-
-    private func ansiAttributedString(_ line: OrbitParsedAnsiLogLine) -> AttributedString {
-        guard let spans = line.spans, !spans.isEmpty else {
-            var plain = AttributedString(line.plain.isEmpty ? " " : line.plain)
-            plain.swiftUI.font = .system(size: 11, design: .monospaced)
-            plain.swiftUI.foregroundColor = palette.fgPrimary
-            return plain
-        }
-        var combined = AttributedString()
-        for span in spans {
-            var segment = AttributedString(span.text)
-            var font = Font.system(size: 11, design: .monospaced)
-            if span.style?.bold == true {
-                font = font.bold()
-            }
-            if span.style?.italic == true {
-                font = font.italic()
-            }
-            segment.swiftUI.font = font
-
-            if let fg = span.style?.fg {
-                let color = Color(hex: OrbitAnsiParser.resolveColorHex(fg, isDark: palette.isDark))
-                segment.swiftUI.foregroundColor = span.style?.dim == true ? color.opacity(0.65) : color
-            } else {
-                segment.swiftUI.foregroundColor = span.style?.dim == true ? palette.fgMuted : palette.fgPrimary
-            }
-            if let bg = span.style?.bg {
-                segment.swiftUI.backgroundColor = Color(hex: OrbitAnsiParser.resolveColorHex(bg, isDark: palette.isDark))
-            }
-            if span.style?.underline == true {
-                segment.swiftUI.underlineStyle = .single
-            }
-            if span.style?.strike == true {
-                segment.swiftUI.strikethroughStyle = .single
-            }
-            combined.append(segment)
-        }
-        return combined
     }
 }
 
@@ -619,6 +583,8 @@ public struct OrbitPluginAstSpec: Decodable, Equatable, Sendable {
 
 public struct OrbitMacWorkspacePluginsPopover: View {
     @Bindable var store: OrbitMacAppStore
+    var tab: OrbitSidePanelTab?
+    var paneSlot: Int
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var plugins: [FfiInstalledPlugin] = []
@@ -627,6 +593,18 @@ public struct OrbitMacWorkspacePluginsPopover: View {
 
     public init(store: OrbitMacAppStore) {
         self.store = store
+        self.tab = nil
+        self.paneSlot = 0
+    }
+
+    init(
+        store: OrbitMacAppStore,
+        tab: OrbitSidePanelTab? = nil,
+        paneSlot: Int = 0
+    ) {
+        self.store = store
+        self.tab = tab
+        self.paneSlot = paneSlot
     }
 
     private var palette: OrbitPalette {
@@ -636,8 +614,19 @@ public struct OrbitMacWorkspacePluginsPopover: View {
         return colorScheme == .dark ? .raycastObsidian : .light
     }
 
+    private var scope: OrbitInspectorTabScopeContext {
+        let effectiveTab = tab
+            ?? (store.workbench.focusedInspectorSlot == 1 ? store.sidePanel.splitSecondaryTab : nil)
+            ?? store.sidePanel.activeTab
+        return OrbitInspectorTabScopeContext.resolve(tab: effectiveTab, paneSlot: paneSlot, store: store)
+    }
+
     private var hostId: String {
-        store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId ?? ""
+        scope.hostId
+    }
+
+    private var scopedCwd: String {
+        scope.effectiveCwd
     }
 
     private var workspacePlugins: [FfiInstalledPlugin] {
@@ -713,6 +702,7 @@ public struct OrbitMacWorkspacePluginsPopover: View {
                         OrbitPluginSlotRendererCard(
                             store: store,
                             hostId: hostId,
+                            cwd: scopedCwd,
                             plugin: plugin,
                             slotDecl: slotDecl,
                             palette: pal
@@ -752,6 +742,7 @@ public struct OrbitMacWorkspacePluginsPopover: View {
 private struct OrbitPluginSlotRendererCard: View {
     @Bindable var store: OrbitMacAppStore
     let hostId: String
+    let cwd: String
     let plugin: FfiInstalledPlugin
     let slotDecl: FfiOrbitPluginUiSlotDecl
     let palette: OrbitPalette
@@ -843,7 +834,7 @@ private struct OrbitPluginSlotRendererCard: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
-        .task(id: "\(hostId)::\(plugin.manifest.id)::\(slotJsonString)::\(store.activeCwd)") {
+        .task(id: "\(hostId)::\(plugin.manifest.id)::\(slotJsonString)::\(cwd)") {
             await renderPluginUI(actionId: nil, payloadJson: nil)
         }
     }
@@ -864,14 +855,14 @@ private struct OrbitPluginSlotRendererCard: View {
         let hid = hostId
         let pid = plugin.manifest.id
         let slot = slotJsonString
-        let cwd = store.activeCwd
+        let targetCwd = cwd
         do {
             let json = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.renderPluginUiJson(
                     hostId: hid,
                     pluginId: pid,
                     slotJson: slot,
-                    cwd: cwd.isEmpty ? nil : cwd,
+                    cwd: targetCwd.isEmpty ? nil : targetCwd,
                     actionId: actionId,
                     payloadJson: payloadJson
                 )
@@ -913,7 +904,7 @@ private struct OrbitPluginSlotRendererCard: View {
             defer { busyActionId = nil }
             let hid = hostId
             let pid = plugin.manifest.id
-            let cwd = store.activeCwd
+            let targetCwd = cwd
             do {
                 let output = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     try desktop.invokePluginOpJson(
@@ -921,7 +912,7 @@ private struct OrbitPluginSlotRendererCard: View {
                         pluginId: pid,
                         op: actionId,
                         argsJson: mergedJson,
-                        cwd: cwd.isEmpty ? nil : cwd
+                        cwd: targetCwd.isEmpty ? nil : targetCwd
                     )
                 }
                 lastOpOutput = output

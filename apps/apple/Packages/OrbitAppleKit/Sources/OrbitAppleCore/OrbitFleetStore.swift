@@ -46,12 +46,22 @@ public final class OrbitFleetStore {
     public var filter: FfiSidebarThreadFilter = .all
     public var searchQuery: String = ""
 
+    private struct HostDetailFlight {
+        var task: Task<Void, Never>
+        var pendingTrailingLane: OrbitCoreLane?
+        var activeWaiters: Set<UInt64>
+    }
+
     @ObservationIgnored
     private var overviewGeneration: UInt64 = 0
     @ObservationIgnored
     private var sidebarGeneration: UInt64 = 0
     @ObservationIgnored
-    private var hostDetailGenerationByHost: [String: UInt64] = [:]
+    private var hostDetailFlightsByHost: [String: HostDetailFlight] = [:]
+    @ObservationIgnored
+    private var hostDetailWaiterSeed: UInt64 = 0
+    @ObservationIgnored
+    private var hostDetailEpoch: UInt64 = 0
     @ObservationIgnored
     private var latestActivityByScope: [OrbitSessionScopeKey: OrbitAgentActivityWatermark] = [:]
 
@@ -377,29 +387,108 @@ public final class OrbitFleetStore {
         case loaded(FfiHostDetail?)
     }
 
-    /// Pulls `hostDetail(hostId:)` off the main thread with per-host stale-response and cancellation suppression.
+    private static func higherPriorityLane(_ lhs: OrbitCoreLane, _ rhs: OrbitCoreLane) -> OrbitCoreLane {
+        func rank(_ lane: OrbitCoreLane) -> Int {
+            switch lane {
+            case .userInteractive: return 3
+            case .localStore: return 2
+            case .userInitiated: return 1
+            case .utility: return 0
+            }
+        }
+        return rank(lhs) >= rank(rhs) ? lhs : rhs
+    }
+
+    private func detachHostDetailWaiter(_ waiterId: UInt64, forHostId hostId: String, epoch: UInt64) {
+        guard hostDetailEpoch == epoch, var flight = hostDetailFlightsByHost[hostId] else {
+            return
+        }
+        flight.activeWaiters.remove(waiterId)
+        if flight.activeWaiters.isEmpty {
+            flight.task.cancel()
+            hostDetailFlightsByHost.removeValue(forKey: hostId)
+        } else {
+            hostDetailFlightsByHost[hostId] = flight
+        }
+    }
+
+    /// Pulls `hostDetail(hostId:)` off the main thread with per-host single-flight coalescing
+    /// (plus at most one trailing catch-up pull when concurrent invalidations arrive mid-flight).
     public func refreshHostDetail(
         hostId: String,
         core: OrbitMobileCoreProtocol,
         executor: OrbitCoreExecutor = .shared,
         lane: OrbitCoreLane = .userInitiated
     ) async {
-        guard !hostId.isEmpty else { return }
-        let nextGen = (hostDetailGenerationByHost[hostId] ?? 0) &+ 1
-        hostDetailGenerationByHost[hostId] = nextGen
+        guard !hostId.isEmpty, !Task.isCancelled else { return }
+        hostDetailWaiterSeed &+= 1
+        let waiterId = hostDetailWaiterSeed
+        let capturedEpoch = hostDetailEpoch
 
-        guard let outcome = await executor.runCancellable(lane: lane, {
-            HostDetailPullOutcome.loaded(core.hostDetail(hostId: hostId))
-        }) else {
+        if var existing = hostDetailFlightsByHost[hostId] {
+            existing.pendingTrailingLane = existing.pendingTrailingLane
+                .map { Self.higherPriorityLane($0, lane) } ?? lane
+            existing.activeWaiters.insert(waiterId)
+            hostDetailFlightsByHost[hostId] = existing
+            let sharedTask = existing.task
+            await withTaskCancellationHandler {
+                await sharedTask.value
+            } onCancel: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.detachHostDetailWaiter(waiterId, forHostId: hostId, epoch: capturedEpoch)
+                }
+            }
+            if hostDetailEpoch == capturedEpoch, var current = hostDetailFlightsByHost[hostId] {
+                current.activeWaiters.remove(waiterId)
+                if !current.activeWaiters.isEmpty {
+                    hostDetailFlightsByHost[hostId] = current
+                }
+            }
             return
         }
-        guard !Task.isCancelled, hostDetailGenerationByHost[hostId] == nextGen else { return }
-        switch outcome {
-        case let .loaded(.some(fetched)):
-            applyHostDetail(fetched, forHostId: hostId)
-        case .loaded(.none):
-            if hostDetailsById[hostId] != nil {
-                hostDetailsById.removeValue(forKey: hostId)
+
+        let flightTask = Task { @MainActor [weak self] in
+            var currentLane = lane
+            while !Task.isCancelled, let self, self.hostDetailEpoch == capturedEpoch {
+                let outcome = await executor.runCancellable(lane: currentLane, {
+                    HostDetailPullOutcome.loaded(core.hostDetail(hostId: hostId))
+                })
+                guard !Task.isCancelled, self.hostDetailEpoch == capturedEpoch else { break }
+                if let outcome {
+                    switch outcome {
+                    case let .loaded(.some(fetched)):
+                        self.applyHostDetail(fetched, forHostId: hostId)
+                    case .loaded(.none):
+                        if self.hostDetailsById[hostId] != nil {
+                            self.hostDetailsById.removeValue(forKey: hostId)
+                        }
+                    }
+                }
+                if var flight = self.hostDetailFlightsByHost[hostId],
+                   let nextLane = flight.pendingTrailingLane {
+                    flight.pendingTrailingLane = nil
+                    self.hostDetailFlightsByHost[hostId] = flight
+                    currentLane = nextLane
+                    continue
+                }
+                break
+            }
+            if let self, self.hostDetailEpoch == capturedEpoch {
+                self.hostDetailFlightsByHost.removeValue(forKey: hostId)
+            }
+        }
+
+        hostDetailFlightsByHost[hostId] = HostDetailFlight(
+            task: flightTask,
+            pendingTrailingLane: nil,
+            activeWaiters: [waiterId]
+        )
+
+        await withTaskCancellationHandler {
+            await flightTask.value
+        } onCancel: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.detachHostDetailWaiter(waiterId, forHostId: hostId, epoch: capturedEpoch)
             }
         }
     }
@@ -450,9 +539,9 @@ public final class OrbitFleetStore {
         let shouldRefreshOverview = batch.fleetRevision != nil
         let shouldRefreshSidebar = shouldRefreshOverview || !batch.hosts.isEmpty
         let activeHostId = selectedHostId
-        let hostIdsToRefresh = batch.hosts.keys.filter { !$0.isEmpty }
+        let hostIdRefreshSet = Set(batch.hosts.keys.filter { !$0.isEmpty })
+        let hostIdsToRefresh = Array(hostIdRefreshSet)
 
-        let hostIdRefreshSet = Set(hostIdsToRefresh)
         await withTaskGroup(of: Void.self) { group in
             if shouldRefreshOverview {
                 group.addTask { @MainActor in
@@ -498,7 +587,11 @@ public final class OrbitFleetStore {
     public func reset() {
         overviewGeneration &+= 1
         sidebarGeneration &+= 1
-        hostDetailGenerationByHost.removeAll()
+        hostDetailEpoch &+= 1
+        for flight in hostDetailFlightsByHost.values {
+            flight.task.cancel()
+        }
+        hostDetailFlightsByHost.removeAll()
         latestActivityByScope.removeAll()
         overview = nil
         hosts = []

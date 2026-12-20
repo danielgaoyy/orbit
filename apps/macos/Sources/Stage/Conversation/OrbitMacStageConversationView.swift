@@ -19,6 +19,7 @@ struct OrbitMacStageConversationView: View {
     @State private var clearHighlightTask: Task<Void, Never>?
     @State private var turnAnchorRegistry = OrbitMacStageTurnAnchorRegistry()
     @State private var isPaginatingJump: Bool = false
+    @State private var progressiveMountState: (scopeKey: String, startIndex: Int)? = nil
 
     init(
         store: OrbitMacAppStore,
@@ -193,6 +194,7 @@ struct OrbitMacStageConversationView: View {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let palette = preferences.resolvedPalette(for: colorScheme)
         let density = preferences.density
         let maxColumnWidth = compactMode ? 680.0 : density.stageMaxReadingWidth
@@ -238,12 +240,70 @@ struct OrbitMacStageConversationView: View {
         let foregroundPhase = effectiveAgent?.foregroundPhase
         let allowForkWorktree = canForkWorktree
         let resolvedCwd = effectiveCwd
-        let shouldWindowTurns = !compactMode && currentTurns.count > 48
+        let widthBucket = OrbitStageTurnHeightCache.widthBucket(for: maxColumnWidth)
+        let fontBucket = OrbitStageTurnHeightCache.fontBucket(for: density)
+        let shouldWindowLongTranscript = !compactMode && currentTurns.count > Self.longTranscriptWindowThreshold
+        let needsProgressiveTailMount = !compactMode && currentTurns.count > Self.windowingTurnThreshold
+        let isRestingAtBottom = (shouldWindowLongTranscript || needsProgressiveTailMount) ? controller.isNearBottom : true
+        let activeProgressiveStart: Int? = {
+            guard needsProgressiveTailMount, !shouldWindowLongTranscript else { return nil }
+            if let state = progressiveMountState, state.scopeKey == scopeKey {
+                return state.startIndex
+            }
+            return nil
+        }()
+        let shouldComputePlaceholders = shouldWindowLongTranscript
+            || (needsProgressiveTailMount && (activeProgressiveStart ?? 1) > 0)
+        let placeholderHeights: [CGFloat] = {
+            guard shouldComputePlaceholders else { return [] }
+            var heights: [CGFloat] = []
+            heights.reserveCapacity(currentTurns.count)
+            for turn in currentTurns {
+                if let liveHeight = turnAnchorRegistry.frame(for: turn.key)?.height, liveHeight > 1.0 {
+                    heights.append(liveHeight)
+                } else if let cached = OrbitStageTurnHeightCache.shared.peek(
+                    scopeKey: scopeKey,
+                    turnKey: turn.key,
+                    turnVersion: stageStore?.turnVersion(for: turn.key) ?? 0,
+                    widthBucket: widthBucket,
+                    fontBucket: fontBucket
+                ) {
+                    heights.append(cached)
+                } else {
+                    heights.append(
+                        OrbitMacStageLogic.estimateTurnHeight(
+                            turn: turn,
+                            columnWidth: maxColumnWidth,
+                            density: density
+                        )
+                    )
+                }
+            }
+            return heights
+        }()
+        let initialTailStartIndex: Int = shouldComputePlaceholders
+            ? Self.resolveInitialTailStartIndex(turnHeights: placeholderHeights)
+            : 0
+        let effectiveTailStartIndex: Int = {
+            if shouldWindowLongTranscript {
+                return initialTailStartIndex
+            }
+            guard needsProgressiveTailMount else { return 0 }
+            if let explicitStart = activeProgressiveStart {
+                return max(0, min(explicitStart, initialTailStartIndex))
+            }
+            return initialTailStartIndex
+        }()
+        let shouldWindowTurns = shouldWindowLongTranscript || (needsProgressiveTailMount && effectiveTailStartIndex > 0)
         let mountedWindowRange: ClosedRange<Int>? = {
-            guard shouldWindowTurns else { return nil }
+            guard shouldWindowLongTranscript else { return nil }
+            let overscanAbove = isRestingAtBottom ? Self.restingBottomOverscanAbove : Self.scrollingOverscanAbove
+            let overscanBelow = isRestingAtBottom ? Self.restingBottomOverscanBelow : Self.scrollingOverscanBelow
             return Self.resolveMountedWindowRange(
                 visibleTurnWindow: controller.visibleTurnWindow,
                 turnCount: currentTurns.count,
+                overscanAbove: overscanAbove,
+                overscanBelow: overscanBelow,
                 indexOfKey: { key in
                     stageStore?.turnIndex(forKey: key)
                         ?? currentTurns.firstIndex(where: { $0.key == key })
@@ -263,14 +323,13 @@ struct OrbitMacStageConversationView: View {
                     index: idx,
                     totalCount: currentTurns.count,
                     shouldWindowTurns: shouldWindowTurns,
-                    isNearBottom: shouldWindowTurns ? controller.isNearBottom : true,
+                    isNearBottom: isRestingAtBottom,
+                    initialTailStartIndex: effectiveTailStartIndex,
                     mountedWindowRange: mountedWindowRange,
                     isHighlighted: isHighlighted,
                     isJumpTarget: isJumpTarget
                 )
-                let knownHeight = shouldWindowTurns ? turnAnchorRegistry.frame(for: turn.key)?.height : nil
-                let collapsed = !inWindow && (knownHeight ?? 0) > 1.0
-                guard !collapsed else { return false }
+                guard inWindow else { return false }
                 return stageStore?.turnNeedsLiveSubagents(for: turn.key) ?? Self.turnNeedsLiveSubagents(turn)
             }
         }()
@@ -372,30 +431,36 @@ struct OrbitMacStageConversationView: View {
                                     let isActive = isLast && foregroundRunning
                                     let isHighlighted = controller.highlightedTurnKey == turn.key
                                     let isJumpTarget = controller.scrollToTurnKey == turn.key
-                                    let knownHeight = shouldWindowTurns ? turnAnchorRegistry.frame(for: turn.key)?.height : nil
                                     let isWithinMountedWindow = Self.isTurnWithinMountedWindow(
                                         index: idx,
                                         totalCount: currentTurns.count,
                                         shouldWindowTurns: shouldWindowTurns,
-                                        isNearBottom: shouldWindowTurns ? controller.isNearBottom : true,
+                                        isNearBottom: isRestingAtBottom,
+                                        initialTailStartIndex: effectiveTailStartIndex,
                                         mountedWindowRange: mountedWindowRange,
                                         isHighlighted: isHighlighted,
                                         isJumpTarget: isJumpTarget
                                     )
-                                    let collapsedHeight: CGFloat? = (!isWithinMountedWindow && (knownHeight ?? 0) > 1.0)
-                                        ? knownHeight
+                                    let collapsedHeight: CGFloat? = (!isWithinMountedWindow && idx < placeholderHeights.count)
+                                        ? placeholderHeights[idx]
                                         : nil
                                     let turnHighlightQuery = (!activeHighlightQuery.isEmpty && matchingFindKeys.contains(turn.key))
                                         ? activeHighlightQuery
                                         : ""
-                                    let needsLiveSubagents = stageStore?.turnNeedsLiveSubagents(for: turn.key)
-                                        ?? Self.turnNeedsLiveSubagents(turn)
-                                    let needsMutableSubagentEntries = needsLiveSubagents
-                                        || Self.turnHasInlineAgentEmbed(turn)
+                                    let needsLiveSubagents = collapsedHeight == nil && (
+                                        stageStore?.turnNeedsLiveSubagents(for: turn.key)
+                                            ?? Self.turnNeedsLiveSubagents(turn)
+                                    )
+                                    let needsMutableSubagentEntries = collapsedHeight == nil && (
+                                        needsLiveSubagents || Self.turnHasInlineAgentEmbed(turn)
+                                    )
                                     let turnVersion = stageStore?.turnVersion(for: turn.key) ?? 0
                                     let topGap = idx < turnTopGaps.count ? turnTopGaps[idx] : 0
 
                                     OrbitMacStageUnifiedTurnRow(
+                                        scopeKey: scopeKey,
+                                        widthBucket: widthBucket,
+                                        fontBucket: fontBucket,
                                         turn: turn,
                                         turnVersion: turnVersion,
                                         topGap: topGap,
@@ -473,6 +538,7 @@ struct OrbitMacStageConversationView: View {
                         actionRouter.explicitScope = effectiveScope
                         actionRouter.explicitCwd = resolvedCwd
                         turnAnchorRegistry.removeAll()
+                        progressiveMountState = nil
                         controller.isNearBottom = true
                         controller.visibleTurnWindow = nil
                         controller.activeVisibleTurnKey = currentTurns.last?.key
@@ -602,6 +668,56 @@ struct OrbitMacStageConversationView: View {
         .task(id: deepLinkJumpTaskId) {
             await handlePendingJumpIfNeeded()
         }
+        .onChange(of: currentTurns.count) { oldCount, newCount in
+            // If an active conversation grows across `windowingTurnThreshold` (e.g. 8 -> 9 turns)
+            // during live chat, all earlier turns are already mounted — mark progressive backfill
+            // complete so turns 0..N never collapse back into placeholders mid-session.
+            if !compactMode,
+               !shouldWindowLongTranscript,
+               oldCount > 0,
+               oldCount <= Self.windowingTurnThreshold,
+               newCount > Self.windowingTurnThreshold,
+               progressiveMountState?.scopeKey != scopeKey {
+                progressiveMountState = (scopeKey: scopeKey, startIndex: 0)
+            }
+        }
+        .task(id: "\(scopeKey)::\(needsProgressiveTailMount && !shouldWindowLongTranscript)") {
+            guard !compactMode,
+                  !shouldWindowLongTranscript,
+                  needsProgressiveTailMount,
+                  effectiveTailStartIndex > 0 else {
+                return
+            }
+            let targetScope = scopeKey
+            var nextStart = effectiveTailStartIndex
+            do {
+                try await Task.sleep(nanoseconds: Self.progressiveBackfillInitialDelayNs)
+            } catch {
+                return
+            }
+            while nextStart > 0 && !Task.isCancelled {
+                guard effectiveScope?.storageKey ?? "__none__" == targetScope else { return }
+                if let current = progressiveMountState, current.scopeKey == targetScope, current.startIndex <= 0 {
+                    return
+                }
+                if OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                    do {
+                        try await Task.sleep(nanoseconds: 24_000_000)
+                    } catch {
+                        return
+                    }
+                    continue
+                }
+                nextStart = max(0, nextStart - Self.progressiveBackfillBatchSize)
+                progressiveMountState = (scopeKey: targetScope, startIndex: nextStart)
+                guard nextStart > 0 else { break }
+                do {
+                    try await Task.sleep(nanoseconds: Self.progressiveBackfillStepDelayNs)
+                } catch {
+                    return
+                }
+            }
+        }
         .onDisappear {
             clearHighlightTask?.cancel()
             if !compactMode && store.ui.isStageFileDropTargeted {
@@ -702,9 +818,50 @@ struct OrbitMacStageConversationView: View {
         }
     }
 
+    static let windowingTurnThreshold: Int = 8
+    static let longTranscriptWindowThreshold: Int = 48
+    static let initialTailMinimumTurns: Int = 4
+    static let initialTailMaximumTurns: Int = 12
+    static let initialTailTargetHeightPt: CGFloat = 1_600
+    static let progressiveBackfillInitialDelayNs: UInt64 = 45_000_000
+    static let progressiveBackfillStepDelayNs: UInt64 = 16_000_000
+    static let progressiveBackfillBatchSize: Int = 6
+    static let restingBottomOverscanAbove: Int = 4
+    static let restingBottomOverscanBelow: Int = 6
+    static let scrollingOverscanAbove: Int = 20
+    static let scrollingOverscanBelow: Int = 14
+
+    /// Computes the earliest turn index to mount on Frame 0 of a conversation switch by accumulating
+    /// cached/estimated heights from the bottom until covering at least `targetHeight` (~2 viewports),
+    /// bounded to `minTurns...maxTurns` so rich conversations mount only 4–6 turns instead of 24–40+.
+    static func resolveInitialTailStartIndex(
+        turnHeights: [CGFloat],
+        targetHeight: CGFloat = initialTailTargetHeightPt,
+        minTurns: Int = initialTailMinimumTurns,
+        maxTurns: Int = initialTailMaximumTurns
+    ) -> Int {
+        let count = turnHeights.count
+        guard count > minTurns else { return 0 }
+        let safeMax = max(minTurns, min(maxTurns, count))
+        var accumulated: CGFloat = 0
+        var mounted = 0
+        var idx = count - 1
+        while idx >= 0 && mounted < safeMax {
+            accumulated += max(44, turnHeights[idx])
+            mounted += 1
+            if mounted >= minTurns && accumulated >= targetHeight {
+                break
+            }
+            idx -= 1
+        }
+        return max(0, count - mounted)
+    }
+
     static func resolveMountedWindowRange(
         visibleTurnWindow: OrbitVisibleTurnWindow?,
         turnCount: Int,
+        overscanAbove: Int = scrollingOverscanAbove,
+        overscanBelow: Int = scrollingOverscanBelow,
         indexOfKey: (String) -> Int?
     ) -> ClosedRange<Int>? {
         guard turnCount > 0, let window = visibleTurnWindow else { return nil }
@@ -714,18 +871,17 @@ struct OrbitMacStageConversationView: View {
               let hiAnchor = lastIdx ?? firstIdx else {
             return nil
         }
-        // Generous upper buffer (20 turns above, 14 below) prevents collapsing newly prepended
-        // turns right above the viewport while scrolling continuously upward.
-        let lower = max(0, min(loAnchor, hiAnchor) - 20)
-        let upper = min(turnCount - 1, max(loAnchor, hiAnchor) + 14)
+        let lower = max(0, min(loAnchor, hiAnchor) - max(0, overscanAbove))
+        let upper = min(turnCount - 1, max(loAnchor, hiAnchor) + max(0, overscanBelow))
         return lower <= upper ? (lower...upper) : nil
     }
 
-    private static func isTurnWithinMountedWindow(
+    static func isTurnWithinMountedWindow(
         index: Int,
         totalCount: Int,
         shouldWindowTurns: Bool,
         isNearBottom: Bool,
+        initialTailStartIndex: Int,
         mountedWindowRange: ClosedRange<Int>?,
         isHighlighted: Bool,
         isJumpTarget: Bool
@@ -734,11 +890,13 @@ struct OrbitMacStageConversationView: View {
         if isHighlighted || isJumpTarget {
             return true
         }
-        if (isNearBottom || mountedWindowRange == nil) && index >= totalCount - 6 {
-            return true
+        if let mountedWindowRange {
+            if mountedWindowRange.contains(index) {
+                return true
+            }
+            return isNearBottom && index >= initialTailStartIndex
         }
-        guard let mountedWindowRange else { return true }
-        return mountedWindowRange.contains(index)
+        return index >= initialTailStartIndex
     }
 
     private static func openInlineArtifact(

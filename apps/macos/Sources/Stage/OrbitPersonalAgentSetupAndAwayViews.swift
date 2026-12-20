@@ -94,12 +94,13 @@ public struct OrbitPersonalAgentSetupCard: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(OrbitL10n.tr("Activate Personal Agent"))
+                    Text(OrbitL10n.tr("briefing.setupTitle", defaultValue: "Set up Personal Agent"))
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(palette.fgPrimary)
                     Text(
                         OrbitL10n.tr(
-                            "Coordinate work across your fleet, pre-review routine approvals, and wake you only when a decision needs your judgment."
+                            "briefing.setupDescription",
+                            defaultValue: "Run one persistent coordinator across your hosts to dispatch workers, pre-review medium-risk approvals, and surface only the decisions that need you."
                         )
                     )
                     .font(.system(size: 13))
@@ -113,7 +114,7 @@ public struct OrbitPersonalAgentSetupCard: View {
                 HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
-                    Text(OrbitL10n.tr("Discovering fleet hosts and agent capabilities…"))
+                    Text(OrbitL10n.tr("briefing.setupDiscovering", defaultValue: "Checking connected hosts…"))
                         .font(.system(size: 13))
                         .foregroundStyle(palette.fgMuted)
                 }
@@ -180,7 +181,9 @@ public struct OrbitPersonalAgentSetupCard: View {
                         // Capability chips
                         HStack(spacing: 6) {
                             capabilityChip(
-                                target.isLocal ? OrbitL10n.tr("Local Mac") : OrbitL10n.tr("Always-On Remote"),
+                                target.isLocal
+                                    ? OrbitL10n.tr("briefing.setupTagLocal", defaultValue: "This machine")
+                                    : OrbitL10n.tr("briefing.setupTagAlwaysOn", defaultValue: "Always-on"),
                                 icon: target.isLocal ? "laptopcomputer" : "server.rack",
                                 palette: palette
                             )
@@ -287,9 +290,9 @@ public struct OrbitPersonalAgentSetupCard: View {
                         }
                         Text(
                             isActivating
-                                ? OrbitL10n.tr("Activating Personal Agent…")
-                                : (target.map { OrbitL10n.fmt("Launch Personal Agent on %@", $0.hostName) }
-                                    ?? OrbitL10n.tr("Launch Personal Agent"))
+                                ? OrbitL10n.tr("briefing.setupEnabling", defaultValue: "Enabling…")
+                                : (target.map { OrbitL10n.fmtKey("briefing.setupEnableOnHost", defaultValue: "Enable on %@", $0.hostName) }
+                                    ?? OrbitL10n.tr("briefing.setupEnableDefault", defaultValue: "Enable Personal Agent"))
                         )
                         .font(.system(size: 13, weight: .semibold))
                     }
@@ -308,7 +311,7 @@ public struct OrbitPersonalAgentSetupCard: View {
                     HStack(spacing: 6) {
                         Image(systemName: "slider.horizontal.3")
                             .font(.system(size: 12, weight: .medium))
-                        Text(OrbitL10n.tr("Configure Advanced Router Settings"))
+                        Text(OrbitL10n.tr("briefing.setupCustomSettings", defaultValue: "Custom settings"))
                             .font(.system(size: 12, weight: .medium))
                     }
                     .foregroundStyle(palette.fgSecondary)

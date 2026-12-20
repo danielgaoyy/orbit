@@ -24,6 +24,7 @@ struct OrbitMacMenuBarHUDView: View {
     @State private var isRestartingDaemon = false
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let palette = preferences.resolvedPalette(for: colorScheme)
         let attention = Array((store.fleet.sidebar?.needsAttention ?? []).prefix(4))
         let attentionKeys = Set(attention.map { "\($0.hostId)::\($0.agent.agentId)" })

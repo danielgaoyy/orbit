@@ -191,14 +191,22 @@ public final class OrbitMacWindowPreferences {
     public private(set) var zoomHudBoundaryHit: Int = 0 // -1 min, 0 normal, +1 max
 
     public func isOverviewSectionCollapsed(_ section: OrbitOverviewSectionID) -> Bool {
-        collapsedOverviewSections.contains(section.rawValue)
+        isOverviewSectionCollapsed(key: section.rawValue)
     }
 
     public func toggleOverviewSection(_ section: OrbitOverviewSectionID) {
-        if collapsedOverviewSections.contains(section.rawValue) {
-            collapsedOverviewSections.remove(section.rawValue)
+        toggleOverviewSection(key: section.rawValue)
+    }
+
+    public func isOverviewSectionCollapsed(key: String) -> Bool {
+        collapsedOverviewSections.contains(key)
+    }
+
+    public func toggleOverviewSection(key: String) {
+        if collapsedOverviewSections.contains(key) {
+            collapsedOverviewSections.remove(key)
         } else {
-            collapsedOverviewSections.insert(section.rawValue)
+            collapsedOverviewSections.insert(key)
         }
     }
 

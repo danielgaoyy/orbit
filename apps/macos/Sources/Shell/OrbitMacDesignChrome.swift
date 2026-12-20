@@ -305,6 +305,172 @@ extension View {
                 .contentShape(Capsule())
         }
     }
+
+    /// Applies macOS 26+ soft scroll-edge feathering inside Liquid Glass panels so scrolled rows
+    /// dissolve smoothly beneath sticky headers and curved glass bezels.
+    @ViewBuilder
+    func orbitGlassScrollEdgeEffect(_ edges: Edge.Set = .vertical) -> some View {
+        if #available(macOS 26.0, *) {
+            self.scrollEdgeEffectStyle(.soft, for: edges)
+        } else {
+            self
+        }
+    }
+
+    /// Native vibrant interactive row surface for controls sitting inside Liquid Glass containers.
+    func orbitGlassRowSurface(
+        isSelected: Bool,
+        isHovered: Bool,
+        isPressed: Bool = false,
+        cornerRadius: CGFloat = 10
+    ) -> some View {
+        modifier(
+            OrbitMacGlassRowSurfaceModifier(
+                isSelected: isSelected,
+                isHovered: isHovered,
+                isPressed: isPressed,
+                cornerRadius: cornerRadius
+            )
+        )
+    }
+}
+
+/// Official AppKit macOS 14+ / macOS 26+ Liquid Glass adaptive vibrancy color tokens so text,
+/// separators, badges, and nested subcards inside Liquid Glass panels adapt to live backdrop
+/// luminance with zero opaque rectangles.
+enum OrbitMacGlassVibrancy {
+    static var primaryLabel: Color { Color(nsColor: .labelColor) }
+    static var secondaryLabel: Color { Color(nsColor: .secondaryLabelColor) }
+    static var tertiaryLabel: Color { Color(nsColor: .tertiaryLabelColor) }
+    static var quaternaryLabel: Color { Color(nsColor: .quaternaryLabelColor) }
+
+    static var selectedFill: Color { Color(nsColor: .systemFill) }
+    static var pressedFill: Color { Color(nsColor: .secondarySystemFill) }
+    static var hoverFill: Color { Color(nsColor: .tertiarySystemFill) }
+    static var subtlePillFill: Color { Color(nsColor: .quaternarySystemFill) }
+    static var separator: Color { Color(nsColor: .separatorColor).opacity(0.55) }
+    static var subtleBorder: Color { Color(nsColor: .separatorColor).opacity(0.45) }
+
+    /// Translucent elevated subcard well (e.g. Briefing Decision cards) that lifts cleanly off
+    /// Liquid Glass in both Light and Dark mode without stamping an opaque rectangle.
+    static func elevatedSubcardFill(isDark: Bool) -> Color {
+        isDark ? Color.white.opacity(0.065) : Color.white.opacity(0.54)
+    }
+}
+
+/// Inset-friendly `0.5pt` vibrant separator designed for Liquid Glass floating panels so rules
+/// never cut through the curved outer refractive bezel.
+struct OrbitMacGlassSeparator: View {
+    var horizontalInset: CGFloat = 12
+
+    var body: some View {
+        Rectangle()
+            .fill(OrbitMacGlassVibrancy.separator)
+            .frame(height: 0.5)
+            .padding(.horizontal, horizontalInset)
+    }
+}
+
+private struct OrbitMacGlassRowSurfaceModifier: ViewModifier {
+    let isSelected: Bool
+    let isHovered: Bool
+    let isPressed: Bool
+    var cornerRadius: CGFloat = 10
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let visualState: Int = {
+            if isSelected {
+                return isPressed ? 4 : 3
+            }
+            if isPressed { return 2 }
+            if isHovered { return 1 }
+            return 0
+        }()
+        let baseFill: Color = {
+            switch visualState {
+            case 4, 3: return OrbitMacGlassVibrancy.selectedFill
+            case 2: return OrbitMacGlassVibrancy.pressedFill
+            case 1: return OrbitMacGlassVibrancy.hoverFill
+            default: return Color.clear
+            }
+        }()
+
+        content
+            .background(
+                ZStack {
+                    shape.fill(baseFill)
+                    if visualState == 4 {
+                        shape.fill(OrbitMacGlassVibrancy.subtlePillFill)
+                    }
+                }
+                .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: visualState)
+            )
+            .contentShape(shape)
+    }
+}
+
+/// Tactile, scroll-safe interactive row button style for Liquid Glass cards (Overview & Briefing).
+struct OrbitMacGlassRowButtonStyle: ButtonStyle {
+    var isSelected: Bool = false
+    var isEnabled: Bool = true
+    var cornerRadius: CGFloat = 10
+    var externalHovered: Bool? = nil
+
+    func makeBody(configuration: Configuration) -> some View {
+        OrbitMacGlassRowButtonBody(
+            configuration: configuration,
+            isSelected: isSelected,
+            isEnabled: isEnabled,
+            cornerRadius: cornerRadius,
+            externalHovered: externalHovered
+        )
+    }
+}
+
+private struct OrbitMacGlassRowButtonBody: View {
+    let configuration: ButtonStyle.Configuration
+    let isSelected: Bool
+    let isEnabled: Bool
+    let cornerRadius: CGFloat
+    let externalHovered: Bool?
+
+    @State private var localHovered: Bool = false
+
+    var body: some View {
+        let effectiveHover = isEnabled && (externalHovered ?? localHovered)
+        let effectivePressed = isEnabled && configuration.isPressed
+        Group {
+            if externalHovered != nil {
+                configuration.label
+                    .orbitGlassRowSurface(
+                        isSelected: isSelected,
+                        isHovered: effectiveHover,
+                        isPressed: effectivePressed,
+                        cornerRadius: cornerRadius
+                    )
+            } else {
+                configuration.label
+                    .orbitGlassRowSurface(
+                        isSelected: isSelected,
+                        isHovered: effectiveHover,
+                        isPressed: effectivePressed,
+                        cornerRadius: cornerRadius
+                    )
+                    .onHover { hovering in
+                        if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                            return
+                        }
+                        if localHovered != hovering {
+                            localHovered = hovering
+                        }
+                    }
+            }
+        }
+        .orbitPointingHandCursor(isEnabled)
+    }
 }
 
 // MARK: - Canonical Layout-Participating Collapsible Disclosure Container (120Hz, Zero Downward Jump)

@@ -5,7 +5,38 @@ import SwiftUI
 
 // MARK: - 1. Reusable Context Banner & Strict 2-Line Agent List Item
 
+private struct OrbitMacBannerDismissButton: View {
+    let action: () -> Void
+    @Environment(\.orbitPalette) private var palette
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
+                .frame(width: 20, height: 20)
+                .background(
+                    Circle().fill(isHovered ? palette.subtleFill : Color.clear)
+                )
+        }
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor()
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(OrbitL10n.tr("Dismiss"))
+    }
+}
+
 public struct OrbitMacContextBanner: View {
+    public enum Style: Equatable, Sendable {
+        /// Docked inline strip inside popovers or above webviews.
+        case inline
+        /// Native macOS 26+ floating Liquid Glass capsule pinned below the transparent unified toolbar.
+        case floatingGlass
+    }
+
+    public static let floatingMaxWidth: CGFloat = 620
+
     public let icon: String
     public let tint: Color
     public let title: String
@@ -13,8 +44,11 @@ public struct OrbitMacContextBanner: View {
     public let actionTitle: String?
     public let onAction: (() -> Void)?
     public let onDismiss: (() -> Void)?
+    public let style: Style
+    public let isBusy: Bool
 
     @Environment(\.orbitPalette) private var palette
+    @State private var isActionHovered: Bool = false
 
     public init(
         icon: String,
@@ -23,7 +57,9 @@ public struct OrbitMacContextBanner: View {
         subtitle: String? = nil,
         actionTitle: String? = nil,
         onAction: (() -> Void)? = nil,
-        onDismiss: (() -> Void)? = nil
+        onDismiss: (() -> Void)? = nil,
+        style: Style = .inline,
+        isBusy: Bool = false
     ) {
         self.icon = icon
         self.tint = tint
@@ -32,69 +68,150 @@ public struct OrbitMacContextBanner: View {
         self.actionTitle = actionTitle
         self.onAction = onAction
         self.onDismiss = onDismiss
+        self.style = style
+        self.isBusy = isBusy
+    }
+
+    private var tooltipText: String {
+        if let subtitle, !subtitle.isEmpty {
+            return "\(title) · \(subtitle)"
+        }
+        return title
+    }
+
+    private var hasTrailingControl: Bool {
+        (actionTitle != nil && onAction != nil) || onDismiss != nil
     }
 
     public var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 16, height: 16)
+        switch style {
+        case .floatingGlass:
+            floatingGlassBody
+        case .inline:
+            inlineBody
+        }
+    }
 
-            HStack(spacing: 6) {
-                Text(title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.fgPrimary)
+    private var leadingIndicator: some View {
+        Group {
+            if isBusy {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 15, height: 15)
+            } else {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(tint)
+                    .frame(width: 16, height: 16)
+            }
+        }
+    }
+
+    private var textBlock: some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.fgPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(1)
+
+            if let subtitle, !subtitle.isEmpty {
+                Text("·")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.fgFaint)
+                    .fixedSize()
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
                     .truncationMode(.tail)
-
-                if let subtitle, !subtitle.isEmpty {
-                    Text("·")
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.fgFaint)
-                    Text(subtitle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.fgSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
+                    .layoutPriority(0)
             }
+        }
+    }
+
+    private var floatingGlassBody: some View {
+        HStack(spacing: 8) {
+            leadingIndicator
+
+            textBlock
+
+            if let actionTitle, let onAction {
+                Button(action: onAction) {
+                    Text(actionTitle)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(isBusy ? palette.fgMuted : palette.onPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule().fill(
+                                isBusy
+                                    ? palette.subtleFill
+                                    : palette.primary.opacity(isActionHovered ? 0.88 : 1.0)
+                            )
+                        )
+                }
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor(!isBusy)
+                .disabled(isBusy)
+                .onHover { isActionHovered = $0 }
+                .fixedSize()
+            }
+
+            if let onDismiss {
+                OrbitMacBannerDismissButton(action: onDismiss)
+                    .fixedSize()
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, hasTrailingControl ? 7 : 12)
+        .padding(.vertical, 6)
+        .orbitLiquidGlassCapsule(interactive: true)
+        .help(tooltipText)
+    }
+
+    private var inlineBody: some View {
+        HStack(spacing: 8) {
+            leadingIndicator
+
+            textBlock
 
             Spacer(minLength: 8)
 
             if let actionTitle, let onAction {
                 Button(action: onAction) {
                     Text(actionTitle)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.fgPrimary)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(isBusy ? palette.fgMuted : palette.fgPrimary)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3)
-                        .background(tint.opacity(palette.isDark ? 0.24 : 0.14), in: Capsule())
-                        .overlay(Capsule().strokeBorder(tint.opacity(0.35), lineWidth: 0.5))
+                        .background(
+                            Capsule().fill(
+                                isActionHovered ? palette.activeRowFill : palette.subtleFill
+                            )
+                        )
+                        .overlay(Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5))
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
+                .orbitPointingHandCursor(!isBusy)
+                .disabled(isBusy)
+                .onHover { isActionHovered = $0 }
+                .fixedSize()
             }
 
             if let onDismiss {
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(palette.fgMuted)
-                        .frame(width: 18, height: 18)
-                        .background(palette.subtleFill, in: Circle())
-                }
-                .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
-                .accessibilityLabel(OrbitL10n.tr("Dismiss"))
+                OrbitMacBannerDismissButton(action: onDismiss)
+                    .fixedSize()
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(tint.opacity(palette.isDark ? 0.13 : 0.08))
+        .background(tint.opacity(palette.isDark ? 0.11 : 0.06))
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(tint.opacity(palette.isDark ? 0.26 : 0.18))
+                .fill(palette.hairline)
                 .frame(height: 0.5)
         }
     }
@@ -435,12 +552,13 @@ public struct OrbitMacZoomHUD: View {
     }
 }
 
-// MARK: - 3. 6-Priority Native Connection Status Banner
+// MARK: - 3. 6-Priority Native Liquid Glass Floating Connection Status Pill
 
 public struct OrbitMacConnectionStatusBanner: View {
     @Bindable var store: OrbitMacAppStore
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(store: OrbitMacAppStore) {
         self.store = store
@@ -458,6 +576,29 @@ public struct OrbitMacConnectionStatusBanner: View {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
+    private var activeBannerId: String {
+        if store.ui.isNetworkOffline { return "offline" }
+        if case .failed = store.bootState { return "boot-failed" }
+        if let host = store.fleet.activeHost {
+            switch host.connectionState {
+            case .disconnected:
+                return "host-disconnected:\(host.hostId)"
+            case .connectingDirect, .connectingRelay:
+                return "host-connecting:\(host.hostId):\(host.connectionState)"
+            case .onlineRelay where !shouldShowVersionMismatch(for: host):
+                return "host-relay:\(host.hostId)"
+            default:
+                if shouldShowVersionMismatch(for: host) {
+                    return "daemon-behind:\(host.hostId):\(host.daemonVersion ?? "")"
+                }
+            }
+        }
+        if let sync = store.cloudSyncStatus, sync.state == .locked || sync.state == .error {
+            return "cloud-sync:\(sync.state)"
+        }
+        return "none"
+    }
+
     public var body: some View {
         let pal = palette
         Group {
@@ -467,8 +608,10 @@ public struct OrbitMacConnectionStatusBanner: View {
                     icon: "wifi.slash",
                     tint: pal.warning,
                     title: OrbitL10n.tr("Network offline"),
-                    subtitle: OrbitL10n.tr("Remote hosts will reconnect automatically when back online")
+                    subtitle: OrbitL10n.tr("Remote hosts will reconnect automatically when back online"),
+                    style: .floatingGlass
                 )
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
             // Priority 2: Boot Failed
             else if case let .failed(message) = store.bootState {
@@ -480,8 +623,10 @@ public struct OrbitMacConnectionStatusBanner: View {
                     actionTitle: OrbitL10n.tr("Retry"),
                     onAction: {
                         Task { @MainActor in await store.bootstrap() }
-                    }
+                    },
+                    style: .floatingGlass
                 )
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
             // Priority 3: Active Host Offline / Reconnecting
             else if let host = store.fleet.activeHost,
@@ -497,8 +642,10 @@ public struct OrbitMacConnectionStatusBanner: View {
                         actionTitle: OrbitL10n.tr("Reconnect"),
                         onAction: {
                             store.reconnectHost(hostId: host.hostId)
-                        }
+                        },
+                        style: .floatingGlass
                     )
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 } else {
                     let via = host.connectionState == .connectingRelay
                         ? OrbitL10n.tr("via Relay")
@@ -507,34 +654,39 @@ public struct OrbitMacConnectionStatusBanner: View {
                         icon: "arrow.triangle.2.circlepath",
                         tint: pal.warning,
                         title: OrbitL10n.fmt("Connecting to %@ (%@)…", host.displayName, via),
-                        subtitle: host.lastError
+                        subtitle: host.lastError,
+                        style: .floatingGlass,
+                        isBusy: true
                     )
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
-            // Priority 4: Active Host Relay Mode Indicator (subtle pill strip)
+            // Priority 4: Active Host Relay Mode Indicator (whisper-quiet floating Liquid Glass pill)
             else if let host = store.fleet.activeHost,
                     host.connectionState == .onlineRelay,
                     !shouldShowVersionMismatch(for: host) {
                 HStack(spacing: 6) {
                     Image(systemName: "network")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(pal.relay)
                     Text(OrbitL10n.fmt("Connected to %@ via E2EE Relay", host.displayName))
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(pal.fgSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     if let ping = host.lastPingMs {
                         Text("\(ping)ms")
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(pal.fgFaint)
+                            .monospacedDigit()
+                            .foregroundStyle(pal.fgMuted)
+                            .fixedSize()
                     }
-                    Spacer()
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 11)
                 .padding(.vertical, 5)
-                .background(pal.relay.opacity(pal.isDark ? 0.10 : 0.06))
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(pal.hairline).frame(height: 0.5)
-                }
+                .orbitLiquidGlassCapsule(interactive: false)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
             // Priority 5: Daemon Version Mismatch (dismissible per host version)
             else if let host = store.fleet.activeHost,
@@ -589,8 +741,11 @@ public struct OrbitMacConnectionStatusBanner: View {
                     onDismiss: {
                         let key = daemonVer.isEmpty ? "proto-\(host.daemonProtocolVersion ?? 0)" : daemonVer
                         store.ui.dismissedVersionMismatchByHost[host.hostId] = key
-                    }
+                    },
+                    style: .floatingGlass,
+                    isBusy: isUpgradingThisHost
                 )
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
             // Priority 6: Cloud Sync Auth / Error Alert
             else if let sync = store.cloudSyncStatus,
@@ -605,8 +760,10 @@ public struct OrbitMacConnectionStatusBanner: View {
                         onAction: {
                             store.requestedSettingsSection = .cloudSync
                             store.onOpenSettingsRequested?(.cloudSync)
-                        }
+                        },
+                        style: .floatingGlass
                     )
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 } else {
                     OrbitMacContextBanner(
                         icon: "exclamationmark.icloud.fill",
@@ -617,11 +774,14 @@ public struct OrbitMacConnectionStatusBanner: View {
                         onAction: {
                             store.requestedSettingsSection = .cloudSync
                             store.onOpenSettingsRequested?(.cloudSync)
-                        }
+                        },
+                        style: .floatingGlass
                     )
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
         }
+        .animation(OrbitMotion.resolve(OrbitMotion.overlay, reduceMotion: reduceMotion), value: activeBannerId)
         .environment(\.orbitPalette, pal)
     }
 

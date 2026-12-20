@@ -659,6 +659,48 @@ public final class OrbitComposerDomainStore {
         }
     }
 
+    /// Restores a previously cleared draft record for `key` (e.g. after an optimistic submit RPC
+    /// fails), updating live fields strictly when `key == activeDraftKey` and serializing durable
+    /// SQLite persistence behind any prior delete/write for the same key.
+    public func restoreDraft(
+        forKey key: String,
+        record: OrbitComposerDraftRecord,
+        core: OrbitMobileCore? = nil,
+        executor: OrbitCoreExecutor = .shared
+    ) {
+        let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return }
+        bumpEditToken(forKey: normalized)
+        remoteOriginByKey.removeValue(forKey: normalized)
+        let bounded = OrbitComposerDraftRecord(
+            version: record.version,
+            text: record.text,
+            deliveryMode: record.deliveryMode,
+            slashDirectiveRaw: record.slashDirectiveRaw,
+            updatedAtMs: clockMs(),
+            inlineMentionsJson: record.inlineMentionsJson,
+            pastedAttachmentsJson: record.pastedAttachmentsJson,
+            diffQuotesJson: record.diffQuotesJson,
+            attachmentsJson: record.attachmentsJson,
+            sideQuestionDraft: record.sideQuestionDraft
+        )
+        saveInMemory(bounded, forKey: normalized)
+        if activeDraftKey == normalized {
+            persistTask?.cancel()
+            persistTask = nil
+            applyLoadedFields(from: bounded, preserveGlobalDeliveryMode: true)
+            syncHasNonWhitespaceText()
+            syncActiveNonEmptyDraftState()
+        }
+        if let core {
+            if bounded.isEmpty {
+                enqueueDeletion(forKey: normalized, core: core, executor: executor)
+            } else {
+                enqueuePersistence(bounded, forKey: normalized, core: core, executor: executor)
+            }
+        }
+    }
+
     public func resetAll() {
         persistTask?.cancel()
         persistTask = nil

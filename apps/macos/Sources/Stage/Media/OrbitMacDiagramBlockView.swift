@@ -382,7 +382,7 @@ struct OrbitMacDiagramBlockView: View, Equatable {
                             showSource = false
                         }
                     }
-                    modeToggleButton(title: OrbitL10n.tr("Source"), active: showSource) {
+                    modeToggleButton(title: OrbitL10n.tr("sidePanel.viewSource", defaultValue: "Source"), active: showSource) {
                         OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
                             showSource = true
                         }

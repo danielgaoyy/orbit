@@ -13,6 +13,7 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
     let listLineSpacing: CGFloat
     let compact: Bool
     let isBubble: Bool
+    var isMutedTrace: Bool = false
     let highlightQuery: String
     let isStreamingTail: Bool
     let palette: OrbitPalette
@@ -26,6 +27,7 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
             && lhs.topGap == rhs.topGap
             && lhs.compact == rhs.compact
             && lhs.isBubble == rhs.isBubble
+            && lhs.isMutedTrace == rhs.isMutedTrace
             && lhs.baseFontSize == rhs.baseFontSize
             && lhs.codeFontSize == rhs.codeFontSize
             && lhs.palette.isDark == rhs.palette.isDark
@@ -41,7 +43,11 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
 
     @ViewBuilder
     private var blockContent: some View {
-        let proseInk = OrbitMacStageMarkdownView.proseInk(palette, isBubble: isBubble)
+        let proseInk = OrbitMacStageMarkdownView.proseInk(
+            palette,
+            isBubble: isBubble,
+            isMutedTrace: isMutedTrace
+        )
 
         switch block {
         case let .heading(level, spans):
@@ -70,7 +76,8 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
                 highlightQuery: highlightQuery,
                 subagentMatcher: subagentMatcher,
                 subagentKeyTag: subagentKeyTag,
-                isStreamingTail: isStreamingTail
+                isStreamingTail: isStreamingTail,
+                participatesInCrossBlockSelection: true
             )
             .equatable()
             .tracking(tracking)
@@ -114,7 +121,8 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
                             highlightQuery: highlightQuery,
                             subagentMatcher: subagentMatcher,
                             subagentKeyTag: subagentKeyTag,
-                            isStreamingTail: isStreamingTail
+                            isStreamingTail: isStreamingTail,
+                            participatesInCrossBlockSelection: true
                         )
                         .equatable()
                     }
@@ -151,7 +159,8 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
                     highlightQuery: highlightQuery,
                     subagentMatcher: subagentMatcher,
                     subagentKeyTag: subagentKeyTag,
-                    isStreamingTail: isStreamingTail
+                    isStreamingTail: isStreamingTail,
+                    participatesInCrossBlockSelection: true
                 )
                 .equatable()
             }
@@ -175,7 +184,8 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
                     highlightQuery: highlightQuery,
                     subagentMatcher: subagentMatcher,
                     subagentKeyTag: subagentKeyTag,
-                    isStreamingTail: isStreamingTail
+                    isStreamingTail: isStreamingTail,
+                    participatesInCrossBlockSelection: true
                 )
                 .equatable()
             }

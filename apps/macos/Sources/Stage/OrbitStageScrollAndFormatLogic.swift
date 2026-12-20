@@ -51,16 +51,20 @@ extension OrbitMacStageLogic {
     public static func formatCompactDuration(ms: Int64) -> String {
         let totalSeconds = max(0, Int(ms / 1_000))
         if totalSeconds < 60 {
-            return "\(totalSeconds)s"
+            return OrbitL10n.fmtKey("stage.elapsedSeconds", defaultValue: "%ds", totalSeconds)
         }
         let minutes = totalSeconds / 60
         let seconds = totalSeconds % 60
         if minutes < 60 {
-            return seconds > 0 ? "\(minutes)m \(seconds)s" : "\(minutes)m"
+            return seconds > 0
+                ? OrbitL10n.fmtKey("stage.elapsedMinutesSeconds", defaultValue: "%dm %ds", minutes, seconds)
+                : OrbitL10n.fmtKey("stage.elapsedMinutes", defaultValue: "%dm", minutes)
         }
         let hours = minutes / 60
         let remMinutes = minutes % 60
-        return remMinutes > 0 ? "\(hours)h \(remMinutes)m" : "\(hours)h"
+        return remMinutes > 0
+            ? OrbitL10n.fmtKey("stage.elapsedHoursMinutes", defaultValue: "%dh %dm", hours, remMinutes)
+            : OrbitL10n.fmtKey("stage.elapsedHours", defaultValue: "%dh", hours)
     }
 
     public static func formatRelativeTime(timestampMs: Int64, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> String {

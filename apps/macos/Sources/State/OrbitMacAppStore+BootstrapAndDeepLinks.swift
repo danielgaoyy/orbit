@@ -92,6 +92,7 @@ extension OrbitMacAppStore {
                 autoSelectInitialSessionIfNeeded()
             }
             hasCompletedInitialBootstrap = true
+            scheduleInitialSidebarPrewarm()
         } catch {
             bootState = .failed(error.localizedDescription)
         }
@@ -162,9 +163,16 @@ extension OrbitMacAppStore {
     }
 
     public func handleMemoryPressure() {
+        hoverPrewarmTask?.cancel()
+        hoverPrewarmTask = nil
+        hoverPrewarmScope = nil
+        bootPrewarmTask?.cancel()
+        bootPrewarmTask = nil
+        inFlightPrewarmScopes.removeAll()
         stagePool.trimForMemoryPressure()
         OrbitStageMarkdownCache.clearAll()
         OrbitMacStageLogic.clearCaches()
+        OrbitOverviewLinkMetadataService.shared.purgeMemoryCaches()
         onClearThumbnailCaches?()
         NotificationCenter.default.post(
             name: Self.didRequestClearComposerThumbnailCacheNotification,
@@ -227,6 +235,12 @@ extension OrbitMacAppStore {
         inspectorRefreshGenerationByTabKey.removeAll()
         selectSessionTask?.cancel()
         selectSessionTask = nil
+        hoverPrewarmTask?.cancel()
+        hoverPrewarmTask = nil
+        hoverPrewarmScope = nil
+        bootPrewarmTask?.cancel()
+        bootPrewarmTask = nil
+        inFlightPrewarmScopes.removeAll()
         sidebarSearchTask?.cancel()
         sidebarSearchTask = nil
         approvalNotificationGeneration &+= 1

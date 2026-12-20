@@ -472,7 +472,7 @@ struct OrbitMacArtifactsWorkbenchView: View {
         OrbitInspectorSegmentedControl(
             segments: [
                 .init(id: .preview, value: .preview, label: OrbitL10n.tr("Preview")),
-                .init(id: .source, value: .source, label: OrbitL10n.tr("Source")),
+                .init(id: .source, value: .source, label: OrbitL10n.tr("sidePanel.viewSource", defaultValue: "Source")),
                 .init(id: .history, value: .history, label: OrbitL10n.tr("History")),
             ],
             selection: $viewMode,

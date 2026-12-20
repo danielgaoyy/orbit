@@ -11,20 +11,25 @@ struct OrbitMacCompactionMilestoneRow: View {
     @Environment(\.orbitPalette) private var palette
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let parsed = OrbitStageParityLogic.parseCompactionLabel(label)
         let titleText: String = {
             if isCompacting {
-                return OrbitL10n.tr("Compacting context…")
+                return OrbitL10n.tr("stage.compacting", defaultValue: "Compacting context…")
             }
             switch parsed.kind {
             case .default:
-                return OrbitL10n.tr("Context compacted")
+                return OrbitL10n.tr("stage.compacted", defaultValue: "Context compacted")
             case .auto:
-                return OrbitL10n.tr("Context compacted automatically")
+                return OrbitL10n.tr("stage.compactedAuto", defaultValue: "Context compacted automatically")
             case .handoff:
-                return OrbitL10n.tr("Context compacted for summary handoff")
+                return OrbitL10n.tr("stage.compactedHandoff", defaultValue: "Context compacted for next turn")
             case .custom:
-                return parsed.customText ?? OrbitL10n.tr("Context compacted")
+                let custom = parsed.customText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if custom.lowercased() == "context compacted for next turn" {
+                    return OrbitL10n.tr("stage.compactedHandoff", defaultValue: "Context compacted for next turn")
+                }
+                return custom.isEmpty ? OrbitL10n.tr("stage.compacted", defaultValue: "Context compacted") : custom
             }
         }()
 
@@ -68,18 +73,22 @@ struct OrbitMacAccountSwitchMilestoneRow: View {
         switch notice.kind {
         case .reloaded:
             if let provider = notice.provider, !provider.isEmpty {
-                return OrbitL10n.fmt("Reloaded %@ credentials · %@", provider, notice.account)
+                let prefix = OrbitL10n.fmtKey("stage.accountReloaded", defaultValue: "Reloaded %@ credentials", provider)
+                return "\(prefix) · \(notice.account)"
             }
             return OrbitL10n.fmt("Reloaded credentials · %@", notice.account)
         case .switched:
             if let provider = notice.provider, !provider.isEmpty {
-                return OrbitL10n.fmt("Switched to %@ · %@", provider, notice.account)
+                let prefix = OrbitL10n.fmtKey("stage.accountSwitched", defaultValue: "Switched to %@", provider)
+                return "\(prefix) · \(notice.account)"
             }
-            return OrbitL10n.fmt("Switched to %@", notice.account)
+            let prefix = OrbitL10n.tr("stage.accountSwitchedGeneric", defaultValue: "Switched account")
+            return "\(prefix) · \(notice.account)"
         }
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         HStack(spacing: 10) {
             Rectangle()
                 .fill(palette.hairline)
@@ -90,7 +99,7 @@ struct OrbitMacAccountSwitchMilestoneRow: View {
                 Text(labelText)
                     .font(.system(size: 12, weight: .medium))
             }
-            .foregroundStyle(palette.fgSecondary)
+            .foregroundStyle(palette.fgMuted)
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .background(palette.elevated, in: Capsule())
@@ -127,7 +136,8 @@ struct OrbitMacWakeupRow: View {
     }
 
     var body: some View {
-        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let _ = OrbitLocalizationState.shared.revision
+        let trimmed = OrbitMacStageLogic.localizeWakeupLabel(label)
         if !trimmed.isEmpty {
             HStack(spacing: 10) {
                 Rectangle()
@@ -136,10 +146,10 @@ struct OrbitMacWakeupRow: View {
                 HStack(spacing: 6) {
                     Image(systemName: iconName)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(palette.fgSecondary)
+                        .foregroundStyle(palette.fgMuted)
                     Text(trimmed)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.fgSecondary)
+                        .foregroundStyle(palette.fgMuted)
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 10)
@@ -214,6 +224,7 @@ struct OrbitMacNoticeRow: View {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         if retry == nil, let accountSwitch = OrbitStageParityLogic.parseAccountSwitchNotice(message) {
             OrbitMacAccountSwitchMilestoneRow(notice: accountSwitch)
         } else if let retry, retry.recovered {
@@ -228,8 +239,8 @@ struct OrbitMacNoticeRow: View {
     private func recoveredRetryPill(retry: FfiRetryNotice) -> some View {
         let retryCount = max(Int(retry.mergedCount), max(1, Int(retry.attempt)))
         let headline = retryCount == 1
-            ? OrbitL10n.tr("Retried 1 time")
-            : OrbitL10n.fmt("Retried %d times", retryCount)
+            ? OrbitL10n.tr("stage.apiRetryRecoveredOne", defaultValue: "Recovered after 1 API retry")
+            : OrbitL10n.fmtKey("stage.apiRetryRecoveredMany", defaultValue: "Recovered after %d API retries", retryCount)
         let hasDetail = !retry.detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !retry.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let matchesDetail = !highlightQuery.isEmpty
@@ -248,8 +259,8 @@ struct OrbitMacNoticeRow: View {
                     OrbitLucideIcon(.rotateCw, size: 12)
                         .foregroundStyle(palette.fgMuted)
                     Text(headline)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.fgSecondary)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(palette.fgMuted)
                     if hasDetail {
                         OrbitMacDisclosureChevron(
                             isExpanded: effectiveOpen,

@@ -74,7 +74,7 @@ enum OrbitMacComposerLogic {
         case .default, .plan:
             return OrbitL10n.tr("Always Ask")
         case .auto:
-            return OrbitL10n.tr("Auto")
+            return OrbitL10n.tr("composer.modeAuto", defaultValue: "Auto")
         case .acceptEdits:
             return OrbitL10n.tr("Accept Edits")
         case .fullAccess:

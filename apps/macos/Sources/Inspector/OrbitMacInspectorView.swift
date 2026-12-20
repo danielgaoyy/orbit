@@ -43,6 +43,7 @@ struct OrbitMacInspectorView: View {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let isOpen = hostState?.isVisible ?? store.sidePanel.isActiveScopeOpen
         if !isOpen {
             Color.clear

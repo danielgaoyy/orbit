@@ -412,8 +412,8 @@ struct McpServerEditorSheet: View {
                 Toggle(OrbitL10n.tr("Enabled"), isOn: $enabled)
 
                 Picker(OrbitL10n.tr("Transport"), selection: $transportType) {
-                    Text("Stdio Process").tag("stdio")
-                    Text("Streamable HTTP").tag("streamable_http")
+                    Text(OrbitL10n.tr("Stdio Process")).tag("stdio")
+                    Text(OrbitL10n.tr("Streamable HTTP")).tag("streamable_http")
                 }
                 .pickerStyle(.segmented)
 

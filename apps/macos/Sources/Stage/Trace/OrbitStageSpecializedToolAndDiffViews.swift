@@ -14,11 +14,21 @@ extension OrbitMacStepItemRow {
         let isRunning = status == .running
         let isError = status == .failed || status == .denied
         let actionVerb: String = {
-            switch timerCall.action {
-            case .create: return isRunning ? OrbitL10n.tr("Scheduling timer") : OrbitL10n.tr("Scheduled timer")
-            case .cancel: return isRunning ? OrbitL10n.tr("Canceling timer") : OrbitL10n.tr("Canceled timer")
-            case .list: return OrbitL10n.tr("Listed timers")
+            if isRunning {
+                switch timerCall.action {
+                case .create: return OrbitL10n.tr("Scheduling timer")
+                case .cancel: return OrbitL10n.tr("Canceling timer")
+                case .list: return OrbitL10n.tr("stage.timerList", defaultValue: "Listed timers")
+                }
             }
+            let base = OrbitMacStageLogic.formatTimerToolLabel(timerCall)
+            if status == .denied {
+                return OrbitL10n.fmtKey("stage.toolDeclined", defaultValue: "Declined %@", base)
+            }
+            if status == .failed {
+                return OrbitL10n.fmtKey("stage.toolFailed", defaultValue: "%@ failed", base)
+            }
+            return base
         }()
         let scheduleSummary: String? = {
             if let cron = timerCall.cronExpression, !cron.isEmpty {
@@ -45,7 +55,13 @@ extension OrbitMacStepItemRow {
                                 ProgressView().controlSize(.mini).scaleEffect(0.72)
                             } else {
                                 OrbitLucideIcon(.timer, size: 13)
-                                    .foregroundStyle(isError ? palette.danger : palette.fgSecondary)
+                                    .foregroundStyle(
+                                        OrbitStageTraceHierarchy.stepIconForeground(
+                                            isHovered: isRowHovered,
+                                            isError: isError,
+                                            in: palette
+                                        )
+                                    )
                             }
                         }
                         .frame(width: 14, height: 14)
@@ -53,16 +69,18 @@ extension OrbitMacStepItemRow {
                         Text(actionVerb)
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(
-                                isError
-                                    ? palette.danger
-                                    : (isRowHovered ? palette.fgPrimary : palette.fgSecondary)
+                                OrbitStageTraceHierarchy.stepVerbForeground(
+                                    isHovered: isRowHovered,
+                                    isError: isError,
+                                    in: palette
+                                )
                             )
                             .fixedSize()
 
                         if let scheduleSummary, !scheduleSummary.isEmpty {
                             Text(scheduleSummary)
                                 .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                .foregroundStyle(palette.fgPrimary)
+                                .foregroundStyle(OrbitStageTraceHierarchy.stepTargetForeground(isHovered: isRowHovered, isError: isError, in: palette))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
                                 .background(palette.subtleFill, in: Capsule())
@@ -71,7 +89,7 @@ extension OrbitMacStepItemRow {
                         if let condition = timerCall.condition, !condition.isEmpty {
                             Text(condition)
                                 .font(.system(size: 11))
-                                .foregroundStyle(palette.fgMuted)
+                                .foregroundStyle(OrbitStageTraceHierarchy.stepMetaForeground(in: palette))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
@@ -124,7 +142,7 @@ extension OrbitMacStepItemRow {
                         highlightedInlineLabel(
                             prompt,
                             fontSize: 12,
-                            color: palette.fgPrimary
+                            color: OrbitStageTraceHierarchy.stepDetailBodyForeground(in: palette)
                         )
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
@@ -157,14 +175,20 @@ extension OrbitMacStepItemRow {
         let agentIds = OrbitStepTracePresentationCache.stringArray(key: "agent_ids", fromJson: argumentsJson)
         let effectiveCount = max(waitCount, agentIds.count)
         let headline: String = {
-            if isRunning {
-                return effectiveCount == 1
-                    ? OrbitL10n.tr("Waiting for 1 subagent")
-                    : OrbitL10n.fmt("Waiting for %d subagents", effectiveCount)
+            if status == .denied {
+                return OrbitL10n.tr("stage.waitSubagentDeclined", defaultValue: "Cancelled subagent wait")
             }
-            return effectiveCount == 1
-                ? OrbitL10n.tr("Waited for 1 subagent")
-                : OrbitL10n.fmt("Waited for %d subagents", effectiveCount)
+            if status == .failed {
+                return OrbitL10n.tr("stage.waitSubagentFailed", defaultValue: "Subagent wait failed")
+            }
+            if isRunning {
+                return effectiveCount <= 1
+                    ? OrbitL10n.tr("stage.waitingForSubagent", defaultValue: "Waiting for subagent")
+                    : OrbitL10n.fmtKey("stage.waitingForSubagents", defaultValue: "Waiting for %d subagents", effectiveCount)
+            }
+            return effectiveCount <= 1
+                ? OrbitL10n.tr("stage.waitedForSubagent", defaultValue: "Waited for subagent")
+                : OrbitL10n.fmtKey("stage.waitedForSubagents", defaultValue: "Waited for %d subagents", effectiveCount)
         }()
 
         let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(liveSubagents)
@@ -195,14 +219,14 @@ extension OrbitMacStepItemRow {
                             .foregroundStyle(palette.danger)
                     } else {
                         OrbitLucideIcon(.circleCheck, size: 13)
-                            .foregroundStyle(palette.fgSecondary)
+                            .foregroundStyle(palette.fgMuted)
                     }
                 }
                 .frame(width: 14, height: 14)
 
                 Text(headline)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(isError ? palette.danger : palette.fgPrimary)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(isError ? palette.danger : palette.fgMuted)
 
                 Spacer(minLength: 4)
 
@@ -238,7 +262,7 @@ extension OrbitMacStepItemRow {
                                     )
                                     Text(chip.title)
                                         .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(palette.fgPrimary)
+                                        .foregroundStyle(palette.fgSecondary)
                                         .lineLimit(1)
                                     Image(systemName: "arrow.up.right")
                                         .font(.system(size: 9, weight: .semibold))
@@ -296,7 +320,13 @@ extension OrbitMacStepItemRow {
                                 ProgressView().controlSize(.mini).scaleEffect(0.72)
                             } else {
                                 OrbitLucideIcon(.messageSquareText, size: 13)
-                                    .foregroundStyle(isError ? palette.danger : palette.fgSecondary)
+                                    .foregroundStyle(
+                                        OrbitStageTraceHierarchy.stepIconForeground(
+                                            isHovered: isRowHovered,
+                                            isError: isError,
+                                            in: palette
+                                        )
+                                    )
                             }
                         }
                         .frame(width: 14, height: 14)
@@ -304,9 +334,11 @@ extension OrbitMacStepItemRow {
                         Text(isRunning ? OrbitL10n.tr("Messaging") : OrbitL10n.tr("Messaged"))
                             .font(.system(size: 13))
                             .foregroundStyle(
-                                isError
-                                    ? palette.danger
-                                    : (isRowHovered ? palette.fgPrimary : palette.fgSecondary)
+                                OrbitStageTraceHierarchy.stepVerbForeground(
+                                    isHovered: isRowHovered,
+                                    isError: isError,
+                                    in: palette
+                                )
                             )
                             .fixedSize()
 
@@ -314,14 +346,18 @@ extension OrbitMacStepItemRow {
                             recipientLabel,
                             fontSize: 12,
                             weight: .medium,
-                            color: palette.fgPrimary
+                            color: OrbitStageTraceHierarchy.stepTargetForeground(
+                                isHovered: isRowHovered,
+                                isError: isError,
+                                in: palette
+                            )
                         )
                         .lineLimit(1)
 
                         if !open, let msg = parsed.message, !msg.isEmpty {
                             Text(msg.replacingOccurrences(of: "\n", with: " "))
                                 .font(.system(size: 12))
-                                .foregroundStyle(palette.fgMuted)
+                                .foregroundStyle(OrbitStageTraceHierarchy.stepMetaForeground(in: palette))
                                 .lineLimit(1)
                         }
 
@@ -375,7 +411,7 @@ extension OrbitMacStepItemRow {
                     highlightedInlineLabel(
                         msg,
                         fontSize: 12,
-                        color: palette.fgSecondary
+                        color: OrbitStageTraceHierarchy.stepDetailBodyForeground(in: palette)
                     )
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10)
@@ -543,8 +579,8 @@ struct OrbitMacInlineDiffPreview: View {
                     if remaining > 0 {
                         Text(
                             remaining == 1
-                                ? OrbitL10n.tr("1 more line")
-                                : OrbitL10n.fmt("%d more lines", remaining)
+                                ? OrbitL10n.fmtKey("stage.moreDiffLine", defaultValue: "… %d more diff line", remaining)
+                                : OrbitL10n.fmtKey("stage.moreDiffLines", defaultValue: "… %d more diff lines", remaining)
                         )
                         .font(.system(size: 11))
                         .foregroundStyle(palette.fgMuted)
@@ -585,8 +621,8 @@ struct OrbitMacInlineDiffPreview: View {
         switch kind {
         case .added: return palette.added
         case .removed: return palette.removed
-        case .hunkHeader: return palette.fgMuted
-        case .context, .meta: return palette.fgPrimary.opacity(0.85)
+        case .hunkHeader: return palette.fgFaint
+        case .context, .meta: return palette.fgSecondary
         }
     }
 

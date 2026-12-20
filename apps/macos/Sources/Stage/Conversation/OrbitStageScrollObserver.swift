@@ -186,14 +186,20 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
         private static let prependQuietSettleDelay: TimeInterval = 0.18
         private static let prependMaxStabilizeDuration: TimeInterval = 0.70
+        private static let windowMaterializeQuietSettleDelay: TimeInterval = 0.18
+        private static let windowMaterializeMaxDuration: TimeInterval = 0.45
 
         private var lastStablePrependAnchor: OrbitPrependAnchorState?
         private var pendingPrepend: OrbitPrependAnchorState?
         private var prependSettleWorkItem: DispatchWorkItem?
         private var prependToken: UInt64 = 0
+        private var windowMaterializeAnchor: OrbitPrependAnchorState?
+        private var windowMaterializeSettleWorkItem: DispatchWorkItem?
+        private var windowMaterializeToken: UInt64 = 0
 
         deinit {
             prependSettleWorkItem?.cancel()
+            windowMaterializeSettleWorkItem?.cancel()
             if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
             if let docFrameObserver { NotificationCenter.default.removeObserver(docFrameObserver) }
             if let willLiveScrollObserver { NotificationCenter.default.removeObserver(willLiveScrollObserver) }
@@ -265,6 +271,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             }
 
             if scopeChanged {
+                if let sv = observedScrollView {
+                    OrbitStageCrossBlockSelectionCoordinator.attach(to: sv).clearAllSelections()
+                }
                 initialScrollSettled = false
                 topPaginationLatched = false
                 isPinnedToBottom = true
@@ -346,12 +355,16 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
         private func installObservers(on scrollView: NSScrollView) {
             guard observedScrollView !== scrollView else { return }
+            if let old = observedScrollView {
+                OrbitStageCrossBlockSelectionCoordinator.detach(from: old)
+            }
             if let old = boundsObserver { NotificationCenter.default.removeObserver(old) }
             if let old = willLiveScrollObserver { NotificationCenter.default.removeObserver(old) }
             if let old = didLiveScrollObserver { NotificationCenter.default.removeObserver(old) }
 
             observedScrollView = scrollView
             OrbitMacScrollPhysicsController.calibrateScrollView(scrollView)
+            OrbitStageCrossBlockSelectionCoordinator.attach(to: scrollView)
             scrollView.contentView.postsBoundsChangedNotifications = true
 
             boundsObserver = NotificationCenter.default.addObserver(
@@ -416,7 +429,11 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
         private func publishNearBottom(_ nearBottom: Bool) {
             guard nearBottom != lastReportedNearBottom else { return }
+            let detachedFromBottom = lastReportedNearBottom && !nearBottom
             lastReportedNearBottom = nearBottom
+            if detachedFromBottom {
+                armWindowMaterializeAnchorIfNeeded()
+            }
             DispatchQueue.main.async { [weak self] in
                 self?.onNearBottom?(nearBottom)
             }
@@ -452,15 +469,24 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                     lastKey: orderedTurnKeys[range.upperBound]
                 )
             }()
-            if let prev = lastReportedVisibleRange,
+            let prevRange = lastReportedVisibleRange
+            if let prev = prevRange,
                let next = range,
                lastReportedVisibleWindow != nil,
                lastReportedVisibleTurnCount == orderedTurnKeys.count {
-                if abs(prev.lowerBound - next.lowerBound) < 6 && abs(prev.upperBound - next.upperBound) < 6 {
+                if abs(prev.lowerBound - next.lowerBound) < 3 && abs(prev.upperBound - next.upperBound) < 3 {
                     return
                 }
             } else if lastReportedVisibleWindow == nil && nextWindow == nil {
                 return
+            }
+            let expandedUpward: Bool = {
+                guard !isPinnedToBottom, let next = range else { return false }
+                guard let prev = prevRange else { return true }
+                return next.lowerBound < prev.lowerBound
+            }()
+            if expandedUpward {
+                armWindowMaterializeAnchorIfNeeded()
             }
             lastReportedVisibleRange = range
             lastReportedVisibleWindow = nextWindow
@@ -481,6 +507,54 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             prependSettleWorkItem = nil
             pendingPrepend = nil
             isRestoringPrepend = false
+            cancelWindowMaterializeAnchor()
+        }
+
+        private func cancelWindowMaterializeAnchor() {
+            windowMaterializeSettleWorkItem?.cancel()
+            windowMaterializeSettleWorkItem = nil
+            windowMaterializeAnchor = nil
+        }
+
+        private func armWindowMaterializeAnchorIfNeeded() {
+            guard !isPinnedToBottom,
+                  pendingPrepend == nil,
+                  orderedTurnKeys.count > OrbitMacStageConversationView.windowingTurnThreshold,
+                  let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else {
+                return
+            }
+            windowMaterializeToken &+= 1
+            let token = windowMaterializeToken
+            let anchor = captureLivePrependAnchor(
+                scrollView: scrollView,
+                docView: docView,
+                turnKeys: orderedTurnKeys,
+                token: token
+            )
+            guard anchor.anchorTurnKey != nil else { return }
+            windowMaterializeAnchor = anchor
+            scheduleWindowMaterializeSettleCheck(token: token)
+        }
+
+        private func scheduleWindowMaterializeSettleCheck(token: UInt64) {
+            windowMaterializeSettleWorkItem?.cancel()
+            guard let anchor = windowMaterializeAnchor, anchor.token == token else { return }
+            let elapsed = max(0, CACurrentMediaTime() - anchor.startedAtMediaTime)
+            let remaining = max(0, Self.windowMaterializeMaxDuration - elapsed)
+            let delay = min(Self.windowMaterializeQuietSettleDelay, remaining)
+            let item = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.windowMaterializeAnchor?.token == token else { return }
+                    self.cancelWindowMaterializeAnchor()
+                }
+            }
+            windowMaterializeSettleWorkItem = item
+            if delay <= 0.005 {
+                DispatchQueue.main.async(execute: item)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+            }
         }
 
         private func makeGeometry(scrollView: NSScrollView, docView: NSView) -> OrbitMacStageScrollGeometry {
@@ -502,11 +576,14 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.initialScrollToken == token, self.lastScopeKey == expectedScope else { return }
                 let firstPassOk = self.performScrollToBottom(animated: false, allowLayoutPass: true)
+                let heightAfterFirstPass = self.observedScrollView?.documentView?.frame.height ?? 0
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
                     guard let self, self.initialScrollToken == token, self.lastScopeKey == expectedScope else { return }
                     var settled = firstPassOk
                     if self.isPinnedToBottom && !self.isLiveScrolling {
-                        if self.performScrollToBottom(animated: false, allowLayoutPass: true) {
+                        let currentHeight = self.observedScrollView?.documentView?.frame.height ?? 0
+                        let needsRelayout = !firstPassOk || abs(currentHeight - heightAfterFirstPass) > 0.5
+                        if self.performScrollToBottom(animated: false, allowLayoutPass: needsRelayout) {
                             settled = true
                         }
                     } else if (self.observedScrollView?.documentView?.frame.height ?? 0) > 0 {
@@ -792,20 +869,36 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         }
 
         private func handleAnchorFrameUpdated(turnKey: String, frame: CGRect) {
-            guard var pending = pendingPrepend,
-                  pending.anchorTurnKey == turnKey,
-                  let scrollView = observedScrollView,
+            guard let scrollView = observedScrollView,
                   let docView = scrollView.documentView else { return }
-            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
-            let targetY = pending.compensateForAnchorFrameUpdate(
-                turnKey: turnKey,
-                rect: frame,
-                geometry: geometry
-            )
-            pendingPrepend = pending
-            if let targetY {
-                applyPrependOrigin(targetY, in: scrollView, docView: docView)
-                schedulePrependSettleCheck(token: pending.token)
+            if var pending = pendingPrepend, pending.anchorTurnKey == turnKey {
+                let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+                let targetY = pending.compensateForAnchorFrameUpdate(
+                    turnKey: turnKey,
+                    rect: frame,
+                    geometry: geometry
+                )
+                pendingPrepend = pending
+                if let targetY {
+                    applyPrependOrigin(targetY, in: scrollView, docView: docView)
+                    schedulePrependSettleCheck(token: pending.token)
+                }
+                return
+            }
+            if !isPinnedToBottom,
+               var materialize = windowMaterializeAnchor,
+               materialize.anchorTurnKey == turnKey {
+                let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+                let targetY = materialize.compensateForAnchorFrameUpdate(
+                    turnKey: turnKey,
+                    rect: frame,
+                    geometry: geometry
+                )
+                windowMaterializeAnchor = materialize
+                if let targetY {
+                    applyPrependOrigin(targetY, in: scrollView, docView: docView)
+                    scheduleWindowMaterializeSettleCheck(token: materialize.token)
+                }
             }
         }
 
@@ -823,6 +916,23 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             if isPinnedToBottom && !isLiveScrolling && !isRestoringPrepend && !isProgrammaticScroll {
                 followBottomForwardIfPinned()
                 return
+            }
+            if !isPinnedToBottom,
+               var materialize = windowMaterializeAnchor,
+               let anchorKey = materialize.anchorTurnKey,
+               let anchorFrame = anchorRegistry?.frame(for: anchorKey) {
+                let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+                let targetY = materialize.compensateForAnchorFrameUpdate(
+                    turnKey: anchorKey,
+                    rect: anchorFrame,
+                    geometry: geometry
+                )
+                windowMaterializeAnchor = materialize
+                if let targetY {
+                    applyPrependOrigin(targetY, in: scrollView, docView: docView)
+                    scheduleWindowMaterializeSettleCheck(token: materialize.token)
+                    return
+                }
             }
             let geometry = makeGeometry(scrollView: scrollView, docView: docView)
             lastKnownContentHeight = docView.frame.height
@@ -850,6 +960,11 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                 lastKnownContentHeight = currentDocHeight
                 lastKnownOriginY = geometry.contentOriginY
                 return
+            }
+
+            if var materialize = windowMaterializeAnchor {
+                materialize.recordUserScroll(currentTopY: geometry.distanceFromTop)
+                windowMaterializeAnchor = materialize
             }
 
             let heightDelta = currentDocHeight - lastKnownContentHeight
@@ -924,7 +1039,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             )
             publishActiveTurn(resolved)
 
-            if orderedTurnKeys.count > 48 {
+            if orderedTurnKeys.count > OrbitMacStageConversationView.longTranscriptWindowThreshold {
                 let range = resolveVisibleTurnIndexRange(
                     framesByKey: anchorRegistry.framesByKey,
                     orderedTurnKeys: orderedTurnKeys,

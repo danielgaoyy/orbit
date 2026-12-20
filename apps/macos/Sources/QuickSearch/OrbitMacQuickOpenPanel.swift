@@ -181,6 +181,7 @@ private struct OrbitMacQuickOpenContentView: View {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let palette = resolvedPalette
         let parsed = OrbitMacPaletteHelpers.parseFileQueryAndLine(query)
         let workspaceFiles = OrbitMacPaletteHelpers.resolvedWorkspaceFiles(store: store)

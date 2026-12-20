@@ -29,22 +29,28 @@ struct OrbitMacStageOverviewPanel: View {
     @State private var isStoppingBackground: Bool = false
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         // Short-circuit completely while hidden so SwiftUI unsubscribes from `store`, `stageStore`,
         // `TimelineView`s, and `ProgressView`s with zero 30Hz background work.
         if !hostState.isVisible {
             EmptyView()
-        } else if store.isActiveSessionPersonalRouter {
-            OrbitMacPersonalAgentBriefingRail(
-                store: store,
-                preferences: preferences,
-                showsAwayBanner: false,
-                isDocked: hostState.isDocked,
-                onClose: onClose,
-                onOpenSettings: { store.onOpenSettingsRequested?(.providers) }
-            )
-            .frame(maxHeight: hostState.maxHeight)
         } else {
-            visibleBody
+            Group {
+                if store.isActiveSessionPersonalRouter {
+                    OrbitMacPersonalAgentBriefingRail(
+                        store: store,
+                        preferences: preferences,
+                        showsAwayBanner: false,
+                        isDocked: hostState.isDocked,
+                        onClose: onClose,
+                        onOpenSettings: { store.onOpenSettingsRequested?(.providers) }
+                    )
+                    .frame(maxHeight: hostState.maxHeight)
+                } else {
+                    visibleBody
+                }
+            }
+            .padding(OrbitOverviewHostBleedLayout.cardEdgeInsets)
         }
     }
 
@@ -84,7 +90,10 @@ struct OrbitMacStageOverviewPanel: View {
             && (activeAgent?.parentAgentId == nil)
             && ((workspace?.isCurated == true) || boardRevision > 0)
 
-        let backgroundTasks = insights?.backgroundTasks ?? []
+        let rawBackgroundTasks = insights?.backgroundTasks ?? []
+        // Match Tauri ordering: running background tasks first, then settled tasks.
+        let backgroundTasks = rawBackgroundTasks.filter { $0.status == .running }
+            + rawBackgroundTasks.filter { $0.status != .running }
         let runningBgTaskCount = backgroundTasks.filter { $0.status == .running }.count
         let hasOnlyRunningTimers = OrbitMacStageOverviewLogic.hasOnlyRunningTimerTasks(backgroundTasks)
         let canStopBackground = (activeAgent?.hasBackgroundTasks == true || runningBgTaskCount > 0)
@@ -152,14 +161,18 @@ struct OrbitMacStageOverviewPanel: View {
         let hasModifiedFiles = !splitFiles.modified.isEmpty
         let activeFileList = hasModifiedFiles ? splitFiles.modified : splitFiles.read
 
-        let hasSecondarySections = !subagents.isEmpty
-            || hasGoalOrTimers
-            || !backgroundTasks.isEmpty
-            || !pullRequests.isEmpty
-            || !artifacts.isEmpty
-            || !links.isEmpty
-            || !sideQuestionEntries.isEmpty
-            || !activeFileList.isEmpty
+        let firstVisibleSection: OrbitOverviewSectionID? = {
+            if !subagents.isEmpty { return .subagents }
+            if hasGoalOrTimers { return .goals }
+            if !backgroundTasks.isEmpty { return .tasks }
+            if !pullRequests.isEmpty { return .pullRequests }
+            if !artifacts.isEmpty { return .artifacts }
+            if !links.isEmpty { return .links }
+            if !sideQuestionEntries.isEmpty { return .sideQuestions }
+            if !activeFileList.isEmpty { return .touchedFiles }
+            return nil
+        }()
+        let hasSecondarySections = firstVisibleSection != nil
 
         let activeSideTab = store.sidePanel.isOpen ? store.sidePanel.activeTab : nil
         let isReviewActive = activeSideTab?.kind == .review
@@ -173,7 +186,7 @@ struct OrbitMacStageOverviewPanel: View {
                 HStack(spacing: 6) {
                     Text(OrbitL10n.tr("Overview"))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.fgPrimary)
+                        .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                         .lineLimit(1)
 
                     Spacer(minLength: 4)
@@ -181,20 +194,21 @@ struct OrbitMacStageOverviewPanel: View {
                     OrbitOverviewIconButton(
                         symbol: "xmark",
                         tooltip: OrbitL10n.tr("Toggle Overview (⌘⌥O)"),
+                        isCircular: true,
                         action: onClose
                     )
                 }
-                .padding(.leading, 8)
+                .padding(.leading, 10)
                 .padding(.trailing, 2)
-                .frame(height: 26)
+                .frame(height: 28)
 
                 VStack(spacing: 2) {
                     OrbitOverviewQuickBarRow(
-                        title: OrbitL10n.tr("Review"),
+                        title: OrbitL10n.tr("overview.review", defaultValue: "Review"),
                         symbol: "arrow.left.arrow.right",
                         isSelected: isReviewActive,
                         action: {
-                            store.toggleOrOpenInspectorTab(.review, title: OrbitL10n.tr("Review"))
+                            store.toggleOrOpenInspectorTab(.review, title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"))
                         }
                     ) {
                         if reviewSummary.fileCount > 0 {
@@ -250,25 +264,23 @@ struct OrbitMacStageOverviewPanel: View {
                                 Text("v\(boardRevision)")
                                     .font(.system(size: 11, design: .monospaced))
                                     .monospacedDigit()
-                                    .foregroundStyle(palette.fgMuted)
+                                    .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                             }
                         }
                     }
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.top, 8)
-            .padding(.bottom, 7)
+            .padding(.top, 9)
+            .padding(.bottom, 8)
 
             // 2. Scrollable Secondary Body (3-tier priority: Live Runtime -> Deliverables -> Secondary Context)
             if hasSecondarySections {
-                Rectangle()
-                    .fill(palette.hairline)
-                    .frame(height: 0.5)
+                OrbitMacGlassSeparator(horizontalInset: 12)
 
                 ScrollViewReader { scrollProxy in
                     ScrollView(.vertical, showsIndicators: true) {
-                        VStack(spacing: 4) {
+                        VStack(spacing: 2) {
                             // === Tier 1: Live Runtime ===
 
                             // 1. Subagents (Recursive depth-8 tree + 24 deterministic animal avatars)
@@ -283,12 +295,13 @@ struct OrbitMacStageOverviewPanel: View {
                                     isRunning: activeSubagentCount > 0,
                                     hasAlert: awaitingSubagentCount > 0,
                                     runningTone: .spinner,
+                                    showTopDivider: firstVisibleSection != .subagents,
                                     onToggle: { preferences.toggleOverviewSection(.subagents) },
-                                    headerActionAlwaysVisible: false,
+                                    headerActionVisibility: .hover,
                                     hasHoverRevealedAction: hasArchivableSubagents,
                                     headerAction: {
                                         if hasArchivableSubagents {
-                                            Button(OrbitL10n.tr("Archive Finished")) {
+                                            Button(OrbitL10n.tr("overview.archiveDone", defaultValue: "Archive done")) {
                                                 let managedGrouped = Dictionary(grouping: settledManagedSubagents, by: \.hostId)
                                                 let providerKeys = settledProviderSubagents.map { item in
                                                     OrbitMacStageOverviewLogic.providerSubagentArchiveKey(
@@ -315,9 +328,13 @@ struct OrbitMacStageOverviewPanel: View {
                                                     }
                                                 }
                                             }
-                                            .buttonStyle(.plain)
+                                            .buttonStyle(OrbitMacTactilePlainButtonStyle())
                                             .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(palette.fgSecondary)
+                                            .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(OrbitMacGlassVibrancy.subtlePillFill, in: Capsule())
+                                            .orbitPointingHandCursor()
                                         }
                                     }
                                 ) {
@@ -424,6 +441,7 @@ struct OrbitMacStageOverviewPanel: View {
                                     isRunning: goalIsLive || !armedTimers.isEmpty,
                                     hasAlert: goalIsPaused,
                                     runningTone: goalIsLive ? .emerald : .timer,
+                                    showTopDivider: firstVisibleSection != .goals,
                                     onToggle: { preferences.toggleOverviewSection(.goals) }
                                 ) {
                                     VStack(spacing: 2) {
@@ -465,18 +483,18 @@ struct OrbitMacStageOverviewPanel: View {
                                                 store.openAutomations()
                                             } label: {
                                                 HStack(spacing: 4) {
-                                                    Text(OrbitL10n.fmt("More timers (%d)", armedTimers.count - 3))
+                                                    Text(OrbitL10n.fmtKey("overview.moreTimers", defaultValue: "+%d more timers", armedTimers.count - 3))
                                                         .font(.system(size: 11, weight: .medium))
                                                     Spacer()
                                                     Image(systemName: "arrow.up.right")
                                                         .font(.system(size: 10, weight: .semibold))
                                                 }
-                                                .foregroundStyle(palette.fgSecondary)
+                                                .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                                                 .padding(.horizontal, 8)
-                                                .frame(height: 24)
+                                                .frame(height: 25)
                                                 .contentShape(Rectangle())
                                             }
-                                            .buttonStyle(.plain)
+                                            .buttonStyle(OrbitMacGlassRowButtonStyle(cornerRadius: 8))
                                         }
                                     }
                                 }
@@ -496,8 +514,9 @@ struct OrbitMacStageOverviewPanel: View {
                                     isRunning: runningBgTaskCount > 0,
                                     hasAlert: false,
                                     runningTone: hasOnlyRunningTimers ? .timer : .emerald,
+                                    showTopDivider: firstVisibleSection != .tasks,
                                     onToggle: { preferences.toggleOverviewSection(.tasks) },
-                                    headerActionAlwaysVisible: canStopBackground,
+                                    headerActionVisibility: .always,
                                     headerAction: {
                                         if canStopBackground {
                                             Button {
@@ -519,8 +538,12 @@ struct OrbitMacStageOverviewPanel: View {
                                                         .font(.system(size: 11, weight: .medium))
                                                 }
                                                 .foregroundStyle(palette.danger)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(palette.danger.opacity(0.11), in: Capsule())
                                             }
-                                            .buttonStyle(.plain)
+                                            .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                                            .orbitPointingHandCursor(!isStoppingBackground)
                                             .disabled(isStoppingBackground)
                                         }
                                     }
@@ -571,6 +594,7 @@ struct OrbitMacStageOverviewPanel: View {
                                     title: OrbitL10n.tr("Pull Requests"),
                                     count: pullRequests.count,
                                     isCollapsed: preferences.isOverviewSectionCollapsed(.pullRequests),
+                                    showTopDivider: firstVisibleSection != .pullRequests,
                                     onToggle: { preferences.toggleOverviewSection(.pullRequests) }
                                 ) {
                                     VStack(spacing: 2) {
@@ -603,6 +627,7 @@ struct OrbitMacStageOverviewPanel: View {
                                     title: OrbitL10n.tr("Artifacts"),
                                     count: artifacts.count,
                                     isCollapsed: preferences.isOverviewSectionCollapsed(.artifacts),
+                                    showTopDivider: firstVisibleSection != .artifacts,
                                     onToggle: { preferences.toggleOverviewSection(.artifacts) }
                                 ) {
                                     VStack(spacing: 2) {
@@ -642,6 +667,7 @@ struct OrbitMacStageOverviewPanel: View {
                                     title: OrbitL10n.tr("Links"),
                                     count: links.count,
                                     isCollapsed: preferences.isOverviewSectionCollapsed(.links),
+                                    showTopDivider: firstVisibleSection != .links,
                                     onToggle: { preferences.toggleOverviewSection(.links) }
                                 ) {
                                     VStack(spacing: 2) {
@@ -651,7 +677,9 @@ struct OrbitMacStageOverviewPanel: View {
                                                 isSelected: link.kind == .local
                                                     && activeSideTab?.kind == .browser
                                                     && activeSideTab?.targetId?.lowercased() == link.url.lowercased(),
-                                                onOpen: { store.openOverviewLink(link) }
+                                                onOpen: { resolvedTitle in
+                                                    store.openOverviewLink(link, resolvedTitle: resolvedTitle)
+                                                }
                                             )
                                         }
                                         if links.count > defaultCount {
@@ -688,6 +716,8 @@ struct OrbitMacStageOverviewPanel: View {
                                     count: sideQuestionEntries.count,
                                     isCollapsed: preferences.isOverviewSectionCollapsed(.sideQuestions),
                                     isRunning: sideQuestionSummary.anyStreaming,
+                                    runningTone: .spinner,
+                                    showTopDivider: firstVisibleSection != .sideQuestions,
                                     onToggle: { preferences.toggleOverviewSection(.sideQuestions) }
                                 ) {
                                     VStack(spacing: 2) {
@@ -732,9 +762,9 @@ struct OrbitMacStageOverviewPanel: View {
                                         : OrbitL10n.tr("Touched Files"),
                                     count: activeFileList.count,
                                     isCollapsed: preferences.isOverviewSectionCollapsed(.touchedFiles),
+                                    showTopDivider: firstVisibleSection != .touchedFiles,
                                     onToggle: { preferences.toggleOverviewSection(.touchedFiles) },
-                                    headerActionAlwaysVisible: aggregate.additions > 0 || aggregate.deletions > 0,
-                                    headerAction: {
+                                    trailingMeta: {
                                         if aggregate.additions > 0 || aggregate.deletions > 0 {
                                             OrbitOverviewDiffStat(
                                                 additions: aggregate.additions,
@@ -745,26 +775,6 @@ struct OrbitMacStageOverviewPanel: View {
                                     }
                                 ) {
                                     VStack(spacing: 2) {
-                                        if aggregate.additions > 0 || aggregate.deletions > 0 {
-                                            HStack(spacing: 5) {
-                                                OrbitOverviewDiffStat(
-                                                    additions: aggregate.additions,
-                                                    deletions: aggregate.deletions,
-                                                    palette: palette
-                                                )
-                                                Text(
-                                                    aggregate.fileCount == 1
-                                                        ? OrbitL10n.tr("across 1 file")
-                                                        : OrbitL10n.fmt("across %d files", aggregate.fileCount)
-                                                )
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(palette.fgMuted)
-                                                Spacer(minLength: 4)
-                                            }
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                        }
-
                                         ForEach(visibleFiles) { file in
                                             let isSelected = (activeSideTab?.kind == .review || activeSideTab?.kind == .fileViewer)
                                                 && OrbitMacStageOverviewLogic.doesTouchedFileMatchOpenPath(
@@ -780,7 +790,7 @@ struct OrbitMacStageOverviewPanel: View {
                                                     if file.isModified {
                                                         store.openInspectorTab(
                                                             .review,
-                                                            title: OrbitL10n.tr("Review"),
+                                                            title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"),
                                                             targetId: file.path
                                                         )
                                                     } else {
@@ -806,9 +816,11 @@ struct OrbitMacStageOverviewPanel: View {
                             }
                         }
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
+                        .padding(.top, 6)
+                        .padding(.bottom, 8)
                     }
                     .scrollBounceBehavior(.basedOnSize)
+                    .orbitGlassScrollEdgeEffect(.vertical)
                     .onAppear {
                         handleOpenOverviewSectionRequest(store.ui.openOverviewSectionRequest, scrollProxy: scrollProxy)
                     }
@@ -824,6 +836,11 @@ struct OrbitMacStageOverviewPanel: View {
         .modifier(OrbitOverviewSurfaceModifier(isDocked: hostState.isDocked, palette: palette))
         .environment(\.orbitPalette, palette)
         .environment(\.orbitDensity, preferences.density)
+        .onChange(of: store.activeScope) { _, _ in
+            expandedPagination.removeAll()
+            expandedTaskIds.removeAll()
+            isStoppingBackground = false
+        }
     }
 
     private func togglePagination(_ key: String) {
@@ -851,29 +868,57 @@ struct OrbitMacStageOverviewPanel: View {
     }
 }
 
-/// Docked Overview uses a crisp opaque elevated surface (zero 120Hz live backdrop-blur resampling
-/// over solid canvas); narrow floating popover mode uses native Liquid Glass.
+/// Canonical Liquid Glass geometry & unclipped shadow-bleed metrics shared by the Stage Overview
+/// host (`OrbitOverviewPanelHostingView`) and both docked/popover Overview + Briefing surfaces.
+enum OrbitOverviewSurfaceStyle {
+    /// Concentric `18pt` continuous superellipse (`18pt` outer - `8pt` padding = `10pt` inner row radius).
+    static let cornerRadius: CGFloat = 18
+}
+
+enum OrbitOverviewHostBleedLayout {
+    static let top: CGFloat = 12
+    static let leading: CGFloat = 14
+    static let trailing: CGFloat = 14
+    static let bottom: CGFloat = 16
+
+    static var hostWidth: CGFloat {
+        OrbitMacStageOverviewLogic.panelWidth + leading + trailing
+    }
+
+    static var hostTopConstant: CGFloat {
+        12 - top
+    }
+
+    static var hostTrailingConstant: CGFloat {
+        -(OrbitMacStageOverviewLogic.rightInset - trailing)
+    }
+
+    static var cardEdgeInsets: EdgeInsets {
+        EdgeInsets(top: top, leading: leading, bottom: bottom, trailing: trailing)
+    }
+
+    static func visibleCardRect(inBounds bounds: CGRect, isFlipped: Bool) -> CGRect {
+        let width = max(0, bounds.width - leading - trailing)
+        let height = max(0, bounds.height - top - bottom)
+        let y = isFlipped ? top : bottom
+        return CGRect(x: leading, y: y, width: width, height: height)
+    }
+}
+
+/// Native macOS 26+ Liquid Glass surface for BOTH docked and floating popover Overview / Briefing
+/// cards, clipping internal scroll content strictly inside the continuous rounded glass shape while
+/// letting the outer Liquid Glass optical rim and ambient drop shadow breathe unclipped.
+/// Falls back cleanly to `.regularMaterial` with subtle hairline bevel on macOS 14–15.
 struct OrbitOverviewSurfaceModifier: ViewModifier {
     let isDocked: Bool
-    var cornerRadius: CGFloat = 16
+    var cornerRadius: CGFloat = OrbitOverviewSurfaceStyle.cornerRadius
     let palette: OrbitPalette
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if isDocked {
-            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            content
-                .clipShape(shape)
-                .background(
-                    shape
-                        .fill(palette.elevated)
-                        .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.08), radius: 10, x: 0, y: 4)
-                )
-                .overlay(
-                    shape.strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
-        } else {
-            content.orbitLiquidGlassSurface(cornerRadius: cornerRadius)
-        }
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .clipShape(shape)
+            .orbitLiquidGlassSurface(cornerRadius: cornerRadius)
     }
 }

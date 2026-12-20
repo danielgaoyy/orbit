@@ -244,6 +244,7 @@ struct OrbitMacCommandPaletteContentView: View {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let palette = preferences.resolvedPalette(for: colorScheme)
         let parsed = parsedQuery
         let rows = flatRows

@@ -256,7 +256,7 @@ extension OrbitMacMediaPreviewSheetView {
     private func avToolbarControls(item: OrbitMacMediaPreviewItem, palette: OrbitPalette) -> some View {
         if supportsStreamQualityToggle {
             HStack(spacing: 2) {
-                streamQualityPill(title: OrbitL10n.tr("Fast"), isSelected: useFastStream, palette: palette) {
+                streamQualityPill(title: OrbitL10n.tr("media.streamFast", defaultValue: "Fast"), isSelected: useFastStream, palette: palette) {
                     toggleStreamQuality(fast: true, item: item)
                 }
                 streamQualityPill(title: OrbitL10n.tr("Original"), isSelected: !useFastStream, palette: palette) {

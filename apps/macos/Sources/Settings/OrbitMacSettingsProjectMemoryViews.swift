@@ -159,12 +159,12 @@ struct OrbitProjectMemoryTab: View {
                         HStack(spacing: 10) {
                             Picker(OrbitL10n.tr("Category"), selection: $categoryFilter) {
                                 Text(OrbitL10n.tr("All Categories")).tag(FfiMemoryCategory?.none)
-                                Text("Architecture").tag(Optional(FfiMemoryCategory.architecture))
-                                Text("Convention").tag(Optional(FfiMemoryCategory.convention))
-                                Text("Debugging").tag(Optional(FfiMemoryCategory.debugging))
-                                Text("Workflow").tag(Optional(FfiMemoryCategory.workflow))
-                                Text("Decision").tag(Optional(FfiMemoryCategory.decision))
-                                Text("Preference").tag(Optional(FfiMemoryCategory.preference))
+                                Text(OrbitL10n.tr("memory.catArchitecture", defaultValue: "Architecture")).tag(Optional(FfiMemoryCategory.architecture))
+                                Text(OrbitL10n.tr("memory.catConvention", defaultValue: "Convention")).tag(Optional(FfiMemoryCategory.convention))
+                                Text(OrbitL10n.tr("memory.catDebugging", defaultValue: "Debugging")).tag(Optional(FfiMemoryCategory.debugging))
+                                Text(OrbitL10n.tr("memory.catWorkflow", defaultValue: "Workflow")).tag(Optional(FfiMemoryCategory.workflow))
+                                Text(OrbitL10n.tr("memory.catDecision", defaultValue: "Decision")).tag(Optional(FfiMemoryCategory.decision))
+                                Text(OrbitL10n.tr("memory.catPreference", defaultValue: "Preference")).tag(Optional(FfiMemoryCategory.preference))
                             }
                             .frame(maxWidth: 220)
 
@@ -573,12 +573,12 @@ private struct OrbitProjectMemoryEditorSheet: View {
             Form {
                 TextField(OrbitL10n.tr("Title"), text: $title)
                 Picker(OrbitL10n.tr("Category"), selection: $category) {
-                    Text("Architecture").tag("architecture")
-                    Text("Convention").tag("convention")
-                    Text("Debugging").tag("debugging")
-                    Text("Workflow").tag("workflow")
-                    Text("Decision").tag("decision")
-                    Text("Preference").tag("preference")
+                    Text(OrbitL10n.tr("memory.catArchitecture", defaultValue: "Architecture")).tag("architecture")
+                    Text(OrbitL10n.tr("memory.catConvention", defaultValue: "Convention")).tag("convention")
+                    Text(OrbitL10n.tr("memory.catDebugging", defaultValue: "Debugging")).tag("debugging")
+                    Text(OrbitL10n.tr("memory.catWorkflow", defaultValue: "Workflow")).tag("workflow")
+                    Text(OrbitL10n.tr("memory.catDecision", defaultValue: "Decision")).tag("decision")
+                    Text(OrbitL10n.tr("memory.catPreference", defaultValue: "Preference")).tag("preference")
                 }
                 Picker(OrbitL10n.tr("Status"), selection: $status) {
                     Text(OrbitL10n.tr("Confirmed")).tag("confirmed")

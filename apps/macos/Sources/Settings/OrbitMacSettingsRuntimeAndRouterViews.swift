@@ -428,12 +428,12 @@ struct OrbitPersonalRouterSectionContent: View {
 
             Picker(OrbitL10n.tr("Reasoning Effort"), selection: $routerDraftEffort) {
                 Text(OrbitL10n.tr("Default")).tag(ReasoningEffort?.none)
-                Text("Off").tag(Optional(ReasoningEffort.off))
-                Text("Low").tag(Optional(ReasoningEffort.low))
-                Text("Medium").tag(Optional(ReasoningEffort.medium))
-                Text("High").tag(Optional(ReasoningEffort.high))
-                Text("Extra High").tag(Optional(ReasoningEffort.xhigh))
-                Text("Max").tag(Optional(ReasoningEffort.max))
+                Text(OrbitL10n.tr("composer.effortOff", defaultValue: "Off")).tag(Optional(ReasoningEffort.off))
+                Text(OrbitL10n.tr("composer.effortLow", defaultValue: "Low")).tag(Optional(ReasoningEffort.low))
+                Text(OrbitL10n.tr("composer.effortMedium", defaultValue: "Medium")).tag(Optional(ReasoningEffort.medium))
+                Text(OrbitL10n.tr("composer.effortHigh", defaultValue: "High")).tag(Optional(ReasoningEffort.high))
+                Text(OrbitL10n.tr("composer.effortXhigh", defaultValue: "Extra High")).tag(Optional(ReasoningEffort.xhigh))
+                Text(OrbitL10n.tr("composer.effortMax", defaultValue: "Max")).tag(Optional(ReasoningEffort.max))
             }
 
             Picker(OrbitL10n.tr("Orchestration Scope"), selection: $routerDraftScope) {

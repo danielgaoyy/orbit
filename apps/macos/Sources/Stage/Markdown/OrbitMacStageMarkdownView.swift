@@ -12,6 +12,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     let density: OrbitPlatformDensity
     var compact: Bool = false
     var isBubble: Bool = false
+    var isMutedTrace: Bool = false
     var highlightQuery: String = ""
     var isStreaming: Bool = false
     var subagentEntries: [FfiSessionSubagentEntry] = []
@@ -51,6 +52,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         guard lhs.router === rhs.router
             && lhs.compact == rhs.compact
             && lhs.isBubble == rhs.isBubble
+            && lhs.isMutedTrace == rhs.isMutedTrace
             && lhs.isStreaming == rhs.isStreaming
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.density == rhs.density
@@ -87,7 +89,10 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         compact ? 3.5 : 5.0
     }
 
-    static func proseInk(_ palette: OrbitPalette, isBubble: Bool) -> Color {
+    static func proseInk(_ palette: OrbitPalette, isBubble: Bool, isMutedTrace: Bool = false) -> Color {
+        if isMutedTrace {
+            return palette.fgSecondary
+        }
         if isBubble {
             return palette.fgPrimary.opacity(palette.isDark ? 0.94 : 0.95)
         }
@@ -190,33 +195,54 @@ struct OrbitMacStageMarkdownView: View, Equatable {
             if blocks.isEmpty {
                 fallbackProseView(palette: palette)
             } else {
+                let segments = OrbitStageMarkdownSegmenter.segmentBlocks(
+                    blocks,
+                    compact: compact,
+                    isBubble: isBubble,
+                    isStreaming: isStreaming
+                )
                 let lastBlockIndex = blocks.count - 1
-                ForEach(blocks.indices, id: \.self) { idx in
-                    let topGap: CGFloat = idx == 0
-                        ? 0
-                        : Self.interBlockSpacing(
-                            previous: blocks[idx - 1],
-                            current: blocks[idx],
+                ForEach(segments, id: \.id) { segment in
+                    switch segment {
+                    case let .proseRun(runBlocks, _, topGap):
+                        OrbitMacRichProseBlockView(
+                            blocks: runBlocks,
+                            topGap: topGap,
+                            baseFontSize: baseFontSize,
+                            codeFontSize: codeFontSize,
+                            bodyLineSpacing: bodyLineSpacing,
+                            listLineSpacing: listLineSpacing,
                             compact: compact,
-                            isBubble: isBubble
+                            isBubble: isBubble,
+                            isMutedTrace: isMutedTrace,
+                            highlightQuery: highlightQuery,
+                            palette: palette,
+                            subagentMatcher: subagentLookup.matcher,
+                            subagentKeyTag: subagentLookup.tag,
+                            router: router
                         )
-                    OrbitMacMarkdownBlockRow(
-                        block: blocks[idx],
-                        topGap: topGap,
-                        baseFontSize: baseFontSize,
-                        codeFontSize: codeFontSize,
-                        bodyLineSpacing: bodyLineSpacing,
-                        listLineSpacing: listLineSpacing,
-                        compact: compact,
-                        isBubble: isBubble,
-                        highlightQuery: highlightQuery,
-                        isStreamingTail: isStreaming && idx == lastBlockIndex,
-                        palette: palette,
-                        subagentMatcher: subagentLookup.matcher,
-                        subagentKeyTag: subagentLookup.tag,
-                        router: router
-                    )
-                    .equatable()
+                        .equatable()
+
+                    case let .standalone(block, idx, topGap):
+                        OrbitMacMarkdownBlockRow(
+                            block: block,
+                            topGap: topGap,
+                            baseFontSize: baseFontSize,
+                            codeFontSize: codeFontSize,
+                            bodyLineSpacing: bodyLineSpacing,
+                            listLineSpacing: listLineSpacing,
+                            compact: compact,
+                            isBubble: isBubble,
+                            isMutedTrace: isMutedTrace,
+                            highlightQuery: highlightQuery,
+                            isStreamingTail: isStreaming && idx == lastBlockIndex,
+                            palette: palette,
+                            subagentMatcher: subagentLookup.matcher,
+                            subagentKeyTag: subagentLookup.tag,
+                            router: router
+                        )
+                        .equatable()
+                    }
                 }
             }
 
@@ -555,19 +581,85 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 )
                 .equatable()
             } else {
-                let attributed = Self.highlightedPlainAttributedString(
+                let ink = NSColor(Self.proseInk(palette, isBubble: isBubble, isMutedTrace: isMutedTrace))
+                let nsAttr = Self.buildPlainProseNSAttributedString(
                     stripped,
                     fontSize: baseFontSize,
-                    highlightQuery: highlightQuery,
-                    skipCacheWrite: isStreaming
+                    lineSpacing: bodyLineSpacing,
+                    inkColor: ink,
+                    highlightQuery: highlightQuery
                 )
-                Text(attributed)
-                    .lineSpacing(bodyLineSpacing)
-                    .foregroundStyle(Self.proseInk(palette, isBubble: isBubble))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                let sig: Int = {
+                    var h = Hasher()
+                    h.combine(stripped)
+                    h.combine(baseFontSize)
+                    h.combine(bodyLineSpacing)
+                    h.combine(palette.isDark)
+                    h.combine(isBubble)
+                    h.combine(isMutedTrace)
+                    h.combine(highlightQuery)
+                    return h.finalize()
+                }()
+                OrbitMacInteractiveInlineTextView(
+                    attributed: nsAttr,
+                    signature: sig,
+                    isDark: palette.isDark,
+                    textAlignment: .leading,
+                    minLineHeight: ceil(baseFontSize + 2),
+                    selectionRole: .prose,
+                    onOpenURL: { url in
+                        handleOpenURL(url)
+                    }
+                )
             }
         }
+    }
+
+    static func buildPlainProseNSAttributedString(
+        _ text: String,
+        fontSize: CGFloat,
+        lineSpacing: CGFloat,
+        inkColor: NSColor,
+        highlightQuery: String
+    ) -> NSAttributedString {
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        let metrics = OrbitTextLineMetrics.resolve(for: font, desiredLineSpacing: lineSpacing)
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 0
+        para.minimumLineHeight = metrics.minimumLineHeight
+        para.lineBreakMode = .byWordWrapping
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: inkColor,
+            .paragraphStyle: para,
+        ]
+        if metrics.baselineOffset > 0.01 {
+            attrs[.baselineOffset] = metrics.baselineOffset
+        }
+        let mutable = NSMutableAttributedString(string: text, attributes: attrs)
+        let needle = highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !needle.isEmpty, mutable.length > 0 {
+            let fullStr = mutable.string as NSString
+            var searchRange = NSRange(location: 0, length: fullStr.length)
+            while searchRange.length > 0 {
+                let found = fullStr.range(
+                    of: needle,
+                    options: [.caseInsensitive, .diacriticInsensitive],
+                    range: searchRange
+                )
+                guard found.location != NSNotFound else { break }
+                mutable.addAttributes(
+                    [
+                        .backgroundColor: NSColor.findHighlightColor.withAlphaComponent(0.68),
+                        .foregroundColor: NSColor.black,
+                    ],
+                    range: found
+                )
+                let nextLoc = found.location + found.length
+                searchRange = NSRange(location: nextLoc, length: max(0, fullStr.length - nextLoc))
+            }
+        }
+        return mutable.copy() as? NSAttributedString ?? mutable
     }
 
     private static func subagentTarget(

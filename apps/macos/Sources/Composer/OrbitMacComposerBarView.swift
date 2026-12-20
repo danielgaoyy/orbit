@@ -33,6 +33,7 @@ struct OrbitMacComposerBarView: View {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let activeAgent = store.activeAgent
         let activeScope = store.activeScope
         let composerHostId = store.activeComposerHostId
@@ -784,9 +785,7 @@ struct OrbitMacComposerBarView: View {
         let directive = store.activeComposerSlashDirective
         historyCursor = nil
         savedDraftBeforeHistory = nil
-        Task { @MainActor in
-            await store.submitComposerWithDirective(directive: directive, steerOverride: steerOverride)
-        }
+        _ = store.beginComposerSubmission(directive: directive, steerOverride: steerOverride)
     }
 
     private var mappedDraftProfiles: [OrbitMacAgentProfileOption] {

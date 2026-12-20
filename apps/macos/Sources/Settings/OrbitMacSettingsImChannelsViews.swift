@@ -309,7 +309,7 @@ struct OrbitImChannelEditorSheet: View {
                 Section(OrbitL10n.tr("Platform & Transport")) {
                     TextField(OrbitL10n.tr("Channel Name"), text: $name)
                     Picker(OrbitL10n.tr("Platform"), selection: $platform) {
-                        Text("Lark / Feishu").tag("lark")
+                        Text(OrbitL10n.tr("im.larkLabel", defaultValue: "Lark / Feishu")).tag("lark")
                         Text("Telegram").tag("telegram")
                         Text("Slack").tag("slack")
                         Text("Discord").tag("discord")

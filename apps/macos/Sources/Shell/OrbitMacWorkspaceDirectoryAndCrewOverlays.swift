@@ -169,8 +169,8 @@ public struct OrbitMacWorkspaceDirectoryPopover: View {
                     onDismiss()
                 }
 
-                OrbitMacPillButton(title: OrbitL10n.tr("Review"), systemImage: "arrow.left.arrow.right.square") {
-                    store.openInspectorTab(.review, title: OrbitL10n.tr("Review"))
+                OrbitMacPillButton(title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"), systemImage: "arrow.left.arrow.right.square") {
+                    store.openInspectorTab(.review, title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"))
                     onDismiss()
                 }
             }

@@ -305,6 +305,50 @@ public enum OrbitMacStageLogic {
         return thoughtCount > 1 ? OrbitL10n.tr("Thought process") : OrbitL10n.tr("Thought about it")
     }
 
+    /// Mirrors Tauri's `StepItemRow` thinking disclosure label (`stage-tool-renderers.tsx:563-568`):
+    /// NEVER leaks thinking prose / `headline` while collapsed — renders a calm active or settled summary.
+    public static func resolveThinkingRowLabel(
+        isActivelyThinking: Bool,
+        thoughtDurationMs: Int64?
+    ) -> String {
+        if isActivelyThinking {
+            return OrbitL10n.tr("Thinking…")
+        }
+        return formatThoughtSummaryLabel(durationMs: thoughtDurationMs, thoughtCount: 1)
+    }
+
+    /// Resolves per-item thinking duration inside a step timeline rail when timestamps or
+    /// single-thought group duration are available (>= 1000ms).
+    public static func resolveThinkingDurationMs(
+        in items: [FfiTimelineItem],
+        at index: Int,
+        groupThoughtDurationMs: Int64?
+    ) -> Int64? {
+        guard items.indices.contains(index),
+              case let .assistantThinking(_, _, _, _, ts) = items[index] else {
+            return nil
+        }
+        var thoughtCount = 0
+        for item in items {
+            if case .assistantThinking = item {
+                thoughtCount += 1
+                if thoughtCount > 1 { break }
+            }
+        }
+        if thoughtCount == 1, let groupMs = groupThoughtDurationMs, groupMs >= 1_000 {
+            return groupMs
+        }
+        if let ts, ts > 0 {
+            for nextIdx in (index + 1)..<items.count {
+                if let nextTs = timelineItemTimestampMs(items[nextIdx]), nextTs > ts {
+                    let delta = nextTs - ts
+                    return delta >= 1_000 ? delta : nil
+                }
+            }
+        }
+        return nil
+    }
+
     /// Mirrors Tauri's `resolveCompletedTurnWorkFold`: when a completed turn has pure pre-final
     /// tool-bearing step groups before a settled terminal assistant message, folds all pre-reply
     /// work into a single calm `Worked for Xs` disclosure. Interim assistant replies, milestones,
@@ -669,6 +713,20 @@ public enum OrbitMacStageLogic {
         }
     }
 
+    public static func timelineItemTimestampMs(_ item: FfiTimelineItem) -> Int64? {
+        switch item {
+        case let .userPrompt(_, _, _, _, _, _, _, _, ts),
+             let .assistantThinking(_, _, _, _, ts),
+             let .assistantMessage(_, _, _, _, _, ts),
+             let .toolCall(_, _, _, _, _, _, _, _, ts),
+             let .permissionRequest(_, _, _, _, _, _, _, _, _, _, ts),
+             let .questionRequest(_, _, _, _, ts),
+             let .notice(_, _, _, _, ts),
+             let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, ts):
+            return ts
+        }
+    }
+
     /// Resolves the highest positive sequence number belonging to `turn` across all items,
     /// segments, compactions, and `anchorSeq` so historical `"Fork Here"` never falls back to `nil`.
     public static func maxTurnSeq(_ turn: FfiStageTurn) -> UInt64? {
@@ -816,5 +874,141 @@ public enum OrbitMacStageLogic {
             showFork: showFork,
             completedAtMs: completedAt
         )
+    }
+
+    /// Fast O(1)-per-block deterministic height estimator for unmeasured offscreen turns so
+    /// switching conversations reserves realistic vertical heights for offscreen history while
+    /// mounting only the visible tail turns on Frame 0 (mirroring Tauri's `getTurnItemHeight`).
+    public static func estimateTurnHeight(
+        turn: FfiStageTurn,
+        columnWidth: CGFloat,
+        density: OrbitPlatformDensity
+    ) -> CGFloat {
+        if isCompactionMarkerTurn(turn) {
+            return 36
+        }
+        let safeWidth = max(320, columnWidth.isFinite ? columnWidth : 680)
+        let readingSize = max(12, density.scaledReadingFontSize)
+        let codeSize = max(11, density.scaledCodeFontSize)
+        let lineHeight = readingSize + 6.2
+        let charsPerLine = max(24, Int(floor(safeWidth / (readingSize * 0.56))))
+        var total: CGFloat = 0
+
+        if let prompt = turn.userPrompt {
+            let textLen: Int
+            let newlineCount: Int
+            let badgeCount: Int
+            switch prompt {
+            case let .userPrompt(_, _, text, displayText, _, badges, _, _, _):
+                let src = displayText.isEmpty ? text : displayText
+                textLen = src.count
+                newlineCount = src.reduce(into: 0) { if $1 == "\n" { $0 += 1 } }
+                badgeCount = badges.count
+            default:
+                textLen = 0
+                newlineCount = 0
+                badgeCount = 0
+            }
+            if textLen > 0 || badgeCount > 0 {
+                let bubbleCharsPerLine = max(18, Int(floor(CGFloat(charsPerLine) * 0.76)))
+                let wrappedLines = max(1, (textLen + bubbleCharsPerLine - 1) / bubbleCharsPerLine + newlineCount)
+                let rawHeight = CGFloat(wrappedLines) * lineHeight + 24
+                let clampedHeight = (textLen > promptCollapseCharacterThreshold || wrappedLines > promptCollapseLineThreshold)
+                    ? min(rawHeight, promptPreviewMaxHeight + 28)
+                    : rawHeight
+                total += clampedHeight + (badgeCount > 0 ? 34 : 0) + 20
+            }
+        } else if turn.agentMessage != nil {
+            total += 72
+        }
+
+        let segments = resolvedSegments(for: turn)
+        let workFold = resolveCompletedTurnWorkFold(turn: turn, segments: segments, isTurnActive: false)
+        let segmentsToMeasure: [FfiTurnLiveSegment]
+        if workFold.shouldWrap, let trailing = workFold.trailingSegment {
+            total += 32 // Collapsed `Worked for ...` disclosure header
+            segmentsToMeasure = [trailing]
+        } else {
+            segmentsToMeasure = segments
+        }
+
+        for seg in segmentsToMeasure {
+            switch seg {
+            case let .assistantMessage(_, item):
+                if case let .assistantMessage(_, _, text, _, blocks, _) = item {
+                    if blocks.isEmpty {
+                        let lines = max(1, (text.count + charsPerLine - 1) / charsPerLine)
+                        total += CGFloat(lines) * lineHeight + 14
+                    } else {
+                        for block in blocks {
+                            total += estimateBlockHeight(
+                                block,
+                                charsPerLine: charsPerLine,
+                                lineHeight: lineHeight,
+                                codeLineHeight: codeSize + 5.0
+                            )
+                        }
+                    }
+                    total += 12
+                }
+            case .stepGroup:
+                total += 34
+            case .compaction, .wakeup:
+                total += 32
+            case .notice:
+                total += 44
+            case .agentMessage:
+                total += 72
+            }
+        }
+
+        if !turn.turnDiffs.isEmpty {
+            total += 44
+        }
+        // Completed turn footer + vertical slack.
+        total += 34
+        return max(48, total.rounded(.up))
+    }
+
+    private static func estimateBlockHeight(
+        _ block: FfiRichBlock,
+        charsPerLine: Int,
+        lineHeight: CGFloat,
+        codeLineHeight: CGFloat
+    ) -> CGFloat {
+        switch block {
+        case .heading:
+            return 38
+        case let .paragraph(spans):
+            let chars = spans.reduce(0) { $0 + $1.text.count }
+            let lines = max(1, (chars + charsPerLine - 1) / charsPerLine)
+            return CGFloat(lines) * lineHeight + 12
+        case let .listItem(_, _, _, _, spans):
+            let chars = spans.reduce(0) { $0 + $1.text.count }
+            let listCols = max(18, charsPerLine - 4)
+            let lines = max(1, (chars + listCols - 1) / listCols)
+            return CGFloat(lines) * (lineHeight - 1.0) + 8
+        case let .blockQuote(spans):
+            let chars = spans.reduce(0) { $0 + $1.text.count }
+            let lines = max(1, (chars + max(18, charsPerLine - 4) - 1) / max(18, charsPerLine - 4))
+            return CGFloat(lines) * lineHeight + 16
+        case .horizontalRule:
+            return 22
+        case let .codeBlock(_, rawCode, lines, _, _):
+            let totalLines: Int = {
+                if !lines.isEmpty { return lines.count }
+                guard !rawCode.isEmpty else { return 1 }
+                return rawCode.reduce(into: 1) { if $1 == "\n" { $0 += 1 } }
+            }()
+            let visibleLines = min(totalLines, 12)
+            let expandFooter: CGFloat = totalLines > 12 ? 32 : 0
+            return 36 + CGFloat(visibleLines) * codeLineHeight + 24 + expandFooter + 14
+        case let .table(_, _, rows):
+            return 42 + CGFloat(min(rows.count, 12)) * 30 + 14
+        case .mathBlock:
+            return 64
+        case .media:
+            return 210
+        }
     }
 }

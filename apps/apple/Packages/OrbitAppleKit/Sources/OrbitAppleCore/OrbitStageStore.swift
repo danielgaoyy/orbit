@@ -483,6 +483,52 @@ public final class OrbitStageStore {
         lane: OrbitCoreLane = .userInteractive,
         retryBudget: Int = 2
     ) async {
+        await pullDeltaInternal(
+            core: core,
+            executor: executor,
+            openTimeline: false,
+            shouldConnectHost: false,
+            turnLimit: turnLimit,
+            forceFull: forceFull,
+            lane: lane,
+            retryBudget: retryBudget
+        )
+    }
+
+    /// Atomically opens/subscribes the timeline (optionally connecting a disconnected host) and pulls
+    /// the latest stage delta inside ONE off-main-thread `OrbitCoreExecutor` hop, eliminating the
+    /// intermediate `@MainActor` round-trip and second `.userInteractive` queue wait on switches.
+    public func openAndRefreshDelta(
+        core: OrbitMobileCoreProtocol,
+        executor: OrbitCoreExecutor = .shared,
+        shouldConnectHost: Bool = false,
+        turnLimit: UInt32? = nil,
+        forceFull: Bool = false,
+        lane: OrbitCoreLane = .userInteractive,
+        retryBudget: Int = 2
+    ) async {
+        await pullDeltaInternal(
+            core: core,
+            executor: executor,
+            openTimeline: true,
+            shouldConnectHost: shouldConnectHost,
+            turnLimit: turnLimit,
+            forceFull: forceFull,
+            lane: lane,
+            retryBudget: retryBudget
+        )
+    }
+
+    private func pullDeltaInternal(
+        core: OrbitMobileCoreProtocol,
+        executor: OrbitCoreExecutor,
+        openTimeline: Bool,
+        shouldConnectHost: Bool,
+        turnLimit: UInt32?,
+        forceFull: Bool,
+        lane: OrbitCoreLane,
+        retryBudget: Int
+    ) async {
         deltaGeneration &+= 1
         let gen = deltaGeneration
         if stageMetadataStage == nil && !isHydrating {
@@ -499,17 +545,25 @@ public final class OrbitStageStore {
         let capturedAuxRevision = auxRevision
         let capturedPrependVersion = prependCommitVersion
         let effectiveLimit = resolvedTurnLimit(explicit: turnLimit)
+        let hostId = scope.hostId
+        let agentId = scope.agentId
 
         let req = FfiAgentStageDeltaRequest(
-            hostId: scope.hostId,
-            agentId: scope.agentId,
+            hostId: hostId,
+            agentId: agentId,
             sinceRevision: isFull ? 0 : capturedRevision,
             sinceAuxRevision: (!isFull && capturedAuxRevision > 0) ? capturedAuxRevision : nil,
             turnLimit: effectiveLimit,
             sinceWindowStartTurnIndex: isFull ? nil : capturedWindowStart
         )
         guard let delta = await executor.runCancellable(lane: lane, {
-            core.agentStageDeltaRequest(req: req)
+            if openTimeline {
+                if shouldConnectHost {
+                    core.connectHost(hostId: hostId)
+                }
+                core.openAgentTimeline(hostId: hostId, agentId: agentId)
+            }
+            return core.agentStageDeltaRequest(req: req)
         }) else {
             return
         }
@@ -521,9 +575,11 @@ public final class OrbitStageStore {
             || auxRevision != capturedAuxRevision
             || prependCommitVersion != capturedPrependVersion) {
             if retryBudget > 0 {
-                await refreshDelta(
+                await pullDeltaInternal(
                     core: core,
                     executor: executor,
+                    openTimeline: false,
+                    shouldConnectHost: false,
                     turnLimit: turnLimit,
                     forceFull: false,
                     lane: lane,
@@ -534,9 +590,11 @@ public final class OrbitStageStore {
         }
 
         if !applyDelta(delta, isFullRead: isFull) && !isFull && retryBudget > 0 {
-            await refreshDelta(
+            await pullDeltaInternal(
                 core: core,
                 executor: executor,
+                openTimeline: false,
+                shouldConnectHost: false,
                 turnLimit: turnLimit,
                 forceFull: true,
                 lane: lane,

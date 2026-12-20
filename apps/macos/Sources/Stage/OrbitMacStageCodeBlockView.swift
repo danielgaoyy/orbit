@@ -367,27 +367,41 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
             if showLineNumbers && lineLimit > 0 && lineLimit <= 200 {
                 wrappedLineNumberedCodeView(limit: lineLimit)
             } else {
-                Text(buildHighlightedAttributedCode(maxLines: isEffectivelyExpanded ? nil : lineLimit))
-                    .lineSpacing(Self.codeLineSpacing)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .textSelection(.enabled)
+                let rendered = buildHighlightedNSAttributedCode(maxLines: isEffectivelyExpanded ? nil : lineLimit)
+                OrbitMacInteractiveInlineTextView(
+                    attributed: rendered.attributed,
+                    signature: rendered.signature,
+                    isDark: isDark,
+                    textAlignment: .leading,
+                    minLineHeight: ceil(codeFontSize + 2),
+                    selectionRole: .codeBlock(language: language),
+                    allowsHorizontalUnboundedWidth: false,
+                    onOpenURL: { _ in }
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
             }
         } else {
+            let rendered = buildHighlightedNSAttributedCode(maxLines: isEffectivelyExpanded ? nil : lineLimit)
             HStack(alignment: .top, spacing: 0) {
                 if showLineNumbers && lineLimit > 0 {
                     lineNumberGutter(lineCount: lineLimit)
                 }
                 ScrollView(.horizontal, showsIndicators: true) {
-                    Text(buildHighlightedAttributedCode(maxLines: isEffectivelyExpanded ? nil : lineLimit))
-                        .lineSpacing(Self.codeLineSpacing)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.leading, showLineNumbers && lineLimit > 0 ? 10 : 14)
-                        .padding(.trailing, 14)
-                        .padding(.vertical, 12)
-                        .textSelection(.enabled)
+                    OrbitMacInteractiveInlineTextView(
+                        attributed: rendered.attributed,
+                        signature: rendered.signature,
+                        isDark: isDark,
+                        textAlignment: .leading,
+                        minLineHeight: ceil(codeFontSize + 2),
+                        selectionRole: .codeBlock(language: language),
+                        allowsHorizontalUnboundedWidth: true,
+                        onOpenURL: { _ in }
+                    )
+                    .padding(.leading, showLineNumbers && lineLimit > 0 ? 10 : 14)
+                    .padding(.trailing, 14)
+                    .padding(.vertical, 12)
                 }
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
@@ -395,17 +409,16 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
     }
 
     private func lineNumberGutter(lineCount: Int) -> some View {
-        let numbers = OrbitStageMarkdownCache.gutterText(lineCount: lineCount)
-        return Text(numbers)
-            .font(.system(size: codeFontSize, design: .monospaced).monospacedDigit())
-            .lineSpacing(Self.codeLineSpacing)
-            .multilineTextAlignment(.trailing)
-            .foregroundStyle(palette.fgFaint)
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .padding(.vertical, 12)
-            .frame(minWidth: gutterDigitWidth, alignment: .trailing)
-            .fixedSize(horizontal: true, vertical: false)
+        OrbitMacCodeLineNumberGutterView(
+            lineCount: lineCount,
+            codeFontSize: codeFontSize,
+            lineSpacing: Self.codeLineSpacing,
+            minWidth: gutterDigitWidth,
+            inkColor: NSColor(palette.fgFaint)
+        )
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .padding(.vertical, 12)
     }
 
     @ViewBuilder
@@ -510,6 +523,53 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
         }
     }
 
+    private func buildHighlightedNSAttributedCode(maxLines: Int?) -> (attributed: NSAttributedString, signature: Int) {
+        let sliceLines: [FfiHighlightedLine]
+        let sliceRaw: String
+        let effectiveHash: String
+        if let maxLines, maxLines < totalLineCount {
+            sliceLines = Array(lines.prefix(maxLines))
+            sliceRaw = Self.prefixLines(of: rawCode, maxLines: maxLines)
+            effectiveHash = ""
+        } else {
+            sliceLines = lines
+            sliceRaw = rawCode
+            effectiveHash = contentHash
+        }
+
+        let defaultInk = NSColor(palette.fgPrimary)
+        let attr = OrbitStageMarkdownCache.cachedCodeNSAttributedString(
+            contentHash: effectiveHash,
+            rawCode: sliceRaw,
+            lines: sliceLines,
+            lineCount: sliceLines.count,
+            codeFontSize: codeFontSize,
+            lineSpacing: Self.codeLineSpacing,
+            isDark: isDark,
+            highlightQuery: highlightQuery,
+            skipCacheWrite: isStreamingTail
+        ) {
+            OrbitStageMarkdownCache.buildHighlightedCodeNSAttributedString(
+                lines: sliceLines,
+                rawFallback: sliceRaw,
+                codeFontSize: codeFontSize,
+                lineSpacing: Self.codeLineSpacing,
+                defaultInkColor: defaultInk,
+                isDark: isDark,
+                highlightQuery: highlightQuery
+            )
+        }
+
+        var h = Hasher()
+        h.combine(effectiveHash.isEmpty ? sliceRaw : effectiveHash)
+        h.combine(sliceRaw.utf8.count)
+        h.combine(sliceLines.count)
+        h.combine(codeFontSize)
+        h.combine(isDark)
+        h.combine(highlightQuery)
+        return (attr, h.finalize())
+    }
+
     private func buildHighlightedAttributedCode(maxLines: Int?) -> AttributedString {
         let sliceLines: [FfiHighlightedLine]
         let sliceRaw: String
@@ -550,6 +610,85 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
                 highlightQuery: highlightQuery,
                 useStreamingPrefixCache: isStreamingTail
             )
+        }
+    }
+}
+
+/// Non-selectable AppKit line-number gutter sharing the exact `OrbitTextLineMetrics`
+/// (`minimumLineHeight` + `baselineOffset`) as the code `OrbitInlineLinkTextView`,
+/// guaranteeing 0.0pt pixel alignment from line 1 through 1,000+.
+struct OrbitMacCodeLineNumberGutterView: NSViewRepresentable {
+    let lineCount: Int
+    let codeFontSize: CGFloat
+    let lineSpacing: CGFloat
+    let minWidth: CGFloat
+    let inkColor: NSColor
+
+    func makeNSView(context: Context) -> NSTextView {
+        let storage = NSTextStorage()
+        let lm = NSLayoutManager()
+        storage.addLayoutManager(lm)
+        let tc = NSTextContainer(containerSize: NSSize(width: max(minWidth, 24), height: CGFloat.greatestFiniteMagnitude))
+        tc.lineFragmentPadding = 0
+        tc.widthTracksTextView = false
+        lm.addTextContainer(tc)
+
+        let tv = NSTextView(frame: .zero, textContainer: tc)
+        tv.isEditable = false
+        tv.isSelectable = false
+        tv.drawsBackground = false
+        tv.backgroundColor = .clear
+        tv.textContainerInset = .zero
+        tv.isHorizontallyResizable = false
+        tv.isVerticallyResizable = false
+        applyContent(to: tv)
+        return tv
+    }
+
+    func updateNSView(_ nsView: NSTextView, context: Context) {
+        applyContent(to: nsView)
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView: NSTextView,
+        context: Context
+    ) -> CGSize? {
+        guard let lm = nsView.layoutManager, let tc = nsView.textContainer else {
+            return CGSize(width: minWidth, height: ceil(codeFontSize + 2))
+        }
+        let targetWidth = max(minWidth, 24)
+        if abs(tc.containerSize.width - targetWidth) > 0.5 {
+            tc.containerSize = NSSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude)
+        }
+        lm.ensureLayout(for: tc)
+        let used = lm.usedRect(for: tc)
+        return CGSize(width: max(minWidth, ceil(used.width)), height: max(ceil(codeFontSize + 2), ceil(used.height)))
+    }
+
+    private func applyContent(to textView: NSTextView) {
+        let numbers = OrbitStageMarkdownCache.gutterText(lineCount: lineCount)
+        let font = OrbitStageMarkdownCache.monospacedFont(size: codeFontSize, bold: false, italic: false)
+        let metrics = OrbitTextLineMetrics.resolve(for: font, desiredLineSpacing: lineSpacing)
+        let para = NSMutableParagraphStyle()
+        para.alignment = .right
+        para.lineSpacing = 0
+        para.minimumLineHeight = metrics.minimumLineHeight
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: inkColor,
+            .paragraphStyle: para,
+        ]
+        if metrics.baselineOffset > 0.01 {
+            attrs[.baselineOffset] = metrics.baselineOffset
+        }
+        let attributed = NSAttributedString(string: numbers, attributes: attrs)
+        if textView.textStorage?.string != numbers
+            || textView.textStorage?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor != inkColor
+            || (textView.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize != font.pointSize {
+            textView.textStorage?.setAttributedString(attributed)
+            textView.invalidateIntrinsicContentSize()
+            textView.needsDisplay = true
         }
     }
 }

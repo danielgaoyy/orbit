@@ -36,7 +36,7 @@ struct OrbitMacTurnChangesBar: View {
 
                 Text(titleText)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.fgPrimary)
+                    .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
 
@@ -55,7 +55,7 @@ struct OrbitMacTurnChangesBar: View {
                 }
 
                 HStack(spacing: 2) {
-                    Text(OrbitL10n.tr("Review"))
+                    Text(OrbitL10n.tr("overview.review", defaultValue: "Review"))
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                 }
@@ -82,7 +82,59 @@ struct OrbitMacTurnChangesBar: View {
     }
 }
 
+// MARK: - Shared Stage Footer Chrome Tokens (Unified Color & Geometry for Copy · Fork · Undo · Timestamp)
+
+enum OrbitStageFooterStyle {
+    static let iconSize: CGFloat = 13
+    static let iconStrokeWidth: CGFloat = 1.8
+    static let buttonSize: CGFloat = 22
+    static let buttonCornerRadius: CGFloat = 6
+
+    static func restingForeground(in palette: OrbitPalette) -> Color {
+        palette.fgMuted
+    }
+
+    static func hoveredActionForeground(in palette: OrbitPalette) -> Color {
+        palette.fgPrimary
+    }
+
+    static func hoveredTimestampForeground(in palette: OrbitPalette) -> Color {
+        palette.fgSecondary
+    }
+}
+
 // MARK: - Completed Turn Footer (Copy · Fork · Relative Timestamp)
+
+@MainActor
+private final class OrbitTurnForkMenuActionProxy: NSObject {
+    private let onSelect: () -> Void
+
+    init(onSelect: @escaping () -> Void) {
+        self.onSelect = onSelect
+    }
+
+    @objc func invoke(_ sender: Any?) {
+        onSelect()
+    }
+}
+
+private struct OrbitTurnFooterAnchorProbe: NSViewRepresentable {
+    let onResolve: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            onResolve(view)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            onResolve(nsView)
+        }
+    }
+}
 
 struct OrbitMacTurnFooterView: View {
     let footer: OrbitStageTurnFooterModel
@@ -93,13 +145,15 @@ struct OrbitMacTurnFooterView: View {
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isForkHovered: Bool = false
+    @State private var isForkMenuOpen: Bool = false
+    @State private var forkAnchorView: NSView? = nil
 
     private var visible: Bool {
-        isLastTurn || hoverState.isHovered
+        isLastTurn || hoverState.isHovered || isForkMenuOpen
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         HStack(spacing: 4) {
             if let replyText = footer.replyText {
                 OrbitMacStageCopyButton(text: replyText)
@@ -109,48 +163,42 @@ struct OrbitMacTurnFooterView: View {
                let onRequestFork = router.onRequestFork,
                (isLastTurn || footer.forkUpToSeq != nil) {
                 let targetSeq: UInt64? = isLastTurn ? nil : footer.forkUpToSeq
-                if canForkWorktree {
-                    Menu {
-                        Button {
-                            onRequestFork(targetSeq, false)
-                        } label: {
-                            Label(OrbitL10n.tr("Fork here"), systemImage: "arrow.triangle.branch")
-                        }
-                        Button {
-                            onRequestFork(targetSeq, true)
-                        } label: {
-                            Label(OrbitL10n.tr("Fork in new worktree"), systemImage: "point.3.connected.trianglepath.dotted")
-                        }
-                    } label: {
-                        OrbitLucideIcon(.gitBranch, size: 12)
-                            .foregroundStyle(
-                                isForkHovered ? palette.fgPrimary : palette.fgMuted
-                            )
-                            .frame(width: 22, height: 22)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(isForkHovered ? palette.subtleFill : Color.clear)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isForkHovered)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .orbitPointingHandCursor()
-                    .onHover { hovering in
-                        isForkHovered = hovering
-                    }
-                    .help(OrbitL10n.tr("Fork conversation from here"))
-                } else {
-                    OrbitMacGhostActionButton(horizontalPadding: 4) {
+                OrbitMacGhostActionButton(
+                    isActive: isForkMenuOpen,
+                    activeTint: palette.fgPrimary,
+                    cornerRadius: OrbitStageFooterStyle.buttonCornerRadius,
+                    horizontalPadding: 0,
+                    minSize: CGSize(
+                        width: OrbitStageFooterStyle.buttonSize,
+                        height: OrbitStageFooterStyle.buttonSize
+                    )
+                ) {
+                    if canForkWorktree {
+                        presentForkMenu(targetSeq: targetSeq, onRequestFork: onRequestFork)
+                    } else {
                         onRequestFork(targetSeq, false)
-                    } label: { isHovered in
-                        OrbitLucideIcon(.gitBranch, size: 12)
-                            .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
                     }
-                    .help(OrbitL10n.tr("Fork conversation from here"))
+                } label: { isHovered in
+                    OrbitLucideIcon(
+                        .gitBranch,
+                        size: OrbitStageFooterStyle.iconSize,
+                        strokeWidth: OrbitStageFooterStyle.iconStrokeWidth
+                    )
+                    .foregroundStyle(
+                        (isHovered || isForkMenuOpen)
+                            ? OrbitStageFooterStyle.hoveredActionForeground(in: palette)
+                            : OrbitStageFooterStyle.restingForeground(in: palette)
+                    )
                 }
+                .background(
+                    OrbitTurnFooterAnchorProbe { view in
+                        if forkAnchorView !== view {
+                            forkAnchorView = view
+                        }
+                    }
+                    .allowsHitTesting(false)
+                )
+                .help(OrbitL10n.tr("Fork conversation from here"))
             }
 
             if let completedAtMs = footer.completedAtMs, completedAtMs > 0 {
@@ -158,9 +206,62 @@ struct OrbitMacTurnFooterView: View {
                     .padding(.leading, 2)
             }
         }
-        .frame(height: 22)
+        .frame(height: OrbitStageFooterStyle.buttonSize)
         .opacity(visible ? 1 : 0)
         .animation(.easeOut(duration: 0.14), value: visible)
+    }
+
+    private func presentForkMenu(
+        targetSeq: UInt64?,
+        onRequestFork: @escaping (UInt64?, Bool) -> Void
+    ) {
+        let menu = NSMenu(title: OrbitL10n.tr("Fork"))
+        var proxies: [OrbitTurnForkMenuActionProxy] = []
+
+        let forkHereProxy = OrbitTurnForkMenuActionProxy {
+            onRequestFork(targetSeq, false)
+        }
+        proxies.append(forkHereProxy)
+        let forkHereItem = NSMenuItem(
+            title: OrbitL10n.tr("Fork here"),
+            action: #selector(OrbitTurnForkMenuActionProxy.invoke(_:)),
+            keyEquivalent: ""
+        )
+        forkHereItem.target = forkHereProxy
+        if let img = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: nil) {
+            img.isTemplate = true
+            forkHereItem.image = img
+        }
+        menu.addItem(forkHereItem)
+
+        let forkWorktreeProxy = OrbitTurnForkMenuActionProxy {
+            onRequestFork(targetSeq, true)
+        }
+        proxies.append(forkWorktreeProxy)
+        let forkWorktreeItem = NSMenuItem(
+            title: OrbitL10n.tr("Fork in new worktree"),
+            action: #selector(OrbitTurnForkMenuActionProxy.invoke(_:)),
+            keyEquivalent: ""
+        )
+        forkWorktreeItem.target = forkWorktreeProxy
+        if let img = NSImage(systemSymbolName: "point.3.connected.trianglepath.dotted", accessibilityDescription: nil) {
+            img.isTemplate = true
+            forkWorktreeItem.image = img
+        }
+        menu.addItem(forkWorktreeItem)
+
+        isForkMenuOpen = true
+        defer {
+            withExtendedLifetime(proxies) {}
+            isForkMenuOpen = false
+        }
+
+        if let anchorView = forkAnchorView, anchorView.window != nil {
+            let y: CGFloat = anchorView.isFlipped ? (anchorView.bounds.maxY + 4) : -4
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: y), in: anchorView)
+        } else {
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
     }
 }
 
@@ -169,8 +270,10 @@ struct OrbitMacRelativeTimestampLabel: View {
     var isVisible: Bool = true
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var fullTooltip: String = ""
     @State private var subscribed: Bool = false
+    @State private var isHovered: Bool = false
 
     private static let maxLiveAgeMs: Int64 = 14 * 86_400_000
 
@@ -180,6 +283,7 @@ struct OrbitMacRelativeTimestampLabel: View {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let wallNow = Int64(Date().timeIntervalSince1970 * 1_000)
         let shouldTrackLiveClock = isVisible && abs(wallNow - timestampMs) < Self.maxLiveAgeMs
         // Always read `shared.nowMs` while tracking (registering @Observable dependency) while taking
@@ -190,7 +294,18 @@ struct OrbitMacRelativeTimestampLabel: View {
 
         Text(OrbitMacStageLogic.formatRelativeTime(timestampMs: timestampMs, nowMs: nowMs))
             .font(.system(size: 11).monospacedDigit())
-            .foregroundStyle(palette.fgMuted)
+            .foregroundStyle(
+                isHovered
+                    ? OrbitStageFooterStyle.hoveredTimestampForeground(in: palette)
+                    : OrbitStageFooterStyle.restingForeground(in: palette)
+            )
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
+            .onHover { hovering in
+                isHovered = hovering
+            }
             .help(fullTooltip)
             .onAppear {
                 refreshTooltipIfVisible()

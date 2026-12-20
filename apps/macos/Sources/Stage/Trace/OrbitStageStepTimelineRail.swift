@@ -13,6 +13,7 @@ struct OrbitMacStepTimelineRail: View {
     let foldHint: FfiTurnFoldHint?
     let highlightQuery: String
     let router: OrbitMacStageActionRouter
+    var groupThoughtDurationMs: Int64? = nil
     var scopeKey: String = ""
     var anchorSeq: Int64 = 0
     var liveSubagents: [OrbitOverviewSubagentItem] = []
@@ -35,6 +36,7 @@ struct OrbitMacStepTimelineRail: View {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let initialVisibility = OrbitMacStageLogic.resolveStepListVisibility(
             totalCount: items.count,
             revealedEarlier: isRevealedEarlierForCurrentScope,
@@ -82,9 +84,9 @@ struct OrbitMacStepTimelineRail: View {
                                 ? OrbitL10n.tr("Show 1 earlier step")
                                 : OrbitL10n.fmt("Show %d earlier steps", visibility.hiddenCount)
                         )
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12, weight: .regular))
                     }
-                    .foregroundStyle(palette.fgSecondary)
+                    .foregroundStyle(palette.fgMuted)
                     .padding(.vertical, 2)
                     .contentShape(Rectangle())
                 }
@@ -106,11 +108,17 @@ struct OrbitMacStepTimelineRail: View {
             ForEach(keyedVisibleItems, id: \.id) { entry in
                 let isTrailingLive = isLiveActive && entry.absoluteIdx == items.count - 1
                 let shouldAutoExpandFailure = autoExpandErrors && entry.absoluteIdx >= trailingFailureStartIdx
+                let itemThoughtDurationMs = OrbitMacStageLogic.resolveThinkingDurationMs(
+                    in: items,
+                    at: entry.absoluteIdx,
+                    groupThoughtDurationMs: groupThoughtDurationMs
+                )
                 OrbitMacStepItemRow(
                     item: entry.item,
                     cwd: cwd,
                     density: density,
                     isActivelyThinking: isTrailingLive,
+                    thoughtDurationMs: itemThoughtDurationMs,
                     autoExpandError: shouldAutoExpandFailure,
                     highlightQuery: highlightQuery,
                     router: router,

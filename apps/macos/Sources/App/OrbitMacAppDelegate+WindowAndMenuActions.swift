@@ -339,7 +339,7 @@ extension OrbitMacAppDelegate: NSMenuItemValidation {
 
     @objc func toggleDiffTabAction(_ sender: Any?) {
         guard appStore.activeInspectorScope != nil else { return }
-        appStore.toggleOrOpenInspectorTab(.review, title: OrbitL10n.tr("Review"))
+        appStore.toggleOrOpenInspectorTab(.review, title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"))
     }
 
     @objc func toggleSideQuestionAction(_ sender: Any?) {

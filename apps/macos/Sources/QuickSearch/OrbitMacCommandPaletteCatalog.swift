@@ -133,7 +133,7 @@ extension OrbitMacCommandPaletteContentView {
                 badgeTone: .neutral,
                 isAttention: false,
                 markedSnippet: nil,
-                execution: .openInspectorTab(.review, OrbitL10n.tr("Review"))
+                execution: .openInspectorTab(.review, OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"))
             ),
             OrbitMacPaletteRow(
                 id: "cmd.open_files",

@@ -355,10 +355,14 @@ extension OrbitMacAppStore {
         )
     }
 
-    public func openOverviewLink(_ item: OrbitOverviewLinkItem) {
+    public func openOverviewLink(_ item: OrbitOverviewLinkItem, resolvedTitle: String? = nil) {
         switch item.kind {
         case .local:
-            openInspectorTab(.browser, title: item.label, targetId: item.url)
+            let effectiveTitle = resolvedTitle
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+                ?? item.label
+            openInspectorTab(.browser, title: effectiveTitle, targetId: item.url)
         case .external:
             guard let url = Self.isAllowedDirectRemoteMediaURL(item.url) else { return }
             NSWorkspace.shared.open(url)
@@ -774,7 +778,7 @@ extension OrbitMacAppStore {
 
     static func defaultInspectorTabTitle(for kind: OrbitSidePanelTabKind) -> String {
         switch kind {
-        case .review: return OrbitL10n.tr("Review")
+        case .review: return OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review")
         case .files: return OrbitL10n.tr("Files")
         case .fileViewer: return OrbitL10n.tr("File")
         case .terminal: return OrbitL10n.tr("Terminal")

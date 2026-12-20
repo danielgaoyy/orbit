@@ -73,7 +73,7 @@ struct OrbitMacSubagentWorkbenchView: View {
             onOpenDiff: { [weak store] path in
                 store?.openInspectorTab(
                     .review,
-                    title: OrbitL10n.tr("Review"),
+                    title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"),
                     targetId: path,
                     explicitHostId: cleanHost,
                     explicitCwd: cleanCwd

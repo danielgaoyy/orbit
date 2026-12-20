@@ -391,7 +391,7 @@ final class OrbitMacMediaPreviewWindowController: NSWindowController, NSWindowDe
                             try inMemory.write(to: destURL, options: .atomic)
                         }.value
                         (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore.showToast(
-                            OrbitL10n.fmt("Saved %@", destURL.lastPathComponent),
+                            OrbitL10n.fmtKey("media.savedTo", defaultValue: "Saved %@", destURL.lastPathComponent),
                             style: .success
                         )
                     } catch {
@@ -499,7 +499,7 @@ final class OrbitMacInWindowMediaLightboxController {
                             try inMemory.write(to: destURL, options: .atomic)
                         }.value
                         (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore.showToast(
-                            OrbitL10n.fmt("Saved %@", destURL.lastPathComponent),
+                            OrbitL10n.fmtKey("media.savedTo", defaultValue: "Saved %@", destURL.lastPathComponent),
                             style: .success
                         )
                     } catch {

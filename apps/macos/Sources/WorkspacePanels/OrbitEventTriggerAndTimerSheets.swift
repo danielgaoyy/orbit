@@ -254,7 +254,7 @@ struct OrbitMacEventTriggerEditorSheet: View {
                     TextEditor(text: $promptTemplate)
                         .font(.system(size: 12, design: .monospaced))
                         .frame(minHeight: 84, maxHeight: 130)
-                    Text("Variables: {{event}}, {{repo}}, {{actor}}, {{title}}, {{url}}, {{body}}")
+                    Text(OrbitL10n.fmt("Variables: %@", "{{event}}, {{repo}}, {{actor}}, {{title}}, {{url}}, {{body}}"))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.fgMuted)
                 }

@@ -296,7 +296,7 @@ public struct OrbitMacExportTranscriptSheet: View {
                     }.value
                 }
                 store.showToast(
-                    OrbitL10n.fmt("Saved %@", destURL.lastPathComponent),
+                    OrbitL10n.fmtKey("media.savedTo", defaultValue: "Saved %@", destURL.lastPathComponent),
                     style: .success,
                     actionLabel: OrbitL10n.tr("Reveal"),
                     actionKind: .revealInFinder(destURL.path),

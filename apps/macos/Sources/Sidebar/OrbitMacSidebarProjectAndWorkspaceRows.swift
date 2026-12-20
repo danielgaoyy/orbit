@@ -12,6 +12,7 @@ struct OrbitMacProjectHeaderRow: View, Equatable {
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered: Bool = false
+    @State private var isPressed: Bool = false
     @State private var isDropTargeted: Bool = false
 
     static func == (lhs: OrbitMacProjectHeaderRow, rhs: OrbitMacProjectHeaderRow) -> Bool {
@@ -123,112 +124,128 @@ struct OrbitMacProjectHeaderRow: View, Equatable {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
 
-        let interactiveRow = Group {
-            if isRenaming {
-                rowContent
-                    .orbitNativeSidebarRowSurface(
-                        isSelected: false,
-                        isHovered: false,
-                        isPressed: false,
-                        cornerRadius: sizing.rowCornerRadius
+        let projectTooltip = model.organizeStatusMessage
+            ?? (model.hostDisplayName.map { "\($0) · \(model.primaryCwd)" } ?? model.primaryCwd)
+
+        rowContent
+            .orbitNativeSidebarRowSurface(
+                isSelected: isRenaming ? false : model.collapsedHasSelectedChild,
+                isHovered: isRenaming ? false : isHovered,
+                isPressed: isRenaming ? false : isPressed,
+                cornerRadius: sizing.rowCornerRadius
+            )
+            .overlay {
+                if !isRenaming {
+                    OrbitMacSidebarClickDragBridge(
+                        isEnabled: true,
+                        canDrag: model.canReorder,
+                        dragTitle: model.name,
+                        tooltip: projectTooltip,
+                        onPressChanged: { pressed in
+                            if isPressed != pressed {
+                                isPressed = pressed
+                            }
+                        },
+                        onPointerDown: {},
+                        onSelect: {
+                            withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
+                                router.toggleProjectCollapsed(model.projectId)
+                            }
+                        },
+                        onBeginDragPayload: {
+                            router.beginProjectDrag(model)
+                        },
+                        onEndDrag: {
+                            router.clearActiveDragPayload()
+                        }
                     )
-            } else {
-                Button {
+                }
+            }
+            .help(projectTooltip)
+            .overlay(alignment: .trailing) {
+                if !isRenaming && (isHovered || model.isHostDisconnected) {
+                    HStack(spacing: 2) {
+                        if model.isHostDisconnected {
+                            Button {
+                                router.reconnectHost(model.hostId)
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: sizing.metaFontSize, weight: .medium))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .frame(width: btnSize, height: btnSize)
+                            }
+                            .buttonStyle(OrbitMacSidebarIconButtonStyle(cornerRadius: 6))
+                            .help(OrbitL10n.tr("Reconnect"))
+                        }
+
+                        if isHovered {
+                            Button {
+                                OrbitMacSidebarNativeMenuController.shared.presentProjectMenu(
+                                    model: model,
+                                    router: router
+                                )
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: sizing.secondaryFontSize, weight: .medium))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .frame(width: btnSize, height: btnSize)
+                            }
+                            .buttonStyle(OrbitMacSidebarIconButtonStyle(cornerRadius: 6))
+                            .help(OrbitL10n.tr("More"))
+
+                            Button {
+                                router.startNewSession(hostId: model.hostId, cwd: model.primaryCwd)
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: sizing.secondaryFontSize, weight: .semibold))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .frame(width: btnSize, height: btnSize)
+                            }
+                            .buttonStyle(OrbitMacSidebarIconButtonStyle(cornerRadius: 6))
+                            .help("\(OrbitL10n.tr("New Conversation")) · \(model.name)")
+                        }
+                    }
+                    .padding(.trailing, sizing.horizontalInnerPadding)
+                }
+            }
+            .overlay(alignment: resolvedDropPosition == .after ? .bottom : .top) {
+                if resolvedDropPosition != nil {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(palette.accentSky)
+                        .frame(height: 2)
+                        .padding(.horizontal, 6)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onHover { hovering in
+                isHovered = hovering
+                if !hovering && isPressed {
+                    isPressed = false
+                }
+            }
+            .onDisappear {
+                if isPressed { isPressed = false }
+            }
+            .dropDestination(for: String.self) { items, _ in
+                router.handleDrop(wireStrings: items, ontoProject: model)
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
+            }
+            .orbitNativeContextMenu(isEnabled: !isRenaming) {
+                OrbitMacSidebarNativeMenuController.shared.buildProjectMenu(
+                    model: model,
+                    router: router
+                )
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                if !isRenaming {
                     withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
                         router.toggleProjectCollapsed(model.projectId)
                     }
-                } label: {
-                    rowContent
                 }
-                .buttonStyle(
-                    OrbitMacSidebarRowButtonStyle(
-                        isSelected: model.collapsedHasSelectedChild,
-                        externalHovered: isHovered,
-                        cornerRadius: sizing.rowCornerRadius
-                    )
-                )
             }
-        }
-        .help(
-            model.organizeStatusMessage
-                ?? (model.hostDisplayName.map { "\($0) · \(model.primaryCwd)" } ?? model.primaryCwd)
-        )
-        .overlay(alignment: .trailing) {
-            if !isRenaming && (isHovered || model.isHostDisconnected) {
-                HStack(spacing: 2) {
-                    if model.isHostDisconnected {
-                        Button {
-                            router.reconnectHost(model.hostId)
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: sizing.metaFontSize, weight: .medium))
-                                .foregroundStyle(palette.fgMuted)
-                                .frame(width: btnSize, height: btnSize)
-                        }
-                        .buttonStyle(OrbitMacSidebarIconButtonStyle(cornerRadius: 6))
-                        .help(OrbitL10n.tr("Reconnect"))
-                    }
-
-                    if isHovered {
-                        Button {
-                            OrbitMacSidebarNativeMenuController.shared.presentProjectMenu(
-                                model: model,
-                                router: router
-                            )
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: sizing.secondaryFontSize, weight: .medium))
-                                .foregroundStyle(palette.fgMuted)
-                                .frame(width: btnSize, height: btnSize)
-                        }
-                        .buttonStyle(OrbitMacSidebarIconButtonStyle(cornerRadius: 6))
-                        .help(OrbitL10n.tr("More"))
-
-                        Button {
-                            router.startNewSession(hostId: model.hostId, cwd: model.primaryCwd)
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: sizing.secondaryFontSize, weight: .semibold))
-                                .foregroundStyle(palette.fgMuted)
-                                .frame(width: btnSize, height: btnSize)
-                        }
-                        .buttonStyle(OrbitMacSidebarIconButtonStyle(cornerRadius: 6))
-                        .help("\(OrbitL10n.tr("New Conversation")) · \(model.name)")
-                    }
-                }
-                .padding(.trailing, sizing.horizontalInnerPadding)
-            }
-        }
-        .overlay(alignment: resolvedDropPosition == .after ? .bottom : .top) {
-            if resolvedDropPosition != nil {
-                RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(palette.accentSky)
-                    .frame(height: 2)
-                    .padding(.horizontal, 6)
-                    .allowsHitTesting(false)
-            }
-        }
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .dropDestination(for: String.self) { items, _ in
-            router.handleDrop(wireStrings: items, ontoProject: model)
-        } isTargeted: { targeted in
-            isDropTargeted = targeted
-        }
-        .orbitNativeContextMenu(isEnabled: !isRenaming) {
-            OrbitMacSidebarNativeMenuController.shared.buildProjectMenu(
-                model: model,
-                router: router
-            )
-        }
-
-        // Encode drag JSON lazily inside `.draggable`'s `@autoclosure`.
-        if model.canReorder && !isRenaming {
-            interactiveRow.draggable(router.beginProjectDrag(model))
-        } else {
-            interactiveRow
-        }
     }
 
     private func hostStatusColor(_ state: FfiConnectionState) -> Color {

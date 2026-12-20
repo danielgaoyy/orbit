@@ -228,11 +228,15 @@ extension OrbitMacAppStore {
         return nil
     }
 
-    public func selectSession(hostId: String, agentId: String) {
+    public func selectSession(hostId: String, agentId: String, revealInSidebar: Bool = true) {
         let rawScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
         guard rawScope.isValid else { return }
         let nextScope = resolvedCanonicalScope(for: rawScope)
         let resolvedAgentId = nextScope.agentId
+
+        hoverPrewarmTask?.cancel()
+        hoverPrewarmTask = nil
+        hoverPrewarmScope = nil
 
         if let workspaceId = resolvedConversationWorkspaceId(hostId: hostId, agentId: resolvedAgentId),
            !workspaceId.isEmpty {
@@ -244,7 +248,9 @@ extension OrbitMacAppStore {
 
         if workspacePanel == .conversation, !isDraftNewSession, activeScope == nextScope {
             if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
-            revealSessionInSidebar(hostId: hostId, agentId: resolvedAgentId, persistExpansion: false)
+            if revealInSidebar {
+                revealSessionInSidebar(hostId: hostId, agentId: resolvedAgentId, persistExpansion: false)
+            }
             if activeStageStore == nil {
                 let reattached = stagePool.store(for: nextScope)
                 stagePool.pin(nextScope)
@@ -256,7 +262,7 @@ extension OrbitMacAppStore {
                let core = session?.core {
                 Task { @MainActor [weak self] in
                     await existing.refreshDelta(core: core)
-                    self?.syncDerivedActiveState()
+                    self?.syncDerivedActiveState(includeFleetWideAggregates: false)
                 }
             }
             return
@@ -284,7 +290,9 @@ extension OrbitMacAppStore {
         }
         lastObservedActiveStagePermissionCount = stageStore.pendingPermissions.count
         sidePanel.setActiveScope(hostId: hostId, agentId: resolvedAgentId)
-        revealSessionInSidebar(hostId: hostId, agentId: resolvedAgentId)
+        if revealInSidebar {
+            revealSessionInSidebar(hostId: hostId, agentId: resolvedAgentId)
+        }
 
         let sameRepo = (prevHostId == hostId)
             && (nextKnownCwd != nil)
@@ -303,7 +311,7 @@ extension OrbitMacAppStore {
         }
         syncActiveWorkbenchSingletonsFromCaches()
         syncLegacySideQuestionMirrorForActiveScope()
-        syncDerivedActiveState()
+        syncDerivedActiveState(includeFleetWideAggregates: false)
 
         selectSessionTask?.cancel()
         let targetDraftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: resolvedAgentId)
@@ -330,18 +338,13 @@ extension OrbitMacAppStore {
                     return false
                 }
                 group.addTask { @MainActor in
-                    guard await OrbitCoreExecutor.shared.runCancellable(lane: .userInteractive, {
-                        if shouldConnectHost {
-                            core.connectHost(hostId: hostId)
-                        }
-                        core.openAgentTimeline(hostId: hostId, agentId: resolvedAgentId)
-                        return true
-                    }) != nil else { return false }
-                    guard !Task.isCancelled else { return false }
                     let effectiveScope = self.resolvedCanonicalScope(for: nextScope)
                     guard self.activeScope == nextScope || self.activeScope == effectiveScope else { return false }
                     let targetStageStore = self.stagePool.store(for: effectiveScope)
-                    await targetStageStore.refreshDelta(core: core)
+                    await targetStageStore.openAndRefreshDelta(
+                        core: core,
+                        shouldConnectHost: shouldConnectHost
+                    )
                     return !Task.isCancelled && (self.activeScope == nextScope || self.activeScope == effectiveScope)
                 }
                 for await result in group {
@@ -351,8 +354,9 @@ extension OrbitMacAppStore {
             let effectiveScope = self.resolvedCanonicalScope(for: nextScope)
             guard timelineReady, !Task.isCancelled,
                   self.activeScope == nextScope || self.activeScope == effectiveScope else { return }
-            self.syncDerivedActiveState()
+            self.syncDerivedActiveState(includeFleetWideAggregates: false)
 
+            let needsHostDetailRefresh = shouldConnectHost || self.fleet.hostDetailsById[hostId] == nil
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { @MainActor in
                     await self.pullAndApplySingleSyncedComposerDraft(
@@ -361,8 +365,10 @@ extension OrbitMacAppStore {
                         core: core
                     )
                 }
-                group.addTask { @MainActor in
-                    await self.refreshAndReconcileHostDetail(hostId: hostId, core: core)
+                if needsHostDetailRefresh {
+                    group.addTask { @MainActor in
+                        await self.refreshAndReconcileHostDetail(hostId: hostId, core: core)
+                    }
                 }
                 group.addTask { @MainActor in
                     _ = await OrbitCoreExecutor.shared.runCancellable(lane: .utility) {
@@ -373,8 +379,11 @@ extension OrbitMacAppStore {
             }
             let latestScope = self.resolvedCanonicalScope(for: effectiveScope)
             guard !Task.isCancelled, self.activeScope == latestScope else { return }
-            await self.syncHostWorkbenchProjections(forHostId: hostId, core: core)
-            self.syncActiveWorkbenchSingletonsFromCaches()
+            if needsHostDetailRefresh || self.sidePanel.isOpen {
+                await self.syncHostWorkbenchProjections(forHostId: hostId, core: core)
+                guard !Task.isCancelled, self.activeScope == latestScope else { return }
+                self.syncActiveWorkbenchSingletonsFromCaches()
+            }
             if let workspaceId = self.resolvedConversationWorkspaceId(hostId: hostId, agentId: latestScope.agentId),
                !workspaceId.isEmpty {
                 let wsKey = "\(hostId)::\(workspaceId)"
@@ -382,7 +391,9 @@ extension OrbitMacAppStore {
                     self.ui.lastSelectedAgentByWorkspace[wsKey] = latestScope.agentId
                 }
             }
-            self.syncDerivedActiveState()
+            if needsHostDetailRefresh {
+                self.syncDerivedActiveState(includeFleetWideAggregates: true)
+            }
 
             if self.sidePanel.isOpen && self.activeScope == latestScope {
                 await self.refreshActiveInspectorContent()
@@ -411,9 +422,179 @@ extension OrbitMacAppStore {
                     if self.activeGitReview != review {
                         self.activeGitReview = review
                     }
-                    self.syncDerivedActiveState()
+                    self.syncDerivedActiveState(includeFleetWideAggregates: false)
                 }
             }
+        }
+    }
+
+    // MARK: - Passive Hover, Pointer-Down & Post-Bootstrap Stage Prewarming
+
+    /// Schedules a gentle 70ms-debounced `.utility` prewarm when the pointer dwells over an
+    /// unselected sidebar row so rapidly sweeping across rows fires zero wasted FFI work while
+    /// deliberate clicks land on an already-hydrated `OrbitStageStore`.
+    public func scheduleHoverPrewarm(hostId: String, agentId: String) {
+        let rawScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+        guard rawScope.isValid, !agentId.hasPrefix("opt_") else { return }
+        let scope = resolvedCanonicalScope(for: rawScope)
+        guard activeScope != scope, session?.core != nil else { return }
+        if let existing = stagePool.existingStoreUntracked(for: scope),
+           existing.hasLoadedStage && !existing.needsRefresh {
+            return
+        }
+        if hoverPrewarmScope == scope, hoverPrewarmTask != nil {
+            return
+        }
+        hoverPrewarmTask?.cancel()
+        hoverPrewarmScope = scope
+        let capturedGen = sessionGeneration
+        hoverPrewarmTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 70_000_000)
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.sessionGeneration == capturedGen,
+                  self.hoverPrewarmScope == scope else {
+                return
+            }
+            self.hoverPrewarmTask = nil
+            self.hoverPrewarmScope = nil
+            self.prewarmSession(hostId: scope.hostId, agentId: scope.agentId)
+        }
+    }
+
+    public func cancelHoverPrewarm(hostId: String, agentId: String) {
+        let rawScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+        let scope = resolvedCanonicalScope(for: rawScope)
+        if hoverPrewarmScope == scope || hoverPrewarmScope == rawScope {
+            hoverPrewarmTask?.cancel()
+            hoverPrewarmTask = nil
+            hoverPrewarmScope = nil
+        }
+    }
+
+    /// Passively warms local SQLite replica, Rust `stage_cache`, and Swift `stagePool` for
+    /// `(hostId, agentId)` strictly on the `.utility` lane without mutating `active_timeline_agent_id`
+    /// or blocking interactive clicks/streaming.
+    public func prewarmSession(hostId: String, agentId: String) {
+        let rawScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+        guard rawScope.isValid, !agentId.hasPrefix("opt_") else { return }
+        let scope = resolvedCanonicalScope(for: rawScope)
+        guard activeScope != scope,
+              let core = session?.core,
+              !inFlightPrewarmScopes.contains(scope) else {
+            return
+        }
+        if let existing = stagePool.existingStoreUntracked(for: scope),
+           existing.hasLoadedStage && !existing.needsRefresh {
+            return
+        }
+        inFlightPrewarmScopes.insert(scope)
+        let capturedGen = sessionGeneration
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.inFlightPrewarmScopes.remove(scope)
+            }
+            guard self.session != nil,
+                  self.sessionGeneration == capturedGen,
+                  self.activeScope != scope else {
+                return
+            }
+            let targetStore = self.stagePool.store(for: scope)
+            guard !targetStore.isHydrating,
+                  (!targetStore.hasLoadedStage || targetStore.needsRefresh) else {
+                return
+            }
+            await targetStore.refreshDelta(core: core, lane: .utility)
+        }
+    }
+
+    /// Collects up to `limit` top visible non-active sidebar conversations (`Needs Attention` ->
+    /// `Pinned` -> top project conversations) for gentle post-bootstrap `.utility` prewarming.
+    func topPrewarmCandidateScopes(limit: Int = 4) -> [OrbitSessionScopeKey] {
+        guard limit > 0, let sidebar = fleet.sidebar else { return [] }
+        var seen = Set<OrbitSessionScopeKey>()
+        if let activeScope {
+            seen.insert(activeScope)
+        }
+        var out: [OrbitSessionScopeKey] = []
+        out.reserveCapacity(limit)
+
+        func consider(_ conv: FfiSidebarConversation) {
+            guard out.count < limit,
+                  OrbitMacSidebarPresentation.isVisibleSidebarCard(conv.agent),
+                  !conv.agent.agentId.hasPrefix("opt_") else {
+                return
+            }
+            let scope = resolvedCanonicalScope(
+                for: OrbitSessionScopeKey(hostId: conv.hostId, agentId: conv.agent.agentId)
+            )
+            guard scope.isValid, seen.insert(scope).inserted else { return }
+            if let existing = stagePool.existingStoreUntracked(for: scope),
+               existing.hasLoadedStage && !existing.needsRefresh {
+                return
+            }
+            out.append(scope)
+        }
+
+        for conv in sidebar.needsAttention { consider(conv) }
+        for conv in sidebar.pinnedConversations { consider(conv) }
+        for project in sidebar.projects {
+            if out.count >= limit { break }
+            for conv in project.unclassifiedConversations { consider(conv) }
+            for ws in project.workspaces {
+                for conv in ws.conversations { consider(conv) }
+            }
+            for conv in project.conversations { consider(conv) }
+        }
+        return out
+    }
+
+    func scheduleInitialSidebarPrewarm() {
+        bootPrewarmTask?.cancel()
+        guard session?.core != nil else { return }
+        let capturedGen = sessionGeneration
+        bootPrewarmTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 350_000_000)
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.session != nil,
+                  self.sessionGeneration == capturedGen,
+                  let core = self.session?.core else {
+                return
+            }
+            let candidates = self.topPrewarmCandidateScopes(limit: 4)
+            for scope in candidates {
+                guard !Task.isCancelled,
+                      self.session != nil,
+                      self.sessionGeneration == capturedGen else {
+                    return
+                }
+                guard self.activeScope != scope,
+                      !self.inFlightPrewarmScopes.contains(scope) else {
+                    continue
+                }
+                let targetStore = self.stagePool.store(for: scope)
+                if !targetStore.isHydrating && (!targetStore.hasLoadedStage || targetStore.needsRefresh) {
+                    self.inFlightPrewarmScopes.insert(scope)
+                    await targetStore.refreshDelta(core: core, lane: .utility)
+                    self.inFlightPrewarmScopes.remove(scope)
+                }
+                do {
+                    try await Task.sleep(nanoseconds: 40_000_000)
+                } catch {
+                    return
+                }
+            }
+            self.bootPrewarmTask = nil
         }
     }
 

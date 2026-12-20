@@ -334,12 +334,12 @@ struct AddPermissionRuleSheet: View {
                 }
 
                 Picker(OrbitL10n.tr("Tool Kind"), selection: $draft.toolKind) {
-                    Text("Shell").tag(OrbitPermissionRuleToolKind.shell)
-                    Text("File Write").tag(OrbitPermissionRuleToolKind.fileWrite)
-                    Text("File Read").tag(OrbitPermissionRuleToolKind.fileRead)
-                    Text("MCP Tool").tag(OrbitPermissionRuleToolKind.mcpTool)
-                    Text("Network").tag(OrbitPermissionRuleToolKind.network)
-                    Text("Any Tool").tag(OrbitPermissionRuleToolKind.any)
+                    Text(OrbitL10n.tr("permissionRules.toolShell", defaultValue: "Shell")).tag(OrbitPermissionRuleToolKind.shell)
+                    Text(OrbitL10n.tr("permissionRules.toolFileWrite", defaultValue: "File write")).tag(OrbitPermissionRuleToolKind.fileWrite)
+                    Text(OrbitL10n.tr("permissionRules.toolFileRead", defaultValue: "File read")).tag(OrbitPermissionRuleToolKind.fileRead)
+                    Text(OrbitL10n.tr("permissionRules.toolMcpTool", defaultValue: "MCP tool")).tag(OrbitPermissionRuleToolKind.mcpTool)
+                    Text(OrbitL10n.tr("permissionRules.toolNetwork", defaultValue: "Network")).tag(OrbitPermissionRuleToolKind.network)
+                    Text(OrbitL10n.tr("permissionRules.toolAny", defaultValue: "Any tool")).tag(OrbitPermissionRuleToolKind.any)
                 }
                 .onChange(of: draft.toolKind) { _, next in
                     draft.patternKind = OrbitPermissionRulesModel.defaultPatternKind(for: next)
@@ -347,9 +347,9 @@ struct AddPermissionRuleSheet: View {
                 }
 
                 Picker(OrbitL10n.tr("Pattern Kind"), selection: $draft.patternKind) {
-                    Text("Command Prefix").tag(OrbitPermissionRulePatternKind.commandPrefix)
-                    Text("Path Glob").tag(OrbitPermissionRulePatternKind.pathGlob)
-                    Text("Tool Name").tag(OrbitPermissionRulePatternKind.toolName)
+                    Text(OrbitL10n.tr("permissionRules.patternCommandPrefix", defaultValue: "Command prefix")).tag(OrbitPermissionRulePatternKind.commandPrefix)
+                    Text(OrbitL10n.tr("permissionRules.patternPathGlob", defaultValue: "Path glob")).tag(OrbitPermissionRulePatternKind.pathGlob)
+                    Text(OrbitL10n.tr("permissionRules.patternToolName", defaultValue: "Tool name")).tag(OrbitPermissionRulePatternKind.toolName)
                 }
 
                 if draft.patternKind == .commandPrefix {

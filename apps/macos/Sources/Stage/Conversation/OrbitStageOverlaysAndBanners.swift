@@ -667,6 +667,115 @@ struct OrbitMacRewindSheetPresenter: View {
     }
 }
 
+// MARK: - Persistent Per-Scope Turn Height Cache (Survives Conversation Switches for Instant Windowing)
+
+@MainActor
+final class OrbitStageTurnHeightCache {
+    static let shared = OrbitStageTurnHeightCache(maxEntries: 1_024)
+
+    private struct Key: Hashable {
+        let scopeKey: String
+        let turnKey: String
+        let turnVersion: UInt64
+        let widthBucket: Int
+        let fontBucket: Int
+    }
+
+    private let maxEntries: Int
+    private var heights: [Key: CGFloat] = [:]
+    private var lastAccessTick: [Key: UInt64] = [:]
+    private var accessClock: UInt64 = 0
+
+    private static let purgeHookRegistration: Void = {
+        OrbitDesignCacheManager.registerPurgeHook("OrbitStageTurnHeightCache") {
+            Task { @MainActor in
+                OrbitStageTurnHeightCache.shared.clear()
+            }
+        }
+    }()
+
+    init(maxEntries: Int = 1_024) {
+        self.maxEntries = max(64, maxEntries)
+    }
+
+    static func widthBucket(for columnWidth: CGFloat) -> Int {
+        let safe = columnWidth.isFinite ? max(320, columnWidth) : 680
+        return Int((safe / 16.0).rounded())
+    }
+
+    static func fontBucket(for density: OrbitPlatformDensity) -> Int {
+        Int((density.scaledReadingFontSize * 10).rounded()) * 1_000
+            + Int((density.scaledCodeFontSize * 10).rounded())
+    }
+
+    /// Side-effect-free O(1) lookup safe inside SwiftUI `body`.
+    func peek(
+        scopeKey: String,
+        turnKey: String,
+        turnVersion: UInt64,
+        widthBucket: Int,
+        fontBucket: Int
+    ) -> CGFloat? {
+        guard !scopeKey.isEmpty, !turnKey.isEmpty else { return nil }
+        let key = Key(
+            scopeKey: scopeKey,
+            turnKey: turnKey,
+            turnVersion: turnVersion,
+            widthBucket: widthBucket,
+            fontBucket: fontBucket
+        )
+        return heights[key]
+    }
+
+    /// Records an exact measured height from a real mounted `OrbitMacStageTurnCardView` (never placeholders).
+    func record(
+        height: CGFloat,
+        scopeKey: String,
+        turnKey: String,
+        turnVersion: UInt64,
+        widthBucket: Int,
+        fontBucket: Int
+    ) {
+        _ = Self.purgeHookRegistration
+        guard height.isFinite, height > 1.0, !scopeKey.isEmpty, !turnKey.isEmpty else { return }
+        let key = Key(
+            scopeKey: scopeKey,
+            turnKey: turnKey,
+            turnVersion: turnVersion,
+            widthBucket: widthBucket,
+            fontBucket: fontBucket
+        )
+        if let existing = heights[key], abs(existing - height) <= 0.5 {
+            accessClock &+= 1
+            lastAccessTick[key] = accessClock
+            return
+        }
+        accessClock &+= 1
+        heights[key] = height
+        lastAccessTick[key] = accessClock
+        if heights.count > maxEntries {
+            evictOldest()
+        }
+    }
+
+    func clear() {
+        heights.removeAll(keepingCapacity: false)
+        lastAccessTick.removeAll(keepingCapacity: false)
+        accessClock = 0
+    }
+
+    private func evictOldest() {
+        let targetCount = max(32, (maxEntries * 3) / 4)
+        let overflow = heights.count - targetCount
+        guard overflow > 0 else { return }
+        let victims = lastAccessTick.sorted { $0.value < $1.value }.prefix(overflow)
+        for (k, _) in victims {
+            heights.removeValue(forKey: k)
+            lastAccessTick.removeValue(forKey: k)
+        }
+    }
+}
+
 // MARK: - Zero-Render Turn Frame Registry (Outline Jump Rail & Exact Turn Scrolling)
 
 @MainActor
@@ -703,17 +812,32 @@ struct OrbitMacTurnFrameReporter: View {
     static let coordinateSpaceName = "orbitStageScrollContent"
     let turnKey: String
     let anchorRegistry: OrbitMacStageTurnAnchorRegistry
+    var heightCacheContext: (scopeKey: String, turnVersion: UInt64, widthBucket: Int, fontBucket: Int)? = nil
 
     var body: some View {
         GeometryReader { proxy in
             let rect = proxy.frame(in: .named(Self.coordinateSpaceName))
             Color.clear
                 .onAppear {
-                    anchorRegistry.update(turnKey: turnKey, frame: rect)
+                    report(rect)
                 }
                 .onChange(of: rect) { _, nextRect in
-                    anchorRegistry.update(turnKey: turnKey, frame: nextRect)
+                    report(nextRect)
                 }
+        }
+    }
+
+    private func report(_ rect: CGRect) {
+        anchorRegistry.update(turnKey: turnKey, frame: rect)
+        if let ctx = heightCacheContext, rect.height > 1.0 {
+            OrbitStageTurnHeightCache.shared.record(
+                height: rect.height,
+                scopeKey: ctx.scopeKey,
+                turnKey: turnKey,
+                turnVersion: ctx.turnVersion,
+                widthBucket: ctx.widthBucket,
+                fontBucket: ctx.fontBucket
+            )
         }
     }
 }

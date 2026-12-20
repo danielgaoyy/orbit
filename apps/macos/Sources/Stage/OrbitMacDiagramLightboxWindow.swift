@@ -424,7 +424,7 @@ private struct OrbitMacDiagramLightboxContentView: View {
                     }
                 } label: {
                     Label(
-                        state.showSource ? OrbitL10n.tr("Diagram") : OrbitL10n.tr("Source"),
+                        state.showSource ? OrbitL10n.tr("Diagram") : OrbitL10n.tr("sidePanel.viewSource", defaultValue: "Source"),
                         systemImage: state.showSource ? "eye" : "chevron.left.forwardslash.chevron.right"
                     )
                     .font(.system(size: 12, weight: state.showSource ? .semibold : .regular))

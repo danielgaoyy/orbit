@@ -132,7 +132,7 @@ struct OrbitMacStageTableView: View, Equatable {
                     if hasHeader {
                         ForEach(0..<cols, id: \.self) { col in
                             let cell = col < headers.count ? headers[col] : FfiTableCell(spans: [])
-                            cellView(cell: cell, column: col, isHeader: true)
+                            cellView(cell: cell, rowIndex: 0, column: col, isHeader: true)
                         }
                     }
 
@@ -141,7 +141,7 @@ struct OrbitMacStageTableView: View, Equatable {
                         let col = flatIdx % cols
                         let row = rows[rowIdx]
                         let cell = col < row.cells.count ? row.cells[col] : FfiTableCell(spans: [])
-                        cellView(cell: cell, column: col, isHeader: false)
+                        cellView(cell: cell, rowIndex: (hasHeader ? 1 : 0) + rowIdx, column: col, isHeader: false)
                     }
                 }
             }
@@ -175,7 +175,17 @@ struct OrbitMacStageTableView: View, Equatable {
         }
     }
 
-    private func cellView(cell: FfiTableCell, column: Int, isHeader: Bool) -> some View {
+    private var tableSelectionKey: String {
+        var h = Hasher()
+        h.combine(headers)
+        h.combine(rows.count)
+        if let firstRow = rows.first {
+            h.combine(firstRow)
+        }
+        return "tbl:\(h.finalize())"
+    }
+
+    private func cellView(cell: FfiTableCell, rowIndex: Int, column: Int, isHeader: Bool) -> some View {
         let alignment = column < alignments.count ? alignments[column] : .none
         let textAlignment: TextAlignment = switch alignment {
         case .center: .center
@@ -208,6 +218,8 @@ struct OrbitMacStageTableView: View, Equatable {
                     subagentMatcher: subagentMatcher,
                     subagentKeyTag: subagentKeyTag,
                     prefersAppKitInlineCodePills: true,
+                    participatesInCrossBlockSelection: true,
+                    selectionRole: .tableCell(tableKey: tableSelectionKey, row: rowIndex, col: column),
                     textAlignment: textAlignment
                 )
                 .equatable()

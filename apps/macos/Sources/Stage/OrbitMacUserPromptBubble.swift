@@ -311,17 +311,7 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
                             .padding(.vertical, 2)
                             .background(palette.link.opacity(palette.isDark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         if !presentation.cleanText.isEmpty {
-                            Text(
-                                OrbitMacStageMarkdownView.highlightedPlainAttributedString(
-                                    presentation.cleanText,
-                                    fontSize: density.scaledReadingFontSize,
-                                    highlightQuery: highlightQuery
-                                )
-                            )
-                            .lineSpacing(5.5)
-                            .foregroundStyle(palette.fgPrimary.opacity(palette.isDark ? 0.94 : 0.95))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                            plainSelectablePromptText(presentation.cleanText)
                         }
                     }
                 } else if !presentation.cleanText.isEmpty {
@@ -338,17 +328,7 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
                         )
                         .equatable()
                     } else {
-                        Text(
-                            OrbitMacStageMarkdownView.highlightedPlainAttributedString(
-                                presentation.cleanText,
-                                fontSize: density.scaledReadingFontSize,
-                                highlightQuery: highlightQuery
-                            )
-                        )
-                        .lineSpacing(5.5)
-                        .foregroundStyle(palette.fgPrimary.opacity(palette.isDark ? 0.94 : 0.95))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                        plainSelectablePromptText(presentation.cleanText)
                     }
                 }
             }
@@ -380,6 +360,38 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
         )
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
+
+    @ViewBuilder
+    private func plainSelectablePromptText(_ text: String) -> some View {
+        let fontSize = density.scaledReadingFontSize
+        let ink = NSColor(palette.fgPrimary.opacity(palette.isDark ? 0.94 : 0.95))
+        let nsAttr = OrbitMacStageMarkdownView.buildPlainProseNSAttributedString(
+            text,
+            fontSize: fontSize,
+            lineSpacing: 5.5,
+            inkColor: ink,
+            highlightQuery: highlightQuery
+        )
+        let sig: Int = {
+            var h = Hasher()
+            h.combine(text)
+            h.combine(fontSize)
+            h.combine(palette.isDark)
+            h.combine(highlightQuery)
+            return h.finalize()
+        }()
+        OrbitMacInteractiveInlineTextView(
+            attributed: nsAttr,
+            signature: sig,
+            isDark: palette.isDark,
+            textAlignment: .leading,
+            minLineHeight: ceil(fontSize + 2),
+            selectionRole: .prose,
+            onOpenURL: { url in
+                router.onOpenLink(url.absoluteString)
+            }
+        )
+    }
 }
 
 /// Isolated hover toolbar for `OrbitMacUserPromptBubble` so pointer hover never re-evaluates
@@ -402,19 +414,32 @@ private struct OrbitMacPromptHoverToolbar: View {
                 OrbitMacStageCopyButton(text: presentation.copyPayload)
             }
             if let onRequestRewind = router.onRequestRewind, let seq = promptSeq {
-                OrbitMacGhostActionButton(horizontalPadding: 4) {
+                OrbitMacGhostActionButton(
+                    cornerRadius: OrbitStageFooterStyle.buttonCornerRadius,
+                    horizontalPadding: 0,
+                    minSize: CGSize(
+                        width: OrbitStageFooterStyle.buttonSize,
+                        height: OrbitStageFooterStyle.buttonSize
+                    )
+                ) {
                     onRequestRewind(seq, presentation.cleanText)
                 } label: { isRewindHovered in
-                    OrbitLucideIcon(.undo2, size: 12)
-                        .foregroundStyle(
-                            isRewindHovered ? palette.fgPrimary : palette.fgMuted
-                        )
+                    OrbitLucideIcon(
+                        .undo2,
+                        size: OrbitStageFooterStyle.iconSize,
+                        strokeWidth: OrbitStageFooterStyle.iconStrokeWidth
+                    )
+                    .foregroundStyle(
+                        isRewindHovered
+                            ? OrbitStageFooterStyle.hoveredActionForeground(in: palette)
+                            : OrbitStageFooterStyle.restingForeground(in: palette)
+                    )
                 }
                 .help(OrbitL10n.tr("Undo to this turn"))
             }
         }
         .padding(.trailing, 8)
-        .frame(height: 22)
+        .frame(height: OrbitStageFooterStyle.buttonSize)
         .opacity(isHovered ? 1 : 0)
         .animation(.easeOut(duration: 0.14), value: isHovered)
     }

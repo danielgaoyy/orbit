@@ -572,7 +572,7 @@ struct OrbitInspectorOverviewPaneView: View {
                         VStack(spacing: 4) {
                             ForEach(diffs, id: \.path) { file in
                                 OrbitOverviewHoverButton(cornerRadius: 7, palette: palette) {
-                                    scope.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: file.path, store: store)
+                                    scope.openInspectorTab(.review, title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"), targetId: file.path, store: store)
                                 } label: {
                                     HStack(spacing: 6) {
                                         Image(systemName: OrbitFileTreeModel.sfSymbolName(forFilename: OrbitPathLogic.basename(file.path)))

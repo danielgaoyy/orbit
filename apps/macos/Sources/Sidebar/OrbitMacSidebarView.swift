@@ -129,6 +129,7 @@ struct OrbitMacSidebarView: View {
     @State private var presentedRemoteFolderItem: OrbitRemoteFolderPickerSheetItem?
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let palette = preferences.resolvedPalette(for: colorScheme)
         let sizing = nativeMetrics.sizing
         let sidebar = store.fleet.sidebar

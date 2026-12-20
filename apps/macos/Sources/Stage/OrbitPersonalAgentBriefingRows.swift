@@ -28,7 +28,7 @@ struct OrbitBriefingWaitingListView: View {
                 HStack(alignment: .top, spacing: 7) {
                     Image(systemName: waitIconName(for: item.kind))
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(item.kind == .timer ? palette.accentSky : palette.fgSecondary)
+                        .foregroundStyle(item.kind == .timer ? palette.accentSky : OrbitMacGlassVibrancy.secondaryLabel)
                         .frame(width: 14, height: 16)
                         .padding(.top, 1)
 
@@ -36,7 +36,7 @@ struct OrbitBriefingWaitingListView: View {
                         HStack(spacing: 5) {
                             Text(item.title.isEmpty ? item.agentId : item.title)
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(palette.fgPrimary)
+                                .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
                             if let dueAtMs = item.dueAtMs, dueAtMs > 0 {
@@ -50,20 +50,20 @@ struct OrbitBriefingWaitingListView: View {
                                     .foregroundStyle(palette.accentSky)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1.5)
-                                    .background(palette.accentSky.opacity(0.11), in: Capsule())
+                                    .background(palette.accentSky.opacity(0.12), in: Capsule())
                             }
                         }
                         if !item.detail.isEmpty {
                             Text(item.detail)
                                 .font(.system(size: 11))
-                                .foregroundStyle(palette.fgMuted)
+                                .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                                 .lineLimit(2)
                         }
 
                         // Quick inline controls for live timers or goals
                         if let liveTimer {
                             HStack(spacing: 6) {
-                                miniActionButton(OrbitL10n.tr("Fire Now"), icon: "play.fill") {
+                                miniActionButton(OrbitL10n.tr("overview.runTimerNow", defaultValue: "Run now"), icon: "play.fill") {
                                     Task { @MainActor in
                                         await store.fireConditionalTimerNow(
                                             hostId: item.hostId,
@@ -106,10 +106,15 @@ struct OrbitBriefingWaitingListView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 7)
-                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(OrbitMacGlassVibrancy.subtlePillFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(OrbitMacGlassVibrancy.subtleBorder, lineWidth: 0.5)
+                )
                 .contentShape(Rectangle())
+                .orbitPointingHandCursor(!item.agentId.isEmpty)
                 .onTapGesture {
                     if !item.agentId.isEmpty {
                         store.selectSession(hostId: item.hostId, agentId: item.agentId)
@@ -128,11 +133,11 @@ struct OrbitBriefingWaitingListView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(entry.monitor.name)
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(palette.fgPrimary)
+                            .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                             .lineLimit(1)
                         Text(OrbitBriefingBridgeHelpers.monitorKindLabel(entry.monitor.kind))
                             .font(.system(size: 11))
-                            .foregroundStyle(palette.fgMuted)
+                            .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                             .lineLimit(1)
                         HStack(spacing: 6) {
                             miniActionButton(OrbitL10n.tr("Stop"), icon: "stop.fill", tint: palette.danger) {
@@ -150,9 +155,13 @@ struct OrbitBriefingWaitingListView: View {
                     }
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 7)
-                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(OrbitMacGlassVibrancy.subtlePillFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(OrbitMacGlassVibrancy.subtleBorder, lineWidth: 0.5)
+                )
             }
         }
     }
@@ -171,16 +180,17 @@ struct OrbitBriefingWaitingListView: View {
                 Text(title)
                     .font(.system(size: 11, weight: .medium))
             }
-            .foregroundStyle(tint ?? palette.fgSecondary)
-            .padding(.horizontal, 7)
+            .foregroundStyle(tint ?? OrbitMacGlassVibrancy.secondaryLabel)
+            .padding(.horizontal, 7.5)
             .padding(.vertical, 3)
-            .background(palette.elevated, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .background(OrbitMacGlassVibrancy.hoverFill, in: Capsule())
             .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 0.5)
+                Capsule()
+                    .strokeBorder(OrbitMacGlassVibrancy.subtleBorder, lineWidth: 0.5)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor()
     }
 
     private func waitIconName(for kind: FfiBriefingWaitKind) -> String {
@@ -263,14 +273,14 @@ struct OrbitBriefingDecisionCard: View {
                 )
                 Text(decision.agentTitle.isEmpty ? decision.agentId : decision.agentTitle)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.fgPrimary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if !elapsed.isEmpty {
                     Text(elapsed)
                         .font(.system(size: 10, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle(palette.fgFaint)
+                        .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                 }
             }
 
@@ -278,7 +288,7 @@ struct OrbitBriefingDecisionCard: View {
             if !decision.summary.isEmpty {
                 Text(decision.summary)
                     .font(.system(size: 12))
-                    .foregroundStyle(palette.fgSecondary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -287,10 +297,10 @@ struct OrbitBriefingDecisionCard: View {
             HStack(spacing: 5) {
                 Text(kindBadgeLabel)
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(palette.fgSecondary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(palette.subtleFill, in: Capsule())
+                    .background(OrbitMacGlassVibrancy.subtlePillFill, in: Capsule())
 
                 if !riskLower.isEmpty {
                     let riskColor: Color = isHighRisk ? palette.danger : (riskLower == "medium" ? palette.warning : palette.direct)
@@ -322,8 +332,8 @@ struct OrbitBriefingDecisionCard: View {
                             .font(.system(size: 10, weight: .semibold))
                         Text(
                             recAllow
-                                ? OrbitL10n.tr("PA recommends Allow")
-                                : OrbitL10n.tr("PA recommends Deny")
+                                ? OrbitL10n.tr("briefing.paRecommendAllow", defaultValue: "Personal Agent recommends: Allow")
+                                : OrbitL10n.tr("briefing.paRecommendDeny", defaultValue: "Personal Agent recommends: Deny")
                         )
                         .font(.system(size: 11, weight: .semibold))
                     }
@@ -332,16 +342,16 @@ struct OrbitBriefingDecisionCard: View {
                     if !rec.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(rec.reason)
                             .font(.system(size: 11))
-                            .foregroundStyle(palette.fgSecondary)
+                            .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                             .lineLimit(2)
                     }
                 }
                 .padding(.horizontal, 7)
                 .padding(.vertical, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(recColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(recColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(recColor.opacity(0.24), lineWidth: 0.5)
                 )
             }
@@ -355,11 +365,12 @@ struct OrbitBriefingDecisionCard: View {
                         Text(OrbitL10n.tr("Allow"))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.onPrimary)
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 11)
                             .frame(height: 24)
-                            .background(palette.primary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .background(palette.primary, in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .orbitPointingHandCursor()
 
                     Button {
                         onDeny(denyToken)
@@ -367,48 +378,51 @@ struct OrbitBriefingDecisionCard: View {
                         Text(OrbitL10n.tr("Deny"))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(palette.danger)
-                            .padding(.horizontal, 9)
+                            .padding(.horizontal, 10)
                             .frame(height: 24)
-                            .background(palette.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .background(palette.danger.opacity(0.11), in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .orbitPointingHandCursor()
 
                     Spacer(minLength: 4)
 
-                    Button(action: onOpen) {
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Open Session"))
+                    OrbitOverviewIconButton(
+                        symbol: "arrow.up.right.square",
+                        tooltip: OrbitL10n.tr("briefing.openSession", defaultValue: "Open session"),
+                        isCircular: true,
+                        action: onOpen
+                    )
                 } else {
                     Button(action: onOpen) {
                         HStack(spacing: 4) {
                             Image(systemName: "eye")
                                 .font(.system(size: 11, weight: .medium))
-                            Text(OrbitL10n.tr("Open to Review"))
+                            Text(OrbitL10n.tr("briefing.reviewAction", defaultValue: "Review"))
                                 .font(.system(size: 11, weight: .semibold))
                         }
-                        .foregroundStyle(palette.fgPrimary)
+                        .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 24)
-                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .frame(height: 25)
+                        .background(OrbitMacGlassVibrancy.hoverFill, in: Capsule())
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+                            Capsule()
+                                .strokeBorder(OrbitMacGlassVibrancy.subtleBorder, lineWidth: 0.5)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .orbitPointingHandCursor()
                 }
             }
             .padding(.top, 2)
         }
-        .padding(9)
-        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(10)
+        .background(
+            OrbitMacGlassVibrancy.elevatedSubcardFill(isDark: palette.isDark),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(
                     (isHighRisk ? palette.danger : palette.warning).opacity(0.32),
                     lineWidth: 0.5
@@ -418,7 +432,7 @@ struct OrbitBriefingDecisionCard: View {
 
     private var kindBadgeLabel: String {
         switch decision.kind {
-        case .plan: return OrbitL10n.tr("Plan Review")
+        case .plan: return OrbitL10n.tr("briefing.planReviewBadge", defaultValue: "Plan review")
         case .permission: return OrbitL10n.tr("Permission")
         case .awaiting: return OrbitL10n.tr("Question")
         case .error: return OrbitL10n.tr("Error")
@@ -469,7 +483,7 @@ struct OrbitBriefingWorkerRow: View {
                 VStack(alignment: .leading, spacing: 1.5) {
                     Text(item.worker.title.isEmpty ? item.worker.agentId : item.worker.title)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.fgPrimary)
+                        .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                         .lineLimit(1)
 
                     HStack(spacing: 4) {
@@ -477,17 +491,17 @@ struct OrbitBriefingWorkerRow: View {
                         if let lineage = item.lineage, !lineage.isEmpty {
                             Text(lineage)
                                 .font(.system(size: 11))
-                                .foregroundStyle(palette.fgMuted)
+                                .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                                 .lineLimit(1)
                         } else if !stepPreview.isEmpty {
                             Text(stepPreview)
                                 .font(.system(size: 11))
-                                .foregroundStyle(palette.fgMuted)
+                                .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                                 .lineLimit(1)
                         } else if let model, !model.isEmpty {
                             Text(model)
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(palette.fgFaint)
+                                .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                                 .lineLimit(1)
                         }
                     }
@@ -503,20 +517,22 @@ struct OrbitBriefingWorkerRow: View {
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(palette.direct)
                                     .frame(width: 22, height: 22)
-                                    .background(palette.direct.opacity(0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    .background(palette.direct.opacity(0.11), in: Circle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                            .orbitPointingHandCursor()
                             .help(OrbitL10n.tr("Harvest to Workspace Board & Archive"))
                         }
                         if let onArchive {
                             Button(action: onArchive) {
                                 Image(systemName: "archivebox")
                                     .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(palette.fgMuted)
+                                    .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                                     .frame(width: 22, height: 22)
-                                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    .background(OrbitMacGlassVibrancy.subtlePillFill, in: Circle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                            .orbitPointingHandCursor()
                             .help(OrbitL10n.tr("Archive"))
                         }
                     }
@@ -526,12 +542,16 @@ struct OrbitBriefingWorkerRow: View {
         .padding(.leading, 8 + indent)
         .padding(.trailing, 8)
         .padding(.vertical, 6)
-        .background(
-            isHovered ? palette.subtleFill : Color.clear,
-            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-        )
-        .contentShape(Rectangle())
-        .onHover { isHovered = $0 }
+        .orbitGlassRowSurface(isSelected: false, isHovered: isHovered, cornerRadius: 9)
+        .orbitPointingHandCursor()
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
         .onTapGesture(perform: onOpen)
         .help(item.lineage ?? item.worker.title)
     }
@@ -545,11 +565,14 @@ struct OrbitBriefingActivityRow: View {
     let onToggleExpand: () -> Void
     let onOpenSession: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered: Bool = false
+
     var body: some View {
         let lowerDecision = entry.decision.lowercased()
         let decisionColor: Color = lowerDecision.contains("allow")
             ? palette.direct
-            : (lowerDecision.contains("deny") ? palette.danger : palette.fgSecondary)
+            : (lowerDecision.contains("deny") ? palette.danger : OrbitMacGlassVibrancy.secondaryLabel)
         let elapsed = OrbitPersonalAgentBriefingModel.formatBriefingElapsed(
             timestampMs: entry.timestampMs,
             nowMs: nowMs
@@ -561,13 +584,13 @@ struct OrbitBriefingActivityRow: View {
                     Text(entry.decision.capitalized)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(decisionColor)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
-                        .background(decisionColor.opacity(0.11), in: Capsule())
+                        .background(decisionColor.opacity(0.12), in: Capsule())
 
                     Text(entry.summary.isEmpty ? entry.agentTitle : entry.summary)
                         .font(.system(size: 12))
-                        .foregroundStyle(palette.fgPrimary)
+                        .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                         .lineLimit(1)
 
                     Spacer(minLength: 4)
@@ -576,41 +599,55 @@ struct OrbitBriefingActivityRow: View {
                         Text(elapsed)
                             .font(.system(size: 10, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundStyle(palette.fgFaint)
+                            .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                     }
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitMacTactilePlainButtonStyle())
+            .orbitPointingHandCursor()
 
             OrbitMacCollapsibleRegion(isExpanded: isExpanded) {
                 VStack(alignment: .leading, spacing: 4) {
                     if !entry.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(entry.reason)
                             .font(.system(size: 11))
-                            .foregroundStyle(palette.fgSecondary)
+                            .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     HStack(spacing: 6) {
                         Text(entry.agentTitle.isEmpty ? entry.actor : entry.agentTitle)
                             .font(.system(size: 11))
-                            .foregroundStyle(palette.fgMuted)
+                            .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                             .lineLimit(1)
                         Spacer()
                         if let aid = entry.agentId, !aid.isEmpty {
                             Button(OrbitL10n.tr("Open"), action: onOpenSession)
-                                .buttonStyle(.plain)
+                                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                                .orbitPointingHandCursor()
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.fgPrimary)
+                                .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                         }
                     }
                 }
                 .padding(.top, 6)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(palette.subtleFill.opacity(0.75), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6.5)
+        .background(
+            isHovered ? OrbitMacGlassVibrancy.hoverFill : OrbitMacGlassVibrancy.subtlePillFill,
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
     }
 }
 

@@ -437,6 +437,75 @@ enum OrbitStageTraceSearchHelper {
     }
 }
 
+// MARK: - Native macOS 4-Tier Stage Reading & Step-Trace Color Hierarchy
+
+/// Shared contrast ladder ensuring Stage process folds and step traces gracefully recede behind
+/// primary user prompts and final assistant replies (`fgPrimary` hero -> `fgSecondary` targets &
+/// active work -> `fgMuted` settled fold headers, step verbs, icons & trace output -> `fgFaint`
+/// chevrons, line ranges & quiet chrome).
+enum OrbitStageTraceHierarchy {
+    static func foldHeaderForeground(
+        isActive: Bool,
+        isHovered: Bool,
+        hasFailure: Bool,
+        in palette: OrbitPalette
+    ) -> Color {
+        if hasFailure { return palette.danger }
+        if isHovered { return palette.fgPrimary }
+        return isActive ? palette.fgSecondary : palette.fgMuted
+    }
+
+    static func stepIconForeground(
+        isHovered: Bool,
+        isError: Bool,
+        in palette: OrbitPalette
+    ) -> Color {
+        if isError { return palette.danger }
+        return isHovered ? palette.fgSecondary : palette.fgMuted
+    }
+
+    static func stepVerbForeground(
+        isHovered: Bool,
+        isError: Bool,
+        in palette: OrbitPalette
+    ) -> Color {
+        if isError { return palette.danger }
+        return isHovered ? palette.fgPrimary : palette.fgMuted
+    }
+
+    static func stepTargetForeground(
+        isHovered: Bool,
+        isError: Bool,
+        in palette: OrbitPalette
+    ) -> Color {
+        if isError { return palette.danger }
+        return isHovered ? palette.fgPrimary : palette.fgSecondary
+    }
+
+    static func stepMetaForeground(in palette: OrbitPalette) -> Color {
+        palette.fgFaint
+    }
+
+    static func stepDetailCommandForeground(in palette: OrbitPalette) -> Color {
+        palette.fgSecondary
+    }
+
+    static func stepDetailBodyForeground(in palette: OrbitPalette) -> Color {
+        palette.fgMuted
+    }
+
+    static func chevronForeground(
+        isHovered: Bool,
+        isError: Bool,
+        in palette: OrbitPalette
+    ) -> Color {
+        if isError {
+            return palette.danger.opacity(isHovered ? 1.0 : 0.85)
+        }
+        return isHovered ? palette.fgSecondary : palette.fgFaint
+    }
+}
+
 // MARK: - Trailing Disclosure Chevron, Bounded Scroll Box & Live Elapsed Primitives
 
 struct OrbitMacDisclosureChevron: View {
@@ -449,10 +518,11 @@ struct OrbitMacDisclosureChevron: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var tintColor: Color {
-        if isError {
-            return palette.danger.opacity(isHovered ? 1.0 : 0.85)
-        }
-        return isHovered ? palette.fgSecondary : palette.fgMuted
+        OrbitStageTraceHierarchy.chevronForeground(
+            isHovered: isHovered,
+            isError: isError,
+            in: palette
+        )
     }
 
     var body: some View {
@@ -633,7 +703,7 @@ struct OrbitMacLiveElapsedLabel: View {
         if elapsedMs >= 1_000 {
             Text(OrbitMacStageLogic.formatCompactDuration(ms: elapsedMs))
                 .font(.system(size: 12, weight: .regular).monospacedDigit())
-                .foregroundStyle(palette.fgMuted)
+                .foregroundStyle(palette.fgFaint)
         }
     }
 }

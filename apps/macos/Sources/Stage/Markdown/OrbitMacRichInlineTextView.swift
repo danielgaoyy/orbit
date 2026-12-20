@@ -4,21 +4,64 @@ import SwiftUI
 
 // MARK: - Inline Rich Text with Native WebKit MathML Embedding & AppKit Interactive Links/Pills
 
+/// Computes symmetric vertical half-leading (`minimumLineHeight` + `baselineOffset`) for AppKit
+/// TextKit 1 so glyphs sit optically centered inside blue selection rects and inline-code pills
+/// instead of clinging to the top edge of `NSParagraphStyle.lineSpacing`.
+@MainActor
+enum OrbitTextLineMetrics {
+    private static let metricsLayoutManager = NSLayoutManager()
+
+    struct Resolved: Equatable {
+        let defaultLineHeight: CGFloat
+        let minimumLineHeight: CGFloat
+        let extraLeading: CGFloat
+        let baselineOffset: CGFloat
+    }
+
+    static func resolve(for font: NSFont, desiredLineSpacing: CGFloat) -> Resolved {
+        let defLH = metricsLayoutManager.defaultLineHeight(for: font)
+        let clampedExtra = max(0, desiredLineSpacing)
+        guard clampedExtra > 0.25 else {
+            return Resolved(
+                defaultLineHeight: defLH,
+                minimumLineHeight: 0,
+                extraLeading: 0,
+                baselineOffset: 0
+            )
+        }
+        let targetLH = (defLH + clampedExtra).rounded(.toNearestOrAwayFromZero)
+        let actualExtra = max(0, targetLH - defLH)
+        // Splits extra leading evenly and compensates SF Pro / PingFang SC optical vertical bias
+        // (verified pixel-centered within <= 0.5pt across 12pt..22pt CJK, Latin & Monospace).
+        let baselineOffset = actualExtra * 0.5 + 1.0
+        return Resolved(
+            defaultLineHeight: defLH,
+            minimumLineHeight: targetLH,
+            extraLeading: actualExtra,
+            baselineOffset: baselineOffset
+        )
+    }
+}
+
 extension NSAttributedString.Key {
     static let orbitInlineCodePill = NSAttributedString.Key("com.orbit.inlineCodePill")
+    static let orbitBlockQuoteAccent = NSAttributedString.Key("com.orbit.blockQuoteAccent")
     static let orbitLinkKind = NSAttributedString.Key("com.orbit.linkKind")
     static let orbitLinkTooltip = NSAttributedString.Key("com.orbit.linkTooltip")
 }
 
 /// Custom TextKit 1 `NSLayoutManager` rendering crisp rounded inline-code capsules with subtle
-/// hairline borders and hover-lifted link pill backgrounds — zero fake spaces injected into copy text.
+/// hairline borders, blockquote vertical accent rails, hover-lifted link pills, and uniform
+/// native accent selection fills across multi-block Stage selections.
 private final class OrbitInlinePillLayoutManager: NSLayoutManager {
     var isDark: Bool = false
     var hoveredPillRange: NSRange?
+    var isActiveCrossBlockParticipant: Bool = false
+    weak var ownerTextView: OrbitInlineLinkTextView?
 
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
         super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
-        guard let storage = textStorage, storage.length > 0 else { return }
+        guard let storage = textStorage, storage.length > 0, !textContainers.isEmpty else { return }
 
         let charRange = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
         guard charRange.length > 0 else { return }
@@ -26,6 +69,64 @@ private final class OrbitInlinePillLayoutManager: NSLayoutManager {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
 
+        // 1. Uniform active accent highlight across non-firstResponder blocks participating
+        //    in a multi-block Stage drag selection while the host window is key.
+        if isActiveCrossBlockParticipant,
+           let tv = ownerTextView,
+           let window = tv.window,
+           window.isKeyWindow,
+           window.firstResponder !== tv {
+            let selRange = tv.selectedRange()
+            let visibleSel = NSIntersectionRange(selRange, charRange)
+            if visibleSel.length > 0 {
+                let selGlyphRange = glyphRange(forCharacterRange: visibleSel, actualCharacterRange: nil)
+                if selGlyphRange.length > 0 {
+                    NSColor.selectedTextBackgroundColor.setFill()
+                    enumerateEnclosingRects(
+                        forGlyphRange: selGlyphRange,
+                        withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                        in: textContainers[0]
+                    ) { rect, _ in
+                        guard rect.width > 0.5, rect.height > 0.5 else { return }
+                        let drawRect = NSRect(
+                            x: rect.minX + origin.x,
+                            y: rect.minY + origin.y,
+                            width: rect.width,
+                            height: rect.height
+                        )
+                        drawRect.fill()
+                    }
+                }
+            }
+        }
+
+        // 2. Blockquote vertical capsule accent bar (matches standalone SwiftUI blockquote chrome).
+        storage.enumerateAttribute(.orbitBlockQuoteAccent, in: charRange, options: []) { value, attrRange, _ in
+            guard value != nil else { return }
+            let quoteGlyphRange = glyphRange(forCharacterRange: attrRange, actualCharacterRange: nil)
+            guard quoteGlyphRange.length > 0 else { return }
+
+            var minY = CGFloat.greatestFiniteMagnitude
+            var maxY: CGFloat = 0
+            enumerateLineFragments(forGlyphRange: quoteGlyphRange) { rect, _, _, _, _ in
+                minY = min(minY, rect.minY)
+                maxY = max(maxY, rect.maxY)
+            }
+            guard maxY > minY + 1.0 else { return }
+            let barRect = NSRect(
+                x: origin.x + 2.0,
+                y: origin.y + minY + 2.0,
+                width: 2.5,
+                height: max(4.0, (maxY - minY) - 4.0)
+            )
+            let barColor: NSColor = isDark
+                ? NSColor.white.withAlphaComponent(0.22)
+                : NSColor.black.withAlphaComponent(0.18)
+            barColor.setFill()
+            NSBezierPath(roundedRect: barRect, xRadius: 1.25, yRadius: 1.25).fill()
+        }
+
+        // 3. Rounded inline-code capsules with hairline borders.
         storage.enumerateAttribute(.orbitInlineCodePill, in: charRange, options: []) { value, attrRange, _ in
             guard value != nil else { return }
             let isHoveredLink = hoveredPillRange.map { NSIntersectionRange($0, attrRange).length > 0 } ?? false
@@ -50,11 +151,12 @@ private final class OrbitInlinePillLayoutManager: NSLayoutManager {
                 guard rect.width > 0.5, rect.height > 0.5 else { return }
                 let minX = max(origin.x, rect.minX + origin.x - 2.0)
                 let maxX = rect.maxX + origin.x + 2.0
+                let verticalInset = min(2.5, max(1.0, (rect.height - 17.0) * 0.4))
                 let pillRect = NSRect(
                     x: minX,
-                    y: rect.minY + origin.y + 1.0,
+                    y: rect.minY + origin.y + verticalInset,
                     width: max(2, maxX - minX),
-                    height: max(4, rect.height - 2.0)
+                    height: max(4, rect.height - verticalInset * 2.0)
                 )
                 let path = NSBezierPath(roundedRect: pillRect, xRadius: 4.5, yRadius: 4.5)
                 fillColor.setFill()
@@ -67,12 +169,24 @@ private final class OrbitInlinePillLayoutManager: NSLayoutManager {
     }
 }
 
-/// Read-only, non-scrolling AppKit `NSTextView` delivering Linear-grade hyperlink interaction:
-/// per-character `NSCursor.pointingHand` / `iBeam`, hover ink brightening + underline deepening,
-/// clean decoded URL/file/subagent hover tooltips, rounded code pills, and native selection/copy.
+/// Read-only, non-scrolling AppKit `NSTextView` delivering Linear-grade hyperlink interaction,
+/// unified multi-paragraph prose rendering, rounded code pills, blockquote rails, and seamless
+/// Stage-wide cross-block drag selection + smart copy via `OrbitStageCrossBlockSelectionCoordinator`.
 final class OrbitInlineLinkTextView: NSTextView {
     var onOpenURL: ((URL) -> Void)?
     var isMeasuringLayout: Bool = false
+    var selectionRole: OrbitStageSelectableRole = .prose
+    var allowsHorizontalUnboundedWidth: Bool = false
+    var isPartOfActiveCrossBlockSelection: Bool = false {
+        didSet {
+            if let lm = layoutManager as? OrbitInlinePillLayoutManager {
+                lm.isActiveCrossBlockParticipant = isPartOfActiveCrossBlockSelection
+            }
+            if oldValue != isPartOfActiveCrossBlockSelection {
+                needsDisplay = true
+            }
+        }
+    }
     var isDarkAppearance: Bool = false {
         didSet {
             if let lm = layoutManager as? OrbitInlinePillLayoutManager {
@@ -81,6 +195,8 @@ final class OrbitInlineLinkTextView: NSTextView {
         }
     }
 
+    private weak var registeredCoordinator: OrbitStageCrossBlockSelectionCoordinator?
+
     private struct MeasuredCacheSlot {
         let signature: Int
         let widthBucket: Int
@@ -88,12 +204,28 @@ final class OrbitInlineLinkTextView: NSTextView {
     }
 
     private static let maxMeasuredCacheSlots = 4
+    private static let sharedMeasuredSizeCache: NSCache<NSString, NSValue> = {
+        let c = NSCache<NSString, NSValue>()
+        c.countLimit = 2_000
+        return c
+    }()
+    private static let sharedCachePurgeRegistration: Void = {
+        OrbitDesignCacheManager.registerPurgeHook("OrbitInlineLinkTextView.measuredSizeCache") {
+            Task { @MainActor in
+                OrbitInlineLinkTextView.sharedMeasuredSizeCache.removeAllObjects()
+            }
+        }
+    }()
     private var hoverTrackingArea: NSTrackingArea?
     private var hoveredLinkRange: NSRange?
     private var hasAppliedContent: Bool = false
     private var appliedContentSignature: Int = 0
     private var appliedContentLength: Int = -1
     private var measuredSizeCache: [MeasuredCacheSlot] = []
+
+    static func clearSharedMeasuredSizeCache() {
+        sharedMeasuredSizeCache.removeAllObjects()
+    }
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -103,9 +235,10 @@ final class OrbitInlineLinkTextView: NSTextView {
         }
         lm.ensureLayout(for: tc)
         let lineRect = lm.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil)
-        let font = textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
-            ?? NSFont.systemFont(ofSize: 15)
-        return lineRect.minY + font.ascender
+        let glyphBaseline = lm.location(forGlyphAt: 0).y
+        let baselineOffset = (textStorage?.attribute(.baselineOffset, at: 0, effectiveRange: nil) as? NSNumber)
+            .map { CGFloat($0.doubleValue) } ?? 0
+        return lineRect.minY + glyphBaseline - baselineOffset
     }
 
     func applyAttributedContent(_ attributed: NSAttributedString, signature: Int, isDark: Bool) {
@@ -126,15 +259,33 @@ final class OrbitInlineLinkTextView: NSTextView {
         needsDisplay = true
     }
 
-    /// Measures tight glyph bounds for `targetWidth` with a 4-slot ring cache so SwiftUI's
-    /// alternating `width: nil` (`10_000`) and finite `width` probes hit cache in O(1) without
+    /// Measures tight glyph bounds for `targetWidth` with a 4-slot local ring cache plus a
+    /// process-wide bounded `NSCache` so SwiftUI's alternating `width: nil` (`10_000`) and finite
+    /// `width` probes — as well as return conversation switches — hit cache in O(1) without
     /// thrashing `NSLayoutManager.ensureLayout(for:)`.
     func measureTightSize(forWidth targetWidth: CGFloat, minHeight: CGFloat) -> CGSize {
+        _ = Self.sharedCachePurgeRegistration
         let widthBucket = Int((targetWidth * 2).rounded())
         if let cached = measuredSizeCache.first(where: {
             $0.signature == appliedContentSignature && $0.widthBucket == widthBucket
         }) {
             return CGSize(width: cached.size.width, height: max(minHeight, cached.size.height))
+        }
+        let sharedKey = "\(appliedContentSignature)|\(appliedContentLength)|\(widthBucket)" as NSString
+        if let sharedHit = Self.sharedMeasuredSizeCache.object(forKey: sharedKey) {
+            let sz = sharedHit.sizeValue
+            let clamped = CGSize(width: sz.width, height: max(minHeight, sz.height))
+            if measuredSizeCache.count >= Self.maxMeasuredCacheSlots {
+                measuredSizeCache.removeFirst()
+            }
+            measuredSizeCache.append(
+                MeasuredCacheSlot(
+                    signature: appliedContentSignature,
+                    widthBucket: widthBucket,
+                    size: clamped
+                )
+            )
+            return clamped
         }
         guard let lm = layoutManager, let tc = textContainer else {
             return CGSize(width: max(1, targetWidth), height: minHeight)
@@ -183,6 +334,7 @@ final class OrbitInlineLinkTextView: NSTextView {
                 size: measured
             )
         )
+        Self.sharedMeasuredSizeCache.setObject(NSValue(size: measured), forKey: sharedKey)
         return measured
     }
 
@@ -204,9 +356,9 @@ final class OrbitInlineLinkTextView: NSTextView {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         guard !isMeasuringLayout, newSize.width > 1.0, let container = textContainer else { return }
-        if abs(container.containerSize.width - newSize.width) > 0.5 {
-            container.containerSize = NSSize(width: newSize.width, height: CGFloat.greatestFiniteMagnitude)
-            layoutManager?.ensureLayout(for: container)
+        let targetWidth = allowsHorizontalUnboundedWidth ? max(newSize.width, 1_000_000) : newSize.width
+        if abs(container.containerSize.width - targetWidth) > 0.5 {
+            container.containerSize = NSSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude)
             needsDisplay = true
         }
     }
@@ -226,11 +378,84 @@ final class OrbitInlineLinkTextView: NSTextView {
         super.mouseExited(with: event)
     }
 
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        syncSelectionCoordinatorRegistration()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil {
             clearHoverLinkState()
         }
+        syncSelectionCoordinatorRegistration()
+    }
+
+    func attachResolvedCoordinatorIfNeeded(_ coordinator: OrbitStageCrossBlockSelectionCoordinator) {
+        if registeredCoordinator !== coordinator {
+            registeredCoordinator?.unregister(self)
+            registeredCoordinator = coordinator
+            coordinator.register(self)
+        }
+    }
+
+    private func syncSelectionCoordinatorRegistration() {
+        let nextCoordinator: OrbitStageCrossBlockSelectionCoordinator? = window != nil
+            ? OrbitStageCrossBlockSelectionCoordinator.coordinator(for: self)
+            : nil
+        if registeredCoordinator !== nextCoordinator {
+            registeredCoordinator?.unregister(self)
+            registeredCoordinator = nextCoordinator
+            nextCoordinator?.register(self)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if registeredCoordinator == nil, window != nil {
+            syncSelectionCoordinatorRegistration()
+        }
+        if let coordinator = registeredCoordinator,
+           coordinator.handleMouseDown(on: self, event: event) {
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func copy(_ sender: Any?) {
+        if let coordinator = registeredCoordinator, coordinator.hasCrossBlockSelection {
+            if coordinator.copySelectionToPasteboard() {
+                return
+            }
+        }
+        let range = selectedRange()
+        if range.length > 0, let storage = textStorage, NSMaxRange(range) <= storage.length {
+            let sub = (storage.string as NSString).substring(with: range)
+            let formatted = OrbitStageCrossBlockSelectionCoordinator.assembleCopiedText(
+                from: [(sub, selectionRole)]
+            )
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(formatted, forType: .string)
+            return
+        }
+        super.copy(sender)
+    }
+
+    override func selectAll(_ sender: Any?) {
+        registeredCoordinator?.clearAllSelections(except: self)
+        super.selectAll(sender)
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(NSText.copy(_:)) {
+            if selectedRange().length > 0 {
+                return true
+            }
+            if registeredCoordinator?.hasAnySelection == true {
+                return true
+            }
+        }
+        return super.validateUserInterfaceItem(item)
     }
 
     /// Resolves the exact link run under a view-local point (verifying the point lands inside
@@ -331,12 +556,14 @@ final class OrbitInlineLinkTextView: NSTextView {
     }
 }
 
-private struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
+struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
     let attributed: NSAttributedString
     let signature: Int
     let isDark: Bool
     let textAlignment: TextAlignment
     let minLineHeight: CGFloat
+    var selectionRole: OrbitStageSelectableRole = .prose
+    var allowsHorizontalUnboundedWidth: Bool = false
     let onOpenURL: (URL) -> Void
 
     func makeNSView(context: Context) -> OrbitInlineLinkTextView {
@@ -350,7 +577,8 @@ private struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
         container.widthTracksTextView = false
         layoutManager.addTextContainer(container)
 
-        let tv = OrbitInlineLinkTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 24), textContainer: container)
+        let tv = OrbitInlineLinkTextView(frame: .zero, textContainer: container)
+        layoutManager.ownerTextView = tv
         tv.isEditable = false
         tv.isSelectable = true
         tv.drawsBackground = false
@@ -366,12 +594,16 @@ private struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
         tv.isAutomaticQuoteSubstitutionEnabled = false
         tv.displaysLinkToolTips = false
         tv.linkTextAttributes = [.cursor: NSCursor.pointingHand]
+        tv.selectionRole = selectionRole
+        tv.allowsHorizontalUnboundedWidth = allowsHorizontalUnboundedWidth
         tv.onOpenURL = onOpenURL
         tv.applyAttributedContent(attributed, signature: signature, isDark: isDark)
         return tv
     }
 
     func updateNSView(_ nsView: OrbitInlineLinkTextView, context: Context) {
+        nsView.selectionRole = selectionRole
+        nsView.allowsHorizontalUnboundedWidth = allowsHorizontalUnboundedWidth
         nsView.onOpenURL = onOpenURL
         nsView.applyAttributedContent(attributed, signature: signature, isDark: isDark)
     }
@@ -381,6 +613,9 @@ private struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
         nsView: OrbitInlineLinkTextView,
         context: Context
     ) -> CGSize? {
+        if allowsHorizontalUnboundedWidth {
+            return nsView.measureTightSize(forWidth: 1_000_000, minHeight: minLineHeight)
+        }
         if let w = proposal.width, w.isFinite {
             if w <= 1.0 {
                 return CGSize(width: 1, height: minLineHeight)
@@ -408,6 +643,8 @@ struct OrbitMacRichInlineTextView: View, Equatable {
     let subagentKeyTag: Int
     var isStreamingTail: Bool = false
     var prefersAppKitInlineCodePills: Bool = false
+    var participatesInCrossBlockSelection: Bool = false
+    var selectionRole: OrbitStageSelectableRole = .prose
     var textAlignment: TextAlignment = .leading
 
     @Environment(\.openURL) private var openURL
@@ -424,6 +661,8 @@ struct OrbitMacRichInlineTextView: View, Equatable {
             && lhs.subagentKeyTag == rhs.subagentKeyTag
             && lhs.isStreamingTail == rhs.isStreamingTail
             && lhs.prefersAppKitInlineCodePills == rhs.prefersAppKitInlineCodePills
+            && lhs.participatesInCrossBlockSelection == rhs.participatesInCrossBlockSelection
+            && lhs.selectionRole == rhs.selectionRole
             && lhs.textAlignment == rhs.textAlignment
             && lhs.spans == rhs.spans
     }
@@ -476,7 +715,7 @@ struct OrbitMacRichInlineTextView: View, Equatable {
                 .task(id: mathTaskKey(for: segments)) {
                     await populateInlineMathCache(for: segments)
                 }
-        } else if shouldUseInteractiveAppKitText {
+        } else if shouldUseInteractiveAppKitText || participatesInCrossBlockSelection {
             let nsColor = NSColor(foregroundColor)
             let inkTag = nsColor.hashValue
             let nsAttr = OrbitMacStageMarkdownView.buildInteractiveNSAttributedString(
@@ -538,6 +777,7 @@ struct OrbitMacRichInlineTextView: View, Equatable {
                     isDark: palette.isDark,
                     textAlignment: textAlignment,
                     minLineHeight: ceil(baseSize + 2),
+                    selectionRole: selectionRole,
                     onOpenURL: { url in
                         openURL(url)
                     }

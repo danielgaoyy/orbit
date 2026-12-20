@@ -11,6 +11,7 @@ struct OrbitMacConversationRow: View, Equatable {
 
     @Environment(\.orbitPalette) private var palette
     @State private var isHovered: Bool = false
+    @State private var isPressed: Bool = false
     @State private var isDropTargeted: Bool = false
     @State private var lazyTooltip: String = ""
 
@@ -120,123 +121,149 @@ struct OrbitMacConversationRow: View, Equatable {
             }
         }
 
-        let interactiveRow = Group {
-            if isRenaming {
-                rowContent
-                    .orbitNativeSidebarRowSurface(
-                        isSelected: model.isSelected,
-                        isHovered: false,
-                        isPressed: false,
-                        cornerRadius: sizing.rowCornerRadius
+        let effectiveTooltip = model.tooltip.isEmpty ? lazyTooltip : model.tooltip
+        let canDragRow = !isRenaming && router.canDragConversation(model)
+
+        rowContent
+            .orbitNativeSidebarRowSurface(
+                isSelected: model.isSelected,
+                isHovered: isRenaming ? false : isHovered,
+                isPressed: isRenaming ? false : isPressed,
+                cornerRadius: sizing.rowCornerRadius
+            )
+            .overlay {
+                if !isRenaming {
+                    OrbitMacSidebarClickDragBridge(
+                        isEnabled: true,
+                        canDrag: canDragRow,
+                        dragTitle: model.title,
+                        tooltip: effectiveTooltip,
+                        onPressChanged: { pressed in
+                            if isPressed != pressed {
+                                isPressed = pressed
+                            }
+                        },
+                        onPointerDown: {
+                            if !model.isSelected {
+                                router.prewarmSessionNow(hostId: model.hostId, agentId: model.agentId)
+                            }
+                        },
+                        onSelect: {
+                            router.selectSession(hostId: model.hostId, agentId: model.agentId)
+                        },
+                        onBeginDragPayload: {
+                            router.beginConversationDrag(model)
+                        },
+                        onEndDrag: {
+                            router.clearActiveDragPayload()
+                        }
                     )
-            } else {
-                Button {
-                    router.selectSession(hostId: model.hostId, agentId: model.agentId)
-                } label: {
-                    rowContent
                 }
-                .buttonStyle(
-                    OrbitMacSidebarRowButtonStyle(
-                        isSelected: model.isSelected,
-                        externalHovered: isHovered,
-                        cornerRadius: sizing.rowCornerRadius
-                    )
-                )
             }
-        }
-        .overlay {
-            if model.isKeyboardFocused {
-                RoundedRectangle(cornerRadius: sizing.rowCornerRadius, style: .continuous)
-                    .strokeBorder(palette.accentSky.opacity(0.85), lineWidth: 1.5)
-                    .allowsHitTesting(false)
+            .overlay {
+                if model.isKeyboardFocused {
+                    RoundedRectangle(cornerRadius: sizing.rowCornerRadius, style: .continuous)
+                        .strokeBorder(palette.accentSky.opacity(0.85), lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                }
             }
-        }
-        .overlay(alignment: resolvedDropPosition == .after ? .bottom : .top) {
-            if resolvedDropPosition != nil {
-                RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(palette.accentSky)
-                    .frame(height: 2)
-                    .padding(.horizontal, 6)
-                    .allowsHitTesting(false)
+            .overlay(alignment: resolvedDropPosition == .after ? .bottom : .top) {
+                if resolvedDropPosition != nil {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(palette.accentSky)
+                        .frame(height: 2)
+                        .padding(.horizontal, 6)
+                        .allowsHitTesting(false)
+                }
             }
-        }
-        .overlay(alignment: .trailing) {
-            // Mount trailing Archive & `⋯` controls lazily ONLY while hovered. Clicking `⋯` opens
-            // the unified AppKit `NSMenu` decoupled from `isHovered`.
-            if isHovered && !isRenaming {
-                HStack(spacing: 2) {
-                    if model.canQuickArchive {
+            .overlay(alignment: .trailing) {
+                // Mount trailing Archive & `⋯` controls lazily ONLY while hovered. Clicking `⋯` opens
+                // the unified AppKit `NSMenu` decoupled from `isHovered`. Layered ABOVE the click-drag
+                // overlay so front-to-back hit testing routes clicks on action buttons straight to them.
+                if isHovered && !isRenaming {
+                    HStack(spacing: 2) {
+                        if model.canQuickArchive {
+                            Button {
+                                router.archiveConversation(hostId: model.hostId, agentId: model.agentId)
+                            } label: {
+                                Image(systemName: "archivebox")
+                                    .font(.system(size: sizing.secondaryFontSize, weight: .medium))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .frame(width: btnSize, height: btnSize)
+                            }
+                            .buttonStyle(OrbitMacSidebarIconButtonStyle(cornerRadius: 6))
+                            .help(OrbitL10n.tr("Archive"))
+                        }
+
                         Button {
-                            router.archiveConversation(hostId: model.hostId, agentId: model.agentId)
+                            OrbitMacSidebarNativeMenuController.shared.presentConversationMenu(
+                                model: model,
+                                router: router
+                            )
                         } label: {
-                            Image(systemName: "archivebox")
+                            Image(systemName: "ellipsis")
                                 .font(.system(size: sizing.secondaryFontSize, weight: .medium))
                                 .foregroundStyle(palette.fgMuted)
                                 .frame(width: btnSize, height: btnSize)
                         }
                         .buttonStyle(OrbitMacSidebarIconButtonStyle(cornerRadius: 6))
-                        .help(OrbitL10n.tr("Archive"))
+                        .help(OrbitL10n.tr("More"))
                     }
-
-                    Button {
-                        OrbitMacSidebarNativeMenuController.shared.presentConversationMenu(
-                            model: model,
-                            router: router
-                        )
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: sizing.secondaryFontSize, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .frame(width: btnSize, height: btnSize)
-                    }
-                    .buttonStyle(OrbitMacSidebarIconButtonStyle(cornerRadius: 6))
-                    .help(OrbitL10n.tr("More"))
+                    .padding(.trailing, sizing.horizontalInnerPadding)
                 }
-                .padding(.trailing, sizing.horizontalInnerPadding)
             }
-        }
-        .onHover { hovering in
-            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
-                return
+            .onHover { hovering in
+                if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                    return
+                }
+                isHovered = hovering
+                if hovering {
+                    lazyTooltip = router.conversationTooltip(for: model)
+                    if !model.isSelected && !isRenaming {
+                        router.scheduleHoverPrewarm(hostId: model.hostId, agentId: model.agentId)
+                    }
+                } else {
+                    if isPressed { isPressed = false }
+                    router.cancelHoverPrewarm(hostId: model.hostId, agentId: model.agentId)
+                }
             }
-            isHovered = hovering
-            if hovering {
-                lazyTooltip = router.conversationTooltip(for: model)
+            .onDisappear {
+                if isPressed { isPressed = false }
+                router.cancelHoverPrewarm(hostId: model.hostId, agentId: model.agentId)
             }
-        }
-        .help(model.tooltip.isEmpty ? lazyTooltip : model.tooltip)
-        .dropDestination(for: String.self) { items, _ in
-            router.handleDrop(wireStrings: items, ontoConversation: model)
-        } isTargeted: { targeted in
-            isDropTargeted = targeted
-        }
-        .orbitNativeContextMenu(isEnabled: !isRenaming) {
-            OrbitMacSidebarNativeMenuController.shared.buildConversationMenu(
-                model: model,
-                router: router
-            )
-        }
-        .accessibilityAction(named: model.isPinned ? OrbitL10n.tr("Unpin") : OrbitL10n.tr("Pin")) {
-            router.setPinned(hostId: model.hostId, agentId: model.agentId, pinned: !model.isPinned)
-        }
-        .accessibilityAction(named: model.isUnread ? OrbitL10n.tr("Mark Read") : OrbitL10n.tr("Mark Unread")) {
-            if !model.isForegroundRunning {
-                router.setUnread(hostId: model.hostId, agentId: model.agentId, unread: !model.isUnread)
+            .help(effectiveTooltip)
+            .dropDestination(for: String.self) { items, _ in
+                router.handleDrop(wireStrings: items, ontoConversation: model)
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
             }
-        }
-        .accessibilityAction(named: OrbitL10n.tr("Rename")) {
-            router.beginInlineRenameConversation(model: model)
-        }
-        .accessibilityAction(named: OrbitL10n.tr("Archive")) {
-            router.archiveConversation(hostId: model.hostId, agentId: model.agentId)
-        }
-
-        // Encode drag JSON lazily inside `.draggable`'s `@autoclosure` so un-dragged rows never allocate JSON!
-        if !isRenaming && router.canDragConversation(model) {
-            interactiveRow.draggable(router.beginConversationDrag(model))
-        } else {
-            interactiveRow
-        }
+            .orbitNativeContextMenu(isEnabled: !isRenaming) {
+                OrbitMacSidebarNativeMenuController.shared.buildConversationMenu(
+                    model: model,
+                    router: router
+                )
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(model.isSelected ? [.isButton, .isSelected] : [.isButton])
+            .accessibilityAction {
+                if !isRenaming {
+                    router.selectSession(hostId: model.hostId, agentId: model.agentId)
+                }
+            }
+            .accessibilityAction(named: model.isPinned ? OrbitL10n.tr("Unpin") : OrbitL10n.tr("Pin")) {
+                router.setPinned(hostId: model.hostId, agentId: model.agentId, pinned: !model.isPinned)
+            }
+            .accessibilityAction(named: model.isUnread ? OrbitL10n.tr("Mark Read") : OrbitL10n.tr("Mark Unread")) {
+                if !model.isForegroundRunning {
+                    router.setUnread(hostId: model.hostId, agentId: model.agentId, unread: !model.isUnread)
+                }
+            }
+            .accessibilityAction(named: OrbitL10n.tr("Rename")) {
+                router.beginInlineRenameConversation(model: model)
+            }
+            .accessibilityAction(named: OrbitL10n.tr("Archive")) {
+                router.archiveConversation(hostId: model.hostId, agentId: model.agentId)
+            }
     }
 
     @ViewBuilder
@@ -510,6 +537,245 @@ extension View {
 
     func orbitNativeSidebarMenuIconSurface(isActive: Bool, cornerRadius: CGFloat = 6) -> some View {
         modifier(OrbitMacNativeSidebarMenuIconModifier(isActive: isActive, cornerRadius: cornerRadius))
+    }
+}
+
+// MARK: - Zero-Delay AppKit Click + Native Drag-Threshold Bridge (Eliminates SwiftUI `.draggable` Click Lag)
+
+/// Lightweight AppKit `NSView` + `NSDraggingSource` replacing SwiftUI's `.draggable(...)` on
+/// clickable sidebar rows. Eliminates SwiftUI's tap-vs-drag gesture disambiguation delay so
+/// clicking a conversation or project fires synchronously on `mouseUp` (with `mouseDown`
+/// prewarming and immediate press highlight), while dragging >= 4pt starts a native AppKit
+/// `NSDraggingSession` carrying UTF-8 `.string` payloads consumed by SwiftUI `.dropDestination`.
+@MainActor
+final class OrbitMacSidebarClickDragNSView: NSView, NSDraggingSource {
+    static let dragThresholdPt: CGFloat = 4.0
+
+    var isEnabled: Bool = true
+    var canDrag: Bool = false
+    var dragTitle: String = ""
+    var onPressChanged: ((Bool) -> Void)?
+    var onPointerDown: (() -> Void)?
+    var onSelect: (() -> Void)?
+    var onBeginDragPayload: (() -> String)?
+    var onEndDrag: (() -> Void)?
+
+    private var isTrackingMouse: Bool = false
+    private var didStartDrag: Bool = false
+    private var lastReportedPressed: Bool = false
+    private var mouseDownPoint: NSPoint = .zero
+    private var mouseDownEvent: NSEvent?
+
+    override var isFlipped: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard isEnabled, !isHiddenOrHasHiddenAncestor, alphaValue > 0.01 else {
+            return nil
+        }
+        if let event = NSApp.currentEvent {
+            if event.type == .rightMouseDown || event.type == .rightMouseUp {
+                return nil
+            }
+            if event.type == .leftMouseDown,
+               event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.control) {
+                return nil
+            }
+        }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled,
+              !event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.control) else {
+            super.mouseDown(with: event)
+            return
+        }
+        mouseDownPoint = convert(event.locationInWindow, from: nil)
+        mouseDownEvent = event
+        isTrackingMouse = true
+        didStartDrag = false
+        setPressed(true)
+        onPointerDown?()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isTrackingMouse else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        if !didStartDrag && canDrag {
+            let distance = hypot(pt.x - mouseDownPoint.x, pt.y - mouseDownPoint.y)
+            if distance >= Self.dragThresholdPt {
+                didStartDrag = true
+                isTrackingMouse = false
+                setPressed(false)
+                let startEvent = mouseDownEvent ?? event
+                mouseDownEvent = nil
+                startNativeDragSession(event: startEvent)
+                return
+            }
+        }
+        let inside = bounds.insetBy(dx: -4, dy: -4).contains(pt)
+        setPressed(inside)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isTrackingMouse else {
+            super.mouseUp(with: event)
+            return
+        }
+        let wasDrag = didStartDrag
+        isTrackingMouse = false
+        didStartDrag = false
+        mouseDownEvent = nil
+        setPressed(false)
+        guard !wasDrag else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.insetBy(dx: -4, dy: -4).contains(pt) {
+            onSelect?()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil && isTrackingMouse {
+            isTrackingMouse = false
+            didStartDrag = false
+            mouseDownEvent = nil
+            setPressed(false)
+        }
+    }
+
+    nonisolated func draggingSession(
+        _ session: NSDraggingSession,
+        sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        context == .withinApplication ? .move : []
+    }
+
+    nonisolated func draggingSession(
+        _ session: NSDraggingSession,
+        endedAt screenPoint: NSPoint,
+        operation: NSDragOperation
+    ) {
+        Task { @MainActor [weak self] in
+            self?.onEndDrag?()
+        }
+    }
+
+    private func setPressed(_ next: Bool) {
+        guard lastReportedPressed != next else { return }
+        lastReportedPressed = next
+        onPressChanged?(next)
+    }
+
+    private func startNativeDragSession(event: NSEvent) {
+        let payload = onBeginDragPayload?() ?? ""
+        guard !payload.isEmpty else {
+            onEndDrag?()
+            return
+        }
+        let pbItem = NSPasteboardItem()
+        pbItem.setString(payload, forType: .string)
+        let dragItem = NSDraggingItem(pasteboardWriter: pbItem)
+        let previewSize = NSSize(
+            width: max(120, min(bounds.width, 260)),
+            height: max(24, min(bounds.height, 36))
+        )
+        let previewOrigin = NSPoint(
+            x: max(0, min(bounds.width - previewSize.width, mouseDownPoint.x - previewSize.width * 0.35)),
+            y: max(0, (bounds.height - previewSize.height) * 0.5)
+        )
+        let previewFrame = NSRect(origin: previewOrigin, size: previewSize)
+        dragItem.setDraggingFrame(
+            previewFrame,
+            contents: Self.renderDragPreviewImage(
+                title: dragTitle,
+                size: previewSize,
+                appearance: effectiveAppearance
+            )
+        )
+        beginDraggingSession(with: [dragItem], event: event, source: self)
+    }
+
+    private static func renderDragPreviewImage(
+        title: String,
+        size: NSSize,
+        appearance: NSAppearance
+    ) -> NSImage {
+        let image = NSImage(size: size)
+        image.lockFocus()
+        defer { image.unlockFocus() }
+        appearance.performAsCurrentDrawingAppearance {
+            let rect = NSRect(origin: .zero, size: size).insetBy(dx: 0.5, dy: 0.5)
+            let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+            NSColor.windowBackgroundColor.withAlphaComponent(0.92).setFill()
+            path.fill()
+            NSColor.separatorColor.withAlphaComponent(0.7).setStroke()
+            path.lineWidth = 0.75
+            path.stroke()
+
+            let cleanTitle = title.isEmpty ? "Conversation" : title
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byTruncatingTail
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+                .foregroundColor: NSColor.labelColor,
+                .paragraphStyle: style,
+            ]
+            let textHeight = (cleanTitle as NSString).size(withAttributes: attrs).height
+            let textRect = NSRect(
+                x: 10,
+                y: (size.height - textHeight) * 0.5,
+                width: max(20, size.width - 20),
+                height: textHeight
+            )
+            (cleanTitle as NSString).draw(in: textRect, withAttributes: attrs)
+        }
+        return image
+    }
+}
+
+struct OrbitMacSidebarClickDragBridge: NSViewRepresentable {
+    let isEnabled: Bool
+    let canDrag: Bool
+    let dragTitle: String
+    let tooltip: String
+    let onPressChanged: (Bool) -> Void
+    let onPointerDown: () -> Void
+    let onSelect: () -> Void
+    let onBeginDragPayload: () -> String
+    let onEndDrag: () -> Void
+
+    func makeNSView(context: Context) -> OrbitMacSidebarClickDragNSView {
+        let view = OrbitMacSidebarClickDragNSView(frame: .zero)
+        apply(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: OrbitMacSidebarClickDragNSView, context: Context) {
+        apply(to: nsView)
+    }
+
+    private func apply(to view: OrbitMacSidebarClickDragNSView) {
+        view.isEnabled = isEnabled
+        view.canDrag = canDrag
+        view.dragTitle = dragTitle
+        let nextTip: String? = tooltip.isEmpty ? nil : tooltip
+        if view.toolTip != nextTip {
+            view.toolTip = nextTip
+        }
+        view.onPressChanged = onPressChanged
+        view.onPointerDown = onPointerDown
+        view.onSelect = onSelect
+        view.onBeginDragPayload = onBeginDragPayload
+        view.onEndDrag = onEndDrag
     }
 }
 

@@ -78,32 +78,84 @@ extension OrbitMacAppStore {
 
     // MARK: - Full Local Command Dispatch + `core.composePrompt` Submission Pipeline
 
+    struct SubmittedComposerDraftSnapshot {
+        let draftKey: String
+        let text: String
+        let slashDirective: OrbitSlashDirectiveKind?
+        let inlineMentions: [OrbitComposerInlineMentionRecord]
+        let richAttachments: [OrbitMacRichAttachment]
+        let legacyAttachments: [OrbitMacComposerAttachment]
+        let failedUploadSourceURLs: [String: URL]
+    }
+
+    private enum PreparedComposerSubmission {
+        case done
+        case cancelGoal(hostId: String, goalId: String)
+        case compact(scope: OrbitSessionScopeKey, core: OrbitMobileCore)
+        case startGoal(scope: OrbitSessionScopeKey, objective: String)
+        case composeAndDispatch(
+            target: SubmissionTarget,
+            inspectorScope: OrbitSessionScopeKey?,
+            rawText: String,
+            trimmed: String,
+            effectiveDirective: OrbitSlashDirectiveKind?,
+            inlineMentions: [OrbitComposerInlineMentionRecord],
+            attachments: [OrbitMacRichAttachment],
+            steerOverride: Bool?,
+            draftSnapshot: SubmittedComposerDraftSnapshot,
+            core: OrbitMobileCore
+        )
+    }
+
+    /// Synchronously captures and optimistically clears the active Composer draft inside the
+    /// initiating `keyDown` / button action (0ms clear latency, matching Tauri Desktop & iOS),
+    /// then runs the async FFI composition and daemon dispatch in the returned `Task`.
+    @discardableResult
+    public func beginComposerSubmission(
+        directive: OrbitSlashDirectiveKind?,
+        steerOverride: Bool?
+    ) -> Task<Void, Never> {
+        let prepared = prepareComposerSubmission(directive: directive, steerOverride: steerOverride)
+        return Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.executePreparedComposerSubmission(prepared)
+        }
+    }
+
     public func submitComposerWithDirective(
         directive: OrbitSlashDirectiveKind?,
         steerOverride: Bool?
     ) async {
+        let prepared = prepareComposerSubmission(directive: directive, steerOverride: steerOverride)
+        await executePreparedComposerSubmission(prepared)
+    }
+
+    private func prepareComposerSubmission(
+        directive: OrbitSlashDirectiveKind?,
+        steerOverride: Bool?
+    ) -> PreparedComposerSubmission {
         let draftKey = composer.activeDraftKey
         guard !draftKey.isEmpty,
               let core = session?.core,
               !composerParity.inFlightSubmitKeys.contains(draftKey) else {
-            return
+            return .done
         }
 
         hydrateRichAttachmentsFromComposerDraftIfNeeded(forDraftKey: draftKey)
         let currentAttachments = richAttachments(forDraftKey: draftKey)
         if currentAttachments.contains(where: \.isUploading) {
             showToast(OrbitL10n.tr("Waiting for attachments to finish uploading…"), style: .info)
-            return
+            return .done
         }
         if let failedAttachment = currentAttachments.first(where: { $0.errorMessage != nil }) {
             showToast(
                 OrbitL10n.fmt("Remove or retry failed attachment %@", failedAttachment.displayName),
                 style: .warning
             )
-            return
+            return .done
         }
 
-        // Capture immutable submission target & draft payload synchronously BEFORE the first `await`!
+        // Capture immutable submission target & draft payload synchronously BEFORE any suspension point!
         let capturedTarget = captureCurrentSubmissionTarget(draftKey: draftKey)
         let capturedInspectorScope = activeInspectorScope
         let rawText = composer.text
@@ -113,16 +165,15 @@ extension OrbitMacAppStore {
 
         // 1. Standalone immediate local UI & mode slash commands (when no directive chip is active).
         if activeDirective == nil,
-           let parsedCmd = OrbitMacComposerParityLogic.parseSlashStandaloneCommand(trimmed) {
-            if await handleLocalStandaloneSlashCommand(
-                command: parsedCmd.command,
-                arguments: parsedCmd.arguments,
-                target: capturedTarget,
-                inspectorScope: capturedInspectorScope,
-                core: core
-            ) {
-                return
-            }
+           let parsedCmd = OrbitMacComposerParityLogic.parseSlashStandaloneCommand(trimmed),
+           let localPrepared = handleLocalStandaloneSlashCommandSync(
+               command: parsedCmd.command,
+               arguments: parsedCmd.arguments,
+               target: capturedTarget,
+               inspectorScope: capturedInspectorScope,
+               core: core
+           ) {
+            return localPrepared
         }
 
         // 2. Inline directive submission resolution (`/btw`, `/goal inspect|clear|edit`, etc.).
@@ -160,7 +211,7 @@ extension OrbitMacAppStore {
             } else if (capturedInspectorScope ?? activeInspectorScope) == nil {
                 showToast(OrbitL10n.tr("Type a question after /btw"), style: .info)
             }
-            return
+            return .done
 
         case .goalInspect:
             clearSubmittedDraft(draftKey: capturedTarget.draftKey, core: core)
@@ -174,17 +225,16 @@ extension OrbitMacAppStore {
             } else {
                 showToast(OrbitL10n.tr("No active autonomous goal — type /goal <objective> to start one"), style: .info)
             }
-            return
+            return .done
 
         case .goalClear:
             clearSubmittedDraft(draftKey: capturedTarget.draftKey, core: core)
             if let scope = capturedTarget.existingScope.map(resolvedCanonicalScope(for:)),
                let existingGoal = activeGoalForSession(hostId: scope.hostId, agentId: scope.agentId) {
-                await cancelGoal(hostId: scope.hostId, goalId: existingGoal.goalId)
-            } else {
-                showToast(OrbitL10n.tr("No active autonomous goal to cancel"), style: .info)
+                return .cancelGoal(hostId: scope.hostId, goalId: existingGoal.goalId)
             }
-            return
+            showToast(OrbitL10n.tr("No active autonomous goal to cancel"), style: .info)
+            return .done
 
         case .goalEdit:
             clearSubmittedDraft(draftKey: capturedTarget.draftKey, core: core)
@@ -194,12 +244,11 @@ extension OrbitMacAppStore {
             } else {
                 showToast(OrbitL10n.tr("No active autonomous goal to edit"), style: .info)
             }
-            return
+            return .done
 
         case let .prompt(resolvedDirective):
             if resolvedDirective == .compact {
-                await executeCompactCommand(target: capturedTarget, core: core)
-                return
+                return prepareCompactCommand(target: capturedTarget, core: core)
             }
             if resolvedDirective == .goal || (resolvedDirective == nil && trimmed.lowercased().hasPrefix("/goal ")) {
                 let objectiveText: String = {
@@ -208,18 +257,92 @@ extension OrbitMacAppStore {
                     }
                     return String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
                 }()
-                await handleStartGoalFromComposer(objective: objectiveText, target: capturedTarget, core: core)
-                return
+                return prepareStartGoalFromComposer(objective: objectiveText, target: capturedTarget, core: core)
             }
 
             // 3. Full Rust `core.composePrompt` pipeline routed strictly to `capturedTarget`.
             let effectiveDirective = resolvedDirective
             let canSendEmpty = effectiveDirective?.allowsEmptySubmission == true
             guard !trimmed.isEmpty || !currentAttachments.isEmpty || canSendEmpty else {
-                return
+                return .done
+            }
+            if case let .newDraft(snapshot) = capturedTarget,
+               (snapshot.hostId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                showToast(OrbitL10n.tr("Connect or pair a host first"), style: .warning)
+                return .done
             }
 
+            // Capture complete per-scope draft snapshot & clear IMMEDIATELY (0ms optimistic UX,
+            // matching Tauri Desktop & iOS). Any early rejection or RPC error restores all slices
+            // losslessly and merges any new input the user typed while the send was in flight.
+            let draftSnapshot = captureSubmittedDraftSnapshot(
+                forDraftKey: capturedTarget.draftKey,
+                rawText: rawText,
+                activeDirective: activeDirective,
+                inlineMentions: inlineMentions,
+                richAttachments: currentAttachments
+            )
             composerParity.inFlightSubmitKeys.insert(capturedTarget.draftKey)
+            clearSubmittedDraft(draftKey: capturedTarget.draftKey, core: core)
+
+            if case let .existingSession(scope, _, _, _, _, _, _, _, _) = capturedTarget {
+                let canonical = resolvedCanonicalScope(for: scope)
+                if activeScope == canonical,
+                   resolvePromptDispatchMode(for: canonical, steerOverride: steerOverride) != .enqueueServer {
+                    stageScrollToBottomNonce &+= 1
+                }
+            }
+
+            return .composeAndDispatch(
+                target: capturedTarget,
+                inspectorScope: capturedInspectorScope,
+                rawText: rawText,
+                trimmed: trimmed,
+                effectiveDirective: effectiveDirective,
+                inlineMentions: inlineMentions,
+                attachments: currentAttachments,
+                steerOverride: steerOverride,
+                draftSnapshot: draftSnapshot,
+                core: core
+            )
+        }
+    }
+
+    private func executePreparedComposerSubmission(_ prepared: PreparedComposerSubmission) async {
+        switch prepared {
+        case .done:
+            return
+
+        case let .cancelGoal(hostId, goalId):
+            await cancelGoal(hostId: hostId, goalId: goalId)
+
+        case let .compact(scope, core):
+            await runCompactCommand(scope: scope, core: core)
+
+        case let .startGoal(scope, objective):
+            await startAutonomousGoal(
+                hostId: scope.hostId,
+                agentId: scope.agentId,
+                objective: objective,
+                verifyCommand: nil,
+                maxIterations: 25,
+                maxDurationSecs: 3_600,
+                criteria: [],
+                replaceExisting: false
+            )
+
+        case let .composeAndDispatch(
+            capturedTarget,
+            capturedInspectorScope,
+            rawText,
+            trimmed,
+            effectiveDirective,
+            inlineMentions,
+            currentAttachments,
+            steerOverride,
+            draftSnapshot,
+            core
+        ):
             defer {
                 composerParity.inFlightSubmitKeys.remove(capturedTarget.draftKey)
                 if let existing = capturedTarget.existingScope {
@@ -228,6 +351,20 @@ extension OrbitMacAppStore {
                         OrbitComposerDomainStore.draftKey(hostId: canonical.hostId, agentId: canonical.agentId)
                     )
                 }
+            }
+
+            func rollbackDraftIfNeeded() {
+                let restoreKey: String = {
+                    if let existing = capturedTarget.existingScope {
+                        let canonical = resolvedCanonicalScope(for: existing)
+                        return OrbitComposerDomainStore.draftKey(
+                            hostId: canonical.hostId,
+                            agentId: canonical.agentId
+                        )
+                    }
+                    return draftSnapshot.draftKey
+                }()
+                restoreSubmittedDraftSnapshot(draftSnapshot, toDraftKey: restoreKey, core: core)
             }
 
             let targetHostId = capturedTarget.hostId
@@ -270,18 +407,24 @@ extension OrbitMacAppStore {
                 pastes: mapped.pastes
             )
 
-            let composed: FfiComposedPrompt = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+            // `core.composePrompt` is pure in-memory Rust (zero network/disk); run on `.userInteractive`
+            // so prompt dispatch never queues behind slow `.userInitiated` git/file RPCs.
+            let composed: FfiComposedPrompt = await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
                 core.composePrompt(req: composeReq)
             }
             guard session != nil else { return }
 
             if composed.isCompact {
-                await executeCompactCommand(target: capturedTarget, core: core)
+                guard let scope = capturedTarget.existingScope.map(resolvedCanonicalScope(for:)) else {
+                    rollbackDraftIfNeeded()
+                    showToast(OrbitL10n.tr("Select a conversation to compact"), style: .warning)
+                    return
+                }
+                await runCompactCommand(scope: scope, core: core)
                 return
             }
             if composed.isBtw {
                 let q = composed.btwQuestion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                clearSubmittedDraft(draftKey: capturedTarget.draftKey, core: core)
                 let threadKey = q.isEmpty ? "default" : "btw-\(UUID().uuidString.prefix(8).lowercased())"
                 if let panelScope = capturedInspectorScope ?? activeInspectorScope {
                     openInspectorTab(
@@ -311,21 +454,39 @@ extension OrbitMacAppStore {
             }
             if composed.isFork {
                 guard let scope = capturedTarget.existingScope.map(resolvedCanonicalScope(for:)) else {
+                    rollbackDraftIfNeeded()
                     showToast(OrbitL10n.tr("Select a conversation to fork"), style: .warning)
                     return
                 }
-                clearSubmittedDraft(draftKey: capturedTarget.draftKey, core: core)
                 forkScopedSession(scope: scope, upToSeq: nil, worktree: composed.forkWorktree, core: core)
                 return
             }
             if let fastAction = composed.fastModeAction {
-                clearSubmittedDraft(draftKey: capturedTarget.draftKey, core: core)
                 applyFastModeSlashAction(fastAction, targetScope: capturedTarget)
                 return
             }
             if composed.effectiveDirective == .goal {
                 let obj = composed.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                await handleStartGoalFromComposer(objective: obj, target: capturedTarget, core: core)
+                let goalPrepared = prepareStartGoalFromComposer(
+                    objective: obj,
+                    target: capturedTarget,
+                    core: core,
+                    draftAlreadyCleared: true
+                )
+                if case let .startGoal(scope, objective) = goalPrepared {
+                    await startAutonomousGoal(
+                        hostId: scope.hostId,
+                        agentId: scope.agentId,
+                        objective: objective,
+                        verifyCommand: nil,
+                        maxIterations: 25,
+                        maxDurationSecs: 3_600,
+                        criteria: [],
+                        replaceExisting: false
+                    )
+                } else {
+                    rollbackDraftIfNeeded()
+                }
                 return
             }
 
@@ -340,6 +501,7 @@ extension OrbitMacAppStore {
             let displayPrompt = composed.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
 
             guard !composed.isEmpty || !skillPrefix.isEmpty || !finalBadges.isEmpty else {
+                rollbackDraftIfNeeded()
                 return
             }
 
@@ -351,7 +513,7 @@ extension OrbitMacAppStore {
             // Strictly dispatch to the synchronously captured `SubmissionTarget`!
             switch capturedTarget {
             case let .newDraft(snapshot):
-                await submitNewDraftSession(
+                let created = await submitNewDraftSession(
                     core: core,
                     snapshot: snapshot,
                     wirePrompt: wirePrompt,
@@ -359,11 +521,14 @@ extension OrbitMacAppStore {
                     badges: finalBadges,
                     effectiveDirective: effectiveDirective
                 )
+                if !created, session != nil {
+                    rollbackDraftIfNeeded()
+                }
 
-            case let .existingSession(scope, _, capturedDraftKey, _, isBusy, isAwaitingDecision, isPersonalRouter, supportsServerQueue, deliveryBehavior):
+            case let .existingSession(scope, _, _, _, isBusy, isAwaitingDecision, isPersonalRouter, supportsServerQueue, deliveryBehavior):
                 let canonicalScope = resolvedCanonicalScope(for: scope)
                 do {
-                    let dispatchMode = try await dispatchPromptToCapturedSession(
+                    _ = try await dispatchPromptToCapturedSession(
                         scope: canonicalScope,
                         prompt: wirePrompt,
                         displayPrompt: displayPrompt.isEmpty ? nil : displayPrompt,
@@ -376,11 +541,10 @@ extension OrbitMacAppStore {
                         steerOverride: steerOverride,
                         core: core
                     )
-                    clearSubmittedDraft(draftKey: capturedDraftKey, core: core)
-                    if activeScope == canonicalScope && dispatchMode != .enqueueServer {
-                        stageScrollToBottomNonce &+= 1
-                    }
                 } catch {
+                    if session != nil {
+                        rollbackDraftIfNeeded()
+                    }
                     lastActionError = error.localizedDescription
                     showToast(error.localizedDescription, style: .error)
                 }
@@ -545,13 +709,13 @@ extension OrbitMacAppStore {
 
     // MARK: - Standalone Slash Commands & New-Draft Creation Helpers
 
-    private func handleLocalStandaloneSlashCommand(
+    private func handleLocalStandaloneSlashCommandSync(
         command: String,
         arguments: String,
         target: SubmissionTarget,
         inspectorScope: OrbitSessionScopeKey?,
         core: OrbitMobileCore
-    ) async -> Bool {
+    ) -> PreparedComposerSubmission? {
         let draftKey = target.draftKey
         let hasInspector = (inspectorScope ?? activeInspectorScope) != nil
 
@@ -563,7 +727,7 @@ extension OrbitMacAppStore {
             } else {
                 showToast(OrbitL10n.tr("Connect a host to view Diff Review"), style: .info)
             }
-            return true
+            return .done
 
         case "files":
             clearSubmittedDraft(draftKey: draftKey, core: core)
@@ -572,7 +736,7 @@ extension OrbitMacAppStore {
             } else {
                 showToast(OrbitL10n.tr("Connect a host to browse Files"), style: .info)
             }
-            return true
+            return .done
 
         case "browser":
             clearSubmittedDraft(draftKey: draftKey, core: core)
@@ -581,7 +745,7 @@ extension OrbitMacAppStore {
             } else {
                 showToast(OrbitL10n.tr("Connect a host to open Browser"), style: .info)
             }
-            return true
+            return .done
 
         case "terminal":
             clearSubmittedDraft(draftKey: draftKey, core: core)
@@ -591,13 +755,13 @@ extension OrbitMacAppStore {
             } else {
                 showToast(OrbitL10n.tr("Connect a host to open Terminal"), style: .info)
             }
-            return true
+            return .done
 
         case "settings":
             clearSubmittedDraft(draftKey: draftKey, core: core)
             requestedSettingsSection = .general
             onOpenSettingsRequested?(.general)
-            return true
+            return .done
 
         case "export":
             clearSubmittedDraft(draftKey: draftKey, core: core)
@@ -606,7 +770,7 @@ extension OrbitMacAppStore {
             } else {
                 openExportTranscriptSheet()
             }
-            return true
+            return .done
 
         case "copy":
             clearSubmittedDraft(draftKey: draftKey, core: core)
@@ -615,12 +779,12 @@ extension OrbitMacAppStore {
             } else {
                 openCopyCodeBlocksSheet()
             }
-            return true
+            return .done
 
         case "new":
             clearSubmittedDraft(draftKey: draftKey, core: core)
             startNewSessionDraft()
-            return true
+            return .done
 
         case "fast":
             clearSubmittedDraft(draftKey: draftKey, core: core)
@@ -634,45 +798,44 @@ extension OrbitMacAppStore {
                 action = .toggle
             }
             applyFastModeSlashAction(action, targetScope: target)
-            return true
+            return .done
 
         case "default", "supervised", "ask":
             clearSubmittedDraft(draftKey: draftKey, core: core)
             selectComposerMode(.default)
             showToast(OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(.default)), style: .info)
-            return true
+            return .done
 
         case "auto":
             clearSubmittedDraft(draftKey: draftKey, core: core)
             selectComposerMode(.auto)
             showToast(OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(.auto)), style: .info)
-            return true
+            return .done
 
         case "accept-edits", "accept_edits", "edits":
             clearSubmittedDraft(draftKey: draftKey, core: core)
             selectComposerMode(.acceptEdits)
             showToast(OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(.acceptEdits)), style: .info)
-            return true
+            return .done
 
         case "bypass", "full", "full-access", "full_access":
             clearSubmittedDraft(draftKey: draftKey, core: core)
             selectComposerMode(.fullAccess)
             showToast(OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(.fullAccess)), style: .info)
-            return true
+            return .done
 
         case "fork":
             guard let scope = target.existingScope.map(resolvedCanonicalScope(for:)) else {
                 showToast(OrbitL10n.tr("Select a conversation to fork"), style: .warning)
-                return true
+                return .done
             }
             clearSubmittedDraft(draftKey: draftKey, core: core)
             let wantsWorktree = arguments.lowercased().contains("worktree")
             forkScopedSession(scope: scope, upToSeq: nil, worktree: wantsWorktree, core: core)
-            return true
+            return .done
 
         case "compact":
-            await executeCompactCommand(target: target, core: core)
-            return true
+            return prepareCompactCommand(target: target, core: core)
 
         case "plan":
             if arguments.isEmpty && richAttachments(forDraftKey: draftKey).isEmpty {
@@ -680,12 +843,12 @@ extension OrbitMacAppStore {
                     composer.text = ""
                     setComposerSlashDirective(.plan)
                 }
-                return true
+                return .done
             }
-            return false
+            return nil
 
         default:
-            return false
+            return nil
         }
     }
 
@@ -729,12 +892,16 @@ extension OrbitMacAppStore {
         }
     }
 
-    private func executeCompactCommand(target: SubmissionTarget, core: OrbitMobileCore) async {
+    private func prepareCompactCommand(target: SubmissionTarget, core: OrbitMobileCore) -> PreparedComposerSubmission {
         guard let scope = target.existingScope.map(resolvedCanonicalScope(for:)) else {
             showToast(OrbitL10n.tr("Select a conversation to compact"), style: .warning)
-            return
+            return .done
         }
         clearSubmittedDraft(draftKey: target.draftKey, core: core)
+        return .compact(scope: scope, core: core)
+    }
+
+    private func runCompactCommand(scope: OrbitSessionScopeKey, core: OrbitMobileCore) async {
         do {
             try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.compactAgentContext(hostId: scope.hostId, agentId: scope.agentId)
@@ -746,19 +913,20 @@ extension OrbitMacAppStore {
         }
     }
 
-    private func handleStartGoalFromComposer(
+    private func prepareStartGoalFromComposer(
         objective: String,
         target: SubmissionTarget,
-        core: OrbitMobileCore
-    ) async {
+        core: OrbitMobileCore,
+        draftAlreadyCleared: Bool = false
+    ) -> PreparedComposerSubmission {
         let trimmed = objective.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             showToast(OrbitL10n.tr("Enter an objective after /goal"), style: .warning)
-            return
+            return .done
         }
         guard let scope = target.existingScope.map(resolvedCanonicalScope(for:)) else {
             showToast(OrbitL10n.tr("Start a conversation before launching an autonomous goal"), style: .warning)
-            return
+            return .done
         }
         if let existingGoal = activeGoalForSession(hostId: scope.hostId, agentId: scope.agentId) {
             composerParity.pendingReplaceGoalRequest = OrbitMacReplaceGoalRequest(
@@ -767,22 +935,16 @@ extension OrbitMacAppStore {
                 currentGoal: existingGoal,
                 newObjective: trimmed
             )
-            return
+            return .done
         }
         composer.recordSubmittedPrompt("/goal \(trimmed)")
-        clearSubmittedDraft(draftKey: target.draftKey, core: core)
-        await startAutonomousGoal(
-            hostId: scope.hostId,
-            agentId: scope.agentId,
-            objective: trimmed,
-            verifyCommand: nil,
-            maxIterations: 25,
-            maxDurationSecs: 3_600,
-            criteria: [],
-            replaceExisting: false
-        )
+        if !draftAlreadyCleared {
+            clearSubmittedDraft(draftKey: target.draftKey, core: core)
+        }
+        return .startGoal(scope: scope, objective: trimmed)
     }
 
+    @discardableResult
     private func submitNewDraftSession(
         core: OrbitMobileCore,
         snapshot: DraftSubmissionSnapshot,
@@ -790,10 +952,10 @@ extension OrbitMacAppStore {
         displayPrompt: String?,
         badges: [FfiPromptBadge],
         effectiveDirective: OrbitSlashDirectiveKind?
-    ) async {
+    ) async -> Bool {
         guard let hostId = snapshot.hostId, !hostId.isEmpty else {
             showToast(OrbitL10n.tr("Connect or pair a host first"), style: .warning)
-            return
+            return false
         }
 
         let baseCwd = snapshot.cwd.isEmpty ? "~" : snapshot.cwd
@@ -851,37 +1013,154 @@ extension OrbitMacAppStore {
             }
             return core.createSession(req: req)
         }
-        guard session != nil else { return }
+        guard session != nil else { return false }
         guard !createdAgentId.isEmpty else {
             showToast(OrbitL10n.tr("Failed to start new session"), style: .error)
-            return
+            return false
         }
 
         let createdScope = OrbitSessionScopeKey(hostId: hostId, agentId: createdAgentId)
         let shouldAutoSelect = composer.activeDraftKey == snapshot.draftKey
-        clearSubmittedDraft(draftKey: snapshot.draftKey, core: core)
         let createdCwd = resolvedConversationCwd(hostId: hostId, agentId: createdAgentId) ?? effectiveCwd
         promoteDraftSidePanelScope(hostId: hostId, toAgentId: createdAgentId, newCwd: createdCwd)
         if shouldAutoSelect {
             selectSession(hostId: hostId, agentId: createdAgentId)
         }
         await fleet.refreshSidebar(core: core)
-        guard session != nil else { return }
+        guard session != nil else { return true }
         let canonicalCreatedScope = resolvedCanonicalScope(for: createdScope)
         if shouldAutoSelect,
            let currentScope = activeScope,
            (currentScope == createdScope || currentScope == canonicalCreatedScope) {
             revealSessionInSidebar(hostId: canonicalCreatedScope.hostId, agentId: canonicalCreatedScope.agentId)
         }
+        return true
+    }
+
+    func captureSubmittedDraftSnapshot(
+        forDraftKey draftKey: String,
+        rawText: String,
+        activeDirective: OrbitSlashDirectiveKind?,
+        inlineMentions: [OrbitComposerInlineMentionRecord],
+        richAttachments: [OrbitMacRichAttachment]
+    ) -> SubmittedComposerDraftSnapshot {
+        let legacy = attachmentsByDraftKey[draftKey] ?? []
+        var failedURLs: [String: URL] = [:]
+        for item in richAttachments {
+            if let url = composerParity.failedUploadSourceURLById[item.id] {
+                failedURLs[item.id] = url
+            }
+        }
+        return SubmittedComposerDraftSnapshot(
+            draftKey: draftKey,
+            text: rawText,
+            slashDirective: activeDirective,
+            inlineMentions: inlineMentions,
+            richAttachments: richAttachments,
+            legacyAttachments: legacy,
+            failedUploadSourceURLs: failedURLs
+        )
+    }
+
+    func restoreSubmittedDraftSnapshot(
+        _ snapshot: SubmittedComposerDraftSnapshot,
+        toDraftKey explicitDraftKey: String? = nil,
+        core: OrbitMobileCore? = nil
+    ) {
+        let key = (explicitDraftKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? explicitDraftKey!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : snapshot.draftKey
+        guard !key.isEmpty else { return }
+
+        let isActive = (composer.activeDraftKey == key)
+        let existingRecord = isActive ? nil : composer.cachedDraftRecord(forKey: key)
+
+        let currentText = isActive ? composer.text : (existingRecord?.text ?? "")
+        let mergedText: String = {
+            if snapshot.text.isEmpty { return currentText }
+            if currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return snapshot.text
+            }
+            return "\(snapshot.text)\n\n\(currentText)"
+        }()
+
+        let currentDirective: OrbitSlashDirectiveKind? = isActive
+            ? activeComposerSlashDirective
+            : OrbitSlashDirectiveKind.parse(existingRecord?.slashDirectiveRaw)
+        let mergedDirective = currentDirective ?? snapshot.slashDirective
+
+        let currentMentions = OrbitComposerInlineMentionRecord.decodeArray(
+            from: isActive ? composer.inlineMentionsJson : existingRecord?.inlineMentionsJson
+        )
+        var seenMentionTokens = Set<String>()
+        var mergedMentions: [OrbitComposerInlineMentionRecord] = []
+        for item in snapshot.inlineMentions + currentMentions {
+            if seenMentionTokens.insert(item.token).inserted {
+                mergedMentions.append(item)
+            }
+        }
+        let mergedMentionsJson = OrbitComposerInlineMentionRecord.encodeArray(mergedMentions)
+
+        let currentRich = richAttachments(forDraftKey: key)
+        var seenRichIds = Set<String>()
+        var mergedRich: [OrbitMacRichAttachment] = []
+        for item in snapshot.richAttachments + currentRich {
+            if seenRichIds.insert(item.id).inserted {
+                mergedRich.append(item)
+            }
+        }
+
+        let currentLegacy = attachmentsByDraftKey[key] ?? []
+        var seenLegacyIds = Set<String>()
+        var mergedLegacy: [OrbitMacComposerAttachment] = []
+        for item in snapshot.legacyAttachments + currentLegacy {
+            if seenLegacyIds.insert(item.id).inserted {
+                mergedLegacy.append(item)
+            }
+        }
+
+        composerParity.draftEpochByKey[key] = (composerParity.draftEpochByKey[key] ?? 0) &+ 1
+        composerParity.dirtyRichAttachmentDraftKeys.remove(key)
+        if mergedRich.isEmpty {
+            composerParity.richAttachmentsByDraftKey.removeValue(forKey: key)
+        } else {
+            composerParity.richAttachmentsByDraftKey[key] = mergedRich
+        }
+        if mergedLegacy.isEmpty {
+            attachmentsByDraftKey.removeValue(forKey: key)
+        } else {
+            attachmentsByDraftKey[key] = mergedLegacy
+        }
+        for (id, url) in snapshot.failedUploadSourceURLs {
+            composerParity.failedUploadSourceURLById[id] = url
+        }
+        if isActive {
+            composerParity.activeSlashDirective = mergedDirective
+        }
+
+        let encodedAttachments = encodedRichAttachmentDraftPayloads(from: mergedRich)
+        let existingSideQuestion = isActive ? composer.sideQuestionDraft : existingRecord?.sideQuestionDraft
+        let restoredRecord = OrbitComposerDraftRecord(
+            text: mergedText,
+            deliveryMode: composer.deliveryMode,
+            slashDirectiveRaw: mergedDirective?.rawValue,
+            inlineMentionsJson: mergedMentionsJson,
+            pastedAttachmentsJson: encodedAttachments.pastesJson,
+            diffQuotesJson: encodedAttachments.quotesJson,
+            attachmentsJson: encodedAttachments.attachmentsJson,
+            sideQuestionDraft: existingSideQuestion
+        )
+        composer.restoreDraft(forKey: key, record: restoredRecord, core: core)
+        publishLiveComposerDraft(forDraftKey: key, text: mergedText, immediate: true)
     }
 
     func clearSubmittedDraft(draftKey: String, core: OrbitMobileCore) {
         if composer.activeDraftKey == draftKey {
             composerParity.activeSlashDirective = nil
         }
+        clearRichAttachmentsInMemory(forDraftKey: draftKey)
+        composerParity.dirtyRichAttachmentDraftKeys.remove(draftKey)
         composer.clearDraft(forKey: draftKey, core: core)
         publishLiveComposerDraft(forDraftKey: draftKey, text: "", immediate: true)
-        clearRichAttachments(forDraftKey: draftKey)
-        composerParity.dirtyRichAttachmentDraftKeys.remove(draftKey)
     }
 }

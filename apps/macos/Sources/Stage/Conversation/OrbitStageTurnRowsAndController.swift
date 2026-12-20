@@ -118,6 +118,9 @@ struct OrbitMacStageForkedFromContainer: View {
 /// Unified turn wrapper embedding `OrbitMacTurnFrameReporter` INSIDE the `.equatable()` boundary
 /// so unchanged historical turns short-circuit the entire row + `GeometryReader` subtree in O(1)!
 struct OrbitMacStageUnifiedTurnRow: View, Equatable {
+    let scopeKey: String
+    let widthBucket: Int
+    let fontBucket: Int
     let turn: FfiStageTurn
     let turnVersion: UInt64
     let topGap: CGFloat
@@ -144,6 +147,9 @@ struct OrbitMacStageUnifiedTurnRow: View, Equatable {
     static func == (lhs: OrbitMacStageUnifiedTurnRow, rhs: OrbitMacStageUnifiedTurnRow) -> Bool {
         guard lhs.router === rhs.router
             && lhs.anchorRegistry === rhs.anchorRegistry
+            && lhs.scopeKey == rhs.scopeKey
+            && lhs.widthBucket == rhs.widthBucket
+            && lhs.fontBucket == rhs.fontBucket
             && lhs.topGap == rhs.topGap
             && lhs.collapsedHeight == rhs.collapsedHeight
             && lhs.isTurnActive == rhs.isTurnActive
@@ -211,7 +217,10 @@ struct OrbitMacStageUnifiedTurnRow: View, Equatable {
         .background(
             OrbitMacTurnFrameReporter(
                 turnKey: turn.key,
-                anchorRegistry: anchorRegistry
+                anchorRegistry: anchorRegistry,
+                heightCacheContext: collapsedHeight == nil
+                    ? (scopeKey: scopeKey, turnVersion: turnVersion, widthBucket: widthBucket, fontBucket: fontBucket)
+                    : nil
             )
         )
         .padding(.top, topGap)

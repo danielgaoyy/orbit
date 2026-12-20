@@ -3,35 +3,65 @@ import OrbitAppleDesign
 import OrbitCoreFFI
 import SwiftUI
 
-// MARK: - Reusable Native macOS Overview Primitives
+// MARK: - Reusable Native macOS Liquid Glass Overview Primitives
 
 struct OrbitOverviewIconButton: View {
     let symbol: String
     let tooltip: String
     var tint: Color? = nil
+    var isCircular: Bool = false
     var isDisabled: Bool = false
     let action: () -> Void
 
-    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered: Bool = false
 
     var body: some View {
+        let size: CGFloat = isCircular ? 24 : 22
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(isHovered ? palette.fgPrimary : (tint ?? palette.fgSecondary))
-                .frame(width: 22, height: 22)
-                .background(
-                    isHovered ? palette.subtleFill : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
+                .foregroundStyle(isHovered ? OrbitMacGlassVibrancy.primaryLabel : (tint ?? OrbitMacGlassVibrancy.secondaryLabel))
+                .frame(width: size, height: size)
+                .background {
+                    if isCircular {
+                        Circle()
+                            .fill(isHovered ? OrbitMacGlassVibrancy.hoverFill : Color.clear)
+                    } else {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(isHovered ? OrbitMacGlassVibrancy.hoverFill : Color.clear)
+                    }
+                }
+                .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor(!isDisabled)
         .disabled(isDisabled)
         .opacity(isDisabled ? 0.45 : 1.0)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
         .help(tooltip)
+    }
+}
+
+/// Floating native Liquid Glass capsule tray for row-level hover actions (Subagent / Goal / Timer).
+struct OrbitOverviewFloatingActionTray<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 1) {
+            content()
+        }
+        .padding(.horizontal, 3)
+        .padding(.vertical, 2)
+        .orbitLiquidGlassCapsule(interactive: false)
     }
 }
 
@@ -42,59 +72,46 @@ struct OrbitOverviewQuickBarRow<Trailing: View>: View {
     let action: () -> Void
     @ViewBuilder let trailing: () -> Trailing
 
-    @Environment(\.orbitPalette) private var palette
-    @State private var isHovered: Bool = false
-
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
+                    .foregroundStyle(
+                        isSelected
+                            ? OrbitMacGlassVibrancy.primaryLabel
+                            : OrbitMacGlassVibrancy.secondaryLabel
+                    )
                     .frame(width: 16, height: 16)
 
                 Text(title)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(palette.fgPrimary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                     .lineLimit(1)
 
                 Spacer(minLength: 6)
 
                 trailing()
             }
-            .padding(.horizontal, 8)
-            .frame(height: 28)
-            .background(rowBackground, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(.horizontal, 9)
+            .frame(height: 29)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-    }
-
-    private var rowBackground: Color {
-        if isSelected {
-            return palette.activeRowFill
-        }
-        if isHovered {
-            return palette.subtleFill
-        }
-        return Color.clear
+        .buttonStyle(OrbitMacGlassRowButtonStyle(isSelected: isSelected, cornerRadius: 10))
     }
 }
 
 struct OrbitOverviewCountBadge: View {
     let count: Int
 
-    @Environment(\.orbitPalette) private var palette
-
     var body: some View {
         Text("\(count)")
             .font(.system(size: 11, weight: .medium, design: .monospaced))
             .monospacedDigit()
-            .foregroundStyle(palette.fgSecondary)
-            .padding(.horizontal, 6)
-            .frame(height: 17)
-            .background(palette.subtleFill, in: Capsule())
+            .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
+            .padding(.horizontal, 6.5)
+            .frame(height: 18)
+            .background(OrbitMacGlassVibrancy.subtlePillFill, in: Capsule())
     }
 }
 
@@ -122,19 +139,38 @@ struct OrbitOverviewDiffStat: View {
 enum OrbitOverviewSectionRunningTone {
     case spinner
     case emerald
+    case info
     case timer
 }
 
-struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
+enum OrbitOverviewSectionTone {
+    case `default`
+    case warning
+}
+
+enum OrbitOverviewHeaderActionVisibility {
+    case hover
+    case always
+}
+
+/// Canonical collapsible section primitive shared by `OrbitMacStageOverviewPanel` and
+/// `OrbitMacPersonalAgentBriefingRail`: aligns 1:1 with Tauri's `StageRailSection`
+/// (`[EYEBROW] [count] ... [hover-action ⇄ trailingMeta + status] [trailing chevron]`)
+/// while rendering with native macOS Liquid Glass vibrancy, tactile motion, and
+/// top-anchored `OrbitMacCollapsibleRegion` disclosure.
+struct OrbitOverviewSection<TrailingMeta: View, HeaderAction: View, Content: View>: View {
     let title: String
-    let count: Int
+    let count: Int?
     let isCollapsed: Bool
+    var tone: OrbitOverviewSectionTone = .default
     var isRunning: Bool = false
     var hasAlert: Bool = false
     var runningTone: OrbitOverviewSectionRunningTone = .spinner
+    var showTopDivider: Bool = false
     let onToggle: () -> Void
-    var headerActionAlwaysVisible: Bool = false
+    var headerActionVisibility: OrbitOverviewHeaderActionVisibility = .hover
     var hasHoverRevealedAction: Bool = false
+    @ViewBuilder var trailingMeta: () -> TrailingMeta
     @ViewBuilder var headerAction: () -> HeaderAction
     @ViewBuilder let content: () -> Content
 
@@ -144,82 +180,192 @@ struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
 
     init(
         title: String,
-        count: Int,
+        count: Int? = nil,
         isCollapsed: Bool,
+        tone: OrbitOverviewSectionTone = .default,
         isRunning: Bool = false,
         hasAlert: Bool = false,
         runningTone: OrbitOverviewSectionRunningTone = .spinner,
+        showTopDivider: Bool = false,
         onToggle: @escaping () -> Void,
-        headerActionAlwaysVisible: Bool = false,
+        headerActionVisibility: OrbitOverviewHeaderActionVisibility = .hover,
         hasHoverRevealedAction: Bool = false,
+        @ViewBuilder trailingMeta: @escaping () -> TrailingMeta = { EmptyView() },
         @ViewBuilder headerAction: @escaping () -> HeaderAction = { EmptyView() },
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.title = title
         self.count = count
         self.isCollapsed = isCollapsed
+        self.tone = tone
         self.isRunning = isRunning
         self.hasAlert = hasAlert
         self.runningTone = runningTone
+        self.showTopDivider = showTopDivider
         self.onToggle = onToggle
-        self.headerActionAlwaysVisible = headerActionAlwaysVisible
+        self.headerActionVisibility = headerActionVisibility
         self.hasHoverRevealedAction = hasHoverRevealedAction
+        self.trailingMeta = trailingMeta
         self.headerAction = headerAction
         self.content = content
     }
 
     var body: some View {
-        let showHoverAction = !headerActionAlwaysVisible && hasHoverRevealedAction && isHeaderHovered
+        let hoverReplacesMeta = headerActionVisibility == .hover && hasHoverRevealedAction
+        let showCollapsedIndicator = isCollapsed && (hasAlert || isRunning)
+
         VStack(alignment: .leading, spacing: 0) {
+            if showTopDivider {
+                OrbitMacGlassSeparator(horizontalInset: 6)
+                    .padding(.vertical, 4)
+            }
+
             HStack(spacing: 4) {
                 Button(action: onToggle) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(palette.fgMuted)
-                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                            .animation(OrbitMotion.resolve(OrbitMacDisclosureMotion.curve, reduceMotion: reduceMotion), value: isCollapsed)
-                            .frame(width: 12, height: 12)
-
-                        Text(title)
+                    HStack(spacing: 6) {
+                        Text(title.uppercased())
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(palette.fgSecondary)
+                            .tracking(0.45)
+                            .foregroundStyle(titleColor)
                             .lineLimit(1)
 
-                        if isCollapsed && (hasAlert || isRunning) {
-                            collapsedStatusIndicator
+                        if let count {
+                            Text("\(count)")
+                                .font(
+                                    .system(
+                                        size: 11,
+                                        weight: tone == .warning ? .semibold : .regular,
+                                        design: .monospaced
+                                    )
+                                )
+                                .monospacedDigit()
+                                .foregroundStyle(countColor)
                         }
 
                         Spacer(minLength: 4)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .orbitPointingHandCursor()
 
-                if headerActionAlwaysVisible || showHoverAction {
-                    headerAction()
-                }
+                HStack(spacing: 4) {
+                    if hoverReplacesMeta {
+                        ZStack(alignment: .trailing) {
+                            Button(action: onToggle) {
+                                HStack(spacing: 5) {
+                                    trailingMeta()
+                                    if showCollapsedIndicator {
+                                        collapsedStatusIndicator
+                                    }
+                                }
+                                .frame(maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .orbitPointingHandCursor()
+                            .opacity(isHeaderHovered ? 0 : 1)
+                            .allowsHitTesting(!isHeaderHovered)
 
-                if !showHoverAction {
-                    Text("\(count)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.trailing, 2)
+                            headerAction()
+                                .opacity(isHeaderHovered ? 1 : 0)
+                                .allowsHitTesting(isHeaderHovered)
+                        }
+                        .animation(
+                            OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion),
+                            value: isHeaderHovered
+                        )
+
+                        chevronToggleButton
+                    } else {
+                        if headerActionVisibility == .always {
+                            headerAction()
+                        }
+
+                        Button(action: onToggle) {
+                            HStack(spacing: 5) {
+                                trailingMeta()
+                                if showCollapsedIndicator {
+                                    collapsedStatusIndicator
+                                }
+                            }
+                            .frame(maxHeight: .infinity)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .orbitPointingHandCursor()
+
+                        chevronToggleButton
+                    }
                 }
             }
-            .padding(.horizontal, 6)
-            .frame(height: 24)
+            .padding(.leading, 9)
+            .padding(.trailing, 3)
+            .frame(height: 28)
             .background(
-                isHeaderHovered ? palette.subtleFill.opacity(0.6) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                isHeaderHovered ? OrbitMacGlassVibrancy.hoverFill.opacity(0.65) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
-            .onHover { isHeaderHovered = $0 }
+            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHeaderHovered)
+            .onHover { hovering in
+                if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                    return
+                }
+                if isHeaderHovered != hovering {
+                    isHeaderHovered = hovering
+                }
+            }
 
             OrbitMacCollapsibleRegion(isExpanded: !isCollapsed) {
                 content()
-                    .padding(.top, 2)
+                    .padding(.top, 3)
             }
+        }
+    }
+
+    private var chevronToggleButton: some View {
+        Button(action: onToggle) {
+            chevronGlyph
+        }
+        .buttonStyle(.plain)
+        .orbitPointingHandCursor()
+        .accessibilityIdentifier("orbit.overview.section.chevron")
+        .accessibilityLabel(OrbitL10n.fmtKey("overview.toggleSection", defaultValue: "Toggle %@", title))
+    }
+
+    private var chevronGlyph: some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(
+                isHeaderHovered
+                    ? OrbitMacGlassVibrancy.primaryLabel
+                    : OrbitMacGlassVibrancy.tertiaryLabel
+            )
+            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+            .animation(
+                OrbitMotion.resolve(OrbitMacDisclosureMotion.curve, reduceMotion: reduceMotion),
+                value: isCollapsed
+            )
+            .frame(width: 20, height: 20)
+            .contentShape(Rectangle())
+    }
+
+    private var titleColor: Color {
+        switch tone {
+        case .warning:
+            return palette.warning
+        case .default:
+            return isHeaderHovered ? OrbitMacGlassVibrancy.primaryLabel : OrbitMacGlassVibrancy.secondaryLabel
+        }
+    }
+
+    private var countColor: Color {
+        switch tone {
+        case .warning:
+            return palette.warning.opacity(0.85)
+        case .default:
+            return OrbitMacGlassVibrancy.tertiaryLabel
         }
     }
 
@@ -235,15 +381,16 @@ struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
                 Circle()
                     .fill(palette.direct)
                     .frame(width: 6, height: 6)
+            case .info:
+                Circle()
+                    .fill(palette.accentSky)
+                    .frame(width: 6, height: 6)
             case .timer:
                 Image(systemName: "alarm")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(palette.fgSecondary)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
             case .spinner:
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.65)
-                    .frame(width: 11, height: 11)
+                OrbitMacSidebarSpinner(size: 11)
             }
         }
     }
@@ -254,31 +401,23 @@ struct OrbitOverviewExpandFooter: View {
     let isExpanded: Bool
     let onToggle: () -> Void
 
-    @Environment(\.orbitPalette) private var palette
-    @State private var isHovered: Bool = false
-
     var body: some View {
         Button(action: onToggle) {
             HStack {
                 Text(
                     isExpanded
                         ? OrbitL10n.tr("Show less")
-                        : OrbitL10n.fmt("Show %d more", hiddenCount)
+                        : OrbitL10n.fmtKey("overview.showMore", defaultValue: "Show %d more", hiddenCount)
                 )
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgSecondary)
+                .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                 Spacer()
             }
             .padding(.horizontal, 8)
-            .frame(height: 24)
-            .background(
-                isHovered ? palette.subtleFill : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
+            .frame(height: 25)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .buttonStyle(OrbitMacGlassRowButtonStyle(cornerRadius: 8))
     }
 }
 
@@ -321,7 +460,7 @@ struct OrbitOverviewSubagentRow: View {
                 HStack(spacing: 0) {
                     Spacer(minLength: CGFloat(indentLevel - 1) * 12 + 5)
                     Rectangle()
-                        .fill(palette.hairline)
+                        .fill(OrbitMacGlassVibrancy.separator)
                         .frame(width: 1)
                         .padding(.vertical, 3)
                     Spacer(minLength: 6)
@@ -343,7 +482,7 @@ struct OrbitOverviewSubagentRow: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title)
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(palette.fgPrimary)
+                            .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                             .lineLimit(1)
 
                         HStack(spacing: 5) {
@@ -363,36 +502,46 @@ struct OrbitOverviewSubagentRow: View {
                                 .lineLimit(1)
                         }
                         .font(.system(size: 11))
-                        .foregroundStyle(palette.fgSecondary)
+                        .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                     }
 
                     Spacer(minLength: 4)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(rowFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(
+                OrbitMacGlassRowButtonStyle(
+                    isSelected: isSelected,
+                    isEnabled: isClickable,
+                    cornerRadius: 9,
+                    externalHovered: isHovered
+                )
+            )
             .disabled(!isClickable)
         }
         .overlay(alignment: .trailing) {
             if isHovered, let onOpenLog {
-                OrbitOverviewIconButton(
-                    symbol: "doc.plaintext",
-                    tooltip: OrbitL10n.tr("Open Log"),
-                    action: onOpenLog
-                )
-                .padding(2)
-                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
+                OrbitOverviewFloatingActionTray {
+                    OrbitOverviewIconButton(
+                        symbol: "doc.plaintext",
+                        tooltip: OrbitL10n.tr("Open Log"),
+                        isCircular: true,
+                        action: onOpenLog
+                    )
+                }
                 .padding(.trailing, 4)
             }
         }
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
         .help(lineageTooltip)
     }
 
@@ -410,14 +559,8 @@ struct OrbitOverviewSubagentRow: View {
         switch item.status {
         case .awaitingPermission: return palette.warning
         case .failed, .denied: return palette.danger
-        default: return palette.fgSecondary
+        default: return OrbitMacGlassVibrancy.secondaryLabel
         }
-    }
-
-    private var rowFill: Color {
-        if isSelected { return palette.activeRowFill }
-        if isHovered && isClickable { return palette.subtleFill }
-        return Color.clear
     }
 }
 
@@ -447,7 +590,7 @@ struct OrbitOverviewGoalRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(goal.objective)
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(palette.fgPrimary)
+                        .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                         .lineLimit(2)
 
                     HStack(spacing: 5) {
@@ -495,7 +638,7 @@ struct OrbitOverviewGoalRow: View {
                         }
                     }
                     .font(.system(size: 11))
-                    .foregroundStyle(palette.fgSecondary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                 }
 
                 Spacer(minLength: 4)
@@ -509,67 +652,69 @@ struct OrbitOverviewGoalRow: View {
                         .padding(.top, 1.5)
                     Text(pauseReason)
                         .font(.system(size: 11))
-                        .foregroundStyle(palette.fgPrimary.opacity(0.88))
+                        .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel.opacity(0.9))
                         .fixedSize(horizontal: false, vertical: true)
                         .lineLimit(3)
                 }
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.warning.opacity(0.11), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(palette.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(palette.warning.opacity(0.32), lineWidth: 0.5)
                 )
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(
-            isHovered ? palette.subtleFill : Color.clear,
-            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-        )
+        .orbitGlassRowSurface(isSelected: false, isHovered: isHovered, cornerRadius: 9)
         .overlay(alignment: .topTrailing) {
             if isHovered {
-                HStack(spacing: 2) {
+                OrbitOverviewFloatingActionTray {
                     OrbitOverviewIconButton(
                         symbol: "pencil",
                         tooltip: OrbitL10n.tr("Edit Goal"),
+                        isCircular: true,
                         action: onEdit
                     )
                     if let verifyCmd = goal.verifyCommand, !verifyCmd.isEmpty {
                         OrbitOverviewIconButton(
                             symbol: "checkmark.circle",
-                            tooltip: "\(OrbitL10n.tr("Verify")): \(verifyCmd)"
+                            tooltip: "\(OrbitL10n.tr("Verify")): \(verifyCmd)",
+                            isCircular: true
                         ) {
                             onControl(.verifyNow)
                         }
                     }
                     OrbitOverviewIconButton(
                         symbol: isPaused ? "play.fill" : "pause.fill",
-                        tooltip: isPaused ? OrbitL10n.tr("Resume") : OrbitL10n.tr("Pause")
+                        tooltip: isPaused ? OrbitL10n.tr("Resume") : OrbitL10n.tr("Pause"),
+                        isCircular: true
                     ) {
                         onControl(isPaused ? .resume : .pause)
                     }
                     OrbitOverviewIconButton(
                         symbol: "stop.fill",
                         tooltip: OrbitL10n.tr("Stop"),
-                        tint: palette.danger
+                        tint: palette.danger,
+                        isCircular: true
                     ) {
                         onControl(.cancel)
                     }
                 }
-                .padding(3)
-                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
                 .padding(.top, 3)
                 .padding(.trailing, 4)
             }
         }
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
     }
 }
 
@@ -585,7 +730,7 @@ struct OrbitOverviewTimerRow: View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "alarm")
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(palette.fgSecondary)
+                .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                 .frame(width: 14, height: 18)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -597,7 +742,7 @@ struct OrbitOverviewTimerRow: View {
                             Text(countdown)
                                 .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundStyle(palette.fgPrimary)
+                                .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                         }
                     } else {
                         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
@@ -605,12 +750,12 @@ struct OrbitOverviewTimerRow: View {
                         Text(countdown)
                             .font(.system(size: 13, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundStyle(palette.fgPrimary)
+                            .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                     }
                     if !timer.conditionLabel.isEmpty {
                         Text(timer.conditionLabel)
                             .font(.system(size: 11))
-                            .foregroundStyle(palette.fgSecondary)
+                            .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                             .lineLimit(1)
                     }
                 }
@@ -618,7 +763,7 @@ struct OrbitOverviewTimerRow: View {
                 if !timer.prompt.isEmpty {
                     Text(timer.prompt)
                         .font(.system(size: 11))
-                        .foregroundStyle(palette.fgMuted)
+                        .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                         .lineLimit(1)
                 }
             }
@@ -627,35 +772,35 @@ struct OrbitOverviewTimerRow: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(
-            isHovered ? palette.subtleFill : Color.clear,
-            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-        )
+        .orbitGlassRowSurface(isSelected: false, isHovered: isHovered, cornerRadius: 9)
         .overlay(alignment: .trailing) {
             if isHovered {
-                HStack(spacing: 2) {
+                OrbitOverviewFloatingActionTray {
                     OrbitOverviewIconButton(
                         symbol: "play.fill",
-                        tooltip: OrbitL10n.tr("Fire Now"),
+                        tooltip: OrbitL10n.tr("overview.runTimerNow", defaultValue: "Run now"),
+                        isCircular: true,
                         action: onFireNow
                     )
                     OrbitOverviewIconButton(
                         symbol: "xmark",
                         tooltip: OrbitL10n.tr("Cancel Timer"),
                         tint: palette.danger,
+                        isCircular: true,
                         action: onCancel
                     )
                 }
-                .padding(3)
-                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
                 .padding(.trailing, 4)
             }
         }
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
     }
 }
 
@@ -666,6 +811,7 @@ struct OrbitOverviewBackgroundTaskRow: View {
     let onToggleExpand: () -> Void
     let onOpenLog: (String) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered: Bool = false
 
     var body: some View {
@@ -674,48 +820,50 @@ struct OrbitOverviewBackgroundTaskRow: View {
         let cleanedPreview = OrbitMacStageOverviewLogic.cleanBackgroundOutputPreview(task.outputPreview)
         let logPath = task.logPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasLogPath = logPath.map { !$0.isEmpty } ?? false
-        let hasDetails = (task.command?.isEmpty == false) || cleanedPreview != nil || hasLogPath
+        let timerSubtitle: String? = {
+            guard isTimerTask,
+                  !task.subtitle.isEmpty,
+                  task.subtitle != "Timer",
+                  task.subtitle != "Background task",
+                  task.subtitle != task.title else {
+                return nil
+            }
+            return task.subtitle
+        }()
+        let hasDetails = (task.command?.isEmpty == false) || cleanedPreview != nil || hasLogPath || timerSubtitle != nil
+        let showLogOverlay = hasLogPath && (isHovered || isExpanded)
 
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                Button {
-                    if hasDetails { onToggleExpand() }
-                } label: {
-                    HStack(spacing: 7) {
-                        if isTimerTask {
-                            Image(systemName: "timer")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(isRunning ? palette.accentSky : palette.fgSecondary)
-                                .frame(width: 14, height: 14)
-                        } else if isRunning {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.7)
-                                .frame(width: 14, height: 14)
-                        } else {
-                            Image(systemName: "terminal")
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.fgSecondary)
-                                .frame(width: 14, height: 14)
-                        }
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if hasDetails { onToggleExpand() }
+            } label: {
+                HStack(spacing: 7) {
+                    if isTimerTask {
+                        Image(systemName: "timer")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(isRunning ? palette.accentSky : OrbitMacGlassVibrancy.secondaryLabel)
+                            .frame(width: 14, height: 14)
+                    } else if isRunning {
+                        Circle()
+                            .fill(palette.direct)
+                            .frame(width: 6, height: 6)
+                            .frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: "clock")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
+                            .frame(width: 14, height: 14)
+                    }
 
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(task.title.isEmpty ? task.subtitle : task.title)
-                                .font(.system(size: 13, weight: .regular))
-                                .foregroundStyle(palette.fgPrimary)
-                                .lineLimit(1)
+                    Text(task.title.isEmpty ? task.subtitle : task.title)
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
+                        .lineLimit(1)
 
-                            if isTimerTask && !task.subtitle.isEmpty && task.subtitle != task.title {
-                                Text(task.subtitle)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .lineLimit(1)
-                            }
-                        }
+                    Spacer(minLength: 4)
 
-                        Spacer(minLength: 4)
-
-                        if isRunning, let startedAtMs = task.startedAtMs {
+                    if isRunning, let startedAtMs = task.startedAtMs {
+                        Group {
                             if OrbitMacAppVisibilityState.shared.isVisible {
                                 TimelineView(.periodic(from: .now, by: 1.0)) { context in
                                     let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
@@ -724,7 +872,7 @@ struct OrbitOverviewBackgroundTaskRow: View {
                                         Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))
                                             .font(.system(size: 11, design: .monospaced))
                                             .monospacedDigit()
-                                            .foregroundStyle(palette.fgSecondary)
+                                            .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                                     }
                                 }
                             } else {
@@ -734,77 +882,90 @@ struct OrbitOverviewBackgroundTaskRow: View {
                                     Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))
                                         .font(.system(size: 11, design: .monospaced))
                                         .monospacedDigit()
-                                        .foregroundStyle(palette.fgSecondary)
+                                        .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                                 }
                             }
                         }
+                        .opacity(showLogOverlay ? 0 : 1)
+                        .animation(
+                            OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion),
+                            value: showLogOverlay
+                        )
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, isTimerTask && !task.subtitle.isEmpty && task.subtitle != task.title ? 4 : 0)
-                    .frame(minHeight: 27)
-                    .background(
-                        isHovered && hasDetails ? palette.subtleFill : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    )
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-
-                if let logPath, !logPath.isEmpty, isHovered || isExpanded {
-                    OrbitOverviewIconButton(
-                        symbol: "doc.plaintext",
-                        tooltip: OrbitL10n.tr("Open Log")
-                    ) {
-                        onOpenLog(logPath)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 29)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .orbitPointingHandCursor(hasDetails)
+            .overlay(alignment: .trailing) {
+                if let logPath, !logPath.isEmpty, showLogOverlay {
+                    OrbitOverviewFloatingActionTray {
+                        OrbitOverviewIconButton(
+                            symbol: "arrow.up.right",
+                            tooltip: OrbitL10n.tr("Open Log"),
+                            isCircular: true
+                        ) {
+                            onOpenLog(logPath)
+                        }
                     }
+                    .padding(.trailing, 4)
                 }
             }
-            .onHover { isHovered = $0 }
 
-            if isExpanded && hasDetails {
+            OrbitMacCollapsibleRegion(isExpanded: isExpanded && hasDetails) {
                 VStack(alignment: .leading, spacing: 5) {
+                    if let timerSubtitle {
+                        Text(timerSubtitle)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
+                            .lineLimit(2)
+                    }
                     if let command = task.command, !command.isEmpty {
-                        Text(command)
-                            .font(
-                                isTimerTask
-                                    ? .system(size: 11)
-                                    : .system(size: 11, design: .monospaced)
-                            )
-                            .foregroundStyle(palette.fgSecondary)
+                        Text("$ \(command)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                             .lineLimit(3)
                     }
                     if let preview = cleanedPreview {
                         Text(preview)
                             .font(
                                 isTimerTask
-                                    ? .system(size: 11)
+                                    ? .system(size: 12)
                                     : .system(size: 11, design: .monospaced)
                             )
-                            .foregroundStyle(palette.fgMuted)
+                            .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                             .lineLimit(6)
                     }
-                    if let logPath, !logPath.isEmpty {
-                        HStack {
-                            Spacer()
-                            Button {
-                                onOpenLog(logPath)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "doc.plaintext")
-                                        .font(.system(size: 10))
-                                    Text(OrbitL10n.tr("Open Log"))
-                                        .font(.system(size: 11, weight: .medium))
-                                }
-                            }
-                            .buttonStyle(.link)
-                        }
-                    }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+                .padding(.top, 2)
+                .padding(.bottom, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.subtleFill.opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .padding(.horizontal, 6)
+            }
+        }
+        .background(
+            isExpanded
+                ? OrbitMacGlassVibrancy.subtlePillFill
+                : (isHovered && hasDetails ? OrbitMacGlassVibrancy.hoverFill : Color.clear),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    isExpanded ? OrbitMacGlassVibrancy.subtleBorder : Color.clear,
+                    lineWidth: 0.5
+                )
+        )
+        .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
+        .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isExpanded)
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
             }
         }
     }

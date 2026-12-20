@@ -638,7 +638,7 @@ extension OrbitMacArtifactsWorkbenchView {
             guard response == .OK, let targetUrl = panel.url else { return }
             do {
                 try Data(detail.content.utf8).write(to: targetUrl, options: .atomic)
-                store.showToast(OrbitL10n.fmt("Saved %@", targetUrl.lastPathComponent), style: .success)
+                store.showToast(OrbitL10n.fmtKey("media.savedTo", defaultValue: "Saved %@", targetUrl.lastPathComponent), style: .success)
             } catch {
                 store.showToast(error.localizedDescription, style: .error)
             }

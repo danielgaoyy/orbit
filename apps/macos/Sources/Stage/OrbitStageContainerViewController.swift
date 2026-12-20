@@ -23,11 +23,12 @@ final class OrbitStageContainerViewController: NSViewController {
     private var emptyStateHostingView: NSHostingView<OrbitStageEmptyStateView>?
     private(set) var outlineRailHostingView: OrbitOutlineRailHostingView?
     private var bottomDockHostingView: NSHostingView<OrbitStageBottomDockView>?
-    private var overviewPanelHostingView: NSHostingView<OrbitMacStageOverviewPanel>?
+    private var overviewPanelHostingView: OrbitOverviewPanelHostingView?
     private weak var cachedConversationScrollView: NSScrollView?
     private var emptyStateCenterXConstraint: NSLayoutConstraint?
     private var lastOverviewCanDock: Bool = true
-    private var currentOverviewReserveWidth: CGFloat = 0
+    private(set) var currentOverviewReserveWidth: CGFloat = 0
+    var onOverviewReserveWidthChanged: ((CGFloat) -> Void)?
     private var lastAppliedOverviewLayout: OrbitOverviewDockLayout? = nil
     private var lastLayoutStageSize: CGSize = .zero
     private var lastLayoutTopInset: CGFloat = -1
@@ -153,8 +154,9 @@ final class OrbitStageContainerViewController: NSViewController {
         ])
         bottomDockHostingView = bottomHost
 
-        // 3a. Native macOS Right-Side Stage Overview Panel (unsubscribes when hidden via `overviewHostState`)
-        let overviewHost = NSHostingView(
+        // 3a. Native macOS Right-Side Stage Overview Panel (unsubscribes when hidden via `overviewHostState`,
+        //     with unclipped shadow-bleed margins and click/scroll pass-through outside the visible 304pt glass card).
+        let overviewHost = OrbitOverviewPanelHostingView(
             rootView: OrbitMacStageOverviewPanel(
                 store: store,
                 preferences: preferences,
@@ -166,17 +168,21 @@ final class OrbitStageContainerViewController: NSViewController {
             )
         )
         overviewHost.sizingOptions = []
+        overviewHost.clipsToBounds = false
         overviewHost.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         overviewHost.translatesAutoresizingMaskIntoConstraints = false
         overviewHost.isHidden = true
         root.addSubview(overviewHost)
         NSLayoutConstraint.activate([
-            overviewHost.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 12),
+            overviewHost.topAnchor.constraint(
+                equalTo: root.safeAreaLayoutGuide.topAnchor,
+                constant: OrbitOverviewHostBleedLayout.hostTopConstant
+            ),
             overviewHost.trailingAnchor.constraint(
                 equalTo: root.trailingAnchor,
-                constant: -OrbitMacStageOverviewLogic.rightInset
+                constant: OrbitOverviewHostBleedLayout.hostTrailingConstant
             ),
-            overviewHost.widthAnchor.constraint(equalToConstant: OrbitMacStageOverviewLogic.panelWidth),
+            overviewHost.widthAnchor.constraint(equalToConstant: OrbitOverviewHostBleedLayout.hostWidth),
         ])
         overviewPanelHostingView = overviewHost
 
@@ -365,6 +371,7 @@ final class OrbitStageContainerViewController: NSViewController {
             if abs(bottomDockHostState.overviewReserveWidth - layout.reserveWidth) > 0.5 {
                 bottomDockHostState.overviewReserveWidth = layout.reserveWidth
             }
+            onOverviewReserveWidthChanged?(layout.reserveWidth)
         }
         return reserveChanged
     }
@@ -540,8 +547,7 @@ final class OrbitStageContainerViewController: NSViewController {
 
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             if let overviewHost = overviewPanelHostingView, !overviewHost.isHidden {
-                let ptInOverview = overviewHost.convert(event.locationInWindow, from: nil)
-                if overviewHost.bounds.contains(ptInOverview) {
+                if overviewHost.containsCardPoint(fromWindowLocation: event.locationInWindow) {
                     return event
                 }
             }
@@ -587,6 +593,28 @@ final class OrbitStageContainerViewController: NSViewController {
 }
 
 // MARK: - Persistent Host State Boxes & Decoupled Stage Subviews
+
+/// Unclipped Liquid Glass hosting view for the right-side Overview / Briefing card:
+/// reserves transparent shadow-bleed margins around the `304pt` glass surface while passing
+/// pointer hits and scroll-wheel events outside the visible card frame straight through to Stage.
+@MainActor
+final class OrbitOverviewPanelHostingView: NSHostingView<OrbitMacStageOverviewPanel> {
+    var visibleCardBounds: CGRect {
+        OrbitOverviewHostBleedLayout.visibleCardRect(inBounds: bounds, isFlipped: isFlipped)
+    }
+
+    func containsCardPoint(fromWindowLocation windowLocation: NSPoint) -> Bool {
+        let local = convert(windowLocation, from: nil)
+        return visibleCardBounds.contains(local)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 else { return nil }
+        let local = convert(point, from: superview)
+        guard visibleCardBounds.contains(local) else { return nil }
+        return super.hitTest(point)
+    }
+}
 
 private final class OrbitOverviewPopoverDismissMonitorBox: Sendable {
     private struct TokenBox: @unchecked Sendable {
@@ -653,12 +681,21 @@ private struct OrbitStageEmptyStateView: View {
     @Bindable var preferences: OrbitMacWindowPreferences
     @Bindable var hostState: OrbitStageEmptyStateHostState
     @Environment(\.colorScheme) private var colorScheme
+    @State private var showDelayedHydrationSpinner: Bool = false
 
     var body: some View {
         if !hostState.isVisible {
             EmptyView()
         } else {
             let palette = preferences.resolvedPalette(for: colorScheme)
+            let scopeKey = store.activeScope?.storageKey ?? "__none__"
+            let stageStore = store.activeStageStore
+            let isHydratingConversation = store.bootState == .ready
+                && !store.isDraftNewSession
+                && store.activeScope != nil
+                && (stageStore?.isHydrating == true
+                    || ((store.activeAgent?.latestSeq ?? 0) > 0 && stageStore?.hasTurns != true))
+
             VStack(spacing: 12) {
                 switch store.bootState {
                 case .idle, .booting:
@@ -685,17 +722,18 @@ private struct OrbitStageEmptyStateView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.regular)
                 case .ready:
-                    let stageStore = store.activeStageStore
-                    let isHydratingConversation = !store.isDraftNewSession
-                        && store.activeScope != nil
-                        && (stageStore?.isHydrating == true
-                            || ((store.activeAgent?.latestSeq ?? 0) > 0 && stageStore?.hasTurns != true))
                     if isHydratingConversation {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text(OrbitL10n.tr("Loading conversation…"))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
+                        if showDelayedHydrationSpinner {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(OrbitL10n.tr("Loading conversation…"))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
+                        } else {
+                            // Calm 90ms grace period avoids flashing a spinner during fast local SQLite loads.
+                            Color.clear
+                                .frame(width: 1, height: 1)
+                        }
                     } else {
                         Image(systemName: "sparkles")
                             .font(.system(size: 20, weight: .light))
@@ -756,6 +794,17 @@ private struct OrbitStageEmptyStateView: View {
             }
             .padding(24)
             .environment(\.orbitPalette, palette)
+            .task(id: "\(scopeKey)::\(isHydratingConversation)") {
+                showDelayedHydrationSpinner = false
+                guard isHydratingConversation else { return }
+                do {
+                    try await Task.sleep(nanoseconds: 90_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                showDelayedHydrationSpinner = true
+            }
         }
     }
 }

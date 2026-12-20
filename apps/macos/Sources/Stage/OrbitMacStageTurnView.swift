@@ -171,6 +171,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let rawSegments = OrbitMacStageLogic.resolvedSegments(for: turn)
         let segments = OrbitSubagentTreeLogic.filterPlanNoticeSegments(
             rawSegments,
@@ -473,8 +474,8 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                 .scaleEffect(0.78)
                 .frame(width: 12, height: 12)
             Text(label)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.fgSecondary)
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(palette.fgMuted)
             if let startedAtMs {
                 OrbitMacLiveElapsedLabel(startedAtMs: startedAtMs)
             }

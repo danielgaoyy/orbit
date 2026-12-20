@@ -597,6 +597,12 @@ extension OrbitMacAppStore {
 
     public func clearRichAttachments(forDraftKey draftKey: String) {
         guard !draftKey.isEmpty else { return }
+        clearRichAttachmentsInMemory(forDraftKey: draftKey)
+        syncRichAttachmentsToDraftStore(forDraftKey: draftKey)
+    }
+
+    func clearRichAttachmentsInMemory(forDraftKey draftKey: String) {
+        guard !draftKey.isEmpty else { return }
         composerParity.draftEpochByKey[draftKey] = (composerParity.draftEpochByKey[draftKey] ?? 0) &+ 1
         if let existing = composerParity.richAttachmentsByDraftKey.removeValue(forKey: draftKey) {
             for item in existing {
@@ -604,7 +610,6 @@ extension OrbitMacAppStore {
             }
         }
         attachmentsByDraftKey.removeValue(forKey: draftKey)
-        syncRichAttachmentsToDraftStore(forDraftKey: draftKey)
     }
 
     private func appendRichAttachment(_ item: OrbitMacRichAttachment, forDraftKey key: String) {
@@ -663,12 +668,9 @@ extension OrbitMacAppStore {
         }
     }
 
-    func syncRichAttachmentsToDraftStore(forDraftKey key: String) {
-        guard !key.isEmpty else { return }
-        let items = Self.mergeRichAttachments(
-            composerParity.richAttachmentsByDraftKey[key] ?? [],
-            withLegacy: attachmentsByDraftKey[key] ?? []
-        )
+    func encodedRichAttachmentDraftPayloads(
+        from items: [OrbitMacRichAttachment]
+    ) -> (pastesJson: String?, quotesJson: String?, attachmentsJson: String?) {
         let pastes: [PersistedLargePasteEnvelope] = items.compactMap { item in
             guard case let .largePaste(content, lineCount, charCount) = item.kind else { return nil }
             return PersistedLargePasteEnvelope(
@@ -691,9 +693,23 @@ extension OrbitMacAppStore {
         let persistedAttachments: [PersistedRichAttachmentEnvelope] = items.compactMap {
             PersistedRichAttachmentEnvelope(from: $0)
         }
-        let pastesJson = pastes.isEmpty ? nil : Self.encodeCompactJson(pastes)
-        let quotesJson = quotes.isEmpty ? nil : Self.encodeCompactJson(quotes)
-        let attachmentsJson = persistedAttachments.isEmpty ? nil : Self.encodeCompactJson(persistedAttachments)
+        return (
+            pastesJson: pastes.isEmpty ? nil : Self.encodeCompactJson(pastes),
+            quotesJson: quotes.isEmpty ? nil : Self.encodeCompactJson(quotes),
+            attachmentsJson: persistedAttachments.isEmpty ? nil : Self.encodeCompactJson(persistedAttachments)
+        )
+    }
+
+    func syncRichAttachmentsToDraftStore(forDraftKey key: String) {
+        guard !key.isEmpty else { return }
+        let items = Self.mergeRichAttachments(
+            composerParity.richAttachmentsByDraftKey[key] ?? [],
+            withLegacy: attachmentsByDraftKey[key] ?? []
+        )
+        let encoded = encodedRichAttachmentDraftPayloads(from: items)
+        let pastesJson = encoded.pastesJson
+        let quotesJson = encoded.quotesJson
+        let attachmentsJson = encoded.attachmentsJson
 
         if composer.activeDraftKey == key {
             composerParity.dirtyRichAttachmentDraftKeys.remove(key)

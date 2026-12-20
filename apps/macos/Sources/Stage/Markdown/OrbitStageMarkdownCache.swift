@@ -200,6 +200,36 @@ enum OrbitStageMarkdownCache {
         }
     }
 
+    private final class ProseRunCacheEntry: NSObject {
+        let blocks: [FfiRichBlock]
+        let attributed: NSAttributedString
+        init(blocks: [FfiRichBlock], attributed: NSAttributedString) {
+            self.blocks = blocks
+            self.attributed = attributed
+        }
+    }
+
+    private final class CodeNSAttributedCacheEntry: NSObject {
+        let rawCode: String?
+        let rawCodeLength: Int
+        let lineCount: Int
+        let lines: [FfiHighlightedLine]?
+        let attributed: NSAttributedString
+        init(
+            rawCode: String?,
+            rawCodeLength: Int,
+            lineCount: Int,
+            lines: [FfiHighlightedLine]?,
+            attributed: NSAttributedString
+        ) {
+            self.rawCode = rawCode
+            self.rawCodeLength = rawCodeLength
+            self.lineCount = lineCount
+            self.lines = lines
+            self.attributed = attributed
+        }
+    }
+
     private static let purgeHookRegistration: Void = {
         OrbitDesignCacheManager.registerPurgeHook("OrbitStageMarkdownCache") {
             Task { @MainActor in
@@ -226,6 +256,13 @@ enum OrbitStageMarkdownCache {
         return c
     }()
 
+    private static let proseRunCache: NSCache<NSString, ProseRunCacheEntry> = {
+        let c = NSCache<NSString, ProseRunCacheEntry>()
+        c.countLimit = 800
+        c.totalCostLimit = 12 * 1024 * 1024
+        return c
+    }()
+
     private static let plainCache: NSCache<NSString, PlainCacheEntry> = {
         let c = NSCache<NSString, PlainCacheEntry>()
         c.countLimit = 512
@@ -235,6 +272,13 @@ enum OrbitStageMarkdownCache {
 
     private static let codeCache: NSCache<NSString, CodeCacheEntry> = {
         let c = NSCache<NSString, CodeCacheEntry>()
+        c.countLimit = 384
+        c.totalCostLimit = 16 * 1024 * 1024
+        return c
+    }()
+
+    private static let codeNSAttributedCache: NSCache<NSString, CodeNSAttributedCacheEntry> = {
+        let c = NSCache<NSString, CodeNSAttributedCacheEntry>()
         c.countLimit = 384
         c.totalCostLimit = 16 * 1024 * 1024
         return c
@@ -263,6 +307,8 @@ enum OrbitStageMarkdownCache {
     // never evict settled historical markdown / code entries from the bounded NSCaches above.
     private static var tailSpansSlot: (key: String, entry: SpansCacheEntry)?
     private static var tailInteractiveSpansSlot: (key: String, entry: InteractiveSpansCacheEntry)?
+    private static var tailProseRunSlot: (key: String, entry: ProseRunCacheEntry)?
+    private static var tailCodeNSAttributedSlot: (key: String, entry: CodeNSAttributedCacheEntry)?
     private static var tailPlainSlot: (key: String, entry: PlainCacheEntry)?
     private static var tailCodeSlot: (key: String, entry: CodeCacheEntry)?
     private static var tailWrappedCodeSlot: (key: String, entry: WrappedCodeCacheEntry)?
@@ -340,14 +386,18 @@ enum OrbitStageMarkdownCache {
     private static func purgeMemoryPressure() {
         spansCache.removeAllObjects()
         interactiveSpansCache.removeAllObjects()
+        proseRunCache.removeAllObjects()
         plainCache.removeAllObjects()
         codeCache.removeAllObjects()
+        codeNSAttributedCache.removeAllObjects()
         wrappedCodeCache.removeAllObjects()
         gutterCache.removeAllObjects()
         tailSpansSlot = nil
         tailInteractiveSpansSlot = nil
+        tailProseRunSlot = nil
         tailPlainSlot = nil
         tailCodeSlot = nil
+        tailCodeNSAttributedSlot = nil
         tailWrappedCodeSlot = nil
         streamingCodePrefixRing.removeAll()
         streamingWrappedCodePrefixRing.removeAll()
@@ -361,6 +411,8 @@ enum OrbitStageMarkdownCache {
         OrbitMathLatexRenderer.shared.clearCache()
         OrbitStageCodeBlockExpansionStore.shared.clear()
         OrbitStageImageCache.shared.clear()
+        OrbitStageTurnHeightCache.shared.clear()
+        OrbitInlineLinkTextView.clearSharedMeasuredSizeCache()
         OrbitOffscreenWebKitSnapshotter.shared.reclaimResources()
     }
 
@@ -393,6 +445,179 @@ enum OrbitStageMarkdownCache {
         }
         monoFontsCache.setObject(font, forKey: key)
         return font
+    }
+
+    static func monospacedDigitSystemFont(size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+    }
+
+    static func cachedProseRun(
+        blocks: [FfiRichBlock],
+        baseSize: CGFloat,
+        codeSize: CGFloat,
+        bodyLineSpacing: CGFloat,
+        listLineSpacing: CGFloat,
+        inkTag: Int,
+        isDark: Bool,
+        highlightQuery: String,
+        subagentKeyTag: Int,
+        skipCacheWrite: Bool = false,
+        builder: () -> NSAttributedString
+    ) -> NSAttributedString {
+        ensurePurgeHookRegistered()
+        var hasher = Hasher()
+        hasher.combine(blocks)
+        let h = hasher.finalize()
+        let keyStr = "prose|\(h)|\(blocks.count)|\(Int((baseSize * 10).rounded()))|\(Int((codeSize * 10).rounded()))|\(Int((bodyLineSpacing * 10).rounded()))|\(Int((listLineSpacing * 10).rounded()))|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
+        if skipCacheWrite,
+           let slot = tailProseRunSlot,
+           slot.key == keyStr,
+           slot.entry.blocks == blocks {
+            return slot.entry.attributed
+        }
+        let key = keyStr as NSString
+        if let hit = proseRunCache.object(forKey: key), hit.blocks == blocks {
+            return hit.attributed
+        }
+        let built = builder()
+        let entry = ProseRunCacheEntry(blocks: blocks, attributed: built)
+        if skipCacheWrite {
+            tailProseRunSlot = (keyStr, entry)
+        } else {
+            proseRunCache.setObject(entry, forKey: key, cost: max(256, built.length * 4))
+        }
+        return built
+    }
+
+    static func cachedCodeNSAttributedString(
+        contentHash: String,
+        rawCode: String,
+        lines: [FfiHighlightedLine] = [],
+        lineCount: Int,
+        codeFontSize: CGFloat,
+        lineSpacing: CGFloat,
+        isDark: Bool,
+        highlightQuery: String,
+        skipCacheWrite: Bool = false,
+        build: () -> NSAttributedString
+    ) -> NSAttributedString {
+        ensurePurgeHookRegistered()
+        let hasHash = !contentHash.isEmpty
+        let rawLen = rawCode.utf8.count
+        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue):\(lines.hashValue)"
+        let keyStr = "ns:\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 10).rounded())):\(Int((lineSpacing * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
+        if skipCacheWrite,
+           let slot = tailCodeNSAttributedSlot,
+           slot.key == keyStr,
+           slot.entry.rawCodeLength == rawLen,
+           slot.entry.lineCount == lineCount,
+           (hasHash || (slot.entry.rawCode == rawCode && slot.entry.lines == lines)) {
+            return slot.entry.attributed
+        }
+        let key = keyStr as NSString
+        if let hit = codeNSAttributedCache.object(forKey: key),
+           hit.rawCodeLength == rawLen,
+           hit.lineCount == lineCount,
+           (hasHash || (hit.rawCode == rawCode && hit.lines == lines)) {
+            return hit.attributed
+        }
+        let built = build()
+        let entry = CodeNSAttributedCacheEntry(
+            rawCode: hasHash ? nil : rawCode,
+            rawCodeLength: rawLen,
+            lineCount: lineCount,
+            lines: hasHash ? nil : lines,
+            attributed: built
+        )
+        if skipCacheWrite {
+            tailCodeNSAttributedSlot = (keyStr, entry)
+        } else {
+            codeNSAttributedCache.setObject(entry, forKey: key, cost: max(128, rawLen * 4))
+        }
+        return built
+    }
+
+    static func buildHighlightedCodeNSAttributedString(
+        lines: [FfiHighlightedLine],
+        rawFallback: String,
+        codeFontSize: CGFloat,
+        lineSpacing: CGFloat,
+        defaultInkColor: NSColor,
+        isDark: Bool,
+        highlightQuery: String
+    ) -> NSAttributedString {
+        let baseFont = monospacedFont(size: codeFontSize, bold: false, italic: false)
+        let metrics = OrbitTextLineMetrics.resolve(for: baseFont, desiredLineSpacing: lineSpacing)
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 0
+        para.minimumLineHeight = metrics.minimumLineHeight
+        para.lineBreakMode = .byWordWrapping
+
+        var newlineAttrs: [NSAttributedString.Key: Any] = [
+            .font: baseFont,
+            .paragraphStyle: para,
+        ]
+        if metrics.baselineOffset > 0.01 {
+            newlineAttrs[.baselineOffset] = metrics.baselineOffset
+        }
+
+        let mutable = NSMutableAttributedString()
+        mutable.beginEditing()
+        if lines.isEmpty {
+            var fallbackAttrs = newlineAttrs
+            fallbackAttrs[.foregroundColor] = defaultInkColor
+            mutable.append(NSAttributedString(string: rawFallback, attributes: fallbackAttrs))
+        } else {
+            let newlineAttr = NSAttributedString(string: "\n", attributes: newlineAttrs)
+            for (idx, line) in lines.enumerated() {
+                if idx > 0 {
+                    mutable.append(newlineAttr)
+                }
+                if line.tokens.isEmpty {
+                    continue
+                }
+                for token in line.tokens {
+                    let font = (token.bold || token.italic)
+                        ? monospacedFont(size: codeFontSize, bold: token.bold, italic: token.italic)
+                        : baseFont
+                    let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
+                    var tokenAttrs: [NSAttributedString.Key: Any] = [
+                        .font: font,
+                        .foregroundColor: NSColor.orbitHex(hex),
+                        .paragraphStyle: para,
+                    ]
+                    if metrics.baselineOffset > 0.01 {
+                        tokenAttrs[.baselineOffset] = metrics.baselineOffset
+                    }
+                    mutable.append(NSAttributedString(string: token.text, attributes: tokenAttrs))
+                }
+            }
+        }
+
+        let needle = highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !needle.isEmpty, mutable.length > 0 {
+            let fullStr = mutable.string as NSString
+            var searchRange = NSRange(location: 0, length: fullStr.length)
+            while searchRange.length > 0 {
+                let found = fullStr.range(
+                    of: needle,
+                    options: [.caseInsensitive, .diacriticInsensitive],
+                    range: searchRange
+                )
+                guard found.location != NSNotFound else { break }
+                mutable.addAttributes(
+                    [
+                        .backgroundColor: NSColor.findHighlightColor.withAlphaComponent(0.68),
+                        .foregroundColor: NSColor.black,
+                    ],
+                    range: found
+                )
+                let nextLoc = found.location + found.length
+                searchRange = NSRange(location: nextLoc, length: max(0, fullStr.length - nextLoc))
+            }
+        }
+        mutable.endEditing()
+        return mutable.copy() as? NSAttributedString ?? mutable
     }
 
     static func subagentMatcher(
@@ -879,25 +1104,34 @@ struct OrbitMacStageCopyButton: View {
                 }
             }
         } label: {
+            let iconSize: CGFloat = showTextLabel ? 12 : OrbitStageFooterStyle.iconSize
+            let iconStroke: CGFloat = showTextLabel ? 1.75 : OrbitStageFooterStyle.iconStrokeWidth
+            let foreground: Color = copied
+                ? palette.direct
+                : (isHovered
+                    ? OrbitStageFooterStyle.hoveredActionForeground(in: palette)
+                    : OrbitStageFooterStyle.restingForeground(in: palette))
             HStack(spacing: 4) {
-                OrbitLucideIcon(copied ? .check : .copy, size: 12)
+                OrbitLucideIcon(copied ? .check : .copy, size: iconSize, strokeWidth: iconStroke)
+                    .foregroundStyle(foreground)
                 if showTextLabel {
                     Text(copied ? OrbitL10n.tr("Copied") : label)
                         .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(foreground)
                 }
             }
-            .foregroundStyle(
-                copied
-                    ? palette.direct
-                    : (isHovered ? palette.fgPrimary : palette.fgMuted)
+            .padding(.horizontal, showTextLabel ? 6 : 0)
+            .frame(
+                minWidth: OrbitStageFooterStyle.buttonSize,
+                minHeight: OrbitStageFooterStyle.buttonSize
             )
-            .padding(.horizontal, showTextLabel ? 6 : 4)
-            .frame(minWidth: 22, minHeight: 22)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: OrbitStageFooterStyle.buttonCornerRadius, style: .continuous)
                     .fill(isHovered ? palette.subtleFill : Color.clear)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(
+                RoundedRectangle(cornerRadius: OrbitStageFooterStyle.buttonCornerRadius, style: .continuous)
+            )
             .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
             .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: copied)
         }

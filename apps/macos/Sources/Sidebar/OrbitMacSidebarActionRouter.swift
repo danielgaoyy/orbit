@@ -110,6 +110,18 @@ final class OrbitMacSidebarActionRouter {
 
     // MARK: Selection & Navigation
 
+    func scheduleHoverPrewarm(hostId: String, agentId: String) {
+        store?.scheduleHoverPrewarm(hostId: hostId, agentId: agentId)
+    }
+
+    func cancelHoverPrewarm(hostId: String, agentId: String) {
+        store?.cancelHoverPrewarm(hostId: hostId, agentId: agentId)
+    }
+
+    func prewarmSessionNow(hostId: String, agentId: String) {
+        store?.prewarmSession(hostId: hostId, agentId: agentId)
+    }
+
     func selectSession(hostId: String, agentId: String) {
         guard let store else { return }
         if NSApp.currentEvent?.modifierFlags.contains(.command) == true,
@@ -121,7 +133,7 @@ final class OrbitMacSidebarActionRouter {
             store.openInspectorTab(.peerSplit, title: title, targetId: "\(hostId)::\(agentId)")
             return
         }
-        store.selectSession(hostId: hostId, agentId: agentId)
+        store.selectSession(hostId: hostId, agentId: agentId, revealInSidebar: false)
     }
 
     func canOpenInPeerSplit(hostId: String, agentId: String) -> Bool {

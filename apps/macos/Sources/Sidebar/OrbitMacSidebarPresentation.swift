@@ -602,6 +602,15 @@ public enum OrbitMacSidebarPresentation {
         }()
     )
 
+    /// Mirrors Tauri's `showRemoteHostTag = !singleHostMode && !isLocalHostCard(host)`
+    /// (`apps/desktop/src/components/sidebar/sidebar-project-section.tsx:946`):
+    /// Never display the host name badge beside local-machine projects; only show it for remote hosts
+    /// when multiple hosts are present in the fleet.
+    public static func shouldShowProjectHostBadge(host: FfiHostCard?, multiHost: Bool) -> Bool {
+        guard multiHost, let host else { return false }
+        return !host.isLocal
+    }
+
     public static func formatDeterministicShortTimestamp(epochSec: TimeInterval) -> String {
         guard epochSec.isFinite else { return "" }
         let date = Date(timeIntervalSince1970: epochSec)

@@ -292,7 +292,7 @@ public struct OrbitAccountLoginSheet: View {
                                     store.showToast(OrbitL10n.tr("Copied device code"), style: .success)
                                 } label: {
                                     Label(
-                                        copiedKind == "code" ? OrbitL10n.tr("Copied") : OrbitL10n.tr("Copy Code"),
+                                        copiedKind == "code" ? OrbitL10n.tr("Copied") : OrbitL10n.tr("accounts.loginCopyCode", defaultValue: "Copy code"),
                                         systemImage: copiedKind == "code" ? "checkmark" : "doc.on.doc"
                                     )
                                 }

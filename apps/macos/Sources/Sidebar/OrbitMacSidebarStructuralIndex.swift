@@ -550,7 +550,10 @@ public final class OrbitMacSidebarStructuralIndex {
             let isCreatingGroupHere = inlineCreateGroupTarget?.projectId == project.id
             let isCollapsed = (isTextFiltering || isCreatingGroupHere) ? false : isProjectCollapsed(project)
             let isHostDisconnected = multiHost && host?.connectionState == .disconnected
-            let showHostName = host != nil && (multiHost || host?.isLocal == false)
+            let showHostName = OrbitMacSidebarPresentation.shouldShowProjectHostBadge(
+                host: host,
+                multiHost: multiHost
+            )
             let collapsedBadge: OrbitMacCollapsedProjectBadge = isCollapsed
                 ? OrbitMacSidebarPresentation.resolveCollapsedProjectBadge(
                     conversations: parsedProject.allVisible,

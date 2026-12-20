@@ -551,9 +551,9 @@ struct OrbitInspectorAsyncMarkdownView: View {
             onOpenDiff: { [weak store] path in
                 guard let store else { return }
                 if let scope {
-                    scope.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: path, store: store)
+                    scope.openInspectorTab(.review, title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"), targetId: path, store: store)
                 } else {
-                    store.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: path)
+                    store.openInspectorTab(.review, title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"), targetId: path)
                 }
             },
             onOpenSubagent: { [weak store] hostId, agentId in

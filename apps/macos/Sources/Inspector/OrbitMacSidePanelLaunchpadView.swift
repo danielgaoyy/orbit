@@ -502,7 +502,7 @@ struct OrbitMacSidePanelLaunchpadView: View {
                 badgePositive: false
             ) {
                 onDismissLaunchpad()
-                scope.openInspectorTab(.review, title: OrbitL10n.tr("Review"), store: store)
+                scope.openInspectorTab(.review, title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"), store: store)
             },
             LaunchpadTile(
                 id: "files",

@@ -69,7 +69,7 @@ struct OrbitMacSidebarProjectsHeaderView: View {
             Menu {
                 Section(OrbitL10n.tr("Sort by")) {
                     Toggle(
-                        OrbitL10n.tr("Recent"),
+                        OrbitL10n.tr("sidebar.sortRecent", defaultValue: "Recent"),
                         isOn: Binding(
                             get: { store.fleet.sort == .recent },
                             set: { if $0 { store.setSidebarSort(.recent) } }

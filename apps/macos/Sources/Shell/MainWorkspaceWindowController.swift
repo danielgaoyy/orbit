@@ -178,6 +178,8 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     var hasPendingDefaultModeWidthFlush: Bool = false
 
     private var connectionBannerHost: OrbitAutoPassThroughHostingView<OrbitMacShellConnectionBannerHost>?
+    private var connectionBannerCenterXConstraint: NSLayoutConstraint?
+    private var connectionBannerMaxWidthConstraint: NSLayoutConstraint?
     private var toastBannerHost: OrbitAutoPassThroughHostingView<OrbitMacShellToastBannerHost>?
     private var zoomHudHost: OrbitAutoPassThroughHostingView<OrbitMacShellZoomHUDHost>?
     private var sheetBridgeHost: OrbitNonInteractiveOverlayHostingView<OrbitMacWindowSheetsBridgeView>?
@@ -555,23 +557,40 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         let stageView = stageController.view
         let splitView = splitViewController.view
 
-        // 1. Top 6-Priority Connection Status Banner (pinned cleanly below unified toolbar over Stage).
+        // 1. Top 6-Priority Floating Liquid Glass Connection Status Capsule (centered over reading column).
         let bannerHost = OrbitAutoPassThroughHostingView(
             rootView: OrbitMacShellConnectionBannerHost(store: store, preferences: preferences)
         )
         bannerHost.sizingOptions = [.intrinsicContentSize]
         bannerHost.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         bannerHost.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        bannerHost.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        bannerHost.setContentHuggingPriority(.defaultLow, for: .vertical)
+        bannerHost.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        bannerHost.setContentHuggingPriority(.defaultHigh, for: .vertical)
         bannerHost.translatesAutoresizingMaskIntoConstraints = false
         stageView.addSubview(bannerHost)
+        let initialOverviewReserve = stageController.currentOverviewReserveWidth
+        let bannerCenterX = bannerHost.centerXAnchor.constraint(
+            equalTo: stageView.centerXAnchor,
+            constant: -initialOverviewReserve * 0.5
+        )
+        let bannerMaxWidth = bannerHost.widthAnchor.constraint(
+            lessThanOrEqualTo: stageView.widthAnchor,
+            constant: -(32 + initialOverviewReserve)
+        )
         NSLayoutConstraint.activate([
-            bannerHost.leadingAnchor.constraint(equalTo: stageView.leadingAnchor),
-            bannerHost.trailingAnchor.constraint(equalTo: stageView.trailingAnchor),
-            bannerHost.topAnchor.constraint(equalTo: stageView.safeAreaLayoutGuide.topAnchor),
+            bannerCenterX,
+            bannerHost.topAnchor.constraint(equalTo: stageView.safeAreaLayoutGuide.topAnchor, constant: 10),
+            bannerMaxWidth,
+            bannerHost.widthAnchor.constraint(lessThanOrEqualToConstant: OrbitMacContextBanner.floatingMaxWidth),
         ])
+        connectionBannerCenterXConstraint = bannerCenterX
+        connectionBannerMaxWidthConstraint = bannerMaxWidth
         connectionBannerHost = bannerHost
+        stageController.onOverviewReserveWidthChanged = { [weak self] reserveWidth in
+            guard let self else { return }
+            self.connectionBannerCenterXConstraint?.constant = -reserveWidth * 0.5
+            self.connectionBannerMaxWidthConstraint?.constant = -(32 + reserveWidth)
+        }
 
         // 2. Bottom-Center Interactive Toast Banner (strictly hit-tested only when a toast is active).
         let toastHost = OrbitAutoPassThroughHostingView(

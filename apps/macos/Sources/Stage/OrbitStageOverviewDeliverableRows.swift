@@ -9,9 +9,6 @@ struct OrbitOverviewPullRequestRow: View {
     let pr: FfiSessionPullRequest
     let onOpen: () -> Void
 
-    @Environment(\.orbitPalette) private var palette
-    @State private var isHovered: Bool = false
-
     private var displayTitle: String {
         if let title = pr.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             return title
@@ -24,12 +21,12 @@ struct OrbitOverviewPullRequestRow: View {
             HStack(spacing: 7) {
                 Image(systemName: "arrow.triangle.pull")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.fgSecondary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                     .frame(width: 15, height: 15)
 
                 Text(displayTitle)
                     .font(.system(size: 13))
-                    .foregroundStyle(palette.fgPrimary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -37,22 +34,17 @@ struct OrbitOverviewPullRequestRow: View {
                 Text("#\(pr.number)")
                     .font(.system(size: 11, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(palette.fgSecondary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
 
                 Image(systemName: "arrow.up.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(palette.fgMuted)
+                    .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
             }
             .padding(.horizontal, 8)
-            .frame(height: 27)
-            .background(
-                isHovered ? palette.subtleFill : Color.clear,
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
+            .frame(height: 28)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .buttonStyle(OrbitMacGlassRowButtonStyle(cornerRadius: 9))
         .help(pr.url)
     }
 }
@@ -62,20 +54,17 @@ struct OrbitOverviewArtifactRow: View {
     let isSelected: Bool
     let onSelect: () -> Void
 
-    @Environment(\.orbitPalette) private var palette
-    @State private var isHovered: Bool = false
-
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: 7) {
                 Image(systemName: symbolForKind(artifact.kind))
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.fgSecondary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                     .frame(width: 15, height: 15)
 
                 Text(artifact.title)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(palette.fgPrimary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -83,21 +72,14 @@ struct OrbitOverviewArtifactRow: View {
                 if artifact.version > 1 {
                     Text("v\(artifact.version)")
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(palette.fgMuted)
+                        .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                 }
             }
             .padding(.horizontal, 8)
-            .frame(height: 27)
-            .background(
-                isSelected
-                    ? palette.activeRowFill
-                    : (isHovered ? palette.subtleFill : Color.clear),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
+            .frame(height: 28)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .buttonStyle(OrbitMacGlassRowButtonStyle(isSelected: isSelected, cornerRadius: 9))
     }
 
     private func symbolForKind(_ kind: FfiArtifactKind) -> String {
@@ -115,43 +97,82 @@ struct OrbitOverviewArtifactRow: View {
 struct OrbitOverviewLinkRow: View {
     let item: OrbitOverviewLinkItem
     let isSelected: Bool
-    let onOpen: () -> Void
+    var metadataService: OrbitOverviewLinkMetadataService = .shared
+    let onOpen: (_ resolvedTitle: String?) -> Void
 
-    @Environment(\.orbitPalette) private var palette
-    @State private var isHovered: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Button(action: onOpen) {
-            HStack(spacing: 7) {
-                Image(systemName: item.kind == .local ? "globe" : "link")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.fgSecondary)
-                    .frame(width: 15, height: 15)
+        let resolvedMeta = metadataService.metadata(for: item.url)
+        let favicon = metadataService.favicon(for: item.url)
+        let fetchedTitle: String? = resolvedMeta?.title
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let displayTitle = fetchedTitle ?? item.label
+        let hasResolvedPageTitle = fetchedTitle != nil
+        let tooltipText: String = {
+            if let fetchedTitle, fetchedTitle != item.url {
+                return "\(fetchedTitle)\n\(item.url)"
+            }
+            return item.url
+        }()
 
-                Text(item.label)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(palette.fgPrimary)
+        Button {
+            onOpen(fetchedTitle)
+        } label: {
+            HStack(spacing: 7) {
+                Group {
+                    if let favicon {
+                        Image(nsImage: favicon)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 15, height: 15)
+                            .clipShape(RoundedRectangle(cornerRadius: 3.5, style: .continuous))
+                    } else {
+                        Image(systemName: item.kind == .local ? "globe" : "link")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
+                            .frame(width: 15, height: 15)
+                    }
+                }
+                .animation(
+                    OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion),
+                    value: favicon != nil
+                )
+
+                Text(displayTitle)
+                    .font(
+                        item.kind == .local && !hasResolvedPageTitle
+                            ? .system(size: 12.5, weight: isSelected ? .semibold : .regular, design: .monospaced)
+                            : .system(size: 13, weight: isSelected ? .semibold : .regular)
+                    )
+                    .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                     .lineLimit(1)
+                    .truncationMode(.tail)
 
                 Spacer(minLength: 4)
 
+                if item.kind == .local && hasResolvedPageTitle, !item.host.isEmpty {
+                    Text(item.host)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
+                        .lineLimit(1)
+                }
+
                 Image(systemName: item.kind == .local ? "arrow.right" : "arrow.up.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(palette.fgMuted)
+                    .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
             }
             .padding(.horizontal, 8)
-            .frame(height: 27)
-            .background(
-                isSelected
-                    ? palette.activeRowFill
-                    : (isHovered ? palette.subtleFill : Color.clear),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
+            .frame(height: 28)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(item.url)
+        .buttonStyle(OrbitMacGlassRowButtonStyle(isSelected: isSelected, cornerRadius: 9))
+        .help(tooltipText)
+        .task(id: item.url) {
+            metadataService.prefetchIfNeeded(url: item.url, isLocal: item.kind == .local)
+        }
     }
 }
 
@@ -285,9 +306,6 @@ struct OrbitOverviewSideQuestionRow: View {
     let isSelected: Bool
     let onSelect: () -> Void
 
-    @Environment(\.orbitPalette) private var palette
-    @State private var isHovered: Bool = false
-
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: 7) {
@@ -299,13 +317,13 @@ struct OrbitOverviewSideQuestionRow: View {
                 } else {
                     Image(systemName: "bubble.left.and.text.bubble.right")
                         .font(.system(size: 11))
-                        .foregroundStyle(palette.fgSecondary)
+                        .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                         .frame(width: 15, height: 15)
                 }
 
                 Text(text)
                     .font(.system(size: 13))
-                    .foregroundStyle(palette.fgPrimary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -313,24 +331,17 @@ struct OrbitOverviewSideQuestionRow: View {
                 if let threadLabel, !threadLabel.isEmpty {
                     Text(threadLabel)
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 5)
+                        .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
-                        .background(palette.subtleFill, in: Capsule())
+                        .background(OrbitMacGlassVibrancy.subtlePillFill, in: Capsule())
                 }
             }
             .padding(.horizontal, 8)
-            .frame(height: 27)
-            .background(
-                isSelected
-                    ? palette.activeRowFill
-                    : (isHovered ? palette.subtleFill : Color.clear),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
+            .frame(height: 28)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .buttonStyle(OrbitMacGlassRowButtonStyle(isSelected: isSelected, cornerRadius: 9))
     }
 }
 
@@ -339,8 +350,6 @@ struct OrbitOverviewTouchedFileRow: View {
     let isSelected: Bool
     let palette: OrbitPalette
     let onSelect: () -> Void
-
-    @State private var isHovered: Bool = false
 
     var body: some View {
         Button(action: onSelect) {
@@ -353,13 +362,13 @@ struct OrbitOverviewTouchedFileRow: View {
                 HStack(spacing: 4) {
                     Text(file.basename)
                         .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(palette.fgPrimary)
+                        .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                         .lineLimit(1)
 
                     if let dirHint = file.dirHint, !dirHint.isEmpty {
                         Text(dirHint)
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(palette.fgMuted)
+                            .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                             .lineLimit(1)
                             .truncationMode(.head)
                     }
@@ -376,17 +385,10 @@ struct OrbitOverviewTouchedFileRow: View {
                 }
             }
             .padding(.horizontal, 8)
-            .frame(height: 26)
-            .background(
-                isSelected
-                    ? palette.activeRowFill
-                    : (isHovered ? palette.subtleFill : Color.clear),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
+            .frame(height: 27)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .buttonStyle(OrbitMacGlassRowButtonStyle(isSelected: isSelected, cornerRadius: 9))
         .help(file.displayPath)
     }
 
@@ -394,7 +396,7 @@ struct OrbitOverviewTouchedFileRow: View {
         switch file.action {
         case .created: return palette.added
         case .edited: return palette.accentSky
-        case .read: return palette.fgMuted
+        case .read: return OrbitMacGlassVibrancy.tertiaryLabel
         }
     }
 }

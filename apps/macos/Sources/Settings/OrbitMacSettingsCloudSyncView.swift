@@ -147,7 +147,7 @@ struct OrbitMacSettingsCloudSyncView: View {
                             OrbitSettingsPasteboard.copy(flow.flowId)
                             store.showToast(OrbitL10n.tr("Copied session code"), style: .success)
                         } label: {
-                            Label(OrbitL10n.tr("Copy Code"), systemImage: "doc.on.doc")
+                            Label(OrbitL10n.tr("accounts.loginCopyCode", defaultValue: "Copy code"), systemImage: "doc.on.doc")
                         }
                         .controlSize(.small)
                     }

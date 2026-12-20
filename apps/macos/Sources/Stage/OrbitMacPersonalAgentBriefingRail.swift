@@ -18,7 +18,6 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var activityController = OrbitPersonalAgentActivityController()
-    @State private var collapsedSections: Set<BriefingSectionID> = []
     @State private var showAllInProgress: Bool = false
     @State private var showAllCompleted: Bool = false
     @State private var showAllActivity: Bool = false
@@ -27,12 +26,12 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
     @State private var isArchivingDoneBatch: Bool = false
 
     private enum BriefingSectionID: String, Hashable {
-        case needsYou
-        case inProgress
-        case waiting
-        case completed
-        case handledForYou
-        case hosts
+        case needsYou = "briefing_needs_you"
+        case inProgress = "briefing_in_progress"
+        case waiting = "briefing_waiting"
+        case completed = "briefing_completed"
+        case handledForYou = "briefing_handled"
+        case hosts = "briefing_hosts"
     }
 
     public init(
@@ -71,6 +70,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
     }
 
     public var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let palette = preferences.resolvedPalette(for: colorScheme)
         let briefing = store.personalAgentBriefing
         let paRef = briefing?.personalAgent
@@ -186,10 +186,10 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
             HStack(spacing: 6) {
                 Image(systemName: OrbitMacSidebarNavIcon.personalAgent)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.fgPrimary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                 Text(OrbitL10n.tr("Briefing"))
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.fgPrimary)
+                    .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                     .lineLimit(1)
 
                 if let counts = briefing?.counts {
@@ -207,37 +207,32 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                 Spacer(minLength: 4)
 
                 if let onOpenSettings {
-                    Button(action: onOpenSettings) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Personal Agent Settings"))
+                    OrbitOverviewIconButton(
+                        symbol: "gearshape",
+                        tooltip: OrbitL10n.tr("Personal Agent Settings"),
+                        isCircular: true,
+                        action: onOpenSettings
+                    )
                 }
 
                 if let onClose {
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(palette.fgMuted)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Close Briefing"))
+                    OrbitOverviewIconButton(
+                        symbol: "xmark",
+                        tooltip: OrbitL10n.tr("Close Briefing"),
+                        isCircular: true,
+                        action: onClose
+                    )
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
             .padding(.top, 10)
             .padding(.bottom, 8)
 
-            OrbitMacHairline()
+            OrbitMacGlassSeparator(horizontalInset: 12)
 
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
                     // Section 1: Away Banner (omitted when primary column already renders it)
                     if showsAwayBanner {
                         OrbitPersonalAgentAwayBanner(
@@ -245,16 +240,20 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                             preferences: preferences,
                             activityEntries: filteredActivity
                         )
+                        .padding(.bottom, 6)
                     }
 
                     // Section 2: Needs You (Safety-Gated Allow / Deny + PA Recommendation + Batch Low-Risk)
-                    briefingSection(
-                        id: .needsYou,
+                    OrbitOverviewSection(
                         title: OrbitL10n.tr("Needs You"),
                         count: decisions.count,
-                        accent: decisions.isEmpty ? nil : palette.warning,
-                        palette: palette,
-                        headerTrailing: {
+                        isCollapsed: preferences.isOverviewSectionCollapsed(key: BriefingSectionID.needsYou.rawValue),
+                        tone: decisions.isEmpty ? .default : .warning,
+                        hasAlert: !decisions.isEmpty,
+                        showTopDivider: false,
+                        onToggle: { preferences.toggleOverviewSection(key: BriefingSectionID.needsYou.rawValue) },
+                        headerActionVisibility: .always,
+                        headerAction: {
                             if lowRiskBatchTotal > 0 {
                                 Button {
                                     Task { @MainActor in
@@ -270,10 +269,11 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                     }
                                     .foregroundStyle(palette.direct)
                                     .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(palette.direct.opacity(0.12), in: Capsule())
+                                    .padding(.vertical, 2.5)
+                                    .background(palette.direct.opacity(0.13), in: Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                                .orbitPointingHandCursor(!isApprovingLowRiskBatch)
                                 .disabled(isApprovingLowRiskBatch)
                             }
                         }
@@ -316,18 +316,20 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
 
                     // Section 3: In Progress (Live-Reconciled Missions & Workers)
                     let allRunning = partitioned.runningMissionWorkers + partitioned.runningOtherWorkers
-                    briefingSection(
-                        id: .inProgress,
+                    OrbitOverviewSection(
                         title: OrbitL10n.tr("In Progress"),
                         count: allRunning.count,
-                        accent: allRunning.isEmpty ? nil : palette.direct,
-                        palette: palette
+                        isCollapsed: preferences.isOverviewSectionCollapsed(key: BriefingSectionID.inProgress.rawValue),
+                        isRunning: !allRunning.isEmpty,
+                        runningTone: .spinner,
+                        showTopDivider: true,
+                        onToggle: { preferences.toggleOverviewSection(key: BriefingSectionID.inProgress.rawValue) }
                     ) {
                         if allRunning.isEmpty {
                             quietEmptyRow(OrbitL10n.tr("No active workers running"), palette: palette)
                         } else {
                             let visible = showAllInProgress ? allRunning : Array(allRunning.prefix(6))
-                            VStack(spacing: 4) {
+                            VStack(spacing: 3) {
                                 ForEach(visible) { item in
                                     let meta = workerMetaByKey[item.key]
                                     let card = liveIndex.cardsByKey[item.key]
@@ -350,13 +352,11 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                     )
                                 }
                                 if allRunning.count > 6 {
-                                    showMoreButton(
-                                        expanded: showAllInProgress,
+                                    OrbitOverviewExpandFooter(
                                         hiddenCount: allRunning.count - 6,
-                                        palette: palette
-                                    ) {
-                                        showAllInProgress.toggle()
-                                    }
+                                        isExpanded: showAllInProgress,
+                                        onToggle: { showAllInProgress.toggle() }
+                                    )
                                 }
                             }
                         }
@@ -365,12 +365,27 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                     // Section 4: Waiting (Timers, Goals & Monitors with Gated 1s Countdown)
                     let waitingTotal = waitingItems.count + activeMonitors.count
                     if waitingTotal > 0 {
-                        briefingSection(
-                            id: .waiting,
+                        let hasPausedWaitingGoal = waitingItems.contains { item in
+                            guard item.kind == .goal else { return false }
+                            if let liveGoal = store.fleet.hostDetailsById[item.hostId]?.goalRuns.first(where: {
+                                "goal:\(item.hostId):\($0.goalId)" == item.key || $0.agentId == item.agentId
+                            }) {
+                                return liveGoal.status == .paused
+                            }
+                            return item.detail.localizedCaseInsensitiveContains("paused")
+                        }
+                        let hasActiveWaitingGoalOrMonitor = !activeMonitors.isEmpty || waitingItems.contains { item in
+                            item.kind == .goal && !item.detail.localizedCaseInsensitiveContains("paused")
+                        }
+                        OrbitOverviewSection(
                             title: OrbitL10n.tr("Waiting"),
                             count: waitingTotal,
-                            accent: palette.accentSky,
-                            palette: palette
+                            isCollapsed: preferences.isOverviewSectionCollapsed(key: BriefingSectionID.waiting.rawValue),
+                            isRunning: true,
+                            hasAlert: hasPausedWaitingGoal,
+                            runningTone: hasActiveWaitingGoalOrMonitor ? .emerald : .timer,
+                            showTopDivider: true,
+                            onToggle: { preferences.toggleOverviewSection(key: BriefingSectionID.waiting.rawValue) }
                         ) {
                             if hasLiveWaitingCountdown && OrbitMacAppVisibilityState.shared.isVisible,
                                let maxDueAtMs = waitingItems.compactMap(\.dueAtMs).filter({ $0 > nowSnapshotMs }).max() {
@@ -405,14 +420,17 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
 
                     // Section 5: Completed (Lineage + Archive & Harvest / Reclaim)
                     if !partitioned.completedWorkers.isEmpty {
-                        briefingSection(
-                            id: .completed,
+                        let hasArchivableCompleted = !partitioned.archivableCompletedWorkers.isEmpty
+                        OrbitOverviewSection(
                             title: OrbitL10n.tr("Completed"),
                             count: partitioned.completedWorkers.count,
-                            accent: nil,
-                            palette: palette,
-                            headerTrailing: {
-                                if !partitioned.archivableCompletedWorkers.isEmpty {
+                            isCollapsed: preferences.isOverviewSectionCollapsed(key: BriefingSectionID.completed.rawValue),
+                            showTopDivider: true,
+                            onToggle: { preferences.toggleOverviewSection(key: BriefingSectionID.completed.rawValue) },
+                            headerActionVisibility: .hover,
+                            hasHoverRevealedAction: hasArchivableCompleted,
+                            headerAction: {
+                                if hasArchivableCompleted {
                                     Button {
                                         Task { @MainActor in
                                             await archiveDoneBatch(
@@ -423,9 +441,13 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                     } label: {
                                         Text(OrbitL10n.tr("Archive Done"))
                                             .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(palette.fgMuted)
+                                            .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(OrbitMacGlassVibrancy.subtlePillFill, in: Capsule())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                                    .orbitPointingHandCursor(!isArchivingDoneBatch)
                                     .disabled(isArchivingDoneBatch)
                                 }
                             }
@@ -433,7 +455,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                             let visible = showAllCompleted
                                 ? partitioned.completedWorkers
                                 : Array(partitioned.completedWorkers.prefix(5))
-                            VStack(spacing: 4) {
+                            VStack(spacing: 3) {
                                 ForEach(visible) { item in
                                     let meta = workerMetaByKey[item.key]
                                     let card = liveIndex.cardsByKey[item.key]
@@ -467,32 +489,30 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                     )
                                 }
                                 if partitioned.completedWorkers.count > 5 {
-                                    showMoreButton(
-                                        expanded: showAllCompleted,
+                                    OrbitOverviewExpandFooter(
                                         hiddenCount: partitioned.completedWorkers.count - 5,
-                                        palette: palette
-                                    ) {
-                                        showAllCompleted.toggle()
-                                    }
+                                        isExpanded: showAllCompleted,
+                                        onToggle: { showAllCompleted.toggle() }
+                                    )
                                 }
                             }
                         }
                     }
 
                     // Section 6a: Handled For You (Chronological PA Autonomous Activity Feed)
-                    briefingSection(
-                        id: .handledForYou,
+                    OrbitOverviewSection(
                         title: OrbitL10n.tr("Handled For You"),
                         count: filteredActivity.count,
-                        accent: nil,
-                        palette: palette
+                        isCollapsed: preferences.isOverviewSectionCollapsed(key: BriefingSectionID.handledForYou.rawValue),
+                        showTopDivider: true,
+                        onToggle: { preferences.toggleOverviewSection(key: BriefingSectionID.handledForYou.rawValue) }
                     ) {
                         if activityController.isLoading(for: activeActivityHostId) && filteredActivity.isEmpty {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.mini)
                                 Text(OrbitL10n.tr("Loading router activity…"))
                                     .font(.system(size: 12))
-                                    .foregroundStyle(palette.fgMuted)
+                                    .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 6)
@@ -510,9 +530,13 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                         await triggerActivityRefresh(force: true)
                                     }
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                                .orbitPointingHandCursor()
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.fgPrimary)
+                                .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(OrbitMacGlassVibrancy.subtlePillFill, in: Capsule())
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 6)
@@ -548,13 +572,11 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                     )
                                 }
                                 if filteredActivity.count > 5 {
-                                    showMoreButton(
-                                        expanded: showAllActivity,
+                                    OrbitOverviewExpandFooter(
                                         hiddenCount: filteredActivity.count - 5,
-                                        palette: palette
-                                    ) {
-                                        showAllActivity.toggle()
-                                    }
+                                        isExpanded: showAllActivity,
+                                        onToggle: { showAllActivity.toggle() }
+                                    )
                                 }
                             }
                         }
@@ -562,12 +584,19 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
 
                     // Section 6b: Fleet Hosts Strip
                     if !briefingHosts.isEmpty {
-                        briefingSection(
-                            id: .hosts,
-                            title: OrbitL10n.tr("Fleet Hosts"),
-                            count: briefingHosts.count,
-                            accent: nil,
-                            palette: palette
+                        let onlineHostsCount = briefingHosts.filter(\.online).count
+                        OrbitOverviewSection(
+                            title: OrbitL10n.tr("briefing.hostsTitle", defaultValue: "Hosts"),
+                            count: nil,
+                            isCollapsed: preferences.isOverviewSectionCollapsed(key: BriefingSectionID.hosts.rawValue),
+                            showTopDivider: true,
+                            onToggle: { preferences.toggleOverviewSection(key: BriefingSectionID.hosts.rawValue) },
+                            trailingMeta: {
+                                Text("\(onlineHostsCount)/\(briefingHosts.count)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
+                            }
                         ) {
                             LazyVGrid(
                                 columns: [GridItem(.adaptive(minimum: 118), spacing: 6)],
@@ -580,11 +609,11 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                     } label: {
                                         HStack(spacing: 5) {
                                             Circle()
-                                                .fill(host.online ? palette.direct : palette.fgMuted)
+                                                .fill(host.online ? palette.direct : OrbitMacGlassVibrancy.tertiaryLabel)
                                                 .frame(width: 6, height: 6)
                                             Text(host.name)
                                                 .font(.system(size: 11, weight: host.isPersonalAgentHost ? .semibold : .medium))
-                                                .foregroundStyle(palette.fgPrimary)
+                                                .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
                                                 .lineLimit(1)
                                             if host.isPersonalAgentHost {
                                                 Image(systemName: OrbitMacSidebarNavIcon.personalAgent)
@@ -596,18 +625,19 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 5)
                                         .background(
-                                            host.isPersonalAgentHost ? palette.direct.opacity(0.09) : palette.subtleFill,
-                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            host.isPersonalAgentHost ? palette.direct.opacity(0.11) : OrbitMacGlassVibrancy.subtlePillFill,
+                                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                                         )
                                         .overlay(
-                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
                                                 .strokeBorder(
-                                                    host.isPersonalAgentHost ? palette.direct.opacity(0.30) : palette.hairline,
+                                                    host.isPersonalAgentHost ? palette.direct.opacity(0.32) : OrbitMacGlassVibrancy.subtleBorder,
                                                     lineWidth: 0.5
                                                 )
                                         )
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                                    .orbitPointingHandCursor()
                                     .help(
                                         host.isPersonalAgentHost
                                             ? OrbitL10n.fmt("%@ · Personal Agent Host", host.name)
@@ -618,12 +648,21 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                         }
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 8)
+                .padding(.top, 6)
+                .padding(.bottom, 8)
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .orbitGlassScrollEdgeEffect(.vertical)
         }
         .frame(width: Self.railWidth)
-        .modifier(OrbitOverviewSurfaceModifier(isDocked: isDocked, cornerRadius: 14, palette: palette))
+        .modifier(
+            OrbitOverviewSurfaceModifier(
+                isDocked: isDocked,
+                cornerRadius: OrbitOverviewSurfaceStyle.cornerRadius,
+                palette: palette
+            )
+        )
         .environment(\.orbitPalette, palette)
         .task(id: activityTriggerSignature) {
             await triggerActivityRefresh(force: false)
@@ -631,88 +670,13 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
     }
 
     @ViewBuilder
-    private func briefingSection<Content: View, Trailing: View>(
-        id: BriefingSectionID,
-        title: String,
-        count: Int,
-        accent: Color?,
-        palette: OrbitPalette,
-        @ViewBuilder headerTrailing: () -> Trailing = { EmptyView() },
-        @ViewBuilder content: @escaping () -> Content
-    ) -> some View {
-        let isCollapsed = collapsedSections.contains(id)
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 5) {
-                Button {
-                    if isCollapsed {
-                        collapsedSections.remove(id)
-                    } else {
-                        collapsedSections.insert(id)
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(palette.fgFaint)
-                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                            .animation(OrbitMotion.resolve(OrbitMacDisclosureMotion.curve, reduceMotion: reduceMotion), value: isCollapsed)
-                            .frame(width: 10)
-                        Text(title.uppercased())
-                            .font(.system(size: 11, weight: .semibold))
-                            .tracking(0.55)
-                            .foregroundStyle(accent ?? palette.fgMuted)
-                        Text("\(count)")
-                            .font(.system(size: 11, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.fgFaint)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                Spacer(minLength: 4)
-                headerTrailing()
-            }
-            .padding(.horizontal, 2)
-
-            OrbitMacCollapsibleRegion(isExpanded: !isCollapsed) {
-                content()
-                    .padding(.top, 6)
-            }
-        }
-    }
-
-    @ViewBuilder
     private func quietEmptyRow(_ message: String, palette: OrbitPalette) -> some View {
         Text(message)
             .font(.system(size: 12))
-            .foregroundStyle(palette.fgFaint)
+            .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-    }
-
-    @ViewBuilder
-    private func showMoreButton(
-        expanded: Bool,
-        hiddenCount: Int,
-        palette: OrbitPalette,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Text(expanded ? OrbitL10n.tr("Show less") : OrbitL10n.fmt("Show %d more", hiddenCount))
-                    .font(.system(size: 11, weight: .medium))
-                Spacer()
-                Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-            }
-            .foregroundStyle(palette.fgMuted)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     private func computeLowRiskBatchByHost(

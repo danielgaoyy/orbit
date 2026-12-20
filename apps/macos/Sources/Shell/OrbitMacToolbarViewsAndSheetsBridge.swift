@@ -3,9 +3,151 @@ import SwiftUI
 
 // MARK: - Unified Toolbar Breadcrumb, Inline Rename, Workspace Session Switcher & Sheet Hosts
 
+// MARK: - Content-Hugging Title + Branch Layout (Branch Prefers Full Display, Title Never Starves)
+
+struct OrbitToolbarTitleAndBranchLayout: Layout {
+    let spacing: CGFloat
+    let maxBranchWidth: CGFloat
+    let minTitleFloor: CGFloat
+
+    static func allocateWidths(
+        availableWidth: CGFloat,
+        titleNaturalWidth: CGFloat,
+        branchNaturalWidth: CGFloat?,
+        spacing: CGFloat,
+        maxBranchWidth: CGFloat,
+        minTitleFloor: CGFloat
+    ) -> (titleWidth: CGFloat, branchWidth: CGFloat, totalWidth: CGFloat) {
+        let clampedAvailable = max(0, availableWidth)
+        let titleNatural = max(0, ceil(titleNaturalWidth))
+
+        guard let rawBranch = branchNaturalWidth else {
+            let titleWidth = min(titleNatural, clampedAvailable)
+            return (titleWidth, 0, titleWidth)
+        }
+
+        let branchIdeal = min(max(0, ceil(rawBranch)), maxBranchWidth)
+        if titleNatural + spacing + branchIdeal <= clampedAvailable {
+            return (titleNatural, branchIdeal, titleNatural + spacing + branchIdeal)
+        }
+
+        let contentBudget = max(0, clampedAvailable - spacing)
+        guard contentBudget > 0 else {
+            return (0, 0, 0)
+        }
+
+        // Always protect a readable title floor so the title never disappears,
+        // then give the branch priority to render in full (never wider than its text),
+        // and hand any remaining budget back to the title.
+        let guaranteedTitleFloor = min(titleNatural, min(minTitleFloor, contentBudget * 0.42))
+        let branchBudget = max(0, contentBudget - guaranteedTitleFloor)
+        let branchWidth = min(branchIdeal, branchBudget)
+        let titleWidth = min(titleNatural, max(0, contentBudget - branchWidth))
+        let totalWidth = titleWidth + (branchWidth > 0 ? spacing + branchWidth : 0)
+        return (titleWidth, branchWidth, totalWidth)
+    }
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+
+        let titleNatural = subviews[0].sizeThatFits(.unspecified)
+        let branchNatural: CGSize? = subviews.count > 1 ? subviews[1].sizeThatFits(.unspecified) : nil
+
+        let unconstrainedWidth = ceil(titleNatural.width)
+            + (branchNatural.map { spacing + min(ceil($0.width), maxBranchWidth) } ?? 0)
+        let availableWidth: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            availableWidth = proposedWidth
+        } else {
+            availableWidth = unconstrainedWidth
+        }
+
+        let allocation = Self.allocateWidths(
+            availableWidth: availableWidth,
+            titleNaturalWidth: titleNatural.width,
+            branchNaturalWidth: branchNatural?.width,
+            spacing: spacing,
+            maxBranchWidth: maxBranchWidth,
+            minTitleFloor: minTitleFloor
+        )
+
+        let titleProposalWidth: CGFloat? = allocation.titleWidth >= ceil(titleNatural.width)
+            ? nil
+            : allocation.titleWidth
+        let titleHeight = subviews[0].sizeThatFits(
+            ProposedViewSize(width: titleProposalWidth, height: proposal.height)
+        ).height
+
+        let branchHeight: CGFloat
+        if subviews.count > 1, let branchNatural, allocation.branchWidth > 0 {
+            let branchProposalWidth: CGFloat? = allocation.branchWidth >= ceil(branchNatural.width)
+                ? nil
+                : allocation.branchWidth
+            branchHeight = subviews[1].sizeThatFits(
+                ProposedViewSize(width: branchProposalWidth, height: proposal.height)
+            ).height
+        } else {
+            branchHeight = 0
+        }
+
+        return CGSize(
+            width: allocation.totalWidth,
+            height: max(titleHeight, branchHeight)
+        )
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard !subviews.isEmpty else { return }
+
+        let titleNatural = subviews[0].sizeThatFits(.unspecified)
+        let branchNatural: CGSize? = subviews.count > 1 ? subviews[1].sizeThatFits(.unspecified) : nil
+
+        let allocation = Self.allocateWidths(
+            availableWidth: bounds.width,
+            titleNaturalWidth: titleNatural.width,
+            branchNaturalWidth: branchNatural?.width,
+            spacing: spacing,
+            maxBranchWidth: maxBranchWidth,
+            minTitleFloor: minTitleFloor
+        )
+
+        let titleProposalWidth: CGFloat? = allocation.titleWidth >= ceil(titleNatural.width)
+            ? nil
+            : allocation.titleWidth
+        subviews[0].place(
+            at: CGPoint(x: bounds.minX, y: bounds.midY),
+            anchor: .leading,
+            proposal: ProposedViewSize(width: titleProposalWidth, height: bounds.height)
+        )
+
+        if subviews.count > 1, let branchNatural {
+            let branchX = bounds.minX + allocation.titleWidth + (allocation.branchWidth > 0 ? spacing : 0)
+            let branchProposalWidth: CGFloat? = allocation.branchWidth >= ceil(branchNatural.width)
+                ? nil
+                : allocation.branchWidth
+            subviews[1].place(
+                at: CGPoint(x: branchX, y: bounds.midY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: branchProposalWidth, height: bounds.height)
+            )
+        }
+    }
+}
+
 struct OrbitMacToolbarBreadcrumbView: View {
     static let horizontalPadding: CGFloat = 12
-    static let maxPreferredWidth: CGFloat = 640
+    static let maxPreferredWidth: CGFloat = 960
+    static let maxBranchDisplayWidth: CGFloat = 380
+    static let minTitleDisplayWidth: CGFloat = 110
 
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
@@ -21,6 +163,7 @@ struct OrbitMacToolbarBreadcrumbView: View {
     private static let workspaceDirectorySlot = "workspaceDirectory"
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let palette = preferences.resolvedPalette(for: colorScheme)
         let title = resolvedTitle
         let directoryPopoverBinding = Binding<Bool>(
@@ -46,73 +189,68 @@ struct OrbitMacToolbarBreadcrumbView: View {
                     }
                 }
 
-            if isEditingTitle {
-                TextField(OrbitL10n.tr("Conversation title"), text: $draftTitle)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.fgPrimary)
-                    .focused($isRenameFieldFocused)
-                    .frame(minWidth: 110, maxWidth: 240)
-                    .padding(.horizontal, 6)
-                    .frame(height: 22)
-                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(palette.borderStrong, lineWidth: 0.75)
-                    )
-                    .onSubmit { commitInlineRename() }
-                    .onExitCommand { cancelInlineRename() }
-            } else {
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.fgPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(2)
-                    .onTapGesture(count: 2) {
-                        if canInlineRename {
-                            beginInlineRename(initialTitle: title)
-                        } else {
-                            onRequestTitlebarZoom()
-                        }
-                    }
-                    .help(canInlineRename ? OrbitL10n.tr("Double-click to rename") : "")
-            }
-
-            if store.workspacePanel == .conversation,
-               let branch = store.activeBranch,
-               !branch.isEmpty {
-                HStack(spacing: 3) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 10, weight: .medium))
-                    Text(branch)
-                        .font(.system(size: 11, design: .monospaced))
+            OrbitToolbarTitleAndBranchLayout(
+                spacing: 7,
+                maxBranchWidth: Self.maxBranchDisplayWidth,
+                minTitleFloor: Self.minTitleDisplayWidth
+            ) {
+                if isEditingTitle {
+                    TextField(OrbitL10n.tr("Conversation title"), text: $draftTitle)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.fgPrimary)
+                        .focused($isRenameFieldFocused)
+                        .frame(minWidth: 110, maxWidth: 240)
+                        .padding(.horizontal, 6)
+                        .frame(height: 22)
+                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(palette.borderStrong, lineWidth: 0.75)
+                        )
+                        .onSubmit { commitInlineRename() }
+                        .onExitCommand { cancelInlineRename() }
+                } else {
+                    Text(title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: 140)
+                        .truncationMode(.tail)
+                        .onTapGesture(count: 2) {
+                            if canInlineRename {
+                                beginInlineRename(initialTitle: title)
+                            } else {
+                                onRequestTitlebarZoom()
+                            }
+                        }
+                        .help(canInlineRename ? OrbitL10n.tr("Double-click to rename") : "")
                 }
-                .foregroundStyle(palette.fgMuted)
-                .padding(.horizontal, 7)
-                .frame(height: 20)
-                .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
-                .layoutPriority(0.5)
-                .onTapGesture(count: 2) {
-                    if !isEditingTitle {
-                        onRequestTitlebarZoom()
-                    }
-                }
-            }
 
-            if store.workspacePanel == .conversation && store.activeAgentBusy {
-                Circle()
-                    .fill(palette.direct)
-                    .frame(width: 6, height: 6)
+                if store.workspacePanel == .conversation,
+                   let branch = store.activeBranch,
+                   !branch.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 10, weight: .medium))
+                            .fixedSize()
+                        Text(branch)
+                            .font(.system(size: 11, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 7)
+                    .frame(height: 20)
+                    .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
+                    .help(branch)
                     .onTapGesture(count: 2) {
                         if !isEditingTitle {
                             onRequestTitlebarZoom()
                         }
                     }
+                }
             }
+            .layoutPriority(2)
 
             if store.workspacePanel == .conversation && !store.isDraftNewSession {
                 OrbitMacToolbarWorkspaceSwitcherContainer(
@@ -396,6 +534,7 @@ struct OrbitMacAmbientUpdateToolbarPill: View {
     @State private var isHovered = false
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let palette = preferences.resolvedPalette(for: colorScheme)
         let version = store.updater.availableUpdateVersion ?? ""
         let isUpgrading: Bool = {
@@ -450,6 +589,7 @@ struct OrbitMacShellConnectionBannerHost: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let palette = preferences.resolvedPalette(for: colorScheme)
         OrbitMacConnectionStatusBanner(store: store)
             .environment(\.orbitPalette, palette)

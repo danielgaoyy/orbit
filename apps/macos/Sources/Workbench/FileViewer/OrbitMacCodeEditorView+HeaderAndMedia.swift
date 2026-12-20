@@ -311,7 +311,7 @@ extension OrbitMacCodeEditorView {
                 },
                 onToggleWordWrap: { preferences.editorWordWrap.toggle() },
                 onOpenGitDiff: {
-                    scope.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: normalizedRelPath, store: store)
+                    scope.openInspectorTab(.review, title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"), targetId: normalizedRelPath, store: store)
                 },
                 onInlineAiEdit: {
                     if !isEditingMode { setEditingMode(true) }

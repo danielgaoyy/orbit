@@ -144,10 +144,18 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
 
     private var headlineText: String {
         if let durationMs = fold.durationMs, durationMs >= 1_000 {
-            return OrbitL10n.fmt("Worked for %@", OrbitMacStageLogic.formatCompactDuration(ms: durationMs))
+            return OrbitL10n.fmtKey(
+                "stage.workedFor",
+                defaultValue: "Worked for %@",
+                OrbitMacStageLogic.formatCompactDuration(ms: durationMs)
+            )
+        }
+        if !OrbitL10n.isEnglish && !fold.items.isEmpty {
+            let localized = OrbitMacStageLogic.localizeWorkSummary(items: fold.items).label
+            if !localized.isEmpty { return localized }
         }
         let trimmed = fold.fallbackLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? OrbitL10n.tr("Worked") : trimmed
+        return trimmed.isEmpty ? OrbitL10n.tr("stage.worked", defaultValue: "Worked") : trimmed
     }
 
     private var hasFailure: Bool {
@@ -164,6 +172,7 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         let effectiveExpanded = isExpanded || containsSearchMatch
 
         VStack(alignment: .leading, spacing: 0) {
@@ -188,20 +197,23 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
                     }
 
                     Text(headlineText)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 13, weight: .regular))
                         .foregroundStyle(
-                            hasFailure
-                                ? palette.danger
-                                : (isHeaderHovered ? palette.fgPrimary : palette.fgSecondary)
+                            OrbitStageTraceHierarchy.foldHeaderForeground(
+                                isActive: false,
+                                isHovered: isHeaderHovered,
+                                hasFailure: hasFailure,
+                                in: palette
+                            )
                         )
                         .lineLimit(1)
 
                     if hasFailure {
                         Text(
-                            "· " + (
-                                fold.unrecoveredFailureCount == 1
-                                    ? OrbitL10n.tr("1 failed")
-                                    : OrbitL10n.fmt("%d failed", Int(fold.unrecoveredFailureCount))
+                            "· " + OrbitL10n.fmtKey(
+                                "stage.failedCount",
+                                defaultValue: "%d failed",
+                                Int(fold.unrecoveredFailureCount)
                             )
                         )
                         .font(.system(size: 12, weight: .medium).monospacedDigit())
@@ -451,12 +463,24 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
         OrbitMacStageLogic.isThoughtOnlyStepGroup(items: items, summary: summary)
     }
 
+    private var localizedSummaryOverride: OrbitMacStageLogic.LocalizedWorkSummary? {
+        guard !OrbitL10n.isEnglish, !items.isEmpty else { return nil }
+        return OrbitMacStageLogic.localizeWorkSummary(
+            items: items,
+            thoughtDurationMs: thoughtDurationMs
+        )
+    }
+
+    private var effectiveLabelIncludesFailure: Bool {
+        localizedSummaryOverride?.labelIncludesFailure ?? summary.labelIncludesFailure
+    }
+
     private var showFailureBadge: Bool {
-        !isWorkActive && summary.counts.unrecoveredFailureCount > 0 && !summary.labelIncludesFailure
+        !isWorkActive && summary.counts.unrecoveredFailureCount > 0 && !effectiveLabelIncludesFailure
     }
 
     private var hasFailure: Bool {
-        !isWorkActive && (summary.labelIncludesFailure || showFailureBadge)
+        !isWorkActive && (effectiveLabelIncludesFailure || showFailureBadge)
     }
 
     private var isAutoExpandCandidate: Bool {
@@ -482,9 +506,10 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
 
     private var headerTitle: String {
         if isWorkActive {
-            let live = summary.liveLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let live = (localizedSummaryOverride?.liveLabel ?? summary.liveLabel)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             if !live.isEmpty { return live }
-            return OrbitL10n.tr("Working…")
+            return OrbitL10n.tr("stage.working", defaultValue: "Working…")
         }
         if isThoughtOnly {
             let thoughtCount = max(
@@ -496,7 +521,8 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                 thoughtCount: thoughtCount
             )
         }
-        let settled = summary.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let settled = (localizedSummaryOverride?.label ?? summary.label)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if !settled.isEmpty { return settled }
         return items.count == 1 ? OrbitL10n.tr("1 step") : OrbitL10n.fmt("%d steps", items.count)
     }
@@ -566,6 +592,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         if items.isEmpty && !isWorkActive {
             EmptyView()
         } else {
@@ -597,7 +624,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                                         size: 13,
                                         isActive: !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
                                     )
-                                    .foregroundStyle(palette.fgSecondary)
+                                    .foregroundStyle(palette.fgMuted)
                                     .frame(width: 14, height: 14)
                                 } else {
                                     ProgressView()
@@ -608,7 +635,11 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                             } else if isThoughtOnly {
                                 OrbitLucideIcon(.brain, size: 13)
                                     .foregroundStyle(
-                                        isHeaderHovered ? palette.fgPrimary : palette.fgSecondary
+                                        OrbitStageTraceHierarchy.stepIconForeground(
+                                            isHovered: isHeaderHovered,
+                                            isError: false,
+                                            in: palette
+                                        )
                                     )
                                     .frame(width: 14, height: 14)
                             } else if hasFailure {
@@ -618,13 +649,14 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                             }
 
                             Text(headerTitle)
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.system(size: 13, weight: isWorkActive ? .medium : .regular))
                                 .foregroundStyle(
-                                    hasFailure
-                                        ? palette.danger
-                                        : (isWorkActive || isHeaderHovered
-                                            ? palette.fgPrimary
-                                            : palette.fgSecondary)
+                                    OrbitStageTraceHierarchy.foldHeaderForeground(
+                                        isActive: isWorkActive,
+                                        isHovered: isHeaderHovered,
+                                        hasFailure: hasFailure,
+                                        in: palette
+                                    )
                                 )
                                 .lineLimit(1)
 
@@ -634,10 +666,10 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                                     .layoutPriority(1)
                             } else if showFailureBadge {
                                 Text(
-                                    "· " + (
-                                        summary.counts.unrecoveredFailureCount == 1
-                                            ? OrbitL10n.tr("1 failed")
-                                            : OrbitL10n.fmt("%d failed", Int(summary.counts.unrecoveredFailureCount))
+                                    "· " + OrbitL10n.fmtKey(
+                                        "stage.failedCount",
+                                        defaultValue: "%d failed",
+                                        Int(summary.counts.unrecoveredFailureCount)
                                     )
                                 )
                                 .font(.system(size: 12, weight: .medium).monospacedDigit())
@@ -677,6 +709,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                             foldHint: foldHint,
                             highlightQuery: highlightQuery,
                             router: router,
+                            groupThoughtDurationMs: thoughtDurationMs,
                             scopeKey: structuralScopeKey,
                             anchorSeq: anchorSeq,
                             liveSubagents: liveSubagents,
@@ -813,7 +846,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                     size: 13,
                     isActive: !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
                 )
-                .foregroundStyle(palette.fgSecondary)
+                .foregroundStyle(palette.fgMuted)
                 .frame(width: 14, height: 14)
             } else {
                 ProgressView()
@@ -823,7 +856,14 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
             }
             Text(headerTitle)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.fgSecondary)
+                .foregroundStyle(
+                    OrbitStageTraceHierarchy.foldHeaderForeground(
+                        isActive: true,
+                        isHovered: false,
+                        hasFailure: false,
+                        in: palette
+                    )
+                )
                 .lineLimit(1)
             if let startedAtMs = liveStartedAtMs {
                 OrbitMacLiveElapsedLabel(startedAtMs: startedAtMs)

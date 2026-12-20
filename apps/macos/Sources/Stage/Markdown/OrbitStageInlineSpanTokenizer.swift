@@ -398,8 +398,21 @@ extension OrbitMacStageMarkdownView {
             subagentKeyTag: subagentKeyTag,
             skipCacheWrite: skipCacheWrite
         ) {
+            let nsBaseWeight: NSFont.Weight = switch baseWeight {
+            case .bold: .bold
+            case .semibold: .semibold
+            case .medium: .medium
+            default: .regular
+            }
+            let baseMetricsFont = NSFont.systemFont(ofSize: baseSize, weight: nsBaseWeight)
+            let lineMetrics = OrbitTextLineMetrics.resolve(
+                for: baseMetricsFont,
+                desiredLineSpacing: lineSpacing
+            )
+
             let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = lineSpacing
+            paragraph.lineSpacing = 0
+            paragraph.minimumLineHeight = lineMetrics.minimumLineHeight
             paragraph.lineBreakMode = .byWordWrapping
             paragraph.alignment = switch textAlignment {
             case .leading: .left
@@ -407,12 +420,6 @@ extension OrbitMacStageMarkdownView {
             case .trailing: .right
             }
 
-            let nsBaseWeight: NSFont.Weight = switch baseWeight {
-            case .bold: .bold
-            case .semibold: .semibold
-            case .medium: .medium
-            default: .regular
-            }
             let primaryBoldColor: NSColor = isDark
                 ? .orbitHex("#F3F4F8")
                 : .orbitHex("#14161D")
@@ -453,6 +460,9 @@ extension OrbitMacStageMarkdownView {
                     .foregroundColor: span.bold ? primaryBoldColor : baseInkNSColor,
                     .paragraphStyle: paragraph,
                 ]
+                if lineMetrics.baselineOffset > 0.01 {
+                    attrs[.baselineOffset] = lineMetrics.baselineOffset
+                }
                 if span.inlineCode {
                     attrs[.orbitInlineCodePill] = NSNumber(value: true)
                 }

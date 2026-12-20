@@ -12,6 +12,7 @@ struct OrbitMacStepItemRow: View, Equatable {
     let cwd: String
     let density: OrbitPlatformDensity
     let isActivelyThinking: Bool
+    var thoughtDurationMs: Int64? = nil
     let autoExpandError: Bool
     let highlightQuery: String
     let router: OrbitMacStageActionRouter
@@ -54,6 +55,7 @@ struct OrbitMacStepItemRow: View, Equatable {
             && lhs.cwd == rhs.cwd
             && lhs.density == rhs.density
             && lhs.isActivelyThinking == rhs.isActivelyThinking
+            && lhs.thoughtDurationMs == rhs.thoughtDurationMs
             && lhs.autoExpandError == rhs.autoExpandError
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.liveSubagents == rhs.liveSubagents
@@ -62,10 +64,11 @@ struct OrbitMacStepItemRow: View, Equatable {
     }
 
     var body: some View {
+        let _ = OrbitLocalizationState.shared.revision
         Group {
             switch item {
-            case let .assistantThinking(_, _, text, headline, _):
-                thinkingRow(text: text, headline: headline)
+            case let .assistantThinking(_, _, text, _, _):
+                thinkingRow(text: text)
 
             case let .assistantMessage(_, _, text, _, blocks, _):
                 interimMessageRow(text: text, blocks: blocks)
@@ -93,11 +96,19 @@ struct OrbitMacStepItemRow: View, Equatable {
                             .frame(width: 14, height: 14)
                         Text(
                             questions.count == 1
-                                ? OrbitL10n.tr("Answered 1 question")
-                                : OrbitL10n.fmt("Answered %d questions", questions.count)
+                                ? OrbitL10n.fmtKey(
+                                    "stage.answeredQuestion",
+                                    defaultValue: "Answered %d clarifying question",
+                                    questions.count
+                                )
+                                : OrbitL10n.fmtKey(
+                                    "stage.answeredQuestions",
+                                    defaultValue: "Answered %d clarifying questions",
+                                    questions.count
+                                )
                         )
                         .font(.system(size: 13))
-                        .foregroundStyle(palette.fgSecondary)
+                        .foregroundStyle(palette.fgMuted)
                     }
                     .padding(.vertical, 2)
                 }
@@ -159,13 +170,12 @@ struct OrbitMacStepItemRow: View, Equatable {
     }
 
     @ViewBuilder
-    private func thinkingRow(text: String, headline: String) -> some View {
+    private func thinkingRow(text: String) -> some View {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let label: String = {
-            if isActivelyThinking { return OrbitL10n.tr("Thinking…") }
-            let cleanHeadline = headline.trimmingCharacters(in: .whitespacesAndNewlines)
-            return cleanHeadline.isEmpty ? OrbitL10n.tr("Thought about it") : cleanHeadline
-        }()
+        let label = OrbitMacStageLogic.resolveThinkingRowLabel(
+            isActivelyThinking: isActivelyThinking,
+            thoughtDurationMs: thoughtDurationMs
+        )
         let open = effectiveIsExpanded && !trimmed.isEmpty
 
         VStack(alignment: .leading, spacing: 0) {
@@ -180,7 +190,11 @@ struct OrbitMacStepItemRow: View, Equatable {
                         isActive: isActivelyThinking && !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
                     )
                     .foregroundStyle(
-                        isRowHovered ? palette.fgPrimary : palette.fgSecondary
+                        OrbitStageTraceHierarchy.stepIconForeground(
+                            isHovered: isRowHovered,
+                            isError: false,
+                            in: palette
+                        )
                     )
                     .frame(width: 14, height: 14)
 
@@ -188,7 +202,11 @@ struct OrbitMacStepItemRow: View, Equatable {
                         label,
                         fontSize: 13,
                         weight: .regular,
-                        color: isRowHovered ? palette.fgPrimary : palette.fgSecondary
+                        color: OrbitStageTraceHierarchy.stepVerbForeground(
+                            isHovered: isRowHovered,
+                            isError: false,
+                            in: palette
+                        )
                     )
                     .lineLimit(1)
 
@@ -203,7 +221,8 @@ struct OrbitMacStepItemRow: View, Equatable {
                 .padding(.vertical, 2)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitMacTactilePlainButtonStyle())
+            .orbitPointingHandCursor(!trimmed.isEmpty)
             .onHover { hovering in
                 isRowHovered = hovering
             }
@@ -220,7 +239,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                             )
                         )
                         .lineSpacing(4)
-                        .foregroundStyle(palette.fgSecondary)
+                        .foregroundStyle(OrbitStageTraceHierarchy.stepDetailBodyForeground(in: palette))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.trailing, 26)
                         .textSelection(.enabled)
@@ -253,6 +272,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                             fallbackText: trimmed,
                             density: density,
                             compact: true,
+                            isMutedTrace: true,
                             highlightQuery: highlightQuery,
                             subagentEntries: subagentEntries,
                             router: router
@@ -266,12 +286,22 @@ struct OrbitMacStepItemRow: View, Equatable {
                         HStack(spacing: 6) {
                             Image(systemName: "text.bubble")
                                 .font(.system(size: 11, weight: .regular))
-                                .foregroundStyle(palette.fgMuted)
+                                .foregroundStyle(
+                                    OrbitStageTraceHierarchy.stepIconForeground(
+                                        isHovered: isRowHovered,
+                                        isError: false,
+                                        in: palette
+                                    )
+                                )
                                 .frame(width: 14)
                             highlightedInlineLabel(
                                 singleLine,
                                 fontSize: 13,
-                                color: isRowHovered ? palette.fgPrimary : palette.fgSecondary
+                                color: OrbitStageTraceHierarchy.stepVerbForeground(
+                                    isHovered: isRowHovered,
+                                    isError: false,
+                                    in: palette
+                                )
                             )
                             .lineLimit(1)
                             OrbitMacDisclosureChevron(
@@ -283,7 +313,8 @@ struct OrbitMacStepItemRow: View, Equatable {
                         .padding(.vertical, 2)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .orbitPointingHandCursor()
                     .onHover { hovering in
                         isRowHovered = hovering
                     }
@@ -295,6 +326,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                             fallbackText: trimmed,
                             density: density,
                             compact: true,
+                            isMutedTrace: true,
                             highlightQuery: highlightQuery,
                             subagentEntries: subagentEntries,
                             router: router
@@ -460,7 +492,11 @@ struct OrbitMacStepItemRow: View, Equatable {
                                 } else {
                                     OrbitLucideIcon(OrbitMacStageLogic.lucideGlyph(for: step.iconKind), size: 13)
                                         .foregroundStyle(
-                                            isRowHovered ? palette.fgPrimary : palette.fgSecondary
+                                            OrbitStageTraceHierarchy.stepIconForeground(
+                                                isHovered: isRowHovered,
+                                                isError: false,
+                                                in: palette
+                                            )
                                         )
                                 }
                             }
@@ -470,9 +506,11 @@ struct OrbitMacStepItemRow: View, Equatable {
                         Text(step.verb)
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(
-                                isError
-                                    ? palette.danger
-                                    : (isRowHovered ? palette.fgPrimary : palette.fgSecondary)
+                                OrbitStageTraceHierarchy.stepVerbForeground(
+                                    isHovered: isRowHovered,
+                                    isError: isError,
+                                    in: palette
+                                )
                             )
                             .fixedSize()
                             .layoutPriority(1)
@@ -482,7 +520,11 @@ struct OrbitMacStepItemRow: View, Equatable {
                                 step.target,
                                 fontSize: 12,
                                 design: step.kind == .subagent ? .default : .monospaced,
-                                color: isError ? palette.danger : palette.fgPrimary
+                                color: OrbitStageTraceHierarchy.stepTargetForeground(
+                                    isHovered: isRowHovered,
+                                    isError: isError,
+                                    in: palette
+                                )
                             )
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -493,7 +535,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                                 meta,
                                 fontSize: 11,
                                 design: .monospaced,
-                                color: palette.fgMuted
+                                color: OrbitStageTraceHierarchy.stepMetaForeground(in: palette)
                             )
                             .lineLimit(1)
                         }
@@ -566,7 +608,11 @@ struct OrbitMacStepItemRow: View, Equatable {
                             .foregroundStyle(palette.fgMuted)
                     }
                     .buttonStyle(.plain)
-                    .help(canOpenFileDiff ? OrbitL10n.tr("Open Diff Review") : OrbitL10n.tr("Open File"))
+                    .help(
+                        canOpenFileDiff
+                            ? OrbitL10n.tr("stage.openDiffReview", defaultValue: "Open in Diff Review")
+                            : OrbitL10n.tr("stage.openFileInPanel", defaultValue: "Open File in Side Panel")
+                    )
                 } else if let subagentTarget {
                     Button {
                         router.onOpenSubagent(subagentTarget.id, subagentTarget.role)
@@ -576,7 +622,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                             .foregroundStyle(palette.fgMuted)
                     }
                     .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Inspect Subagent"))
+                    .help(OrbitL10n.tr("stage.openSubagentDetails", defaultValue: "Open subagent details"))
                 }
             }
             .zIndex(1)
@@ -607,12 +653,12 @@ struct OrbitMacStepItemRow: View, Equatable {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(alignment: .top, spacing: 4) {
                             Text("$")
-                                .foregroundStyle(palette.fgMuted)
+                                .foregroundStyle(palette.fgFaint)
                             highlightedInlineLabel(
                                 command,
                                 fontSize: monoFontSize,
                                 design: .monospaced,
-                                color: palette.fgPrimary
+                                color: OrbitStageTraceHierarchy.stepDetailCommandForeground(in: palette)
                             )
                         }
                         if let output = outputPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !output.isEmpty {
@@ -625,7 +671,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                                 bounded.text,
                                 fontSize: monoFontSize,
                                 design: .monospaced,
-                                color: palette.fgSecondary
+                                color: OrbitStageTraceHierarchy.stepDetailBodyForeground(in: palette)
                             )
                             if bounded.wasTruncated {
                                 Button(OrbitL10n.fmt("Show full output (%d KB)", max(1, output.utf8.count / 1024))) {
@@ -635,7 +681,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                                 .font(.system(size: 11, weight: .medium))
                             }
                         } else if status != .running {
-                            Text(OrbitL10n.tr("No output"))
+                            Text(OrbitL10n.tr("stage.noOutput", defaultValue: "(no output)"))
                                 .foregroundStyle(palette.fgMuted)
                         }
                     }
@@ -689,7 +735,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                         highlightedInlineLabel(
                             promptPreview,
                             fontSize: 12,
-                            color: palette.fgSecondary
+                            color: OrbitStageTraceHierarchy.stepDetailBodyForeground(in: palette)
                         )
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 10)
@@ -720,7 +766,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                             formatted,
                             fontSize: monoFontSize,
                             design: .monospaced,
-                            color: palette.fgSecondary
+                            color: OrbitStageTraceHierarchy.stepDetailBodyForeground(in: palette)
                         )
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 10)
@@ -751,9 +797,13 @@ struct OrbitMacStepItemRow: View, Equatable {
         let lower = decision.lowercased()
         let denied = lower.contains("deny") || lower.contains("decline") || lower.contains("reject") || lower.contains("cancel")
         let label: String = {
-            if denied { return OrbitL10n.tr("Denied") }
-            if lower.contains("always") { return OrbitL10n.tr("Always Allowed") }
-            return OrbitL10n.tr("Allowed")
+            if denied { return OrbitL10n.tr("stage.permissionDenied", defaultValue: "denied") }
+            if lower.contains("always") { return OrbitL10n.tr("stage.permissionAlwaysAllowed", defaultValue: "always allowed") }
+            if lower == "allow" || lower == "allow_once" || lower == "accept" {
+                return OrbitL10n.tr("stage.permissionAllowed", defaultValue: "allowed")
+            }
+            let humanized = decision.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            return humanized.isEmpty ? OrbitL10n.tr("stage.resolved", defaultValue: "Resolved") : humanized
         }()
         return HStack(spacing: 6) {
             OrbitLucideIcon(denied ? .circleX : .circleCheck, size: 13)
@@ -762,7 +812,7 @@ struct OrbitMacStepItemRow: View, Equatable {
             highlightedInlineLabel(
                 "\(title) · \(label)",
                 fontSize: 13,
-                color: denied ? palette.danger : palette.fgSecondary
+                color: denied ? palette.danger : palette.fgMuted
             )
             .lineLimit(1)
         }

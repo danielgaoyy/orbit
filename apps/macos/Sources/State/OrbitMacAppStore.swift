@@ -44,7 +44,7 @@ public final class OrbitMacAppStore {
     )
 
     public let fleet = OrbitFleetStore()
-    public let stagePool = OrbitStageStorePool(maxActiveStores: 16, defaultTurnLimit: 40)
+    public let stagePool = OrbitStageStorePool(maxActiveStores: 24, defaultTurnLimit: 24)
     public let composer = OrbitComposerDomainStore()
     public let composerParity = OrbitMacComposerParityState()
     public let sidePanel = OrbitSidePanelScopeStore()
@@ -353,6 +353,14 @@ public final class OrbitMacAppStore {
     @ObservationIgnored
     var selectSessionTask: Task<Void, Never>?
     @ObservationIgnored
+    var hoverPrewarmTask: Task<Void, Never>?
+    @ObservationIgnored
+    var hoverPrewarmScope: OrbitSessionScopeKey?
+    @ObservationIgnored
+    var bootPrewarmTask: Task<Void, Never>?
+    @ObservationIgnored
+    var inFlightPrewarmScopes: Set<OrbitSessionScopeKey> = []
+    @ObservationIgnored
     var sidebarSearchTask: Task<Void, Never>?
     @ObservationIgnored
     var toastClearTask: Task<Void, Never>?
@@ -462,7 +470,9 @@ public final class OrbitMacAppStore {
 
     /// Synchronizes narrow derived scalar observables only when values actually change,
     /// preventing coarse cross-surface `@Observable` invalidations.
-    public func syncDerivedActiveState() {
+    /// Pass `includeFleetWideAggregates: false` on hot session switches so switching between
+    /// conversations avoids scanning every agent across all hosts for archived/organize aggregates.
+    public func syncDerivedActiveState(includeFleetWideAggregates: Bool = true) {
         let nextStore: OrbitStageStore? = {
             guard let scope = activeScope else { return nil }
             return stagePool.existingStore(for: scope)
@@ -486,26 +496,28 @@ public final class OrbitMacAppStore {
         if composer.isAwaitingDecision != nextAwaiting {
             composer.isAwaitingDecision = nextAwaiting
         }
-        let nextArchivedCount = OrbitMacSidebarPresentation.totalArchivedConversationCount(
-            hostDetailsById: fleet.hostDetailsById
-        )
-        if cachedTotalArchivedCount != nextArchivedCount {
-            cachedTotalArchivedCount = nextArchivedCount
-        }
-        var nextOrganizeByKey: [String: FfiWorkspaceOrganizeStatus] = [:]
-        for (hostId, detail) in fleet.hostDetailsById where !detail.workspaceOrganizeStatus.isEmpty {
-            for (rawRoot, status) in detail.workspaceOrganizeStatus {
-                let effectiveRoot = status.projectRoot.isEmpty ? rawRoot : status.projectRoot
-                let normRoot = OrbitProjectMatcher.normalizeProjectPath(effectiveRoot)
-                nextOrganizeByKey["\(hostId)::\(normRoot)"] = status
-                let normRaw = OrbitProjectMatcher.normalizeProjectPath(rawRoot)
-                if normRaw != normRoot {
-                    nextOrganizeByKey["\(hostId)::\(normRaw)"] = status
+        if includeFleetWideAggregates {
+            let nextArchivedCount = OrbitMacSidebarPresentation.totalArchivedConversationCount(
+                hostDetailsById: fleet.hostDetailsById
+            )
+            if cachedTotalArchivedCount != nextArchivedCount {
+                cachedTotalArchivedCount = nextArchivedCount
+            }
+            var nextOrganizeByKey: [String: FfiWorkspaceOrganizeStatus] = [:]
+            for (hostId, detail) in fleet.hostDetailsById where !detail.workspaceOrganizeStatus.isEmpty {
+                for (rawRoot, status) in detail.workspaceOrganizeStatus {
+                    let effectiveRoot = status.projectRoot.isEmpty ? rawRoot : status.projectRoot
+                    let normRoot = OrbitProjectMatcher.normalizeProjectPath(effectiveRoot)
+                    nextOrganizeByKey["\(hostId)::\(normRoot)"] = status
+                    let normRaw = OrbitProjectMatcher.normalizeProjectPath(rawRoot)
+                    if normRaw != normRoot {
+                        nextOrganizeByKey["\(hostId)::\(normRaw)"] = status
+                    }
                 }
             }
-        }
-        if cachedOrganizeStatusByProjectKey != nextOrganizeByKey {
-            cachedOrganizeStatusByProjectKey = nextOrganizeByKey
+            if cachedOrganizeStatusByProjectKey != nextOrganizeByKey {
+                cachedOrganizeStatusByProjectKey = nextOrganizeByKey
+            }
         }
         let nextActiveCwd = activeCwd
         if activeCwdScalar != nextActiveCwd {

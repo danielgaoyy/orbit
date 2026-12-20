@@ -153,7 +153,7 @@ extension OrbitMacCodeEditorView {
             let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(target, cwd: sc.effectiveCwd)
             sc.openInspectorTab(
                 .review,
-                title: OrbitL10n.tr("Review"),
+                title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"),
                 targetId: rel.isEmpty ? target : rel,
                 store: store
             )

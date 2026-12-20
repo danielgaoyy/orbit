@@ -333,7 +333,7 @@ public struct OrbitMacComposerPlanShelfView: View {
                                     reduceMotion: reduceMotion
                                 )
 
-                                Text(OrbitL10n.tr("Plan"))
+                                Text(OrbitL10n.tr("plan.label", defaultValue: "Plan"))
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(palette.fgPrimary)
 

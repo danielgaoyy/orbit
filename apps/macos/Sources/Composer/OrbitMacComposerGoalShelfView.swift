@@ -9,6 +9,7 @@ public struct OrbitMacComposerGoalShelfView: View {
     @Bindable var preferences: OrbitMacWindowPreferences
     public let hostId: String
     public let agentId: String
+    public var bottomSpacing: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -31,12 +32,14 @@ public struct OrbitMacComposerGoalShelfView: View {
         store: OrbitMacAppStore,
         preferences: OrbitMacWindowPreferences,
         hostId: String,
-        agentId: String
+        agentId: String,
+        bottomSpacing: CGFloat = 0
     ) {
         self.store = store
         self.preferences = preferences
         self.hostId = hostId
         self.agentId = agentId
+        self.bottomSpacing = bottomSpacing
     }
 
     public var body: some View {
@@ -366,6 +369,7 @@ public struct OrbitMacComposerGoalShelfView: View {
                 .onHover { hovering in
                     isHovered = hovering
                 }
+                .padding(.bottom, bottomSpacing)
                 .environment(\.orbitPalette, palette)
             }
         }

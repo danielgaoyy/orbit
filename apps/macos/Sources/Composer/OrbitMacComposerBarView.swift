@@ -99,11 +99,12 @@ struct OrbitMacComposerBarView: View {
             || !inlineMentionRecords.isEmpty
         let shelfVisibilitySignature = "\(store.isDraftNewSession)|\(activeStageStore != nil)|\(hasDockGoalRun)|\(!queuedPrompts.isEmpty)|\(voiceController.isRecording)"
 
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
             // MARK: Top Shelves Above Floating Liquid Glass Composer Pill (740pt Column)
 
             if store.isDraftNewSession {
                 OrbitMacComposerHeroHeaderView(store: store, preferences: preferences)
+                    .padding(.bottom, 8)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
@@ -111,7 +112,8 @@ struct OrbitMacComposerBarView: View {
                 OrbitMacComposerPlanShelfView(
                     store: store,
                     preferences: preferences,
-                    stageStore: stageStore
+                    stageStore: stageStore,
+                    bottomSpacing: 8
                 )
                 .id(stageStore.scope.storageKey)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -122,7 +124,8 @@ struct OrbitMacComposerBarView: View {
                     store: store,
                     preferences: preferences,
                     hostId: scope.hostId,
-                    agentId: scope.agentId
+                    agentId: scope.agentId,
+                    bottomSpacing: 8
                 )
                 .id("\(scope.hostId)::\(scope.agentId)")
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -136,6 +139,7 @@ struct OrbitMacComposerBarView: View {
                     agentId: scope.agentId,
                     queuedPrompts: queuedPrompts
                 )
+                .padding(.bottom, 8)
                 .id("\(scope.hostId)::\(scope.agentId)")
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }

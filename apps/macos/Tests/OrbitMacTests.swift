@@ -8665,4 +8665,120 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertNil(store.ui.dirtyFileDraft(forKey: "h_old::/tmp/repo::a.swift"))
         XCTAssertNil(store.ui.etagForDirtyFile(forKey: "h_old::/tmp/repo::a.swift"))
     }
+
+    @MainActor
+    func testComposerBottomFadeVeilGeometryScrollbarClearanceAndZeroPhantomDockSpacing() throws {
+        // 1. Hosting view top shadow-bleed padding is subtracted so `bottomDockInset` equals
+        //    the exact visible top rim of the Composer / Plan Shelf / Decision Dock.
+        XCTAssertEqual(
+            OrbitStageBottomDockLayout.visibleDockHeight(forHostingViewHeight: 130),
+            130 - OrbitStageBottomDockLayout.topShadowBleedPadding,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            OrbitStageBottomDockLayout.visibleDockHeight(forHostingViewHeight: 8),
+            0,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            OrbitStageBottomDockLayout.visibleDockHeight(forHostingViewHeight: .nan),
+            0,
+            accuracy: 0.01
+        )
+
+        // 2. Bottom fade veil tucks 2pt seamlessly under the Composer/Plan rim with solid
+        //    canvas backing down to y=0 (zero gap where dark text snaps back) and clears
+        //    the macOS vertical scrollbar track when Overview is hidden.
+        let withoutOverview = OrbitMacStageBottomFadeMetrics.resolve(
+            visibleDockHeight: 118,
+            overviewReserveWidth: 0
+        )
+        XCTAssertEqual(withoutOverview.fadeHeight, OrbitMacStageBottomFadeMetrics.defaultFadeHeight, accuracy: 0.01)
+        XCTAssertEqual(
+            withoutOverview.solidBackingHeight,
+            118 - OrbitMacStageBottomFadeMetrics.topRimTuckOverlap,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            withoutOverview.trailingInset,
+            OrbitMacStageBottomFadeMetrics.scrollbarClearance,
+            accuracy: 0.01
+        )
+
+        // 3. When the Overview HUD is docked (320pt), trailing inset clears both Overview
+        //    and the far-right vertical scrollbar.
+        let withOverview = OrbitMacStageBottomFadeMetrics.resolve(
+            visibleDockHeight: 296,
+            overviewReserveWidth: OrbitMacStageOverviewLogic.dockReserveWidth
+        )
+        XCTAssertEqual(
+            withOverview.solidBackingHeight,
+            296 - OrbitMacStageBottomFadeMetrics.topRimTuckOverlap,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            withOverview.trailingInset,
+            OrbitMacStageOverviewLogic.dockReserveWidth,
+            accuracy: 0.01
+        )
+
+        // 4. Hidden LiveStall / Failover / PendingDecisions / PlanShelf views inside a `spacing: 0`
+        //    bottom dock stack contribute 0pt phantom vertical height above the Composer.
+        let store = OrbitMacAppStore()
+        let prefs = OrbitMacWindowPreferences()
+        let scope = OrbitSessionScopeKey(hostId: "local", agentId: "ag-fade-test")
+        let stageStore = OrbitStageStore(scope: scope)
+
+        let baselineHost = NSHostingView(
+            rootView: Color.clear
+                .frame(width: 600, height: 100)
+                .padding(.top, OrbitStageBottomDockLayout.topShadowBleedPadding)
+                .padding(.bottom, OrbitStageBottomDockLayout.bottomPadding)
+        )
+        let stackedHost = NSHostingView(
+            rootView: VStack(spacing: 0) {
+                OrbitMacStageLiveStallBanner(
+                    store: store,
+                    stageStore: stageStore,
+                    scope: scope,
+                    bottomSpacing: 10
+                )
+                .frame(maxWidth: 600)
+                OrbitMacStageFailoverDock(
+                    store: store,
+                    preferences: prefs,
+                    hostId: scope.hostId,
+                    agentId: scope.agentId,
+                    bottomSpacing: 10
+                )
+                .frame(maxWidth: 600)
+                OrbitMacStagePendingDecisionsDeck(
+                    store: store,
+                    preferences: prefs,
+                    stageStore: stageStore,
+                    hostId: scope.hostId,
+                    agentId: scope.agentId,
+                    bottomSpacing: 10
+                )
+                .frame(maxWidth: 600)
+                OrbitMacComposerPlanShelfView(
+                    store: store,
+                    preferences: prefs,
+                    stageStore: stageStore,
+                    bottomSpacing: 8
+                )
+                .frame(maxWidth: 600)
+                Color.clear
+                    .frame(width: 600, height: 100)
+            }
+            .padding(.top, OrbitStageBottomDockLayout.topShadowBleedPadding)
+            .padding(.bottom, OrbitStageBottomDockLayout.bottomPadding)
+        )
+        XCTAssertEqual(
+            stackedHost.fittingSize.height,
+            baselineHost.fittingSize.height,
+            accuracy: 0.5,
+            "Inactive bottom-dock banners/decks/plan-shelf must contribute 0pt phantom height above the Composer"
+        )
+    }
 }

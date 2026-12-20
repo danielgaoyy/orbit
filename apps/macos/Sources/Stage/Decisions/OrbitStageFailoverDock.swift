@@ -10,6 +10,7 @@ public struct OrbitMacStageFailoverDock: View {
     @Bindable var preferences: OrbitMacWindowPreferences
     public let hostId: String
     public let agentId: String
+    public var bottomSpacing: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -24,12 +25,14 @@ public struct OrbitMacStageFailoverDock: View {
         store: OrbitMacAppStore,
         preferences: OrbitMacWindowPreferences,
         hostId: String,
-        agentId: String
+        agentId: String,
+        bottomSpacing: CGFloat = 0
     ) {
         self.store = store
         self.preferences = preferences
         self.hostId = hostId
         self.agentId = agentId
+        self.bottomSpacing = bottomSpacing
     }
 
     private struct QuotaTriggerSignature: Equatable {
@@ -167,6 +170,7 @@ public struct OrbitMacStageFailoverDock: View {
         Group {
             if let failover = activeFailover, !isDismissedLocally {
                 failoverCard(for: failover, palette: palette)
+                    .padding(.bottom, bottomSpacing)
                     .transition(
                         reduceMotion
                             ? .opacity

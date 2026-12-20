@@ -237,11 +237,13 @@ final class OrbitStageContainerViewController: NSViewController {
         // Gate bottom dock inset reactions strictly on visible laid-out height changes
         // without calling synchronous `fittingSize` inside `viewDidLayout()`.
         if let bottomHost = bottomDockHostingView, !bottomHost.isHidden {
-            let dockHeight = bottomHost.frame.height
-            if dockHeight > 1.0, abs(lastMeasuredBottomDockHeight - dockHeight) > 1.0 {
-                lastMeasuredBottomDockHeight = dockHeight
+            let visibleDockHeight = OrbitStageBottomDockLayout.visibleDockHeight(
+                forHostingViewHeight: bottomHost.frame.height
+            )
+            if visibleDockHeight > 1.0, abs(lastMeasuredBottomDockHeight - visibleDockHeight) > 1.0 {
+                lastMeasuredBottomDockHeight = visibleDockHeight
                 let needsSchedule = pendingDockInsetHeight == nil
-                pendingDockInsetHeight = dockHeight
+                pendingDockInsetHeight = visibleDockHeight
                 if needsSchedule {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, let height = self.pendingDockInsetHeight else { return }
@@ -758,6 +760,20 @@ private struct OrbitStageEmptyStateView: View {
     }
 }
 
+enum OrbitStageBottomDockLayout {
+    /// Unclipped top breathing room inside `bottomDockHostingView` so macOS 26 Liquid Glass rims
+    /// and macOS 14–15 soft drop shadows above the topmost dock surface never clip at the host edge.
+    /// Subtracted when computing `visibleDockHeight` so `bottomDockInset` equals the exact visible
+    /// top border of the topmost dock card (Composer, Plan Shelf, Goal Shelf, Queue, or Decision).
+    static let topShadowBleedPadding: CGFloat = 12
+    static let bottomPadding: CGFloat = 18
+
+    static func visibleDockHeight(forHostingViewHeight hostingHeight: CGFloat) -> CGFloat {
+        guard hostingHeight.isFinite, hostingHeight > 0 else { return 0 }
+        return max(0, hostingHeight - topShadowBleedPadding)
+    }
+}
+
 private struct OrbitStageBottomDockView: View {
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
@@ -769,14 +785,19 @@ private struct OrbitStageBottomDockView: View {
         let palette = preferences.resolvedPalette(for: colorScheme)
 
         OrbitLiquidGlassGroup(spacing: 10) {
-            VStack(spacing: 10) {
+            // Use `spacing: 0` and apply per-card bottom spacing strictly inside active card
+            // branches so hidden Live Stall / Failover / Pending Decision overlays contribute
+            // exactly 0pt height above the Composer (eliminating phantom top air that detached
+            // the bottom scroll fade from the Composer/Plan Shelf top rim).
+            VStack(spacing: 0) {
                 if !store.isDraftNewSession,
                    let scope = store.activeScope,
                    let stageStore = store.activeStageStore {
                     OrbitMacStageLiveStallBanner(
                         store: store,
                         stageStore: stageStore,
-                        scope: scope
+                        scope: scope,
+                        bottomSpacing: 10
                     )
                     .frame(maxWidth: preferences.density.stageMaxReadingWidth)
 
@@ -784,7 +805,8 @@ private struct OrbitStageBottomDockView: View {
                         store: store,
                         preferences: preferences,
                         hostId: scope.hostId,
-                        agentId: scope.agentId
+                        agentId: scope.agentId,
+                        bottomSpacing: 10
                     )
                     .frame(maxWidth: preferences.density.stageMaxReadingWidth)
 
@@ -793,7 +815,8 @@ private struct OrbitStageBottomDockView: View {
                         preferences: preferences,
                         stageStore: stageStore,
                         hostId: scope.hostId,
-                        agentId: scope.agentId
+                        agentId: scope.agentId,
+                        bottomSpacing: 10
                     )
                     .frame(maxWidth: preferences.density.stageMaxReadingWidth)
                 }
@@ -808,8 +831,8 @@ private struct OrbitStageBottomDockView: View {
         }
         .padding(.leading, 34)
         .padding(.trailing, 34 + hostState.overviewReserveWidth)
-        .padding(.top, 12)
-        .padding(.bottom, 18)
+        .padding(.top, OrbitStageBottomDockLayout.topShadowBleedPadding)
+        .padding(.bottom, OrbitStageBottomDockLayout.bottomPadding)
         .frame(maxWidth: .infinity)
         .environment(\.orbitPalette, palette)
         .environment(\.orbitDensity, preferences.density)

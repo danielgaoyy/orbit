@@ -207,6 +207,7 @@ public struct OrbitMacComposerPlanShelfView: View {
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
     @Bindable var stageStore: OrbitStageStore
+    public var bottomSpacing: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -241,11 +242,13 @@ public struct OrbitMacComposerPlanShelfView: View {
     public init(
         store: OrbitMacAppStore,
         preferences: OrbitMacWindowPreferences,
-        stageStore: OrbitStageStore
+        stageStore: OrbitStageStore,
+        bottomSpacing: CGFloat = 0
     ) {
         self.store = store
         self.preferences = preferences
         self.stageStore = stageStore
+        self.bottomSpacing = bottomSpacing
     }
 
     public var body: some View {
@@ -431,6 +434,7 @@ public struct OrbitMacComposerPlanShelfView: View {
                 }
                 .opacity(hasPendingDecisions ? 0.72 : 1.0)
                 .orbitLiquidGlassSurface(cornerRadius: 16)
+                .padding(.bottom, bottomSpacing)
                 .environment(\.orbitPalette, palette)
             }
         }

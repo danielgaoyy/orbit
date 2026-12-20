@@ -35,28 +35,67 @@ struct OrbitMacStageTopPaginationOverlay: View {
     }
 }
 
-/// 24pt non-hit-testing bottom scroll fade mask so scrolling turns soften cleanly behind the floating Composer.
+/// Pure layout metrics for the Stage bottom scroll veil so the feather meets the topmost visible
+/// Composer / Plan / Decision rim cleanly with zero gap while clearing the macOS vertical scrollbar
+/// and any docked Overview panel on the trailing edge.
+struct OrbitMacStageBottomFadeMetrics: Equatable {
+    static let scrollbarClearance: CGFloat = 20
+    static let defaultFadeHeight: CGFloat = 28
+    static let topRimTuckOverlap: CGFloat = 2
+
+    let fadeHeight: CGFloat
+    let solidBackingHeight: CGFloat
+    let trailingInset: CGFloat
+
+    static func resolve(
+        visibleDockHeight: CGFloat,
+        overviewReserveWidth: CGFloat
+    ) -> OrbitMacStageBottomFadeMetrics {
+        let clampedDock = visibleDockHeight.isFinite ? max(0, visibleDockHeight) : 0
+        let clampedOverview = overviewReserveWidth.isFinite ? max(0, overviewReserveWidth) : 0
+        return OrbitMacStageBottomFadeMetrics(
+            fadeHeight: defaultFadeHeight,
+            solidBackingHeight: max(0, clampedDock - topRimTuckOverlap),
+            trailingInset: max(scrollbarClearance, clampedOverview)
+        )
+    }
+}
+
+/// Non-hit-testing bottom scroll veil that seamlessly feathers scrolling turns into `canvasColor`
+/// right at the topmost visible edge of the floating Composer / Plan / Decision dock, with a solid
+/// `canvasColor` backing behind the dock area so scrolled text never snaps back in a gap, never
+/// peeks through rounded Liquid Glass corners or the bottom margin, and clears the right scrollbar.
 struct OrbitMacStageBottomFadeMaskOverlay: View {
     @Bindable var controller: OrbitMacStageConversationController
     let canvasColor: Color
 
     var body: some View {
-        if !controller.isNearBottom {
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                LinearGradient(
-                    colors: [
-                        canvasColor.opacity(0),
-                        canvasColor,
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 24)
-                .padding(.bottom, max(64, controller.bottomDockInset - 20))
+        let metrics = OrbitMacStageBottomFadeMetrics.resolve(
+            visibleDockHeight: controller.bottomDockInset,
+            overviewReserveWidth: controller.overviewReserveWidth
+        )
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            LinearGradient(
+                stops: [
+                    .init(color: canvasColor.opacity(0.0), location: 0.0),
+                    .init(color: canvasColor.opacity(0.55), location: 0.48),
+                    .init(color: canvasColor.opacity(0.92), location: 0.82),
+                    .init(color: canvasColor, location: 1.0),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: metrics.fadeHeight)
+
+            if metrics.solidBackingHeight > 0 {
+                canvasColor
+                    .frame(height: metrics.solidBackingHeight)
             }
-            .allowsHitTesting(false)
         }
+        .padding(.trailing, metrics.trailingInset)
+        .ignoresSafeArea(edges: .bottom)
+        .allowsHitTesting(false)
     }
 }
 
@@ -263,6 +302,7 @@ struct OrbitMacStageLiveStallBanner: View {
     @Bindable var store: OrbitMacAppStore
     let stageStore: OrbitStageStore?
     let scope: OrbitSessionScopeKey
+    var bottomSpacing: CGFloat = 0
 
     @Environment(\.orbitPalette) private var palette
     @State private var activeStall: OrbitLiveStallState?
@@ -291,6 +331,7 @@ struct OrbitMacStageLiveStallBanner: View {
         Group {
             if running, let stall = activeStall {
                 stallBannerView(stall: stall)
+                    .padding(.bottom, bottomSpacing)
             }
         }
         .task(id: "\(scope.storageKey)::\(running)::\(isVisible)::\(offline)::\(queuedCount)") {
@@ -455,18 +496,20 @@ struct OrbitMacStageFloatingDockOverlay: View {
 
     var body: some View {
         OrbitLiquidGlassGroup(spacing: 8) {
-            VStack(spacing: 8) {
+            VStack(spacing: 0) {
                 OrbitMacStageLiveStallBanner(
                     store: store,
                     stageStore: stageStore,
-                    scope: scope
+                    scope: scope,
+                    bottomSpacing: 8
                 )
 
                 OrbitMacStageFailoverDock(
                     store: store,
                     preferences: preferences,
                     hostId: scope.hostId,
-                    agentId: scope.agentId
+                    agentId: scope.agentId,
+                    bottomSpacing: 8
                 )
 
                 if includePendingDecisions, let stageStore {
@@ -483,7 +526,7 @@ struct OrbitMacStageFloatingDockOverlay: View {
         .frame(maxWidth: maxColumnWidth)
         .padding(.leading, horizontalInset)
         .padding(.trailing, horizontalInset + trailingReserve)
-        .padding(.bottom, max(96, controller.bottomDockInset + 8))
+        .padding(.bottom, max(96, controller.bottomDockInset + 10))
     }
 }
 
@@ -496,18 +539,20 @@ struct OrbitMacStageCompactDecisionFooter: View {
 
     var body: some View {
         OrbitLiquidGlassGroup(spacing: 8) {
-            VStack(spacing: 6) {
+            VStack(spacing: 0) {
                 OrbitMacStageLiveStallBanner(
                     store: store,
                     stageStore: stageStore,
-                    scope: scope
+                    scope: scope,
+                    bottomSpacing: 6
                 )
 
                 OrbitMacStageFailoverDock(
                     store: store,
                     preferences: preferences,
                     hostId: scope.hostId,
-                    agentId: scope.agentId
+                    agentId: scope.agentId,
+                    bottomSpacing: 6
                 )
 
                 if let stageStore {
@@ -538,7 +583,7 @@ struct OrbitMacStageJumpToLatestOverlay: View {
         let showButton = !controller.isNearBottom && (stageStore?.hasTurns == true)
         let isRunning = showButton && (stageStore?.agentCard?.isForegroundRunning ?? false)
         let shouldPulse = isRunning && !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
-        let bottomInset: CGFloat = compactMode ? 16 : max(96, controller.bottomDockInset - 2)
+        let bottomInset: CGFloat = compactMode ? 16 : max(96, controller.bottomDockInset + 12)
         let trailingInset: CGFloat = compactMode ? 0 : controller.overviewReserveWidth
 
         VStack {

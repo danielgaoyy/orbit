@@ -23,7 +23,7 @@ final class OrbitMacStageConversationController {
     var activeVisibleTurnKey: String?
     var visibleTurnRange: ClosedRange<Int>?
     var highlightedTurnKey: String?
-    var bottomDockInset: CGFloat = 140
+    var bottomDockInset: CGFloat = 118
     var overviewReserveWidth: CGFloat = 0
 
     func openFindBar() {
@@ -79,7 +79,9 @@ struct OrbitMacStageBottomSpacer: View {
     let isLastTurnStreamingWithoutFooter: Bool
 
     var body: some View {
-        let baseInset: CGFloat = compactMode ? 24 : max(124, controller.bottomDockInset + 16)
+        // Keep the last turn's footer slightly above the 28pt bottom scroll feather when resting
+        // at bottom so resting turns stay 100% crisp while scrolling up glides seamlessly into the veil.
+        let baseInset: CGFloat = compactMode ? 24 : max(112, controller.bottomDockInset + 30)
         // Reserve +36pt (`14pt` inner gap + `22pt` footer bar) while the last turn is actively streaming
         // without a footer so when streaming ends and `OrbitMacTurnFooterView` mounts, net height delta is 0pt.
         let streamingFooterCushion: CGFloat = (!compactMode && isLastTurnStreamingWithoutFooter) ? 36 : 0

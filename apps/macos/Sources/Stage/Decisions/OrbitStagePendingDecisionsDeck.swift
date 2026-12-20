@@ -141,6 +141,7 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
     public let hostId: String
     public let agentId: String
     public var isInspectorSurface: Bool
+    public var bottomSpacing: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -159,7 +160,8 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
         stageStore: OrbitStageStore,
         hostId: String,
         agentId: String,
-        isInspectorSurface: Bool = false
+        isInspectorSurface: Bool = false,
+        bottomSpacing: CGFloat = 0
     ) {
         self.store = store
         self.preferences = preferences
@@ -167,6 +169,7 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
         self.hostId = hostId
         self.agentId = agentId
         self.isInspectorSurface = isInspectorSurface
+        self.bottomSpacing = bottomSpacing
     }
 
     private var sessionCwd: String {
@@ -469,78 +472,83 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
             activeItem: activeItem
         )
 
-        OrbitLiquidGlassGroup(spacing: 8) {
-            VStack(spacing: 8) {
-                if let plan {
-                    OrbitMacEditablePlanApprovalCard(
-                        store: store,
-                        preferences: preferences,
-                        requestId: plan.requestId,
-                        title: plan.title,
-                        planPayload: plan.payload,
-                        allowedDecisions: plan.allowedDecisions,
-                        hostId: hostId,
-                        agentId: agentId,
-                        externalShortcutState: shortcutState
-                    )
-                    .id("plan:\(hostId):\(agentId):\(plan.requestId)")
-                }
-
-                if let activeItem {
-                    Group {
-                        switch activeItem {
-                        case let .permission(queueKey, _, _, targetHostId, targetAgentId, targetCwd, requestId, title, commandOrPath, detail, allowedDecisions, guardianAssessment, planApproval, diffFiles, subagent):
-                            OrbitDecisionPermissionCard(
+        Group {
+            if hasAnyActiveCard {
+                OrbitLiquidGlassGroup(spacing: 8) {
+                    VStack(spacing: 8) {
+                        if let plan {
+                            OrbitMacEditablePlanApprovalCard(
                                 store: store,
                                 preferences: preferences,
-                                targetHostId: targetHostId,
-                                targetAgentId: targetAgentId,
-                                targetCwd: targetCwd,
-                                requestId: requestId,
-                                title: title,
-                                commandOrPath: commandOrPath,
-                                detail: detail,
-                                allowedDecisions: allowedDecisions,
-                                guardianAssessment: guardianAssessment,
-                                isPlanApproval: planApproval != nil,
-                                diffFiles: diffFiles,
-                                subagent: subagent,
-                                queueIndex: activeIdx,
-                                queueTotal: queue.count,
-                                safeBatchCount: safeBatch.count,
-                                isBatchSubmitting: isBatchSubmitting,
-                                shortcutState: shortcutState,
-                                onStepPrev: { stepQueue(-1, queue: queue, currentIndex: activeIdx) },
-                                onStepNext: { stepQueue(1, queue: queue, currentIndex: activeIdx) },
-                                onApproveSafeBatch: { approveSafeBatch(safeBatch) }
+                                requestId: plan.requestId,
+                                title: plan.title,
+                                planPayload: plan.payload,
+                                allowedDecisions: plan.allowedDecisions,
+                                hostId: hostId,
+                                agentId: agentId,
+                                externalShortcutState: shortcutState
                             )
-                            .id(queueKey)
+                            .id("plan:\(hostId):\(agentId):\(plan.requestId)")
+                        }
 
-                        case let .question(queueKey, _, _, targetHostId, targetAgentId, requestId, questions):
-                            OrbitDecisionQuestionCard(
-                                store: store,
-                                targetHostId: targetHostId,
-                                targetAgentId: targetAgentId,
-                                requestId: requestId,
-                                questions: questions,
-                                draft: Binding(
-                                    get: { questionDrafts[queueKey] ?? OrbitQuestionDraftState() },
-                                    set: { questionDrafts[queueKey] = $0 }
-                                ),
-                                queueIndex: activeIdx,
-                                queueTotal: queue.count,
-                                hasPrimaryPlanApproval: plan != nil,
-                                shortcutState: shortcutState,
-                                onStepPrev: { stepQueue(-1, queue: queue, currentIndex: activeIdx) },
-                                onStepNext: { stepQueue(1, queue: queue, currentIndex: activeIdx) },
-                                onSubmitted: {
-                                    questionDrafts.removeValue(forKey: queueKey)
+                        if let activeItem {
+                            Group {
+                                switch activeItem {
+                                case let .permission(queueKey, _, _, targetHostId, targetAgentId, targetCwd, requestId, title, commandOrPath, detail, allowedDecisions, guardianAssessment, planApproval, diffFiles, subagent):
+                                    OrbitDecisionPermissionCard(
+                                        store: store,
+                                        preferences: preferences,
+                                        targetHostId: targetHostId,
+                                        targetAgentId: targetAgentId,
+                                        targetCwd: targetCwd,
+                                        requestId: requestId,
+                                        title: title,
+                                        commandOrPath: commandOrPath,
+                                        detail: detail,
+                                        allowedDecisions: allowedDecisions,
+                                        guardianAssessment: guardianAssessment,
+                                        isPlanApproval: planApproval != nil,
+                                        diffFiles: diffFiles,
+                                        subagent: subagent,
+                                        queueIndex: activeIdx,
+                                        queueTotal: queue.count,
+                                        safeBatchCount: safeBatch.count,
+                                        isBatchSubmitting: isBatchSubmitting,
+                                        shortcutState: shortcutState,
+                                        onStepPrev: { stepQueue(-1, queue: queue, currentIndex: activeIdx) },
+                                        onStepNext: { stepQueue(1, queue: queue, currentIndex: activeIdx) },
+                                        onApproveSafeBatch: { approveSafeBatch(safeBatch) }
+                                    )
+                                    .id(queueKey)
+
+                                case let .question(queueKey, _, _, targetHostId, targetAgentId, requestId, questions):
+                                    OrbitDecisionQuestionCard(
+                                        store: store,
+                                        targetHostId: targetHostId,
+                                        targetAgentId: targetAgentId,
+                                        requestId: requestId,
+                                        questions: questions,
+                                        draft: Binding(
+                                            get: { questionDrafts[queueKey] ?? OrbitQuestionDraftState() },
+                                            set: { questionDrafts[queueKey] = $0 }
+                                        ),
+                                        queueIndex: activeIdx,
+                                        queueTotal: queue.count,
+                                        hasPrimaryPlanApproval: plan != nil,
+                                        shortcutState: shortcutState,
+                                        onStepPrev: { stepQueue(-1, queue: queue, currentIndex: activeIdx) },
+                                        onStepNext: { stepQueue(1, queue: queue, currentIndex: activeIdx) },
+                                        onSubmitted: {
+                                            questionDrafts.removeValue(forKey: queueKey)
+                                        }
+                                    )
+                                    .id(queueKey)
                                 }
-                            )
-                            .id(queueKey)
+                            }
                         }
                     }
                 }
+                .padding(.bottom, bottomSpacing)
             }
         }
         .background(

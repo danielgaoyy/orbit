@@ -2429,6 +2429,20 @@ final class OrbitMacTests: XCTestCase {
 
         let scrollView = try XCTUnwrap(findScrollView(in: host), "Stage view must host an NSScrollView")
         let docView = try XCTUnwrap(scrollView.documentView)
+        // Wait for progressive tail backfill + initial bottom settle to quiesce deterministically even on slower CI VMs.
+        var lastObservedHeight = docView.frame.height
+        var stablePasses = 0
+        let settleDeadline = Date().addingTimeInterval(1.0)
+        while Date() < settleDeadline && stablePasses < 2 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            let nextHeight = docView.frame.height
+            if abs(nextHeight - lastObservedHeight) <= 0.5 && nextHeight > 0 {
+                stablePasses += 1
+            } else {
+                stablePasses = 0
+                lastObservedHeight = nextHeight
+            }
+        }
         let initialDocHeight = docView.frame.height
         let visibleHeight = scrollView.contentView.bounds.height
         XCTAssertGreaterThan(initialDocHeight, visibleHeight + 400, "18 multi-line turns must overflow viewport")

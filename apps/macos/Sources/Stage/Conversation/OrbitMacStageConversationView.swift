@@ -668,10 +668,23 @@ struct OrbitMacStageConversationView: View {
         .task(id: deepLinkJumpTaskId) {
             await handlePendingJumpIfNeeded()
         }
-        .task(id: "\(scopeKey)::\(currentTurns.count)::\(shouldWindowLongTranscript)") {
+        .onChange(of: currentTurns.count) { oldCount, newCount in
+            // If an active conversation grows across `windowingTurnThreshold` (e.g. 8 -> 9 turns)
+            // during live chat, all earlier turns are already mounted — mark progressive backfill
+            // complete so turns 0..N never collapse back into placeholders mid-session.
+            if !compactMode,
+               !shouldWindowLongTranscript,
+               oldCount > 0,
+               oldCount <= Self.windowingTurnThreshold,
+               newCount > Self.windowingTurnThreshold,
+               progressiveMountState?.scopeKey != scopeKey {
+                progressiveMountState = (scopeKey: scopeKey, startIndex: 0)
+            }
+        }
+        .task(id: "\(scopeKey)::\(needsProgressiveTailMount && !shouldWindowLongTranscript)") {
             guard !compactMode,
                   !shouldWindowLongTranscript,
-                  currentTurns.count > Self.windowingTurnThreshold,
+                  needsProgressiveTailMount,
                   effectiveTailStartIndex > 0 else {
                 return
             }
@@ -684,6 +697,9 @@ struct OrbitMacStageConversationView: View {
             }
             while nextStart > 0 && !Task.isCancelled {
                 guard effectiveScope?.storageKey ?? "__none__" == targetScope else { return }
+                if let current = progressiveMountState, current.scopeKey == targetScope, current.startIndex <= 0 {
+                    return
+                }
                 if OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                     do {
                         try await Task.sleep(nanoseconds: 24_000_000)

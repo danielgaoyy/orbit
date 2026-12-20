@@ -92,7 +92,7 @@ public enum OrbitStageRichTextBuilder {
             bold: bold,
             italic: italic
         )
-        if let hit = fontVariantCache.withLock({ $0[key]?.font }) {
+        if let hit = fontVariantCache.withLock({ $0[key] })?.font {
             return hit
         }
         var traits: NSFontDescriptor.SymbolicTraits = base.fontDescriptor.symbolicTraits

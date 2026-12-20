@@ -48,9 +48,9 @@ struct OrbitMacStageScrollObserverBridge: View {
                     controller.activeVisibleTurnKey = activeKey
                 }
             },
-            onVisibleTurnRangeChanged: { nextRange in
-                if controller.visibleTurnRange != nextRange {
-                    controller.visibleTurnRange = nextRange
+            onVisibleTurnWindowChanged: { nextWindow in
+                if controller.visibleTurnWindow != nextWindow {
+                    controller.visibleTurnWindow = nextWindow
                 }
             },
             onFallbackScrollToTurn: onFallbackScrollToTurn,
@@ -114,7 +114,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
     let anchorRegistry: OrbitMacStageTurnAnchorRegistry
     let onNearBottomChanged: (Bool) -> Void
     let onActiveTurnChanged: (String?) -> Void
-    let onVisibleTurnRangeChanged: (ClosedRange<Int>?) -> Void
+    let onVisibleTurnWindowChanged: (OrbitVisibleTurnWindow?) -> Void
     let onFallbackScrollToTurn: (String) -> Void
     let onReachedTop: () -> Void
 
@@ -148,7 +148,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
         private var onNearBottom: ((Bool) -> Void)?
         private var onActiveTurnChanged: ((String?) -> Void)?
-        private var onVisibleTurnRangeChanged: ((ClosedRange<Int>?) -> Void)?
+        private var onVisibleTurnWindowChanged: ((OrbitVisibleTurnWindow?) -> Void)?
         private var onFallbackScrollToTurn: ((String) -> Void)?
         private var onTop: (() -> Void)?
         private var orderedTurnKeys: [String] = []
@@ -170,6 +170,8 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private var lastReportedActiveTurnKey: String?
         private var lastActiveTurnPublishMediaTime: CFTimeInterval = 0
         private var lastReportedVisibleRange: ClosedRange<Int>?
+        private var lastReportedVisibleWindow: OrbitVisibleTurnWindow?
+        private var lastReportedVisibleTurnCount: Int = 0
 
         private var isPinnedToBottom: Bool = true
         private var isLiveScrolling: Bool = false
@@ -182,20 +184,16 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private var topPaginationLatched: Bool = false
         private var initialScrollToken: UInt64 = 0
 
-        private struct PrependSnapshot {
-            let anchorTurnKey: String?
-            let anchorPrevMinY: CGFloat
-            let anchorIntraOffsetY: CGFloat
-            let prevHeight: CGFloat
-            let prevOriginY: CGFloat
-            let token: UInt64
-        }
+        private static let prependQuietSettleDelay: TimeInterval = 0.18
+        private static let prependMaxStabilizeDuration: TimeInterval = 0.70
 
-        private var prePrependSnapshot: PrependSnapshot?
-        private var pendingPrepend: PrependSnapshot?
+        private var lastStablePrependAnchor: OrbitPrependAnchorState?
+        private var pendingPrepend: OrbitPrependAnchorState?
+        private var prependSettleWorkItem: DispatchWorkItem?
         private var prependToken: UInt64 = 0
 
         deinit {
+            prependSettleWorkItem?.cancel()
             if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
             if let docFrameObserver { NotificationCenter.default.removeObserver(docFrameObserver) }
             if let willLiveScrollObserver { NotificationCenter.default.removeObserver(willLiveScrollObserver) }
@@ -205,10 +203,16 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         func syncFromSwiftUI(_ rep: OrbitMacScrollViewObserver, probeView: NSView) {
             onNearBottom = rep.onNearBottomChanged
             onActiveTurnChanged = rep.onActiveTurnChanged
-            onVisibleTurnRangeChanged = rep.onVisibleTurnRangeChanged
+            onVisibleTurnWindowChanged = rep.onVisibleTurnWindowChanged
             onFallbackScrollToTurn = rep.onFallbackScrollToTurn
             onTop = rep.onReachedTop
-            anchorRegistry = rep.anchorRegistry
+            if anchorRegistry !== rep.anchorRegistry {
+                anchorRegistry?.onFrameUpdated = nil
+                anchorRegistry = rep.anchorRegistry
+            }
+            rep.anchorRegistry.onFrameUpdated = { [weak self] turnKey, frame in
+                self?.handleAnchorFrameUpdated(turnKey: turnKey, frame: frame)
+            }
 
             attachIfNeeded(to: probeView)
             reattachDocumentObserverIfNeeded()
@@ -217,6 +221,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             let prependChanged = !scopeChanged && rep.prependCommitVersion != lastPrependVersion
             let oldestChanged = !scopeChanged && rep.oldestLoadedSeq != lastOldestLoadedSeq
             let prevTurnsCount = lastTurnsCount
+            let prevOrderedKeys = orderedTurnKeys
             let turnsCountChanged = rep.turnsCount != lastTurnsCount
             let contentChanged = !scopeChanged && !prependChanged && (
                 turnsCountChanged
@@ -252,26 +257,27 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             lastScrollToBottomNonce = rep.scrollToBottomNonce
             lastScrollToTurnNonce = rep.scrollToTurnNonce
 
-            if prependChanged || oldestChanged || loadingFinished {
+            // Only release top-pagination latch immediately when loading finished WITHOUT an
+            // active prepend commit; when a prepend committed, keep the latch held until anchor
+            // stabilization completes so back-to-back pages cannot overlap before offset shifts.
+            if loadingFinished && !prependChanged && pendingPrepend == nil {
                 topPaginationLatched = false
-            }
-            if loadingFinished && !prependChanged {
-                prePrependSnapshot = nil
             }
 
             if scopeChanged {
                 initialScrollSettled = false
                 topPaginationLatched = false
                 isPinnedToBottom = true
-                isRestoringPrepend = false
-                prePrependSnapshot = nil
-                pendingPrepend = nil
+                cancelPendingPrepend()
+                lastStablePrependAnchor = nil
                 lastReportedNearBottom = true
                 lastReportedActiveTurnKey = nil
                 lastReportedVisibleRange = nil
+                lastReportedVisibleWindow = nil
+                lastReportedVisibleTurnCount = 0
                 DispatchQueue.main.async { [weak self] in
                     self?.onNearBottom?(true)
-                    self?.onVisibleTurnRangeChanged?(nil)
+                    self?.onVisibleTurnWindowChanged?(nil)
                 }
                 if rep.turnsCount > 0 {
                     scheduleInitialBottomSettle(for: rep.scopeKey)
@@ -294,7 +300,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             }
 
             if prependChanged {
-                beginPrependCompensation()
+                beginPrependCompensation(previousOrderedKeys: prevOrderedKeys)
                 return
             }
 
@@ -365,8 +371,10 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    // Never cancel an in-flight prepend stabilization window when the user continues
+                    // scrolling upward; `OrbitPrependAnchorState.recordUserScroll` folds live user
+                    // motion into the anchor offset so scrolling stays silky-smooth with 0pt jumps.
                     self.isLiveScrolling = true
-                    self.cancelPendingPrepend()
                 }
             }
 
@@ -431,17 +439,34 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             }
         }
 
-        private func publishVisibleTurnRange(_ range: ClosedRange<Int>?) {
-            if let prev = lastReportedVisibleRange, let next = range {
+        private func publishVisibleTurnWindow(for range: ClosedRange<Int>?) {
+            guard pendingPrepend == nil else { return }
+            let nextWindow: OrbitVisibleTurnWindow? = {
+                guard let range,
+                      orderedTurnKeys.indices.contains(range.lowerBound),
+                      orderedTurnKeys.indices.contains(range.upperBound) else {
+                    return nil
+                }
+                return OrbitVisibleTurnWindow(
+                    firstKey: orderedTurnKeys[range.lowerBound],
+                    lastKey: orderedTurnKeys[range.upperBound]
+                )
+            }()
+            if let prev = lastReportedVisibleRange,
+               let next = range,
+               lastReportedVisibleWindow != nil,
+               lastReportedVisibleTurnCount == orderedTurnKeys.count {
                 if abs(prev.lowerBound - next.lowerBound) < 6 && abs(prev.upperBound - next.upperBound) < 6 {
                     return
                 }
-            } else if lastReportedVisibleRange == nil && range == nil {
+            } else if lastReportedVisibleWindow == nil && nextWindow == nil {
                 return
             }
             lastReportedVisibleRange = range
+            lastReportedVisibleWindow = nextWindow
+            lastReportedVisibleTurnCount = orderedTurnKeys.count
             DispatchQueue.main.async { [weak self] in
-                self?.onVisibleTurnRangeChanged?(range)
+                self?.onVisibleTurnWindowChanged?(nextWindow)
             }
         }
 
@@ -452,7 +477,8 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         }
 
         private func cancelPendingPrepend() {
-            prePrependSnapshot = nil
+            prependSettleWorkItem?.cancel()
+            prependSettleWorkItem = nil
             pendingPrepend = nil
             isRestoringPrepend = false
         }
@@ -607,151 +633,187 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             })
         }
 
-        private func capturePrePrependSnapshot(scrollView: NSScrollView, docView: NSView, token: UInt64) -> PrependSnapshot {
+        private func captureLivePrependAnchor(
+            scrollView: NSScrollView,
+            docView: NSView,
+            turnKeys: [String],
+            token: UInt64
+        ) -> OrbitPrependAnchorState {
             let geometry = makeGeometry(scrollView: scrollView, docView: docView)
             let topY = geometry.distanceFromTop
             var anchorKey: String?
             var anchorPrevMinY: CGFloat = 0
             var intraOffset: CGFloat = 0
             if let anchorRegistry {
-                if let resolved = OrbitMacStageLogic.resolveActiveVisibleTurnKey(
+                let resolvedKey = OrbitMacStageLogic.resolveActiveVisibleTurnKey(
                     framesByKey: anchorRegistry.framesByKey,
-                    orderedTurnKeys: orderedTurnKeys,
+                    orderedTurnKeys: turnKeys,
                     viewportAnchorY: topY + 24
-                ), let rect = anchorRegistry.frame(for: resolved) {
+                ) ?? turnKeys.first(where: { (anchorRegistry.frame(for: $0)?.height ?? 0) > 0 })
+                if let resolved = resolvedKey, let rect = anchorRegistry.frame(for: resolved) {
                     anchorKey = resolved
                     anchorPrevMinY = rect.minY
                     intraOffset = topY - rect.minY
                 }
             }
-            return PrependSnapshot(
+            return OrbitPrependAnchorState(
                 anchorTurnKey: anchorKey,
-                anchorPrevMinY: anchorPrevMinY,
+                lastAnchorMinY: anchorPrevMinY,
                 anchorIntraOffsetY: intraOffset,
-                prevHeight: docView.frame.height,
-                prevOriginY: geometry.contentOriginY,
-                token: token
+                lastDocHeight: docView.frame.height,
+                lastObservedTopY: topY,
+                token: token,
+                startedAtMediaTime: CACurrentMediaTime()
             )
         }
 
-        private func beginPrependCompensation() {
+        private func beginPrependCompensation(previousOrderedKeys: [String]) {
             guard let scrollView = observedScrollView,
                   let docView = scrollView.documentView,
                   lastKnownContentHeight > 0 else { return }
+            prependSettleWorkItem?.cancel()
+            prependSettleWorkItem = nil
             prependToken &+= 1
             let token = prependToken
-            let snapshot: PrependSnapshot
-            if let captured = prePrependSnapshot {
-                snapshot = PrependSnapshot(
-                    anchorTurnKey: captured.anchorTurnKey,
-                    anchorPrevMinY: captured.anchorPrevMinY,
-                    anchorIntraOffsetY: captured.anchorIntraOffsetY,
-                    prevHeight: captured.prevHeight,
-                    prevOriginY: captured.prevOriginY,
+            let now = CACurrentMediaTime()
+
+            // Prefer live capture whenever `docView.frame.height` has not yet grown from this
+            // prepend so continuous upward scrolling during async page fetch is preserved 1:1.
+            // If SwiftUI already expanded `docView` before `syncFromSwiftUI` ran, fall back to
+            // the continuously-refreshed pre-prepend anchor from the immediately preceding frame.
+            let layoutAlreadyExpanded = docView.frame.height > lastKnownContentHeight + 1.0
+            let snapshot: OrbitPrependAnchorState
+            if layoutAlreadyExpanded, let stable = lastStablePrependAnchor {
+                snapshot = OrbitPrependAnchorState(
+                    anchorTurnKey: stable.anchorTurnKey,
+                    lastAnchorMinY: stable.lastAnchorMinY,
+                    anchorIntraOffsetY: stable.anchorIntraOffsetY,
+                    lastDocHeight: stable.lastDocHeight,
+                    lastObservedTopY: stable.lastObservedTopY,
+                    token: token,
+                    startedAtMediaTime: now
+                )
+            } else {
+                let candidateKeys = previousOrderedKeys.isEmpty ? orderedTurnKeys : previousOrderedKeys
+                snapshot = captureLivePrependAnchor(
+                    scrollView: scrollView,
+                    docView: docView,
+                    turnKeys: candidateKeys,
                     token: token
                 )
-                prePrependSnapshot = nil
-            } else {
-                snapshot = capturePrePrependSnapshot(scrollView: scrollView, docView: docView, token: token)
             }
+
             isPinnedToBottom = false
             isRestoringPrepend = true
+            topPaginationLatched = true
             pendingPrepend = snapshot
 
-            _ = tryApplyPendingPrependCompensation(in: scrollView, clearAfterApply: false)
+            _ = applyPrependDocumentHeightCompensation(in: scrollView)
+            schedulePrependSettleCheck(token: token)
 
+            // Trigger an immediate layout pass on the next RunLoop turn so Pass-1 compensation lands
+            // without waiting for an external scroll event, while keeping the stabilization window
+            // alive across Pass-2 / Pass-3 TextKit, table, code, and image height refinements.
             DispatchQueue.main.async { [weak self, weak scrollView] in
-                guard let self, let pending = self.pendingPrepend, pending.token == token else { return }
-                guard let scrollView, let docView = scrollView.documentView else {
-                    self.pendingPrepend = nil
-                    self.isRestoringPrepend = false
-                    return
-                }
+                guard let self,
+                      let pending = self.pendingPrepend,
+                      pending.token == token,
+                      let scrollView else { return }
                 scrollView.layoutSubtreeIfNeeded()
-                let heightSettled = docView.frame.height > pending.prevHeight + 1.0
-                let anchorSettled: Bool = {
-                    guard let key = pending.anchorTurnKey,
-                          let rect = self.anchorRegistry?.frame(for: key) else {
-                        return false
-                    }
-                    return rect.height > 0 && rect.minY > pending.anchorPrevMinY + 1.0
-                }()
-                if heightSettled || anchorSettled {
-                    _ = self.tryApplyPendingPrependCompensation(in: scrollView, clearAfterApply: true)
-                    self.updateActiveTurnFromCurrentBounds()
-                } else {
-                    DispatchQueue.main.async { [weak self, weak scrollView] in
-                        guard let self, let pending2 = self.pendingPrepend, pending2.token == token else { return }
-                        if let scrollView {
-                            scrollView.layoutSubtreeIfNeeded()
-                            _ = self.tryApplyPendingPrependCompensation(in: scrollView, clearAfterApply: true)
-                        } else {
-                            self.pendingPrepend = nil
-                            self.isRestoringPrepend = false
-                        }
-                        self.updateActiveTurnFromCurrentBounds()
-                    }
-                }
+                _ = self.applyPrependDocumentHeightCompensation(in: scrollView)
             }
         }
 
-        @discardableResult
-        private func tryApplyPendingPrependCompensation(
-            in scrollView: NSScrollView,
-            clearAfterApply: Bool
-        ) -> Bool {
-            guard let pending = pendingPrepend,
-                  let docView = scrollView.documentView else { return false }
-            let clipView = scrollView.contentView
-            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
-
-            let targetY: CGFloat?
-            if let anchorKey = pending.anchorTurnKey,
-               let rect = anchorRegistry?.frame(for: anchorKey),
-               rect.height > 0,
-               rect.minY > pending.anchorPrevMinY + 1.0 {
-                let desiredTopY = rect.minY + pending.anchorIntraOffsetY
-                let desiredOriginY = geometry.isFlipped
-                    ? (geometry.minOriginY + desiredTopY)
-                    : (geometry.maxOriginY - desiredTopY)
-                let clamped = min(geometry.maxOriginY, max(geometry.minOriginY, desiredOriginY))
-                if abs(clamped - clipView.bounds.origin.y) > 0.5 {
-                    targetY = clamped
-                } else {
-                    targetY = nil
+        private func schedulePrependSettleCheck(token: UInt64) {
+            prependSettleWorkItem?.cancel()
+            guard let pending = pendingPrepend, pending.token == token else { return }
+            let elapsed = max(0, CACurrentMediaTime() - pending.startedAtMediaTime)
+            let remaining = max(0, Self.prependMaxStabilizeDuration - elapsed)
+            let delay = min(Self.prependQuietSettleDelay, remaining)
+            let item = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.finishPrependStabilization(token: token)
                 }
+            }
+            prependSettleWorkItem = item
+            if delay <= 0.005 {
+                DispatchQueue.main.async(execute: item)
             } else {
-                let delta = docView.frame.height - pending.prevHeight
-                if delta > 1.0 {
-                    targetY = geometry.compensatedOriginYAfterPrepend(
-                        previousOriginY: pending.prevOriginY,
-                        addedHeight: delta
-                    )
-                } else {
-                    targetY = nil
-                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
             }
+        }
 
-            if let targetY {
-                programmaticScrollDepth += 1
-                clipView.setBoundsOrigin(NSPoint(x: 0, y: targetY))
-                scrollView.reflectScrolledClipView(clipView)
-                programmaticScrollDepth = max(0, programmaticScrollDepth - 1)
+        private func finishPrependStabilization(token: UInt64) {
+            guard let pending = pendingPrepend, pending.token == token else { return }
+            prependSettleWorkItem = nil
+            pendingPrepend = nil
+            isRestoringPrepend = false
+            topPaginationLatched = false
+            if let scrollView = observedScrollView, let docView = scrollView.documentView {
                 lastKnownContentHeight = docView.frame.height
-                lastKnownOriginY = clipView.bounds.origin.y
+                lastKnownOriginY = scrollView.contentView.bounds.origin.y
+                lastStablePrependAnchor = captureLivePrependAnchor(
+                    scrollView: scrollView,
+                    docView: docView,
+                    turnKeys: orderedTurnKeys,
+                    token: prependToken
+                )
             }
-            if clearAfterApply {
-                pendingPrepend = nil
-                isRestoringPrepend = false
+            updateActiveTurnFromCurrentBounds()
+        }
+
+        private func applyPrependOrigin(_ targetOriginY: CGFloat, in scrollView: NSScrollView, docView: NSView) {
+            let clipView = scrollView.contentView
+            programmaticScrollDepth += 1
+            clipView.setBoundsOrigin(NSPoint(x: 0, y: targetOriginY))
+            scrollView.reflectScrolledClipView(clipView)
+            programmaticScrollDepth = max(0, programmaticScrollDepth - 1)
+            lastKnownContentHeight = docView.frame.height
+            lastKnownOriginY = clipView.bounds.origin.y
+        }
+
+        @discardableResult
+        private func applyPrependDocumentHeightCompensation(in scrollView: NSScrollView) -> Bool {
+            guard var pending = pendingPrepend,
+                  let docView = scrollView.documentView else { return false }
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            let anchorFrame = pending.anchorTurnKey.flatMap { anchorRegistry?.frame(for: $0) }
+            let targetY = pending.compensateForDocumentHeightChange(
+                geometry: geometry,
+                anchorFrame: anchorFrame
+            )
+            pendingPrepend = pending
+            if let targetY {
+                applyPrependOrigin(targetY, in: scrollView, docView: docView)
+                schedulePrependSettleCheck(token: pending.token)
+                return true
             }
-            return targetY != nil
+            return false
+        }
+
+        private func handleAnchorFrameUpdated(turnKey: String, frame: CGRect) {
+            guard var pending = pendingPrepend,
+                  pending.anchorTurnKey == turnKey,
+                  let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return }
+            let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+            let targetY = pending.compensateForAnchorFrameUpdate(
+                turnKey: turnKey,
+                rect: frame,
+                geometry: geometry
+            )
+            pendingPrepend = pending
+            if let targetY {
+                applyPrependOrigin(targetY, in: scrollView, docView: docView)
+                schedulePrependSettleCheck(token: pending.token)
+            }
         }
 
         private func handleDocumentFrameDidChange() {
             guard let scrollView = observedScrollView,
                   let docView = scrollView.documentView else { return }
             if pendingPrepend != nil {
-                _ = tryApplyPendingPrependCompensation(in: scrollView, clearAfterApply: false)
+                _ = applyPrependDocumentHeightCompensation(in: scrollView)
                 return
             }
             if !initialScrollSettled && lastTurnsCount > 0 && isPinnedToBottom {
@@ -769,14 +831,28 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         }
 
         private func handleBoundsDidChange() {
-            guard !isRestoringPrepend,
-                  !isProgrammaticScroll,
+            guard !isProgrammaticScroll,
                   let scrollView = observedScrollView,
                   let docView = scrollView.documentView else { return }
 
             let currentDocHeight = docView.frame.height
-            let heightDelta = currentDocHeight - lastKnownContentHeight
             let geometry = makeGeometry(scrollView: scrollView, docView: docView)
+
+            // During an active prepend stabilization window, keep live user scroll responsive by
+            // folding the user's delta into `pendingPrepend` rather than cancelling or freezing it.
+            if var pending = pendingPrepend {
+                if !pending.hasAppliedInitialShift && currentDocHeight > pending.lastDocHeight + 0.5 {
+                    _ = applyPrependDocumentHeightCompensation(in: scrollView)
+                    return
+                }
+                pending.recordUserScroll(currentTopY: geometry.distanceFromTop)
+                pendingPrepend = pending
+                lastKnownContentHeight = currentDocHeight
+                lastKnownOriginY = geometry.contentOriginY
+                return
+            }
+
+            let heightDelta = currentDocHeight - lastKnownContentHeight
             let deltaFromLast = geometry.isFlipped
                 ? (geometry.contentOriginY - lastKnownOriginY)
                 : (lastKnownOriginY - geometry.contentOriginY)
@@ -807,6 +883,15 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                 isPinnedToBottom = true
             }
 
+            if abs(heightDelta) <= 1.0 && !orderedTurnKeys.isEmpty {
+                lastStablePrependAnchor = captureLivePrependAnchor(
+                    scrollView: scrollView,
+                    docView: docView,
+                    turnKeys: orderedTurnKeys,
+                    token: prependToken
+                )
+            }
+
             lastKnownContentHeight = currentDocHeight
             lastKnownOriginY = geometry.contentOriginY
 
@@ -819,11 +904,6 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                 && !topPaginationLatched
                 && geometry.shouldTriggerTopPagination(initialScrollSettled: initialScrollSettled) {
                 topPaginationLatched = true
-                prePrependSnapshot = capturePrePrependSnapshot(
-                    scrollView: scrollView,
-                    docView: docView,
-                    token: prependToken
-                )
                 publishReachedTop()
             }
         }
@@ -851,9 +931,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                     topY: geometry.distanceFromTop,
                     bottomY: geometry.distanceFromTop + geometry.visibleHeight
                 )
-                publishVisibleTurnRange(range)
-            } else if lastReportedVisibleRange != nil {
-                publishVisibleTurnRange(nil)
+                publishVisibleTurnWindow(for: range)
+            } else if lastReportedVisibleWindow != nil {
+                publishVisibleTurnWindow(for: nil)
             }
         }
 

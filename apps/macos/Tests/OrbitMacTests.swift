@@ -8781,4 +8781,100 @@ final class OrbitMacTests: XCTestCase {
             "Inactive bottom-dock banners/decks/plan-shelf must contribute 0pt phantom height above the Composer"
         )
     }
+
+    @MainActor
+    func testUpwardPrependAnchorStabilizationMultiPassLayoutLiveScrollAndKeyStableWindow() throws {
+        // 1. Key-stable `OrbitVisibleTurnWindow` shifts mounted indices instantaneously on Frame 0
+        //    when 24 older turns prepend at index 0 (never collapsing the user's visible turns!).
+        let visibleWindow = OrbitVisibleTurnWindow(firstKey: "turn_100", lastKey: "turn_103")
+        let postPrependKeys = (76..<140).map { "turn_\($0)" }
+        let indexByKey = Dictionary(uniqueKeysWithValues: postPrependKeys.enumerated().map { ($0.element, $0.offset) })
+        let shiftedRange = OrbitMacStageConversationView.resolveMountedWindowRange(
+            visibleTurnWindow: visibleWindow,
+            turnCount: postPrependKeys.count,
+            indexOfKey: { indexByKey[$0] }
+        )
+        // turn_100 is at index 24, turn_103 is at index 27 -> generous [4...41] window keeps all visible turns mounted.
+        XCTAssertEqual(shiftedRange, 4...41)
+        XCTAssertTrue(shiftedRange?.contains(24) == true)
+        XCTAssertTrue(shiftedRange?.contains(27) == true)
+
+        // 2. Multi-pass layout refinement + live upward inertia during prepend stabilization:
+        //    Before prepend: documentHeight = 10_000, viewportTopY = 200, anchor turn_100 at minY = 180 (intra = +20).
+        var anchor = OrbitPrependAnchorState(
+            anchorTurnKey: "turn_100",
+            lastAnchorMinY: 180,
+            anchorIntraOffsetY: 20,
+            lastDocHeight: 10_000,
+            lastObservedTopY: 200,
+            token: 1,
+            startedAtMediaTime: 100.0
+        )
+
+        // Pass 1: document grows +8,000pt before GeometryReader reports turn_100's new minY.
+        let pass1Geo = OrbitMacStageScrollGeometry(
+            documentHeight: 18_000,
+            visibleHeight: 800,
+            contentOriginY: 200,
+            topInset: 0,
+            bottomInset: 0,
+            isFlipped: true
+        )
+        let pass1Origin = anchor.compensateForDocumentHeightChange(geometry: pass1Geo, anchorFrame: nil)
+        XCTAssertEqual(pass1Origin ?? -1, 8_200, accuracy: 0.01)
+        XCTAssertTrue(anchor.hasAppliedInitialShift)
+
+        // GeometryReader settles Pass 1 with +24pt new topGap on turn_100 (minY = 8,204).
+        let pass1AnchorGeo = OrbitMacStageScrollGeometry(
+            documentHeight: 18_000,
+            visibleHeight: 800,
+            contentOriginY: 8_200,
+            topInset: 0,
+            bottomInset: 0,
+            isFlipped: true
+        )
+        let pass1ExactOrigin = anchor.compensateForAnchorFrameUpdate(
+            turnKey: "turn_100",
+            rect: CGRect(x: 0, y: 8_204, width: 740, height: 320),
+            geometry: pass1AnchorGeo
+        )
+        XCTAssertEqual(pass1ExactOrigin ?? -1, 8_224, accuracy: 0.01)
+
+        // User continues scrolling upward by -120pt with trackpad inertia during stabilization!
+        anchor.recordUserScroll(currentTopY: 8_104)
+        XCTAssertEqual(anchor.anchorIntraOffsetY, -100, accuracy: 0.01)
+
+        // Pass 2: prepended markdown/code/tables refine +3,200pt taller (turn_100 minY moves 8,204 -> 11,404).
+        let pass2Geo = OrbitMacStageScrollGeometry(
+            documentHeight: 21_200,
+            visibleHeight: 800,
+            contentOriginY: 8_104,
+            topInset: 0,
+            bottomInset: 0,
+            isFlipped: true
+        )
+        let pass2Origin = anchor.compensateForAnchorFrameUpdate(
+            turnKey: "turn_100",
+            rect: CGRect(x: 0, y: 11_404, width: 740, height: 320),
+            geometry: pass2Geo
+        )
+        // Expected: 11,404 + (-100) = 11,304 (exact 0pt drift while preserving full -120pt upward scroll!).
+        XCTAssertEqual(pass2Origin ?? -1, 11_304, accuracy: 0.01)
+
+        // Pass 3: streaming tail grows +450pt BELOW the anchor (turn_100 minY unchanged at 11,404):
+        // must NOT disturb viewport!
+        let pass3BelowGeo = OrbitMacStageScrollGeometry(
+            documentHeight: 21_650,
+            visibleHeight: 800,
+            contentOriginY: 11_304,
+            topInset: 0,
+            bottomInset: 0,
+            isFlipped: true
+        )
+        let pass3Origin = anchor.compensateForDocumentHeightChange(
+            geometry: pass3BelowGeo,
+            anchorFrame: CGRect(x: 0, y: 11_404, width: 740, height: 320)
+        )
+        XCTAssertNil(pass3Origin)
+    }
 }

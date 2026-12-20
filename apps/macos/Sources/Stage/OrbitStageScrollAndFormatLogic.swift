@@ -369,4 +369,111 @@ public struct OrbitMacStageScrollGeometry: Equatable, Sendable {
         let shifted = isFlipped ? (previousOriginY + addedHeight) : previousOriginY
         return min(maxOriginY, max(minOriginY, shifted))
     }
+
+    /// Converts a top-down viewport offset (`distanceFromTop`) back into clamped AppKit `bounds.origin.y`.
+    public func originY(forDistanceFromTop topY: CGFloat) -> CGFloat {
+        let clampedTopY = min(scrollableHeight, max(0, topY))
+        let raw = isFlipped ? (minOriginY + clampedTopY) : (maxOriginY - clampedTopY)
+        return min(maxOriginY, max(minOriginY, raw))
+    }
+}
+
+/// Deterministic, multi-pass scroll-anchor stabilization state for upward history pagination.
+/// Preserves live user trackpad/wheel inertia while keeping the anchored turn locked to the exact
+/// same viewport pixel across SwiftUI's multi-pass markdown/table/code/image layout refinements.
+public struct OrbitPrependAnchorState: Equatable, Sendable {
+    public let anchorTurnKey: String?
+    public var lastAnchorMinY: CGFloat
+    /// Signed offset `viewportTopY - anchorMinY`. Shifts with live user scroll so inertia never snaps back.
+    public var anchorIntraOffsetY: CGFloat
+    public var lastDocHeight: CGFloat
+    public var lastObservedTopY: CGFloat
+    public let token: UInt64
+    public let startedAtMediaTime: CFTimeInterval
+    public var hasAppliedInitialShift: Bool
+
+    public init(
+        anchorTurnKey: String?,
+        lastAnchorMinY: CGFloat,
+        anchorIntraOffsetY: CGFloat,
+        lastDocHeight: CGFloat,
+        lastObservedTopY: CGFloat,
+        token: UInt64,
+        startedAtMediaTime: CFTimeInterval,
+        hasAppliedInitialShift: Bool = false
+    ) {
+        self.anchorTurnKey = anchorTurnKey
+        self.lastAnchorMinY = lastAnchorMinY
+        self.anchorIntraOffsetY = anchorIntraOffsetY
+        self.lastDocHeight = lastDocHeight
+        self.lastObservedTopY = lastObservedTopY
+        self.token = token
+        self.startedAtMediaTime = startedAtMediaTime
+        self.hasAppliedInitialShift = hasAppliedInitialShift
+    }
+
+    /// Incorporates genuine user scroll motion occurring during an active prepend stabilization window
+    /// without cancelling anchor lock or snapping the user's momentum back.
+    public mutating func recordUserScroll(currentTopY: CGFloat) {
+        let userDeltaTopY = currentTopY - lastObservedTopY
+        guard abs(userDeltaTopY) > 0.1 else { return }
+        anchorIntraOffsetY += userDeltaTopY
+        lastObservedTopY = currentTopY
+    }
+
+    /// Computes exact clamped `bounds.origin.y` whenever the anchored turn's `GeometryReader` frame shifts.
+    public mutating func compensateForAnchorFrameUpdate(
+        turnKey: String,
+        rect: CGRect,
+        geometry: OrbitMacStageScrollGeometry
+    ) -> CGFloat? {
+        guard let anchorKey = anchorTurnKey,
+              anchorKey == turnKey,
+              rect.height > 0,
+              abs(rect.minY - lastAnchorMinY) > 0.5 else {
+            return nil
+        }
+        let desiredTopY = rect.minY + anchorIntraOffsetY
+        let clampedTopY = min(geometry.scrollableHeight, max(0, desiredTopY))
+        lastAnchorMinY = rect.minY
+        lastDocHeight = geometry.documentHeight
+        lastObservedTopY = clampedTopY
+        hasAppliedInitialShift = true
+        let targetOriginY = geometry.originY(forDistanceFromTop: clampedTopY)
+        return abs(targetOriginY - geometry.contentOriginY) > 0.5 ? targetOriginY : nil
+    }
+
+    /// Computes synchronous Pass-1 compensation on `NSView.frameDidChangeNotification`.
+    /// Prefers exact `anchorFrame` whenever available; once initial prepend shift has landed and an
+    /// `anchorTurnKey` exists, ignores height-only deltas so streaming updates below the viewport never
+    /// perturb the user's reading position.
+    public mutating func compensateForDocumentHeightChange(
+        geometry: OrbitMacStageScrollGeometry,
+        anchorFrame: CGRect?
+    ) -> CGFloat? {
+        if let anchorKey = anchorTurnKey,
+           let rect = anchorFrame,
+           rect.height > 0,
+           abs(rect.minY - lastAnchorMinY) > 0.5 {
+            return compensateForAnchorFrameUpdate(
+                turnKey: anchorKey,
+                rect: rect,
+                geometry: geometry
+            )
+        }
+        if anchorTurnKey != nil && hasAppliedInitialShift {
+            lastDocHeight = geometry.documentHeight
+            return nil
+        }
+        let heightDelta = geometry.documentHeight - lastDocHeight
+        let shouldShift = hasAppliedInitialShift ? (abs(heightDelta) > 0.5) : (heightDelta > 0.5)
+        guard shouldShift else { return nil }
+        let desiredTopY = lastObservedTopY + heightDelta
+        let clampedTopY = min(geometry.scrollableHeight, max(0, desiredTopY))
+        lastDocHeight = geometry.documentHeight
+        lastObservedTopY = clampedTopY
+        hasAppliedInitialShift = true
+        let targetOriginY = geometry.originY(forDistanceFromTop: clampedTopY)
+        return abs(targetOriginY - geometry.contentOriginY) > 0.5 ? targetOriginY : nil
+    }
 }

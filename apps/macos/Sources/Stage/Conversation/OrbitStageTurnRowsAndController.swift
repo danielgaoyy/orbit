@@ -5,6 +5,12 @@ import SwiftUI
 
 // MARK: - Observable Stage Viewport Controller (Bridges AppKit Container & Native SwiftUI Stream)
 
+/// Key-stable visible turn bounds immune to index shifts when older pages prepend at index 0.
+struct OrbitVisibleTurnWindow: Equatable {
+    let firstKey: String
+    let lastKey: String
+}
+
 @MainActor
 @Observable
 final class OrbitMacStageConversationController {
@@ -21,7 +27,7 @@ final class OrbitMacStageConversationController {
     var scrollToBottomNonce: Int = 0
     var isNearBottom: Bool = true
     var activeVisibleTurnKey: String?
-    var visibleTurnRange: ClosedRange<Int>?
+    var visibleTurnWindow: OrbitVisibleTurnWindow?
     var highlightedTurnKey: String?
     var bottomDockInset: CGFloat = 118
     var overviewReserveWidth: CGFloat = 0

@@ -11,6 +11,16 @@ extension OrbitStageStore {
         indexMaps.turnVersion(for: turnKey)
     }
 
+    /// O(1) index lookup for `turnKey` in `turns`, immune to index shifts across head prepends.
+    public func turnIndex(forKey turnKey: String) -> Int? {
+        guard let idx = indexMaps.turnIndex(for: turnKey),
+              idx >= 0, idx < turns.count,
+              turns[idx].key == turnKey else {
+            return nil
+        }
+        return idx
+    }
+
     /// Precomputed O(1) check whether a turn references live subagent wait/peer tools.
     public func turnNeedsLiveSubagents(for turnKey: String) -> Bool {
         indexMaps.subagentBearingTurnKeys.contains(turnKey)

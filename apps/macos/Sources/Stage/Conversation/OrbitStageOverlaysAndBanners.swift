@@ -672,10 +672,17 @@ struct OrbitMacRewindSheetPresenter: View {
 @MainActor
 final class OrbitMacStageTurnAnchorRegistry {
     private(set) var framesByKey: [String: CGRect] = [:]
+    var onFrameUpdated: ((String, CGRect) -> Void)?
 
     func update(turnKey: String, frame: CGRect) {
         guard frame.height > 0 else { return }
+        if let existing = framesByKey[turnKey],
+           abs(existing.minY - frame.minY) <= 0.25,
+           abs(existing.height - frame.height) <= 0.25 {
+            return
+        }
         framesByKey[turnKey] = frame
+        onFrameUpdated?(turnKey, frame)
     }
 
     func frame(for turnKey: String) -> CGRect? {

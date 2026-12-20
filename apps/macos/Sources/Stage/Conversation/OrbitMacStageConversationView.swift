@@ -240,10 +240,15 @@ struct OrbitMacStageConversationView: View {
         let resolvedCwd = effectiveCwd
         let shouldWindowTurns = !compactMode && currentTurns.count > 48
         let mountedWindowRange: ClosedRange<Int>? = {
-            guard shouldWindowTurns, let vis = controller.visibleTurnRange else { return nil }
-            let lo = max(0, vis.lowerBound - 12)
-            let hi = min(currentTurns.count - 1, vis.upperBound + 12)
-            return lo <= hi ? (lo...hi) : nil
+            guard shouldWindowTurns else { return nil }
+            return Self.resolveMountedWindowRange(
+                visibleTurnWindow: controller.visibleTurnWindow,
+                turnCount: currentTurns.count,
+                indexOfKey: { key in
+                    stageStore?.turnIndex(forKey: key)
+                        ?? currentTurns.firstIndex(where: { $0.key == key })
+                }
+            )
         }()
 
         // O(1) short-circuit when `stageStore.subagentBearingTurnKeys` is empty (95%+ of turns).
@@ -469,7 +474,7 @@ struct OrbitMacStageConversationView: View {
                         actionRouter.explicitCwd = resolvedCwd
                         turnAnchorRegistry.removeAll()
                         controller.isNearBottom = true
-                        controller.visibleTurnRange = nil
+                        controller.visibleTurnWindow = nil
                         controller.activeVisibleTurnKey = currentTurns.last?.key
                         isPaginatingJump = false
                     }
@@ -695,6 +700,25 @@ struct OrbitMacStageConversationView: View {
                 store?.showToast(error.localizedDescription)
             }
         }
+    }
+
+    static func resolveMountedWindowRange(
+        visibleTurnWindow: OrbitVisibleTurnWindow?,
+        turnCount: Int,
+        indexOfKey: (String) -> Int?
+    ) -> ClosedRange<Int>? {
+        guard turnCount > 0, let window = visibleTurnWindow else { return nil }
+        let firstIdx = indexOfKey(window.firstKey)
+        let lastIdx = indexOfKey(window.lastKey)
+        guard let loAnchor = firstIdx ?? lastIdx,
+              let hiAnchor = lastIdx ?? firstIdx else {
+            return nil
+        }
+        // Generous upper buffer (20 turns above, 14 below) prevents collapsing newly prepended
+        // turns right above the viewport while scrolling continuously upward.
+        let lower = max(0, min(loAnchor, hiAnchor) - 20)
+        let upper = min(turnCount - 1, max(loAnchor, hiAnchor) + 14)
+        return lower <= upper ? (lower...upper) : nil
     }
 
     private static func isTurnWithinMountedWindow(

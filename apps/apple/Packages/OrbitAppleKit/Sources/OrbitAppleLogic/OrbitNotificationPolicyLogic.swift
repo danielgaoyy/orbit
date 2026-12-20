@@ -102,7 +102,9 @@ public enum OrbitNotificationSafetyPolicy {
             else {
                 return nil
             }
-            return OrbitPermissionRiskLevel(rawValue: raw)
+            // Fail closed on unrecognized non-empty risk strings so unknown future risk tiers
+            // never bypass review and allow blind lock-screen inline approvals.
+            return OrbitPermissionRiskLevel(rawValue: raw) ?? .critical
         }()
         return resolveActionPolicy(
             permissionRequestId: permissionRequestId,

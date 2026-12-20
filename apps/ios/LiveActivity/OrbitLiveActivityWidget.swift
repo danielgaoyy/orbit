@@ -118,8 +118,10 @@ private enum OrbitLiveActivityCopy {
     }
 
     static func widgetURL(for state: OrbitAgentActivityAttributes.ContentState) -> URL? {
-        URL(string: state.deepLink)
-            ?? URL(string: OrbitAgentActivityAttributes.ContentState.deepLink(hostId: state.hostId, agentId: state.agentId))
+        if let url = URL(string: state.deepLink), url.scheme?.lowercased() == "orbit" {
+            return url
+        }
+        return URL(string: OrbitAgentActivityAttributes.ContentState.deepLink(hostId: state.hostId, agentId: state.agentId))
     }
 }
 
@@ -247,7 +249,7 @@ struct OrbitLiveActivityWidget: Widget {
                     } else {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(islandPalette.direct)
+                            .foregroundStyle(islandPalette.fgMuted)
                             .accessibilityLabel(OrbitLiveActivityCopy.statusAccessibilityLabel(for: context.state))
                     }
                 }

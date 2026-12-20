@@ -56,6 +56,9 @@ struct OrbitMacPillButton: View {
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
         .orbitPointingHandCursor()
         .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
             isHovered = hovering
         }
     }
@@ -206,7 +209,8 @@ final class OrbitMacAppVisibilityState {
             window.alphaValue > 0.05 && (window.canBecomeKey || window.isMiniaturized)
         }
         if interactiveWindows.isEmpty {
-            update(true)
+            // All interactive windows closed (tray-only mode): pause all visibility-gated timers & animations.
+            update(false)
             return
         }
         let anyVisible = interactiveWindows.contains { window in
@@ -654,12 +658,6 @@ extension View {
     func orbitGrabCursor(enabled: Bool = true, isDragging: Bool = false) -> some View {
         modifier(OrbitMacGrabCursorModifier(enabled: enabled, isDragging: isDragging))
     }
-
-    /// Linear-style floating dark/light tooltip displaying a concise action label alongside
-    /// structured keycap badges (`⌘K`, `⇧Tab`, etc.) without clipping inside scroll views or stealing focus.
-    func orbitKbdTooltip(_ title: String, shortcut: String? = nil) -> some View {
-        modifier(OrbitMacKbdTooltipModifier(title: title, shortcut: shortcut))
-    }
 }
 
 /// Linear-style crisp keycap chip (`⌘`, `K`, `Esc`, `↵`) for command palette footers, empty states,
@@ -715,7 +713,7 @@ struct OrbitMacKbdBadge: View {
         HStack(spacing: compact ? 2 : 3) {
             ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
                 Text(key)
-                    .font(.system(size: compact ? 9.5 : 10, weight: .medium, design: .monospaced))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundStyle(palette.fgSecondary)
                     .padding(.horizontal, key.count == 1 ? (compact ? 4 : 4.5) : (compact ? 5 : 6))
                     .frame(minWidth: compact ? 16 : 18, minHeight: compact ? 16 : 18)
@@ -766,191 +764,10 @@ struct OrbitMacGhostActionButton<Label: View>: View {
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
         .orbitPointingHandCursor()
         .onHover { hovering in
-            isHovered = hovering
-        }
-    }
-}
-
-/// Non-activating AppKit floating panel displaying Linear-style action + keycap tooltips
-/// that never clip inside ScrollViews and never steal keyboard focus.
-@MainActor
-final class OrbitMacKbdTooltipController {
-    static let shared = OrbitMacKbdTooltipController()
-
-    private var panel: NSPanel?
-    private var showTask: Task<Void, Never>?
-    private var activeToken: UUID?
-
-    private struct TooltipContentView: View {
-        let title: String
-        let shortcut: String?
-        let palette: OrbitPalette
-
-        var body: some View {
-            HStack(spacing: 7) {
-                Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(palette.fgPrimary)
-                    .lineLimit(1)
-                if let shortcut, !shortcut.isEmpty {
-                    OrbitMacKbdBadge(shortcut, compact: true)
-                }
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(palette.overlay)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(palette.borderDefault, lineWidth: 0.5)
-            )
-            .shadow(color: Color.black.opacity(palette.isDark ? 0.42 : 0.14), radius: 10, y: 4)
-            .environment(\.orbitPalette, palette)
-            .fixedSize()
-        }
-    }
-
-    func scheduleShow(
-        token: UUID,
-        title: String,
-        shortcut: String?,
-        anchorScreenRect: NSRect,
-        palette: OrbitPalette
-    ) {
-        showTask?.cancel()
-        activeToken = token
-        showTask = Task { @MainActor in
-            do {
-                try await Task.sleep(nanoseconds: 420_000_000)
-            } catch {
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                 return
             }
-            guard !Task.isCancelled, activeToken == token, NSApp.isActive else { return }
-            present(title: title, shortcut: shortcut, anchorScreenRect: anchorScreenRect, palette: palette)
+            isHovered = hovering
         }
-    }
-
-    func hide(token: UUID? = nil) {
-        if let token, activeToken != token {
-            return
-        }
-        showTask?.cancel()
-        showTask = nil
-        activeToken = nil
-        panel?.orderOut(nil)
-    }
-
-    private func present(
-        title: String,
-        shortcut: String?,
-        anchorScreenRect: NSRect,
-        palette: OrbitPalette
-    ) {
-        let hosting = NSHostingView(rootView: TooltipContentView(title: title, shortcut: shortcut, palette: palette))
-        let fitting = hosting.fittingSize
-        let size = NSSize(width: ceil(fitting.width) + 2, height: ceil(fitting.height) + 2)
-        hosting.frame = NSRect(origin: .zero, size: size)
-
-        let tipPanel: NSPanel
-        if let existing = panel {
-            tipPanel = existing
-        } else {
-            let created = NSPanel(
-                contentRect: NSRect(origin: .zero, size: size),
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            created.isOpaque = false
-            created.backgroundColor = .clear
-            created.hasShadow = false
-            created.ignoresMouseEvents = true
-            created.level = .statusBar
-            created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-            created.hidesOnDeactivate = true
-            panel = created
-            tipPanel = created
-        }
-
-        tipPanel.contentView = hosting
-        tipPanel.setContentSize(size)
-
-        let screen = NSScreen.screens.first(where: { $0.frame.intersects(anchorScreenRect) }) ?? NSScreen.main
-        let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let gap: CGFloat = 6
-        var originX = anchorScreenRect.midX - size.width * 0.5
-        originX = max(visibleFrame.minX + 8, min(originX, visibleFrame.maxX - size.width - 8))
-        var originY = anchorScreenRect.maxY + gap
-        if originY + size.height > visibleFrame.maxY - 8 {
-            originY = anchorScreenRect.minY - size.height - gap
-        }
-        originY = max(visibleFrame.minY + 8, originY)
-
-        tipPanel.setFrameOrigin(NSPoint(x: round(originX), y: round(originY)))
-        tipPanel.orderFront(nil)
-    }
-}
-
-private struct OrbitMacTooltipAnchorReader: NSViewRepresentable {
-    let onFrameProvider: (@escaping @MainActor () -> NSRect?) -> Void
-
-    final class ProbeView: NSView {
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    }
-
-    func makeNSView(context: Context) -> ProbeView {
-        let view = ProbeView(frame: .zero)
-        DispatchQueue.main.async { [weak view] in
-            onFrameProvider { [weak view] in
-                guard let view, let window = view.window else { return nil }
-                let rectInWindow = view.convert(view.bounds, to: nil)
-                return window.convertToScreen(rectInWindow)
-            }
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: ProbeView, context: Context) {}
-}
-
-private struct OrbitMacKbdTooltipModifier: ViewModifier {
-    let title: String
-    let shortcut: String?
-
-    @Environment(\.orbitPalette) private var palette
-    @State private var token = UUID()
-    @State private var screenRectProvider: (@MainActor () -> NSRect?)?
-
-    func body(content: Content) -> some View {
-        content
-            .background(
-                OrbitMacTooltipAnchorReader { provider in
-                    screenRectProvider = provider
-                }
-            )
-            .onHover { hovering in
-                if hovering, let rect = screenRectProvider?() {
-                    OrbitMacKbdTooltipController.shared.scheduleShow(
-                        token: token,
-                        title: title,
-                        shortcut: shortcut,
-                        anchorScreenRect: rect,
-                        palette: palette
-                    )
-                } else {
-                    OrbitMacKbdTooltipController.shared.hide(token: token)
-                }
-            }
-            .simultaneousGesture(
-                TapGesture().onEnded {
-                    OrbitMacKbdTooltipController.shared.hide(token: token)
-                }
-            )
-            .onDisappear {
-                OrbitMacKbdTooltipController.shared.hide(token: token)
-            }
-            .accessibilityHint(shortcut.map { "\(title) (\($0))" } ?? title)
     }
 }

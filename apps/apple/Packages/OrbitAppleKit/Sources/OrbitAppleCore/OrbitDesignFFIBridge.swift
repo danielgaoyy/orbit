@@ -10,6 +10,19 @@ import AppKit
 
 // MARK: - FFI Bridges for OrbitAppleDesign (Keeps OrbitAppleDesign Free of Rust FFI Dependencies)
 
+public extension OrbitTableColumnAlignment {
+    init(ffi alignment: FfiTableAlignment) {
+        switch alignment {
+        case .center:
+            self = .center
+        case .right:
+            self = .right
+        case .left, .none:
+            self = .left
+        }
+    }
+}
+
 public extension OrbitProviderBrand {
     init(ffi provider: FfiProviderKind) {
         switch provider {
@@ -119,6 +132,26 @@ public struct OrbitProviderIcon: View {
         return cache
     }()
 
+    private static let purgeHookRegistration: Void = {
+        OrbitDesignCacheManager.registerPurgeHook("OrbitProviderIcon.nsImageCache") {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    nsImageCache.removeAllObjects()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    nsImageCache.removeAllObjects()
+                }
+            }
+        }
+    }()
+
+    /// Clears the AppKit `NSImage` wrapper cache for provider icons.
+    @MainActor
+    public static func purgeCache() {
+        nsImageCache.removeAllObjects()
+    }
+
     /// Cached high-DPI immutable `NSImage` for AppKit menus, toolbars, and popovers.
     /// Callers must treat the returned shared instance as read-only (never mutate `.size` or `.isTemplate`).
     @MainActor
@@ -128,8 +161,9 @@ public struct OrbitProviderIcon: View {
         displayScale: CGFloat = 2.0,
         isDark: Bool? = nil
     ) -> NSImage {
-        let safeSize = size.isFinite ? min(max(size, 1), 1024) : 18
-        let safeScale = displayScale.isFinite ? min(max(displayScale, 1), 4) : 2.0
+        _ = purgeHookRegistration
+        let safeSize = (size.isFinite && size > 0) ? min(max(size, 1), 1024) : 18
+        let safeScale = (displayScale.isFinite && displayScale > 0) ? min(max(displayScale, 1), 4) : 2.0
         let brand = OrbitProviderBrand(ffi: provider)
         let darkTag = isDark.map { $0 ? "1" : "0" } ?? "t"
         let key = "\(brand.rawValue):\(Int((safeSize * 10).rounded())):\(Int((safeScale * 10).rounded())):\(darkTag)" as NSString

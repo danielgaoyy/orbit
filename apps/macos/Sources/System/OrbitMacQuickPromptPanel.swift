@@ -14,9 +14,16 @@ private final class OrbitQuickPromptFocusBox {
 @MainActor
 final class OrbitMacQuickPromptPanel: NSPanel {
     private let focusBox = OrbitQuickPromptFocusBox()
+    private weak var previousOrbitKeyWindow: NSWindow?
+    private var previousExternalApp: NSRunningApplication?
+    private var isOrderingOut: Bool = false
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    private var hasActiveIMEComposition: Bool {
+        (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+    }
 
     init(
         store: OrbitMacAppStore,
@@ -29,6 +36,8 @@ final class OrbitMacQuickPromptPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
+        isFloatingPanel = true
+        hidesOnDeactivate = false
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         isMovableByWindowBackground = true
@@ -48,8 +57,22 @@ final class OrbitMacQuickPromptPanel: NSPanel {
                 store: store,
                 preferences: preferences,
                 focusBox: focusBox,
-                onDismiss: { [weak self] in self?.orderOut(nil) },
+                onCancel: { [weak self] in
+                    guard let self, !self.hasActiveIMEComposition else { return }
+                    self.cancelAndRestoreFocus()
+                },
+                onSubmittedDismiss: { [weak self] in
+                    self?.clearSavedFocusTargets()
+                    self?.orderOut(nil)
+                },
+                onAfterDispatch: { [weak self] in
+                    // Never call `orderOut(nil)` after `dispatchQuickPrompt` completes — if the
+                    // user reopened Quick Prompt mid-flight, keep the reopened panel undisturbed.
+                    guard self?.isVisible != true else { return }
+                    onOpenMainWindow()
+                },
                 onOpenWorkspace: { [weak self] in
+                    self?.clearSavedFocusTargets()
                     self?.orderOut(nil)
                     onOpenMainWindow()
                 }
@@ -64,15 +87,20 @@ final class OrbitMacQuickPromptPanel: NSPanel {
 
     func toggleCentered() {
         if isVisible {
-            orderOut(nil)
+            cancelAndRestoreFocus()
             return
         }
         presentCentered()
     }
 
     func presentCentered() {
+        capturePreviousFocusTarget()
         focusBox.isVisible = true
-        if let screen = NSScreen.main ?? NSScreen.screens.first {
+        let pointer = NSEvent.mouseLocation
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(pointer) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        if let screen = targetScreen {
             let visible = screen.visibleFrame
             let x = visible.midX - frame.width * 0.5
             let y = visible.maxY - frame.height - 130
@@ -80,8 +108,9 @@ final class OrbitMacQuickPromptPanel: NSPanel {
         } else {
             center()
         }
+        // Keep panel strictly non-activating so Orbit's background windows never cover the user's active app.
+        orderFrontRegardless()
         makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         // Trigger focus strictly AFTER the panel becomes key so initial keyboard input never misses.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isVisible else { return }
@@ -89,18 +118,70 @@ final class OrbitMacQuickPromptPanel: NSPanel {
         }
     }
 
+    private func capturePreviousFocusTarget() {
+        if NSApp.isActive {
+            if let keyWin = NSApp.keyWindow, keyWin !== self {
+                previousOrbitKeyWindow = keyWin
+            }
+            previousExternalApp = nil
+        } else {
+            previousOrbitKeyWindow = nil
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            if frontApp?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                previousExternalApp = frontApp
+            } else {
+                previousExternalApp = nil
+            }
+        }
+    }
+
+    private func clearSavedFocusTargets() {
+        previousOrbitKeyWindow = nil
+        previousExternalApp = nil
+    }
+
+    func cancelAndRestoreFocus() {
+        let orbitWin = previousOrbitKeyWindow
+        let externalApp = previousExternalApp
+        clearSavedFocusTargets()
+        orderOut(nil)
+        if let orbitWin, orbitWin.isVisible {
+            orbitWin.makeKeyAndOrderFront(nil)
+        } else if let externalApp, !externalApp.isTerminated {
+            externalApp.activate()
+        }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let chord = OrbitMacShortcutController.keyChord(from: event),
+           chord == OrbitKeyChord(key: "W", modifiers: [.mod]) {
+            cancelAndRestoreFocus()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func orderOut(_ sender: Any?) {
+        guard !isOrderingOut else { return }
+        isOrderingOut = true
+        defer { isOrderingOut = false }
+        // Resign NSTextField firstResponder before ordering out so `resignKey()` never re-enters teardown.
+        if firstResponder != nil {
+            makeFirstResponder(nil)
+        }
         focusBox.isVisible = false
         super.orderOut(sender)
     }
 
     override func resignKey() {
         super.resignKey()
+        clearSavedFocusTargets()
         orderOut(nil)
     }
 
     override func cancelOperation(_ sender: Any?) {
-        orderOut(nil)
+        guard !hasActiveIMEComposition else { return }
+        cancelAndRestoreFocus()
     }
 }
 
@@ -108,7 +189,9 @@ private struct OrbitMacQuickPromptContentView: View {
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
     @Bindable var focusBox: OrbitQuickPromptFocusBox
-    let onDismiss: () -> Void
+    let onCancel: () -> Void
+    let onSubmittedDismiss: () -> Void
+    let onAfterDispatch: () -> Void
     let onOpenWorkspace: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -138,7 +221,7 @@ private struct OrbitMacQuickPromptContentView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(palette.accentSky)
                     Text(OrbitL10n.tr("Orbit Quick Dispatch"))
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.fgPrimary)
 
                     Picker("", selection: $targetNewSession) {
@@ -155,8 +238,9 @@ private struct OrbitMacQuickPromptContentView: View {
                     Button(OrbitL10n.tr("Open Workspace")) {
                         onOpenWorkspace()
                     }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11))
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .orbitPointingHandCursor()
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
                 }
 
@@ -179,11 +263,11 @@ private struct OrbitMacQuickPromptContentView: View {
 
                 HStack(spacing: 8) {
                     Text(store.fleet.activeHost?.displayName ?? OrbitL10n.tr("Local Fleet"))
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.fgMuted)
                     Spacer()
                     Text("↵ \(OrbitL10n.tr("Dispatch")) · Esc \(OrbitL10n.tr("Close"))")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(palette.fgFaint)
                     Button(OrbitL10n.tr("Send")) {
                         dispatchNow()
@@ -198,7 +282,7 @@ private struct OrbitMacQuickPromptContentView: View {
         .environment(\.orbitPalette, palette)
         .onAppear { isFieldFocused = true }
         .onChange(of: focusBox.focusNonce) { _, _ in isFieldFocused = true }
-        .onExitCommand { onDismiss() }
+        .onExitCommand { onCancel() }
     }
 
     private func dispatchNow() {
@@ -206,10 +290,10 @@ private struct OrbitMacQuickPromptContentView: View {
         guard !trimmed.isEmpty else { return }
         let startNew = targetNewSession
         promptText = ""
-        onDismiss()
+        onSubmittedDismiss()
         Task { @MainActor in
             await store.dispatchQuickPrompt(trimmed, startNewSession: startNew)
-            onOpenWorkspace()
+            onAfterDispatch()
         }
     }
 }

@@ -130,6 +130,7 @@ final class OrbitComposerUITextView: UITextView {
 struct ComposerTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var cursorOffset: Int
+    var draftScope: String = ""
     let focusNonce: Int
     let blurNonce: Int
     let firstLineHeadIndent: CGFloat
@@ -184,8 +185,8 @@ struct ComposerTextView: UIViewRepresentable {
         let labelWidth = (directive.rawValue as NSString)
             .size(withAttributes: [.font: font])
             .width
-        // 15pt icon + 5.5pt gap + directive text + 8pt breathing gap before text/caret
-        return ceil(15 + 5.5 + labelWidth + 8)
+        // 15pt icon + 6pt gap + directive text + 8pt breathing gap before text/caret
+        return ceil(15 + 6 + labelWidth + 8)
     }
 
     static func makeTypingAttributes(
@@ -246,16 +247,27 @@ struct ComposerTextView: UIViewRepresentable {
         view.onLargeTextPaste = onLargeTextPaste
         view.onAutocompleteMoveUp = onAutocompleteMoveUp
         view.onAutocompleteMoveDown = onAutocompleteMoveDown
-        view.onAutocompleteConfirm = onAutocompleteConfirm
+        let coordinator = context.coordinator
+        view.onAutocompleteConfirm = { [weak coordinator, weak view] in
+            if let view {
+                coordinator?.flushLiveTextIfNeeded(from: view)
+            }
+            coordinator?.parent.onAutocompleteConfirm?()
+        }
         view.onAutocompleteDismiss = onAutocompleteDismiss
-        view.onSubmit = onSubmit
+        view.onSubmit = { [weak coordinator, weak view] in
+            if let view {
+                coordinator?.flushLiveTextIfNeeded(from: view)
+            }
+            coordinator?.parent.onSubmit?()
+        }
+        context.coordinator.lastDraftScope = draftScope
         context.coordinator.lastAppliedIndent = firstLineHeadIndent
         context.coordinator.lastAppliedCGColor = resolvedCG
         context.coordinator.lastAppliedFontPointSize = activeFont.pointSize
         context.coordinator.lastContentSizeCategory = view.traitCollection.preferredContentSizeCategory
         context.coordinator.lastDynamicTypeSize = dynamicTypeSize
         context.coordinator.lastResolvedMaxHeight = resolvedMaxHeight(for: activeFont)
-        let coordinator = context.coordinator
         view.onWindowAttached = { [weak coordinator] view in
             coordinator?.scheduleResponderUpdate(for: view)
         }
@@ -275,11 +287,22 @@ struct ComposerTextView: UIViewRepresentable {
         uiView.onBackspaceAtStart = onBackspaceAtStart
         uiView.onPasteImage = onPasteImage
         uiView.onLargeTextPaste = onLargeTextPaste
+        let coordinator = context.coordinator
         uiView.onAutocompleteMoveUp = onAutocompleteMoveUp
         uiView.onAutocompleteMoveDown = onAutocompleteMoveDown
-        uiView.onAutocompleteConfirm = onAutocompleteConfirm
+        uiView.onAutocompleteConfirm = { [weak coordinator, weak uiView] in
+            if let uiView {
+                coordinator?.flushLiveTextIfNeeded(from: uiView)
+            }
+            coordinator?.parent.onAutocompleteConfirm?()
+        }
         uiView.onAutocompleteDismiss = onAutocompleteDismiss
-        uiView.onSubmit = onSubmit
+        uiView.onSubmit = { [weak coordinator, weak uiView] in
+            if let uiView {
+                coordinator?.flushLiveTextIfNeeded(from: uiView)
+            }
+            coordinator?.parent.onSubmit?()
+        }
 
         let targetReturnKeyType: UIReturnKeyType = enterToSend ? .send : .default
         if uiView.returnKeyType != targetReturnKeyType {
@@ -299,13 +322,23 @@ struct ComposerTextView: UIViewRepresentable {
 
         context.coordinator.scheduleResponderUpdate(for: uiView)
 
+        let scopeChanged = context.coordinator.lastDraftScope != draftScope
+        if scopeChanged {
+            context.coordinator.lastDraftScope = draftScope
+            if uiView.markedTextRange != nil {
+                context.coordinator.isUpdatingProgrammatically = true
+                uiView.unmarkText()
+                context.coordinator.isUpdatingProgrammatically = false
+            }
+        }
+
         // Never overwrite attributedText while Chinese/Japanese IME composition or Apple Pencil Scribble is active
         guard uiView.markedTextRange == nil, !context.coordinator.isScribbleWriting else { return }
 
         let activeFont = Self.scaledBodyFont(for: uiView.traitCollection)
         let maxHeight = resolvedMaxHeight(for: activeFont)
         let resolvedCG = textColor.resolvedColor(with: uiView.traitCollection).cgColor
-        let textChanged = uiView.text != text
+        let textChanged = scopeChanged || uiView.text != text
         let indentChanged = abs(context.coordinator.lastAppliedIndent - firstLineHeadIndent) > 0.25
         let colorChanged = context.coordinator.lastAppliedCGColor != resolvedCG
         let categoryChanged = context.coordinator.lastContentSizeCategory != uiView.traitCollection.preferredContentSizeCategory
@@ -359,6 +392,7 @@ struct ComposerTextView: UIViewRepresentable {
             }
         }
 
+        context.coordinator.lastDraftScope = draftScope
         context.coordinator.lastAppliedIndent = firstLineHeadIndent
         context.coordinator.lastAppliedCGColor = resolvedCG
         context.coordinator.lastAppliedFontPointSize = activeFont.pointSize
@@ -431,6 +465,7 @@ struct ComposerTextView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate, UIScribbleInteractionDelegate {
         var parent: ComposerTextView
+        var lastDraftScope: String
         var isScribbleWriting: Bool = false
         var lastAppliedIndent: CGFloat = 0
         var lastAppliedCGColor: CGColor? = nil
@@ -448,6 +483,7 @@ struct ComposerTextView: UIViewRepresentable {
 
         init(_ parent: ComposerTextView) {
             self.parent = parent
+            self.lastDraftScope = parent.draftScope
             self.lastHandledBlurNonce = parent.blurNonce
         }
 
@@ -483,6 +519,23 @@ struct ComposerTextView: UIViewRepresentable {
             }
         }
 
+        func flushLiveTextIfNeeded(from textView: UITextView) {
+            guard !isUpdatingProgrammatically, textView.markedTextRange == nil else { return }
+            let liveText = textView.text ?? ""
+            let nextOffset = parent.cursorIsUtf16
+                ? min(max(0, textView.selectedRange.location), liveText.utf16.count)
+                : ComposerTextView.stringOffset(
+                    fromUtf16Location: textView.selectedRange.location,
+                    in: liveText
+                )
+            if parent.cursorOffset != nextOffset {
+                parent.cursorOffset = nextOffset
+            }
+            if parent.text != liveText {
+                parent.text = liveText
+            }
+        }
+
         func textView(
             _ textView: UITextView,
             shouldChangeTextIn range: NSRange,
@@ -492,6 +545,7 @@ struct ComposerTextView: UIViewRepresentable {
                textView.markedTextRange == nil,
                parent.isAutocompleteActive,
                let confirm = parent.onAutocompleteConfirm {
+                flushLiveTextIfNeeded(from: textView)
                 confirm()
                 return false
             }
@@ -502,6 +556,7 @@ struct ComposerTextView: UIViewRepresentable {
             ) else {
                 return true
             }
+            flushLiveTextIfNeeded(from: textView)
             parent.onSubmit?()
             return false
         }
@@ -534,25 +589,9 @@ struct ComposerTextView: UIViewRepresentable {
                 )
                 textView.typingAttributes = attrs
             }
-            DispatchQueue.main.async { [weak self, weak textView] in
-                guard let self, let textView,
-                      textView.markedTextRange == nil,
-                      (textView.text ?? "") == nextText else { return }
-                let nextOffset = self.parent.cursorIsUtf16
-                    ? min(max(0, textView.selectedRange.location), nextText.utf16.count)
-                    : ComposerTextView.stringOffset(
-                        fromUtf16Location: textView.selectedRange.location,
-                        in: nextText
-                    )
-                if self.parent.cursorOffset != nextOffset {
-                    self.parent.cursorOffset = nextOffset
-                }
-                if self.parent.text != nextText {
-                    self.parent.text = nextText
-                }
-                if let tv = textView as? OrbitComposerUITextView {
-                    self.parent.updateScrollEnabledAndIntrinsicHeightIfNeeded(tv, coordinator: self)
-                }
+            flushLiveTextIfNeeded(from: textView)
+            if let tv = textView as? OrbitComposerUITextView {
+                scheduleLayoutUpdate(for: tv)
             }
         }
 

@@ -37,6 +37,8 @@ struct OrbitMacStageOverviewPanel: View {
             OrbitMacPersonalAgentBriefingRail(
                 store: store,
                 preferences: preferences,
+                showsAwayBanner: false,
+                isDocked: hostState.isDocked,
                 onClose: onClose,
                 onOpenSettings: { store.onOpenSettingsRequested?(.providers) }
             )
@@ -171,7 +173,7 @@ struct OrbitMacStageOverviewPanel: View {
                 HStack(spacing: 6) {
                     Text(OrbitL10n.tr("Overview"))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
 
                     Spacer(minLength: 4)
@@ -248,7 +250,7 @@ struct OrbitMacStageOverviewPanel: View {
                                 Text("v\(boardRevision)")
                                     .font(.system(size: 11, design: .monospaced))
                                     .monospacedDigit()
-                                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                    .foregroundStyle(palette.fgMuted)
                             }
                         }
                     }
@@ -261,7 +263,7 @@ struct OrbitMacStageOverviewPanel: View {
             // 2. Scrollable Secondary Body (3-tier priority: Live Runtime -> Deliverables -> Secondary Context)
             if hasSecondarySections {
                 Rectangle()
-                    .fill(Color(nsColor: .separatorColor).opacity(0.65))
+                    .fill(palette.hairline)
                     .frame(height: 0.5)
 
                 ScrollViewReader { scrollProxy in
@@ -283,6 +285,7 @@ struct OrbitMacStageOverviewPanel: View {
                                     runningTone: .spinner,
                                     onToggle: { preferences.toggleOverviewSection(.subagents) },
                                     headerActionAlwaysVisible: false,
+                                    hasHoverRevealedAction: hasArchivableSubagents,
                                     headerAction: {
                                         if hasArchivableSubagents {
                                             Button(OrbitL10n.tr("Archive Finished")) {
@@ -314,21 +317,66 @@ struct OrbitMacStageOverviewPanel: View {
                                             }
                                             .buttonStyle(.plain)
                                             .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                            .foregroundStyle(palette.fgSecondary)
                                         }
                                     }
                                 ) {
                                     VStack(spacing: 2) {
                                         ForEach(visibleSubagents) { item in
+                                            let managedTargetId: String? = item.childAgentId.flatMap { childId in
+                                                guard !childId.isEmpty else { return nil }
+                                                return (!item.hostId.isEmpty && item.hostId != hostId)
+                                                    ? "\(item.hostId)::\(childId)"
+                                                    : childId
+                                            }
+                                            let providerSubId: String? = {
+                                                guard let pid = item.providerSubagentId, !pid.isEmpty else { return nil }
+                                                return pid
+                                            }()
+                                            let providerTargetId: String? = providerSubId.map { pid in
+                                                (!item.hostId.isEmpty && item.hostId != hostId)
+                                                    ? "\(item.hostId)::\(pid)"
+                                                    : pid
+                                            }
+                                            let isRowSelected: Bool = {
+                                                guard activeSideTab?.kind == .subagent else { return false }
+                                                if let childId = item.childAgentId, !childId.isEmpty {
+                                                    return activeSideTab?.targetId == managedTargetId
+                                                        || activeSideTab?.targetId == childId
+                                                        || activeSideTab?.targetId == "\(item.hostId)::\(childId)"
+                                                }
+                                                if let pid = providerSubId {
+                                                    return activeSideTab?.providerSubagentId == pid
+                                                        || activeSideTab?.targetId == providerTargetId
+                                                        || activeSideTab?.targetId == pid
+                                                        || activeSideTab?.targetId == item.id
+                                                }
+                                                return false
+                                            }()
+
                                             OrbitOverviewSubagentRow(
                                                 item: item,
                                                 avatarAsset: subagentAvatarsById[item.id],
-                                                isSelected: activeSideTab?.kind == .subagent
-                                                    && activeSideTab?.targetId == item.childAgentId,
+                                                isSelected: isRowSelected,
                                                 palette: palette,
                                                 onSelect: {
-                                                    if let childId = item.childAgentId {
-                                                        store.openInspectorTab(.subagent, title: item.title, targetId: childId)
+                                                    if let targetId = managedTargetId {
+                                                        store.openInspectorTab(
+                                                            .subagent,
+                                                            title: item.title,
+                                                            targetId: targetId,
+                                                            parentAgentId: item.parentAgentId ?? agentId,
+                                                            explicitHostId: item.hostId.isEmpty ? nil : item.hostId
+                                                        )
+                                                    } else if let pid = providerSubId, let targetId = providerTargetId {
+                                                        store.openInspectorTab(
+                                                            .subagent,
+                                                            title: item.title,
+                                                            targetId: targetId,
+                                                            providerSubagentId: pid,
+                                                            parentAgentId: item.parentAgentId ?? agentId,
+                                                            explicitHostId: item.hostId.isEmpty ? nil : item.hostId
+                                                        )
                                                     }
                                                 },
                                                 onOpenLog: item.logPath.map { logPath in
@@ -336,7 +384,8 @@ struct OrbitMacStageOverviewPanel: View {
                                                         store.openInspectorTab(
                                                             .fileViewer,
                                                             title: OrbitPathLogic.basename(logPath),
-                                                            targetId: logPath
+                                                            targetId: logPath,
+                                                            explicitHostId: item.hostId.isEmpty ? nil : item.hostId
                                                         )
                                                     }
                                                 }
@@ -420,9 +469,9 @@ struct OrbitMacStageOverviewPanel: View {
                                                         .font(.system(size: 11, weight: .medium))
                                                     Spacer()
                                                     Image(systemName: "arrow.up.right")
-                                                        .font(.system(size: 9.5, weight: .semibold))
+                                                        .font(.system(size: 10, weight: .semibold))
                                                 }
-                                                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                                .foregroundStyle(palette.fgSecondary)
                                                 .padding(.horizontal, 8)
                                                 .frame(height: 24)
                                                 .contentShape(Rectangle())
@@ -448,21 +497,24 @@ struct OrbitMacStageOverviewPanel: View {
                                     hasAlert: false,
                                     runningTone: hasOnlyRunningTimers ? .timer : .emerald,
                                     onToggle: { preferences.toggleOverviewSection(.tasks) },
-                                    headerActionAlwaysVisible: true,
+                                    headerActionAlwaysVisible: canStopBackground,
                                     headerAction: {
                                         if canStopBackground {
                                             Button {
-                                                guard !isStoppingBackground else { return }
+                                                guard !isStoppingBackground,
+                                                      let core = store.session?.core,
+                                                      let scope = store.activeScope else { return }
                                                 isStoppingBackground = true
-                                                store.stopActiveAgent()
                                                 Task { @MainActor in
-                                                    try? await Task.sleep(nanoseconds: 600_000_000)
-                                                    isStoppingBackground = false
+                                                    defer { isStoppingBackground = false }
+                                                    await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+                                                        core.interruptAgent(hostId: scope.hostId, agentId: scope.agentId)
+                                                    }
                                                 }
                                             } label: {
                                                 HStack(spacing: 3) {
                                                     Image(systemName: "stop.fill")
-                                                        .font(.system(size: 7.5))
+                                                        .font(.system(size: 8))
                                                     Text(OrbitL10n.tr("Stop Tasks"))
                                                         .font(.system(size: 11, weight: .medium))
                                                 }
@@ -705,8 +757,8 @@ struct OrbitMacStageOverviewPanel: View {
                                                         ? OrbitL10n.tr("across 1 file")
                                                         : OrbitL10n.fmt("across %d files", aggregate.fileCount)
                                                 )
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(palette.fgMuted)
                                                 Spacer(minLength: 4)
                                             }
                                             .padding(.horizontal, 8)
@@ -801,14 +853,15 @@ struct OrbitMacStageOverviewPanel: View {
 
 /// Docked Overview uses a crisp opaque elevated surface (zero 120Hz live backdrop-blur resampling
 /// over solid canvas); narrow floating popover mode uses native Liquid Glass.
-private struct OrbitOverviewSurfaceModifier: ViewModifier {
+struct OrbitOverviewSurfaceModifier: ViewModifier {
     let isDocked: Bool
+    var cornerRadius: CGFloat = 16
     let palette: OrbitPalette
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if isDocked {
-            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             content
                 .clipShape(shape)
                 .background(
@@ -817,1159 +870,10 @@ private struct OrbitOverviewSurfaceModifier: ViewModifier {
                         .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.08), radius: 10, x: 0, y: 4)
                 )
                 .overlay(
-                    shape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                    shape.strokeBorder(palette.hairline, lineWidth: 0.5)
                 )
         } else {
-            content.orbitLiquidGlassSurface(cornerRadius: 16)
-        }
-    }
-}
-
-// MARK: - Reusable Native macOS Overview Primitives
-
-private struct OrbitOverviewIconButton: View {
-    let symbol: String
-    let tooltip: String
-    var tint: Color = Color(nsColor: .secondaryLabelColor)
-    var isDisabled: Bool = false
-    let action: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(isHovered ? Color(nsColor: .labelColor) : tint)
-                .frame(width: 22, height: 22)
-                .background(
-                    isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(isDisabled)
-        .opacity(isDisabled ? 0.45 : 1.0)
-        .onHover { isHovered = $0 }
-        .help(tooltip)
-    }
-}
-
-private struct OrbitOverviewQuickBarRow<Trailing: View>: View {
-    let title: String
-    let symbol: String
-    let isSelected: Bool
-    let action: () -> Void
-    @ViewBuilder let trailing: () -> Trailing
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(isSelected ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor))
-                    .frame(width: 16, height: 16)
-
-                Text(title)
-                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(Color(nsColor: .labelColor))
-                    .lineLimit(1)
-
-                Spacer(minLength: 6)
-
-                trailing()
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 28)
-            .background(rowBackground, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-    }
-
-    private var rowBackground: Color {
-        if isSelected {
-            return Color(nsColor: .selectedContentBackgroundColor).opacity(0.18)
-        }
-        if isHovered {
-            return Color(nsColor: .quaternarySystemFill)
-        }
-        return Color.clear
-    }
-}
-
-private struct OrbitOverviewCountBadge: View {
-    let count: Int
-
-    var body: some View {
-        Text("\(count)")
-            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-            .monospacedDigit()
-            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-            .padding(.horizontal, 6)
-            .frame(height: 17)
-            .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
-    }
-}
-
-private struct OrbitOverviewDiffStat: View {
-    let additions: Int
-    let deletions: Int
-    let palette: OrbitPalette
-
-    var body: some View {
-        HStack(spacing: 4) {
-            if additions > 0 {
-                Text("+\(additions)")
-                    .foregroundStyle(palette.added)
-            }
-            if deletions > 0 {
-                Text("-\(deletions)")
-                    .foregroundStyle(palette.removed)
-            }
-        }
-        .font(.system(size: 11, weight: .medium, design: .monospaced))
-        .monospacedDigit()
-    }
-}
-
-private enum OrbitOverviewSectionRunningTone {
-    case spinner
-    case emerald
-    case timer
-}
-
-private struct OrbitOverviewSection<HeaderAction: View, Content: View>: View {
-    let title: String
-    let count: Int
-    let isCollapsed: Bool
-    var isRunning: Bool = false
-    var hasAlert: Bool = false
-    var runningTone: OrbitOverviewSectionRunningTone = .spinner
-    let onToggle: () -> Void
-    var headerActionAlwaysVisible: Bool = false
-    @ViewBuilder var headerAction: () -> HeaderAction
-    @ViewBuilder let content: () -> Content
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHeaderHovered: Bool = false
-
-    init(
-        title: String,
-        count: Int,
-        isCollapsed: Bool,
-        isRunning: Bool = false,
-        hasAlert: Bool = false,
-        runningTone: OrbitOverviewSectionRunningTone = .spinner,
-        onToggle: @escaping () -> Void,
-        headerActionAlwaysVisible: Bool = false,
-        @ViewBuilder headerAction: @escaping () -> HeaderAction = { EmptyView() },
-        @ViewBuilder content: @escaping () -> Content
-    ) {
-        self.title = title
-        self.count = count
-        self.isCollapsed = isCollapsed
-        self.isRunning = isRunning
-        self.hasAlert = hasAlert
-        self.runningTone = runningTone
-        self.onToggle = onToggle
-        self.headerActionAlwaysVisible = headerActionAlwaysVisible
-        self.headerAction = headerAction
-        self.content = content
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 4) {
-                Button(action: onToggle) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                            .animation(OrbitMotion.resolve(OrbitMacDisclosureMotion.curve, reduceMotion: reduceMotion), value: isCollapsed)
-                            .frame(width: 12, height: 12)
-
-                        Text(title)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                            .lineLimit(1)
-
-                        if isCollapsed && (hasAlert || isRunning) {
-                            collapsedStatusIndicator
-                        }
-
-                        Spacer(minLength: 4)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if headerActionAlwaysVisible || isHeaderHovered {
-                    headerAction()
-                }
-
-                if !headerActionAlwaysVisible || !isHeaderHovered {
-                    Text("\(count)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                        .padding(.trailing, 2)
-                }
-            }
-            .padding(.horizontal, 6)
-            .frame(height: 24)
-            .background(
-                isHeaderHovered ? Color(nsColor: .quaternarySystemFill).opacity(0.6) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
-            .onHover { isHeaderHovered = $0 }
-
-            OrbitMacCollapsibleRegion(isExpanded: !isCollapsed) {
-                content()
-                    .padding(.top, 2)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var collapsedStatusIndicator: some View {
-        if hasAlert {
-            Circle()
-                .fill(Color.orange)
-                .frame(width: 6, height: 6)
-        } else {
-            switch runningTone {
-            case .emerald:
-                Circle()
-                    .fill(Color.green)
-                    .frame(width: 6, height: 6)
-            case .timer:
-                Image(systemName: "alarm")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-            case .spinner:
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.65)
-                    .frame(width: 11, height: 11)
-            }
-        }
-    }
-}
-
-private struct OrbitOverviewExpandFooter: View {
-    let hiddenCount: Int
-    let isExpanded: Bool
-    let onToggle: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Button(action: onToggle) {
-            HStack {
-                Text(
-                    isExpanded
-                        ? OrbitL10n.tr("Show less")
-                        : OrbitL10n.fmt("Show %d more", hiddenCount)
-                )
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(isHovered ? Color(nsColor: .labelColor) : Color(nsColor: .secondaryLabelColor))
-                Spacer()
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 24)
-            .background(
-                isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-    }
-}
-
-// MARK: - Tier 1 Rows (Subagents, Goals, Timers, Background Tasks)
-
-private struct OrbitOverviewSubagentRow: View {
-    let item: OrbitOverviewSubagentItem
-    let avatarAsset: OrbitSubagentAvatarAsset?
-    let isSelected: Bool
-    let palette: OrbitPalette
-    let onSelect: () -> Void
-    var onOpenLog: (() -> Void)? = nil
-
-    @State private var isHovered: Bool = false
-
-    private var indentLevel: Int {
-        min(max(0, item.depth - 1), 5)
-    }
-
-    private var lineageTooltip: String {
-        if item.lineage.count > 1 {
-            return item.lineage.map(\.title).joined(separator: " → ")
-        }
-        return item.role.isEmpty ? item.title : "\(item.title) — \(item.role)"
-    }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            if indentLevel > 0 {
-                HStack(spacing: 0) {
-                    Spacer(minLength: CGFloat(indentLevel - 1) * 12 + 5)
-                    Rectangle()
-                        .fill(Color(nsColor: .separatorColor).opacity(0.65))
-                        .frame(width: 1)
-                        .padding(.vertical, 3)
-                    Spacer(minLength: 6)
-                }
-                .frame(width: CGFloat(indentLevel) * 12)
-            }
-
-            Button(action: onSelect) {
-                HStack(alignment: .center, spacing: 8) {
-                    let avatarSize: CGFloat = indentLevel > 0 ? 20 : 24
-                    OrbitSubagentAvatarView(
-                        seed: item.avatarSeed,
-                        size: avatarSize,
-                        assetOverride: avatarAsset,
-                        status: item.avatarStatus,
-                        showStatusBadge: !item.isActive
-                    )
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.title)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(Color(nsColor: .labelColor))
-                            .lineLimit(1)
-
-                        HStack(spacing: 5) {
-                            if let provider = item.provider {
-                                OrbitProviderIcon(provider: provider, size: 11)
-                            }
-                            if let model = item.model, !model.isEmpty {
-                                Text(model)
-                                    .lineLimit(1)
-                            }
-                            if let hostName = item.hostName, !hostName.isEmpty {
-                                Text("· \(hostName)")
-                                    .lineLimit(1)
-                            }
-                            Text("· \(statusLabel)")
-                                .foregroundStyle(statusTextColor)
-                                .lineLimit(1)
-                        }
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    }
-
-                    Spacer(minLength: 4)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(rowFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!item.isManaged)
-        }
-        .overlay(alignment: .trailing) {
-            if isHovered, let onOpenLog {
-                OrbitOverviewIconButton(
-                    symbol: "doc.plaintext",
-                    tooltip: OrbitL10n.tr("Open Log"),
-                    action: onOpenLog
-                )
-                .padding(2)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
-                )
-                .padding(.trailing, 4)
-            }
-        }
-        .onHover { isHovered = $0 }
-        .help(lineageTooltip)
-    }
-
-    private var statusLabel: String {
-        switch item.status {
-        case .running: return OrbitL10n.tr("Running")
-        case .awaitingPermission: return OrbitL10n.tr("Approval Required")
-        case .failed: return OrbitL10n.tr("Failed")
-        case .denied: return OrbitL10n.tr("Denied")
-        case .completed, .idle: return OrbitL10n.tr("Done")
-        }
-    }
-
-    private var statusTextColor: Color {
-        switch item.status {
-        case .awaitingPermission: return palette.warning
-        case .failed, .denied: return palette.danger
-        default: return Color(nsColor: .secondaryLabelColor)
-        }
-    }
-
-    private var rowFill: Color {
-        if isSelected { return Color(nsColor: .selectedContentBackgroundColor).opacity(0.18) }
-        if isHovered && item.isManaged { return Color(nsColor: .quaternarySystemFill) }
-        return Color.clear
-    }
-}
-
-private struct OrbitOverviewGoalRow: View {
-    let goal: FfiGoalRunRecord
-    let palette: OrbitPalette
-    let onEdit: () -> Void
-    let onControl: (FfiGoalControlAction) -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        let isPaused = goal.status == .paused
-        let isVerifying = goal.status == .verifying
-        let isLive = goal.status == .running || isVerifying
-        let passedCount = goal.criteria.filter(\.passed).count
-        let totalCount = goal.criteria.count
-        let pauseReason = goal.pauseReason?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .top, spacing: 8) {
-                Circle()
-                    .fill(isVerifying ? palette.accentSky : (isPaused ? palette.warning : palette.direct))
-                    .frame(width: 7, height: 7)
-                    .padding(.top, 5)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(goal.objective)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Color(nsColor: .labelColor))
-                        .lineLimit(2)
-
-                    HStack(spacing: 5) {
-                        Image(systemName: "target")
-                            .font(.system(size: 10))
-                        Text(
-                            isVerifying
-                                ? OrbitL10n.tr("Verifying")
-                                : (isPaused ? OrbitL10n.tr("Paused") : OrbitL10n.tr("Running"))
-                        )
-                        if totalCount > 0 {
-                            Text("· \(passedCount)/\(totalCount)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .monospacedDigit()
-                        }
-                        if goal.maxIterations > 0 {
-                            Text("· \(goal.currentIteration)/\(goal.maxIterations)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .monospacedDigit()
-                        }
-                        if isLive {
-                            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                                let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
-                                let elapsedSecs = OrbitMacStageOverviewLogic.computeGoalElapsedSeconds(goal: goal, nowMs: nowMs)
-                                if elapsedSecs > 0 {
-                                    Text("· \(OrbitMacStageOverviewLogic.formatGoalDuration(seconds: elapsedSecs))")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .monospacedDigit()
-                                }
-                            }
-                        } else if goal.activeDurationSecs > 0 {
-                            Text("· \(OrbitMacStageOverviewLogic.formatGoalDuration(seconds: goal.activeDurationSecs))")
-                                .font(.system(size: 11, design: .monospaced))
-                                .monospacedDigit()
-                        }
-                    }
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                }
-
-                Spacer(minLength: 4)
-            }
-
-            if isPaused, let pauseReason, !pauseReason.isEmpty {
-                HStack(alignment: .top, spacing: 5) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(palette.warning)
-                        .padding(.top, 1.5)
-                    Text(pauseReason)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color(nsColor: .labelColor).opacity(0.88))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .lineLimit(3)
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.warning.opacity(0.11), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(palette.warning.opacity(0.32), lineWidth: 0.5)
-                )
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-        )
-        .overlay(alignment: .topTrailing) {
-            if isHovered {
-                HStack(spacing: 2) {
-                    OrbitOverviewIconButton(
-                        symbol: "pencil",
-                        tooltip: OrbitL10n.tr("Edit Goal"),
-                        action: onEdit
-                    )
-                    if let verifyCmd = goal.verifyCommand, !verifyCmd.isEmpty {
-                        OrbitOverviewIconButton(
-                            symbol: "checkmark.circle",
-                            tooltip: "\(OrbitL10n.tr("Verify")): \(verifyCmd)"
-                        ) {
-                            onControl(.verifyNow)
-                        }
-                    }
-                    OrbitOverviewIconButton(
-                        symbol: isPaused ? "play.fill" : "pause.fill",
-                        tooltip: isPaused ? OrbitL10n.tr("Resume") : OrbitL10n.tr("Pause")
-                    ) {
-                        onControl(isPaused ? .resume : .pause)
-                    }
-                    OrbitOverviewIconButton(
-                        symbol: "stop.fill",
-                        tooltip: OrbitL10n.tr("Stop"),
-                        tint: palette.danger
-                    ) {
-                        onControl(.cancel)
-                    }
-                }
-                .padding(3)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
-                )
-                .padding(.top, 3)
-                .padding(.trailing, 4)
-            }
-        }
-        .onHover { isHovered = $0 }
-    }
-}
-
-private struct OrbitOverviewTimerRow: View {
-    let timer: FfiConditionalTimerRecord
-    let palette: OrbitPalette
-    let onFireNow: () -> Void
-    let onCancel: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "alarm")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                .frame(width: 14, height: 18)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                        let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
-                        let countdown = OrbitMacStageOverviewLogic.formatTimerCountdown(fireAtMs: timer.fireAtMs, nowMs: nowMs)
-                        Text(countdown)
-                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(Color(nsColor: .labelColor))
-                    }
-                    if !timer.conditionLabel.isEmpty {
-                        Text(timer.conditionLabel)
-                            .font(.system(size: 11))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                            .lineLimit(1)
-                    }
-                }
-
-                if !timer.prompt.isEmpty {
-                    Text(timer.prompt)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer(minLength: 4)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(
-            isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-        )
-        .overlay(alignment: .trailing) {
-            if isHovered {
-                HStack(spacing: 2) {
-                    OrbitOverviewIconButton(
-                        symbol: "play.fill",
-                        tooltip: OrbitL10n.tr("Fire Now"),
-                        action: onFireNow
-                    )
-                    OrbitOverviewIconButton(
-                        symbol: "xmark",
-                        tooltip: OrbitL10n.tr("Cancel Timer"),
-                        tint: palette.danger,
-                        action: onCancel
-                    )
-                }
-                .padding(3)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
-                )
-                .padding(.trailing, 4)
-            }
-        }
-        .onHover { isHovered = $0 }
-    }
-}
-
-private struct OrbitOverviewBackgroundTaskRow: View {
-    let task: FfiSessionBackgroundTask
-    let isExpanded: Bool
-    let palette: OrbitPalette
-    let onToggleExpand: () -> Void
-    let onOpenLog: (String) -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        let isRunning = task.status == .running
-        let isTimerTask = OrbitMacStageOverviewLogic.isTimerBackgroundTask(task)
-        let cleanedPreview = OrbitMacStageOverviewLogic.cleanBackgroundOutputPreview(task.outputPreview)
-        let logPath = task.logPath?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasLogPath = logPath.map { !$0.isEmpty } ?? false
-        let hasDetails = (task.command?.isEmpty == false) || cleanedPreview != nil || hasLogPath
-
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                Button {
-                    if hasDetails { onToggleExpand() }
-                } label: {
-                    HStack(spacing: 7) {
-                        if isTimerTask {
-                            Image(systemName: "timer")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(isRunning ? palette.accentSky : Color(nsColor: .secondaryLabelColor))
-                                .frame(width: 14, height: 14)
-                        } else if isRunning {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.7)
-                                .frame(width: 14, height: 14)
-                        } else {
-                            Image(systemName: "terminal")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                                .frame(width: 14, height: 14)
-                        }
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(task.title.isEmpty ? task.subtitle : task.title)
-                                .font(.system(size: 12.5, weight: .regular))
-                                .foregroundStyle(Color(nsColor: .labelColor))
-                                .lineLimit(1)
-
-                            if isTimerTask && !task.subtitle.isEmpty && task.subtitle != task.title {
-                                Text(task.subtitle)
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                                    .lineLimit(1)
-                            }
-                        }
-
-                        Spacer(minLength: 4)
-
-                        if isRunning, let startedAtMs = task.startedAtMs {
-                            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                                let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
-                                let elapsed = max(0, nowMs - startedAtMs)
-                                if elapsed >= 1_000 {
-                                    Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .monospacedDigit()
-                                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, isTimerTask && !task.subtitle.isEmpty && task.subtitle != task.title ? 4 : 0)
-                    .frame(minHeight: 27)
-                    .background(
-                        isHovered && hasDetails ? Color(nsColor: .quaternarySystemFill) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if let logPath, !logPath.isEmpty, isHovered || isExpanded {
-                    OrbitOverviewIconButton(
-                        symbol: "doc.plaintext",
-                        tooltip: OrbitL10n.tr("Open Log")
-                    ) {
-                        onOpenLog(logPath)
-                    }
-                }
-            }
-            .onHover { isHovered = $0 }
-
-            if isExpanded && hasDetails {
-                VStack(alignment: .leading, spacing: 5) {
-                    if let command = task.command, !command.isEmpty {
-                        Text(command)
-                            .font(
-                                isTimerTask
-                                    ? .system(size: 11)
-                                    : .system(size: 10.5, design: .monospaced)
-                            )
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                            .lineLimit(3)
-                    }
-                    if let preview = cleanedPreview {
-                        Text(preview)
-                            .font(
-                                isTimerTask
-                                    ? .system(size: 11)
-                                    : .system(size: 10.5, design: .monospaced)
-                            )
-                            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                            .lineLimit(6)
-                    }
-                    if let logPath, !logPath.isEmpty {
-                        HStack {
-                            Spacer()
-                            Button {
-                                onOpenLog(logPath)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "doc.plaintext")
-                                        .font(.system(size: 10))
-                                    Text(OrbitL10n.tr("Open Log"))
-                                        .font(.system(size: 11, weight: .medium))
-                                }
-                            }
-                            .buttonStyle(.link)
-                        }
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .quaternarySystemFill).opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .padding(.horizontal, 6)
-            }
-        }
-    }
-}
-
-// MARK: - Tier 2 & 3 Rows (PRs, Artifacts, Links, Side Questions, Touched Files)
-
-private struct OrbitOverviewPullRequestRow: View {
-    let pr: FfiSessionPullRequest
-    let onOpen: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    private var displayTitle: String {
-        if let title = pr.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-            return title
-        }
-        return "\(pr.repo)#\(pr.number)"
-    }
-
-    var body: some View {
-        Button(action: onOpen) {
-            HStack(spacing: 7) {
-                Image(systemName: "arrow.triangle.pull")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    .frame(width: 15, height: 15)
-
-                Text(displayTitle)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Color(nsColor: .labelColor))
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
-
-                Text("#\(pr.number)")
-                    .font(.system(size: 11, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 27)
-            .background(
-                isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(pr.url)
-    }
-}
-
-private struct OrbitOverviewArtifactRow: View {
-    let artifact: FfiArtifactSummary
-    let isSelected: Bool
-    let onSelect: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 7) {
-                Image(systemName: symbolForKind(artifact.kind))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    .frame(width: 15, height: 15)
-
-                Text(artifact.title)
-                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(Color(nsColor: .labelColor))
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
-
-                if artifact.version > 1 {
-                    Text("v\(artifact.version)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                }
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 27)
-            .background(
-                isSelected
-                    ? Color(nsColor: .selectedContentBackgroundColor).opacity(0.18)
-                    : (isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-    }
-
-    private func symbolForKind(_ kind: FfiArtifactKind) -> String {
-        switch kind {
-        case .html: return "globe"
-        case .code: return "chevron.left.forwardslash.chevron.right"
-        case .markdown: return "doc.richtext"
-        case .svg: return "photo"
-        case .mermaid: return "point.3.connected.trianglepath.dotted"
-        case .mcpApp: return "app.badge"
-        }
-    }
-}
-
-private struct OrbitOverviewLinkRow: View {
-    let item: OrbitOverviewLinkItem
-    let isSelected: Bool
-    let onOpen: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Button(action: onOpen) {
-            HStack(spacing: 7) {
-                Image(systemName: item.kind == .local ? "globe" : "link")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    .frame(width: 15, height: 15)
-
-                Text(item.label)
-                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(Color(nsColor: .labelColor))
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
-
-                Image(systemName: item.kind == .local ? "arrow.right" : "arrow.up.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 27)
-            .background(
-                isSelected
-                    ? Color(nsColor: .selectedContentBackgroundColor).opacity(0.18)
-                    : (isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(item.url)
-    }
-}
-
-public struct OrbitOverviewSideQuestionEntry: Identifiable, Equatable, Hashable, Sendable {
-    public let id: String
-    public let storageKey: String
-    public let threadKey: String
-    public let threadLabel: String?
-    public let text: String
-    public let isStreaming: Bool
-
-    public init(
-        id: String,
-        storageKey: String,
-        threadKey: String,
-        threadLabel: String?,
-        text: String,
-        isStreaming: Bool
-    ) {
-        self.id = id
-        self.storageKey = storageKey
-        self.threadKey = threadKey
-        self.threadLabel = threadLabel
-        self.text = text
-        self.isStreaming = isStreaming
-    }
-}
-
-public enum OrbitOverviewSideQuestionAggregationLogic {
-    public static func collectEntries(
-        hostId: String,
-        agentId: String,
-        sideQuestionsByThreadKey: [String: [OrbitSideQuestionMessage]],
-        streamingByThreadKey: [String: Bool],
-        legacyMessages: [OrbitSideQuestionMessage],
-        legacyIsStreaming: Bool
-    ) -> (entries: [OrbitOverviewSideQuestionEntry], anyStreaming: Bool) {
-        let trimmedAgent = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanAgent = (trimmedAgent.isEmpty || trimmedAgent == OrbitSessionScopeKey.draftAgentId) ? "" : trimmedAgent
-        let prefix = "\(hostId)::\(cleanAgent)::"
-
-        struct ThreadBucket {
-            let storageKey: String
-            let threadKey: String
-            let userMessages: [OrbitSideQuestionMessage]
-            let isStreaming: Bool
-        }
-
-        var bucketsByThreadKey: [String: ThreadBucket] = [:]
-        for (storageKey, messages) in sideQuestionsByThreadKey where storageKey.hasPrefix(prefix) {
-            let suffix = String(storageKey.dropFirst(prefix.count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let threadKey = suffix.isEmpty ? "default" : suffix
-            let userMessages = messages.filter {
-                $0.isUser && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-            let isStreaming = streamingByThreadKey[storageKey] ?? false
-            guard !userMessages.isEmpty || isStreaming else { continue }
-            bucketsByThreadKey[threadKey] = ThreadBucket(
-                storageKey: storageKey,
-                threadKey: threadKey,
-                userMessages: userMessages,
-                isStreaming: isStreaming
-            )
-        }
-
-        // Preserve backward compatibility with legacy single-thread mirror when scoped storage is empty.
-        if bucketsByThreadKey["default"] == nil {
-            let legacyUserMessages = legacyMessages.filter {
-                $0.isUser && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-            if !legacyUserMessages.isEmpty {
-                let defaultStorageKey = "\(prefix)default"
-                bucketsByThreadKey["default"] = ThreadBucket(
-                    storageKey: defaultStorageKey,
-                    threadKey: "default",
-                    userMessages: legacyUserMessages,
-                    isStreaming: streamingByThreadKey[defaultStorageKey] ?? legacyIsStreaming
-                )
-            }
-        }
-
-        let orderedBuckets = bucketsByThreadKey.values.sorted { lhs, rhs in
-            if lhs.isStreaming != rhs.isStreaming {
-                return lhs.isStreaming && !rhs.isStreaming
-            }
-            if lhs.threadKey == "default" && rhs.threadKey != "default" {
-                return true
-            }
-            if rhs.threadKey == "default" && lhs.threadKey != "default" {
-                return false
-            }
-            return lhs.threadKey < rhs.threadKey
-        }
-
-        let showThreadBadges = orderedBuckets.count > 1
-        var entries: [OrbitOverviewSideQuestionEntry] = []
-        var anyStreaming = false
-
-        for (bucketIndex, bucket) in orderedBuckets.enumerated() {
-            if bucket.isStreaming {
-                anyStreaming = true
-            }
-            let badge: String? = {
-                guard showThreadBadges else { return nil }
-                return bucket.threadKey == "default" ? "/btw" : "#\(bucketIndex + 1)"
-            }()
-            let reversedMessages = Array(bucket.userMessages.reversed())
-            for (msgIdx, msg) in reversedMessages.enumerated() {
-                entries.append(
-                    OrbitOverviewSideQuestionEntry(
-                        id: "\(bucket.storageKey)::\(msg.id)",
-                        storageKey: bucket.storageKey,
-                        threadKey: bucket.threadKey,
-                        threadLabel: badge,
-                        text: msg.text,
-                        isStreaming: bucket.isStreaming && msgIdx == 0
-                    )
-                )
-            }
-        }
-
-        return (entries, anyStreaming)
-    }
-}
-
-private struct OrbitOverviewSideQuestionRow: View {
-    let text: String
-    var threadLabel: String? = nil
-    let isStreaming: Bool
-    let isSelected: Bool
-    let onSelect: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 7) {
-                if isStreaming {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.7)
-                        .frame(width: 15, height: 15)
-                } else {
-                    Image(systemName: "bubble.left.and.text.bubble.right")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                        .frame(width: 15, height: 15)
-                }
-
-                Text(text)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Color(nsColor: .labelColor))
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
-
-                if let threadLabel, !threadLabel.isEmpty {
-                    Text(threadLabel)
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
-                }
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 27)
-            .background(
-                isSelected
-                    ? Color(nsColor: .selectedContentBackgroundColor).opacity(0.18)
-                    : (isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-    }
-}
-
-private struct OrbitOverviewTouchedFileRow: View {
-    let file: OrbitOverviewTouchedFileItem
-    let isSelected: Bool
-    let palette: OrbitPalette
-    let onSelect: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 6, height: 6)
-                    .padding(.leading, 2)
-
-                HStack(spacing: 4) {
-                    Text(file.basename)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(Color(nsColor: .labelColor))
-                        .lineLimit(1)
-
-                    if let dirHint = file.dirHint, !dirHint.isEmpty {
-                        Text(dirHint)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
-                            .lineLimit(1)
-                            .truncationMode(.head)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                if file.additions > 0 || file.deletions > 0 {
-                    OrbitOverviewDiffStat(
-                        additions: Int(file.additions),
-                        deletions: Int(file.deletions),
-                        palette: palette
-                    )
-                }
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .background(
-                isSelected
-                    ? Color(nsColor: .selectedContentBackgroundColor).opacity(0.18)
-                    : (isHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(file.displayPath)
-    }
-
-    private var dotColor: Color {
-        switch file.action {
-        case .created: return palette.added
-        case .edited: return palette.accentSky
-        case .read: return Color(nsColor: .tertiaryLabelColor)
+            content.orbitLiquidGlassSurface(cornerRadius: cornerRadius)
         }
     }
 }

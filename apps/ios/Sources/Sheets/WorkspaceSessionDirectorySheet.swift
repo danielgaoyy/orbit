@@ -135,7 +135,7 @@ struct WorkspaceSessionDirectorySheet: View {
             ?? workspace?.sourceCwd
             ?? workspace?.cwd
             ?? liveMembers.first?.cwd
-            ?? store.activeProjectRoot
+            ?? (hostId == store.selectedHostId ? store.activeProjectRoot : "~")
     }
 
     private var siblingWorkspaces: [FfiWorkspaceSummary] {
@@ -239,6 +239,8 @@ struct WorkspaceSessionDirectorySheet: View {
                         .padding(.horizontal, 10)
                         .frame(minHeight: 28)
                         .background(palette.subtleFill, in: Capsule())
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
@@ -257,6 +259,8 @@ struct WorkspaceSessionDirectorySheet: View {
                         .padding(.horizontal, 10)
                         .frame(minHeight: 28)
                         .background(palette.warning.opacity(0.16), in: Capsule())
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -392,7 +396,7 @@ struct WorkspaceSessionDirectorySheet: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 14))
                         .foregroundStyle(palette.fgMuted)
-                        .frame(width: 28, height: 28)
+                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -438,7 +442,7 @@ struct WorkspaceSessionDirectorySheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(palette.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(filteredMembers.enumerated()), id: \.element.agentId) { idx, member in
                         if idx > 0 {
                             OrbitHairline()
@@ -646,7 +650,7 @@ struct WorkspaceSessionDirectorySheet: View {
                 .textCase(.uppercase)
                 .padding(.horizontal, 4)
 
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 ForEach(Array(siblingWorkspaces.enumerated()), id: \.element.workspaceId) { idx, other in
                     if idx > 0 {
                         OrbitHairline()

@@ -153,6 +153,10 @@ private struct ModelPickerRowData: Identifiable, Equatable {
     let thinkingOptions: [FfiThinkingOptionSpec]
     let isModelActive: Bool
     let resolvedEffort: FfiReasoningEffort?
+
+    var effortText: String? {
+        resolvedEffort.map(OrbitLocalEffortCatalog.label(for:))
+    }
 }
 
 private struct ModelPickerSnapshot: Equatable {
@@ -178,7 +182,7 @@ private struct ModelPickerSnapshot: Equatable {
         fallbackCatalogs: [FfiProviderKind: FfiProviderModelCatalog]
     ) -> ModelPickerSnapshot {
         let hostAvailable = store.activeHost?.availableProviders ?? []
-        let hostCatalogs = store.currentHostDetail?.providerCatalogs ?? []
+        let hostCatalogs = store.selectedHostDetail?.providerCatalogs ?? []
         let catalogProviders = hostCatalogs.map(\.provider)
         let allKnown = Set(hostAvailable).union(catalogProviders)
 
@@ -216,7 +220,7 @@ private struct ModelPickerSnapshot: Equatable {
 
         let catalog: FfiProviderModelCatalog = {
             if effectiveProvider == .acp {
-                let acpAgents = store.currentHostDetail?.acpAgents ?? []
+                let acpAgents = store.selectedHostDetail?.acpAgents ?? []
                 let activeAcpId = store.activeAgent?.acpAgentId
                 let acpModels: [FfiProviderModelSpec] = {
                     if let id = activeAcpId, !id.isEmpty,
@@ -465,7 +469,7 @@ struct ModelPickerPopoverView: View {
             cacheFallbackCatalogIfNeeded(for: store.selectedProvider)
             store.refreshProviderModels(force: false)
         }
-        .onChange(of: store.selectedProvider) { nextProvider in
+        .onChange(of: store.selectedProvider) { _, nextProvider in
             if browsedProvider != nextProvider {
                 browsedProvider = nextProvider
                 cacheFallbackCatalogIfNeeded(for: nextProvider)
@@ -474,7 +478,7 @@ struct ModelPickerPopoverView: View {
     }
 
     private func cacheFallbackCatalogIfNeeded(for provider: FfiProviderKind) {
-        let hasLive = store.currentHostDetail?.providerCatalogs
+        let hasLive = store.selectedHostDetail?.providerCatalogs
             .contains(where: { $0.provider == provider && !$0.models.isEmpty }) ?? false
         if !hasLive && fallbackCatalogCache[provider] == nil {
             fallbackCatalogCache[provider] = store.catalog(for: provider)
@@ -506,9 +510,9 @@ private struct ModelPickerContentView: View, Equatable {
     @Environment(\.displayScale) private var displayScale
     @ScaledMetric(relativeTo: .body) private var scaledRowHeight: CGFloat = 44
     @ScaledMetric(relativeTo: .subheadline) private var modelLabelSize: CGFloat = 14
-    @ScaledMetric(relativeTo: .footnote) private var effortLabelSize: CGFloat = 12.5
+    @ScaledMetric(relativeTo: .footnote) private var effortLabelSize: CGFloat = 12
     @ScaledMetric(relativeTo: .caption) private var headerLabelSize: CGFloat = 12
-    @ScaledMetric(relativeTo: .caption) private var sectionCaptionSize: CGFloat = 11.5
+    @ScaledMetric(relativeTo: .caption) private var sectionCaptionSize: CGFloat = 12
 
     static func == (lhs: ModelPickerContentView, rhs: ModelPickerContentView) -> Bool {
         lhs.snapshot == rhs.snapshot && lhs.palette == rhs.palette
@@ -563,12 +567,12 @@ private struct ModelPickerContentView: View, Equatable {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
                     TextField(OrbitL10n.tr("Filter models…"), text: $searchQuery)
-                        .font(.system(size: min(modelLabelSize - 0.5, 17)))
+                        .font(.system(size: min(modelLabelSize, 17)))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
                 .padding(.horizontal, 10)
-                .frame(minHeight: 34)
+                .frame(minHeight: OrbitSpacing.hitTarget)
                 .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .padding(.horizontal, Self.outerHorizontalPadding)
             }
@@ -586,10 +590,18 @@ private struct ModelPickerContentView: View, Equatable {
                                         .foregroundStyle(row.isModelActive ? palette.fgPrimary : palette.fgSecondary)
                                         .lineLimit(1)
                                     Spacer(minLength: 8)
+                                    if let effortText = row.effortText, !effortText.isEmpty {
+                                        Text(effortText)
+                                            .font(.system(size: min(effortLabelSize, 16), weight: .regular))
+                                            .foregroundStyle(palette.fgMuted)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
                                     if row.isModelActive {
                                         Image(systemName: "checkmark")
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(palette.fgPrimary)
+                                            .accessibilityHidden(true)
                                     }
                                 }
                                 .padding(.horizontal, Self.innerHorizontalPadding)
@@ -601,6 +613,7 @@ private struct ModelPickerContentView: View, Equatable {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(row.isModelActive ? .isSelected : [])
                         }
                     }
                     .padding(.horizontal, Self.outerHorizontalPadding)
@@ -630,10 +643,12 @@ private struct ModelPickerContentView: View, Equatable {
                         onSubmitCustomModel(customModelId)
                     }
                     .font(.system(size: min(effortLabelSize, 15), weight: .semibold))
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
                     .disabled(customModelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(.horizontal, 10)
-                .frame(minHeight: 36)
+                .frame(minHeight: OrbitSpacing.hitTarget)
                 .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .padding(.horizontal, Self.outerHorizontalPadding)
             }
@@ -652,7 +667,7 @@ private struct ModelPickerContentView: View, Equatable {
                             .foregroundStyle(snapshot.fastModeEnabled ? palette.warning : palette.fgMuted)
                             .accessibilityHidden(true)
                         Text(OrbitL10n.tr("Fast Mode"))
-                            .font(.system(size: min(modelLabelSize - 0.5, 19), weight: .medium))
+                            .font(.system(size: min(modelLabelSize, 19), weight: .medium))
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
                     }
@@ -788,62 +803,6 @@ private struct ModelPickerContentView: View, Equatable {
         .accessibilityElement(children: .contain)
     }
 
-    // MARK: - Compact Desktop-Style Model List (Symmetric 44pt+ Rows)
-
-    private var modelRowsStack: some View {
-        VStack(alignment: .leading, spacing: Self.rowSpacing) {
-            ForEach(snapshot.rows) { row in
-                let effortText = row.resolvedEffort.map(OrbitLocalEffortCatalog.label(for:))
-                Button {
-                    onSelectModel(row)
-                } label: {
-                    HStack(spacing: 8) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(row.label)
-                                .font(.system(size: min(modelLabelSize, 20), weight: row.isModelActive ? .medium : .regular))
-                                .monospacedDigit()
-                                .foregroundStyle(row.isModelActive ? palette.fgPrimary : palette.fgPrimary.opacity(0.86))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-
-                            if let effortText {
-                                Text(effortText)
-                                    .font(.system(size: min(effortLabelSize, 18), weight: .regular))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .layoutPriority(1)
-                            }
-                        }
-
-                        Spacer(minLength: 6)
-
-                        if row.isModelActive {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(palette.fgPrimary)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .padding(.horizontal, Self.innerHorizontalPadding)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: rowHeight, alignment: .center)
-                }
-                .buttonStyle(
-                    ModelPickerRowButtonStyle(
-                        isActive: row.isModelActive,
-                        activeFill: palette.activeRowFill.opacity(0.85),
-                        pressedFill: palette.subtleFill
-                    )
-                )
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(effortText.map { "\(row.label), \($0)" } ?? row.label)
-                .accessibilityAddTraits(row.isModelActive ? .isSelected : [])
-            }
-        }
-        .padding(.horizontal, Self.outerHorizontalPadding)
-    }
-
     // MARK: - Pinned Native Thinking Control
 
     private func thinkingSection(for row: ModelPickerRowData) -> some View {
@@ -902,7 +861,7 @@ private struct ModelPickerContentView: View, Equatable {
                 } label: {
                     HStack(spacing: 8) {
                         Text(OrbitLocalEffortCatalog.label(for: activeEffort))
-                            .font(.system(size: min(modelLabelSize - 0.5, 19), weight: .medium))
+                            .font(.system(size: min(modelLabelSize, 19), weight: .medium))
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
                         Spacer(minLength: 6)

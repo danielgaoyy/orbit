@@ -101,32 +101,64 @@ public struct OrbitCoreInvalidationBatch: Equatable, Sendable {
 /// and schedules a single async wake on `@MainActor` — NEVER calling `DispatchQueue.main.sync`
 /// and NEVER re-entering `OrbitMobileCore` synchronously!
 public final class OrbitCoreEventBridge: MobileCoreListener, @unchecked Sendable {
+    /// ~8ms (120Hz frame) trailing burst coalescing window after an immediate leading drain.
+    nonisolated public static let defaultCoalesceWindowNs: UInt64 = 8_000_000
+
+    private enum WakeSchedule: Equatable {
+        case none
+        case immediate
+        case delayed(nanoseconds: UInt64)
+    }
+
     private struct State {
         var pending = OrbitCoreInvalidationBatch()
         var wakeScheduled = false
         var stopped = false
+        var lastDrainUptimeNs: UInt64 = 0
     }
 
+    public let coalesceWindowNs: UInt64
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let onDrain: @MainActor @Sendable (OrbitCoreInvalidationBatch) -> Void
 
-    public init(onDrain: @escaping @MainActor @Sendable (OrbitCoreInvalidationBatch) -> Void) {
+    public init(
+        coalesceWindowNs: UInt64 = OrbitCoreEventBridge.defaultCoalesceWindowNs,
+        onDrain: @escaping @MainActor @Sendable (OrbitCoreInvalidationBatch) -> Void
+    ) {
+        self.coalesceWindowNs = coalesceWindowNs
         self.onDrain = onDrain
     }
 
     public func onCoreEvent(event: FfiCoreEvent) {
-        let shouldWake: Bool = state.withLock { st in
-            guard !st.stopped else { return false }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let wake: WakeSchedule = state.withLock { st in
+            guard !st.stopped else { return .none }
             st.pending.merge(event)
-            if !st.wakeScheduled {
-                st.wakeScheduled = true
-                return true
+            guard !st.wakeScheduled else { return .none }
+            st.wakeScheduled = true
+            if coalesceWindowNs > 0,
+               st.lastDrainUptimeNs > 0,
+               nowNs >= st.lastDrainUptimeNs,
+               (nowNs - st.lastDrainUptimeNs) < coalesceWindowNs {
+                let remainingNs = coalesceWindowNs - (nowNs - st.lastDrainUptimeNs)
+                return .delayed(nanoseconds: remainingNs)
             }
-            return false
+            return .immediate
         }
-        guard shouldWake else { return }
-        DispatchQueue.main.async { [weak self] in
-            self?.drainOnMain()
+        switch wake {
+        case .none:
+            return
+        case .immediate:
+            DispatchQueue.main.async { [weak self] in
+                self?.drainOnMain()
+            }
+        case let .delayed(nanoseconds):
+            // Clamp only against Int/DispatchTime arithmetic overflow while honoring
+            // caller-configured coalesce windows (including windows > 100ms).
+            let clampedNs = Int(min(nanoseconds, UInt64(Int.max / 2)))
+            DispatchQueue.main.asyncAfter(deadline: .now() + .nanoseconds(clampedNs)) { [weak self] in
+                self?.drainOnMain()
+            }
         }
     }
 
@@ -140,9 +172,11 @@ public final class OrbitCoreEventBridge: MobileCoreListener, @unchecked Sendable
 
     @MainActor
     private func drainOnMain() {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         let batch: OrbitCoreInvalidationBatch? = state.withLock { st in
             st.wakeScheduled = false
             guard !st.stopped, !st.pending.isEmpty else { return nil }
+            st.lastDrainUptimeNs = nowNs
             let out = st.pending
             st.pending = OrbitCoreInvalidationBatch()
             return out

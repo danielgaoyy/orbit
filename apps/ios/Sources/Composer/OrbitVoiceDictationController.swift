@@ -1,6 +1,6 @@
 import AVFoundation
 import Foundation
-import Speech
+@preconcurrency import Speech
 import SwiftUI
 
 /// Native `SFSpeechRecognizer` + `AVAudioEngine` live dictation controller used by the
@@ -36,6 +36,11 @@ public final class OrbitVoiceDictationController: ObservableObject {
     public private(set) var boundDraftScopeKey: String?
     private var attemptId: UInt64 = 0
 
+    private nonisolated static let audioHardwareQueue = DispatchQueue(
+        label: "dev.orbit.ios.voice-audio",
+        qos: .userInitiated
+    )
+
     private var audioEngine: AVAudioEngine?
     private var ownsAudioSession = false
     private var interruptionObserver: NSObjectProtocol?
@@ -56,11 +61,19 @@ public final class OrbitVoiceDictationController: ObservableObject {
         if let observer = interruptionObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        audioEngine?.stop()
-        audioEngine?.inputNode.removeTap(onBus: 0)
+        let engineToStop = audioEngine
+        let shouldDeactivateSession = ownsAudioSession
+        audioEngine = nil
+        ownsAudioSession = false
         recognitionTask?.cancel()
-        if ownsAudioSession {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if engineToStop != nil || shouldDeactivateSession {
+            Self.audioHardwareQueue.async {
+                engineToStop?.stop()
+                engineToStop?.inputNode.removeTap(onBus: 0)
+                if shouldDeactivateSession {
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                }
+            }
         }
     }
 
@@ -191,8 +204,10 @@ public final class OrbitVoiceDictationController: ObservableObject {
             interruptionObserver = nil
         }
         if ownsAudioSession {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             ownsAudioSession = false
+            Self.audioHardwareQueue.async {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
         }
 
         lifecycle = .idle
@@ -209,9 +224,13 @@ public final class OrbitVoiceDictationController: ObservableObject {
     private func stopAudioCapture() {
         elapsedTimer?.invalidate()
         elapsedTimer = nil
-        audioEngine?.stop()
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine = nil
+        if let engine = audioEngine {
+            audioEngine = nil
+            Self.audioHardwareQueue.async {
+                engine.stop()
+                engine.inputNode.removeTap(onBus: 0)
+            }
+        }
     }
 
     private func failActiveAttempt(_ message: String) {
@@ -229,86 +248,110 @@ public final class OrbitVoiceDictationController: ObservableObject {
             return
         }
 
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement, options: .duckOthers)
-            try session.setActive(true)
-            ownsAudioSession = true
-
-            if let existing = interruptionObserver {
-                NotificationCenter.default.removeObserver(existing)
+        if let existing = interruptionObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] notification in
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard let rawType,
+                  AVAudioSession.InterruptionType(rawValue: rawType) == .began else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.attemptId == attempt, self.isRecording else { return }
+                self.stopRecording(discard: false)
             }
-            interruptionObserver = NotificationCenter.default.addObserver(
-                forName: AVAudioSession.interruptionNotification,
-                object: session,
-                queue: nil
-            ) { [weak self] notification in
-                let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-                guard let rawType,
-                      AVAudioSession.InterruptionType(rawValue: rawType) == .began else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.attemptId == attempt, self.isRecording else { return }
-                    self.stopRecording(discard: false)
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+
+        Self.audioHardwareQueue.async { [weak self] in
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+                try session.setActive(true)
+
+                let engine = AVAudioEngine()
+                let inputNode = engine.inputNode
+                let recordingFormat = inputNode.outputFormat(forBus: 0)
+                guard recordingFormat.sampleRate > 0 && recordingFormat.channelCount > 0 else {
+                    try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.attemptId == attempt, self.lifecycle == .starting else { return }
+                        self.failActiveAttempt(unavailable)
+                    }
+                    return
                 }
-            }
 
-            let request = SFSpeechAudioBufferRecognitionRequest()
-            request.shouldReportPartialResults = true
-            request.addsPunctuation = true
-
-            let engine = AVAudioEngine()
-            let inputNode = engine.inputNode
-            let recordingFormat = inputNode.outputFormat(forBus: 0)
-            guard recordingFormat.sampleRate > 0 && recordingFormat.channelCount > 0 else {
-                failActiveAttempt(unavailable)
-                return
-            }
-
-            let minMeterInterval: TimeInterval = 1.0 / 15.0
-            var lastMeterEmitUptime: TimeInterval = 0
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
-                request.append(buffer)
-                let now = ProcessInfo.processInfo.systemUptime
-                guard now - lastMeterEmitUptime >= minMeterInterval else { return }
-                lastMeterEmitUptime = now
-                let rms = Self.computeNormalizedLevel(buffer: buffer)
-                Task { @MainActor [weak self] in
-                    guard let self, self.attemptId == attempt, self.lifecycle == .recording else { return }
-                    self.meterState.audioLevel = (self.meterState.audioLevel * 0.65) + (rms * 0.35)
+                let minMeterInterval: TimeInterval = 1.0 / 15.0
+                var lastMeterEmitUptime: TimeInterval = 0
+                inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
+                    request.append(buffer)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    guard now - lastMeterEmitUptime >= minMeterInterval else { return }
+                    lastMeterEmitUptime = now
+                    let rms = Self.computeNormalizedLevel(buffer: buffer)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.attemptId == attempt, self.lifecycle == .recording else { return }
+                        self.meterState.audioLevel = (self.meterState.audioLevel * 0.65) + (rms * 0.35)
+                    }
                 }
-            }
 
-            audioEngine = engine
-            recognitionRequest = request
-            engine.prepare()
-            try engine.start()
+                engine.prepare()
+                try engine.start()
 
-            lifecycle = .recording
-            elapsedTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.attemptId == attempt, self.lifecycle == .recording else { return }
-                    self.meterState.elapsedSeconds += 1
-                }
-            }
+                    guard let self, self.attemptId == attempt, self.lifecycle == .starting else {
+                        Self.audioHardwareQueue.async {
+                            engine.stop()
+                            engine.inputNode.removeTap(onBus: 0)
+                            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                        }
+                        return
+                    }
 
-            recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-                Task { @MainActor [weak self] in
-                    guard let self, self.attemptId == attempt,
-                          self.lifecycle == .recording || self.lifecycle == .finishing else { return }
-                    if let result {
-                        self.applyTranscript(result.bestTranscription.formattedString)
-                        if result.isFinal { self.invalidate() }
-                    } else if let error {
-                        if self.lifecycle == .recording && self.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            self.failActiveAttempt(OrbitErrorFormatter.humanize(error))
-                        } else {
-                            self.invalidate()
+                    self.ownsAudioSession = true
+                    self.audioEngine = engine
+                    self.recognitionRequest = request
+                    self.lifecycle = .recording
+                    let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.attemptId == attempt, self.lifecycle == .recording else { return }
+                            self.meterState.elapsedSeconds += 1
+                        }
+                    }
+                    RunLoop.main.add(timer, forMode: .common)
+                    self.elapsedTimer = timer
+
+                    self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.attemptId == attempt,
+                                  self.lifecycle == .recording || self.lifecycle == .finishing else { return }
+                            if let result {
+                                self.applyTranscript(result.bestTranscription.formattedString)
+                                if result.isFinal { self.invalidate() }
+                            } else if let error {
+                                if self.lifecycle == .recording && self.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    self.failActiveAttempt(OrbitErrorFormatter.humanize(error))
+                                } else {
+                                    self.invalidate()
+                                }
+                            }
                         }
                     }
                 }
+            } catch {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                let message = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    guard let self, self.attemptId == attempt, self.lifecycle == .starting else { return }
+                    self.failActiveAttempt(message)
+                }
             }
-        } catch {
-            failActiveAttempt(error.localizedDescription)
         }
     }
 
@@ -364,14 +407,14 @@ private struct OrbitVoiceWaveformMeterView: View {
     private static let barFactors: [CGFloat] = [0.55, 0.85, 1.0, 0.78, 0.50]
 
     var body: some View {
-        HStack(spacing: 2.5) {
+        HStack(spacing: 3) {
             ForEach(0..<5, id: \.self) { idx in
                 let level = reduceMotion
                     ? 0.45
                     : max(0.18, min(1.0, meterState.audioLevel * Self.barFactors[idx]))
                 Capsule()
                     .fill(barColor)
-                    .frame(width: 2.5, height: 4 + (level * 12))
+                    .frame(width: 3, height: 4 + (level * 12))
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: meterState.audioLevel)
             }
         }

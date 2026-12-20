@@ -366,6 +366,15 @@ impl OrbitDesktopCore {
     // Profiles, Managed Skills & External MCP Servers
     // -----------------------------------------------------------------------
 
+    pub fn list_profiles_json(&self, host_id: String) -> Result<String, FfiOrbitError> {
+        let profiles = self
+            .inner
+            .host_detail(host_id.trim())
+            .map(|d| d.profiles)
+            .unwrap_or_default();
+        ffi_to_json!(profiles)
+    }
+
     pub fn upsert_profile_json(
         &self,
         host_id: String,
@@ -623,6 +632,14 @@ impl OrbitDesktopCore {
         }
         self.inner.sync_orchestration_skills(host, skill_ids);
         Ok(())
+    }
+
+    pub fn get_orchestration_config_json(&self, host_id: String) -> Result<String, FfiOrbitError> {
+        let detail = self
+            .inner
+            .host_detail(host_id.trim())
+            .ok_or_else(|| ffi_err("host detail not hydrated yet"))?;
+        ffi_to_json!(detail.orchestration_config)
     }
 
     pub fn update_orchestration_config_json(

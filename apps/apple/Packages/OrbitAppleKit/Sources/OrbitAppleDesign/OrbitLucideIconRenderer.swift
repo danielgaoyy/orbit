@@ -79,7 +79,7 @@ enum OrbitLucideSvgCompiler {
         for primitive in primitives {
             switch primitive {
             case let .path(d):
-                appendSvgPath(d, to: out)
+                OrbitSvgPathCompiler.append(d, to: out)
             case let .circle(cx, cy, r):
                 out.addEllipse(in: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
             case let .line(x1, y1, x2, y2):
@@ -98,354 +98,6 @@ enum OrbitLucideSvgCompiler {
         }
         return out.copy() ?? out
     }
-
-    private struct Scanner {
-        let bytes: [UInt8]
-        var index: Int = 0
-
-        init(_ s: String) {
-            self.bytes = Array(s.utf8)
-        }
-
-        var isAtEnd: Bool { index >= bytes.count }
-
-        mutating func skipSeparators() {
-            while index < bytes.count {
-                let b = bytes[index]
-                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x2C {
-                    index += 1
-                } else {
-                    break
-                }
-            }
-        }
-
-        mutating func nextCommand() -> UInt8? {
-            skipSeparators()
-            guard index < bytes.count else { return nil }
-            let b = bytes[index]
-            if (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) {
-                index += 1
-                return b
-            }
-            return nil
-        }
-
-        /// W3C SVG 1.1 §8.3.9 arc flag: single `'0'` or `'1'` character, even when immediately
-        /// followed by another flag or coordinate without whitespace (e.g. `A3 3 0 1012 5`).
-        mutating func nextFlag() -> Bool? {
-            skipSeparators()
-            guard index < bytes.count else { return nil }
-            let b = bytes[index]
-            if b == 0x30 {
-                index += 1
-                return false
-            }
-            if b == 0x31 {
-                index += 1
-                return true
-            }
-            return nil
-        }
-
-        mutating func nextNumber() -> CGFloat? {
-            skipSeparators()
-            guard index < bytes.count else { return nil }
-            let start = index
-            if bytes[index] == 0x2B || bytes[index] == 0x2D {
-                index += 1
-            }
-            var hasDigits = false
-            while index < bytes.count, bytes[index] >= 0x30, bytes[index] <= 0x39 {
-                hasDigits = true
-                index += 1
-            }
-            if index < bytes.count, bytes[index] == 0x2E {
-                index += 1
-                while index < bytes.count, bytes[index] >= 0x30, bytes[index] <= 0x39 {
-                    hasDigits = true
-                    index += 1
-                }
-            }
-            guard hasDigits else {
-                index = start
-                return nil
-            }
-            if index < bytes.count, bytes[index] == 0x65 || bytes[index] == 0x45 {
-                let expStart = index
-                index += 1
-                if index < bytes.count, bytes[index] == 0x2B || bytes[index] == 0x2D {
-                    index += 1
-                }
-                var hasExpDigits = false
-                while index < bytes.count, bytes[index] >= 0x30, bytes[index] <= 0x39 {
-                    hasExpDigits = true
-                    index += 1
-                }
-                if !hasExpDigits {
-                    index = expStart
-                }
-            }
-            let slice = String(decoding: bytes[start..<index], as: UTF8.self)
-            guard let val = Double(slice) else {
-                index = start
-                return nil
-            }
-            return CGFloat(val)
-        }
-    }
-
-    private static func appendSvgPath(_ d: String, to path: CGMutablePath) {
-        var sc = Scanner(d)
-        var cmd: UInt8 = 0x4D // 'M'
-        var cx: CGFloat = 0
-        var cy: CGFloat = 0
-        var sx: CGFloat = 0
-        var sy: CGFloat = 0
-        var lastCubic: CGPoint?
-        var lastQuad: CGPoint?
-
-        while !sc.isAtEnd {
-            if let nextCmd = sc.nextCommand() {
-                cmd = nextCmd
-                if cmd != 0x43 && cmd != 0x63 && cmd != 0x53 && cmd != 0x73 {
-                    lastCubic = nil
-                }
-                if cmd != 0x51 && cmd != 0x71 && cmd != 0x54 && cmd != 0x74 {
-                    lastQuad = nil
-                }
-                if cmd == 0x5A || cmd == 0x7A { // Z / z
-                    path.closeSubpath()
-                    cx = sx
-                    cy = sy
-                    continue
-                }
-            }
-
-            switch cmd {
-            case 0x4D: // M
-                guard let x = sc.nextNumber(), let y = sc.nextNumber() else { return }
-                path.move(to: CGPoint(x: x, y: y))
-                cx = x; cy = y; sx = x; sy = y
-                lastCubic = nil; lastQuad = nil
-                cmd = 0x4C // subsequent pairs are implicit L
-            case 0x6D: // m
-                guard let dx = sc.nextNumber(), let dy = sc.nextNumber() else { return }
-                cx += dx; cy += dy; sx = cx; sy = cy
-                path.move(to: CGPoint(x: cx, y: cy))
-                lastCubic = nil; lastQuad = nil
-                cmd = 0x6C // subsequent pairs are implicit l
-            case 0x4C: // L
-                guard let x = sc.nextNumber(), let y = sc.nextNumber() else { return }
-                path.addLine(to: CGPoint(x: x, y: y))
-                cx = x; cy = y
-                lastCubic = nil; lastQuad = nil
-            case 0x6C: // l
-                guard let dx = sc.nextNumber(), let dy = sc.nextNumber() else { return }
-                cx += dx; cy += dy
-                path.addLine(to: CGPoint(x: cx, y: cy))
-                lastCubic = nil; lastQuad = nil
-            case 0x48: // H
-                guard let x = sc.nextNumber() else { return }
-                cx = x
-                path.addLine(to: CGPoint(x: cx, y: cy))
-                lastCubic = nil; lastQuad = nil
-            case 0x68: // h
-                guard let dx = sc.nextNumber() else { return }
-                cx += dx
-                path.addLine(to: CGPoint(x: cx, y: cy))
-                lastCubic = nil; lastQuad = nil
-            case 0x56: // V
-                guard let y = sc.nextNumber() else { return }
-                cy = y
-                path.addLine(to: CGPoint(x: cx, y: cy))
-                lastCubic = nil; lastQuad = nil
-            case 0x76: // v
-                guard let dy = sc.nextNumber() else { return }
-                cy += dy
-                path.addLine(to: CGPoint(x: cx, y: cy))
-                lastCubic = nil; lastQuad = nil
-            case 0x43: // C
-                guard let x1 = sc.nextNumber(), let y1 = sc.nextNumber(),
-                      let x2 = sc.nextNumber(), let y2 = sc.nextNumber(),
-                      let x = sc.nextNumber(), let y = sc.nextNumber() else { return }
-                let c1 = CGPoint(x: x1, y: y1)
-                let c2 = CGPoint(x: x2, y: y2)
-                path.addCurve(to: CGPoint(x: x, y: y), control1: c1, control2: c2)
-                cx = x; cy = y
-                lastCubic = c2; lastQuad = nil
-            case 0x63: // c
-                guard let dx1 = sc.nextNumber(), let dy1 = sc.nextNumber(),
-                      let dx2 = sc.nextNumber(), let dy2 = sc.nextNumber(),
-                      let dx = sc.nextNumber(), let dy = sc.nextNumber() else { return }
-                let c1 = CGPoint(x: cx + dx1, y: cy + dy1)
-                let c2 = CGPoint(x: cx + dx2, y: cy + dy2)
-                cx += dx; cy += dy
-                path.addCurve(to: CGPoint(x: cx, y: cy), control1: c1, control2: c2)
-                lastCubic = c2; lastQuad = nil
-            case 0x53: // S
-                guard let x2 = sc.nextNumber(), let y2 = sc.nextNumber(),
-                      let x = sc.nextNumber(), let y = sc.nextNumber() else { return }
-                let c1 = lastCubic.map { CGPoint(x: 2 * cx - $0.x, y: 2 * cy - $0.y) } ?? CGPoint(x: cx, y: cy)
-                let c2 = CGPoint(x: x2, y: y2)
-                path.addCurve(to: CGPoint(x: x, y: y), control1: c1, control2: c2)
-                cx = x; cy = y
-                lastCubic = c2; lastQuad = nil
-            case 0x73: // s
-                guard let dx2 = sc.nextNumber(), let dy2 = sc.nextNumber(),
-                      let dx = sc.nextNumber(), let dy = sc.nextNumber() else { return }
-                let c1 = lastCubic.map { CGPoint(x: 2 * cx - $0.x, y: 2 * cy - $0.y) } ?? CGPoint(x: cx, y: cy)
-                let c2 = CGPoint(x: cx + dx2, y: cy + dy2)
-                cx += dx; cy += dy
-                path.addCurve(to: CGPoint(x: cx, y: cy), control1: c1, control2: c2)
-                lastCubic = c2; lastQuad = nil
-            case 0x51: // Q
-                guard let x1 = sc.nextNumber(), let y1 = sc.nextNumber(),
-                      let x = sc.nextNumber(), let y = sc.nextNumber() else { return }
-                let ctrl = CGPoint(x: x1, y: y1)
-                path.addQuadCurve(to: CGPoint(x: x, y: y), control: ctrl)
-                cx = x; cy = y
-                lastQuad = ctrl; lastCubic = nil
-            case 0x71: // q
-                guard let dx1 = sc.nextNumber(), let dy1 = sc.nextNumber(),
-                      let dx = sc.nextNumber(), let dy = sc.nextNumber() else { return }
-                let ctrl = CGPoint(x: cx + dx1, y: cy + dy1)
-                cx += dx; cy += dy
-                path.addQuadCurve(to: CGPoint(x: cx, y: cy), control: ctrl)
-                lastQuad = ctrl; lastCubic = nil
-            case 0x54: // T
-                guard let x = sc.nextNumber(), let y = sc.nextNumber() else { return }
-                let ctrl = lastQuad.map { CGPoint(x: 2 * cx - $0.x, y: 2 * cy - $0.y) } ?? CGPoint(x: cx, y: cy)
-                path.addQuadCurve(to: CGPoint(x: x, y: y), control: ctrl)
-                cx = x; cy = y
-                lastQuad = ctrl; lastCubic = nil
-            case 0x74: // t
-                guard let dx = sc.nextNumber(), let dy = sc.nextNumber() else { return }
-                let ctrl = lastQuad.map { CGPoint(x: 2 * cx - $0.x, y: 2 * cy - $0.y) } ?? CGPoint(x: cx, y: cy)
-                cx += dx; cy += dy
-                path.addQuadCurve(to: CGPoint(x: cx, y: cy), control: ctrl)
-                lastQuad = ctrl; lastCubic = nil
-            case 0x41, 0x61: // A / a
-                guard let rx = sc.nextNumber(), let ry = sc.nextNumber(),
-                      let xRot = sc.nextNumber(),
-                      let largeArc = sc.nextFlag(), let sweep = sc.nextFlag(),
-                      let px = sc.nextNumber(), let py = sc.nextNumber() else { return }
-                let endX = cmd == 0x61 ? cx + px : px
-                let endY = cmd == 0x61 ? cy + py : py
-                appendEllipticalArc(
-                    to: path,
-                    from: CGPoint(x: cx, y: cy),
-                    to: CGPoint(x: endX, y: endY),
-                    rx: rx,
-                    ry: ry,
-                    xAxisRotationDegrees: xRot,
-                    largeArc: largeArc,
-                    sweep: sweep
-                )
-                cx = endX; cy = endY
-                lastCubic = nil; lastQuad = nil
-            default:
-                return
-            }
-        }
-    }
-
-    /// W3C SVG 1.1 Appendix F.6.5/F.6.6 endpoint-to-center elliptical arc conversion into cubic Béziers.
-    private static func appendEllipticalArc(
-        to path: CGMutablePath,
-        from p1: CGPoint,
-        to p2: CGPoint,
-        rx rawRx: CGFloat,
-        ry rawRy: CGFloat,
-        xAxisRotationDegrees: CGFloat,
-        largeArc: Bool,
-        sweep: Bool
-    ) {
-        if abs(p1.x - p2.x) < 1e-6 && abs(p1.y - p2.y) < 1e-6 {
-            return
-        }
-        var rx = abs(Double(rawRx))
-        var ry = abs(Double(rawRy))
-        if rx < 1e-6 || ry < 1e-6 {
-            path.addLine(to: p2)
-            return
-        }
-
-        let phi = Double(xAxisRotationDegrees) * .pi / 180.0
-        let cosPhi = cos(phi)
-        let sinPhi = sin(phi)
-
-        let dx2 = Double(p1.x - p2.x) * 0.5
-        let dy2 = Double(p1.y - p2.y) * 0.5
-        let x1p = cosPhi * dx2 + sinPhi * dy2
-        let y1p = -sinPhi * dx2 + cosPhi * dy2
-
-        // F.6.6.3 Ensure radii are large enough.
-        let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
-        if lambda > 1.0 {
-            let root = sqrt(lambda)
-            rx *= root
-            ry *= root
-        }
-
-        let rx2 = rx * rx
-        let ry2 = ry * ry
-        let x1p2 = x1p * x1p
-        let y1p2 = y1p * y1p
-        let num = max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2)
-        let den = rx2 * y1p2 + ry2 * x1p2
-        let coef = (largeArc == sweep ? -1.0 : 1.0) * (den > 1e-12 ? sqrt(num / den) : 0.0)
-        let cxp = coef * (rx * y1p / ry)
-        let cyp = coef * -(ry * x1p / rx)
-
-        let cx = cosPhi * cxp - sinPhi * cyp + Double(p1.x + p2.x) * 0.5
-        let cy = sinPhi * cxp + cosPhi * cyp + Double(p1.y + p2.y) * 0.5
-
-        func vectorAngle(ux: Double, uy: Double, vx: Double, vy: Double) -> Double {
-            let dot = ux * vx + uy * vy
-            let mag = sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
-            guard mag > 1e-12 else { return 0 }
-            let clamped = min(1.0, max(-1.0, dot / mag))
-            let sign = (ux * vy - uy * vx) < 0 ? -1.0 : 1.0
-            return sign * acos(clamped)
-        }
-
-        let ux = (x1p - cxp) / rx
-        let uy = (y1p - cyp) / ry
-        let vx = (-x1p - cxp) / rx
-        let vy = (-y1p - cyp) / ry
-
-        let theta1 = vectorAngle(ux: 1, uy: 0, vx: ux, vy: uy)
-        var deltaTheta = vectorAngle(ux: ux, uy: uy, vx: vx, vy: vy)
-        if !sweep && deltaTheta > 0 {
-            deltaTheta -= 2.0 * .pi
-        } else if sweep && deltaTheta < 0 {
-            deltaTheta += 2.0 * .pi
-        }
-
-        let segmentCount = max(1, Int(ceil(abs(deltaTheta) / (.pi * 0.5))))
-        let step = deltaTheta / Double(segmentCount)
-        let alpha = (4.0 / 3.0) * tan(step * 0.25)
-
-        func mapPoint(_ ex: Double, _ ey: Double) -> CGPoint {
-            let x = cosPhi * (rx * ex) - sinPhi * (ry * ey) + cx
-            let y = sinPhi * (rx * ex) + cosPhi * (ry * ey) + cy
-            return CGPoint(x: x, y: y)
-        }
-
-        var angle = theta1
-        for _ in 0..<segmentCount {
-            let nextAngle = angle + step
-            let cos1 = cos(angle), sin1 = sin(angle)
-            let cos2 = cos(nextAngle), sin2 = sin(nextAngle)
-
-            let c1 = mapPoint(cos1 - alpha * sin1, sin1 + alpha * cos1)
-            let c2 = mapPoint(cos2 + alpha * sin2, sin2 - alpha * cos2)
-            let end = mapPoint(cos2, sin2)
-            path.addCurve(to: end, control1: c1, control2: c2)
-            angle = nextAngle
-        }
-    }
 }
 
 // MARK: - Pure CoreGraphics Lucide Template Renderer & Cache
@@ -460,11 +112,20 @@ public final class OrbitLucideIconRenderer: @unchecked Sendable {
     private var compiledPaths: [OrbitLucideGlyph: CGPath] = [:]
     private let imageCache: NSCache<NSString, CGImage> = {
         let cache = NSCache<NSString, CGImage>()
+        cache.countLimit = 512
         cache.totalCostLimit = 2 * 1024 * 1024
         return cache
     }()
 
     private init() {}
+
+    /// Purges all cached Lucide template bitmaps and compiled SVG paths.
+    public func purgeCache() {
+        imageCache.removeAllObjects()
+        pathLock.lock()
+        compiledPaths.removeAll(keepingCapacity: false)
+        pathLock.unlock()
+    }
 
     public func cgPath(for glyph: OrbitLucideGlyph) -> CGPath {
         pathLock.lock()
@@ -483,10 +144,9 @@ public final class OrbitLucideIconRenderer: @unchecked Sendable {
         displayScale: CGFloat = 2.0,
         strokeWidth: CGFloat = 1.75
     ) -> CGImage? {
-        let safeSize = max(size, 1.0)
-        let safeScale = max(displayScale, 1.0)
-        let safeStroke = max(strokeWidth, 0.5)
-        let pixelSize = max(1, Int((safeSize * safeScale).rounded()))
+        OrbitDesignCacheManager.ensureRegistered()
+        let safeStroke = OrbitRasterPixelClamp.clampedStrokeWidth(strokeWidth, defaultWidth: 1.75)
+        let pixelSize = OrbitRasterPixelClamp.clampedPixels(size: size, displayScale: displayScale, defaultSize: 13)
         let strokeBucket = Int((safeStroke * 100.0).rounded())
         let key = "\(glyph.rawValue):\(pixelSize):\(strokeBucket)" as NSString
 

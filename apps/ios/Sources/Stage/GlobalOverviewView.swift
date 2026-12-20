@@ -1,6 +1,25 @@
 import Combine
 import SwiftUI
 
+@MainActor
+private final class GlobalOverviewPublisherBag: ObservableObject {
+    let fleetDidChange: AnyPublisher<Void, Never>
+
+    init(store: OrbitIosStore) {
+        self.fleetDidChange = store.$hosts
+            .removeDuplicates()
+            .combineLatest(
+                store.$hostDetailsByHostId
+                    .map { $0.mapValues(\.agents) }
+                    .removeDuplicates()
+            )
+            .dropFirst()
+            .map { _ in () }
+            .receive(on: RunLoop.main)
+            .eraseToAnyPublisher()
+    }
+}
+
 /// Personal Agent Global Overview — *Orbital Quiet Precision* humanized fleet triage screen:
 /// 1. 1-line calm status header (no SaaS KPI dashboard bloat)
 /// 2. Conditional "Needs Your Decision" queue (low-risk batch approve, never blind-approving Plan/High-Risk)
@@ -10,7 +29,9 @@ struct GlobalOverviewView: View {
     @ObservedObject var store: OrbitIosStore
     var topHeaderInset: CGFloat = 0
 
+    @StateObject private var publishers: GlobalOverviewPublisherBag
     @Environment(\.orbitPalette) private var palette
+    @ScaledMetric(relativeTo: .title2) private var overviewHeadlineSize: CGFloat = 24
     private struct FleetSessionEntry {
         let host: FfiHostCard
         let agent: FfiAgentCard
@@ -23,6 +44,12 @@ struct GlobalOverviewView: View {
     }
 
     @State private var fleet = FleetSnapshot()
+
+    init(store: OrbitIosStore, topHeaderInset: CGFloat = 0) {
+        self.store = store
+        self.topHeaderInset = topHeaderInset
+        self._publishers = StateObject(wrappedValue: GlobalOverviewPublisherBag(store: store))
+    }
 
     private func updateFleet() {
         let sessions = store.liveFleetSessions
@@ -93,16 +120,17 @@ struct GlobalOverviewView: View {
     }
 
     var body: some View {
+        let avatars = avatarAssignments
         VStack(spacing: 0) {
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
                     calmHeaderSection
 
                     if !pendingDecisions.isEmpty {
-                        needsDecisionSection
+                        needsDecisionSection(avatars: avatars)
                     }
 
-                    liveFleetSection
+                    liveFleetSection(avatars: avatars)
                 }
                 .padding(.horizontal, OrbitSpacing.lg)
                 .padding(.top, topHeaderPadding)
@@ -127,13 +155,7 @@ struct GlobalOverviewView: View {
             updateFleet()
             store.refreshRouterAndMesh()
         }
-        .onReceive(
-            store.$hosts.removeDuplicates().combineLatest(
-                store.$hostDetailsByHostId.map { $0.mapValues(\.agents) }.removeDuplicates()
-            )
-            .dropFirst()
-            .receive(on: RunLoop.main)
-        ) { _ in
+        .onReceive(publishers.fleetDidChange) { _ in
             // Published values arrive before assignment. On the next run loop the
             // store can sort the committed fleet through its normal projection.
             updateFleet()
@@ -203,7 +225,7 @@ struct GlobalOverviewView: View {
             }
 
             Text(OrbitL10n.tr("Overview"))
-                .font(.system(size: 24, weight: .semibold, design: .default))
+                .font(.system(size: min(overviewHeadlineSize, 36), weight: .semibold, design: .default))
                 .tracking(-0.3)
                 .foregroundStyle(palette.fgPrimary)
                 .accessibilityAddTraits(.isHeader)
@@ -212,7 +234,7 @@ struct GlobalOverviewView: View {
 
     // MARK: - 2. Conditional "Needs Your Decision" Queue
 
-    private var needsDecisionSection: some View {
+    private func needsDecisionSection(avatars: [String: OrbitSubagentAvatarAsset]) -> some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack(spacing: OrbitSpacing.sm) {
                 HStack(spacing: OrbitSpacing.sm) {
@@ -253,7 +275,6 @@ struct GlobalOverviewView: View {
             }
             .padding(.horizontal, 2)
 
-            let avatars = avatarAssignments
             VStack(spacing: 0) {
                 ForEach(Array(pendingDecisions.enumerated()), id: \.element.id) { idx, item in
                     if idx > 0 {
@@ -368,16 +389,16 @@ struct GlobalOverviewView: View {
             color = palette.direct
         }
         return Text(label)
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(color)
             .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
+            .padding(.vertical, 2)
             .background(color.opacity(0.14), in: Capsule())
     }
 
     // MARK: - 3. Live Fleet Sessions
 
-    private var liveFleetSection: some View {
+    private func liveFleetSection(avatars: [String: OrbitSubagentAvatarAsset]) -> some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack {
                 Text(OrbitL10n.tr("Live Fleet Sessions"))
@@ -421,7 +442,6 @@ struct GlobalOverviewView: View {
                 .orbitGroupedInsetCard()
                 .accessibilityElement(children: .combine)
             } else {
-                let avatars = avatarAssignments
                 let visibleSessions = Array(fleet.visibleSessions.enumerated())
                 VStack(spacing: 0) {
                     ForEach(visibleSessions, id: \.element.agentKey) { idx, pair in
@@ -520,7 +540,7 @@ struct GlobalOverviewView: View {
 
                 if agent.isAwaitingPermission {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(palette.warning)
                         .accessibilityLabel(OrbitL10n.tr("Awaiting approval"))
                 } else if agent.isForegroundRunning {
@@ -574,7 +594,7 @@ private struct PersonalAgentOverviewPromptDock: View {
                     "",
                     text: $prompt,
                     prompt: Text(OrbitL10n.tr("Ask your Personal Agent…"))
-                        .foregroundColor(palette.fgMuted.opacity(0.7)),
+                        .foregroundStyle(palette.fgMuted.opacity(0.7)),
                     axis: .vertical
                 )
                 .font(OrbitTypography.body(.regular))
@@ -594,7 +614,7 @@ private struct PersonalAgentOverviewPromptDock: View {
                             Circle()
                                 .fill(palette.danger)
                                 .frame(width: 32, height: 32)
-                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
                                 .fill(Color.white)
                                 .frame(width: 10, height: 10)
                         }
@@ -644,7 +664,7 @@ private struct PersonalAgentOverviewPromptDock: View {
                                 .fill(palette.subtleFill)
                                 .frame(width: 32, height: 32)
                             Image(systemName: "mic.fill")
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(palette.fgPrimary)
                         }
                         .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)

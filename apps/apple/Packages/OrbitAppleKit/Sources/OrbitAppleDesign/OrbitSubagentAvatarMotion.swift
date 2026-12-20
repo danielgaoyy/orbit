@@ -309,9 +309,9 @@ final class OrbitAvatarRigLayerController {
         displayScale: CGFloat,
         isDark: Bool
     ) {
-        let safeScale = max(displayScale, 1.0)
-        let safeSize = max(size, 1.0)
-        let pixels = max(1, Int((safeSize * safeScale).rounded()))
+        let safeScale = OrbitRasterPixelClamp.clampedDisplayScale(displayScale, defaultScale: 2.0)
+        let safeSize = OrbitRasterPixelClamp.clampedPointSize(size, defaultSize: 24)
+        let pixels = OrbitRasterPixelClamp.clampedPixels(size: safeSize, displayScale: safeScale, defaultSize: 24)
         let signature = SpriteSignature(assetId: asset.id, pixelSize: pixels, isDark: isDark)
 
         let needsSprites = renderedSignature != signature
@@ -376,6 +376,19 @@ final class OrbitAvatarRigLayerController {
         CATransaction.commit()
         attachedMotionMode = nil
         attachedAnimationSize = 0
+    }
+
+    func teardown() {
+        stopAnimations()
+        guard renderedSignature != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backLayer.contents = nil
+        headLayer.contents = nil
+        faceLayer.contents = nil
+        eyesLayer.contents = nil
+        renderedSignature = nil
+        CATransaction.commit()
     }
 
     private func attachAnimations(mode: OrbitSubagentAvatarMotionMode, size: CGFloat) {
@@ -544,10 +557,16 @@ public final class OrbitAnimatedAvatarNSView: NSView {
         syncAnimationVisibility()
     }
 
+    public func teardown() {
+        desiredMotionMode = nil
+        teardownObservers()
+        rig.teardown()
+    }
+
     private var isEffectivelyVisible: Bool {
         guard desiredMotionMode != nil, !isHiddenOrHasHiddenAncestor else { return false }
         guard let window else { return false }
-        guard window.isVisible, !window.isMiniaturized, !NSApp.isHidden else { return false }
+        guard window.isVisible, !window.isMiniaturized, !(NSApp?.isHidden ?? false) else { return false }
         guard window.occlusionState.contains(.visible) else { return false }
         guard bounds.width > 0, bounds.height > 0 else { return false }
         return !visibleRect.isEmpty
@@ -577,14 +596,19 @@ public final class OrbitAnimatedAvatarNSView: NSView {
         observerTokens.append(
             center.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: window, queue: .main, using: syncBlock)
         )
-        observerTokens.append(
-            center.addObserver(forName: NSApplication.didHideNotification, object: NSApp, queue: .main, using: syncBlock)
-        )
-        observerTokens.append(
-            center.addObserver(forName: NSApplication.didUnhideNotification, object: NSApp, queue: .main, using: syncBlock)
-        )
+        if let app = NSApp {
+            observerTokens.append(
+                center.addObserver(forName: NSApplication.didHideNotification, object: app, queue: .main, using: syncBlock)
+            )
+            observerTokens.append(
+                center.addObserver(forName: NSApplication.didUnhideNotification, object: app, queue: .main, using: syncBlock)
+            )
+        }
 
         if let clipView = enclosingScrollView?.contentView {
+            if !clipView.postsBoundsChangedNotifications {
+                clipView.postsBoundsChangedNotifications = true
+            }
             observerTokens.append(
                 center.addObserver(forName: NSView.boundsDidChangeNotification, object: clipView, queue: .main, using: syncBlock)
             )
@@ -631,13 +655,7 @@ private struct OrbitAnimatedAvatarRepresentable: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: OrbitAnimatedAvatarNSView, coordinator: ()) {
-        nsView.configure(
-            asset: OrbitSubagentAvatarRoster.all[0],
-            size: 1,
-            displayScale: 1,
-            isDark: false,
-            motionMode: nil
-        )
+        nsView.teardown()
     }
 }
 
@@ -647,7 +665,9 @@ private final class OrbitAnimatedAvatarUIView: UIView {
     private let rig = OrbitAvatarRigLayerController(isTopDown: true)
     private var desiredMotionMode: OrbitSubagentAvatarMotionMode?
     private var configuredSize: CGFloat = 24
+    private var lastVisible: Bool?
     nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var scrollOffsetObservation: NSKeyValueObservation?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -661,6 +681,8 @@ private final class OrbitAnimatedAvatarUIView: UIView {
     }
 
     deinit {
+        scrollOffsetObservation?.invalidate()
+        scrollOffsetObservation = nil
         let center = NotificationCenter.default
         for token in observerTokens {
             center.removeObserver(token)
@@ -670,6 +692,7 @@ private final class OrbitAnimatedAvatarUIView: UIView {
     override func willMove(toWindow newWindow: UIWindow?) {
         if newWindow == nil {
             teardownObservers()
+            lastVisible = nil
             rig.stopAnimations()
         }
         super.willMove(toWindow: newWindow)
@@ -679,13 +702,23 @@ private final class OrbitAnimatedAvatarUIView: UIView {
         super.didMoveToWindow()
         if window != nil {
             installObservers()
+        } else {
+            teardownObservers()
         }
-        syncAnimationVisibility()
+        lastVisible = nil
+        syncAnimationVisibility(fromScroll: false)
+    }
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        if window != nil && scrollOffsetObservation == nil {
+            installScrollObserver()
+        }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        syncAnimationVisibility()
+        syncAnimationVisibility(fromScroll: false)
     }
 
     func configure(
@@ -698,13 +731,60 @@ private final class OrbitAnimatedAvatarUIView: UIView {
         configuredSize = max(size, 1.0)
         desiredMotionMode = motionMode
         rig.updateContent(asset: asset, size: configuredSize, displayScale: displayScale, isDark: isDark)
-        syncAnimationVisibility()
+        syncAnimationVisibility(fromScroll: false)
     }
 
-    private func syncAnimationVisibility() {
+    func teardown() {
+        desiredMotionMode = nil
+        lastVisible = nil
+        teardownObservers()
+        rig.teardown()
+    }
+
+    private func enclosingScrollView() -> UIScrollView? {
+        var cursor = superview
+        while let current = cursor {
+            if let scrollView = current as? UIScrollView {
+                return scrollView
+            }
+            cursor = current.superview
+        }
+        return nil
+    }
+
+    private func syncAnimationVisibility(fromScroll: Bool) {
         let appActive = UIApplication.shared.applicationState != .background
-        let visible = desiredMotionMode != nil && window != nil && !isHidden && alpha > 0 && appActive
+        let inViewport: Bool = {
+            guard let window, bounds.width > 0, bounds.height > 0 else { return false }
+            let rectInWindow = convert(bounds, to: window)
+            return !rectInWindow.isNull && !rectInWindow.isEmpty && window.bounds.intersects(rectInWindow)
+        }()
+        let visible = desiredMotionMode != nil && !isHidden && alpha > 0 && appActive && inViewport
+        if fromScroll && lastVisible == visible {
+            return
+        }
+        lastVisible = visible
         rig.syncAnimations(mode: desiredMotionMode, size: configuredSize, isVisible: visible)
+    }
+
+    private func installScrollObserver() {
+        scrollOffsetObservation?.invalidate()
+        scrollOffsetObservation = nil
+        guard let scrollView = enclosingScrollView() else { return }
+        scrollOffsetObservation = scrollView.observe(
+            \.contentOffset,
+            options: [.new]
+        ) { [weak self] _, _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.syncAnimationVisibility(fromScroll: true)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncAnimationVisibility(fromScroll: true)
+                }
+            }
+        }
     }
 
     private func installObservers() {
@@ -712,7 +792,7 @@ private final class OrbitAnimatedAvatarUIView: UIView {
         let center = NotificationCenter.default
         let syncBlock: @Sendable (Notification) -> Void = { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.syncAnimationVisibility()
+                self?.syncAnimationVisibility(fromScroll: false)
             }
         }
         observerTokens.append(
@@ -721,9 +801,12 @@ private final class OrbitAnimatedAvatarUIView: UIView {
         observerTokens.append(
             center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main, using: syncBlock)
         )
+        installScrollObserver()
     }
 
     private func teardownObservers() {
+        scrollOffsetObservation?.invalidate()
+        scrollOffsetObservation = nil
         guard !observerTokens.isEmpty else { return }
         let center = NotificationCenter.default
         for token in observerTokens {
@@ -763,13 +846,7 @@ private struct OrbitAnimatedAvatarRepresentable: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: OrbitAnimatedAvatarUIView, coordinator: ()) {
-        uiView.configure(
-            asset: OrbitSubagentAvatarRoster.all[0],
-            size: 1,
-            displayScale: 1,
-            isDark: false,
-            motionMode: nil
-        )
+        uiView.teardown()
     }
 }
 
@@ -793,6 +870,7 @@ public struct OrbitSubagentAvatarRendererView: View {
     public var showStatusBadge: Bool
     public var statusDotColor: Color?
     public var reduceMotionOverride: Bool?
+    public var accessibilityLabelText: String?
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.displayScale) private var displayScale
@@ -805,7 +883,8 @@ public struct OrbitSubagentAvatarRendererView: View {
         status: OrbitSubagentAvatarStatus? = nil,
         showStatusBadge: Bool = false,
         statusDotColor: Color? = nil,
-        reduceMotionOverride: Bool? = nil
+        reduceMotionOverride: Bool? = nil,
+        accessibilityLabelText: String? = nil
     ) {
         self.seed = seed
         self.size = size
@@ -814,6 +893,7 @@ public struct OrbitSubagentAvatarRendererView: View {
         self.showStatusBadge = showStatusBadge
         self.statusDotColor = statusDotColor
         self.reduceMotionOverride = reduceMotionOverride
+        self.accessibilityLabelText = accessibilityLabelText
     }
 
     private var resolvedAsset: OrbitSubagentAvatarAsset {
@@ -834,7 +914,7 @@ public struct OrbitSubagentAvatarRendererView: View {
         // Inset optical rim matching Tauri CSS (`#00000017` light / `#ffffff21` dark, 1px inset).
         let rimColor = palette.isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.09)
 
-        ZStack(alignment: .bottomTrailing) {
+        let content = ZStack(alignment: .bottomTrailing) {
             portraitContent(
                 asset: current,
                 safeScale: safeScale,
@@ -874,7 +954,16 @@ public struct OrbitSubagentAvatarRendererView: View {
             }
         }
         .frame(width: size, height: size)
-        .accessibilityLabel(current.name)
+
+        if let label = accessibilityLabelText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !label.isEmpty {
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label)
+        } else {
+            content
+                .accessibilityHidden(true)
+        }
     }
 
     @ViewBuilder

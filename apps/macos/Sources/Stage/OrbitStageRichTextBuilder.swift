@@ -78,7 +78,11 @@ public enum OrbitStageRichTextBuilder {
         let italic: Bool
     }
 
-    private static let fontVariantCache = OSAllocatedUnfairLock<[FontVariantKey: NSFont]>(initialState: [:])
+    private struct SendableFontBox: @unchecked Sendable {
+        let font: NSFont
+    }
+
+    private static let fontVariantCache = OSAllocatedUnfairLock<[FontVariantKey: SendableFontBox]>(initialState: [:])
 
     private static func cachedFontVariant(base: NSFont, bold: Bool, italic: Bool) -> NSFont {
         guard bold || italic else { return base }
@@ -88,7 +92,7 @@ public enum OrbitStageRichTextBuilder {
             bold: bold,
             italic: italic
         )
-        if let hit = fontVariantCache.withLock({ $0[key] }) {
+        if let hit = fontVariantCache.withLock({ $0[key] })?.font {
             return hit
         }
         var traits: NSFontDescriptor.SymbolicTraits = base.fontDescriptor.symbolicTraits
@@ -96,11 +100,12 @@ public enum OrbitStageRichTextBuilder {
         if italic { traits.insert(.italic) }
         let descriptor = base.fontDescriptor.withSymbolicTraits(traits)
         let converted = NSFont(descriptor: descriptor, size: base.pointSize) ?? base
+        let boxed = SendableFontBox(font: converted)
         fontVariantCache.withLock { cache in
             if cache.count >= 256 {
                 cache.removeAll(keepingCapacity: true)
             }
-            cache[key] = converted
+            cache[key] = boxed
         }
         return converted
     }
@@ -312,7 +317,7 @@ public enum OrbitStageRichTextBuilder {
                             kind: .notice(level: level),
                             attributedText: attributedParagraph(
                                 text: clean,
-                                font: .systemFont(ofSize: max(11, style.readingFontSize - 1.5), weight: .regular),
+                                font: .systemFont(ofSize: max(11, (style.readingFontSize - 2).rounded()), weight: .regular),
                                 color: color,
                                 lineSpacing: 3
                             ),
@@ -335,8 +340,8 @@ public enum OrbitStageRichTextBuilder {
     ) -> OrbitStageRenderEntry? {
         switch block {
         case let .heading(level, spans):
-            let sizeDelta: CGFloat = level <= 1 ? 6 : (level == 2 ? 3.5 : (level == 3 ? 1.5 : 0))
-            let baseFont = NSFont.systemFont(ofSize: style.readingFontSize + sizeDelta, weight: .semibold)
+            let sizeDelta: CGFloat = level <= 1 ? 6 : (level == 2 ? 4 : (level == 3 ? 2 : 0))
+            let baseFont = NSFont.systemFont(ofSize: (style.readingFontSize + sizeDelta).rounded(), weight: .semibold)
             let (attr, plain, md) = attributedSpans(spans, baseFont: baseFont, baseColor: style.primaryTextColor, lineSpacing: 4, style: style)
             guard !plain.isEmpty else { return nil }
             let hashes = String(repeating: "#", count: Int(min(max(level, 1), 6)))

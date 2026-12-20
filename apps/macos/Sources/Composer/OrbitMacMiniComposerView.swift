@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 // MARK: - Reusable Compact Liquid Glass MiniComposer (`/btw`, Subagent, Peer Split Panes)
 
 public struct OrbitMacMiniComposerView: View {
+    public let scopeKey: String
     public let placeholder: String
     public let isBusy: Bool
     public let onSubmit: (String) -> Void
@@ -17,11 +18,15 @@ public struct OrbitMacMiniComposerView: View {
     public let onDropFiles: (([URL]) -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var activeScopeKey: String
     @State private var draftText: String = ""
+    @State private var draftsByScopeKey: [String: String] = [:]
+    @State private var draftLruKeys: [String] = []
     @State private var hasMarkedText: Bool = false
     @State private var measuredHeight: CGFloat = 28
     @State private var isDropTargeted: Bool = false
-    @State private var promptHistory: [String] = []
+    @State private var promptHistoryByScopeKey: [String: [String]] = [:]
+    @State private var historyLruKeys: [String] = []
     @State private var historyCursor: Int? = nil
     @State private var savedDraftBeforeHistory: String? = nil
     @State private var lastEscapeTapUptime: TimeInterval = 0
@@ -36,8 +41,10 @@ public struct OrbitMacMiniComposerView: View {
         minHeight: CGFloat = 28,
         maxHeight: CGFloat = 132,
         focusNonce: Int = 0,
-        onDropFiles: (([URL]) -> Void)? = nil
+        onDropFiles: (([URL]) -> Void)? = nil,
+        scopeKey: String = "default"
     ) {
+        self.scopeKey = scopeKey
         self.placeholder = placeholder
         self.isBusy = isBusy
         self.onSubmit = onSubmit
@@ -48,7 +55,36 @@ public struct OrbitMacMiniComposerView: View {
         self.maxHeight = max(minHeight, maxHeight)
         self.focusNonce = focusNonce
         self.onDropFiles = onDropFiles
+        self._activeScopeKey = State(initialValue: scopeKey)
         self._measuredHeight = State(initialValue: max(24, minHeight))
+    }
+
+    public init(
+        scopeKey: String,
+        placeholder: String,
+        isBusy: Bool,
+        onSubmit: @escaping (String) -> Void,
+        onStop: (() -> Void)? = nil,
+        sendOnEnter: Bool = true,
+        fontSize: CGFloat = 13,
+        minHeight: CGFloat = 28,
+        maxHeight: CGFloat = 132,
+        focusNonce: Int = 0,
+        onDropFiles: (([URL]) -> Void)? = nil
+    ) {
+        self.init(
+            placeholder: placeholder,
+            isBusy: isBusy,
+            onSubmit: onSubmit,
+            onStop: onStop,
+            sendOnEnter: sendOnEnter,
+            fontSize: fontSize,
+            minHeight: minHeight,
+            maxHeight: maxHeight,
+            focusNonce: focusNonce,
+            onDropFiles: onDropFiles,
+            scopeKey: scopeKey
+        )
     }
 
     public var body: some View {
@@ -105,13 +141,14 @@ public struct OrbitMacMiniComposerView: View {
                         onStop?()
                     } label: {
                         Image(systemName: "stop.fill")
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.system(size: 10, weight: .bold))
                             .frame(width: 13, height: 13)
                     }
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.circle)
                     .controlSize(.small)
                     .tint(.red)
+                    .orbitPointingHandCursor()
                     .help("\(OrbitL10n.tr("Stop")) (Esc Esc)")
                 } else {
                     Button(action: submitNow) {
@@ -123,6 +160,7 @@ public struct OrbitMacMiniComposerView: View {
                     .buttonBorderShape(.circle)
                     .controlSize(.small)
                     .disabled(!canSend)
+                    .orbitPointingHandCursor(canSend)
                     .help("\(OrbitL10n.tr("Send")) (\(sendShortcutHint))")
                 }
             }
@@ -142,8 +180,55 @@ public struct OrbitMacMiniComposerView: View {
             guard let onDropFiles else { return false }
             return loadDroppedFileURLs(from: providers, onLoaded: onDropFiles)
         }
+        .onChange(of: scopeKey) { _, nextScopeKey in
+            applyScopeSwitch(to: nextScopeKey)
+        }
         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: showStop)
         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isDropTargeted)
+    }
+
+    private static let maxScopedEntries = 32
+
+    private static func touchLruKey(_ key: String, in lru: inout [String]) {
+        if let idx = lru.firstIndex(of: key) {
+            lru.remove(at: idx)
+        }
+        lru.append(key)
+    }
+
+    private static func removeLruKey(_ key: String, from lru: inout [String]) {
+        if let idx = lru.firstIndex(of: key) {
+            lru.remove(at: idx)
+        }
+    }
+
+    private func applyScopeSwitch(to nextScopeKey: String) {
+        guard activeScopeKey != nextScopeKey else { return }
+        if draftText.isEmpty {
+            draftsByScopeKey.removeValue(forKey: activeScopeKey)
+            Self.removeLruKey(activeScopeKey, from: &draftLruKeys)
+        } else {
+            Self.touchLruKey(activeScopeKey, in: &draftLruKeys)
+            draftsByScopeKey[activeScopeKey] = draftText
+            while draftLruKeys.count > Self.maxScopedEntries {
+                let evicted = draftLruKeys.removeFirst()
+                draftsByScopeKey.removeValue(forKey: evicted)
+            }
+        }
+        activeScopeKey = nextScopeKey
+        if draftsByScopeKey[nextScopeKey] != nil {
+            Self.touchLruKey(nextScopeKey, in: &draftLruKeys)
+        }
+        let restored = draftsByScopeKey[nextScopeKey] ?? ""
+        historyCursor = nil
+        savedDraftBeforeHistory = nil
+        hasMarkedText = false
+        isDropTargeted = false
+        lastEscapeTapUptime = 0
+        draftText = restored
+        if restored.isEmpty {
+            measuredHeight = minHeight
+        }
     }
 
     private func clampHeight(_ raw: CGFloat) -> CGFloat {
@@ -154,12 +239,23 @@ public struct OrbitMacMiniComposerView: View {
     private func submitNow() {
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if promptHistory.last != trimmed {
-            promptHistory.append(trimmed)
-            if promptHistory.count > 32 {
-                promptHistory.removeFirst(promptHistory.count - 32)
+        var scopedHistory = promptHistoryByScopeKey[activeScopeKey] ?? []
+        if scopedHistory.last != trimmed {
+            scopedHistory.append(trimmed)
+            if scopedHistory.count > Self.maxScopedEntries {
+                scopedHistory.removeFirst(scopedHistory.count - Self.maxScopedEntries)
             }
+            Self.touchLruKey(activeScopeKey, in: &historyLruKeys)
+            promptHistoryByScopeKey[activeScopeKey] = scopedHistory
+            while historyLruKeys.count > Self.maxScopedEntries {
+                let evicted = historyLruKeys.removeFirst()
+                promptHistoryByScopeKey.removeValue(forKey: evicted)
+            }
+        } else if promptHistoryByScopeKey[activeScopeKey] != nil {
+            Self.touchLruKey(activeScopeKey, in: &historyLruKeys)
         }
+        draftsByScopeKey.removeValue(forKey: activeScopeKey)
+        Self.removeLruKey(activeScopeKey, from: &draftLruKeys)
         historyCursor = nil
         savedDraftBeforeHistory = nil
         draftText = ""
@@ -168,7 +264,10 @@ public struct OrbitMacMiniComposerView: View {
     }
 
     private func handleEscapeKey() -> Bool {
-        guard isBusy, let onStop else { return false }
+        guard isBusy, let onStop else {
+            lastEscapeTapUptime = 0
+            return false
+        }
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastEscapeTapUptime < 0.42 {
             lastEscapeTapUptime = 0
@@ -176,10 +275,11 @@ public struct OrbitMacMiniComposerView: View {
             return true
         }
         lastEscapeTapUptime = now
-        return false
+        return true
     }
 
     private func handleHistoryNavigate(_ delta: Int) -> Bool {
+        let promptHistory = promptHistoryByScopeKey[activeScopeKey] ?? []
         guard delta != 0, !promptHistory.isEmpty else { return false }
         if delta < 0 {
             guard draftText.isEmpty || historyCursor != nil else { return false }

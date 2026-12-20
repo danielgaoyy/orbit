@@ -232,14 +232,14 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                             .foregroundStyle(palette.fgSecondary)
 
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
+                            .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(palette.fgFaint)
                             .accessibilityHidden(true)
                     }
                     .padding(.horizontal, 8)
                     .frame(height: 26)
                     .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: 36)
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(PeerStripPillPressStyle())
@@ -299,10 +299,8 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                     }
                 }
 
-                Rectangle()
-                    .fill(palette.hairline)
-                    .frame(width: 0.75, height: 14)
-                    .accessibilityHidden(true)
+                OrbitHairline(axis: .vertical)
+                    .frame(height: 14)
             }
 
             // 2. Restrained Chrome-style Session Tabs
@@ -314,10 +312,9 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                                 && !tab.isActive
                                 && (idx - 1) != activeIndex
                             if idx > 0 {
-                                Rectangle()
-                                    .fill(showDivider ? palette.hairline : Color.clear)
-                                    .frame(width: 0.75, height: 11)
-                                    .accessibilityHidden(true)
+                                OrbitHairline(axis: .vertical)
+                                    .opacity(showDivider ? 1 : 0)
+                                    .frame(height: 11)
                             }
                             sessionTab(tab)
                                 .id(tab.agentId)
@@ -331,7 +328,7 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                         proxy.scrollTo(snapshot.agentId, anchor: .center)
                     }
                 }
-                .onChange(of: snapshot.agentId) { nextId in
+                .onChange(of: snapshot.agentId) { _, nextId in
                     guard !nextId.isEmpty else { return }
                     withAnimation(.easeOut(duration: 0.18)) {
                         proxy.scrollTo(nextId, anchor: .center)
@@ -350,11 +347,11 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                     )
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
                         .frame(width: 26, height: 26)
                         .background(palette.subtleFill.opacity(0.6), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .frame(width: 36, height: 36)
+                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PeerStripPillPressStyle())
@@ -363,7 +360,7 @@ private struct WorkspaceSessionStripContent: View, Equatable {
         }
         .padding(.leading, OrbitSpacing.md)
         .padding(.trailing, OrbitSpacing.sm)
-        .frame(height: 36)
+        .frame(minHeight: OrbitSpacing.hitTarget)
     }
 
     private func sessionTab(_ tab: SessionTabSnapshot) -> some View {
@@ -399,6 +396,7 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                 .padding(.leading, 8)
                 .padding(.trailing, tab.isActive ? 2 : 8)
                 .frame(height: 30)
+                .frame(minHeight: OrbitSpacing.hitTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -418,7 +416,8 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.fgMuted)
-                        .frame(width: 28, height: 32)
+                        .frame(width: 28, height: 28)
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -428,7 +427,7 @@ private struct WorkspaceSessionStripContent: View, Equatable {
         }
         .frame(maxWidth: maxTabWidth, alignment: .leading)
         .background(bgFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .frame(minHeight: 36)
+        .frame(minHeight: OrbitSpacing.hitTarget)
         .contextMenu {
             if let hid = snapshot.hostId {
                 Button {
@@ -500,7 +499,8 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                     .font(OrbitTypography.meta(.medium))
                     .foregroundStyle(palette.fgSecondary)
                     .padding(.horizontal, 8)
-                    .frame(minHeight: 24)
+                    .frame(minHeight: 28)
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -517,15 +517,16 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                 Text(count > 1 ? OrbitL10n.tr("Resolve All") : OrbitL10n.tr("Resolve"))
                     .font(OrbitTypography.meta(.semibold))
                     .foregroundStyle(palette.warning)
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 24)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 28)
                     .background(palette.warning.opacity(0.16), in: Capsule())
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                     .contentShape(Rectangle())
             }
             .buttonStyle(PeerStripPillPressStyle())
         }
         .padding(.horizontal, OrbitSpacing.lg)
-        .padding(.vertical, 5)
+        .padding(.vertical, 2)
         .background(palette.warning.opacity(palette.isDark ? 0.10 : 0.07))
     }
 
@@ -556,15 +557,20 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                 Button {
                     store.hapticLight()
                     if let prevId = suggestion.previousWorkspaceId, !prevId.isEmpty {
-                        store.moveAgentToWorkspace(agentId: snapshot.agentId, targetWorkspaceId: prevId)
+                        store.moveAgentToWorkspace(
+                            agentId: snapshot.agentId,
+                            targetWorkspaceId: prevId,
+                            hostId: snapshot.hostId
+                        )
                     } else {
                         store.moveAgentToWorkspace(
                             agentId: snapshot.agentId,
                             targetWorkspaceId: nil,
-                            makeUnclassified: true
+                            makeUnclassified: true,
+                            hostId: snapshot.hostId
                         )
                     }
-                    store.dismissClusterSuggestion(snapshot.agentId)
+                    store.dismissClusterSuggestion(snapshot.agentId, hostId: snapshot.hostId)
                 } label: {
                     Text(OrbitL10n.tr("Undo"))
                         .font(OrbitTypography.meta(.semibold))
@@ -583,9 +589,10 @@ private struct WorkspaceSessionStripContent: View, Equatable {
                     store.hapticLight()
                     store.moveAgentToWorkspace(
                         agentId: snapshot.agentId,
-                        targetWorkspaceId: suggestion.targetWorkspaceId
+                        targetWorkspaceId: suggestion.targetWorkspaceId,
+                        hostId: snapshot.hostId
                     )
-                    store.dismissClusterSuggestion(snapshot.agentId)
+                    store.dismissClusterSuggestion(snapshot.agentId, hostId: snapshot.hostId)
                 } label: {
                     Text(OrbitL10n.tr("Move"))
                         .font(OrbitTypography.meta(.semibold))
@@ -603,10 +610,10 @@ private struct WorkspaceSessionStripContent: View, Equatable {
 
             Button {
                 store.hapticLight()
-                store.dismissClusterSuggestion(snapshot.agentId)
+                store.dismissClusterSuggestion(snapshot.agentId, hostId: snapshot.hostId)
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.fgMuted)
                     .frame(width: 28, height: 28)
                     .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)

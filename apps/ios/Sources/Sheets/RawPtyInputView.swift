@@ -120,7 +120,7 @@ public struct RawPtyInputView: UIViewRepresentable {
             if parent.isAltArmed { parent.isAltArmed = false }
 
             let payload: String
-            if !useCtrl && !useAlt && text.contains("\n") {
+            if !useCtrl && text.contains("\n") {
                 payload = text
                     .replacingOccurrences(of: "\r\n", with: "\r")
                     .replacingOccurrences(of: "\n", with: "\r")

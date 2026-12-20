@@ -173,7 +173,7 @@ private struct ComposerAutocompleteContainer<Content: View>: View {
                 fallbackBorder: palette.hairline,
                 fallbackShadowOpacity: palette.isDark ? 0.28 : 0.08
             )
-            .onChange(of: scrollTargetId) { targetId in
+            .onChange(of: scrollTargetId) { _, targetId in
                 guard let targetId else { return }
                 proxy.scrollTo(targetId)
             }
@@ -193,8 +193,8 @@ private struct SlashCommandRowView: View, Equatable {
     let palette: OrbitPalette
 
     @ScaledMetric(relativeTo: .body) private var iconPointSize: CGFloat = 15
-    @ScaledMetric(relativeTo: .subheadline) private var commandPointSize: CGFloat = 13.5
-    @ScaledMetric(relativeTo: .footnote) private var descriptionPointSize: CGFloat = 12.5
+    @ScaledMetric(relativeTo: .subheadline) private var commandPointSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .footnote) private var descriptionPointSize: CGFloat = 12
 
     static func == (lhs: SlashCommandRowView, rhs: SlashCommandRowView) -> Bool {
         lhs.command == rhs.command
@@ -335,10 +335,10 @@ private struct MentionCandidateRowView: View, Equatable {
     let palette: OrbitPalette
 
     @ScaledMetric(relativeTo: .body) private var iconPointSize: CGFloat = 15
-    @ScaledMetric(relativeTo: .subheadline) private var titlePointSize: CGFloat = 13.5
-    @ScaledMetric(relativeTo: .footnote) private var subtitlePointSize: CGFloat = 12.5
+    @ScaledMetric(relativeTo: .subheadline) private var titlePointSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .footnote) private var subtitlePointSize: CGFloat = 12
     @ScaledMetric(relativeTo: .caption) private var fileSubtitlePointSize: CGFloat = 12
-    @ScaledMetric(relativeTo: .caption2) private var badgePointSize: CGFloat = 10.5
+    @ScaledMetric(relativeTo: .caption2) private var badgePointSize: CGFloat = 11
 
     static func == (lhs: MentionCandidateRowView, rhs: MentionCandidateRowView) -> Bool {
         lhs.item == rhs.item

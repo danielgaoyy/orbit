@@ -361,7 +361,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
             langLabel.draw(
                 at: NSPoint(x: slot.frame.minX + 12, y: slot.frame.minY + 7),
                 withAttributes: [
-                    .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium),
+                    .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .medium),
                     .foregroundColor: isDark ? NSColor.orbitHex("#83889C") : NSColor.orbitHex("#6E7487"),
                 ]
             )
@@ -414,7 +414,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
             headerTitle.draw(
                 at: NSPoint(x: slot.frame.minX + 12, y: slot.frame.minY + 7),
                 withAttributes: [
-                    .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold),
+                    .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
                     .foregroundColor: isDark ? NSColor.orbitHex("#6FA8FF") : NSColor.orbitHex("#2563EB"),
                 ]
             )
@@ -451,7 +451,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         ctx.fillPath()
         let str = title as NSString
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+            .font: NSFont.systemFont(ofSize: 11, weight: .medium),
             .foregroundColor: isDark ? NSColor.orbitHex("#B2B6C7") : NSColor.orbitHex("#4A5060"),
         ]
         let size = str.size(withAttributes: attrs)

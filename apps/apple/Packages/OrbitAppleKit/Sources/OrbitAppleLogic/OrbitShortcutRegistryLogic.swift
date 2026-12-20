@@ -544,10 +544,20 @@ public enum OrbitShortcutRegistryLogic {
             if !rest.isEmpty { expanded.append(rest) }
             rawParts = expanded
         } else {
-            rawParts = trimmed
-                .split(separator: "+")
+            var splitParts = trimmed
+                .split(separator: "+", omittingEmptySubsequences: false)
                 .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
+            // Preserve literal `+` base key in chords such as `"Mod++"` or `"Mod+Shift++"`.
+            if splitParts.count >= 3,
+               splitParts[splitParts.count - 1].isEmpty,
+               splitParts[splitParts.count - 2].isEmpty {
+                splitParts.removeLast(2)
+                splitParts.append("+")
+            }
+            if splitParts.contains(where: \.isEmpty) {
+                return nil
+            }
+            rawParts = splitParts
         }
 
         guard !rawParts.isEmpty else { return nil }
@@ -566,7 +576,8 @@ public enum OrbitShortcutRegistryLogic {
             case "shift", "⇧":
                 modifiers.insert(.shift)
             default:
-                guard let normalized = normalizeBaseKey(part) else {
+                // Reject multi-key chords such as "Mod+A+B" (only a single base key is valid).
+                guard baseKey == nil, let normalized = normalizeBaseKey(part) else {
                     return nil
                 }
                 baseKey = normalized

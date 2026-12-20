@@ -1,497 +1,6 @@
 import AppKit
 import Foundation
 
-// MARK: - Stage Failover Models & Logic (6-State Quota / Rate-Limit / Delivery Reconciliation)
-
-/// Wire status values mirroring `orbit_protocol::accounts::ConversationFailoverStatus`.
-public enum OrbitStageFailoverStatus: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
-    case idle
-    case burstBackoff = "burst_backoff"
-    case offerAvailable = "offer_available"
-    case switching
-    case pausedPartialTurn = "paused_partial_turn"
-    case deliveryUncertain = "delivery_uncertain"
-    case allExhausted = "all_exhausted"
-
-    public var isActive: Bool {
-        self != .idle
-    }
-
-    public var isDangerTone: Bool {
-        self == .allExhausted || self == .deliveryUncertain
-    }
-
-    public var isQuotaBlocked: Bool {
-        self == .offerAvailable || self == .pausedPartialTurn || self == .allExhausted
-    }
-}
-
-/// Spare account candidate surfaced in the Stage failover strip.
-public struct OrbitStageFailoverCandidate: Identifiable, Codable, Equatable, Hashable, Sendable {
-    public var id: String { slotId }
-    public let slotId: String
-    public let label: String
-    public let remainingPercent: Double?
-    public let resetsAtRfc3339: String?
-
-    public init(
-        slotId: String,
-        label: String,
-        remainingPercent: Double? = nil,
-        resetsAtRfc3339: String? = nil
-    ) {
-        self.slotId = slotId
-        self.label = label
-        self.remainingPercent = remainingPercent
-        self.resetsAtRfc3339 = resetsAtRfc3339
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case slotId = "slot_id"
-        case label
-        case remainingPercent = "remaining_percent"
-        case resetsAtRfc3339 = "resets_at"
-    }
-}
-
-/// Live per-conversation failover state projected from `AccountSlotsSnapshotView.active_failovers`.
-public struct OrbitStageFailoverState: Identifiable, Codable, Equatable, Hashable, Sendable {
-    public var id: String { "\(agentId)::\(epoch)::\(generation)" }
-    public let agentId: String
-    public let provider: String
-    public let currentSlotId: String?
-    public let status: OrbitStageFailoverStatus
-    public let epoch: UInt64
-    public let generation: UInt64
-    public let burstRetries: Int
-    public let pendingMsgId: String?
-    public let candidates: [OrbitStageFailoverCandidate]
-    public let earliestResetAtRfc3339: String?
-    public let partialTurnSummary: String?
-    public let detail: String?
-    public let defaultCredentialChanged: Bool
-    public let detectedDefaultAccount: String?
-    public let updatedAtRfc3339: String?
-
-    public init(
-        agentId: String,
-        provider: String,
-        currentSlotId: String? = nil,
-        status: OrbitStageFailoverStatus,
-        epoch: UInt64 = 0,
-        generation: UInt64 = 0,
-        burstRetries: Int = 0,
-        pendingMsgId: String? = nil,
-        candidates: [OrbitStageFailoverCandidate] = [],
-        earliestResetAtRfc3339: String? = nil,
-        partialTurnSummary: String? = nil,
-        detail: String? = nil,
-        defaultCredentialChanged: Bool = false,
-        detectedDefaultAccount: String? = nil,
-        updatedAtRfc3339: String? = nil
-    ) {
-        self.agentId = agentId
-        self.provider = provider
-        self.currentSlotId = currentSlotId
-        self.status = status
-        self.epoch = epoch
-        self.generation = generation
-        self.burstRetries = burstRetries
-        self.pendingMsgId = pendingMsgId
-        self.candidates = candidates
-        self.earliestResetAtRfc3339 = earliestResetAtRfc3339
-        self.partialTurnSummary = partialTurnSummary
-        self.detail = detail
-        self.defaultCredentialChanged = defaultCredentialChanged
-        self.detectedDefaultAccount = detectedDefaultAccount
-        self.updatedAtRfc3339 = updatedAtRfc3339
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case agentId = "agent_id"
-        case provider
-        case currentSlotId = "current_slot_id"
-        case status
-        case epoch
-        case generation
-        case burstRetries = "burst_retries"
-        case pendingMsgId = "pending_msg_id"
-        case candidates
-        case earliestResetAtRfc3339 = "earliest_reset_at"
-        case partialTurnSummary = "partial_turn_summary"
-        case detail
-        case defaultCredentialChanged = "default_credential_changed"
-        case detectedDefaultAccount = "detected_default_account"
-        case updatedAtRfc3339 = "updated_at"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        agentId = try c.decode(String.self, forKey: .agentId)
-        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
-        currentSlotId = try c.decodeIfPresent(String.self, forKey: .currentSlotId)
-        let rawStatus = try c.decodeIfPresent(String.self, forKey: .status) ?? "idle"
-        status = OrbitStageFailoverStatus(rawValue: rawStatus) ?? .idle
-        epoch = try c.decodeIfPresent(UInt64.self, forKey: .epoch) ?? 0
-        generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? 0
-        burstRetries = try c.decodeIfPresent(Int.self, forKey: .burstRetries) ?? 0
-        pendingMsgId = try c.decodeIfPresent(String.self, forKey: .pendingMsgId)
-        candidates = try c.decodeIfPresent([OrbitStageFailoverCandidate].self, forKey: .candidates) ?? []
-        earliestResetAtRfc3339 = try c.decodeIfPresent(String.self, forKey: .earliestResetAtRfc3339)
-        partialTurnSummary = try c.decodeIfPresent(String.self, forKey: .partialTurnSummary)
-        detail = try c.decodeIfPresent(String.self, forKey: .detail)
-        defaultCredentialChanged = try c.decodeIfPresent(Bool.self, forKey: .defaultCredentialChanged) ?? false
-        detectedDefaultAccount = try c.decodeIfPresent(String.self, forKey: .detectedDefaultAccount)
-        updatedAtRfc3339 = try c.decodeIfPresent(String.self, forKey: .updatedAtRfc3339)
-    }
-}
-
-/// Decoded snapshot of `listAccountSlotsJson` for a host.
-public struct OrbitAccountSlotsSnapshot: Equatable, Sendable {
-    public let slots: [OrbitAccountSlotRecord]
-    public let activeFailovers: [OrbitStageFailoverState]
-
-    public init(
-        slots: [OrbitAccountSlotRecord] = [],
-        activeFailovers: [OrbitStageFailoverState] = []
-    ) {
-        self.slots = slots
-        self.activeFailovers = activeFailovers
-    }
-}
-
-/// Pure decoding, candidate resolution, and presentation helpers for Stage Quota & Account Failover.
-public enum OrbitStageFailoverLogic {
-    private struct WireAccountSlot: Decodable {
-        let slot_id: String
-        let provider: String
-        let label: String?
-        let account_email: String?
-        let is_default: Bool?
-        let is_system_default: Bool?
-        let auth_state: String?
-        let cooldown_until: String?
-    }
-
-    private struct WireAccountSlotsSnapshot: Decodable {
-        let slots: [WireAccountSlot]?
-        let active_failovers: [OrbitStageFailoverState]?
-    }
-
-    private struct WireSwitchResult: Decodable {
-        let transfer_tier: String?
-        let to_slot_id: String?
-    }
-
-    public static func decodeSnapshot(fromJson json: String) -> OrbitAccountSlotsSnapshot? {
-        guard let data = json.data(using: .utf8),
-              let wire = try? JSONDecoder().decode(WireAccountSlotsSnapshot.self, from: data) else {
-            return nil
-        }
-        let slots: [OrbitAccountSlotRecord] = (wire.slots ?? []).map { raw in
-            let state = OrbitAccountSlotAuthState(rawValue: (raw.auth_state ?? "").lowercased()) ?? .unknown
-            let cooldownMs = raw.cooldown_until.flatMap { parseRfc3339Ms($0) }
-            return OrbitAccountSlotRecord(
-                provider: raw.provider,
-                slotId: raw.slot_id,
-                label: raw.label ?? raw.slot_id,
-                accountEmail: raw.account_email,
-                isDefault: raw.is_default ?? false,
-                isSystemDefault: raw.is_system_default ?? false,
-                authState: state,
-                cooldownUntilMs: cooldownMs
-            )
-        }
-        return OrbitAccountSlotsSnapshot(
-            slots: slots,
-            activeFailovers: wire.active_failovers ?? []
-        )
-    }
-
-    public static func decodeSwitchTransferTier(fromJson json: String) -> String? {
-        guard let data = json.data(using: .utf8),
-              let parsed = try? JSONDecoder().decode(WireSwitchResult.self, from: data) else {
-            return nil
-        }
-        return parsed.transfer_tier
-    }
-
-    public static func parseProviderKind(from wire: String) -> FfiProviderKind? {
-        switch wire.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "antigravity", "agy": return .antigravity
-        case "codex", "openai": return .codex
-        case "claude_code", "claude", "claude-code": return .claudeCode
-        case "opencode", "open_code", "open-code": return .openCode
-        case "gemini_cli", "gemini", "gemini-cli": return .geminiCli
-        case "cursor_agent", "cursor", "cursor-agent": return .cursorAgent
-        case "copilot", "github_copilot", "github-copilot": return .copilot
-        case "goose": return .goose
-        case "pi", "pi_coding_agent", "pi-coding-agent": return .pi
-        case "kimi", "kimi_cli", "kimi-cli": return .kimi
-        case "cline": return .cline
-        case "mistral_vibe", "vibe", "vibe_acp", "vibe-acp", "mistral-vibe": return .mistralVibe
-        case "augment": return .augment
-        case "acp": return .acp
-        default: return nil
-        }
-    }
-
-    public static func wireProviderSlug(for provider: FfiProviderKind) -> String {
-        switch provider {
-        case .antigravity: return "antigravity"
-        case .codex: return "codex"
-        case .claudeCode: return "claude_code"
-        case .openCode: return "opencode"
-        case .geminiCli: return "gemini_cli"
-        case .cursorAgent: return "cursor_agent"
-        case .copilot: return "copilot"
-        case .goose: return "goose"
-        case .pi: return "pi"
-        case .kimi: return "kimi"
-        case .cline: return "cline"
-        case .mistralVibe: return "mistral_vibe"
-        case .augment: return "augment"
-        case .acp: return "acp"
-        }
-    }
-
-    public static func displayProviderLabel(for rawProvider: String) -> String {
-        switch rawProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "antigravity", "agy": return "Antigravity"
-        case "codex", "openai": return "Codex"
-        case "claude_code", "claude", "claude-code": return "Claude Code"
-        case "opencode", "open_code", "open-code": return "OpenCode"
-        case "gemini_cli", "gemini", "gemini-cli": return "Gemini CLI"
-        case "cursor_agent", "cursor", "cursor-agent": return "Cursor"
-        case "copilot", "github_copilot": return "Copilot"
-        case "goose": return "Goose"
-        case "pi": return "Pi"
-        case "kimi", "kimi_cli": return "Kimi"
-        case "cline": return "Cline"
-        case "mistral_vibe", "vibe": return "Mistral Vibe"
-        case "augment": return "Augment"
-        case "acp": return "ACP"
-        default:
-            let clean = rawProvider.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            return clean.isEmpty ? "Provider" : clean.capitalized
-        }
-    }
-
-    public static func convertQuotas(_ ffiQuotas: [FfiProviderQuota]) -> [OrbitQuotaSnapshotRecord] {
-        ffiQuotas.map { q in
-            OrbitQuotaSnapshotRecord(
-                provider: wireProviderSlug(for: q.provider),
-                accountSlotId: q.accountSlotId,
-                accountLabel: q.accountLabel,
-                windows: q.windows.map { w in
-                    OrbitQuotaWindowRecord(
-                        label: w.label,
-                        usedPercent: Double(w.usedPercent),
-                        unknown: w.unknown,
-                        resetsAtMs: w.resetsAtRfc3339.flatMap { parseRfc3339Ms($0) }
-                    )
-                },
-                creditsRemaining: q.creditsRemaining,
-                error: q.error
-            )
-        }
-    }
-
-    /// Merges daemon-projected candidates with live ready non-exhausted slots for the provider,
-    /// excluding the currently exhausted slot unless external re-login refreshed it.
-    public static func resolveEffectiveCandidates(
-        failover: OrbitStageFailoverState,
-        allSlots: [OrbitAccountSlotRecord],
-        quotas: [OrbitQuotaSnapshotRecord],
-        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
-        defaultLabel: String = "Default"
-    ) -> [OrbitStageFailoverCandidate] {
-        var result: [OrbitStageFailoverCandidate] = []
-        var seen = Set<String>()
-
-        for cand in failover.candidates {
-            guard seen.insert(cand.slotId).inserted else { continue }
-            result.append(cand)
-        }
-
-        let providerSlots = allSlots.filter {
-            $0.provider.lowercased() == failover.provider.lowercased()
-                && $0.authState != .unauthenticated
-                && $0.authState != .authRequired
-        }
-        let sortedSlots = OrbitAccountsQuotaLogic.sortAccountSlots(providerSlots, quotas: quotas, nowMs: nowMs)
-        for slot in sortedSlots {
-            if slot.slotId == failover.currentSlotId && !failover.defaultCredentialChanged {
-                continue
-            }
-            if OrbitAccountsQuotaLogic.isSlotExhausted(slot: slot, quotas: quotas, nowMs: nowMs) {
-                continue
-            }
-            guard seen.insert(slot.slotId).inserted else { continue }
-            let rem = OrbitAccountsQuotaLogic.getSlotRemainingPercent(slot: slot, quotas: quotas)
-            result.append(
-                OrbitStageFailoverCandidate(
-                    slotId: slot.slotId,
-                    label: OrbitAccountsQuotaLogic.formatAccountDisplayName(slot, defaultLabel: defaultLabel),
-                    remainingPercent: rem.map(Double.init),
-                    resetsAtRfc3339: nil
-                )
-            )
-        }
-
-        return result
-    }
-
-    /// Selects the best refreshed slot after a manual "Refresh login" probe.
-    public static func resolveRefreshLoginTargetSlot(
-        failover: OrbitStageFailoverState,
-        allSlots: [OrbitAccountSlotRecord],
-        quotas: [OrbitQuotaSnapshotRecord],
-        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
-    ) -> String? {
-        let candidates = resolveEffectiveCandidates(
-            failover: failover,
-            allSlots: allSlots,
-            quotas: quotas,
-            nowMs: nowMs
-        )
-        if let first = candidates.first {
-            return first.slotId
-        }
-        let providerSlots = allSlots.filter {
-            $0.provider.lowercased() == failover.provider.lowercased()
-                && $0.authState == .ready
-        }
-        if let current = failover.currentSlotId,
-           let matchedCurrent = providerSlots.first(where: { $0.slotId == current }),
-           !OrbitAccountsQuotaLogic.isSlotExhausted(slot: matchedCurrent, quotas: quotas, nowMs: nowMs) {
-            return matchedCurrent.slotId
-        }
-        return providerSlots.first?.slotId
-    }
-
-    public static func formatResetRemaining(
-        rfc3339: String?,
-        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
-    ) -> String? {
-        guard let rfc3339, let resetMs = parseRfc3339Ms(rfc3339) else { return nil }
-        let deltaSec = max(0, Int((resetMs - nowMs) / 1000))
-        if deltaSec < 60 {
-            return OrbitL10n.tr("now")
-        }
-        let totalMins = (deltaSec + 59) / 60
-        if totalMins < 60 {
-            return OrbitL10n.fmt("%dm", totalMins)
-        }
-        let hours = totalMins / 60
-        let remMins = totalMins % 60
-        if hours < 24 {
-            return remMins > 0 ? OrbitL10n.fmt("%dh %dm", hours, remMins) : OrbitL10n.fmt("%dh", hours)
-        }
-        let days = hours / 24
-        let remHours = hours % 24
-        return remHours > 0 ? OrbitL10n.fmt("%dd %dh", days, remHours) : OrbitL10n.fmt("%dd", days)
-    }
-
-    public static func headline(
-        for failover: OrbitStageFailoverState,
-        signedInSlotCount: Int,
-        effectiveCandidates: [OrbitStageFailoverCandidate],
-        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
-    ) -> String {
-        let providerLabel = displayProviderLabel(for: failover.provider)
-        let resetDuration = formatResetRemaining(rfc3339: failover.earliestResetAtRfc3339, nowMs: nowMs)
-        let effectiveCount = max(1, signedInSlotCount)
-
-        if failover.defaultCredentialChanged {
-            let detected = failover.detectedDefaultAccount ?? effectiveCandidates.first?.label ?? providerLabel
-            return OrbitL10n.fmt("Detected new %@ login (%@)", providerLabel, detected)
-        }
-
-        switch failover.status {
-        case .idle:
-            return ""
-        case .burstBackoff:
-            return failover.burstRetries > 0
-                ? OrbitL10n.fmt("Rate limit burst — retrying (attempt %d)…", failover.burstRetries)
-                : OrbitL10n.tr("Rate limit burst — backing off…")
-        case .offerAvailable:
-            if let resetDuration {
-                return OrbitL10n.fmt("%@ quota reached (resets in %@) — spare account available", providerLabel, resetDuration)
-            }
-            return OrbitL10n.fmt("%@ quota reached — spare account available", providerLabel)
-        case .switching:
-            return OrbitL10n.fmt("Switching %@ account…", providerLabel)
-        case .pausedPartialTurn:
-            if let summary = failover.partialTurnSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !summary.isEmpty {
-                return summary
-            }
-            return OrbitL10n.tr("Turn paused mid-response due to quota limit")
-        case .deliveryUncertain:
-            return OrbitL10n.tr("Prompt delivery uncertain after account switch — choose how to reconcile")
-        case .allExhausted:
-            if let resetDuration {
-                return OrbitL10n.fmt("All %@ accounts reached quota (earliest reset in %@)", providerLabel, resetDuration)
-            }
-            if effectiveCount > 1 {
-                return OrbitL10n.fmt("All %d %@ accounts reached quota", effectiveCount, providerLabel)
-            }
-            return OrbitL10n.fmt("%@ account reached quota", providerLabel)
-        }
-    }
-
-    public static func subline(
-        for failover: OrbitStageFailoverState,
-        signedInSlotCount: Int,
-        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
-    ) -> String? {
-        let providerLabel = displayProviderLabel(for: failover.provider)
-        let resetDuration = formatResetRemaining(rfc3339: failover.earliestResetAtRfc3339, nowMs: nowMs)
-        if failover.status == .allExhausted && resetDuration != nil {
-            let effectiveCount = max(1, signedInSlotCount)
-            if effectiveCount > 1 {
-                return OrbitL10n.fmt("%d signed-in %@ accounts exhausted", effectiveCount, providerLabel)
-            }
-            return OrbitL10n.fmt("Signed-in %@ account exhausted", providerLabel)
-        }
-        if let detail = failover.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !detail.isEmpty,
-           failover.status != .pausedPartialTurn,
-           failover.status != .offerAvailable,
-           failover.status != .allExhausted,
-           !failover.defaultCredentialChanged {
-            return detail
-        }
-        return nil
-    }
-
-    private static let dateParserLock = NSLock()
-
-    private static let isoWithFraction: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-
-    private static let isoBasic: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
-
-    public static func parseRfc3339Ms(_ raw: String) -> Int64? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        dateParserLock.lock()
-        defer { dateParserLock.unlock() }
-        if let d = isoWithFraction.date(from: trimmed) ?? isoBasic.date(from: trimmed) {
-            return Int64(d.timeIntervalSince1970 * 1000)
-        }
-        return nil
-    }
-}
-
 // MARK: - Stage Parity Store Actions (Batch Approvals, Editable Plans, Failover, Selective Rewind, Citations, Terminal Run)
 
 extension OrbitMacAppStore {
@@ -520,7 +29,7 @@ extension OrbitMacAppStore {
                     await stage.refreshDelta(core: core)
                 }
             }
-            await fleet.refreshHostDetail(hostId: hostId, core: core)
+            await refreshAndReconcileHostDetail(hostId: hostId, core: core)
             await fleet.refreshSidebar(core: core)
             syncDerivedActiveState()
 
@@ -583,8 +92,6 @@ extension OrbitMacAppStore {
             }
         }()
 
-        // Leave `targetMode` nil on `.approveAndBuild` so the daemon restores the session's
-        // pre-plan mode (or account default) instead of downgrading Full Access sessions.
         let effectiveEditedMarkdown: String? = action == .dismiss ? nil : editedPlanMarkdown
         let effectiveFeedback: String? = action == .dismiss ? nil : trimmedFeedback
 
@@ -605,7 +112,7 @@ extension OrbitMacAppStore {
             if let stage = stagePool.existingStore(for: scope) {
                 await stage.refreshDelta(core: core)
             }
-            await fleet.refreshHostDetail(hostId: hostId, core: core)
+            await refreshAndReconcileHostDetail(hostId: hostId, core: core)
             await fleet.refreshSidebar(core: core)
             syncDerivedActiveState()
 
@@ -694,11 +201,9 @@ extension OrbitMacAppStore {
                     )
                 }
                 let tier = OrbitStageFailoverLogic.decodeSwitchTransferTier(fromJson: responseJson)
-                if tier == "tier2_credential_reload" {
-                    toastMessage = OrbitL10n.tr("Reloaded provider credentials")
-                } else {
-                    toastMessage = OrbitL10n.tr("Switched conversation account")
-                }
+                toastMessage = tier == "tier2_credential_reload"
+                    ? OrbitL10n.tr("Reloaded provider credentials")
+                    : OrbitL10n.tr("Switched conversation account")
 
             default:
                 if cleanedSlotId != nil {
@@ -728,7 +233,7 @@ extension OrbitMacAppStore {
 
             guard session != nil else { return }
             let scope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
-            await fleet.refreshHostDetail(hostId: hostId, core: core)
+            await refreshAndReconcileHostDetail(hostId: hostId, core: core)
             if let stage = stagePool.existingStore(for: scope) {
                 await stage.refreshDelta(core: core)
             }
@@ -756,7 +261,7 @@ extension OrbitMacAppStore {
         await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
             core.refreshQuotas(hostId: hostId)
         }
-        await fleet.refreshHostDetail(hostId: hostId, core: core)
+        await refreshAndReconcileHostDetail(hostId: hostId, core: core)
         return await fetchAccountSlotsSnapshot(hostId: hostId)
     }
 
@@ -826,7 +331,7 @@ extension OrbitMacAppStore {
                 }
             }
 
-            await fleet.refreshHostDetail(hostId: hostId, core: core)
+            await refreshAndReconcileHostDetail(hostId: hostId, core: core)
             await fleet.refreshSidebar(core: core)
             syncDerivedActiveState()
 
@@ -882,7 +387,7 @@ extension OrbitMacAppStore {
             }
             guard session != nil else { return }
             let scope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
-            await fleet.refreshHostDetail(hostId: hostId, core: core)
+            await refreshAndReconcileHostDetail(hostId: hostId, core: core)
             if let stage = stagePool.existingStore(for: scope) {
                 await stage.refreshDelta(core: core)
             }
@@ -894,22 +399,68 @@ extension OrbitMacAppStore {
         }
     }
 
-    // MARK: 6 & 7. Media Timestamp & PDF Page Citations into Composer
+    // MARK: 6 & 7. Rich Media Timestamp & PDF Page Citations into Composer
 
     public func citeMediaTimestampInComposer(path: String, timestampSeconds: Double) {
         let clampedSeconds = timestampSeconds.isFinite ? max(0, Int(timestampSeconds.rounded(.down))) : 0
         let formattedTime = Self.formatMediaCitationTimestamp(totalSeconds: clampedSeconds)
-        let displayPath = Self.formatCitationDisplayPath(path, cwd: activeCwd)
+        let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayPath = Self.formatCitationDisplayPath(cleanPath, cwd: activeCwd)
         let token = "`\(displayPath) @ \(formattedTime)`"
         appendCitationTokenToComposer(token)
+
+        if !cleanPath.isEmpty {
+            let alreadyAttached = activeRichAttachments.contains { item in
+                if case let .mediaTimestamp(existingPath, existingTs) = item.kind {
+                    return existingPath == cleanPath && existingTs == formattedTime
+                }
+                return false
+            }
+            if !alreadyAttached {
+                let base = OrbitPathLogic.basename(cleanPath)
+                let chipLabel = "\((base.isEmpty ? displayPath : base)) @ \(formattedTime)"
+                addRichAttachment(
+                    OrbitMacRichAttachment(
+                        kind: .mediaTimestamp(path: cleanPath, timestamp: formattedTime),
+                        displayName: chipLabel,
+                        referencePath: cleanPath,
+                        subtitle: formattedTime,
+                        isUploading: false
+                    )
+                )
+            }
+        }
         showToast(OrbitL10n.fmt("Cited %@ in composer", formattedTime), style: .info)
     }
 
     public func citePdfPageInComposer(path: String, pageNumber: Int) {
         let safePage = max(1, pageNumber)
-        let displayPath = Self.formatCitationDisplayPath(path, cwd: activeCwd)
+        let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayPath = Self.formatCitationDisplayPath(cleanPath, cwd: activeCwd)
         let token = "`\(displayPath) (p. \(safePage))`"
         appendCitationTokenToComposer(token)
+
+        if !cleanPath.isEmpty {
+            let alreadyAttached = activeRichAttachments.contains { item in
+                if case let .pdfCitation(existingPath, existingPage) = item.kind {
+                    return existingPath == cleanPath && existingPage == safePage
+                }
+                return false
+            }
+            if !alreadyAttached {
+                let base = OrbitPathLogic.basename(cleanPath)
+                let chipLabel = "\((base.isEmpty ? displayPath : base)) (p. \(safePage))"
+                addRichAttachment(
+                    OrbitMacRichAttachment(
+                        kind: .pdfCitation(path: cleanPath, page: safePage),
+                        displayName: chipLabel,
+                        referencePath: cleanPath,
+                        subtitle: "p. \(safePage)",
+                        isUploading: false
+                    )
+                )
+            }
+        }
         showToast(OrbitL10n.fmt("Cited page %d in composer", safePage), style: .info)
     }
 
@@ -946,9 +497,14 @@ extension OrbitMacAppStore {
         return base.isEmpty ? trimmed : base
     }
 
-    // MARK: 8. Run / Paste Code Block in Integrated Terminal
+    // MARK: 8. Fail-Closed Run / Paste Code Block in Integrated Terminal (`P2-STATE-01`)
 
-    public func runCodeBlockInTerminal(code: String, execute: Bool) {
+    public func runCodeBlockInTerminal(
+        code: String,
+        execute: Bool,
+        hostId: String? = nil,
+        cwd: String? = nil
+    ) {
         let normalized = code
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -956,33 +512,112 @@ extension OrbitMacAppStore {
         guard !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
         guard let core = session?.core,
-              let hostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId else {
+              let targetHostId = Self.nonEmptyTrimmed(hostId)
+                  ?? resolvedWorkbenchHostId()
+                  ?? fleet.selectedHostId
+                  ?? fleet.hosts.first?.hostId else {
             showToast(OrbitL10n.tr("Connect a host first"), style: .warning)
             return
         }
 
         let desktop = session?.desktop
-        let cwd = activeCwd
+        let targetCwd = Self.nonEmptyPath(cwd) ?? activeCwd
 
-        // Open Terminal tab in Right Side Panel when a session is active.
-        if activeScope != nil {
-            openInspectorTab(.terminal, title: OrbitL10n.tr("Terminal"))
+        if activeInspectorScope != nil {
+            openInspectorTab(
+                .terminal,
+                title: OrbitL10n.tr("Terminal"),
+                explicitHostId: targetHostId,
+                explicitCwd: targetCwd
+            )
         }
 
-        let hostDetail = fleet.hostDetailsById[hostId]
+        let hostDetail = fleet.hostDetailsById[targetHostId]
         let existingTerminals = hostDetail?.terminals ?? []
-        let targetTerminalId = activeTerminalId
-            ?? hostDetail?.activeTerminalId
-            ?? existingTerminals.first?.terminalId
+        let existingIds = Set(existingTerminals.map(\.terminalId))
+        let existingTabs = ui.terminalTabsByHost[targetHostId] ?? []
+
+        // Strictly verify that any reused terminal exists on `targetHostId` AND matches `targetCwd`.
+        // NEVER fall back to `existingTerminals.first?.terminalId` across mismatched CWDs!
+        let candidateIds: [String] = {
+            var list: [String] = []
+            if let hostActive = ui.activeTerminalIdByHost[targetHostId] { list.append(hostActive) }
+            if targetHostId == fleet.selectedHostId, let globalActive = activeTerminalId { list.append(globalActive) }
+            if let detailActive = hostDetail?.activeTerminalId { list.append(detailActive) }
+            for tab in existingTabs where Self.terminalCwdMatches(tab.cwd, expected: targetCwd) {
+                list.append(tab.terminalId)
+            }
+            for term in existingTerminals where Self.terminalCwdMatches(term.cwd, expected: targetCwd) {
+                list.append(term.terminalId)
+            }
+            return list
+        }()
+
+        let validExistingTerminalId: String? = {
+            for id in candidateIds where !id.isEmpty && !id.hasPrefix("slot-") {
+                guard let summary = existingTerminals.first(where: { $0.terminalId == id }) else {
+                    continue
+                }
+                let tabCwd = existingTabs.first(where: { $0.terminalId == id })?.cwd ?? ""
+                let effectiveTermCwd = !summary.cwd.isEmpty ? summary.cwd : tabCwd
+                if Self.terminalCwdMatches(effectiveTermCwd, expected: targetCwd) {
+                    return summary.terminalId
+                }
+            }
+            return nil
+        }()
+
+        if let existingId = validExistingTerminalId {
+            ui.activeTerminalIdByHost[targetHostId] = existingId
+            if targetHostId == fleet.selectedHostId {
+                activeTerminalId = existingId
+            }
+        }
+
         let preferredSlot: UInt8 = {
-            if let s = hostDetail?.activeTerminalSlot, s > 0 {
-                return s
+            if let pendingTab = existingTabs.first(where: {
+                $0.terminalId.hasPrefix("slot-") && Self.terminalCwdMatches($0.cwd, expected: targetCwd)
+            }), pendingTab.slot > 0 {
+                return pendingTab.slot
+            }
+            var occupied = Set(existingTabs.map(\.slot).filter { $0 > 0 })
+            if !existingTerminals.isEmpty, let detailSlot = hostDetail?.activeTerminalSlot, detailSlot > 0 {
+                occupied.insert(detailSlot)
+            }
+            for candidate in UInt8(1)...UInt8(250) where !occupied.contains(candidate) {
+                return candidate
             }
             return 1
         }()
-        let needsStart = targetTerminalId == nil && existingTerminals.isEmpty
+
+        let needsStart = (validExistingTerminalId == nil)
         if needsStart {
-            activeTerminalId = "slot-\(preferredSlot)"
+            let placeholderId = "slot-\(preferredSlot)"
+            workbench.recordPendingTerminalStart(
+                hostId: targetHostId,
+                slot: preferredSlot,
+                beforeIds: existingIds,
+                cwd: targetCwd
+            )
+            ui.activeTerminalIdByHost[targetHostId] = placeholderId
+            if targetHostId == fleet.selectedHostId {
+                activeTerminalId = placeholderId
+            }
+            var tabs = existingTabs
+            if !tabs.contains(where: { $0.slot == preferredSlot || $0.terminalId == placeholderId }) {
+                let baseName = OrbitPathLogic.basename(targetCwd)
+                let label = (baseName.isEmpty || targetCwd == "~") ? "zsh" : baseName
+                tabs.append(
+                    OrbitMacTerminalTabItem(
+                        hostId: targetHostId,
+                        terminalId: placeholderId,
+                        slot: preferredSlot,
+                        title: label,
+                        cwd: targetCwd
+                    )
+                )
+                ui.terminalTabsByHost[targetHostId] = tabs
+            }
         }
 
         let payloadString = execute ? "\(normalized)\n" : normalized
@@ -990,32 +625,112 @@ extension OrbitMacAppStore {
 
         Task { @MainActor [weak self] in
             do {
+                var resolvedTerminalId = validExistingTerminalId
                 if needsStart {
                     await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                        core.startTerminalSlot(hostId: hostId, cwd: cwd, cols: 110, rows: 32, slot: preferredSlot)
+                        core.startTerminalSlot(
+                            hostId: targetHostId,
+                            cwd: targetCwd,
+                            cols: 110,
+                            rows: 32,
+                            slot: preferredSlot
+                        )
                     }
-                    // Allow PTY shell initialization to bind before delivering command bytes.
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    // Bounded readiness poll (every 60ms up to 3.0s) until a real `terminalId` bound to
+                    // `(targetHostId, preferredSlot/targetCwd)` settles. Never fall back to unrelated CWDs!
+                    for _ in 0..<50 {
+                        guard let self, !Task.isCancelled, self.session != nil else { return }
+                        if let tabMatch = self.ui.terminalTabsByHost[targetHostId]?.first(where: {
+                            $0.slot == preferredSlot
+                                && !$0.terminalId.isEmpty
+                                && !$0.terminalId.hasPrefix("slot-")
+                                && Self.terminalCwdMatches($0.cwd, expected: targetCwd)
+                        }) {
+                            resolvedTerminalId = tabMatch.terminalId
+                            break
+                        }
+
+                        let polled: (detail: FfiHostDetail?, matchedId: String?) =
+                            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                                guard let detail = core.hostDetail(hostId: targetHostId) else {
+                                    return (nil, nil)
+                                }
+                                let newlySpawned = detail.terminals.filter {
+                                    !existingIds.contains($0.terminalId)
+                                        && !$0.terminalId.isEmpty
+                                        && !$0.terminalId.hasPrefix("slot-")
+                                }
+                                if let exactNew = newlySpawned.first(where: {
+                                    $0.cwd.isEmpty || Self.terminalCwdMatches($0.cwd, expected: targetCwd)
+                                }) {
+                                    return (detail, exactNew.terminalId)
+                                }
+                                if detail.activeTerminalSlot == preferredSlot,
+                                   let activeId = detail.activeTerminalId,
+                                   !activeId.isEmpty,
+                                   !activeId.hasPrefix("slot-"),
+                                   let summary = detail.terminals.first(where: { $0.terminalId == activeId }),
+                                   (!existingIds.contains(activeId)
+                                       || Self.terminalCwdMatches(summary.cwd, expected: targetCwd)) {
+                                    return (detail, activeId)
+                                }
+                                if let desktop {
+                                    for term in detail.terminals where !term.terminalId.isEmpty && !term.terminalId.hasPrefix("slot-") {
+                                        if (try? desktop.ensureTerminalSlot(hostId: targetHostId, terminalId: term.terminalId)) == preferredSlot,
+                                           (!existingIds.contains(term.terminalId)
+                                               || Self.terminalCwdMatches(term.cwd, expected: targetCwd)) {
+                                            return (detail, term.terminalId)
+                                        }
+                                    }
+                                }
+                                return (detail, nil)
+                            }
+                        guard !Task.isCancelled, self.session != nil else { return }
+                        if let detail = polled.detail {
+                            self.fleet.applyHostDetail(detail, forHostId: targetHostId)
+                            self.reconcileReplacedOptimisticAgents(forHostId: targetHostId, detail: detail)
+                            await self.reconcileTerminalPlaceholders(forHostId: targetHostId)
+                        }
+                        if let matchedId = polled.matchedId, !matchedId.isEmpty, !matchedId.hasPrefix("slot-") {
+                            resolvedTerminalId = matchedId
+                            break
+                        }
+                        do {
+                            try await Task.sleep(nanoseconds: 60_000_000)
+                        } catch {
+                            return
+                        }
+                    }
                 }
 
                 guard let self, self.session != nil else { return }
+
+                // Fail closed if no confirmed `terminalId` bound to `(targetHostId, preferredSlot/targetCwd)` settled!
+                guard let confirmedTerminalId = resolvedTerminalId,
+                      !confirmedTerminalId.isEmpty,
+                      !confirmedTerminalId.hasPrefix("slot-") else {
+                    let message = execute
+                        ? OrbitL10n.tr("Terminal was not ready in this workspace — command was not executed")
+                        : OrbitL10n.tr("Terminal is still starting — try pasting again once the shell prompt opens")
+                    self.lastActionError = message
+                    self.showToast(message, style: execute ? .error : .warning)
+                    return
+                }
+
+                self.ui.activeTerminalIdByHost[targetHostId] = confirmedTerminalId
+                if targetHostId == self.fleet.selectedHostId {
+                    self.activeTerminalId = confirmedTerminalId
+                }
+
                 try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     if let desktop {
-                        if let termId = targetTerminalId, !termId.isEmpty, !termId.hasPrefix("slot-") {
-                            try desktop.writeTerminalInputByIdBytes(
-                                hostId: hostId,
-                                terminalId: termId,
-                                bytes: payloadBytes
-                            )
-                        } else {
-                            try desktop.writeTerminalInputBytes(
-                                hostId: hostId,
-                                slot: preferredSlot,
-                                bytes: payloadBytes
-                            )
-                        }
+                        try desktop.writeTerminalInputByIdBytes(
+                            hostId: targetHostId,
+                            terminalId: confirmedTerminalId,
+                            bytes: payloadBytes
+                        )
                     } else {
-                        core.sendTerminalBytes(hostId: hostId, slot: preferredSlot, bytes: payloadBytes)
+                        core.sendTerminalBytes(hostId: targetHostId, slot: preferredSlot, bytes: payloadBytes)
                     }
                 }
                 self.showToast(
@@ -1029,6 +744,16 @@ extension OrbitMacAppStore {
                 self?.showToast(error.localizedDescription, style: .error)
             }
         }
+    }
+
+    nonisolated private static func terminalCwdMatches(_ terminalCwd: String, expected: String) -> Bool {
+        let cleanExpected = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanExpected.isEmpty || cleanExpected == "~" {
+            return true
+        }
+        let cleanTerminal = terminalCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTerminal.isEmpty else { return false }
+        return OrbitPathLogic.areCanonicalPathsEqual(cleanTerminal, cleanExpected)
     }
 
     // MARK: Scoped Decision Helpers (Multi-Host & Escalated Child Subagents)
@@ -1055,7 +780,7 @@ extension OrbitMacAppStore {
         if let stage = stagePool.existingStore(for: scope) {
             await stage.refreshDelta(core: core)
         }
-        await fleet.refreshHostDetail(hostId: hostId, core: core)
+        await refreshAndReconcileHostDetail(hostId: hostId, core: core)
         await fleet.refreshSidebar(core: core)
         syncDerivedActiveState()
         return true

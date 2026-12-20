@@ -25,7 +25,13 @@ struct DirectoryBrowserSheet: View {
         return store.selectedHostId
     }
 
-    private func resolveInitialTargetCwd(listing: FfiDirectoryListing?) -> String {
+    private func resolveInitialTargetCwd(listing: FfiDirectoryListing?, initialPathOverride: String? = nil) -> String {
+        if let explicit = initialPathOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        if let pending = store.directoryBrowserInitialPath?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            return pending
+        }
         if targetHostId == store.selectedHostId {
             return store.activeCwd
         }
@@ -96,7 +102,7 @@ struct DirectoryBrowserSheet: View {
         let crumbs = computeBreadcrumbSegments(for: resolvedCurrentPath)
         let compactHostLabel = activeHost.map { OrbitFormatters.compactHostLabel(for: $0, in: hosts) }
         let pinnedProj = pinnedProject(for: resolvedCurrentPath)
-        let displayedError = manualPathError ?? store.lastError
+        let displayedError = manualPathError
 
         NavigationStack {
             VStack(spacing: 0) {
@@ -116,7 +122,6 @@ struct DirectoryBrowserSheet: View {
                         Button {
                             OrbitHaptics.trigger(.selection)
                             manualPathError = nil
-                            store.clearError()
                             if isEditingPath {
                                 submitManualPath()
                             } else {
@@ -220,13 +225,36 @@ struct DirectoryBrowserSheet: View {
         }
         .onAppear {
             let initialListing = confirmedListing ?? targetHostId.flatMap { store.detail(forHostId: $0)?.directoryListing }
-            let initialCwd = resolveInitialTargetCwd(listing: initialListing)
-            manualPathInput = resolveCurrentPath(listing: initialListing)
-            if initialListing == nil {
+            let explicitInitial = store.directoryBrowserInitialPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if store.directoryBrowserInitialPath != nil {
+                store.directoryBrowserInitialPath = nil
+            }
+            let hasExplicit = (explicitInitial?.isEmpty == false)
+            let initialCwd = resolveInitialTargetCwd(listing: initialListing, initialPathOverride: explicitInitial)
+            manualPathInput = hasExplicit ? initialCwd : resolveCurrentPath(listing: initialListing)
+            let needsExplicitFetch = hasExplicit && (
+                initialListing == nil
+                    || !OrbitPathLogic.areCanonicalPathsEqual(initialListing?.currentPath ?? "", initialCwd)
+            )
+            if needsExplicitFetch || initialListing == nil {
+                if needsExplicitFetch {
+                    confirmedListing = nil
+                }
                 browseDirectoryScoped(initialCwd == "~" ? nil : initialCwd)
             }
         }
-        .onChange(of: targetHostId) { _ in
+        .onChange(of: store.directoryBrowserInitialPath) { _, nextPath in
+            guard let trimmed = nextPath?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return
+            }
+            store.directoryBrowserInitialPath = nil
+            filterQuery = ""
+            isEditingPath = false
+            confirmedListing = nil
+            manualPathInput = trimmed
+            browseDirectoryScoped(trimmed == "~" ? nil : trimmed)
+        }
+        .onChange(of: targetHostId) {
             browseTask?.cancel()
             browseTask = nil
             focusPathTask?.cancel()
@@ -237,8 +265,12 @@ struct DirectoryBrowserSheet: View {
             manualPathError = nil
             filterQuery = ""
             isEditingPath = false
+            let explicitInitial = store.directoryBrowserInitialPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if store.directoryBrowserInitialPath != nil {
+                store.directoryBrowserInitialPath = nil
+            }
             let initialListing = targetHostId.flatMap { store.detail(forHostId: $0)?.directoryListing }
-            let initialCwd = resolveInitialTargetCwd(listing: initialListing)
+            let initialCwd = resolveInitialTargetCwd(listing: initialListing, initialPathOverride: explicitInitial)
             manualPathInput = initialCwd
             browseDirectoryScoped(initialCwd == "~" ? nil : initialCwd)
         }
@@ -506,7 +538,7 @@ struct DirectoryBrowserSheet: View {
                                     proxy.scrollTo(lastCrumbId, anchor: .trailing)
                                 }
                             }
-                            .onChange(of: currentPath) { newPath in
+                            .onChange(of: currentPath) { _, newPath in
                                 if let updatedLastId = computeBreadcrumbSegments(for: newPath).last?.id {
                                     OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
                                         proxy.scrollTo(updatedLastId, anchor: .trailing)
@@ -792,7 +824,7 @@ struct DirectoryBrowserSheet: View {
                     Button {
                         OrbitHaptics.trigger(.selection)
                         if let existing = pinnedProj {
-                            store.unpinProject(existing.projectId)
+                            store.unpinProject(existing.projectId, hostId: targetHostId)
                         } else {
                             store.pinProject(
                                 name: folderName,

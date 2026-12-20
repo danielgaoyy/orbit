@@ -1,0 +1,771 @@
+import AppKit
+import OrbitAppleDesign
+import SwiftUI
+
+// MARK: - Individual Step Row Inside the Vertical Trace Rail
+
+struct OrbitMacStepItemRow: View, Equatable {
+    static let maxShellPreviewBytes = 24_576
+    static let maxShellPreviewLines = 400
+
+    let item: FfiTimelineItem
+    let cwd: String
+    let density: OrbitPlatformDensity
+    let isActivelyThinking: Bool
+    let autoExpandError: Bool
+    let highlightQuery: String
+    let router: OrbitMacStageActionRouter
+    let liveSubagents: [OrbitOverviewSubagentItem]
+    let subagentEntries: [FfiSessionSubagentEntry]
+    let onAskSideQuestion: ((String) -> Void)?
+
+    @Environment(\.orbitPalette) var palette
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
+    @State var isExpanded: Bool = false
+    @State private var initializedExpansion: Bool = false
+    @State var userManuallyToggled: Bool = false
+    @State var showFullShellOutput: Bool = false
+    @State var isRowHovered: Bool = false
+
+    var effectiveAskSideQuestion: ((String) -> Void)? {
+        onAskSideQuestion ?? router.onAskSideQuestion
+    }
+
+    private var isFailedOrDeniedTool: Bool {
+        if case let .toolCall(_, _, status, _, _, _, _, _, _) = item {
+            return status == .failed || status == .denied
+        }
+        return false
+    }
+
+    var detailMatchesSearchQuery: Bool {
+        guard !highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        return OrbitStageTraceSearchHelper.itemDetailMatchesQuery(item, query: highlightQuery)
+    }
+
+    var effectiveIsExpanded: Bool {
+        isExpanded || detailMatchesSearchQuery
+    }
+
+    static func == (lhs: OrbitMacStepItemRow, rhs: OrbitMacStepItemRow) -> Bool {
+        lhs.router === rhs.router
+            && lhs.cwd == rhs.cwd
+            && lhs.density == rhs.density
+            && lhs.isActivelyThinking == rhs.isActivelyThinking
+            && lhs.autoExpandError == rhs.autoExpandError
+            && lhs.highlightQuery == rhs.highlightQuery
+            && lhs.liveSubagents == rhs.liveSubagents
+            && lhs.subagentEntries == rhs.subagentEntries
+            && lhs.item == rhs.item
+    }
+
+    var body: some View {
+        Group {
+            switch item {
+            case let .assistantThinking(_, _, text, headline, _):
+                thinkingRow(text: text, headline: headline)
+
+            case let .assistantMessage(_, _, text, _, blocks, _):
+                interimMessageRow(text: text, blocks: blocks)
+
+            case let .toolCall(_, _, status, summaryTitle, previewBody, detail, stepDescriptor, diffFiles, _):
+                toolCallRow(
+                    status: status,
+                    summaryTitle: summaryTitle,
+                    previewBody: previewBody,
+                    detail: detail,
+                    stepDescriptor: stepDescriptor,
+                    diffFiles: diffFiles
+                )
+
+            case let .permissionRequest(_, _, title, _, _, _, resolvedDecision, _, _, _, _):
+                if let resolvedDecision {
+                    resolvedPermissionRow(title: title, decision: resolvedDecision)
+                }
+
+            case let .questionRequest(_, _, questions, resolvedAnswers, _):
+                if resolvedAnswers != nil {
+                    HStack(spacing: 6) {
+                        OrbitLucideIcon(.circleCheck, size: 13)
+                            .foregroundStyle(palette.accentSky)
+                            .frame(width: 14, height: 14)
+                        Text(
+                            questions.count == 1
+                                ? OrbitL10n.tr("Answered 1 question")
+                                : OrbitL10n.fmt("Answered %d questions", questions.count)
+                        )
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.fgSecondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+
+            default:
+                EmptyView()
+            }
+        }
+        .onAppear {
+            guard !initializedExpansion else { return }
+            initializedExpansion = true
+            if autoExpandError && isFailedOrDeniedTool {
+                isExpanded = true
+            }
+        }
+        .onChange(of: autoExpandError) { _, shouldOpen in
+            guard shouldOpen, !userManuallyToggled, isFailedOrDeniedTool, !isExpanded else { return }
+            isExpanded = true
+        }
+        .onChange(of: isFailedOrDeniedTool) { wasFailed, nowFailed in
+            // Auto-expand immediately when a live tool transitions `.running -> .failed/.denied` mid-turn!
+            guard !wasFailed, nowFailed, !userManuallyToggled, !isExpanded else { return }
+            isExpanded = true
+        }
+    }
+
+    func toggleRowExpansion() {
+        userManuallyToggled = true
+        OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
+            isExpanded = !effectiveIsExpanded
+        }
+    }
+
+    @ViewBuilder
+    func highlightedInlineLabel(
+        _ text: String,
+        fontSize: CGFloat,
+        weight: Font.Weight = .regular,
+        design: Font.Design = .default,
+        color: Color
+    ) -> some View {
+        let integerSize = round(fontSize)
+        if highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Text(text)
+                .font(.system(size: integerSize, weight: weight, design: design))
+                .foregroundStyle(color)
+        } else {
+            Text(
+                OrbitStageTraceSearchHelper.highlightedAttributedString(
+                    text,
+                    fontSize: integerSize,
+                    weight: weight,
+                    design: design,
+                    color: color,
+                    highlightQuery: highlightQuery
+                )
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func thinkingRow(text: String, headline: String) -> some View {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label: String = {
+            if isActivelyThinking { return OrbitL10n.tr("Thinking…") }
+            let cleanHeadline = headline.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleanHeadline.isEmpty ? OrbitL10n.tr("Thought about it") : cleanHeadline
+        }()
+        let open = effectiveIsExpanded && !trimmed.isEmpty
+
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                guard !trimmed.isEmpty else { return }
+                toggleRowExpansion()
+            } label: {
+                HStack(spacing: 6) {
+                    OrbitMacPulsingLucideIcon(
+                        glyph: .brain,
+                        size: 13,
+                        isActive: isActivelyThinking && !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
+                    )
+                    .foregroundStyle(
+                        isRowHovered ? palette.fgPrimary : palette.fgSecondary
+                    )
+                    .frame(width: 14, height: 14)
+
+                    highlightedInlineLabel(
+                        label,
+                        fontSize: 13,
+                        weight: .regular,
+                        color: isRowHovered ? palette.fgPrimary : palette.fgSecondary
+                    )
+                    .lineLimit(1)
+
+                    if !trimmed.isEmpty {
+                        OrbitMacDisclosureChevron(
+                            isExpanded: open,
+                            isHovered: isRowHovered,
+                            size: 9
+                        )
+                    }
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                isRowHovered = hovering
+            }
+            .zIndex(1)
+
+            OrbitMacCollapsibleRegion(isExpanded: open) {
+                ZStack(alignment: .topTrailing) {
+                    OrbitMacBoundedScrollBox(maxHeight: 210) {
+                        Text(
+                            OrbitMacStageMarkdownView.highlightedPlainAttributedString(
+                                trimmed,
+                                fontSize: max(12, round(density.readingFontSize - 2)),
+                                highlightQuery: highlightQuery
+                            )
+                        )
+                        .lineSpacing(4)
+                        .foregroundStyle(palette.fgSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.trailing, 26)
+                        .textSelection(.enabled)
+                    }
+                    OrbitMacStageCopyButton(text: trimmed)
+                }
+                .clipped()
+                .padding(.leading, 20)
+                .padding(.top, 5)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func interimMessageRow(text: String, blocks: [FfiRichBlock]) -> some View {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty || !blocks.isEmpty {
+            let singleLine = trimmed.replacingOccurrences(of: "\n", with: " ")
+            let isShort = !trimmed.contains("\n") && singleLine.count <= 110
+            let open = effectiveIsExpanded
+            VStack(alignment: .leading, spacing: 0) {
+                if isShort {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "text.bubble")
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .frame(width: 14)
+                        OrbitMacStageMarkdownView(
+                            blocks: blocks,
+                            fallbackText: trimmed,
+                            density: density,
+                            compact: true,
+                            highlightQuery: highlightQuery,
+                            subagentEntries: subagentEntries,
+                            router: router
+                        )
+                        .equatable()
+                    }
+                } else {
+                    Button {
+                        toggleRowExpansion()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "text.bubble")
+                                .font(.system(size: 11, weight: .regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .frame(width: 14)
+                            highlightedInlineLabel(
+                                singleLine,
+                                fontSize: 13,
+                                color: isRowHovered ? palette.fgPrimary : palette.fgSecondary
+                            )
+                            .lineLimit(1)
+                            OrbitMacDisclosureChevron(
+                                isExpanded: open,
+                                isHovered: isRowHovered,
+                                size: 9
+                            )
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        isRowHovered = hovering
+                    }
+                    .zIndex(1)
+
+                    OrbitMacCollapsibleRegion(isExpanded: open) {
+                        OrbitMacStageMarkdownView(
+                            blocks: blocks,
+                            fallbackText: trimmed,
+                            density: density,
+                            compact: true,
+                            highlightQuery: highlightQuery,
+                            subagentEntries: subagentEntries,
+                            router: router
+                        )
+                        .equatable()
+                        .padding(.leading, 20)
+                        .padding(.top, 4)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func toolCallRow(
+        status: FfiToolStatus,
+        summaryTitle: String,
+        previewBody: String?,
+        detail: FfiToolCallDetail,
+        stepDescriptor: FfiToolStepDescriptor?,
+        diffFiles: [FfiDiffFile]
+    ) -> some View {
+        if case let .generic(toolName, argumentsJson) = detail {
+            switch OrbitStepTracePresentationCache.classifyGenericTool(
+                toolName: toolName,
+                argumentsJson: argumentsJson
+            ) {
+            case let .timer(timerCall):
+                timerToolCallRow(timerCall: timerCall, status: status, previewBody: previewBody)
+            case let .waitAgents(waitCount):
+                waitAgentsToolCallCard(
+                    waitCount: waitCount,
+                    argumentsJson: argumentsJson,
+                    status: status,
+                    previewBody: previewBody
+                )
+            case .peerMessage:
+                peerMessageToolCallRow(
+                    toolName: toolName,
+                    argumentsJson: argumentsJson,
+                    status: status,
+                    previewBody: previewBody
+                )
+            case .standard:
+                standardToolCallRow(
+                    status: status,
+                    summaryTitle: summaryTitle,
+                    previewBody: previewBody,
+                    detail: detail,
+                    stepDescriptor: stepDescriptor,
+                    diffFiles: diffFiles
+                )
+            }
+        } else {
+            standardToolCallRow(
+                status: status,
+                summaryTitle: summaryTitle,
+                previewBody: previewBody,
+                detail: detail,
+                stepDescriptor: stepDescriptor,
+                diffFiles: diffFiles
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func standardToolCallRow(
+        status: FfiToolStatus,
+        summaryTitle: String,
+        previewBody: String?,
+        detail: FfiToolCallDetail,
+        stepDescriptor: FfiToolStepDescriptor?,
+        diffFiles: [FfiDiffFile]
+    ) -> some View {
+        let step = OrbitMacStageLogic.resolveToolStep(
+            status: status,
+            summaryTitle: summaryTitle,
+            detail: detail,
+            descriptor: stepDescriptor,
+            diffFiles: diffFiles,
+            cwd: cwd
+        )
+        let isError = step.isFailed || step.isDenied
+        let canOpenFileRead = step.kind == .fileRead && step.openPath != nil
+        let canOpenFileDiff = (step.kind == .fileEdit || step.kind == .fileCreate) && step.openPath != nil
+        let open = effectiveIsExpanded && step.hasExpandableDetail
+        let subagentTarget: (id: String, role: String)? = {
+            if case let .subagent(childAgentId, role, _) = detail,
+               let childAgentId, !childAgentId.isEmpty {
+                return (childAgentId, role.isEmpty ? OrbitL10n.tr("Subagent") : role)
+            }
+            return nil
+        }()
+        let subagentAvatarInfo: (seed: String, asset: OrbitSubagentAvatarAsset?, status: OrbitSubagentAvatarStatus)? = {
+            guard step.kind == .subagent || subagentTarget != nil else { return nil }
+            let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(liveSubagents)
+            if let cid = subagentTarget?.id {
+                if let match = liveSubagents.first(where: {
+                    $0.childAgentId == cid || $0.providerSubagentId == cid || $0.rawEntryId == cid || $0.id.hasSuffix("::\(cid)")
+                }) {
+                    return (match.avatarSeed, avatarsById[match.id], match.avatarStatus)
+                }
+                if let entry = subagentEntries.first(where: {
+                    $0.childAgentId == cid || $0.providerSubagentId == cid || $0.id == cid
+                }) {
+                    let seed = entry.childAgentId ?? entry.providerSubagentId ?? entry.id
+                    let entryStatus: OrbitSubagentAvatarStatus = {
+                        switch entry.status {
+                        case .running: return .running
+                        case .completed: return .completed
+                        case .failed: return .failed
+                        case .denied: return .canceled
+                        }
+                    }()
+                    let asset = OrbitSubagentAvatarRoster.resolve(slug: entry.avatarSlug, seed: seed)
+                    return (seed, asset, entryStatus)
+                }
+                let fallbackStatus: OrbitSubagentAvatarStatus = step.isRunning
+                    ? .running
+                    : (step.isDenied ? .canceled : (step.isFailed ? .failed : .completed))
+                return (cid, nil, fallbackStatus)
+            }
+            let fallbackSeed = step.target.isEmpty ? summaryTitle : step.target
+            let fallbackStatus: OrbitSubagentAvatarStatus = step.isRunning
+                ? .running
+                : (step.isDenied ? .canceled : (step.isFailed ? .failed : .completed))
+            return (fallbackSeed, nil, fallbackStatus)
+        }()
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 6) {
+                Button {
+                    if step.hasExpandableDetail {
+                        toggleRowExpansion()
+                    } else if let path = step.openPath {
+                        if canOpenFileDiff {
+                            router.onOpenDiff(path)
+                        } else if canOpenFileRead {
+                            router.onOpenFile(path)
+                        }
+                    } else if let subagentTarget {
+                        router.onOpenSubagent(subagentTarget.id, subagentTarget.role)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if let avatarInfo = subagentAvatarInfo {
+                            OrbitSubagentAvatarView(
+                                seed: avatarInfo.seed,
+                                size: 18,
+                                assetOverride: avatarInfo.asset,
+                                status: avatarInfo.status,
+                                showStatusBadge: !avatarInfo.status.isActive
+                            )
+                        } else {
+                            Group {
+                                if step.isRunning {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.72)
+                                } else if isError {
+                                    OrbitLucideIcon(.triangleAlert, size: 13)
+                                        .foregroundStyle(palette.danger)
+                                } else {
+                                    OrbitLucideIcon(OrbitMacStageLogic.lucideGlyph(for: step.iconKind), size: 13)
+                                        .foregroundStyle(
+                                            isRowHovered ? palette.fgPrimary : palette.fgSecondary
+                                        )
+                                }
+                            }
+                            .frame(width: 14, height: 14)
+                        }
+
+                        Text(step.verb)
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundStyle(
+                                isError
+                                    ? palette.danger
+                                    : (isRowHovered ? palette.fgPrimary : palette.fgSecondary)
+                            )
+                            .fixedSize()
+                            .layoutPriority(1)
+
+                        if !step.target.isEmpty {
+                            highlightedInlineLabel(
+                                step.target,
+                                fontSize: 12,
+                                design: step.kind == .subagent ? .default : .monospaced,
+                                color: isError ? palette.danger : palette.fgPrimary
+                            )
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        }
+
+                        if let meta = step.secondaryMeta, !meta.isEmpty {
+                            highlightedInlineLabel(
+                                meta,
+                                fontSize: 11,
+                                design: .monospaced,
+                                color: palette.fgMuted
+                            )
+                            .lineLimit(1)
+                        }
+
+                        if step.additions > 0 || step.deletions > 0 {
+                            HStack(spacing: 4) {
+                                if step.additions > 0 {
+                                    Text("+\(step.additions)")
+                                        .foregroundStyle(palette.added)
+                                }
+                                if step.deletions > 0 {
+                                    Text("-\(step.deletions)")
+                                        .foregroundStyle(palette.removed)
+                                }
+                            }
+                            .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
+                            .fixedSize()
+                            .layoutPriority(1)
+                        }
+
+                        if step.kind == .shell, !step.isRunning, let exitCode = step.exitCode, exitCode != 0 {
+                            Text(OrbitL10n.fmt("exit %d", exitCode))
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(palette.danger)
+                                .fixedSize()
+                                .layoutPriority(1)
+                        }
+
+                        if step.hasExpandableDetail {
+                            OrbitMacDisclosureChevron(
+                                isExpanded: open,
+                                isError: isError,
+                                isHovered: isRowHovered,
+                                size: 9
+                            )
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    isRowHovered = hovering
+                }
+
+                if isError, let askSide = effectiveAskSideQuestion {
+                    OrbitMacAskBtwFailureButton {
+                        askSide(
+                            Self.buildFailureBtwPrompt(
+                                verb: step.verb,
+                                target: step.target,
+                                exitCode: step.exitCode,
+                                detail: detail,
+                                previewBody: previewBody
+                            )
+                        )
+                    }
+                }
+
+                if let path = step.openPath, (canOpenFileRead || canOpenFileDiff) {
+                    Button {
+                        if canOpenFileDiff {
+                            router.onOpenDiff(path)
+                        } else {
+                            router.onOpenFile(path)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .help(canOpenFileDiff ? OrbitL10n.tr("Open Diff Review") : OrbitL10n.tr("Open File"))
+                } else if let subagentTarget {
+                    Button {
+                        router.onOpenSubagent(subagentTarget.id, subagentTarget.role)
+                    } label: {
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .help(OrbitL10n.tr("Inspect Subagent"))
+                }
+            }
+            .zIndex(1)
+
+            OrbitMacCollapsibleRegion(isExpanded: open) {
+                toolDetailBody(detail: detail, status: status, diffFiles: diffFiles, openPath: step.openPath)
+                    .padding(.leading, 20)
+                    .padding(.top, 5)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func toolDetailBody(
+        detail: FfiToolCallDetail,
+        status: FfiToolStatus,
+        diffFiles: [FfiDiffFile],
+        openPath: String?
+    ) -> some View {
+        let isError = status == .failed || status == .denied
+        let monoFontSize = max(12, round(density.codeFontSize))
+
+        switch detail {
+        case let .shell(command, _, _, outputPreview):
+            let copyPayload = (outputPreview?.isEmpty == false ? outputPreview : nil) ?? command
+            ZStack(alignment: .topTrailing) {
+                OrbitMacBoundedScrollBox(maxHeight: 220) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 4) {
+                            Text("$")
+                                .foregroundStyle(palette.fgMuted)
+                            highlightedInlineLabel(
+                                command,
+                                fontSize: monoFontSize,
+                                design: .monospaced,
+                                color: palette.fgPrimary
+                            )
+                        }
+                        if let output = outputPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !output.isEmpty {
+                            let forceFullForSearch = !highlightQuery.isEmpty
+                                && OrbitStageTraceSearchHelper.containsQuery(output, query: highlightQuery)
+                            let bounded = (showFullShellOutput || forceFullForSearch)
+                                ? (text: output, wasTruncated: false)
+                                : Self.boundedShellPreview(output)
+                            highlightedInlineLabel(
+                                bounded.text,
+                                fontSize: monoFontSize,
+                                design: .monospaced,
+                                color: palette.fgSecondary
+                            )
+                            if bounded.wasTruncated {
+                                Button(OrbitL10n.fmt("Show full output (%d KB)", max(1, output.utf8.count / 1024))) {
+                                    showFullShellOutput = true
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 11, weight: .medium))
+                            }
+                        } else if status != .running {
+                            Text(OrbitL10n.tr("No output"))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                    }
+                    .font(.system(size: monoFontSize, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .padding(.trailing, 26)
+                    .textSelection(.enabled)
+                }
+
+                OrbitMacStageCopyButton(text: copyPayload)
+                    .padding(6)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isError ? palette.danger.opacity(0.08) : palette.code)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isError ? palette.danger.opacity(0.35) : palette.hairline,
+                        lineWidth: 0.5
+                    )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+        case let .fileEdit(_, unifiedDiff):
+            let lines: [FfiDiffLine] = {
+                if let first = diffFiles.first, !first.lines.isEmpty {
+                    return first.lines
+                }
+                if let unifiedDiff, !unifiedDiff.isEmpty {
+                    return OrbitMacStageLogic.parseUnifiedDiffFallback(unifiedDiff)
+                }
+                return []
+            }()
+            if !lines.isEmpty {
+                OrbitMacInlineDiffPreview(
+                    lines: lines,
+                    codeFontSize: monoFontSize,
+                    highlightQuery: highlightQuery,
+                    onOpenDiffReview: openPath.map { path in { router.onOpenDiff(path) } }
+                )
+            }
+
+        case let .subagent(_, _, promptPreview):
+            if !promptPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ZStack(alignment: .topTrailing) {
+                    OrbitMacBoundedScrollBox(maxHeight: 160) {
+                        highlightedInlineLabel(
+                            promptPreview,
+                            fontSize: 12,
+                            color: palette.fgSecondary
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .padding(.trailing, 26)
+                        .textSelection(.enabled)
+                    }
+                    OrbitMacStageCopyButton(text: promptPreview)
+                        .padding(6)
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(palette.code)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(palette.hairline, lineWidth: 0.5)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+        case let .generic(_, argumentsJson):
+            let formatted = OrbitMacStageLogic.formatPrettyJSONPreview(argumentsJson)
+            if !formatted.isEmpty {
+                ZStack(alignment: .topTrailing) {
+                    OrbitMacBoundedScrollBox(maxHeight: 180) {
+                        highlightedInlineLabel(
+                            formatted,
+                            fontSize: monoFontSize,
+                            design: .monospaced,
+                            color: palette.fgSecondary
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .padding(.trailing, 26)
+                        .textSelection(.enabled)
+                    }
+                    OrbitMacStageCopyButton(text: formatted)
+                        .padding(6)
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(palette.code)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(palette.hairline, lineWidth: 0.5)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+        case .fileRead, .search:
+            EmptyView()
+        }
+    }
+
+    private func resolvedPermissionRow(title: String, decision: String) -> some View {
+        let lower = decision.lowercased()
+        let denied = lower.contains("deny") || lower.contains("decline") || lower.contains("reject") || lower.contains("cancel")
+        let label: String = {
+            if denied { return OrbitL10n.tr("Denied") }
+            if lower.contains("always") { return OrbitL10n.tr("Always Allowed") }
+            return OrbitL10n.tr("Allowed")
+        }()
+        return HStack(spacing: 6) {
+            OrbitLucideIcon(denied ? .circleX : .circleCheck, size: 13)
+                .foregroundStyle(denied ? palette.danger : palette.direct)
+                .frame(width: 14, height: 14)
+            highlightedInlineLabel(
+                "\(title) · \(label)",
+                fontSize: 13,
+                color: denied ? palette.danger : palette.fgSecondary
+            )
+            .lineLimit(1)
+        }
+        .padding(.vertical, 2)
+    }
+}

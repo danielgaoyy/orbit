@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 // MARK: - Bundle.module-Backed Trilingual Localization (en / zh-Hans / ja)
 
@@ -44,17 +45,38 @@ public enum OrbitL10n {
         let strings: [String: Entry]?
     }
 
+    private struct ResolvedSnapshot {
+        let bundle: Bundle
+        let hasDedicatedLprojBundle: Bool
+        let locale: Locale
+        let languageCode: String
+    }
+
     private final class CacheState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var needsRefresh = true
-        private var generation: UInt64 = 0
-        private var cachedLanguageCode: String?
-        private var cachedResolvedLanguageCode: String = Bundle.module.preferredLocalizations.first ?? "en"
-        private var cachedBundle: Bundle = .module
-        private var cachedHasDedicatedLprojBundle = false
-        private var cachedLocale: Locale = .autoupdatingCurrent
-        private var loadedRawXcstrings = false
-        private var rawXcstringsTable: [String: [String: String]] = [:]
+        private static let maxMemoEntriesPerLanguage = 8_192
+
+        private struct ProtectedState {
+            var needsRefresh = true
+            var generation: UInt64 = 0
+            var missCount: UInt64 = 0
+            var hasObservedLanguagePref = false
+            var observedLanguagePref: String?
+            var cachedLanguageCode: String?
+            var cachedResolvedLanguageCode: String = Bundle.module.preferredLocalizations.first ?? "en"
+            var cachedBundle: Bundle = .module
+            var cachedHasDedicatedLprojBundle = false
+            var cachedLocale: Locale = .autoupdatingCurrent
+            var memoByLanguage: [String: [String: String]] = [:]
+        }
+
+        private struct RawCatalogState {
+            var loaded = false
+            var allByKey: [String: [String: String]] = [:]
+            var distinctEnglishByKey: [String: String] = [:]
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: ProtectedState())
+        private let rawCatalog = OSAllocatedUnfairLock(initialState: RawCatalogState())
         private var defaultsObserver: NSObjectProtocol?
 
         init() {
@@ -63,7 +85,10 @@ public enum OrbitL10n {
                 object: UserDefaults.standard,
                 queue: nil
             ) { [weak self] _ in
-                self?.invalidate()
+                self?.handleDefaultsDidChange()
+            }
+            OrbitDesignCacheManager.registerPurgeHook("OrbitLocalization") { [weak self] in
+                self?.purgeMemoryCaches()
             }
         }
 
@@ -73,46 +98,93 @@ public enum OrbitL10n {
             }
         }
 
-        func invalidate() {
-            lock.lock()
-            generation &+= 1
-            needsRefresh = true
-            lock.unlock()
+        private func handleDefaultsDidChange() {
+            let currentPref = UserDefaults.standard.string(forKey: OrbitL10n.languageDefaultsKey)
+            state.withLock { st in
+                guard st.hasObservedLanguagePref else { return }
+                // Ignore unrelated UserDefaults writes (slider drags, window frame saves, etc.).
+                guard currentPref != st.observedLanguagePref else { return }
+                st.observedLanguagePref = currentPref
+                st.generation &+= 1
+                st.needsRefresh = true
+            }
         }
 
-        func resolved() -> (bundle: Bundle, hasDedicatedLprojBundle: Bool, locale: Locale, languageCode: String) {
-            lock.lock()
-            if !needsRefresh {
-                let snapshot = (
-                    cachedBundle,
-                    cachedHasDedicatedLprojBundle,
-                    cachedLocale,
-                    cachedResolvedLanguageCode
-                )
-                lock.unlock()
-                return snapshot
+        func invalidate() {
+            let currentPref = UserDefaults.standard.string(forKey: OrbitL10n.languageDefaultsKey)
+            state.withLock { st in
+                st.observedLanguagePref = currentPref
+                st.hasObservedLanguagePref = false
+                st.cachedLanguageCode = nil
+                st.memoByLanguage.removeAll(keepingCapacity: true)
+                st.generation &+= 1
+                st.needsRefresh = true
             }
-            let seenGeneration = generation
-            lock.unlock()
+        }
 
-            let normalized = OrbitL10n.normalizePreferredLanguage(
-                UserDefaults.standard.string(forKey: languageDefaultsKey)
-            )
+        func purgeMemoryCaches() {
+            state.withLock { st in
+                st.memoByLanguage.removeAll(keepingCapacity: false)
+            }
+            rawCatalog.withLock { cat in
+                cat.loaded = false
+                cat.allByKey.removeAll(keepingCapacity: false)
+                cat.distinctEnglishByKey.removeAll(keepingCapacity: false)
+            }
+        }
+
+        var debugStats: (generation: UInt64, missCount: UInt64) {
+            state.withLock { ($0.generation, $0.missCount) }
+        }
+
+        var debugMemoEntryCount: Int {
+            state.withLock { st in
+                st.memoByLanguage.values.reduce(0) { $0 + $1.count }
+            }
+        }
+
+        func fastMemoHit(cacheKey: String) -> String? {
+            state.withLock { st in
+                guard !st.needsRefresh else { return nil }
+                return st.memoByLanguage[st.cachedResolvedLanguageCode]?[cacheKey]
+            }
+        }
+
+        func resolved() -> ResolvedSnapshot {
+            if let fast = state.withLock({ st -> ResolvedSnapshot? in
+                guard !st.needsRefresh else { return nil }
+                return ResolvedSnapshot(
+                    bundle: st.cachedBundle,
+                    hasDedicatedLprojBundle: st.cachedHasDedicatedLprojBundle,
+                    locale: st.cachedLocale,
+                    languageCode: st.cachedResolvedLanguageCode
+                )
+            }) {
+                return fast
+            }
+
+            let seenGeneration = state.withLock { $0.generation }
+            let rawPref = UserDefaults.standard.string(forKey: OrbitL10n.languageDefaultsKey)
+            let normalized = OrbitL10n.normalizePreferredLanguage(rawPref)
             let code = (normalized == "system") ? "" : normalized
 
-            lock.lock()
-            defer { lock.unlock() }
-            if cachedLanguageCode == code {
-                if generation == seenGeneration {
-                    needsRefresh = false
+            if let unchanged = state.withLock({ st -> ResolvedSnapshot? in
+                guard st.cachedLanguageCode == code else { return nil }
+                if st.generation == seenGeneration {
+                    st.observedLanguagePref = rawPref
+                    st.hasObservedLanguagePref = true
+                    st.needsRefresh = false
                 }
-                return (
-                    cachedBundle,
-                    cachedHasDedicatedLprojBundle,
-                    cachedLocale,
-                    cachedResolvedLanguageCode
+                return ResolvedSnapshot(
+                    bundle: st.cachedBundle,
+                    hasDedicatedLprojBundle: st.cachedHasDedicatedLprojBundle,
+                    locale: st.cachedLocale,
+                    languageCode: st.cachedResolvedLanguageCode
                 )
+            }) {
+                return unchanged
             }
+
             let resolvedBundle: Bundle
             let hasDedicatedLproj: Bool
             let resolvedLang: String
@@ -134,63 +206,188 @@ public enum OrbitL10n {
                 resolvedLang = code.isEmpty ? (Bundle.module.preferredLocalizations.first ?? "en") : code
             }
             let resolvedLocale = code.isEmpty ? Locale.autoupdatingCurrent : Locale(identifier: code)
-            cachedLanguageCode = code
-            cachedResolvedLanguageCode = resolvedLang
-            cachedBundle = resolvedBundle
-            cachedHasDedicatedLprojBundle = hasDedicatedLproj
-            cachedLocale = resolvedLocale
-            if generation == seenGeneration {
-                needsRefresh = false
+
+            return state.withLock { st in
+                st.cachedLanguageCode = code
+                st.cachedResolvedLanguageCode = resolvedLang
+                st.cachedBundle = resolvedBundle
+                st.cachedHasDedicatedLprojBundle = hasDedicatedLproj
+                st.cachedLocale = resolvedLocale
+                if st.generation == seenGeneration {
+                    st.observedLanguagePref = rawPref
+                    st.hasObservedLanguagePref = true
+                    st.needsRefresh = false
+                }
+                return ResolvedSnapshot(
+                    bundle: resolvedBundle,
+                    hasDedicatedLprojBundle: hasDedicatedLproj,
+                    locale: resolvedLocale,
+                    languageCode: resolvedLang
+                )
             }
-            return (resolvedBundle, hasDedicatedLproj, resolvedLocale, resolvedLang)
         }
 
-        func lookupRawXcstrings(key: String, languageCode: String) -> String? {
-            lock.lock()
-            defer { lock.unlock() }
-            if !loadedRawXcstrings {
-                loadedRawXcstrings = true
-                if let url = Bundle.module.url(forResource: "Localizable", withExtension: "xcstrings"),
-                   let data = try? Data(contentsOf: url),
-                   let catalog = try? JSONDecoder().decode(XcstringsCatalog.self, from: data),
-                   let strings = catalog.strings {
-                    var table: [String: [String: String]] = [:]
-                    table.reserveCapacity(strings.count)
-                    for (entryKey, entry) in strings {
-                        guard let locs = entry.localizations else { continue }
-                        var byLang: [String: String] = [:]
-                        for (lang, loc) in locs {
-                            if let value = loc.stringUnit?.value {
-                                byLang[lang] = value
+        func translate(key: String, defaultValue: String) -> String {
+            let isIdentityDefault = (defaultValue == key)
+            let cacheKey = isIdentityDefault ? key : "\(key)\u{0000}\(defaultValue)"
+
+            if let hit = fastMemoHit(cacheKey: cacheKey) {
+                return hit
+            }
+
+            let snapshot = resolved()
+            if let hit = state.withLock({ $0.memoByLanguage[snapshot.languageCode]?[cacheKey] }) {
+                return hit
+            }
+
+            let resolvedValue = resolveUncached(
+                key: key,
+                defaultValue: defaultValue,
+                isIdentityDefault: isIdentityDefault,
+                snapshot: snapshot
+            )
+
+            state.withLock { st in
+                st.missCount &+= 1
+                var bucket = st.memoByLanguage[snapshot.languageCode] ?? [:]
+                if bucket.count >= Self.maxMemoEntriesPerLanguage {
+                    bucket.removeAll(keepingCapacity: true)
+                }
+                bucket[cacheKey] = resolvedValue
+                st.memoByLanguage[snapshot.languageCode] = bucket
+            }
+            return resolvedValue
+        }
+
+        private func resolveUncached(
+            key: String,
+            defaultValue: String,
+            isIdentityDefault: Bool,
+            snapshot: ResolvedSnapshot
+        ) -> String {
+            if snapshot.hasDedicatedLprojBundle {
+                return NSLocalizedString(
+                    key,
+                    tableName: nil,
+                    bundle: snapshot.bundle,
+                    value: defaultValue,
+                    comment: ""
+                )
+            }
+
+            // Modern `.xcstrings` compiles to `Localizable.loctable`; `String(localized:..., locale:)`
+            // resolves any in-app selected language directly without requiring legacy `.lproj` folders.
+            let localized = String(
+                localized: String.LocalizationValue(stringLiteral: key),
+                table: nil,
+                bundle: snapshot.bundle,
+                locale: snapshot.locale
+            )
+            if localized != key {
+                return localized
+            }
+
+            let isEnglishLang = snapshot.languageCode == "en"
+                || snapshot.languageCode.lowercased().hasPrefix("en-")
+            if isEnglishLang {
+                if let distinctEn = lookupEnglishRawOverride(
+                    key: key,
+                    includeIdentityEntry: !isIdentityDefault
+                ) {
+                    return distinctEn
+                }
+                return defaultValue
+            }
+
+            // Fallback when SwiftPM CLI (`swift test`) copies raw `Localizable.xcstrings`.
+            if let rawMatch = lookupRawXcstrings(key: key, languageCode: snapshot.languageCode) {
+                return rawMatch
+            }
+            return defaultValue
+        }
+
+        private func ensureRawCatalogLoaded() {
+            if rawCatalog.withLock({ $0.loaded }) {
+                return
+            }
+            var parsedAll: [String: [String: String]] = [:]
+            var parsedDistinctEn: [String: String] = [:]
+            if let url = Bundle.module.url(forResource: "Localizable", withExtension: "xcstrings"),
+               let data = try? Data(contentsOf: url),
+               let catalog = try? JSONDecoder().decode(XcstringsCatalog.self, from: data),
+               let strings = catalog.strings {
+                parsedAll.reserveCapacity(strings.count)
+                for (entryKey, entry) in strings {
+                    guard let locs = entry.localizations else { continue }
+                    var byLang: [String: String] = [:]
+                    for (lang, loc) in locs {
+                        if let value = loc.stringUnit?.value {
+                            byLang[lang] = value
+                            if lang == "en", value != entryKey {
+                                parsedDistinctEn[entryKey] = value
                             }
                         }
-                        if !byLang.isEmpty {
-                            table[entryKey] = byLang
-                        }
                     }
-                    rawXcstringsTable = table
+                    if !byLang.isEmpty {
+                        parsedAll[entryKey] = byLang
+                    }
                 }
             }
-            guard let byLang = rawXcstringsTable[key] else { return nil }
-            if let exact = byLang[languageCode] {
-                return exact
+            let finalAll = parsedAll
+            let finalDistinctEn = parsedDistinctEn
+            rawCatalog.withLock { cat in
+                guard !cat.loaded else { return }
+                cat.loaded = true
+                cat.allByKey = finalAll
+                cat.distinctEnglishByKey = finalDistinctEn
             }
-            let normalized = languageCode.replacingOccurrences(of: "_", with: "-")
-            if let exact = byLang[normalized] {
-                return exact
+        }
+
+        private func lookupEnglishRawOverride(key: String, includeIdentityEntry: Bool) -> String? {
+            ensureRawCatalogLoaded()
+            return rawCatalog.withLock { cat in
+                if let distinct = cat.distinctEnglishByKey[key] {
+                    return distinct
+                }
+                if includeIdentityEntry, let exact = cat.allByKey[key]?["en"] {
+                    return exact
+                }
+                return nil
             }
-            if normalized.lowercased().hasPrefix("zh-hans") || normalized.lowercased().hasPrefix("zh-cn") {
-                return byLang["zh-Hans"]
+        }
+
+        private func lookupRawXcstrings(key: String, languageCode: String) -> String? {
+            ensureRawCatalogLoaded()
+            return rawCatalog.withLock { cat in
+                guard let byLang = cat.allByKey[key] else { return nil }
+                if let exact = byLang[languageCode] {
+                    return exact
+                }
+                let normalized = languageCode.replacingOccurrences(of: "_", with: "-")
+                if let exact = byLang[normalized] {
+                    return exact
+                }
+                if normalized.lowercased().hasPrefix("zh-hans") || normalized.lowercased().hasPrefix("zh-cn") {
+                    return byLang["zh-Hans"]
+                }
+                if let base = normalized.split(separator: "-").first.map(String.init),
+                   let baseMatch = byLang[base] {
+                    return baseMatch
+                }
+                return nil
             }
-            if let base = normalized.split(separator: "-").first.map(String.init),
-               let baseMatch = byLang[base] {
-                return baseMatch
-            }
-            return nil
         }
     }
 
     private static let cacheState = CacheState()
+
+    internal static var _debugCacheStats: (generation: UInt64, missCount: UInt64) {
+        cacheState.debugStats
+    }
+
+    internal static var _debugMemoEntryCount: Int {
+        cacheState.debugMemoEntryCount
+    }
 
     public static func invalidateCache() {
         cacheState.invalidate()
@@ -209,56 +406,28 @@ public enum OrbitL10n {
         resolvedLanguageCode.lowercased().hasPrefix("en")
     }
 
-    private static func lookup(
-        _ key: String,
-        defaultValue: String,
-        resolved: (bundle: Bundle, hasDedicatedLprojBundle: Bool, locale: Locale, languageCode: String)
-    ) -> String {
-        if resolved.hasDedicatedLprojBundle {
-            return NSLocalizedString(key, tableName: nil, bundle: resolved.bundle, value: defaultValue, comment: "")
-        }
-        // Modern `.xcstrings` compiles to `Localizable.loctable`; `String(localized:..., locale:)`
-        // resolves any in-app selected language directly without requiring legacy `.lproj` folders.
-        let localized = String(
-            localized: String.LocalizationValue(stringLiteral: key),
-            table: nil,
-            bundle: resolved.bundle,
-            locale: resolved.locale
-        )
-        if localized != key {
-            return localized
-        }
-        // Fallback when SwiftPM CLI (`swift test` on Xcode 16) copies raw `Localizable.xcstrings`.
-        if let rawMatch = cacheState.lookupRawXcstrings(key: key, languageCode: resolved.languageCode) {
-            return rawMatch
-        }
-        return defaultValue
-    }
-
     /// Looks up a localized string from `OrbitAppleDesign`'s `Localizable.xcstrings` (`en`, `zh-Hans`, `ja`)
-    /// with optional in-app language override.
+    /// with optional in-app language override. Steady-state calls hit an O(1) per-language memo dictionary.
     public static func tr(_ key: String) -> String {
-        let resolved = cacheState.resolved()
-        return lookup(key, defaultValue: key, resolved: resolved)
+        cacheState.translate(key: key, defaultValue: key)
     }
 
     /// Looks up a disambiguated localization key while providing a human-readable fallback string.
     public static func tr(_ key: String, defaultValue: String) -> String {
-        let resolved = cacheState.resolved()
-        return lookup(key, defaultValue: defaultValue, resolved: resolved)
+        cacheState.translate(key: key, defaultValue: defaultValue)
     }
 
     public static func fmt(_ key: String, _ args: CVarArg...) -> String {
-        let resolved = cacheState.resolved()
-        let format = lookup(key, defaultValue: key, resolved: resolved)
-        return String(format: format, locale: resolved.locale, arguments: args)
+        let locale = cacheState.resolved().locale
+        let format = cacheState.translate(key: key, defaultValue: key)
+        return String(format: format, locale: locale, arguments: args)
     }
 
     /// Formats a disambiguated localization key with a human-readable fallback format string.
     public static func fmtKey(_ key: String, defaultValue: String, _ args: CVarArg...) -> String {
-        let resolved = cacheState.resolved()
-        let format = lookup(key, defaultValue: defaultValue, resolved: resolved)
-        return String(format: format, locale: resolved.locale, arguments: args)
+        let locale = cacheState.resolved().locale
+        let format = cacheState.translate(key: key, defaultValue: defaultValue)
+        return String(format: format, locale: locale, arguments: args)
     }
 }
 

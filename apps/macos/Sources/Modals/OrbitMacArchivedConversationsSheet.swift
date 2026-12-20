@@ -48,9 +48,8 @@ public struct OrbitMacArchivedConversationsSheet: View {
         return rows
     }
 
-    private var filteredItems: [OrbitMacArchivedRowItem] {
+    private func filteredItems(from source: [OrbitMacArchivedRowItem]) -> [OrbitMacArchivedRowItem] {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let source = allArchivedItems
         guard !trimmed.isEmpty else { return source }
         return source.compactMap { item -> (OrbitMacArchivedRowItem, Int)? in
             let title = OrbitWorkspaceNavigationLogic.resolveEffectiveSessionTitle(
@@ -68,13 +67,14 @@ public struct OrbitMacArchivedConversationsSheet: View {
 
     public var body: some View {
         let palette = OrbitMacModalFormat.resolvedPalette(store: store, colorScheme: colorScheme)
-        let rows = filteredItems
+        let archived = allArchivedItems
+        let rows = filteredItems(from: archived)
 
         VStack(spacing: 0) {
             OrbitMacSheetHeader(
                 icon: "archivebox",
                 title: OrbitL10n.tr("Archived Conversations"),
-                subtitle: OrbitL10n.fmt("%d archived across fleet", allArchivedItems.count),
+                subtitle: OrbitL10n.fmt("%d archived across fleet", archived.count),
                 onDismiss: onDismiss
             )
 

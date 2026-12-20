@@ -87,6 +87,7 @@ extension OrbitMacAppStore {
                self.sessionGeneration == startSessionGen,
                self.filePreviewGeneration == gen,
                (self.fleet.selectedHostId ?? self.fleet.hosts.first?.hostId) == hostId,
+               OrbitPathLogic.areCanonicalPathsEqual(self.activeCwd, cwd),
                self.activeFilePreviewPath == normalizedPath {
                 self.activeFilePreview = loaded
             }
@@ -130,6 +131,7 @@ extension OrbitMacAppStore {
                 if updateActiveSingleton,
                    self.filePreviewGeneration == gen,
                    (self.fleet.selectedHostId ?? self.fleet.hosts.first?.hostId) == hostId,
+                   OrbitPathLogic.areCanonicalPathsEqual(self.activeCwd, cwd),
                    self.activeFilePreviewPath == normalizedPath {
                     self.activeFilePreview = loaded
                 }
@@ -144,6 +146,7 @@ extension OrbitMacAppStore {
                 if updateActiveSingleton,
                    self.filePreviewGeneration == gen,
                    (self.fleet.selectedHostId ?? self.fleet.hosts.first?.hostId) == hostId,
+                   OrbitPathLogic.areCanonicalPathsEqual(self.activeCwd, cwd),
                    self.activeFilePreviewPath == normalizedPath {
                     self.activeFilePreview = nil
                 }
@@ -198,6 +201,129 @@ extension OrbitMacAppStore {
         filePreviewGeneration &+= 1
         activeFilePreview = nil
         activeFilePreviewPath = nil
+    }
+
+    private func matchingFileViewerTabs(
+        in state: OrbitSessionSidePanelState,
+        scope: OrbitSessionScopeKey,
+        hostId: String,
+        cwd: String,
+        pathPrefix cleanPrefix: String
+    ) -> [OrbitSidePanelTab] {
+        state.tabs.filter { tab in
+            guard tab.kind == .fileViewer, let target = tab.targetId else { return false }
+            let tabHost = Self.nonEmptyTrimmed(tab.hostId) ?? scope.hostId
+            guard tabHost == hostId else { return false }
+            let tabCwd: String = {
+                if let explicitCwd = Self.nonEmptyPath(tab.cwd) {
+                    return explicitCwd
+                }
+                if scope.isDraftScope {
+                    return (scope.hostId == fleet.selectedHostId) ? draftCwd : ""
+                }
+                return resolvedConversationCwd(hostId: scope.hostId, agentId: scope.agentId) ?? ""
+            }()
+            guard !tabCwd.isEmpty,
+                  OrbitPathLogic.areCanonicalPathsEqual(tabCwd, cwd) else {
+                return false
+            }
+            return target == cleanPrefix || target.hasPrefix(cleanPrefix + "/")
+        }
+    }
+
+    func remapOpenFileViewerTabs(hostId: String, cwd: String, oldPath: String, newPath: String) {
+        let cleanOld = oldPath.hasSuffix("/") ? String(oldPath.dropLast()) : oldPath
+        let cleanNew = newPath.hasSuffix("/") ? String(newPath.dropLast()) : newPath
+        guard !cleanOld.isEmpty, cleanOld != cleanNew else { return }
+
+        for scope in Array(sidePanel.model.scopes.keys) {
+            let state = sidePanel.state(for: scope)
+            let matchingTabs = matchingFileViewerTabs(
+                in: state,
+                scope: scope,
+                hostId: hostId,
+                cwd: cwd,
+                pathPrefix: cleanOld
+            )
+            guard !matchingTabs.isEmpty else { continue }
+
+            let wasOpen = state.isOpen
+            let previousActiveId = state.activeTabId
+            let previousSplitId = state.splitSecondaryTabId
+            var remappedActiveId = previousActiveId
+            var remappedSplitId = previousSplitId
+
+            for tab in matchingTabs {
+                guard let target = tab.targetId else { continue }
+                let suffix = String(target.dropFirst(cleanOld.count))
+                let newTarget = cleanNew + suffix
+                let newTabId = "\(OrbitSidePanelTabKind.fileViewer.rawValue):\(newTarget)"
+                let newTitle = OrbitPathLogic.basename(newTarget)
+                let replacement = OrbitSidePanelTab(
+                    id: newTabId,
+                    kind: .fileViewer,
+                    title: newTitle.isEmpty ? newTarget : newTitle,
+                    targetId: newTarget,
+                    isPinned: tab.isPinned,
+                    focusLine: tab.focusLine,
+                    focusEndLine: tab.focusEndLine,
+                    focusColumn: tab.focusColumn,
+                    focusNonce: tab.focusNonce,
+                    providerSubagentId: tab.providerSubagentId,
+                    parentAgentId: tab.parentAgentId,
+                    threadKey: tab.threadKey,
+                    hostId: tab.hostId ?? hostId,
+                    cwd: tab.cwd ?? cwd,
+                    parentHostId: tab.parentHostId
+                )
+                sidePanel.openTab(replacement, in: scope, source: .auto, activate: false)
+                sidePanel.reorderTabs(sourceId: replacement.id, targetId: tab.id, insertAfter: true, in: scope)
+                sidePanel.closeTab(id: tab.id, in: scope)
+                if previousActiveId == tab.id {
+                    remappedActiveId = replacement.id
+                }
+                if previousSplitId == tab.id {
+                    remappedSplitId = replacement.id
+                }
+            }
+
+            if let remappedActiveId {
+                sidePanel.selectTab(id: remappedActiveId, in: scope)
+            }
+            if let remappedSplitId, remappedSplitId != remappedActiveId {
+                sidePanel.setSplitSecondaryTab(id: remappedSplitId, in: scope)
+            }
+            if wasOpen {
+                sidePanel.markAllTabsSeen(in: scope)
+            } else {
+                sidePanel.setOpen(false, in: scope)
+            }
+        }
+    }
+
+    func closeOpenFileViewerTabs(hostId: String, cwd: String, deletedPath: String) {
+        let cleanDeleted = deletedPath.hasSuffix("/") ? String(deletedPath.dropLast()) : deletedPath
+        guard !cleanDeleted.isEmpty else { return }
+
+        for scope in Array(sidePanel.model.scopes.keys) {
+            let state = sidePanel.state(for: scope)
+            let matchingTabs = matchingFileViewerTabs(
+                in: state,
+                scope: scope,
+                hostId: hostId,
+                cwd: cwd,
+                pathPrefix: cleanDeleted
+            )
+            guard !matchingTabs.isEmpty else { continue }
+
+            let wasOpen = state.isOpen
+            for tab in matchingTabs {
+                sidePanel.closeTab(id: tab.id, in: scope)
+            }
+            if !wasOpen {
+                sidePanel.setOpen(false, in: scope)
+            }
+        }
     }
 
     public var autocompleteAgentHandles: [(handle: String, title: String, hostName: String)] {
@@ -342,17 +468,30 @@ extension OrbitMacAppStore {
         let cwd = Self.nonEmptyPath(explicitCwd) ?? activeCwd
 
         Task { @MainActor [weak self] in
-            var resolvedItems: [OrbitMacMediaPreviewItem] = []
-            var mappedInitialIndex = 0
-            for (idx, entry) in entries.enumerated() {
-                let trimmed = entry.pathOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, !Self.isFileSchemeURL(trimmed) else { continue }
-                if let direct = Self.isAllowedDirectRemoteMediaURL(trimmed) {
-                    let modality = OrbitMacMediaModality.classify(mediaKind: entry.mediaKind, mimeType: "", pathOrUrl: trimmed)
-                    let title = entry.alt.isEmpty ? (direct.lastPathComponent.isEmpty ? trimmed : direct.lastPathComponent) : entry.alt
-                    if idx == clampedIndex { mappedInitialIndex = resolvedItems.count }
-                    resolvedItems.append(
-                        OrbitMacMediaPreviewItem(
+            struct IndexedEntry: Sendable {
+                let index: Int
+                let pathOrUrl: String
+                let alt: String
+                let mediaKind: String
+            }
+            let indexed = entries.enumerated().map {
+                IndexedEntry(
+                    index: $0.offset,
+                    pathOrUrl: $0.element.pathOrUrl,
+                    alt: $0.element.alt,
+                    mediaKind: $0.element.mediaKind
+                )
+            }
+
+            var resolvedByIndex: [Int: OrbitMacMediaPreviewItem] = [:]
+            await withTaskGroup(of: (Int, OrbitMacMediaPreviewItem?).self) { group in
+                for entry in indexed {
+                    let trimmed = entry.pathOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, !Self.isFileSchemeURL(trimmed) else { continue }
+                    if let direct = Self.isAllowedDirectRemoteMediaURL(trimmed) {
+                        let modality = OrbitMacMediaModality.classify(mediaKind: entry.mediaKind, mimeType: "", pathOrUrl: trimmed)
+                        let title = entry.alt.isEmpty ? (direct.lastPathComponent.isEmpty ? trimmed : direct.lastPathComponent) : entry.alt
+                        resolvedByIndex[entry.index] = OrbitMacMediaPreviewItem(
                             sourcePathOrUrl: trimmed,
                             resolvedURL: direct,
                             displayTitle: title,
@@ -361,24 +500,24 @@ extension OrbitMacAppStore {
                             hostId: hostId,
                             cwd: cwd
                         )
-                    )
-                    continue
-                }
-                guard let core, let hostId else { continue }
-                if let resolved: FfiMediaUrl = try? await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated, {
-                    try core.resolveMediaUrl(hostId: hostId, cwd: cwd, path: trimmed)
-                }), let url = URL(string: resolved.url) {
-                    let modality = OrbitMacMediaModality.classify(
-                        mediaKind: resolved.modality.isEmpty ? entry.mediaKind : resolved.modality,
-                        mimeType: resolved.mimeType,
-                        pathOrUrl: resolved.filename.isEmpty ? trimmed : resolved.filename
-                    )
-                    let title = !entry.alt.isEmpty
-                        ? entry.alt
-                        : (!resolved.filename.isEmpty ? resolved.filename : (trimmed as NSString).lastPathComponent)
-                    if idx == clampedIndex { mappedInitialIndex = resolvedItems.count }
-                    resolvedItems.append(
-                        OrbitMacMediaPreviewItem(
+                        continue
+                    }
+                    guard let core, let hostId else { continue }
+                    group.addTask {
+                        guard let resolved: FfiMediaUrl = try? await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated, {
+                            try core.resolveMediaUrl(hostId: hostId, cwd: cwd, path: trimmed)
+                        }), let url = URL(string: resolved.url) else {
+                            return (entry.index, nil)
+                        }
+                        let modality = OrbitMacMediaModality.classify(
+                            mediaKind: resolved.modality.isEmpty ? entry.mediaKind : resolved.modality,
+                            mimeType: resolved.mimeType,
+                            pathOrUrl: resolved.filename.isEmpty ? trimmed : resolved.filename
+                        )
+                        let title = !entry.alt.isEmpty
+                            ? entry.alt
+                            : (!resolved.filename.isEmpty ? resolved.filename : (trimmed as NSString).lastPathComponent)
+                        let item = OrbitMacMediaPreviewItem(
                             sourcePathOrUrl: trimmed,
                             resolvedURL: url,
                             displayTitle: title,
@@ -387,10 +526,27 @@ extension OrbitMacAppStore {
                             hostId: hostId,
                             cwd: cwd
                         )
-                    )
+                        return (entry.index, item)
+                    }
+                }
+                for await (idx, item) in group {
+                    if let item {
+                        resolvedByIndex[idx] = item
+                    }
                 }
             }
-            guard let self, !resolvedItems.isEmpty else { return }
+
+            guard let self else { return }
+            var resolvedItems: [OrbitMacMediaPreviewItem] = []
+            resolvedItems.reserveCapacity(resolvedByIndex.count)
+            var mappedInitialIndex = 0
+            for idx in resolvedByIndex.keys.sorted() {
+                if let item = resolvedByIndex[idx] {
+                    if idx == clampedIndex { mappedInitialIndex = resolvedItems.count }
+                    resolvedItems.append(item)
+                }
+            }
+            guard !resolvedItems.isEmpty else { return }
             let primary = resolvedItems[min(mappedInitialIndex, resolvedItems.count - 1)]
             let combined = OrbitMacMediaPreviewItem(
                 id: primary.id,
@@ -438,8 +594,11 @@ extension OrbitMacAppStore {
                         try data.write(to: destinationURL, options: .atomic)
                     }.value
                 } else {
-                    let maxBytes = 100 * 1024 * 1024
-                    let (data, response) = try await URLSession.shared.data(from: item.resolvedURL)
+                    let maxBytes: Int64 = 100 * 1024 * 1024
+                    let (tempURL, response) = try await URLSession.shared.download(from: item.resolvedURL)
+                    defer {
+                        try? FileManager.default.removeItem(at: tempURL)
+                    }
                     if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                         throw NSError(
                             domain: "OrbitMediaSave",
@@ -447,7 +606,7 @@ extension OrbitMacAppStore {
                             userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
                         )
                     }
-                    guard data.count <= maxBytes else {
+                    if response.expectedContentLength > maxBytes {
                         throw NSError(
                             domain: "OrbitMediaSave",
                             code: 413,
@@ -455,7 +614,25 @@ extension OrbitMacAppStore {
                         )
                     }
                     try await Task.detached(priority: .utility) {
-                        try data.write(to: destinationURL, options: .atomic)
+                        let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+                        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                        guard fileSize <= maxBytes else {
+                            throw NSError(
+                                domain: "OrbitMediaSave",
+                                code: 413,
+                                userInfo: [NSLocalizedDescriptionKey: "Media file exceeds 100 MB safety limit"]
+                            )
+                        }
+                        if FileManager.default.fileExists(atPath: destinationURL.path) {
+                            do {
+                                _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: tempURL)
+                            } catch {
+                                try FileManager.default.removeItem(at: destinationURL)
+                                try FileManager.default.copyItem(at: tempURL, to: destinationURL)
+                            }
+                        } else {
+                            try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+                        }
                     }.value
                 }
                 self?.showToast("\(OrbitL10n.tr("Saved")) \(destinationURL.lastPathComponent)")

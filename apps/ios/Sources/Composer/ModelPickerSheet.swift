@@ -182,7 +182,7 @@ private struct ModelPickerSnapshot: Equatable {
         fallbackCatalogs: [FfiProviderKind: FfiProviderModelCatalog]
     ) -> ModelPickerSnapshot {
         let hostAvailable = store.activeHost?.availableProviders ?? []
-        let hostCatalogs = store.currentHostDetail?.providerCatalogs ?? []
+        let hostCatalogs = store.selectedHostDetail?.providerCatalogs ?? []
         let catalogProviders = hostCatalogs.map(\.provider)
         let allKnown = Set(hostAvailable).union(catalogProviders)
 
@@ -220,7 +220,7 @@ private struct ModelPickerSnapshot: Equatable {
 
         let catalog: FfiProviderModelCatalog = {
             if effectiveProvider == .acp {
-                let acpAgents = store.currentHostDetail?.acpAgents ?? []
+                let acpAgents = store.selectedHostDetail?.acpAgents ?? []
                 let activeAcpId = store.activeAgent?.acpAgentId
                 let acpModels: [FfiProviderModelSpec] = {
                     if let id = activeAcpId, !id.isEmpty,
@@ -478,7 +478,7 @@ struct ModelPickerPopoverView: View {
     }
 
     private func cacheFallbackCatalogIfNeeded(for provider: FfiProviderKind) {
-        let hasLive = store.currentHostDetail?.providerCatalogs
+        let hasLive = store.selectedHostDetail?.providerCatalogs
             .contains(where: { $0.provider == provider && !$0.models.isEmpty }) ?? false
         if !hasLive && fallbackCatalogCache[provider] == nil {
             fallbackCatalogCache[provider] = store.catalog(for: provider)
@@ -510,9 +510,9 @@ private struct ModelPickerContentView: View, Equatable {
     @Environment(\.displayScale) private var displayScale
     @ScaledMetric(relativeTo: .body) private var scaledRowHeight: CGFloat = 44
     @ScaledMetric(relativeTo: .subheadline) private var modelLabelSize: CGFloat = 14
-    @ScaledMetric(relativeTo: .footnote) private var effortLabelSize: CGFloat = 12.5
+    @ScaledMetric(relativeTo: .footnote) private var effortLabelSize: CGFloat = 12
     @ScaledMetric(relativeTo: .caption) private var headerLabelSize: CGFloat = 12
-    @ScaledMetric(relativeTo: .caption) private var sectionCaptionSize: CGFloat = 11.5
+    @ScaledMetric(relativeTo: .caption) private var sectionCaptionSize: CGFloat = 12
 
     static func == (lhs: ModelPickerContentView, rhs: ModelPickerContentView) -> Bool {
         lhs.snapshot == rhs.snapshot && lhs.palette == rhs.palette
@@ -567,12 +567,12 @@ private struct ModelPickerContentView: View, Equatable {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
                     TextField(OrbitL10n.tr("Filter models…"), text: $searchQuery)
-                        .font(.system(size: min(modelLabelSize - 0.5, 17)))
+                        .font(.system(size: min(modelLabelSize, 17)))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
                 .padding(.horizontal, 10)
-                .frame(minHeight: 34)
+                .frame(minHeight: OrbitSpacing.hitTarget)
                 .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .padding(.horizontal, Self.outerHorizontalPadding)
             }
@@ -643,10 +643,12 @@ private struct ModelPickerContentView: View, Equatable {
                         onSubmitCustomModel(customModelId)
                     }
                     .font(.system(size: min(effortLabelSize, 15), weight: .semibold))
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
                     .disabled(customModelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(.horizontal, 10)
-                .frame(minHeight: 36)
+                .frame(minHeight: OrbitSpacing.hitTarget)
                 .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .padding(.horizontal, Self.outerHorizontalPadding)
             }
@@ -665,7 +667,7 @@ private struct ModelPickerContentView: View, Equatable {
                             .foregroundStyle(snapshot.fastModeEnabled ? palette.warning : palette.fgMuted)
                             .accessibilityHidden(true)
                         Text(OrbitL10n.tr("Fast Mode"))
-                            .font(.system(size: min(modelLabelSize - 0.5, 19), weight: .medium))
+                            .font(.system(size: min(modelLabelSize, 19), weight: .medium))
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
                     }
@@ -859,7 +861,7 @@ private struct ModelPickerContentView: View, Equatable {
                 } label: {
                     HStack(spacing: 8) {
                         Text(OrbitLocalEffortCatalog.label(for: activeEffort))
-                            .font(.system(size: min(modelLabelSize - 0.5, 19), weight: .medium))
+                            .font(.system(size: min(modelLabelSize, 19), weight: .medium))
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
                         Spacer(minLength: 6)

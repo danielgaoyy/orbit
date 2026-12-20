@@ -176,7 +176,7 @@ extension OrbitMacReviewWorkbenchView {
         let hunksByHeaderIndex = renderCache.cachedHunks(forKey: cacheKey) ?? [:]
         let gapsByHeaderIndex = renderCache.cachedGaps(forKey: cacheKey)
         let intralineByLineIndex = renderCache.cachedIntralineSpans(forKey: cacheKey) ?? [:]
-        let patrolByLineIndex = OrbitDiffInlineIndexing.indexPatrolFindingsByLineIndex(patrolFindings, for: file)
+        let patrolByLineIndex = renderCache.patrolByLineIndex(forFileKey: cacheKey, findings: patrolFindings, file: file)
         let fileExt = (file.path as NSString).pathExtension
         let isUntracked = Self.isUntrackedPath(file.path, in: review)
         let textKey = fileTextCacheKey(for: file, wsKey: wsKey, review: review)
@@ -212,10 +212,11 @@ extension OrbitMacReviewWorkbenchView {
                             }
 
                             ForEach(Array(revealedLines.enumerated()), id: \.offset) { rOffset, ctxLine in
-                                let syntheticIdx = -(gap.hunkIndex * 100_000 + rOffset + 1)
+                                let stableLineKey = Int(ctxLine.newLine ?? UInt32(rOffset))
+                                let syntheticIdx = -(gap.hunkIndex * 100_000 + stableLineKey + 1)
                                 let styled = renderCache.styledAttributedLine(
                                     fileCacheKey: "\(cacheKey)::ctx::\(gap.hunkIndex)",
-                                    lineIndex: rOffset,
+                                    lineIndex: stableLineKey,
                                     line: ctxLine,
                                     fileExtension: fileExt,
                                     prefix: " ",
@@ -381,7 +382,7 @@ extension OrbitMacReviewWorkbenchView {
         let gapsByHeaderIndex = renderCache.cachedGaps(forKey: key)
         let intralineByLineIndex = renderCache.cachedIntralineSpans(forKey: key) ?? [:]
         let cachedRows = renderCache.cachedSideBySideRows(forKey: key)
-        let patrolByLineIndex = OrbitDiffInlineIndexing.indexPatrolFindingsByLineIndex(patrolFindings, for: file)
+        let patrolByLineIndex = renderCache.patrolByLineIndex(forFileKey: key, findings: patrolFindings, file: file)
         let fileExt = (file.path as NSString).pathExtension
         let isUntracked = Self.isUntrackedPath(file.path, in: review)
         let textKey = fileTextCacheKey(for: file, wsKey: wsKey, review: review)
@@ -428,17 +429,18 @@ extension OrbitMacReviewWorkbenchView {
                                 }
 
                                 ForEach(Array(revealedLines.enumerated()), id: \.offset) { rOffset, ctxLine in
+                                    let stableLineKey = Int(ctxLine.newLine ?? UInt32(rOffset))
                                     let ctxRow = OrbitSideBySideDiffRow(
-                                        id: -(gap.hunkIndex * 100_000 + rOffset + 1),
+                                        id: -(gap.hunkIndex * 100_000 + stableLineKey + 1),
                                         leftLine: ctxLine,
                                         rightLine: ctxLine,
-                                        sourceLineIndex: -(gap.hunkIndex * 100_000 + rOffset + 1),
+                                        sourceLineIndex: -(gap.hunkIndex * 100_000 + stableLineKey + 1),
                                         leftSourceIndex: nil,
                                         rightSourceIndex: nil
                                     )
                                     let styled = renderCache.styledAttributedLine(
                                         fileCacheKey: "\(key)::sbs-ctx::\(gap.hunkIndex)",
-                                        lineIndex: rOffset,
+                                        lineIndex: stableLineKey,
                                         line: ctxLine,
                                         fileExtension: fileExt,
                                         prefix: "",

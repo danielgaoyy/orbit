@@ -18,6 +18,14 @@ enum OrbitMacModalFormat {
         pb.setString(text, forType: .string)
     }
 
+    static func copySecret(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+    }
+
     @MainActor
     static func resolvedPalette(store: OrbitMacAppStore, colorScheme: ColorScheme) -> OrbitPalette {
         if let prefs = store.windowPreferences {

@@ -501,7 +501,8 @@ public enum OrbitLinkTargetParser {
                let schemeRange = Range(match.range(at: 1), in: trimmed)
             {
                 let scheme = "\(trimmed[schemeRange].lowercased()):"
-                if disallowedSchemes.contains(scheme) {
+                if disallowedSchemes.contains(scheme)
+                    || (scheme != "file:" && OrbitExternalLinkLogic.isDangerousScheme(trimmed)) {
                     return nil
                 }
                 if scheme == "mailto:" {
@@ -534,7 +535,9 @@ public enum OrbitLinkTargetParser {
                             column: hashInfo?.column ?? stripped.column
                         )
                     } else {
-                        let withoutPrefix = safeDecodePercent(String(trimmed.dropFirst("file://".count)))
+                        let lowerTrimmed = trimmed.lowercased()
+                        let prefixLen = lowerTrimmed.hasPrefix("file://") ? "file://".count : "file:".count
+                        let withoutPrefix = safeDecodePercent(String(trimmed.dropFirst(prefixLen)))
                         let stripped = stripPathLineSuffix(withoutPrefix)
                         guard !stripped.path.isEmpty else { return nil }
                         return .file(

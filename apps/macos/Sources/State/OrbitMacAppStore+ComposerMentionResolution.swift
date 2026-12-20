@@ -63,11 +63,12 @@ extension OrbitMacAppStore {
         }
         if !fetched.isEmpty, session != nil {
             let key = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hid, cwd: normCwd)
-            workbench.workspaceFilesByKey[key] = fetched
+            workbench.setWorkspaceFiles(fetched, forKey: key)
             workbench.workspaceFilesPhaseByKey[key] = .loaded
             let activeNorm = OrbitMacWorkbenchDomainStore.normalizeCwd(activeCwd)
             if activeComposerHostId == hid && activeNorm == normCwd && activeWorkspaceFiles != fetched {
                 activeWorkspaceFiles = fetched
+                workspaceFilesVersion &+= 1
             }
             return fetched
         }

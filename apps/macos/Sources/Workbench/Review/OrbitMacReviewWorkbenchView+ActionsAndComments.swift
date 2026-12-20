@@ -19,42 +19,27 @@ extension OrbitMacReviewWorkbenchView {
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundStyle(palette.fgSecondary)
                 .lineLimit(1)
-
-            Spacer(minLength: 8)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             if reviewScope == .workingTree && !hunk.truncated {
-                if showStaged {
-                    Button {
-                        applyHunk(scope: scope, filePath: filePath, hunk: hunk, reverse: true, cached: true)
-                    } label: {
-                        Text(OrbitL10n.tr("Unstage Hunk"))
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(isMutating)
-                } else {
-                    Button {
-                        applyHunk(scope: scope, filePath: filePath, hunk: hunk, reverse: false, cached: true)
-                    } label: {
-                        Text(OrbitL10n.tr("Stage Hunk"))
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(isMutating)
-
-                    Button {
-                        pendingDiscardHunk = (path: filePath, hunk: hunk)
-                    } label: {
-                        Text(OrbitL10n.tr("Discard"))
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .tint(palette.danger)
-                    .disabled(isMutating)
+                ViewThatFits(in: .horizontal) {
+                    hunkMutationButtons(
+                        scope: scope,
+                        filePath: filePath,
+                        hunk: hunk,
+                        compact: false,
+                        palette: palette
+                    )
+                    hunkMutationButtons(
+                        scope: scope,
+                        filePath: filePath,
+                        hunk: hunk,
+                        compact: true,
+                        palette: palette
+                    )
                 }
+                .fixedSize()
             }
 
             Button {
@@ -70,12 +55,74 @@ extension OrbitMacReviewWorkbenchView {
                     .foregroundStyle(palette.fgMuted)
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help(OrbitL10n.tr("Ask /btw about this hunk"))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.subtleFill.opacity(0.55))
+    }
+
+    @ViewBuilder
+    private func hunkMutationButtons(
+        scope: OrbitInspectorTabScopeContext,
+        filePath: String,
+        hunk: OrbitDiffHunk,
+        compact: Bool,
+        palette: OrbitPalette
+    ) -> some View {
+        HStack(spacing: 4) {
+            if showStaged {
+                Button {
+                    applyHunk(scope: scope, filePath: filePath, hunk: hunk, reverse: true, cached: true)
+                } label: {
+                    Text(compact ? OrbitL10n.tr("Unstage") : OrbitL10n.tr("Unstage Hunk"))
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(isMutating)
+            } else {
+                Button {
+                    applyHunk(scope: scope, filePath: filePath, hunk: hunk, reverse: false, cached: true)
+                } label: {
+                    Text(compact ? OrbitL10n.tr("Stage") : OrbitL10n.tr("Stage Hunk"))
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(isMutating)
+
+                if compact {
+                    Button {
+                        pendingDiscardHunk = (path: filePath, hunk: hunk)
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.danger)
+                            .frame(width: 20, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isMutating)
+                    .help(OrbitL10n.tr("Discard Hunk"))
+                } else {
+                    Button {
+                        pendingDiscardHunk = (path: filePath, hunk: hunk)
+                    } label: {
+                        Text(OrbitL10n.tr("Discard"))
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .tint(palette.danger)
+                    .disabled(isMutating)
+                }
+            }
+        }
     }
 
     @ViewBuilder

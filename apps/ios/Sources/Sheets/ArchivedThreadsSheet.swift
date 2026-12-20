@@ -69,6 +69,31 @@ private struct OrbitArchivedSessionsContent: View {
     @State private var selectedProjectFilter = ""
     @State private var confirmDeleteItem: ScopedArchivedItem? = nil
     @State private var confirmBatchTargets: [(hostId: String, agentId: String)]? = nil
+    @State private var cachedSnapshot: ArchivedProjectionSnapshot = .empty
+
+    private struct ArchivedProjectionSnapshot {
+        let hostChips: [HostChipOption]
+        let compactHostLabels: [String: String]
+        let itemById: [String: ScopedArchivedItem]
+        let projection: OrbitArchivedSessionsProjection
+        let avatars: [String: OrbitSubagentAvatarAsset]
+        let catalogsByHostId: [String: [FfiProviderModelCatalog]]
+
+        static let empty = ArchivedProjectionSnapshot(
+            hostChips: [],
+            compactHostLabels: [:],
+            itemById: [:],
+            projection: OrbitArchivedSessionsLogic.project(
+                items: [],
+                query: "",
+                hostFilterId: "",
+                projectFilter: "",
+                validHostIds: []
+            ),
+            avatars: [:],
+            catalogsByHostId: [:]
+        )
+    }
 
     private struct ScopedArchivedItem: Identifiable {
         let host: FfiHostCard
@@ -120,7 +145,27 @@ private struct OrbitArchivedSessionsContent: View {
         store.markAgentReadOnCore(hostId: item.host.hostId, agentId: item.agent.agentId)
     }
 
-    var body: some View {
+    private var sourceFingerprint: Int {
+        var hasher = Hasher()
+        hasher.combine(store.hosts.count)
+        for host in store.hosts {
+            hasher.combine(host.hostId)
+            hasher.combine(host.displayName)
+            hasher.combine(host.hostname)
+        }
+        let archived = store.allArchivedAgentsAcrossHosts
+        hasher.combine(archived.count)
+        for entry in archived {
+            hasher.combine(entry.host.hostId)
+            hasher.combine(entry.agent.agentId)
+            hasher.combine(entry.agent.title)
+            hasher.combine(entry.agent.archivedAtRfc3339)
+            hasher.combine(entry.agent.updatedAtRfc3339)
+        }
+        return hasher.finalize()
+    }
+
+    private func rebuildProjectionSnapshot() {
         let hosts = store.hosts
         let hostChips: [HostChipOption] = hosts.map { host in
             HostChipOption(
@@ -163,10 +208,6 @@ private struct OrbitArchivedSessionsContent: View {
             projectFilter: selectedProjectFilter,
             validHostIds: validHostIds
         )
-        let hasActiveFilter = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !projection.effectiveHostFilterId.isEmpty
-            || !projection.effectiveProjectFilter.isEmpty
-        let showHostMeta = hosts.count > 1 && projection.effectiveHostFilterId.isEmpty
         let avatars = projection.filteredIds.isEmpty
             ? [:]
             : OrbitSubagentAvatarRoster.assign(seeds: projection.filteredIds)
@@ -174,6 +215,29 @@ private struct OrbitArchivedSessionsContent: View {
             hosts.map { ($0.hostId, store.detail(forHostId: $0.hostId)?.providerCatalogs ?? []) },
             uniquingKeysWith: { first, _ in first }
         )
+        cachedSnapshot = ArchivedProjectionSnapshot(
+            hostChips: hostChips,
+            compactHostLabels: compactHostLabels,
+            itemById: itemById,
+            projection: projection,
+            avatars: avatars,
+            catalogsByHostId: catalogsByHostId
+        )
+    }
+
+    var body: some View {
+        let hosts = store.hosts
+        let snap = cachedSnapshot
+        let hostChips = snap.hostChips
+        let compactHostLabels = snap.compactHostLabels
+        let itemById = snap.itemById
+        let projection = snap.projection
+        let hasActiveFilter = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !projection.effectiveHostFilterId.isEmpty
+            || !projection.effectiveProjectFilter.isEmpty
+        let showHostMeta = hosts.count > 1 && projection.effectiveHostFilterId.isEmpty
+        let avatars = snap.avatars
+        let catalogsByHostId = snap.catalogsByHostId
         let batchIsSubset = (confirmBatchTargets?.count ?? 0) < projection.totalCount
 
         List {
@@ -252,7 +316,7 @@ private struct OrbitArchivedSessionsContent: View {
                                     } label: {
                                         Label(OrbitL10n.tr("Restore"), systemImage: "arrow.uturn.backward")
                                     }
-                                    .tint(palette.primary)
+                                    .tint(palette.isDark ? Color(hex: "#4A5060") : palette.primary)
                                 }
                             }
                         }
@@ -278,7 +342,20 @@ private struct OrbitArchivedSessionsContent: View {
             }
         }
         .onAppear {
+            rebuildProjectionSnapshot()
             store.refreshAllHostsForArchived()
+        }
+        .onChange(of: sourceFingerprint) {
+            rebuildProjectionSnapshot()
+        }
+        .onChange(of: searchQuery) {
+            rebuildProjectionSnapshot()
+        }
+        .onChange(of: selectedHostFilter) {
+            rebuildProjectionSnapshot()
+        }
+        .onChange(of: selectedProjectFilter) {
+            rebuildProjectionSnapshot()
         }
         .navigationTitle(OrbitL10n.tr("Archived Sessions"))
         .navigationBarTitleDisplayMode(.inline)
@@ -395,7 +472,8 @@ private struct OrbitArchivedSessionsContent: View {
                     Capsule()
                         .stroke(isSelected ? Color.clear : palette.hairline, lineWidth: 0.75)
                 )
-                .contentShape(Capsule())
+                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -439,7 +517,8 @@ private struct OrbitArchivedSessionsContent: View {
                     .padding(.vertical, 6)
                     .frame(minHeight: 32)
                     .background(palette.danger.opacity(0.10), in: Capsule())
-                    .contentShape(Capsule())
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .accessibilityLabel(actionLabel)
@@ -548,7 +627,8 @@ private struct OrbitArchivedSessionsContent: View {
                     .padding(.horizontal, 12)
                     .frame(minHeight: 30)
                     .background(palette.subtleFill, in: Capsule())
-                    .contentShape(Capsule())
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .fixedSize()

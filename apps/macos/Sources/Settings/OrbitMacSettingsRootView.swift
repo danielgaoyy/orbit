@@ -516,7 +516,7 @@ struct OrbitMacSettingsRootView: View {
                 )
             }
         }
-        .id("\(selectedSection.rawValue)::\(selectedSection.isHostScoped ? (targetHostId ?? "none") : "global")")
+        .id("\(selectedSection.rawValue)::\((selectedSection.isHostScoped && selectedSection != .general) ? (targetHostId ?? "none") : "global")")
     }
 }
 

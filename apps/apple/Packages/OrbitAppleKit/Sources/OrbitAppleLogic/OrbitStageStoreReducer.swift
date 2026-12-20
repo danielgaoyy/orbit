@@ -40,6 +40,8 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
     public private(set) var turnVersionCounter: UInt64 = 0
     public private(set) var turnVersionByKey: [String: UInt64] = [:]
     public private(set) var cachedOrderedTurnKeys: [String] = []
+    public private(set) var turnIndexByKey: [String: Int] = [:]
+    public private(set) var turnsOrderVersion: UInt64 = 0
     public private(set) var subagentBearingTurnKeys: Set<String> = []
     public private(set) var outlineSignatureByTurnKey: [String: Int] = [:]
     public var turnSearchIndexByKey: [String: String] = [:]
@@ -53,9 +55,16 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
         turnVersionByKey[turnKey] ?? 0
     }
 
+    public func turnIndex(for turnKey: String) -> Int? {
+        turnIndexByKey[turnKey]
+    }
+
     public mutating func pruneDeadKeys(keeping liveKeys: Set<String>) {
         if turnVersionByKey.keys.contains(where: { !liveKeys.contains($0) }) {
             turnVersionByKey = turnVersionByKey.filter { liveKeys.contains($0.key) }
+        }
+        if turnIndexByKey.keys.contains(where: { !liveKeys.contains($0) }) {
+            turnIndexByKey = turnIndexByKey.filter { liveKeys.contains($0.key) }
         }
         if subagentBearingTurnKeys.contains(where: { !liveKeys.contains($0) }) {
             subagentBearingTurnKeys = subagentBearingTurnKeys.filter { liveKeys.contains($0) }
@@ -71,54 +80,93 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
         }
     }
 
-    /// Reconciles turn versions on a full/reset stage snapshot: preserves existing `turnVersion`
-    /// numbers for unchanged historical turns, bumps versions only for new or mutated turns, and
-    /// prunes all removed turn keys across every index dictionary/set.
+    /// Reconciles turn versions on a full/reset stage snapshot: preserves existing `turnVersion`,
+    /// `subagentBearingTurnKeys`, and `outlineSignatureByTurnKey` for unchanged historical turns,
+    /// bumps versions only for new or mutated turns, and prunes all removed turn keys across every
+    /// index dictionary/set. Returns `true` if the turn list differed in count, order, or content.
+    @discardableResult
     public mutating func applyFullOrReset<Turn: Equatable>(
         previousTurns: [Turn],
         nextTurns: [Turn],
         keyOf: (Turn) -> String,
         needsLiveSubagents: (Turn) -> Bool,
         outlineSignature: (Turn) -> Int
-    ) {
-        let previousByKey: [String: Turn] = Dictionary(
-            previousTurns.map { (keyOf($0), $0) },
-            uniquingKeysWith: { _, latest in latest }
-        )
-        let liveKeys = Set(nextTurns.map(keyOf))
-        pruneDeadKeys(keeping: liveKeys)
+    ) -> Bool {
+        var previousByKey: [String: Turn]? = nil
+        func lookupPrevious(at idx: Int, key: String) -> Turn? {
+            if previousByKey == nil, idx < previousTurns.count, keyOf(previousTurns[idx]) == key {
+                return previousTurns[idx]
+            }
+            if previousByKey == nil {
+                previousByKey = Dictionary(
+                    previousTurns.map { (keyOf($0), $0) },
+                    uniquingKeysWith: { _, latest in latest }
+                )
+            }
+            return previousByKey?[key]
+        }
 
+        var turnsChanged = previousTurns.count != nextTurns.count
         var nextVersions: [String: UInt64] = Dictionary(minimumCapacity: nextTurns.count)
+        var nextOrderedKeys: [String] = []
+        nextOrderedKeys.reserveCapacity(nextTurns.count)
+        var nextIndexByKey: [String: Int] = Dictionary(minimumCapacity: nextTurns.count)
         var nextSubagentKeys = Set<String>()
         var nextOutlineSigs: [String: Int] = Dictionary(minimumCapacity: nextTurns.count)
         var overallOutlineHasher = Hasher()
         overallOutlineHasher.combine(nextTurns.count)
 
-        for turn in nextTurns {
+        for (idx, turn) in nextTurns.enumerated() {
             let key = keyOf(turn)
-            if let prev = previousByKey[key], prev == turn, let ver = turnVersionByKey[key] {
+            nextOrderedKeys.append(key)
+            nextIndexByKey[key] = idx
+
+            if !turnsChanged, (idx >= previousTurns.count || keyOf(previousTurns[idx]) != key) {
+                turnsChanged = true
+            }
+
+            if let prev = lookupPrevious(at: idx, key: key), prev == turn, let ver = turnVersionByKey[key] {
                 nextVersions[key] = ver
+                if subagentBearingTurnKeys.contains(key) {
+                    nextSubagentKeys.insert(key)
+                }
+                let sig = outlineSignatureByTurnKey[key] ?? outlineSignature(turn)
+                nextOutlineSigs[key] = sig
+                overallOutlineHasher.combine(sig)
             } else {
+                turnsChanged = true
                 turnVersionCounter &+= 1
                 nextVersions[key] = turnVersionCounter
                 turnSearchIndexByKey.removeValue(forKey: key)
                 if !key.isEmpty {
                     dirtySearchTurnKeys.insert(key)
                 }
+                if needsLiveSubagents(turn) {
+                    nextSubagentKeys.insert(key)
+                }
+                let sig = outlineSignature(turn)
+                nextOutlineSigs[key] = sig
+                overallOutlineHasher.combine(sig)
             }
-            if needsLiveSubagents(turn) {
-                nextSubagentKeys.insert(key)
-            }
-            let sig = outlineSignature(turn)
-            nextOutlineSigs[key] = sig
-            overallOutlineHasher.combine(sig)
         }
 
+        if turnSearchIndexByKey.keys.contains(where: { nextIndexByKey[$0] == nil }) {
+            turnSearchIndexByKey = turnSearchIndexByKey.filter { nextIndexByKey[$0.key] != nil }
+        }
+        if dirtySearchTurnKeys.contains(where: { nextIndexByKey[$0] == nil }) {
+            dirtySearchTurnKeys = dirtySearchTurnKeys.filter { nextIndexByKey[$0] != nil }
+        }
+
+        if nextOrderedKeys != cachedOrderedTurnKeys {
+            turnsOrderVersion &+= 1
+        }
         turnVersionByKey = nextVersions
-        cachedOrderedTurnKeys = nextTurns.map(keyOf)
+        cachedOrderedTurnKeys = nextOrderedKeys
+        turnIndexByKey = nextIndexByKey
         subagentBearingTurnKeys = nextSubagentKeys
         outlineSignatureByTurnKey = nextOutlineSigs
         recomputeOverallOutline(with: overallOutlineHasher.finalize())
+        return turnsChanged
     }
 
     /// Updates indices incrementally after `OrbitStageStoreReducer.applyTailSliceInPlace` without
@@ -132,9 +180,28 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
         outlineSignature: (Turn) -> Int
     ) {
         if mutation.keysChanged {
-            let liveKeys = Set(mergedTurns.map(keyOf))
+            var nextOrderedKeys: [String] = []
+            nextOrderedKeys.reserveCapacity(mergedTurns.count)
+            var nextIndexByKey: [String: Int] = Dictionary(minimumCapacity: mergedTurns.count)
+            var liveKeys = Set<String>(minimumCapacity: mergedTurns.count)
+            for (idx, turn) in mergedTurns.enumerated() {
+                let key = keyOf(turn)
+                nextOrderedKeys.append(key)
+                nextIndexByKey[key] = idx
+                liveKeys.insert(key)
+            }
             pruneDeadKeys(keeping: liveKeys)
-            cachedOrderedTurnKeys = mergedTurns.map(keyOf)
+            if nextOrderedKeys != cachedOrderedTurnKeys {
+                turnsOrderVersion &+= 1
+            }
+            cachedOrderedTurnKeys = nextOrderedKeys
+            turnIndexByKey = nextIndexByKey
+        } else if turnIndexByKey.isEmpty && !mergedTurns.isEmpty {
+            var nextIndexByKey: [String: Int] = Dictionary(minimumCapacity: mergedTurns.count)
+            for (idx, turn) in mergedTurns.enumerated() {
+                nextIndexByKey[keyOf(turn)] = idx
+            }
+            turnIndexByKey = nextIndexByKey
         }
 
         var outlineAffected = mutation.keysChanged
@@ -165,7 +232,7 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
     }
 
     /// Updates indices after a prepend or head/tail slice replacement, pruning any replaced/removed
-    /// turn keys across all five index maps/sets.
+    /// turn keys across all index maps/sets.
     public mutating func applyPrependedOrReplaced<Turn>(
         mutatedTurns: [Turn],
         mergedTurns: [Turn],
@@ -173,7 +240,16 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
         needsLiveSubagents: (Turn) -> Bool,
         outlineSignature: (Turn) -> Int
     ) {
-        let liveKeys = Set(mergedTurns.map(keyOf))
+        var nextOrderedKeys: [String] = []
+        nextOrderedKeys.reserveCapacity(mergedTurns.count)
+        var nextIndexByKey: [String: Int] = Dictionary(minimumCapacity: mergedTurns.count)
+        var liveKeys = Set<String>(minimumCapacity: mergedTurns.count)
+        for (idx, turn) in mergedTurns.enumerated() {
+            let key = keyOf(turn)
+            nextOrderedKeys.append(key)
+            nextIndexByKey[key] = idx
+            liveKeys.insert(key)
+        }
         pruneDeadKeys(keeping: liveKeys)
 
         for turn in mutatedTurns {
@@ -193,7 +269,11 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
             outlineSignatureByTurnKey[key] = outlineSignature(turn)
         }
 
-        cachedOrderedTurnKeys = mergedTurns.map(keyOf)
+        if nextOrderedKeys != cachedOrderedTurnKeys {
+            turnsOrderVersion &+= 1
+        }
+        cachedOrderedTurnKeys = nextOrderedKeys
+        turnIndexByKey = nextIndexByKey
         recomputeOverallOutline(mergedTurns: mergedTurns, keyOf: keyOf, outlineSignature: outlineSignature)
     }
 

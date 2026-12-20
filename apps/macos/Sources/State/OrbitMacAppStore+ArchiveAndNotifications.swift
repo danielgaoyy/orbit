@@ -189,8 +189,9 @@ extension OrbitMacAppStore {
     public func archiveConversation(hostId: String, agentId: String) {
         guard let core = session?.core else { return }
         let targetScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
-        let wasSelected = activeScope == targetScope
-        let nextSibling = wasSelected ? nextSiblingSessionAfterRemoving(hostId: hostId, agentId: agentId) : nil
+        let preArchiveSibling = (activeScope == targetScope)
+            ? nextSiblingSessionAfterRemoving(hostId: hostId, agentId: agentId)
+            : nil
         let title = conversationTitle(hostId: hostId, agentId: agentId)
         let draftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: agentId)
         let preArchiveSnapshot = captureArchiveUndoSnapshot(
@@ -214,7 +215,9 @@ extension OrbitMacAppStore {
                 return loaded
             }
             guard let self, self.session != nil else { return }
-            if let diskRecord, self.ui.lastArchivedUndo?.agentId == agentId {
+            if let diskRecord,
+               self.ui.lastArchivedUndo?.hostId == hostId,
+               self.ui.lastArchivedUndo?.agentId == agentId {
                 self.recordPendingArchiveUndo(
                     OrbitMacPendingArchiveUndoRecord(
                         hostId: preArchiveSnapshot.hostId,
@@ -231,9 +234,17 @@ extension OrbitMacAppStore {
                     )
                 )
             }
+            let canonicalTarget = self.resolvedCanonicalScope(for: targetScope)
+            let isStillSelected = self.activeScope == targetScope || self.activeScope == canonicalTarget
+            let nextSibling = isStillSelected
+                ? (preArchiveSibling ?? self.nextSiblingSessionAfterRemoving(hostId: hostId, agentId: canonicalTarget.agentId))
+                : nil
             self.stagePool.evict(targetScope)
+            if canonicalTarget != targetScope {
+                self.stagePool.evict(canonicalTarget)
+            }
             self.purgeConversationClientState(hostId: hostId, agentId: agentId, clearPersistedDraft: true)
-            if wasSelected {
+            if isStillSelected {
                 if let nextSibling {
                     self.selectSession(hostId: nextSibling.hostId, agentId: nextSibling.agentId)
                 } else {
@@ -262,7 +273,8 @@ extension OrbitMacAppStore {
             } catch {
                 return
             }
-            if self?.ui.lastArchivedUndo?.agentId == record.agentId
+            if self?.ui.lastArchivedUndo?.hostId == record.hostId
+                && self?.ui.lastArchivedUndo?.agentId == record.agentId
                 && self?.ui.lastArchivedUndo?.archivedAtMs == record.archivedAtMs {
                 self?.ui.lastArchivedUndo = nil
             }
@@ -613,6 +625,7 @@ extension OrbitMacAppStore {
     public func selectCuratedWorkspacePrimarySession(hostId: String, workspace: FfiSidebarWorkspaceGroup) {
         let candidates = workspace.conversations.filter { OrbitMacSidebarPresentation.isVisibleSidebarCard($0.agent) }
         guard !candidates.isEmpty else {
+            composerParity.draftWorkspaceId = workspace.workspaceId.isEmpty ? nil : workspace.workspaceId
             startNewSessionDraft(hostId: hostId, cwd: workspace.cwd)
             return
         }

@@ -151,7 +151,13 @@ final class OrbitShortcutRecorderMonitor {
         boundStore = store
         store.shortcuts.isRecordingShortcut = true
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            onKeyDown(event)
+            guard let eventWindow = event.window,
+                  (eventWindow is OrbitMacSettingsSheetWindow
+                    || eventWindow.windowController is OrbitMacSettingsWindowController
+                    || eventWindow.sheetParent is OrbitMacSettingsSheetWindow) else {
+                return event
+            }
+            return onKeyDown(event)
         }
         tokenBox.replace(with: monitor)
     }

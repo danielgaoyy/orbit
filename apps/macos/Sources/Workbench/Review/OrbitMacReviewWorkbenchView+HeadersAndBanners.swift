@@ -18,6 +18,7 @@ private struct OrbitReviewModeSegmentedHeaderView: View {
         if let key = scope.sessionScope {
             return store.stagePool.existingStore(for: key)?.sessionTurnDiffs.count ?? 0
         }
+        guard scope.matchesActiveStoreHost(store) else { return 0 }
         return store.activeStageStore?.sessionTurnDiffs.count ?? 0
     }
 
@@ -117,7 +118,7 @@ extension OrbitMacReviewWorkbenchView {
                                 .truncationMode(.middle)
                                 .frame(maxWidth: inspectorWidth >= 460 ? 110 : 68)
                         }
-                        if let review, review.ahead > 0, inspectorWidth >= 320 {
+                        if let review, review.ahead > 0, inspectorWidth >= 360 {
                             Text("↑\(review.ahead)")
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(palette.direct)
@@ -156,7 +157,7 @@ extension OrbitMacReviewWorkbenchView {
                                     .fill(stagedCount > 0 ? palette.direct : palette.accentSky)
                                     .frame(width: 5, height: 5)
                             }
-                            if inspectorWidth >= 280 {
+                            if inspectorWidth >= 340 {
                                 Text(OrbitL10n.tr("Commit"))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(commitDrawerExpanded ? palette.fgPrimary : palette.fgSecondary)
@@ -166,7 +167,7 @@ extension OrbitMacReviewWorkbenchView {
                                     .foregroundStyle(commitDrawerExpanded ? palette.fgPrimary : palette.fgSecondary)
                             }
                         }
-                        .padding(.horizontal, inspectorWidth >= 280 ? 7 : 5)
+                        .padding(.horizontal, inspectorWidth >= 340 ? 7 : 5)
                         .frame(height: 24)
                         .background(
                             commitDrawerExpanded ? palette.activeRowFill : palette.subtleFill.opacity(0.65),
@@ -294,7 +295,7 @@ extension OrbitMacReviewWorkbenchView {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
                     .frame(width: 26, height: 26)
             }
@@ -378,7 +379,7 @@ extension OrbitMacReviewWorkbenchView {
                     }
 
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.fgFaint)
                 }
                 .padding(.horizontal, isCompactBar ? 6 : 8)

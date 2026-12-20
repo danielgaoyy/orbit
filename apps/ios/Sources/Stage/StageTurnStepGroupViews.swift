@@ -147,7 +147,7 @@ struct StepSummaryDisclosureButton: View, Equatable {
                 Spacer(minLength: 0)
             }
             .padding(.vertical, OrbitStepRailMetrics.headerRowVerticalPadding)
-            .frame(minHeight: OrbitStepRailMetrics.headerRowMinHeight, alignment: .leading)
+            .frame(minHeight: OrbitSpacing.hitTarget, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -202,6 +202,7 @@ struct LiveStepGroupView: View, Equatable {
     let isLiveActive: Bool
     let showInlineDiffStat: Bool
     let foldHint: FfiTurnFoldHint?
+    var livePendingPermissionIds: Set<String>? = nil
     @Binding var userExpanded: Bool?
 
     @Environment(\.orbitPalette) private var palette
@@ -242,6 +243,7 @@ struct LiveStepGroupView: View, Equatable {
         isLiveActive: Bool,
         showInlineDiffStat: Bool,
         foldHint: FfiTurnFoldHint? = nil,
+        livePendingPermissionIds: Set<String>? = nil,
         userExpanded: Binding<Bool?>
     ) {
         self.selectedHostId = selectedHostId
@@ -267,6 +269,7 @@ struct LiveStepGroupView: View, Equatable {
         self.isLiveActive = isLiveActive
         self.showInlineDiffStat = showInlineDiffStat
         self.foldHint = foldHint
+        self.livePendingPermissionIds = livePendingPermissionIds
         self._userExpanded = userExpanded
         self._holdState = State(initialValue: OrbitStepAutoCollapseHoldState(
             scopeKey: segmentKey,
@@ -299,6 +302,7 @@ struct LiveStepGroupView: View, Equatable {
             && lhs.isHostOnline == rhs.isHostOnline
             && lhs.showInlineDiffStat == rhs.showInlineDiffStat
             && lhs.foldHint == rhs.foldHint
+            && lhs.livePendingPermissionIds == rhs.livePendingPermissionIds
             && lhs.items.count == rhs.items.count
             && lhs.summary == rhs.summary
             && lhs.items.last == rhs.items.last
@@ -525,7 +529,7 @@ struct LiveStepGroupView: View, Equatable {
                         Spacer(minLength: 0)
                     }
                     .padding(.vertical, OrbitStepRailMetrics.headerRowVerticalPadding)
-                    .frame(minHeight: OrbitStepRailMetrics.headerRowMinHeight, alignment: .leading)
+                    .frame(minHeight: OrbitSpacing.hitTarget, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -575,7 +579,8 @@ struct LiveStepGroupView: View, Equatable {
                         isLiveActive: isLiveActive,
                         preserveLiveRollUp: effectiveHoldState.holding,
                         autoExpandErrors: !isLiveActive && effectiveUnrecoveredFailureCount > 0,
-                        foldHint: foldHint
+                        foldHint: foldHint,
+                        livePendingPermissionIds: livePendingPermissionIds
                     )
                     .padding(.top, OrbitStepRailMetrics.railTopPadding)
                     .padding(.bottom, OrbitStepRailMetrics.railBottomPadding)
@@ -620,6 +625,7 @@ struct StepRailListView: View {
     var preserveLiveRollUp: Bool = false
     var autoExpandErrors: Bool = false
     var foldHint: FfiTurnFoldHint? = nil
+    var livePendingPermissionIds: Set<String>? = nil
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -724,7 +730,7 @@ struct StepRailListView: View {
                             Spacer(minLength: 0)
                         }
                         .padding(.vertical, OrbitStepRailMetrics.childRowVerticalPadding)
-                        .frame(minHeight: OrbitStepRailMetrics.childRowMinHeight, alignment: .leading)
+                        .frame(minHeight: OrbitSpacing.hitTarget, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -817,7 +823,8 @@ struct StepRailListView: View {
             autoExpandOnAppear: expandFirstToolStep && (seq == firstToolCallSeq),
             autoExpandError: autoExpandErrors,
             isActivelyThinking: isActivelyThinking,
-            isLiveActive: isLiveActive
+            isLiveActive: isLiveActive,
+            livePendingPermissionIds: livePendingPermissionIds
         )
         .equatable()
     }

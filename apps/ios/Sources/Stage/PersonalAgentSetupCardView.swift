@@ -197,7 +197,7 @@ struct PersonalAgentSetupCardView: View {
                                 .strokeBorder(palette.hairline, lineWidth: hairlineWidth)
                         )
                     Image(systemName: "server.rack")
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(palette.fgSecondary)
                 }
                 .frame(width: 32, height: 32)

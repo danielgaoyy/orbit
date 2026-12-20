@@ -359,10 +359,15 @@ extension OrbitIosStore {
     /// Runs a quick git command (like `git push` or `git checkout -b <branch>`) in the active host PTY terminal.
     public func runGitCommandInTerminal(_ command: String) {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, let hid = selectedHostId else { return }
+        let epoch = hostSelectionEpoch
         openTerminal()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.sendTerminalKeys(trimmed + "\r")
+            guard let self,
+                  self.selectedHostId == hid,
+                  self.hostSelectionEpoch == epoch,
+                  self.activeSheet?.isPty == true else { return }
+            self.sendTerminalKeys(trimmed + "\r")
         }
     }
 }

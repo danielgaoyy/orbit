@@ -153,7 +153,9 @@ public final class OrbitCoreEventBridge: MobileCoreListener, @unchecked Sendable
                 self?.drainOnMain()
             }
         case let .delayed(nanoseconds):
-            let clampedNs = Int(min(nanoseconds, 100_000_000))
+            // Clamp only against Int/DispatchTime arithmetic overflow while honoring
+            // caller-configured coalesce windows (including windows > 100ms).
+            let clampedNs = Int(min(nanoseconds, UInt64(Int.max / 2)))
             DispatchQueue.main.asyncAfter(deadline: .now() + .nanoseconds(clampedNs)) { [weak self] in
                 self?.drainOnMain()
             }

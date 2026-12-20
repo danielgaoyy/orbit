@@ -56,6 +56,16 @@ public struct WorkspaceScriptsSheet: View {
         return store.selectedHostId
     }
 
+    private var isExplicitHostScoped: Bool {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return explicit?.isEmpty == false
+    }
+
+    private var scriptsLoadTaskKey: String {
+        let epochKey: UInt64 = isExplicitHostScoped ? 0 : store.hostSelectionEpoch
+        return "\(effectiveHostId ?? "")::\(workspaceId)::\(epochKey)"
+    }
+
     private var scripts: [FfiWorkspaceScriptInfo] {
         confirmedScripts ?? scriptSnapshot ?? []
     }
@@ -198,7 +208,7 @@ public struct WorkspaceScriptsSheet: View {
                     .foregroundStyle(palette.primary)
                 }
             }
-            .task(id: "\(effectiveHostId ?? "")::\(workspaceId)::\(store.hostSelectionEpoch)") {
+            .task(id: scriptsLoadTaskKey) {
                 cancelInFlightTasks()
                 confirmedScripts = nil
                 hasConfirmedList = false
@@ -614,33 +624,34 @@ public struct WorkspaceScriptsSheet: View {
             return
         }
 
-        // Wait reactively for `scriptSnapshot` updates with a single fallback re-fetch and bounded timeout.
+        // Wait reactively for `scriptSnapshot` updates with bounded fallback re-polls at 1.5s, 3.0s, and 4.5s.
         toggleTimeoutTask?.cancel()
         toggleTimeoutTask = Task {
-            do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
-            guard !Task.isCancelled,
-                  pendingToggle?.requestId == requestId,
-                  store.isScopeCurrent(scope),
-                  effectiveHostId == scope.hostId else { return }
+            for _ in 0..<3 {
+                do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
+                guard !Task.isCancelled,
+                      pendingToggle?.requestId == requestId,
+                      store.isScopeCurrent(scope),
+                      effectiveHostId == scope.hostId else { return }
 
-            let refetch = await store.fetchWorkspaceScriptsConfirmed(
-                hostId: scope.hostId,
-                workspaceId: targetWorkspace
-            )
-            guard !Task.isCancelled,
-                  pendingToggle?.requestId == requestId,
-                  store.isScopeCurrent(scope),
-                  effectiveHostId == scope.hostId else { return }
+                let refetch = await store.fetchWorkspaceScriptsConfirmed(
+                    hostId: scope.hostId,
+                    workspaceId: targetWorkspace
+                )
+                guard !Task.isCancelled,
+                      pendingToggle?.requestId == requestId,
+                      store.isScopeCurrent(scope),
+                      effectiveHostId == scope.hostId else { return }
 
-            if case let .success(fetched) = refetch {
-                confirmedScripts = fetched
-                hasConfirmedList = true
-                if reconcilePendingToggle(with: fetched) {
-                    return
+                if case let .success(fetched) = refetch {
+                    confirmedScripts = fetched
+                    hasConfirmedList = true
+                    if reconcilePendingToggle(with: fetched) {
+                        return
+                    }
                 }
             }
 
-            do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
             guard !Task.isCancelled,
                   pendingToggle?.requestId == requestId,
                   store.isScopeCurrent(scope),

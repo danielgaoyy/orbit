@@ -190,7 +190,7 @@ struct OrbitMacDiagramBlockView: View, Equatable {
 
     static func == (lhs: OrbitMacDiagramBlockView, rhs: OrbitMacDiagramBlockView) -> Bool {
         lhs.store === rhs.store
-            && lhs.onRenderDiagram == nil && rhs.onRenderDiagram == nil
+            && (lhs.onRenderDiagram == nil) == (rhs.onRenderDiagram == nil)
             && lhs.isStreaming == rhs.isStreaming
             && lhs.language == rhs.language
             && lhs.palette.isDark == rhs.palette.isDark
@@ -315,6 +315,7 @@ struct OrbitMacDiagramBlockView: View, Equatable {
                             openLightbox(svg: svg, previewImage: image, naturalSize: entry?.logicalSize ?? image.size)
                         }
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 .frame(maxWidth: .infinity)
                 .background(palette.elevated)
                 .help(OrbitL10n.tr("Double-click to expand diagram"))
@@ -494,6 +495,7 @@ struct OrbitMacDiagramBlockView: View, Equatable {
                     .padding(.vertical, 12)
                     .textSelection(.enabled)
             }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         }
     }
 
@@ -506,7 +508,8 @@ struct OrbitMacDiagramBlockView: View, Equatable {
             lineCount: lines.count,
             codeFontSize: roundedFontSize,
             isDark: palette.isDark,
-            highlightQuery: highlightQuery
+            highlightQuery: highlightQuery,
+            skipCacheWrite: isStreaming
         ) {
             if lines.isEmpty {
                 var plain = AttributedString(source)

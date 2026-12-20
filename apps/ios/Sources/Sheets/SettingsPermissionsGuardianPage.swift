@@ -12,9 +12,11 @@ struct OrbitSettingsPermissionsGuardianPage: View {
         let hostId: String
         let rootEpoch: UInt64
         let hostEpoch: UInt64
+        let projectCwd: String?
     }
 
     @State private var loadedHostId: String?
+    @State private var selectedProjectCwd: String = ""
     @State private var guardianLoadError: String?
     @State private var loadGeneration: UInt64 = 0
     @State private var guardianSnapshot: GuardianConfigSnapshotView? = nil
@@ -30,12 +32,28 @@ struct OrbitSettingsPermissionsGuardianPage: View {
 
     private static let rowInsets = EdgeInsets(top: 10, leading: OrbitSpacing.lg, bottom: 10, trailing: OrbitSpacing.lg)
 
-    private var currentScope: Scope {
-        Scope(hostId: hostId, rootEpoch: rootEpoch, hostEpoch: store.hostSelectionEpoch)
+    private func resolveEffectiveProjectCwd(in cwds: [String]) -> String? {
+        let clean = selectedProjectCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty, clean != "~", cwds.contains(clean) {
+            return clean
+        }
+        if hostId == store.selectedHostId {
+            let active = store.activeCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !active.isEmpty, active != "~" {
+                return active
+            }
+        }
+        return cwds.first
+    }
+
+    private func currentScope(projectCwd: String?) -> Scope {
+        Scope(hostId: hostId, rootEpoch: rootEpoch, hostEpoch: store.hostSelectionEpoch, projectCwd: projectCwd)
     }
 
     var body: some View {
-        let scope = currentScope
+        let hostCwds = orbitCollectHostProjectCwds(store: store, hostId: hostId)
+        let activeProjectCwd = resolveEffectiveProjectCwd(in: hostCwds)
+        let scope = currentScope(projectCwd: activeProjectCwd)
 
         List {
             if hostId.isEmpty {
@@ -70,14 +88,14 @@ struct OrbitSettingsPermissionsGuardianPage: View {
                 }
 
                 // 3. Saved Permission Rules
-                permissionRulesSection
+                permissionRulesSection(hostCwds: hostCwds, activeProjectCwd: activeProjectCwd)
             }
         }
         .orbitSubpageListStyle(palette)
         .refreshable {
             OrbitHaptics.trigger(.selection)
             await OrbitSettingsRefreshHelper.settle {
-                await loadAll()
+                await loadAll(projectCwd: activeProjectCwd)
             }
         }
         .navigationTitle(OrbitL10n.tr("Permissions & Guardian"))
@@ -89,12 +107,13 @@ struct OrbitSettingsPermissionsGuardianPage: View {
             loading = false
             if loadedHostId != hostId {
                 loadedHostId = hostId
+                selectedProjectCwd = activeProjectCwd ?? ""
                 guardianSnapshot = (hostId == store.selectedHostId) ? store.guardianConfigSnapshot : nil
                 rules = (hostId == store.selectedHostId) ? store.permissionRules : []
             }
             errorText = nil
             guardianLoadError = nil
-            await loadAll()
+            await loadAll(projectCwd: activeProjectCwd)
         }
         .onDisappear {
             cancelMutationTasks()
@@ -104,13 +123,27 @@ struct OrbitSettingsPermissionsGuardianPage: View {
             loading = false
         }
         .sheet(isPresented: $isAddRulePresented) {
-            OrbitAddPermissionRuleSheet(store: store, hostId: hostId) { saved in
+            let expectedHostId = hostId
+            let expectedScopeNonce = scopeNonce
+            OrbitAddPermissionRuleSheet(
+                store: store,
+                hostId: expectedHostId,
+                initialProjectCwd: activeProjectCwd
+            ) { saved in
+                guard hostId == expectedHostId, scopeNonce == expectedScopeNonce else { return }
+                if saved.scopeKind == .project,
+                   let savedCwd = saved.projectCwd?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !savedCwd.isEmpty,
+                   savedCwd != activeProjectCwd {
+                    selectedProjectCwd = savedCwd
+                    return
+                }
                 if let idx = rules.firstIndex(where: { $0.id == saved.id }) {
                     rules[idx] = saved
                 } else {
                     rules.insert(saved, at: 0)
                 }
-                if hostId == store.selectedHostId {
+                if expectedHostId == store.selectedHostId {
                     store.permissionRules = rules
                 }
             }
@@ -165,22 +198,34 @@ struct OrbitSettingsPermissionsGuardianPage: View {
                 .orbitSubpageRowSurface(palette, focusKey: "permissions_guardian", activeFocusKey: focusKey, insets: Self.rowInsets)
 
                 if cfg.enabled {
-                    HStack(spacing: OrbitSpacing.sm) {
-                        Text(OrbitL10n.tr("Max Auto-Approve Risk"))
-                            .font(OrbitTypography.subhead(.regular))
-                            .foregroundStyle(palette.fgPrimary)
-                        Spacer(minLength: OrbitSpacing.xs)
+                    let riskButtons = HStack(spacing: OrbitSpacing.sm) {
+                        riskChip(label: OrbitL10n.tr("guardian.riskLow", defaultValue: "Low"), level: .low, current: cfg.autoApproveMaxRisk) {
+                            var next = cfg
+                            next.autoApproveMaxRisk = .low
+                            saveGuardian(next)
+                        }
+                        riskChip(label: OrbitL10n.tr("guardian.riskMedium", defaultValue: "Medium"), level: .medium, current: cfg.autoApproveMaxRisk) {
+                            var next = cfg
+                            next.autoApproveMaxRisk = .medium
+                            saveGuardian(next)
+                        }
+                    }
+
+                    ViewThatFits(in: .horizontal) {
                         HStack(spacing: OrbitSpacing.sm) {
-                            riskChip(label: OrbitL10n.tr("guardian.riskLow", defaultValue: "Low"), level: .low, current: cfg.autoApproveMaxRisk) {
-                                var next = cfg
-                                next.autoApproveMaxRisk = .low
-                                saveGuardian(next)
-                            }
-                            riskChip(label: OrbitL10n.tr("guardian.riskMedium", defaultValue: "Medium"), level: .medium, current: cfg.autoApproveMaxRisk) {
-                                var next = cfg
-                                next.autoApproveMaxRisk = .medium
-                                saveGuardian(next)
-                            }
+                            Text(OrbitL10n.tr("Max Auto-Approve Risk"))
+                                .font(OrbitTypography.subhead(.regular))
+                                .foregroundStyle(palette.fgPrimary)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Spacer(minLength: OrbitSpacing.xs)
+                            riskButtons
+                        }
+
+                        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                            Text(OrbitL10n.tr("Max Auto-Approve Risk"))
+                                .font(OrbitTypography.subhead(.regular))
+                                .foregroundStyle(palette.fgPrimary)
+                            riskButtons
                         }
                     }
                     .orbitSubpageRowSurface(
@@ -314,8 +359,40 @@ struct OrbitSettingsPermissionsGuardianPage: View {
         }
     }
 
-    private var permissionRulesSection: some View {
+    private func permissionRulesSection(hostCwds: [String], activeProjectCwd: String?) -> some View {
         Section {
+            if !hostCwds.isEmpty {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Text(OrbitL10n.tr("Project Filter"))
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(palette.fgSecondary)
+                    Spacer(minLength: OrbitSpacing.sm)
+                    if hostCwds.count > 1, let selected = activeProjectCwd {
+                        Picker(OrbitL10n.tr("Project Filter"), selection: Binding(
+                            get: { selected },
+                            set: { nextCwd in
+                                OrbitHaptics.trigger(.selection)
+                                selectedProjectCwd = nextCwd
+                            }
+                        )) {
+                            ForEach(hostCwds, id: \.self) { cwd in
+                                Text(orbitCompactPathLabel(cwd)).tag(cwd)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .tint(palette.primary)
+                    } else if let onlyCwd = activeProjectCwd {
+                        Text(orbitCompactPathLabel(onlyCwd))
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+            }
+
             if rules.isEmpty && !loading {
                 OrbitSubpageEmptyRow(
                     icon: "list.bullet.rectangle",
@@ -411,7 +488,7 @@ struct OrbitSettingsPermissionsGuardianPage: View {
     }
 
     @MainActor
-    private func loadAll() async {
+    private func loadAll(projectCwd: String?) async {
         let target = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return }
         let capturedNonce = scopeNonce
@@ -420,7 +497,8 @@ struct OrbitSettingsPermissionsGuardianPage: View {
         loading = true
         errorText = nil
         guardianLoadError = nil
-        let cwdParam: String? = (target == store.selectedHostId && store.activeCwd != "~") ? store.activeCwd : nil
+        let cleanCwd = projectCwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cwdParam: String? = (cleanCwd?.isEmpty == false && cleanCwd != "~") ? cleanCwd : nil
 
         let outcome = await store.runScopedCoreRpc(hostId: target) { core, hid in
             let guardian = Result { try core.getGuardianConfig(hostId: hid) }
@@ -527,6 +605,7 @@ struct OrbitSettingsPermissionsGuardianPage: View {
 private struct OrbitAddPermissionRuleSheet: View {
     @ObservedObject var store: OrbitIosStore
     let hostId: String
+    var initialProjectCwd: String? = nil
     let onSaved: (PermissionRuleRecord) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -725,8 +804,12 @@ private struct OrbitAddPermissionRuleSheet: View {
                 }
             }
             .onAppear {
-                if selectedProjectCwd.isEmpty, let initial = resolvedCwd {
-                    selectedProjectCwd = initial
+                if selectedProjectCwd.isEmpty {
+                    if let initial = initialProjectCwd, !initial.isEmpty, cwds.contains(initial) {
+                        selectedProjectCwd = initial
+                    } else if let fallback = resolvedCwd {
+                        selectedProjectCwd = fallback
+                    }
                 }
             }
             .onDisappear {

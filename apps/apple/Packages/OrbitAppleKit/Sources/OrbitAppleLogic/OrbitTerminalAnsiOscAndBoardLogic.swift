@@ -109,6 +109,38 @@ public enum OrbitAnsiParser {
         var i = 0
         while i < parts.count {
             let part = parts[i]
+            if part.contains(":") {
+                let sub = part.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+                if let lead = sub.first.flatMap(Int.init) {
+                    if lead == 38 || lead == 48 {
+                        let isFg = lead == 38
+                        if sub.count >= 3, let mode = Int(sub[1]) {
+                            if mode == 5, let idx = Int(sub[2]), let resolved = xterm256ToColor(idx) {
+                                if isFg { next.fg = resolved } else { next.bg = resolved }
+                            } else if mode == 2 {
+                                // ISO-8613-3 canonical form: `38:2:<colorspace>:R:G:B` (count >= 6),
+                                // or short form `38:2:R:G:B` (count == 5).
+                                let rgbStart: Int? = sub.count >= 6 ? 3 : (sub.count == 5 ? 2 : nil)
+                                if let s = rgbStart {
+                                    let r = UInt8(clamping: max(0, min(255, Int(sub[s]) ?? 0)))
+                                    let g = UInt8(clamping: max(0, min(255, Int(sub[s + 1]) ?? 0)))
+                                    let b = UInt8(clamping: max(0, min(255, Int(sub[s + 2]) ?? 0)))
+                                    let rgb = OrbitAnsiColor.rgb(r: r, g: g, b: b)
+                                    if isFg { next.fg = rgb } else { next.bg = rgb }
+                                }
+                            }
+                        }
+                    } else if lead == 4 {
+                        if sub.count >= 2, let uMode = Int(sub[1]) {
+                            next.underline = uMode != 0
+                        } else {
+                            next.underline = true
+                        }
+                    }
+                }
+                i += 1
+                continue
+            }
             let code: Int
             if part.isEmpty {
                 code = 0
@@ -288,7 +320,7 @@ public enum OrbitAnsiParser {
                 var j = escIdx + 2
                 while j < len {
                     let c = units[j]
-                    if c == 0x07 /* BEL */ {
+                    if c == 0x07 /* BEL */ || c == 0x9C /* C1 ST */ {
                         j += 1
                         break
                     }
@@ -299,6 +331,40 @@ public enum OrbitAnsiParser {
                     j += 1
                 }
                 i = j
+                continue
+            }
+            if nextCh == 0x50 /* 'P' DCS */
+                || nextCh == 0x58 /* 'X' SOS */
+                || nextCh == 0x5E /* '^' PM */
+                || nextCh == 0x5F /* '_' APC */ {
+                var j = escIdx + 2
+                while j < len {
+                    let c = units[j]
+                    if c == 0x9C /* C1 ST */ {
+                        j += 1
+                        break
+                    }
+                    if c == 0x1B && j + 1 < len && units[j + 1] == 0x5C /* ESC \ ST */ {
+                        j += 2
+                        break
+                    }
+                    j += 1
+                }
+                i = j
+                continue
+            }
+            if nextCh >= 0x20 && nextCh <= 0x2F {
+                // ECMA-48 nF escape sequences (e.g. `ESC ( B`, `ESC ) 0` from `tput sgr0`):
+                // intermediate bytes 0x20...0x2F followed by a final byte 0x30...0x7E.
+                var j = escIdx + 2
+                while j < len && units[j] >= 0x20 && units[j] <= 0x2F {
+                    j += 1
+                }
+                if j < len && units[j] >= 0x30 && units[j] <= 0x7E {
+                    i = j + 1
+                } else {
+                    i = j
+                }
                 continue
             }
             i = escIdx + 2
@@ -882,9 +948,14 @@ public enum OrbitSafeMarkdownInlineToken: Equatable, Hashable, Sendable {
 }
 
 public enum OrbitPluginUiSafety {
-    private static let inlineTokenRegex = try? NSRegularExpression(
-        pattern: #"(`[^`]+`|\*\*[^*]+\*\*|\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\))"#
-    )
+    private static func isInlineWhitespace(_ unit: UInt16) -> Bool {
+        switch unit {
+        case 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000:
+            return true
+        default:
+            return false
+        }
+    }
 
     /// Strictly validates URLs inside plugin UI blocks: only `http`, `https`, and `mailto`
     /// schemes are permitted; rejects control characters and >2048 char inputs.
@@ -910,45 +981,142 @@ public enum OrbitPluginUiSafety {
         }
     }
 
-    /// Pure, zero-HTML inline Markdown tokenizer (`plugin-ui-safety.ts:25-54`).
+    /// Pure, zero-HTML, guaranteed linear O(N) inline Markdown tokenizer (`plugin-ui-safety.ts:25-54`)
+    /// immune to catastrophic regex backtracking on unclosed links or repeated delimiters.
     public static func tokenizeSafeMarkdownLine(_ line: String) -> [OrbitSafeMarkdownInlineToken] {
-        guard let regex = inlineTokenRegex else {
-            return line.isEmpty ? [] : [.text(line)]
-        }
-        let fullRange = NSRange(line.startIndex..<line.endIndex, in: line)
-        let matches = regex.matches(in: line, options: [], range: fullRange)
+        guard !line.isEmpty else { return [] }
+        let units = Array(line.utf16)
+        let count = units.count
         var tokens: [OrbitSafeMarkdownInlineToken] = []
-        var cursor = line.startIndex
+        var textStart = 0
+        var i = 0
+        var noMoreBacktick = false
+        var noMoreDoubleStar = false
+        var noMoreCloseBracket = false
+        var lastFailedCloseBracket = -1
 
-        for match in matches {
-            guard let matchRange = Range(match.range, in: line) else { continue }
-            if matchRange.lowerBound > cursor {
-                tokens.append(.text(String(line[cursor..<matchRange.lowerBound])))
+        func slice(_ start: Int, _ end: Int) -> String {
+            String(decoding: units[start..<end], as: UTF16.self)
+        }
+
+        func flushText(upTo end: Int) {
+            if end > textStart {
+                tokens.append(.text(slice(textStart, end)))
             }
-            let full = String(line[matchRange])
-            if full.hasPrefix("`") && full.hasSuffix("`") && full.count >= 2 {
-                tokens.append(.code(String(full.dropFirst().dropLast())))
-            } else if full.hasPrefix("**") && full.hasSuffix("**") && full.count >= 4 {
-                tokens.append(.strong(String(full.dropFirst(2).dropLast(2))))
-            } else if match.range(at: 2).location != NSNotFound,
-                      match.range(at: 3).location != NSNotFound,
-                      let labelRange = Range(match.range(at: 2), in: line),
-                      let urlRange = Range(match.range(at: 3), in: line)
-            {
-                let label = String(line[labelRange])
-                let url = String(line[urlRange])
-                if isSafePluginUrl(url) {
-                    tokens.append(.link(label: label, href: url))
+        }
+
+        while i < count {
+            let u = units[i]
+
+            // 1. Inline code: `[^`]+`
+            if u == 0x60 /* '`' */, !noMoreBacktick {
+                var j = i + 1
+                while j < count && units[j] != 0x60 {
+                    j += 1
+                }
+                if j < count {
+                    if j > i + 1 {
+                        flushText(upTo: i)
+                        tokens.append(.code(slice(i + 1, j)))
+                        i = j + 1
+                        textStart = i
+                        continue
+                    }
                 } else {
-                    tokens.append(.text(label))
+                    noMoreBacktick = true
                 }
             }
-            cursor = matchRange.upperBound
+
+            // 2. Strong: **[^*]+**
+            if u == 0x2A /* '*' */, i + 1 < count, units[i + 1] == 0x2A, !noMoreDoubleStar {
+                var j = i + 2
+                while j < count && units[j] != 0x2A {
+                    j += 1
+                }
+                if j + 1 < count && units[j] == 0x2A && units[j + 1] == 0x2A {
+                    if j > i + 2 {
+                        flushText(upTo: i)
+                        tokens.append(.strong(slice(i + 2, j)))
+                        i = j + 2
+                        textStart = i
+                        continue
+                    }
+                } else if j >= count {
+                    noMoreDoubleStar = true
+                }
+            }
+
+            // 3. Markdown link: [label](url) with single-level balanced parens, strict O(N)
+            if u == 0x5B /* '[' */, !noMoreCloseBracket, i >= lastFailedCloseBracket {
+                var closeBracket = i + 1
+                while closeBracket < count && units[closeBracket] != 0x5D /* ']' */ {
+                    closeBracket += 1
+                }
+                if closeBracket >= count {
+                    noMoreCloseBracket = true
+                } else if closeBracket > i + 1,
+                          closeBracket + 1 < count,
+                          units[closeBracket + 1] == 0x28 /* '(' */ {
+                    let urlStart = closeBracket + 2
+                    var p = urlStart
+                    var validUrlBody = true
+                    while p < count {
+                        let ch = units[p]
+                        if ch == 0x29 /* ')' */ {
+                            break
+                        }
+                        if isInlineWhitespace(ch) {
+                            validUrlBody = false
+                            break
+                        }
+                        if ch == 0x28 /* '(' */ {
+                            p += 1
+                            var closedInner = false
+                            while p < count {
+                                let innerCh = units[p]
+                                if innerCh == 0x29 /* ')' */ {
+                                    p += 1
+                                    closedInner = true
+                                    break
+                                }
+                                if innerCh == 0x28 || isInlineWhitespace(innerCh) {
+                                    break
+                                }
+                                p += 1
+                            }
+                            if !closedInner {
+                                validUrlBody = false
+                                break
+                            }
+                        } else {
+                            p += 1
+                        }
+                    }
+
+                    if validUrlBody && p < count && units[p] == 0x29 && p > urlStart {
+                        let label = slice(i + 1, closeBracket)
+                        let url = slice(urlStart, p)
+                        flushText(upTo: i)
+                        if isSafePluginUrl(url) {
+                            tokens.append(.link(label: label, href: url))
+                        } else {
+                            tokens.append(.text(label))
+                        }
+                        i = p + 1
+                        textStart = i
+                        continue
+                    } else {
+                        lastFailedCloseBracket = closeBracket + 1
+                    }
+                } else {
+                    lastFailedCloseBracket = closeBracket + 1
+                }
+            }
+
+            i += 1
         }
 
-        if cursor < line.endIndex {
-            tokens.append(.text(String(line[cursor..<line.endIndex])))
-        }
+        flushText(upTo: count)
         return tokens
     }
 }

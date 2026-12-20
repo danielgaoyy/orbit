@@ -603,7 +603,7 @@ struct OrbitSettingsFeedbackBanner: View {
     init(
         message: String,
         tone: OrbitSettingsBadgeTone = .danger,
-        onRetry: @escaping () -> Void,
+        onRetry: (() -> Void)?,
         onDismiss: (() -> Void)? = nil
     ) {
         self.message = message

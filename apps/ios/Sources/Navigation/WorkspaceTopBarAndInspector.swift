@@ -175,6 +175,7 @@ struct WorkspaceTopBar: View {
     fileprivate var precomputedContext: WorkspaceHeaderContext? = nil
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
         store: OrbitIosStore,
@@ -356,6 +357,7 @@ struct WorkspaceTopBar: View {
                                 store: store,
                                 palette: palette,
                                 canShowInlineInspector: canShowInlineInspector,
+                                reduceMotion: reduceMotion,
                                 ctx: ctx,
                                 isWideBriefingLayout: isWideBriefingLayout,
                                 isBriefingRailVisible: isBriefingRailVisible,
@@ -411,6 +413,7 @@ struct PadMultiTabInspectorView: View {
     @ObservedObject var store: OrbitIosStore
     var trailingOcclusionInset: CGFloat = 0
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var inspectorDockMetrics = OrbitStageDockMetrics()
 
     private var availableTabs: [OrbitPadInspectorTab] {
@@ -447,7 +450,7 @@ struct PadMultiTabInspectorView: View {
                                     } else if tab == .files && store.workspaceFilesList.isEmpty {
                                         store.refreshWorkspaceFiles()
                                     } else if tab == .board, let wsId = store.activeWorkspace?.workspaceId {
-                                        store.fetchWorkspaceBoardAndEvents(wsId)
+                                        store.fetchWorkspaceBoardAndEvents(wsId, hostId: store.selectedHostId)
                                     }
                                 } label: {
                                     HStack(spacing: 4) {
@@ -485,7 +488,7 @@ struct PadMultiTabInspectorView: View {
                         }
                     }
                     .onChange(of: store.padInspectorTab) { _, nextTab in
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                        OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
                             proxy.scrollTo(nextTab, anchor: .center)
                         }
                     }
@@ -493,7 +496,7 @@ struct PadMultiTabInspectorView: View {
 
                 Button {
                     store.hapticLight()
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
                         store.closeInlineInspector()
                     }
                 } label: {
@@ -521,12 +524,21 @@ struct PadMultiTabInspectorView: View {
                 GitDiffInspectorView(store: store)
             case .board:
                 if let wsId = store.activeWorkspace?.workspaceId {
-                    WorkspaceBoardPanel(store: store, workspaceId: wsId)
+                    WorkspaceBoardPanel(store: store, workspaceId: wsId, hostId: store.selectedHostId)
                 } else {
                     SessionOverviewPanel(store: store)
                 }
             case .files:
-                WorkspaceFilesPanel(store: store, initialPath: store.activeWorkspaceFilePath)
+                WorkspaceFilesPanel(
+                    store: store,
+                    initialPath: store.activeWorkspaceFilePath,
+                    onOpenDiff: { path, _, _ in
+                        store.jumpToDiffFilePath = path
+                        store.refreshGitReview()
+                        store.padInspectorTab = .diff
+                        store.syncSidePanelScopeOpenTab(.diff, targetId: path)
+                    }
+                )
             case .sideQuestion:
                 SideQuestionPanel(store: store)
             case .subagent:
@@ -536,7 +548,7 @@ struct PadMultiTabInspectorView: View {
                         target: target,
                         isInlinePane: true,
                         onClose: {
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                            OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
                                 store.sidePanelScopeStore.closeTab(id: "subagent:\(target.id)")
                                 store.inlineSubagentInspectorTarget = nil
                                 store.padInspectorTab = .overview

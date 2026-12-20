@@ -463,8 +463,12 @@ public struct OrbitMacWorktreeHandoffSheet: View {
                     )
                 )
             }
+            guard !Task.isCancelled else { return }
             preview = fetched
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             preview = nil
             errorMessage = error.localizedDescription
         }
@@ -498,7 +502,7 @@ public struct OrbitMacWorktreeHandoffSheet: View {
             }
             outcome = result
             await store.refreshGitReview(staged: false)
-            await store.fleet.refreshHostDetail(hostId: request.hostId, core: core)
+            await store.refreshAndReconcileHostDetail(hostId: request.hostId, core: core)
             await store.fleet.refreshSidebar(core: core)
             store.syncDerivedActiveState()
 

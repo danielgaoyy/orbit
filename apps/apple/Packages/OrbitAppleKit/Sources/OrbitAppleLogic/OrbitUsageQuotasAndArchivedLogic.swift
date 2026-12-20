@@ -548,16 +548,15 @@ public enum OrbitUsageQuotasLogic {
             visibleCountByProvider[p, default: 0] += 1
         }
 
-        var forecastMap: [String: OrbitQuotaForecastInput] = [:]
+        var exactForecastMap: [String: OrbitQuotaForecastInput] = [:]
+        var wildcardForecastMap: [String: OrbitQuotaForecastInput] = [:]
         for fc in forecasts {
             let normSlot = normalizeSlotId(fc.accountSlotId)
-            let p = fc.providerSlug.lowercased()
-            forecastMap["\(p)::\(normSlot)::\(fc.windowLabel)"] = fc
-            if !normSlot.isEmpty {
-                let fallbackKey = "\(p)::::\(fc.windowLabel)"
-                if forecastMap[fallbackKey] == nil {
-                    forecastMap[fallbackKey] = fc
-                }
+            let p = OrbitAgentLogic.normalizedProviderId(fc.providerSlug)
+            exactForecastMap["\(p)::\(normSlot)::\(fc.windowLabel)"] = fc
+            let wildcardKey = "\(p)::\(fc.windowLabel)"
+            if wildcardForecastMap[wildcardKey] == nil {
+                wildcardForecastMap[wildcardKey] = fc
             }
         }
 
@@ -565,6 +564,7 @@ public enum OrbitUsageQuotasLogic {
             let normSlot = normalizeSlotId(q.accountSlotId)
             let slotKey = normSlot.isEmpty ? "default" : normSlot
             let pKey = q.providerSlug.lowercased()
+            let canonicalPKey = OrbitAgentLogic.normalizedProviderId(q.providerSlug)
             let multiAccount = (visibleCountByProvider[pKey] ?? 0) >= 2
             let acctLabel = q.accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
             let creditsText: String? = q.creditsRemaining.flatMap { c in
@@ -602,8 +602,10 @@ public enum OrbitUsageQuotasLogic {
                     let isUnknown = w.unknown || !w.usedPercent.isFinite
                     let remaining = isUnknown ? 0.0 : min(100.0, max(0.0, 100.0 - w.usedPercent))
                     let rounded = Int(remaining.rounded())
-                    let fc = forecastMap["\(pKey)::\(normSlot)::\(parsed.rawLabel)"]
-                        ?? forecastMap["\(pKey)::::\(parsed.rawLabel)"]
+                    // When multiple accounts exist for the same provider, strictly require an exact
+                    // slot forecast match so one slot's depletion never bleeds onto sibling slots.
+                    let fc = exactForecastMap["\(canonicalPKey)::\(normSlot)::\(parsed.rawLabel)"]
+                        ?? (multiAccount ? nil : wildcardForecastMap["\(canonicalPKey)::\(parsed.rawLabel)"])
                     let hasPace = !isUnknown
                         && fc != nil
                         && fc?.estimatedDepletionSecs != nil
@@ -706,38 +708,69 @@ public enum OrbitUsageQuotasLogic {
             var turns: UInt32
         }
 
+        func sanitizedCost(_ raw: Double) -> Double {
+            raw.isFinite ? max(0.0, raw) : 0.0
+        }
+
         var rows: [Acc] = []
         switch view {
         case .project:
-            rows = projects.map { p in
-                let base = OrbitPathLogic.basename(p.workspaceCwd)
-                let name = base.isEmpty ? p.workspaceCwd : base
-                return Acc(
-                    id: "proj::\(p.workspaceCwd)",
-                    label: name,
-                    providerSlug: nil,
-                    cost: p.costUsd,
-                    tokens: p.totalTokens,
-                    turns: p.turns
-                )
+            var idxByProj: [String: Int] = [:]
+            for p in projects {
+                let normPath = OrbitPathLogic.normalizePath(p.workspaceCwd)
+                let dedupeKey = normPath.isEmpty ? p.workspaceCwd : normPath
+                let safeCost = sanitizedCost(p.costUsd)
+                if let idx = idxByProj[dedupeKey] {
+                    rows[idx].cost += safeCost
+                    rows[idx].tokens = rows[idx].tokens &+ p.totalTokens
+                    rows[idx].turns = rows[idx].turns &+ p.turns
+                } else {
+                    let base = OrbitPathLogic.basename(p.workspaceCwd)
+                    let name = base.isEmpty ? p.workspaceCwd : base
+                    idxByProj[dedupeKey] = rows.count
+                    rows.append(
+                        Acc(
+                            id: "proj::\(dedupeKey)",
+                            label: name,
+                            providerSlug: nil,
+                            cost: safeCost,
+                            tokens: p.totalTokens,
+                            turns: p.turns
+                        )
+                    )
+                }
             }
         case .model:
-            rows = models.map { m in
-                Acc(
-                    id: "model::\(m.providerSlug)::\(m.model)",
-                    label: m.model,
-                    providerSlug: m.providerSlug,
-                    cost: m.costUsd,
-                    tokens: m.totalTokens,
-                    turns: m.turns
-                )
+            var idxByModel: [String: Int] = [:]
+            for m in models {
+                let normProv = OrbitAgentLogic.normalizedProviderId(m.providerSlug)
+                let dedupeKey = "\(normProv)::\(m.model)"
+                let safeCost = sanitizedCost(m.costUsd)
+                if let idx = idxByModel[dedupeKey] {
+                    rows[idx].cost += safeCost
+                    rows[idx].tokens = rows[idx].tokens &+ m.totalTokens
+                    rows[idx].turns = rows[idx].turns &+ m.turns
+                } else {
+                    idxByModel[dedupeKey] = rows.count
+                    rows.append(
+                        Acc(
+                            id: "model::\(normProv)::\(m.model)",
+                            label: m.model,
+                            providerSlug: m.providerSlug,
+                            cost: safeCost,
+                            tokens: m.totalTokens,
+                            turns: m.turns
+                        )
+                    )
+                }
             }
         case .provider:
             var idxByProv: [String: Int] = [:]
             for m in models {
-                let key = m.providerSlug.lowercased()
+                let key = OrbitAgentLogic.normalizedProviderId(m.providerSlug)
+                let safeCost = sanitizedCost(m.costUsd)
                 if let idx = idxByProv[key] {
-                    rows[idx].cost += m.costUsd
+                    rows[idx].cost += safeCost
                     rows[idx].tokens = rows[idx].tokens &+ m.totalTokens
                     rows[idx].turns = rows[idx].turns &+ m.turns
                 } else {
@@ -747,7 +780,7 @@ public enum OrbitUsageQuotasLogic {
                             id: "prov::\(key)",
                             label: formatProviderLabel(m.providerSlug),
                             providerSlug: m.providerSlug,
-                            cost: m.costUsd,
+                            cost: safeCost,
                             tokens: m.totalTokens,
                             turns: m.turns
                         )

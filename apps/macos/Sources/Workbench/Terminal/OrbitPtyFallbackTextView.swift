@@ -21,6 +21,8 @@ final class OrbitPtyFallbackTextView: NSTextView {
     var onQueryBracketedPasteMode: (() -> Bool)?
     var onQueryApplicationCursorKeys: (() -> Bool)?
     var onQueryCursorOverlay: (() -> OrbitTerminalCursorOverlaySnapshot?)?
+    /// Defaults to `false` so European macOS Option combinations (`@|[]{}~\`) compose natively via IME/keymaps.
+    var optionAsMetaEnabled: Bool = false
 
     private lazy var terminalInputContext: NSTextInputContext = NSTextInputContext(client: self)
     private var imeMarkedText: String = ""
@@ -553,6 +555,20 @@ final class OrbitPtyFallbackTextView: NSTextView {
         }
 
         let appCursor = onQueryApplicationCursorKeys?() ?? false
+        let xtermModParam: Int = {
+            var code = 1
+            if flags.contains(.shift) { code += 1 }
+            if flags.contains(.option) { code += 2 }
+            if flags.contains(.control) { code += 4 }
+            return code
+        }()
+
+        func modifiedCursorSequence(letter: String) -> Data {
+            if xtermModParam > 1 {
+                return Data("\u{1B}[1;\(xtermModParam)\(letter)".utf8)
+            }
+            return Data((appCursor ? "\u{1B}O\(letter)" : "\u{1B}[\(letter)").utf8)
+        }
 
         switch event.keyCode {
         case 36, 76:
@@ -566,7 +582,11 @@ final class OrbitPtyFallbackTextView: NSTextView {
             }
             return
         case 117:
-            onRawInputBytes?(Data("\u{1B}[3~".utf8))
+            if xtermModParam > 1 {
+                onRawInputBytes?(Data("\u{1B}[3;\(xtermModParam)~".utf8))
+            } else {
+                onRawInputBytes?(Data("\u{1B}[3~".utf8))
+            }
             return
         case 48:
             if flags.contains(.shift) {
@@ -578,37 +598,37 @@ final class OrbitPtyFallbackTextView: NSTextView {
         case 53:
             onRawInputBytes?(Data([0x1B]))
             return
-        case 126:
-            onRawInputBytes?(Data((appCursor ? "\u{1B}OA" : "\u{1B}[A").utf8))
+        case 126: // Arrow Up
+            onRawInputBytes?(modifiedCursorSequence(letter: "A"))
             return
-        case 125:
-            onRawInputBytes?(Data((appCursor ? "\u{1B}OB" : "\u{1B}[B").utf8))
+        case 125: // Arrow Down
+            onRawInputBytes?(modifiedCursorSequence(letter: "B"))
             return
-        case 124:
-            if flags.contains(.option) {
-                onRawInputBytes?(Data("\u{1B}f".utf8))
-            } else {
-                onRawInputBytes?(Data((appCursor ? "\u{1B}OC" : "\u{1B}[C").utf8))
-            }
+        case 124: // Arrow Right
+            onRawInputBytes?(modifiedCursorSequence(letter: "C"))
             return
-        case 123:
-            if flags.contains(.option) {
-                onRawInputBytes?(Data("\u{1B}b".utf8))
-            } else {
-                onRawInputBytes?(Data((appCursor ? "\u{1B}OD" : "\u{1B}[D").utf8))
-            }
+        case 123: // Arrow Left
+            onRawInputBytes?(modifiedCursorSequence(letter: "D"))
             return
-        case 115:
-            onRawInputBytes?(Data((appCursor ? "\u{1B}OH" : "\u{1B}[H").utf8))
+        case 115: // Home
+            onRawInputBytes?(modifiedCursorSequence(letter: "H"))
             return
-        case 119:
-            onRawInputBytes?(Data((appCursor ? "\u{1B}OF" : "\u{1B}[F").utf8))
+        case 119: // End
+            onRawInputBytes?(modifiedCursorSequence(letter: "F"))
             return
         case 116:
-            onRawInputBytes?(Data("\u{1B}[5~".utf8))
+            if xtermModParam > 1 {
+                onRawInputBytes?(Data("\u{1B}[5;\(xtermModParam)~".utf8))
+            } else {
+                onRawInputBytes?(Data("\u{1B}[5~".utf8))
+            }
             return
         case 121:
-            onRawInputBytes?(Data("\u{1B}[6~".utf8))
+            if xtermModParam > 1 {
+                onRawInputBytes?(Data("\u{1B}[6;\(xtermModParam)~".utf8))
+            } else {
+                onRawInputBytes?(Data("\u{1B}[6~".utf8))
+            }
             return
         case 122: onRawInputBytes?(Data("\u{1B}OP".utf8)); return
         case 120: onRawInputBytes?(Data("\u{1B}OQ".utf8)); return
@@ -626,7 +646,8 @@ final class OrbitPtyFallbackTextView: NSTextView {
             break
         }
 
-        if flags.contains(.option), !flags.contains(.control),
+        if optionAsMetaEnabled,
+           flags.contains(.option), !flags.contains(.control),
            let chars = event.characters, !chars.isEmpty,
            let unmod = event.charactersIgnoringModifiers, !unmod.isEmpty,
            unmod.allSatisfy({ $0.isASCII }) {

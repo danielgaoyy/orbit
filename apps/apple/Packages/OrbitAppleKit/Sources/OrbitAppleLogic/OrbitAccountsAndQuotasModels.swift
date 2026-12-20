@@ -567,12 +567,17 @@ public enum OrbitAccountsQuotaLogic {
         return full.count > 18 ? String(full.prefix(17)) + "…" : full
     }
 
+    private static func canonicalProvider(_ raw: String) -> String {
+        OrbitAgentLogic.normalizedProviderId(raw)
+    }
+
     public static func findQuotaSnapshot(
         for slot: OrbitAccountSlotRecord,
         in quotas: [OrbitQuotaSnapshotRecord]
     ) -> OrbitQuotaSnapshotRecord? {
         let isDefault = slot.isSystemDefault || slot.slotId == defaultSlotId
-        for q in quotas where q.provider == slot.provider {
+        let slotProvider = canonicalProvider(slot.provider)
+        for q in quotas where canonicalProvider(q.provider) == slotProvider {
             if isDefault {
                 if q.accountSlotId == nil || q.accountSlotId?.isEmpty == true || q.accountSlotId == defaultSlotId {
                     return q
@@ -641,7 +646,8 @@ public enum OrbitAccountsQuotaLogic {
         provider: String,
         model: String
     ) -> [OrbitQuotaWindowRecord] {
-        if provider == "antigravity" || provider == "agy" {
+        let canonical = canonicalProvider(provider)
+        if canonical == "antigravity" {
             let isGemini = model.contains("gemini")
             let isClaudeOrGpt = model.contains("claude") || model.contains("opus")
                 || model.contains("sonnet") || model.contains("haiku") || model.contains("gpt")
@@ -663,7 +669,7 @@ public enum OrbitAccountsQuotaLogic {
                 if !matched.isEmpty { return matched }
             }
         }
-        if provider == "claude_code" || provider == "claude" {
+        if canonical == "claude_code" {
             if !model.contains("opus") && (model.contains("sonnet") || model.contains("haiku")) {
                 let matched = windows.filter { !$0.label.lowercased().contains("opus") }
                 if !matched.isEmpty { return matched }
@@ -679,17 +685,17 @@ public enum OrbitAccountsQuotaLogic {
         preferWeekly: Bool = false
     ) -> (remainingPercent: Int?, isWeekly: Bool) {
         guard !windows.isEmpty else { return (nil, false) }
-        let normProvider = (provider ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normProvider = canonicalProvider(provider ?? "")
         let normModel = (model ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         let hasModelPool: Bool = {
             guard !normModel.isEmpty else { return false }
-            if normProvider == "antigravity" || normProvider == "agy" {
+            if normProvider == "antigravity" {
                 return normModel.contains("gemini") || normModel.contains("claude")
                     || normModel.contains("opus") || normModel.contains("sonnet")
                     || normModel.contains("haiku") || normModel.contains("gpt")
             }
-            if normProvider == "claude_code" || normProvider == "claude" {
+            if normProvider == "claude_code" {
                 return normModel.contains("opus") || normModel.contains("sonnet") || normModel.contains("haiku")
             }
             return false
@@ -700,7 +706,7 @@ public enum OrbitAccountsQuotaLogic {
             return minRemainingOverKnownWindows(relevant, preferWeekly: preferWeekly)
         }
 
-        if normProvider == "antigravity" || normProvider == "agy" {
+        if normProvider == "antigravity" {
             var gemini: [OrbitQuotaWindowRecord] = []
             var claudeGpt: [OrbitQuotaWindowRecord] = []
             var shared: [OrbitQuotaWindowRecord] = []
@@ -730,7 +736,7 @@ public enum OrbitAccountsQuotaLogic {
             }
         }
 
-        if normProvider == "claude_code" || normProvider == "claude" {
+        if normProvider == "claude_code" {
             let general = windows.filter { !$0.label.lowercased().contains("opus") }
             let cand = minRemainingOverKnownWindows(general, preferWeekly: preferWeekly)
             if cand.remainingPercent != nil { return cand }
@@ -781,7 +787,8 @@ public enum OrbitAccountsQuotaLogic {
         if let rem = remaining, rem <= 0 { return true }
         if let cooldownUntil = slot.cooldownUntilMs, cooldownUntil > nowMs { return true }
         if slot.authState == .exhausted {
-            let isMultiPool = slot.provider == "antigravity" || slot.provider == "claude_code"
+            let normProv = canonicalProvider(slot.provider)
+            let isMultiPool = normProv == "antigravity" || normProv == "claude_code"
             if isMultiPool,
                let m = model?.trimmingCharacters(in: .whitespacesAndNewlines),
                !m.isEmpty,
@@ -861,10 +868,11 @@ public enum OrbitAccountsQuotaLogic {
             }
         }
 
+        let normProvider = canonicalProvider(provider)
         let group: String? = {
             guard let prefix = rawPrefix else { return nil }
             let lower = prefix.lowercased()
-            if redundantPrefixes[provider]?.contains(lower) == true { return nil }
+            if redundantPrefixes[normProvider]?.contains(lower) == true { return nil }
             if lower == "claude and gpt models" { return "Claude & GPT Models" }
             return prefix
         }()

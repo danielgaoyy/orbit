@@ -149,7 +149,8 @@ public struct OrbitMacEditablePlanApprovalCard: View {
         self.agentId = agentId
         self.externalShortcutState = externalShortcutState
 
-        let cached = OrbitPlanDraftCache.shared.entry(for: requestId)
+        let cacheKey = Self.draftCacheKey(hostId: hostId, agentId: agentId, requestId: requestId)
+        let cached = OrbitPlanDraftCache.shared.entry(for: cacheKey)
         _draft = State(initialValue: cached ?? OrbitPlanDraftCache.Entry(markdown: planPayload.planMarkdown))
         let targetScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
         _markdownRouter = State(initialValue: OrbitMacStageActionRouter(
@@ -167,6 +168,14 @@ public struct OrbitMacEditablePlanApprovalCard: View {
             },
             store: store
         ))
+    }
+
+    private static func draftCacheKey(hostId: String, agentId: String, requestId: String) -> String {
+        "\(hostId)::\(agentId)::\(requestId)"
+    }
+
+    private var draftCacheKey: String {
+        Self.draftCacheKey(hostId: hostId, agentId: agentId, requestId: requestId)
     }
 
     private var normalizedOriginalMarkdown: String {
@@ -546,15 +555,15 @@ public struct OrbitMacEditablePlanApprovalCard: View {
             }
         }
         .environment(\.orbitPalette, palette)
-        .onChange(of: requestId) { _, nextRequestId in
-            let restored = OrbitPlanDraftCache.shared.entry(for: nextRequestId)
+        .onChange(of: draftCacheKey) { _, nextCacheKey in
+            let restored = OrbitPlanDraftCache.shared.entry(for: nextCacheKey)
                 ?? OrbitPlanDraftCache.Entry(markdown: planPayload.planMarkdown)
             draft = restored
             parsedPreviewBlocks = nil
             submittingAction = nil
         }
         .onChange(of: draft) { _, nextDraft in
-            OrbitPlanDraftCache.shared.save(nextDraft, for: requestId)
+            OrbitPlanDraftCache.shared.save(nextDraft, for: draftCacheKey)
         }
         .onDisappear {
             if externalShortcutState == nil {
@@ -612,6 +621,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
             return trimmed.isEmpty ? nil : trimmed
         }()
 
+        let cacheKey = draftCacheKey
         Task { @MainActor in
             let ok = await store.resolvePlanApprovalWithEdits(
                 hostId: hostId,
@@ -621,8 +631,8 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                 editedPlanMarkdown: editedMarkdown,
                 feedback: feedbackText
             )
-            if ok && !isReject {
-                OrbitPlanDraftCache.shared.remove(for: requestId)
+            if ok {
+                OrbitPlanDraftCache.shared.remove(for: cacheKey)
             }
             submittingAction = nil
         }

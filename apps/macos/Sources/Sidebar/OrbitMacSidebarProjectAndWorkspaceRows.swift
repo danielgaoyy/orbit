@@ -49,7 +49,7 @@ struct OrbitMacProjectHeaderRow: View, Equatable {
                         placeholder: OrbitL10n.tr("Project name"),
                         fontSize: sizing.titleFontSize,
                         fontWeight: .medium,
-                        textColor: palette.isDark ? .orbitHex("#F1F2F7") : .orbitHex("#14161D"),
+                        textColor: NSColor(palette.fgPrimary),
                         onCommit: { newName in
                             router.commitInlineRenameProject(
                                 projectId: model.projectId,
@@ -309,7 +309,7 @@ struct OrbitMacWorkspaceHeaderRow: View, Equatable {
                         placeholder: OrbitL10n.tr("Workspace title"),
                         fontSize: sizing.titleFontSize,
                         fontWeight: .medium,
-                        textColor: palette.isDark ? .orbitHex("#F1F2F7") : .orbitHex("#14161D"),
+                        textColor: NSColor(palette.fgPrimary),
                         onCommit: { newTitle in
                             router.commitInlineRenameWorkspace(
                                 hostId: model.hostId,
@@ -496,17 +496,17 @@ struct OrbitMacWorkspaceHeaderRow: View, Equatable {
         case .awaitingPermission:
             Circle()
                 .fill(palette.warning)
-                .frame(width: 6.5, height: 6.5)
+                .frame(width: 6, height: 6)
         case .error:
             Circle()
                 .fill(palette.danger)
-                .frame(width: 6.5, height: 6.5)
+                .frame(width: 6, height: 6)
         case .running:
             OrbitMacSidebarSpinner(size: 12)
         case .unread:
             Circle()
                 .fill(palette.accentSky)
-                .frame(width: 6.5, height: 6.5)
+                .frame(width: 6, height: 6)
         case .timer:
             Image(systemName: "alarm")
                 .font(.system(size: 12, weight: .medium))

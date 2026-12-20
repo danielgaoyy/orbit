@@ -170,6 +170,7 @@ struct OrbitMacMathBlockView: View, Equatable {
                 .padding(.vertical, 14)
                 .frame(minWidth: 120, maxWidth: .infinity, alignment: .center)
             }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             .frame(maxWidth: .infinity)
 
             OrbitMacStageCopyButton(text: latex, label: OrbitL10n.tr("Copy LaTeX"), showTextLabel: true)

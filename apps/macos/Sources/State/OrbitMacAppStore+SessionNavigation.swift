@@ -38,9 +38,7 @@ extension OrbitMacAppStore {
             }
         }
         let liveHostIds = Set(fleet.hosts.map(\.hostId))
-        if !liveHostIds.isEmpty {
-            pruneRemovedHosts(keeping: liveHostIds)
-        }
+        pruneRemovedHosts(keeping: liveHostIds)
         if capturedScope == nil,
            isDraftNewSession,
            composer.activeDraftKey.isEmpty,
@@ -431,11 +429,24 @@ extension OrbitMacAppStore {
         selectSessionTask?.cancel()
         fleet.selectSession(hostId: hostId, agentId: nil)
         activeStageStore = nil
+        if !hostId.isEmpty {
+            let draftScope = sidePanel.draftScopeKey(hostId: hostId)
+            sidePanel.setActiveScope(hostId: draftScope.hostId, agentId: draftScope.agentId)
+        } else {
+            sidePanel.setActiveScope(hostId: nil, agentId: nil)
+        }
+        syncActiveWorkbenchSingletonsFromCaches()
         syncLegacySideQuestionMirrorForActiveScope()
         syncDerivedActiveState()
-        guard let core = session?.core else { return }
+
+        let targetDraftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: nil)
+        let core = session?.core
         selectSessionTask = Task { @MainActor [weak self] in
-            guard let self, self.session != nil else { return }
+            guard let self else { return }
+            await self.composer.switchScope(to: targetDraftKey, core: core)
+            guard !Task.isCancelled else { return }
+            self.hydrateComposerScopeStateAfterSwitch(forDraftKey: targetDraftKey)
+            guard let core, self.session != nil else { return }
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { @MainActor in
                     await self.refreshAndReconcileHostDetail(hostId: hostId, core: core)
@@ -444,11 +455,17 @@ extension OrbitMacAppStore {
                     await self.fleet.refreshSidebar(core: core)
                 }
             }
+            guard !Task.isCancelled, self.session != nil else { return }
             self.syncDerivedActiveState()
         }
     }
 
-    public func startNewSessionDraft(hostId: String? = nil, cwd: String? = nil) {
+    public func startNewSessionDraft(
+        hostId: String? = nil,
+        cwd: String? = nil,
+        initialDraftText: String? = nil,
+        initialSlashDirective: OrbitSlashDirectiveKind? = nil
+    ) {
         let resolvedHost = hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId
         let resolvedCwd = (cwd?.isEmpty == false) ? cwd! : draftCwd
         if workspacePanel == .conversation,
@@ -458,6 +475,9 @@ extension OrbitMacAppStore {
             if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
             return
         }
+
+        let prevHostId = fleet.selectedHostId
+        let prevCwd = activeCwd
 
         selectSessionTask?.cancel()
         if let prevScope = activeScope {
@@ -477,6 +497,11 @@ extension OrbitMacAppStore {
         } else {
             sidePanel.setActiveScope(hostId: nil, agentId: nil)
         }
+        let sameWorkspace = (prevHostId == resolvedHost)
+            && OrbitPathLogic.areCanonicalPathsEqual(prevCwd, draftCwd)
+        if !sameWorkspace && (activeFilePreview != nil || activeFilePreviewPath != nil) {
+            clearFilePreview()
+        }
         syncActiveWorkbenchSingletonsFromCaches()
         syncLegacySideQuestionMirrorForActiveScope()
         syncDerivedActiveState()
@@ -486,7 +511,9 @@ extension OrbitMacAppStore {
             guard let self else { return }
             let core = self.session?.core
             await self.composer.switchScope(to: draftKey, core: core)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  self.isDraftNewSession,
+                  self.composer.activeDraftKey == draftKey else { return }
             self.hydrateComposerScopeStateAfterSwitch(forDraftKey: draftKey)
             if let core, let resolvedHost, !resolvedHost.isEmpty {
                 await self.pullAndApplySingleSyncedComposerDraft(
@@ -494,6 +521,19 @@ extension OrbitMacAppStore {
                     scopeKey: OrbitComposerDomainStore.newSessionWireScope,
                     core: core
                 )
+                guard !Task.isCancelled,
+                      self.isDraftNewSession,
+                      self.composer.activeDraftKey == draftKey else { return }
+            }
+            if let preserved = initialDraftText,
+               !preserved.isEmpty,
+               self.composer.text.isEmpty {
+                self.composer.text = preserved
+                if let directive = initialSlashDirective {
+                    self.setComposerSlashDirective(directive)
+                } else {
+                    self.scheduleComposerDraftPersist()
+                }
             }
         }
     }

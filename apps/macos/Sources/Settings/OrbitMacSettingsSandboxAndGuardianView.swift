@@ -72,6 +72,7 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
     @State private var ruleFilterTab: OrbitPermissionRuleFilterTab = .all
     @State private var isAddRuleSheetPresented: Bool = false
     @State private var isRevokeAllAlwaysAllowConfirmOpen: Bool = false
+    @State private var isResetSandboxConfirmOpen: Bool = false
 
     public init(
         store: OrbitMacAppStore,
@@ -214,6 +215,20 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
             Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
         } message: {
             Text(OrbitL10n.tr("All session-granted Always-Allow rules on this host will be removed. Manual Allow/Deny rules remain untouched."))
+        }
+        .confirmationDialog(
+            OrbitL10n.tr("Reset Sandbox Policy to Host Default?"),
+            isPresented: $isResetSandboxConfirmOpen,
+            titleVisibility: .visible
+        ) {
+            if let hid = resolvedHostId {
+                Button(OrbitL10n.tr("Reset to Default"), role: .destructive) {
+                    Task { @MainActor in await saveSandboxPolicy(hostId: hid, resetToDefault: true) }
+                }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
+        } message: {
+            Text(OrbitL10n.tr("Custom writable roots, denied read paths, and network domain allow/deny lists for this host will be cleared and restored to host defaults."))
         }
     }
 
@@ -432,8 +447,8 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
             }
 
             HStack {
-                Button(OrbitL10n.tr("Reset to Host Default")) {
-                    Task { @MainActor in await saveSandboxPolicy(hostId: hostId, resetToDefault: true) }
+                Button(OrbitL10n.tr("Reset to Host Default"), role: .destructive) {
+                    isResetSandboxConfirmOpen = true
                 }
                 .disabled(isSaving)
                 Spacer()

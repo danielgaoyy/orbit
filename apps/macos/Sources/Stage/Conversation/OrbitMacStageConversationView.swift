@@ -209,6 +209,30 @@ struct OrbitMacStageConversationView: View {
         let stageInsights = stageStore?.insights
         let hasPlanSteps = !(stageInsights?.planSteps.isEmpty ?? true)
         let stageSubagents = stageInsights?.subagents ?? []
+        // Strip volatile runtime fields (`status`, `lastSeq`, `updatedAtMs`, `promptPreview`) for
+        // historical turns that don't host live subagent tool rows or `<agent-embed>` directives so
+        // 30Hz subagent progress ticks never invalidate `.equatable()` on unrelated turns.
+        let stableSubagentIdentities: [FfiSessionSubagentEntry] = stageSubagents.map { entry in
+            FfiSessionSubagentEntry(
+                id: entry.id,
+                role: entry.role,
+                promptPreview: "",
+                status: .completed,
+                childAgentId: entry.childAgentId,
+                providerSubagentId: entry.providerSubagentId,
+                lastSeq: 0,
+                hostId: entry.hostId,
+                hostName: entry.hostName,
+                parentAgentId: entry.parentAgentId,
+                parentHostId: entry.parentHostId,
+                depth: entry.depth,
+                lineage: [],
+                avatarSlug: entry.avatarSlug,
+                provider: entry.provider,
+                model: entry.model,
+                updatedAtMs: nil
+            )
+        }
         let foregroundRunning = isForegroundRunning
         let isWaitingOnlyOnBackgroundTasks = (effectiveAgent?.isBackgroundWaiting == true) && !foregroundRunning
         let foregroundPhase = effectiveAgent?.foregroundPhase
@@ -234,7 +258,7 @@ struct OrbitMacStageConversationView: View {
                     index: idx,
                     totalCount: currentTurns.count,
                     shouldWindowTurns: shouldWindowTurns,
-                    isNearBottom: controller.isNearBottom,
+                    isNearBottom: shouldWindowTurns ? controller.isNearBottom : true,
                     mountedWindowRange: mountedWindowRange,
                     isHighlighted: isHighlighted,
                     isJumpTarget: isJumpTarget
@@ -348,7 +372,7 @@ struct OrbitMacStageConversationView: View {
                                         index: idx,
                                         totalCount: currentTurns.count,
                                         shouldWindowTurns: shouldWindowTurns,
-                                        isNearBottom: controller.isNearBottom,
+                                        isNearBottom: shouldWindowTurns ? controller.isNearBottom : true,
                                         mountedWindowRange: mountedWindowRange,
                                         isHighlighted: isHighlighted,
                                         isJumpTarget: isJumpTarget
@@ -361,6 +385,8 @@ struct OrbitMacStageConversationView: View {
                                         : ""
                                     let needsLiveSubagents = stageStore?.turnNeedsLiveSubagents(for: turn.key)
                                         ?? Self.turnNeedsLiveSubagents(turn)
+                                    let needsMutableSubagentEntries = needsLiveSubagents
+                                        || Self.turnHasInlineAgentEmbed(turn)
                                     let turnVersion = stageStore?.turnVersion(for: turn.key) ?? 0
                                     let topGap = idx < turnTopGaps.count ? turnTopGaps[idx] : 0
 
@@ -386,7 +412,7 @@ struct OrbitMacStageConversationView: View {
                                         isWaitingOnlyOnBackgroundTasks: isLast && isWaitingOnlyOnBackgroundTasks,
                                         foregroundPhase: isActive ? foregroundPhase : nil,
                                         liveSubagents: needsLiveSubagents ? sharedLiveSubagents : [],
-                                        subagentEntries: stageSubagents
+                                        subagentEntries: needsMutableSubagentEntries ? stageSubagents : stableSubagentIdentities
                                     )
                                     .equatable()
                                 }
@@ -780,6 +806,18 @@ struct OrbitMacStageConversationView: View {
                 continuation.resume(returning: png)
             }
         }
+    }
+
+    static func turnHasInlineAgentEmbed(_ turn: FfiStageTurn) -> Bool {
+        for seg in OrbitMacStageLogic.resolvedSegments(for: turn) {
+            if case let .assistantMessage(_, item) = seg,
+               case let .assistantMessage(_, _, text, _, _, _) = item,
+               text.contains("<"),
+               text.range(of: "<agent-embed", options: .caseInsensitive) != nil {
+                return true
+            }
+        }
+        return false
     }
 
     static func turnNeedsLiveSubagents(_ turn: FfiStageTurn) -> Bool {

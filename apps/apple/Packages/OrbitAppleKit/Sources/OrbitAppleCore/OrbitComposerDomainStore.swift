@@ -236,6 +236,8 @@ public final class OrbitComposerDomainStore {
     @ObservationIgnored
     private var isApplyingLoadedState: Bool = false
     @ObservationIgnored
+    private var unhydratedScopeKey: String?
+    @ObservationIgnored
     private var draftsByKey: [String: OrbitComposerDraftRecord] = [:]
     @ObservationIgnored
     private var remoteOriginByKey: [String: Bool] = [:]
@@ -506,9 +508,15 @@ public final class OrbitComposerDomainStore {
 
         // 1. Synchronous outgoing snapshot + in-memory transition BEFORE any suspension point.
         let outgoingKey = activeDraftKey
-        let outgoingSnapshot: OrbitComposerDraftRecord? = outgoingKey.isEmpty ? nil : currentRecord()
+        let outgoingWasUnhydrated = !outgoingKey.isEmpty && outgoingKey == unhydratedScopeKey
+        let outgoingSnapshot: OrbitComposerDraftRecord? = (outgoingKey.isEmpty || outgoingWasUnhydrated)
+            ? nil
+            : currentRecord()
         if let outgoingSnapshot {
             saveInMemory(outgoingSnapshot, forKey: outgoingKey)
+        }
+        if outgoingWasUnhydrated {
+            unhydratedScopeKey = nil
         }
         persistTask?.cancel()
         persistTask = nil
@@ -516,9 +524,11 @@ public final class OrbitComposerDomainStore {
         let now = clockMs()
         activeDraftKey = normalized
         if normalized.isEmpty {
+            unhydratedScopeKey = nil
             applyEmptyLoadedFields(deliveryMode: deliveryMode)
         } else if let cached = draftsByKey[normalized] {
             if !cached.isExpired(nowMs: now) {
+                unhydratedScopeKey = nil
                 applyLoadedFields(from: cached, preserveGlobalDeliveryMode: true)
                 // Still enqueue outgoing persistence so disk stays durable.
                 if let core, let outgoingSnapshot {
@@ -541,10 +551,14 @@ public final class OrbitComposerDomainStore {
             enqueuePersistence(outgoingSnapshot, forKey: outgoingKey, core: core, executor: executor)
         }
 
-        guard !normalized.isEmpty, let core else { return }
+        guard !normalized.isEmpty, let core else {
+            unhydratedScopeKey = nil
+            return
+        }
 
         // 3. Hydrate uncached scope off the main thread, waiting for any prior SQLite op on this key
         //    and aborting if the user switched scope or started typing before hydration returned.
+        unhydratedScopeKey = normalized
         let tokenAtLoadStart = editTokenByKey[normalized] ?? 0
         if let prior = lastPersistenceTaskByKey[normalized]?.task {
             await prior.value
@@ -554,19 +568,26 @@ public final class OrbitComposerDomainStore {
             return
         }
 
-        let decoded: OrbitComposerDraftRecord? = await executor.run(lane: .localStore) {
+        guard let loadedResult: OrbitComposerDraftRecord? = await executor.runCancellable(lane: .localStore, {
             guard let loadedJson = try? core.getComposerDraft(draftKey: normalized),
                   let data = loadedJson.data(using: .utf8) else {
                 return nil
             }
             return try? JSONDecoder().decode(OrbitComposerDraftRecord.self, from: data)
-        }
-        guard activeDraftKey == normalized,
-              (editTokenByKey[normalized] ?? 0) == tokenAtLoadStart,
-              !activeDraftIsNonEmpty else {
+        }) else {
             return
         }
-        guard let decoded else {
+        guard activeDraftKey == normalized,
+              (editTokenByKey[normalized] ?? 0) == tokenAtLoadStart else {
+            return
+        }
+        if unhydratedScopeKey == normalized {
+            unhydratedScopeKey = nil
+        }
+        guard !activeDraftIsNonEmpty else {
+            return
+        }
+        guard let decoded = loadedResult else {
             draftsByKey.removeValue(forKey: normalized)
             remoteOriginByKey.removeValue(forKey: normalized)
             syncNonEmptyDraftKey(normalized, isNonEmpty: false)
@@ -589,7 +610,7 @@ public final class OrbitComposerDomainStore {
         executor: OrbitCoreExecutor = .shared
     ) {
         let key = activeDraftKey
-        guard !key.isEmpty else { return }
+        guard !key.isEmpty, key != unhydratedScopeKey else { return }
         let snapshot = currentRecord()
         saveInMemory(snapshot, forKey: key)
 
@@ -641,6 +662,7 @@ public final class OrbitComposerDomainStore {
     public func resetAll() {
         persistTask?.cancel()
         persistTask = nil
+        unhydratedScopeKey = nil
         for (_, entry) in lastPersistenceTaskByKey {
             entry.task.cancel()
         }
@@ -693,6 +715,9 @@ public final class OrbitComposerDomainStore {
     }
 
     private func bumpEditToken(forKey key: String) {
+        if unhydratedScopeKey == key {
+            unhydratedScopeKey = nil
+        }
         editTokenByKey[key] = (editTokenByKey[key] ?? 0) &+ 1
         if editTokenByKey.count > Self.maxCachedScopes * 2 {
             let active = activeDraftKey
@@ -785,7 +810,13 @@ public final class OrbitComposerDomainStore {
         let previous = lastPersistenceTaskByKey[key]?.task
         let next = Task { @MainActor [weak self] in
             if let previous { await previous.value }
-            await executor.run(lane: .localStore) {
+            guard !Task.isCancelled else {
+                if let self, self.lastPersistenceTaskByKey[key]?.token == myToken {
+                    self.lastPersistenceTaskByKey.removeValue(forKey: key)
+                }
+                return
+            }
+            _ = await executor.runCancellable(lane: .localStore) {
                 guard let encoded = try? JSONEncoder().encode(record),
                       let json = String(data: encoded, encoding: .utf8) else {
                     return
@@ -809,7 +840,13 @@ public final class OrbitComposerDomainStore {
         let previous = lastPersistenceTaskByKey[key]?.task
         let next = Task { @MainActor [weak self] in
             if let previous { await previous.value }
-            await executor.run(lane: .localStore) {
+            guard !Task.isCancelled else {
+                if let self, self.lastPersistenceTaskByKey[key]?.token == myToken {
+                    self.lastPersistenceTaskByKey.removeValue(forKey: key)
+                }
+                return
+            }
+            _ = await executor.runCancellable(lane: .localStore) {
                 try? core.deleteComposerDraft(draftKey: key)
             }
             if let self, self.lastPersistenceTaskByKey[key]?.token == myToken {

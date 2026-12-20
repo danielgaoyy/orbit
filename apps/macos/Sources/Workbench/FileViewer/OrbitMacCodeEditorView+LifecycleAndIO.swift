@@ -25,7 +25,7 @@ extension OrbitMacCodeEditorView {
             cwd: activeCwd,
             path: normalized
         )
-        store.ui.setDirtyFileDraft(documentBox.text, forKey: key)
+        store.ui.setDirtyFileDraft(documentBox.text, etag: loadedEtag ?? activeFile?.etag, forKey: key)
     }
 
     func initializeForCurrentPath() async {
@@ -54,16 +54,20 @@ extension OrbitMacCodeEditorView {
         showReloadDiscardConfirm = false
         diagnostics = []
         isDiagnosticsDrawerOpen = false
-        highlightedLines = []
-        highlightedByLineNumber = [:]
-        completedHighlightChunks = []
-        inFlightHighlightChunks = []
+        documentBox.highlightedLines = []
+        documentBox.highlightedByLineNumber = [:]
+        documentBox.completedHighlightChunks = []
+        documentBox.inFlightHighlightChunks = []
+        documentBox.cachedGitMarkersKey = ""
+        documentBox.cachedGitMarkersByLine = [:]
         highlightRevision &+= 1
         lastVisibleLineRange = 1...120
         markdownBlocks = []
         markdownViewMode = .preview
         isMarkdownFindBarOpen = false
         markdownFindQuery = ""
+        debouncedMarkdownFindQuery = ""
+        markdownFindMatchCount = 0
         isGoToLineOpen = false
         goToLineDraft = ""
         isSymbolOutlineOpen = false
@@ -188,19 +192,25 @@ extension OrbitMacCodeEditorView {
 
         let restoredDraft = store.ui.dirtyFileDraft(forKey: draftKey)
             ?? (rawDraftKey != draftKey ? store.ui.dirtyFileDraft(forKey: rawDraftKey) : nil)
-        let hasUnsavedDraft = (restoredDraft != nil && restoredDraft != normalizedDiskText)
-        let effectiveText = restoredDraft ?? normalizedDiskText
+        let isWritableComplete = file.writable && !file.truncated
+        let hasUnsavedDraft = isWritableComplete && (restoredDraft != nil && restoredDraft != normalizedDiskText)
+        let effectiveText = hasUnsavedDraft ? (restoredDraft ?? normalizedDiskText) : normalizedDiskText
         let resolvedModality = OrbitCodeEditorLogic.classifyModality(path: normalizedRelPath, file: file)
 
         if force {
             switch resolvedModality {
             case .markdown:
-                markdownViewMode = (hasUnsavedDraft && file.writable) ? .edit : .preview
-                isEditingMode = hasUnsavedDraft && file.writable
+                markdownViewMode = (hasUnsavedDraft && isWritableComplete) ? .edit : .preview
+                isEditingMode = hasUnsavedDraft && isWritableComplete
             case .code, .ansiLog:
-                isEditingMode = hasUnsavedDraft && file.writable
+                isEditingMode = hasUnsavedDraft && isWritableComplete
             default:
                 isEditingMode = false
+            }
+        } else if !isWritableComplete {
+            isEditingMode = false
+            if resolvedModality == .markdown && (markdownViewMode == .edit || markdownViewMode == .split) {
+                markdownViewMode = .preview
             }
         }
 
@@ -218,31 +228,36 @@ extension OrbitMacCodeEditorView {
         loadedEtag = file.etag
         hydratedFileSignature = sig
         isDirty = hasUnsavedDraft
-        conflictBanner = nil
+        let isMarkedStale = store.ui.staleFileKeys.contains(draftKey) || store.ui.staleFileKeys.contains(rawDraftKey)
+        if hasUnsavedDraft && isMarkedStale {
+            conflictBanner = OrbitL10n.tr("File changed on disk — Copy Mine, Reload, or Overwrite.")
+        } else {
+            conflictBanner = nil
+            store.ui.staleFileKeys.remove(draftKey)
+            store.ui.staleFileKeys.remove(rawDraftKey)
+        }
         clearFimGhost()
-        store.ui.staleFileKeys.remove(draftKey)
-        store.ui.staleFileKeys.remove(rawDraftKey)
 
-        highlightedByLineNumber.removeAll(keepingCapacity: true)
-        completedHighlightChunks.removeAll()
-        inFlightHighlightChunks.removeAll()
+        documentBox.highlightedByLineNumber.removeAll(keepingCapacity: true)
+        documentBox.completedHighlightChunks.removeAll()
+        documentBox.inFlightHighlightChunks.removeAll()
         progressiveChunksTask?.cancel()
 
         if !hasUnsavedDraft && !file.highlightedLines.isEmpty {
             var maxPreHighlightedLine = 0
             for line in file.highlightedLines {
                 let ln = Int(line.lineNumber)
-                highlightedByLineNumber[ln] = line
+                documentBox.highlightedByLineNumber[ln] = line
                 if ln > maxPreHighlightedLine { maxPreHighlightedLine = ln }
             }
             let chunkSize = OrbitCodeEditorLogic.syntaxHighlightChunkSize
             if maxPreHighlightedLine >= 1 {
                 let coveredChunks = max(1, maxPreHighlightedLine / chunkSize)
                 for c in 0..<coveredChunks {
-                    completedHighlightChunks.insert(c)
+                    documentBox.completedHighlightChunks.insert(c)
                 }
             }
-            highlightedLines = file.highlightedLines
+            documentBox.highlightedLines = file.highlightedLines
             highlightRevision &+= 1
 
             let totalLines = starts.count
@@ -278,8 +293,8 @@ extension OrbitMacCodeEditorView {
 
         if isDirty {
             guard totalLines > OrbitCodeEditorLogic.largeFileLineThreshold else { return }
-            let missingVisible = !highlightedByLineNumber.keys.contains(visibleLines.lowerBound)
-                || !highlightedByLineNumber.keys.contains(min(totalLines, visibleLines.upperBound))
+            let missingVisible = !documentBox.highlightedByLineNumber.keys.contains(visibleLines.lowerBound)
+                || !documentBox.highlightedByLineNumber.keys.contains(min(totalLines, visibleLines.upperBound))
             if missingVisible {
                 scheduleSyntaxHighlight(immediate: false)
             }
@@ -293,7 +308,7 @@ extension OrbitMacCodeEditorView {
         let lastChunk = min((totalLines - 1) / chunkSize, (visibleLines.upperBound - 1) / chunkSize + 1)
         guard firstChunk <= lastChunk else { return }
         for chunkIdx in firstChunk...lastChunk {
-            if !completedHighlightChunks.contains(chunkIdx) && !inFlightHighlightChunks.contains(chunkIdx) {
+            if !documentBox.completedHighlightChunks.contains(chunkIdx) && !documentBox.inFlightHighlightChunks.contains(chunkIdx) {
                 highlightSingle250LineChunk(chunkIndex: chunkIdx)
             }
         }
@@ -309,14 +324,14 @@ extension OrbitMacCodeEditorView {
         let priorityChunk = min(max(0, (priorityLine - 1) / chunkSize), max(0, (totalLines - 1) / chunkSize))
 
         var orderedChunks: [Int] = []
-        if !completedHighlightChunks.contains(priorityChunk) {
+        if !documentBox.completedHighlightChunks.contains(priorityChunk) {
             orderedChunks.append(priorityChunk)
         }
         if priorityChunk + 1 <= (totalLines - 1) / chunkSize,
-           !completedHighlightChunks.contains(priorityChunk + 1) {
+           !documentBox.completedHighlightChunks.contains(priorityChunk + 1) {
             orderedChunks.append(priorityChunk + 1)
         }
-        for c in 0..<totalChunks where !completedHighlightChunks.contains(c) && !orderedChunks.contains(c) {
+        for c in 0..<totalChunks where !documentBox.completedHighlightChunks.contains(c) && !orderedChunks.contains(c) {
             orderedChunks.append(c)
         }
         guard !orderedChunks.isEmpty else { return }
@@ -331,7 +346,7 @@ extension OrbitMacCodeEditorView {
                       documentBox.syntaxHighlightGeneration == gen else {
                     return
                 }
-                if completedHighlightChunks.contains(chunkIdx) || inFlightHighlightChunks.contains(chunkIdx) {
+                if documentBox.completedHighlightChunks.contains(chunkIdx) || documentBox.inFlightHighlightChunks.contains(chunkIdx) {
                     continue
                 }
                 await highlightChunkAsync(chunkIndex: chunkIdx, expectedGen: gen)
@@ -348,8 +363,8 @@ extension OrbitMacCodeEditorView {
 
     func highlightChunkAsync(chunkIndex: Int, expectedGen: UInt64) async {
         guard let core = store.session?.core else { return }
-        guard !completedHighlightChunks.contains(chunkIndex),
-              !inFlightHighlightChunks.contains(chunkIndex) else {
+        guard !documentBox.completedHighlightChunks.contains(chunkIndex),
+              !documentBox.inFlightHighlightChunks.contains(chunkIndex) else {
             return
         }
         let starts = documentBox.lineStartOffsets
@@ -365,15 +380,15 @@ extension OrbitMacCodeEditorView {
             endLine: endLine
         )
         guard !chunkCode.isEmpty else {
-            completedHighlightChunks.insert(chunkIndex)
+            documentBox.completedHighlightChunks.insert(chunkIndex)
             return
         }
 
         let targetPath = path
         let language = resolvedLanguageIdentifier()
         let lineCount = max(1, endLine - startLine + 1)
-        inFlightHighlightChunks.insert(chunkIndex)
-        defer { inFlightHighlightChunks.remove(chunkIndex) }
+        documentBox.inFlightHighlightChunks.insert(chunkIndex)
+        defer { documentBox.inFlightHighlightChunks.remove(chunkIndex) }
 
         let highlighted: FfiHighlightedCode = await OrbitCoreExecutor.shared.run(lane: .utility) {
             core.highlightWorkspaceCode(
@@ -395,11 +410,21 @@ extension OrbitMacCodeEditorView {
         for line in highlighted.lines {
             let shiftedNum = offset + line.lineNumber
             let shiftedLine = FfiHighlightedLine(lineNumber: shiftedNum, tokens: line.tokens)
-            highlightedByLineNumber[Int(shiftedNum)] = shiftedLine
+            documentBox.highlightedByLineNumber[Int(shiftedNum)] = shiftedLine
         }
-        completedHighlightChunks.insert(chunkIndex)
-        highlightedLines = highlightedByLineNumber.keys.sorted().compactMap { highlightedByLineNumber[$0] }
-        highlightRevision &+= 1
+        documentBox.completedHighlightChunks.insert(chunkIndex)
+        documentBox.highlightedLines = documentBox.highlightedByLineNumber.keys.sorted().compactMap {
+            documentBox.highlightedByLineNumber[$0]
+        }
+
+        // Only trigger a SwiftUI/AppKit repaint when the chunk overlaps visible lines + overscan.
+        let overscan = OrbitCodeEditorLogic.highlightViewportOverscanLines
+        let visLo = max(1, lastVisibleLineRange.lowerBound - overscan)
+        let visHi = min(totalLines, lastVisibleLineRange.upperBound + overscan)
+        let overlapsVisible = endLine >= visLo && startLine <= visHi
+        if overlapsVisible || totalLines <= OrbitCodeEditorLogic.largeFileLineThreshold {
+            highlightRevision &+= 1
+        }
     }
 
     func silentlyRevalidateIfClean() {
@@ -424,6 +449,9 @@ extension OrbitMacCodeEditorView {
     }
 
     func setEditingMode(_ editing: Bool) {
+        if editing && !isCurrentFileWritableAndComplete {
+            return
+        }
         if modality == .markdown {
             setMarkdownViewMode(editing ? .edit : .preview)
             return
@@ -440,21 +468,24 @@ extension OrbitMacCodeEditorView {
     }
 
     func setMarkdownViewMode(_ mode: OrbitMarkdownViewMode) {
-        guard markdownViewMode != mode else { return }
+        let resolvedMode: OrbitMarkdownViewMode = (!isCurrentFileWritableAndComplete && (mode == .edit || mode == .split))
+            ? .source
+            : mode
+        guard markdownViewMode != resolvedMode else { return }
         OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
-            markdownViewMode = mode
-            isEditingMode = (mode == .edit || mode == .split)
+            markdownViewMode = resolvedMode
+            isEditingMode = isCurrentFileWritableAndComplete && (resolvedMode == .edit || resolvedMode == .split)
         }
-        if mode == .preview || mode == .split {
+        if resolvedMode == .preview || resolvedMode == .split {
             refreshMarkdownPreviewBlocks(from: documentBox.text)
         }
-        if mode == .edit || mode == .split {
+        if isEditingMode {
             focusEditorNonce &+= 1
         }
     }
 
     func toggleEditModeFromShortcut() {
-        let writable = activeFile?.writable == true
+        let writable = isCurrentFileWritableAndComplete
         switch modality {
         case .markdown:
             if writable {
@@ -501,7 +532,7 @@ extension OrbitMacCodeEditorView {
 
     func applyFocusTarget(line: Int, endLine: Int, col: Int) {
         if modality == .markdown && markdownViewMode == .preview {
-            setMarkdownViewMode(activeFile?.writable == true ? .split : .source)
+            setMarkdownViewMode(isCurrentFileWritableAndComplete ? .split : .source)
         }
         let ns = documentBox.text as NSString
         let starts = documentBox.lineStartOffsets.isEmpty
@@ -602,7 +633,8 @@ extension OrbitMacCodeEditorView {
     // MARK: - Edit Handling, Dirty Draft Sync & Incremental Window Syntax Highlighting
 
     func applyUndoableProgrammaticEdit(_ nextText: String) {
-        if !isEditingMode && activeFile?.writable == true {
+        guard isCurrentFileWritableAndComplete else { return }
+        if !isEditingMode {
             isEditingMode = true
         }
         documentBox.preserveUndoOnNextReplace = true
@@ -662,7 +694,7 @@ extension OrbitMacCodeEditorView {
                 return
             }
             guard !Task.isCancelled, isDirty, documentBox.activePath == targetDocPath else { return }
-            store.ui.setDirtyFileDraft(documentBox.text, forKey: key)
+            store.ui.setDirtyFileDraft(documentBox.text, etag: loadedEtag ?? activeFile?.etag, forKey: key)
         }
     }
 
@@ -731,24 +763,26 @@ extension OrbitMacCodeEditorView {
                   documentBox.syntaxHighlightGeneration == gen else { return }
 
             if useIncrementalWindow {
-                for staleKey in highlightedByLineNumber.keys where staleKey > totalLines || targetWindow.contains(staleKey) {
-                    highlightedByLineNumber.removeValue(forKey: staleKey)
+                for staleKey in documentBox.highlightedByLineNumber.keys where staleKey > totalLines || targetWindow.contains(staleKey) {
+                    documentBox.highlightedByLineNumber.removeValue(forKey: staleKey)
                 }
                 let lineOffset = UInt32(targetWindow.lowerBound - 1)
                 for line in highlighted.lines {
                     let shiftedNum = lineOffset + line.lineNumber
-                    highlightedByLineNumber[Int(shiftedNum)] = FfiHighlightedLine(
+                    documentBox.highlightedByLineNumber[Int(shiftedNum)] = FfiHighlightedLine(
                         lineNumber: shiftedNum,
                         tokens: line.tokens
                     )
                 }
-                highlightedLines = highlightedByLineNumber.keys.sorted().compactMap { highlightedByLineNumber[$0] }
-            } else {
-                highlightedByLineNumber.removeAll(keepingCapacity: true)
-                for line in highlighted.lines {
-                    highlightedByLineNumber[Int(line.lineNumber)] = line
+                documentBox.highlightedLines = documentBox.highlightedByLineNumber.keys.sorted().compactMap {
+                    documentBox.highlightedByLineNumber[$0]
                 }
-                highlightedLines = highlighted.lines
+            } else {
+                documentBox.highlightedByLineNumber.removeAll(keepingCapacity: true)
+                for line in highlighted.lines {
+                    documentBox.highlightedByLineNumber[Int(line.lineNumber)] = line
+                }
+                documentBox.highlightedLines = highlighted.lines
             }
             highlightRevision &+= 1
         }

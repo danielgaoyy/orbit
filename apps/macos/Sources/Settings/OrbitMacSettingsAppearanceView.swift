@@ -337,13 +337,29 @@ struct OrbitMacSettingsAppearanceView: View {
     private func themeSwatchGraphic(for mode: OrbitAppearanceMode) -> some View {
         switch mode {
         case .light:
-            miniWindowCanvas(sidebar: Color(hex: "#F1F3F6"), stage: Color(hex: "#FCFCFE"), line: Color(hex: "#14161D"))
+            miniWindowCanvas(
+                sidebar: OrbitPalette.light.groupedCanvas,
+                stage: OrbitPalette.light.canvas,
+                line: OrbitPalette.light.fgPrimary
+            )
         case .dark:
-            miniWindowCanvas(sidebar: Color(hex: "#0B0C10"), stage: Color(hex: "#17181E"), line: Color(hex: "#F1F2F7"))
+            miniWindowCanvas(
+                sidebar: OrbitPalette.raycastObsidian.canvas,
+                stage: OrbitPalette.graphiteDark.canvas,
+                line: OrbitPalette.graphiteDark.fgPrimary
+            )
         case .system:
             HStack(spacing: 0) {
-                miniWindowCanvas(sidebar: Color(hex: "#F1F3F6"), stage: Color(hex: "#FCFCFE"), line: Color(hex: "#14161D"))
-                miniWindowCanvas(sidebar: Color(hex: "#0B0C10"), stage: Color(hex: "#17181E"), line: Color(hex: "#F1F2F7"))
+                miniWindowCanvas(
+                    sidebar: OrbitPalette.light.groupedCanvas,
+                    stage: OrbitPalette.light.canvas,
+                    line: OrbitPalette.light.fgPrimary
+                )
+                miniWindowCanvas(
+                    sidebar: OrbitPalette.raycastObsidian.canvas,
+                    stage: OrbitPalette.graphiteDark.canvas,
+                    line: OrbitPalette.graphiteDark.fgPrimary
+                )
             }
         }
     }

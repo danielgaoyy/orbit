@@ -375,13 +375,21 @@ extension OrbitMacAppStore {
 
     // MARK: - 16-Section Settings & Automations Hydration
 
+    private func nextSettingsRefreshGeneration(
+        resource: String,
+        hostId: String? = nil
+    ) -> (key: String, gen: UInt64) {
+        let key = hostId.map { "\(resource)::\($0)" } ?? resource
+        let next = (settingsRefreshGenerationByResource[key] ?? 0) &+ 1
+        settingsRefreshGenerationByResource[key] = next
+        return (key, next)
+    }
+
     public func refreshSettingsAndAutomations(
         for section: OrbitMacSettingsSection? = nil,
         hostId explicitHostId: String? = nil
     ) async {
         guard let core = session?.core, let desktop = session?.desktop else { return }
-        settingsRefreshGeneration &+= 1
-        let gen = settingsRefreshGeneration
         let targetHostId = Self.nonEmptyTrimmed(explicitHostId) ?? effectiveSettingsHostId
 
         let wantAll = section == nil
@@ -394,22 +402,37 @@ extension OrbitMacAppStore {
         let wantVoice = wantAll || section == .voice
         let wantHarnesses = wantAll || section == .providers || section == .routing
 
+        let sshGen = wantSshHosts ? nextSettingsRefreshGeneration(resource: "sshHosts") : nil
+        let cloudGen = wantCloudSync ? nextSettingsRefreshGeneration(resource: "cloudSync") : nil
+        let pluginsGen = (targetHostId != nil && wantPlugins)
+            ? nextSettingsRefreshGeneration(resource: "plugins", hostId: targetHostId) : nil
+        let sandboxGen = (targetHostId != nil && wantSandbox)
+            ? nextSettingsRefreshGeneration(resource: "sandbox", hostId: targetHostId) : nil
+        let routingGen = (targetHostId != nil && wantRouting)
+            ? nextSettingsRefreshGeneration(resource: "routing", hostId: targetHostId) : nil
+        let voiceGen = (targetHostId != nil && wantVoice)
+            ? nextSettingsRefreshGeneration(resource: "voice", hostId: targetHostId) : nil
+        let harnessesGen = (targetHostId != nil && wantHarnesses)
+            ? nextSettingsRefreshGeneration(resource: "harnesses", hostId: targetHostId) : nil
+
         await withTaskGroup(of: Void.self) { group in
-            if wantSshHosts {
+            if let sshGen {
                 group.addTask { @MainActor in
                     let hosts: [FfiSshHostItem] = await OrbitCoreExecutor.shared.run(lane: .utility) {
                         (try? desktop.listSshHosts()) ?? []
                     }
-                    guard self.settingsRefreshGeneration == gen else { return }
+                    guard self.session != nil,
+                          self.settingsRefreshGenerationByResource[sshGen.key] == sshGen.gen else { return }
                     if self.sshHosts != hosts { self.sshHosts = hosts }
                 }
             }
-            if wantCloudSync {
+            if let cloudGen {
                 group.addTask { @MainActor in
                     let sync: FfiCloudSyncStatus = await OrbitCoreExecutor.shared.run(lane: .utility) {
                         core.cloudSyncStatus()
                     }
-                    guard self.settingsRefreshGeneration == gen else { return }
+                    guard self.session != nil,
+                          self.settingsRefreshGenerationByResource[cloudGen.key] == cloudGen.gen else { return }
                     if self.cloudSyncStatus != sync { self.cloudSyncStatus = sync }
                 }
             }
@@ -419,56 +442,61 @@ extension OrbitMacAppStore {
                         await self.refreshAndReconcileHostDetail(hostId: hostId, core: core)
                     }
                 }
-                if wantPlugins {
+                if let pluginsGen {
                     group.addTask { @MainActor in
                         let plugins: [FfiInstalledPlugin] = await OrbitCoreExecutor.shared.run(lane: .utility) {
                             (try? core.listPlugins(hostId: hostId)) ?? []
                         }
-                        guard self.settingsRefreshGeneration == gen else { return }
+                        guard self.session != nil,
+                              self.settingsRefreshGenerationByResource[pluginsGen.key] == pluginsGen.gen else { return }
                         if self.installedPluginsByHost[hostId] != plugins {
                             self.installedPluginsByHost[hostId] = plugins
                         }
                     }
                 }
-                if wantSandbox {
+                if let sandboxGen {
                     group.addTask { @MainActor in
                         let sandbox: FfiSandboxPolicy? = await OrbitCoreExecutor.shared.run(lane: .utility) {
                             (try? core.getSandboxConfig(hostId: hostId)) ?? nil
                         }
-                        guard self.settingsRefreshGeneration == gen else { return }
+                        guard self.session != nil,
+                              self.settingsRefreshGenerationByResource[sandboxGen.key] == sandboxGen.gen else { return }
                         if self.sandboxPolicyByHost[hostId] != sandbox {
                             self.sandboxPolicyByHost[hostId] = sandbox
                         }
                     }
                 }
-                if wantRouting {
+                if let routingGen {
                     group.addTask { @MainActor in
                         let routing: String = await OrbitCoreExecutor.shared.run(lane: .utility) {
                             (try? core.getTaskRoutingPolicyJson(hostId: hostId)) ?? ""
                         }
-                        guard self.settingsRefreshGeneration == gen else { return }
+                        guard self.session != nil,
+                              self.settingsRefreshGenerationByResource[routingGen.key] == routingGen.gen else { return }
                         if self.taskRoutingPolicyJsonByHost[hostId] != routing {
                             self.taskRoutingPolicyJsonByHost[hostId] = routing
                         }
                     }
                 }
-                if wantVoice {
+                if let voiceGen {
                     group.addTask { @MainActor in
                         let voice: String = await OrbitCoreExecutor.shared.run(lane: .utility) {
                             (try? desktop.getVoiceConfigJson(hostId: hostId)) ?? ""
                         }
-                        guard self.settingsRefreshGeneration == gen else { return }
+                        guard self.session != nil,
+                              self.settingsRefreshGenerationByResource[voiceGen.key] == voiceGen.gen else { return }
                         if self.voiceConfigJsonByHost[hostId] != voice {
                             self.voiceConfigJsonByHost[hostId] = voice
                         }
                     }
                 }
-                if wantHarnesses {
+                if let harnessesGen {
                     group.addTask { @MainActor in
                         let harnesses: String = await OrbitCoreExecutor.shared.run(lane: .utility) {
                             (try? core.listCliHarnessesJson(hostId: hostId, includeAcp: true)) ?? ""
                         }
-                        guard self.settingsRefreshGeneration == gen else { return }
+                        guard self.session != nil,
+                              self.settingsRefreshGenerationByResource[harnessesGen.key] == harnessesGen.gen else { return }
                         if self.cliHarnessesJsonByHost[hostId] != harnesses {
                             self.cliHarnessesJsonByHost[hostId] = harnesses
                         }
@@ -535,7 +563,7 @@ extension OrbitMacAppStore {
         serverUrlOverride: String? = nil,
         openBrowser: Bool = true
     ) async {
-        guard let core = session?.core else { return }
+        guard let core = session?.core, !ui.isStartingCloudAuthFlow else { return }
         let trimmedOverride = serverUrlOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedOverride = (trimmedOverride?.isEmpty == false) ? trimmedOverride : nil
         ui.isStartingCloudAuthFlow = true

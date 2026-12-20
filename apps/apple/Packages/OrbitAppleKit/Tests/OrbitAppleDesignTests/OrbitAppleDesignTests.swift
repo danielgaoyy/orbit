@@ -761,4 +761,79 @@ final class OrbitAppleDesignTests: XCTestCase {
         XCTAssertEqual(cache.lastEffectiveWidth, 400)
         XCTAssertEqual(layout.columnCount, 2)
     }
+
+    @MainActor
+    func testPass3DesignMetricsMotionExitThreadSafeReduceMotionAndCachePurgeHooks() {
+        // 1. OrbitStageDockMetrics ignores non-finite heights in init and updates.
+        let metrics = OrbitStageDockMetrics(bottomDockHeight: .nan, topChromeHeight: .infinity)
+        XCTAssertEqual(metrics.bottomDockHeight, 0, accuracy: 0.001)
+        XCTAssertEqual(metrics.topChromeHeight, 0, accuracy: 0.001)
+        metrics.updateBottomDockHeight(88)
+        metrics.updateTopChromeHeight(40)
+        metrics.updateBottomDockHeight(.nan)
+        metrics.updateBottomDockHeight(.infinity)
+        metrics.updateTopChromeHeight(-.infinity)
+        XCTAssertEqual(metrics.bottomDockHeight, 88, accuracy: 0.001)
+        XCTAssertEqual(metrics.topChromeHeight, 40, accuracy: 0.001)
+
+        // 2. macOSPointerDefault.toolbarHeight aligns with canonical 40pt TopBar contract.
+        XCTAssertEqual(OrbitPlatformDensity.macOSPointerDefault.toolbarHeight, 40, accuracy: 0.001)
+
+        // 3. OrbitMotion.exit canonical 130ms exit token & thread-safe systemReduceMotionEnabled.
+        XCTAssertNil(OrbitMotion.resolve(OrbitMotion.exit, reduceMotion: true))
+        XCTAssertNotNil(OrbitMotion.resolve(OrbitMotion.exit, reduceMotion: false))
+        let mainVal = OrbitMotion.systemReduceMotionEnabled
+        let group = DispatchGroup()
+        for _ in 0..<8 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let bgVal = OrbitMotion.systemReduceMotionEnabled
+                XCTAssertEqual(bgVal, mainVal)
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 2.0), .success)
+
+        // 4. OrbitSyntaxHighlightRenderer caches font quads/colors/paragraph styles and purges via OrbitDesignCacheManager.
+        OrbitDesignCacheManager.purgeAll()
+        let sampleTokens = [
+            OrbitSyntaxToken(text: "let", fgHex: "#C792EA", bold: true, lightFgHex: "#7C3AED"),
+            OrbitSyntaxToken(text: " x = 1", fgHex: "#82AAFF", lightFgHex: "#2563EB"),
+        ]
+        _ = OrbitSyntaxHighlightRenderer.attributedLine(tokens: sampleTokens, palette: .raycastObsidian)
+        #if canImport(AppKit) && !canImport(UIKit)
+        let line1 = OrbitSyntaxHighlightRenderer.nsAttributedLine(
+            tokens: sampleTokens,
+            palette: .raycastObsidian,
+            lineHeight: 20
+        )
+        let line2 = OrbitSyntaxHighlightRenderer.nsAttributedLine(
+            tokens: sampleTokens,
+            palette: .raycastObsidian,
+            lineHeight: 20
+        )
+        let style1 = line1.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        let style2 = line2.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertNotNil(style1)
+        XCTAssertTrue(style1 === style2, "Cached NSParagraphStyle should be reused across calls")
+        #endif
+
+        let countsBeforePurge = OrbitSyntaxHighlightRenderer._debugCacheCounts
+        XCTAssertGreaterThan(countsBeforePurge.fontQuads, 0)
+        XCTAssertGreaterThan(countsBeforePurge.colors, 0)
+        #if canImport(AppKit) && !canImport(UIKit)
+        XCTAssertGreaterThan(countsBeforePurge.paragraphStyles, 0)
+        #endif
+
+        // Populate OrbitL10n memo cache and verify OrbitDesignCacheManager.purgeAll() purges both caches.
+        _ = OrbitL10n.tr("System")
+        XCTAssertGreaterThan(OrbitL10n._debugMemoEntryCount, 0)
+
+        OrbitDesignCacheManager.purgeAll()
+        let countsAfterPurge = OrbitSyntaxHighlightRenderer._debugCacheCounts
+        XCTAssertEqual(countsAfterPurge.fontQuads, 0)
+        XCTAssertEqual(countsAfterPurge.colors, 0)
+        XCTAssertEqual(countsAfterPurge.paragraphStyles, 0)
+        XCTAssertEqual(OrbitL10n._debugMemoEntryCount, 0)
+    }
 }

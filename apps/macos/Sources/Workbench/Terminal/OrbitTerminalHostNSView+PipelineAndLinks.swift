@@ -221,8 +221,18 @@ extension OrbitTerminalHostNSView {
                     pendingOps.append(contentsOf: decodedOps)
                     pendingBytesCount += chunk.bytes.count
                     if pendingOps.count > OrbitTerminalHostNSView.maxHiddenOpsCount {
-                        pendingOps.removeFirst(pendingOps.count - (OrbitTerminalHostNSView.maxHiddenOpsCount / 2))
-                        pendingResync = true
+                        // Overflow while hidden or backed up: avoid slicing mid-stream ops with `resetAll()`.
+                        // Instead, drop the partial queue and request a clean daemon resync when visible.
+                        pendingOps.removeAll(keepingCapacity: true)
+                        pendingBytesCount = 0
+                        pendingResync = false
+                        decoder.reset()
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                ctx.view?.handleHiddenOverflowResyncRequest()
+                            }
+                        }
+                        continue
                     }
                 }
             }
@@ -251,8 +261,27 @@ extension OrbitTerminalHostNSView {
     }
     #endif
 
+    func handleHiddenOverflowResyncRequest() {
+        guard !isTornDown else { return }
+        pendingHiddenOps.removeAll(keepingCapacity: true)
+        pendingHiddenResync = false
+        if isSurfaceVisiblyMounted && OrbitMacAppVisibilityState.shared.isVisible {
+            needsCleanDaemonResyncOnVisible = false
+            reconnectStream()
+        } else {
+            needsCleanDaemonResyncOnVisible = true
+        }
+    }
+
     func flushPendingHiddenOutputIfVisible() {
         guard !isTornDown, isSurfaceVisiblyMounted else { return }
+        if needsCleanDaemonResyncOnVisible {
+            needsCleanDaemonResyncOnVisible = false
+            pendingHiddenOps.removeAll(keepingCapacity: true)
+            pendingHiddenResync = false
+            reconnectStream()
+            return
+        }
         guard !pendingHiddenOps.isEmpty || pendingHiddenResync else { return }
         let ops = pendingHiddenOps
         let resync = pendingHiddenResync
@@ -264,16 +293,26 @@ extension OrbitTerminalHostNSView {
     func appendRichOps(_ ops: [OrbitTerminalOutputOp], isResync: Bool) {
         guard !isTornDown else { return }
         if !isSurfaceVisiblyMounted || !OrbitMacAppVisibilityState.shared.isVisible {
+            if needsCleanDaemonResyncOnVisible {
+                if isResync {
+                    needsCleanDaemonResyncOnVisible = false
+                    pendingHiddenOps = ops
+                    pendingHiddenResync = true
+                }
+                return
+            }
             if isResync {
                 pendingHiddenOps.removeAll(keepingCapacity: true)
                 pendingHiddenResync = true
             }
             if !ops.isEmpty {
-                pendingHiddenOps.append(contentsOf: ops)
-                if pendingHiddenOps.count > Self.maxHiddenOpsCount {
-                    pendingHiddenOps.removeFirst(pendingHiddenOps.count - (Self.maxHiddenOpsCount / 2))
-                    pendingHiddenResync = true
+                if pendingHiddenOps.count + ops.count > Self.maxHiddenOpsCount {
+                    pendingHiddenOps.removeAll(keepingCapacity: true)
+                    pendingHiddenResync = false
+                    needsCleanDaemonResyncOnVisible = true
+                    return
                 }
+                pendingHiddenOps.append(contentsOf: ops)
             }
             return
         }
@@ -286,6 +325,7 @@ extension OrbitTerminalHostNSView {
         if vt100.isAlternateScreen {
             cancelPendingLinkScan()
             pendingLinkScanVirtualRange = nil
+            pendingLinkScanHadExistingMutation = false
             if mutatedExisting {
                 linkScanGeneration &+= 1
             }
@@ -293,6 +333,7 @@ extension OrbitTerminalHostNSView {
         }
         if mutatedExisting {
             linkScanGeneration &+= 1
+            pendingLinkScanHadExistingMutation = true
         }
         if let virtualRange, virtualRange.upperBound > virtualRange.lowerBound {
             if let existing = pendingLinkScanVirtualRange {
@@ -351,6 +392,8 @@ extension OrbitTerminalHostNSView {
             return
         }
         pendingLinkScanVirtualRange = nil
+        let hadExistingMutation = pendingLinkScanHadExistingMutation
+        pendingLinkScanHadExistingMutation = false
 
         let hadMarked = textView.hasMarkedText()
         if hadMarked {
@@ -394,12 +437,22 @@ extension OrbitTerminalHostNSView {
         let scanStart = alignedEnd - scanLen
         let nsStorage = storage.string as NSString
         let sliceText = nsStorage.substring(with: NSRange(location: scanStart, length: scanLen))
+
+        let mightHaveLinks = sliceText.contains("://") || (sliceText.contains("/") && sliceText.contains("."))
+        if !mightHaveLinks {
+            // Always clear stale `.link` attributes on mutated existing ranges even when zero new links match.
+            if hadExistingMutation {
+                storage.beginEditing()
+                storage.removeAttribute(.link, range: NSRange(location: scanStart, length: scanLen))
+                storage.endEditing()
+            }
+            if hadMarked {
+                reattachImeOverlayIfNeeded()
+            }
+            return
+        }
         if hadMarked {
             reattachImeOverlayIfNeeded()
-        }
-
-        guard sliceText.contains("://") || (sliceText.contains("/") && sliceText.contains(".")) else {
-            return
         }
 
         let expectedGeneration = linkScanGeneration
@@ -660,6 +713,7 @@ extension OrbitTerminalHostNSView {
     public func clearSearch() {
         liveOutputSearchDebounceTask?.cancel()
         liveOutputSearchDebounceTask = nil
+        searchGeneration &+= 1
         searchQuery = ""
         searchMatchRanges = []
         searchActiveMatchIdx = 0
@@ -687,66 +741,96 @@ extension OrbitTerminalHostNSView {
     }
 
     func recomputeSearchMatches(scrollToActive: Bool) {
+        searchGeneration &+= 1
+        let expectedGen = searchGeneration
         clearSearchHighlights()
         searchMatchRanges = []
         surfaceState.searchRegexError = nil
 
-        guard !searchQuery.isEmpty else {
+        let query = searchQuery
+        guard !query.isEmpty else {
             surfaceState.searchMatchCount = 0
             surfaceState.searchActiveIndex = 0
             return
         }
 
-        let nsText = textView.string as NSString
-        guard nsText.length > 0 else {
+        let textSnapshot = textView.plainTextExcludingMarkedOverlay()
+        guard !textSnapshot.isEmpty else {
             surfaceState.searchMatchCount = 0
             surfaceState.searchActiveIndex = 0
             return
         }
 
-        let maxMatches = 1_500
-        if searchRegex {
-            var options: NSRegularExpression.Options = []
-            if !searchCaseSensitive { options.insert(.caseInsensitive) }
-            do {
-                let regex = try NSRegularExpression(pattern: searchQuery, options: options)
-                let fullRange = NSRange(location: 0, length: nsText.length)
-                regex.enumerateMatches(in: textView.string, options: [], range: fullRange) { match, _, stop in
-                    guard let match, match.range.length > 0 else { return }
-                    searchMatchRanges.append(match.range)
-                    if searchMatchRanges.count >= maxMatches {
-                        stop.pointee = true
+        let caseSensitive = searchCaseSensitive
+        let isRegex = searchRegex
+        let weakBox = OrbitTerminalWeakViewBox(view: self)
+
+        Self.searchQueue.async {
+            let maxMatches = 1_500
+            let nsText = textSnapshot as NSString
+            var foundRanges: [NSRange] = []
+            var regexError: String? = nil
+
+            if isRegex {
+                var options: NSRegularExpression.Options = []
+                if !caseSensitive { options.insert(.caseInsensitive) }
+                do {
+                    let regex = try NSRegularExpression(pattern: query, options: options)
+                    let fullRange = NSRange(location: 0, length: nsText.length)
+                    regex.enumerateMatches(in: textSnapshot, options: [], range: fullRange) { match, _, stop in
+                        guard let match, match.range.length > 0 else { return }
+                        foundRanges.append(match.range)
+                        if foundRanges.count >= maxMatches {
+                            stop.pointee = true
+                        }
+                    }
+                } catch {
+                    regexError = error.localizedDescription
+                }
+            } else {
+                var options: NSString.CompareOptions = []
+                if !caseSensitive { options.insert(.caseInsensitive) }
+                var searchStart = 0
+                while searchStart < nsText.length && foundRanges.count < maxMatches {
+                    let remaining = NSRange(location: searchStart, length: nsText.length - searchStart)
+                    let found = nsText.range(of: query, options: options, range: remaining)
+                    if found.location == NSNotFound || found.length == 0 {
+                        break
+                    }
+                    foundRanges.append(found)
+                    searchStart = NSMaxRange(found)
+                }
+            }
+
+            let rangesToApply = foundRanges
+            let errorToApply = regexError
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let view = weakBox.view,
+                          !view.isTornDown,
+                          view.searchGeneration == expectedGen else {
+                        return
+                    }
+                    view.surfaceState.searchRegexError = errorToApply
+                    if errorToApply != nil {
+                        view.searchMatchRanges = []
+                        view.searchActiveMatchIdx = 0
+                        view.surfaceState.searchMatchCount = 0
+                        view.surfaceState.searchActiveIndex = 0
+                        return
+                    }
+                    view.searchMatchRanges = rangesToApply
+                    view.surfaceState.searchMatchCount = rangesToApply.count
+                    if rangesToApply.isEmpty {
+                        view.searchActiveMatchIdx = 0
+                        view.surfaceState.searchActiveIndex = 0
+                    } else {
+                        view.searchActiveMatchIdx = min(view.searchActiveMatchIdx, rangesToApply.count - 1)
+                        view.surfaceState.searchActiveIndex = view.searchActiveMatchIdx + 1
+                        view.applySearchHighlights(scrollToActive: scrollToActive)
                     }
                 }
-            } catch {
-                surfaceState.searchRegexError = error.localizedDescription
-                surfaceState.searchMatchCount = 0
-                surfaceState.searchActiveIndex = 0
-                return
             }
-        } else {
-            var options: NSString.CompareOptions = []
-            if !searchCaseSensitive { options.insert(.caseInsensitive) }
-            var searchStart = 0
-            while searchStart < nsText.length && searchMatchRanges.count < maxMatches {
-                let remaining = NSRange(location: searchStart, length: nsText.length - searchStart)
-                let found = nsText.range(of: searchQuery, options: options, range: remaining)
-                if found.location == NSNotFound || found.length == 0 {
-                    break
-                }
-                searchMatchRanges.append(found)
-                searchStart = NSMaxRange(found)
-            }
-        }
-
-        surfaceState.searchMatchCount = searchMatchRanges.count
-        if searchMatchRanges.isEmpty {
-            searchActiveMatchIdx = 0
-            surfaceState.searchActiveIndex = 0
-        } else {
-            searchActiveMatchIdx = min(searchActiveMatchIdx, searchMatchRanges.count - 1)
-            surfaceState.searchActiveIndex = searchActiveMatchIdx + 1
-            applySearchHighlights(scrollToActive: scrollToActive)
         }
     }
 

@@ -15,16 +15,24 @@ struct OrbitMacToolbarBreadcrumbView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isEditingTitle = false
     @State private var draftTitle = ""
+    @State private var isDirectoryPopoverPresented = false
     @FocusState private var isRenameFieldFocused: Bool
+
+    private static let workspaceDirectorySlot = "workspaceDirectory"
 
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
         let title = resolvedTitle
         let directoryPopoverBinding = Binding<Bool>(
-            get: { (sheetHostState?.isActiveHost ?? true) && store.ui.isWorkspaceDirectoryOpen },
+            get: { isDirectoryPopoverPresented },
             set: { next in
-                if sheetHostState?.isActiveHost ?? true {
-                    store.ui.isWorkspaceDirectoryOpen = next
+                isDirectoryPopoverPresented = next
+                if !next {
+                    let owned = sheetHostState?.ownsSlot(Self.workspaceDirectorySlot) ?? true
+                    sheetHostState?.releaseSlot(Self.workspaceDirectorySlot)
+                    if owned {
+                        store.ui.isWorkspaceDirectoryOpen = false
+                    }
                 }
             }
         )
@@ -127,10 +135,24 @@ struct OrbitMacToolbarBreadcrumbView: View {
         }
         .popover(isPresented: directoryPopoverBinding, arrowEdge: .bottom) {
             OrbitMacWorkspaceDirectoryPopover(store: store) {
+                isDirectoryPopoverPresented = false
+                sheetHostState?.releaseSlot(Self.workspaceDirectorySlot)
                 store.ui.isWorkspaceDirectoryOpen = false
             }
             .environment(\.orbitPalette, palette)
             .environment(\.orbitDensity, preferences.density)
+        }
+        .onChange(of: store.ui.isWorkspaceDirectoryOpen, initial: true) { _, _ in
+            syncWorkspaceDirectoryPopover()
+        }
+        .onChange(of: sheetHostState?.isActiveHost ?? true, initial: true) { _, _ in
+            syncWorkspaceDirectoryPopover()
+        }
+        .onDisappear {
+            if isDirectoryPopoverPresented {
+                isDirectoryPopoverPresented = false
+                sheetHostState?.releaseSlot(Self.workspaceDirectorySlot)
+            }
         }
         .onChange(of: store.ui.isBreadcrumbRenameRequested) { _, requested in
             guard requested, (sheetHostState?.isActiveHost ?? true) else { return }
@@ -148,6 +170,22 @@ struct OrbitMacToolbarBreadcrumbView: View {
             }
         }
         .environment(\.orbitPalette, palette)
+    }
+
+    private func syncWorkspaceDirectoryPopover() {
+        guard store.ui.isWorkspaceDirectoryOpen else {
+            if isDirectoryPopoverPresented {
+                isDirectoryPopoverPresented = false
+                sheetHostState?.releaseSlot(Self.workspaceDirectorySlot)
+            }
+            return
+        }
+        if let sheetHostState {
+            guard sheetHostState.claimSlotIfAvailable(Self.workspaceDirectorySlot) else { return }
+        }
+        if !isDirectoryPopoverPresented {
+            isDirectoryPopoverPresented = true
+        }
     }
 
     private var canInlineRename: Bool {
@@ -450,62 +488,136 @@ private struct OrbitPairingQrSheetItem: Identifiable, Equatable {
 }
 
 struct OrbitMacWindowSheetsBridgeView: View {
+    private static let onboardingSlot = "onboarding"
+    private static let archivedSlot = "archived"
+    private static let worktreeHandoffSlot = "worktreeHandoff"
+    private static let exportTranscriptSlot = "exportTranscript"
+    private static let copyCodeBlocksSlot = "copyCodeBlocks"
+    private static let pairingQrSlot = "pairingQr"
+
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
     @Bindable var hostState: OrbitMacWindowSheetHostState
     @Environment(\.colorScheme) private var colorScheme
 
+    @State private var presentedOnboarding = false
+    @State private var presentedArchived = false
+    @State private var presentedWorktreeHandoff: OrbitMacWorktreeHandoffRequest?
+    @State private var presentedExportTranscript: OrbitMacScopedSessionSheetRequest?
+    @State private var presentedCopyCodeBlocks: OrbitMacScopedSessionSheetRequest?
+    @State private var presentedPairingQr: OrbitPairingQrSheetItem?
+
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
-        let isActive = hostState.isActiveHost
 
         let onboardingBinding = Binding<Bool>(
-            get: { isActive && store.ui.isOnboardingPresented },
+            get: { presentedOnboarding },
             set: { next in
-                if isActive { store.ui.isOnboardingPresented = next }
+                presentedOnboarding = next
+                if !next {
+                    let owned = hostState.ownsSlot(Self.onboardingSlot)
+                    hostState.releaseSlot(Self.onboardingSlot)
+                    if owned { store.ui.isOnboardingPresented = false }
+                }
             }
         )
         let archivedBinding = Binding<Bool>(
-            get: { isActive && store.ui.isArchivedSheetPresented },
+            get: { presentedArchived },
             set: { next in
-                if isActive { store.ui.isArchivedSheetPresented = next }
+                presentedArchived = next
+                if !next {
+                    let owned = hostState.ownsSlot(Self.archivedSlot)
+                    hostState.releaseSlot(Self.archivedSlot)
+                    if owned { store.ui.isArchivedSheetPresented = false }
+                }
             }
         )
         let worktreeHandoffBinding = Binding<OrbitMacWorktreeHandoffRequest?>(
-            get: { isActive ? store.ui.worktreeHandoffRequest : nil },
+            get: { presentedWorktreeHandoff },
             set: { next in
-                if isActive { store.ui.worktreeHandoffRequest = next }
+                presentedWorktreeHandoff = next
+                if next == nil {
+                    let owned = hostState.ownsSlot(Self.worktreeHandoffSlot)
+                    hostState.releaseSlot(Self.worktreeHandoffSlot)
+                    if owned { store.ui.worktreeHandoffRequest = nil }
+                }
             }
         )
         let exportTranscriptBinding = Binding<OrbitMacScopedSessionSheetRequest?>(
-            get: { isActive ? store.ui.exportTranscriptRequest : nil },
+            get: { presentedExportTranscript },
             set: { next in
-                if isActive { store.ui.exportTranscriptRequest = next }
+                presentedExportTranscript = next
+                if next == nil {
+                    let owned = hostState.ownsSlot(Self.exportTranscriptSlot)
+                    hostState.releaseSlot(Self.exportTranscriptSlot)
+                    if owned { store.ui.exportTranscriptRequest = nil }
+                }
             }
         )
         let copyCodeBlocksBinding = Binding<OrbitMacScopedSessionSheetRequest?>(
-            get: { isActive ? store.ui.copyCodeBlocksRequest : nil },
+            get: { presentedCopyCodeBlocks },
             set: { next in
-                if isActive { store.ui.copyCodeBlocksRequest = next }
+                presentedCopyCodeBlocks = next
+                if next == nil {
+                    let owned = hostState.ownsSlot(Self.copyCodeBlocksSlot)
+                    hostState.releaseSlot(Self.copyCodeBlocksSlot)
+                    if owned { store.ui.copyCodeBlocksRequest = nil }
+                }
             }
         )
         let pairingQrBinding = Binding<OrbitPairingQrSheetItem?>(
-            get: {
-                guard isActive, let hostId = store.ui.pairingQrHostId else { return nil }
-                return OrbitPairingQrSheetItem(id: hostId)
-            },
+            get: { presentedPairingQr },
             set: { next in
-                if isActive { store.ui.pairingQrHostId = next?.id }
+                presentedPairingQr = next
+                if next == nil {
+                    let owned = hostState.ownsSlot(Self.pairingQrSlot)
+                    hostState.releaseSlot(Self.pairingQrSlot)
+                    if owned { store.ui.pairingQrHostId = nil }
+                }
             }
         )
 
         Color.clear
             .frame(width: 1, height: 1)
+            .onChange(of: hostState.isActiveHost, initial: true) { _, _ in
+                syncAllSheets()
+            }
+            .onChange(of: store.ui.isOnboardingPresented, initial: true) { _, _ in
+                syncOnboardingSheet()
+            }
+            .onChange(of: store.ui.isArchivedSheetPresented, initial: true) { _, _ in
+                syncArchivedSheet()
+            }
+            .onChange(of: store.ui.worktreeHandoffRequest, initial: true) { _, _ in
+                syncWorktreeHandoffSheet()
+            }
+            .onChange(of: store.ui.exportTranscriptRequest, initial: true) { _, _ in
+                syncExportTranscriptSheet()
+            }
+            .onChange(of: store.ui.copyCodeBlocksRequest, initial: true) { _, _ in
+                syncCopyCodeBlocksSheet()
+            }
+            .onChange(of: store.ui.pairingQrHostId, initial: true) { _, _ in
+                syncPairingQrSheet()
+            }
+            .onDisappear {
+                presentedOnboarding = false
+                presentedArchived = false
+                presentedWorktreeHandoff = nil
+                presentedExportTranscript = nil
+                presentedCopyCodeBlocks = nil
+                presentedPairingQr = nil
+                hostState.releaseAllSlots()
+            }
             .sheet(isPresented: onboardingBinding) {
                 OrbitMacOnboardingSheet(
                     store: store,
                     preferences: preferences,
-                    onDismiss: { store.ui.isOnboardingPresented = false }
+                    onDismiss: {
+                        presentedOnboarding = false
+                        hostState.releaseSlot(Self.onboardingSlot)
+                        store.ui.isOnboardingPresented = false
+                    }
                 )
                 .environment(\.orbitPalette, palette)
                 .environment(\.orbitDensity, preferences.density)
@@ -514,7 +626,11 @@ struct OrbitMacWindowSheetsBridgeView: View {
                 OrbitMacWorktreeHandoffSheet(
                     store: store,
                     request: request,
-                    onDismiss: { store.ui.worktreeHandoffRequest = nil }
+                    onDismiss: {
+                        presentedWorktreeHandoff = nil
+                        hostState.releaseSlot(Self.worktreeHandoffSlot)
+                        store.ui.worktreeHandoffRequest = nil
+                    }
                 )
                 .environment(\.orbitPalette, palette)
                 .environment(\.orbitDensity, preferences.density)
@@ -523,7 +639,11 @@ struct OrbitMacWindowSheetsBridgeView: View {
                 OrbitMacExportTranscriptSheet(
                     store: store,
                     request: request,
-                    onDismiss: { store.ui.exportTranscriptRequest = nil }
+                    onDismiss: {
+                        presentedExportTranscript = nil
+                        hostState.releaseSlot(Self.exportTranscriptSlot)
+                        store.ui.exportTranscriptRequest = nil
+                    }
                 )
                 .environment(\.orbitPalette, palette)
                 .environment(\.orbitDensity, preferences.density)
@@ -532,7 +652,11 @@ struct OrbitMacWindowSheetsBridgeView: View {
                 OrbitMacCopyCodeBlocksSheet(
                     store: store,
                     request: request,
-                    onDismiss: { store.ui.copyCodeBlocksRequest = nil }
+                    onDismiss: {
+                        presentedCopyCodeBlocks = nil
+                        hostState.releaseSlot(Self.copyCodeBlocksSlot)
+                        store.ui.copyCodeBlocksRequest = nil
+                    }
                 )
                 .environment(\.orbitPalette, palette)
                 .environment(\.orbitDensity, preferences.density)
@@ -541,7 +665,11 @@ struct OrbitMacWindowSheetsBridgeView: View {
                 OrbitMacPairingQrSheet(
                     store: store,
                     hostId: item.id,
-                    onDismiss: { store.ui.pairingQrHostId = nil }
+                    onDismiss: {
+                        presentedPairingQr = nil
+                        hostState.releaseSlot(Self.pairingQrSlot)
+                        store.ui.pairingQrHostId = nil
+                    }
                 )
                 .environment(\.orbitPalette, palette)
                 .environment(\.orbitDensity, preferences.density)
@@ -549,10 +677,96 @@ struct OrbitMacWindowSheetsBridgeView: View {
             .sheet(isPresented: archivedBinding) {
                 OrbitMacArchivedConversationsSheet(
                     store: store,
-                    onDismiss: { store.ui.isArchivedSheetPresented = false }
+                    onDismiss: {
+                        presentedArchived = false
+                        hostState.releaseSlot(Self.archivedSlot)
+                        store.ui.isArchivedSheetPresented = false
+                    }
                 )
                 .environment(\.orbitPalette, palette)
                 .environment(\.orbitDensity, preferences.density)
             }
+    }
+
+    private func syncAllSheets() {
+        syncOnboardingSheet()
+        syncArchivedSheet()
+        syncWorktreeHandoffSheet()
+        syncExportTranscriptSheet()
+        syncCopyCodeBlocksSheet()
+        syncPairingQrSheet()
+    }
+
+    private func syncOnboardingSheet() {
+        guard store.ui.isOnboardingPresented else {
+            if presentedOnboarding {
+                presentedOnboarding = false
+                hostState.releaseSlot(Self.onboardingSlot)
+            }
+            return
+        }
+        guard hostState.claimSlotIfAvailable(Self.onboardingSlot) else { return }
+        if !presentedOnboarding { presentedOnboarding = true }
+    }
+
+    private func syncArchivedSheet() {
+        guard store.ui.isArchivedSheetPresented else {
+            if presentedArchived {
+                presentedArchived = false
+                hostState.releaseSlot(Self.archivedSlot)
+            }
+            return
+        }
+        guard hostState.claimSlotIfAvailable(Self.archivedSlot) else { return }
+        if !presentedArchived { presentedArchived = true }
+    }
+
+    private func syncWorktreeHandoffSheet() {
+        guard let request = store.ui.worktreeHandoffRequest else {
+            if presentedWorktreeHandoff != nil {
+                presentedWorktreeHandoff = nil
+                hostState.releaseSlot(Self.worktreeHandoffSlot)
+            }
+            return
+        }
+        guard hostState.claimSlotIfAvailable(Self.worktreeHandoffSlot) else { return }
+        if presentedWorktreeHandoff != request { presentedWorktreeHandoff = request }
+    }
+
+    private func syncExportTranscriptSheet() {
+        guard let request = store.ui.exportTranscriptRequest else {
+            if presentedExportTranscript != nil {
+                presentedExportTranscript = nil
+                hostState.releaseSlot(Self.exportTranscriptSlot)
+            }
+            return
+        }
+        guard hostState.claimSlotIfAvailable(Self.exportTranscriptSlot) else { return }
+        if presentedExportTranscript != request { presentedExportTranscript = request }
+    }
+
+    private func syncCopyCodeBlocksSheet() {
+        guard let request = store.ui.copyCodeBlocksRequest else {
+            if presentedCopyCodeBlocks != nil {
+                presentedCopyCodeBlocks = nil
+                hostState.releaseSlot(Self.copyCodeBlocksSlot)
+            }
+            return
+        }
+        guard hostState.claimSlotIfAvailable(Self.copyCodeBlocksSlot) else { return }
+        if presentedCopyCodeBlocks != request { presentedCopyCodeBlocks = request }
+    }
+
+    private func syncPairingQrSheet() {
+        guard let hostId = store.ui.pairingQrHostId else {
+            if presentedPairingQr != nil {
+                presentedPairingQr = nil
+                hostState.releaseSlot(Self.pairingQrSlot)
+            }
+            return
+        }
+        guard hostState.claimSlotIfAvailable(Self.pairingQrSlot) else { return }
+        let item = OrbitPairingQrSheetItem(id: hostId)
+        if presentedPairingQr != item { presentedPairingQr = item }
     }
 }

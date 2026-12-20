@@ -317,7 +317,7 @@ public enum OrbitStageRichTextBuilder {
                             kind: .notice(level: level),
                             attributedText: attributedParagraph(
                                 text: clean,
-                                font: .systemFont(ofSize: max(11, style.readingFontSize - 1.5), weight: .regular),
+                                font: .systemFont(ofSize: max(11, (style.readingFontSize - 2).rounded()), weight: .regular),
                                 color: color,
                                 lineSpacing: 3
                             ),
@@ -340,8 +340,8 @@ public enum OrbitStageRichTextBuilder {
     ) -> OrbitStageRenderEntry? {
         switch block {
         case let .heading(level, spans):
-            let sizeDelta: CGFloat = level <= 1 ? 6 : (level == 2 ? 3.5 : (level == 3 ? 1.5 : 0))
-            let baseFont = NSFont.systemFont(ofSize: style.readingFontSize + sizeDelta, weight: .semibold)
+            let sizeDelta: CGFloat = level <= 1 ? 6 : (level == 2 ? 4 : (level == 3 ? 2 : 0))
+            let baseFont = NSFont.systemFont(ofSize: (style.readingFontSize + sizeDelta).rounded(), weight: .semibold)
             let (attr, plain, md) = attributedSpans(spans, baseFont: baseFont, baseColor: style.primaryTextColor, lineSpacing: 4, style: style)
             guard !plain.isEmpty else { return nil }
             let hashes = String(repeating: "#", count: Int(min(max(level, 1), 6)))

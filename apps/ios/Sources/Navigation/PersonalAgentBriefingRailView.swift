@@ -34,17 +34,25 @@ struct PersonalAgentBriefingRailView: View {
     private static let defaultVisibleActivity = 5
 
     private var refreshKey: String {
-        let agents = store.currentHostDetail?.agents ?? []
-        let runningCount = agents.reduce(0) { $0 + ($1.isRunning ? 1 : 0) }
-        let awaitingCount = agents.reduce(0) { $0 + ($1.isAwaitingPermission ? 1 : 0) }
-        let archivedCount = store.currentHostDetail?.archivedAgents.count ?? 0
+        var totalAgents = 0
+        var runningCount = 0
+        var awaitingCount = 0
+        var archivedCount = 0
+        for detail in store.hostDetailsByHostId.values {
+            totalAgents += detail.agents.count
+            for agent in detail.agents {
+                if agent.isRunning { runningCount += 1 }
+                if agent.isAwaitingPermission { awaitingCount += 1 }
+            }
+            archivedCount += detail.archivedAgents.count
+        }
         let onlineHosts = store.hosts.reduce(0) { count, host in
             switch host.connectionState {
             case .onlineDirect, .onlineRelay: return count + 1
             case .connectingDirect, .connectingRelay, .disconnected: return count
             }
         }
-        return "\(store.selectedHostId ?? "")|\(store.selectedAgentId ?? "")|\(primaryRouterHostId ?? "")|\(store.totalPendingApprovals)|\(store.hosts.count)|\(onlineHosts)|\(agents.count)|\(runningCount)|\(awaitingCount)|\(archivedCount)"
+        return "\(store.selectedHostId ?? "")|\(store.selectedAgentId ?? "")|\(primaryRouterHostId ?? "")|\(store.totalPendingApprovals)|\(store.hosts.count)|\(onlineHosts)|\(store.hostDetailsByHostId.count)|\(totalAgents)|\(runningCount)|\(awaitingCount)|\(archivedCount)"
     }
 
     private var primaryRouterHostId: String? {
@@ -104,7 +112,10 @@ struct PersonalAgentBriefingRailView: View {
         briefing?.hosts ?? []
     }
 
-    private var avatarAssignments: [String: OrbitSubagentAvatarAsset] {
+    private func computeAvatarAssignments(
+        decisions: [FfiBriefingDecision],
+        workers: [FfiBriefingWorker]
+    ) -> [String: OrbitSubagentAvatarAsset] {
         var seeds: [String] = []
         var seen = Set<String>()
         func add(_ id: String) {
@@ -112,8 +123,8 @@ struct PersonalAgentBriefingRailView: View {
                 seeds.append(id)
             }
         }
-        for item in needsYouItems { add(item.agentId) }
-        for worker in allWorkers { add(worker.agentId) }
+        for item in decisions { add(item.agentId) }
+        for worker in workers { add(worker.agentId) }
         return OrbitSubagentAvatarRoster.assign(seeds: seeds)
     }
 
@@ -126,16 +137,20 @@ struct PersonalAgentBriefingRailView: View {
     }
 
     var body: some View {
+        let decisions = needsYouItems
+        let workers = allWorkers
+        let avatars = computeAvatarAssignments(decisions: decisions, workers: workers)
+
         VStack(spacing: 0) {
             headerBar
             OrbitHairline()
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: OrbitSpacing.md) {
                     awayBanner
-                    needsYouSection
-                    inProgressSection
+                    needsYouSection(decisions: decisions, avatars: avatars)
+                    inProgressSection(avatars: avatars)
                     waitingSection
-                    completedSection
+                    completedSection(avatars: avatars)
                     handledForYouSection
 
                     if !hasAnyWorkSection && hostItems.count <= 1 && !isLoading {
@@ -266,14 +281,15 @@ struct PersonalAgentBriefingRailView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.fgMuted)
-                        .frame(width: 24, height: 24)
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(OrbitL10n.tr("Dismiss"))
             }
-            .padding(.horizontal, OrbitSpacing.sm + 2)
-            .padding(.vertical, OrbitSpacing.sm)
+            .padding(.leading, OrbitSpacing.sm + 2)
+            .padding(.trailing, OrbitSpacing.xs)
+            .padding(.vertical, OrbitSpacing.xs)
             .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
     }
@@ -281,8 +297,11 @@ struct PersonalAgentBriefingRailView: View {
     // MARK: - Section 1: Needs You
 
     @ViewBuilder
-    private var needsYouSection: some View {
-        if !needsYouItems.isEmpty {
+    private func needsYouSection(
+        decisions: [FfiBriefingDecision],
+        avatars: [String: OrbitSubagentAvatarAsset]
+    ) -> some View {
+        if !decisions.isEmpty {
             VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
                 HStack(spacing: 6) {
                     Circle()
@@ -293,7 +312,7 @@ struct PersonalAgentBriefingRailView: View {
                         .font(OrbitTypography.meta(.semibold))
                         .foregroundStyle(palette.warning)
 
-                    Text("\(needsYouItems.count)")
+                    Text("\(decisions.count)")
                         .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.warning.opacity(0.85))
 
@@ -310,201 +329,48 @@ struct PersonalAgentBriefingRailView: View {
                                 .padding(.horizontal, 9)
                                 .frame(height: 24)
                                 .background(palette.primary, in: Capsule())
+                                .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(isBatchApproving)
                     }
 
-                    sectionCollapseButton(collapsed: $collapsedNeedsYou)
+                    BriefingSectionCollapseButton(collapsed: $collapsedNeedsYou)
                 }
 
                 if !collapsedNeedsYou {
-                    let avatars = avatarAssignments
                     VStack(spacing: OrbitSpacing.sm) {
-                        ForEach(needsYouItems, id: \.key) { decision in
-                            briefingDecisionCard(decision, avatar: avatars[decision.agentId])
+                        ForEach(decisions, id: \.key) { decision in
+                            BriefingDecisionCardView(
+                                store: store,
+                                decision: decision,
+                                avatar: avatars[decision.agentId],
+                                showHostMeta: hostItems.count > 1,
+                                onOpenSession: openSession,
+                                onResolveDecision: { reqId, verdict in
+                                    Task {
+                                        _ = await store.resolveChildPermissionAsync(
+                                            hostId: decision.hostId,
+                                            agentId: decision.agentId,
+                                            requestId: reqId,
+                                            decision: verdict
+                                        )
+                                        await loadBriefing(showSpinner: false)
+                                    }
+                                }
+                            )
                         }
                     }
                 }
             }
         }
-    }
-
-    private func briefingDecisionCard(
-        _ decision: FfiBriefingDecision,
-        avatar: OrbitSubagentAvatarAsset?
-    ) -> some View {
-        let isDanger = decision.kind == .error
-            || decision.riskLevel?.lowercased() == "high"
-            || decision.riskLevel?.lowercased() == "critical"
-        let liveAgent = resolveLiveAgent(hostId: decision.hostId, agentId: decision.agentId)
-        let catalogs = store.detail(forHostId: decision.hostId)?.providerCatalogs ?? []
-        let modelLabel = OrbitFormatters.compactAgentModelLabel(agent: liveAgent, catalogs: catalogs)
-        let effortLabel = liveAgent?.effort.map(OrbitFormatters.compactEffortLabel)
-        let statusLabel: String = {
-            switch decision.kind {
-            case .plan: return OrbitL10n.tr("Plan Review")
-            case .error: return OrbitL10n.tr("Error")
-            case .permission, .awaiting: return OrbitL10n.tr("Approval required")
-            }
-        }()
-
-        return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            Button {
-                openSession(hostId: decision.hostId, agentId: decision.agentId)
-            } label: {
-                HStack(spacing: OrbitSpacing.sm) {
-                    CachedSubagentAvatarView(
-                        seed: decision.agentId,
-                        size: 24,
-                        assetOverride: avatar,
-                        statusDotColor: isDanger ? palette.danger : palette.warning
-                    )
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 4) {
-                            Text(decision.agentTitle.isEmpty ? decision.agentId : decision.agentTitle)
-                                .font(OrbitTypography.rowTitle(.medium))
-                                .foregroundStyle(palette.fgPrimary)
-                                .lineLimit(1)
-
-                            Spacer(minLength: 4)
-
-                            let elapsed = OrbitFormatters.briefingElapsedLabel(timestampMs: decision.updatedAtMs)
-                            if !elapsed.isEmpty {
-                                Text(elapsed)
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.fgFaint)
-                                    .fixedSize()
-                            }
-                        }
-
-                        OrbitAgentMetaLineView(
-                            provider: liveAgent?.provider ?? .claudeCode,
-                            modelLabel: modelLabel,
-                            effortLabel: effortLabel,
-                            fallbackLabel: liveAgent.map(OrbitFormatters.agentFallbackProviderLabel) ?? OrbitL10n.tr("Agent"),
-                            statusText: statusLabel,
-                            statusColor: isDanger ? palette.danger : palette.warning,
-                            statusEmphasis: true,
-                            secondaryMeta: hostItems.count > 1
-                                ? OrbitFormatters.compactHostLabel(
-                                    hostId: decision.hostId,
-                                    displayName: decision.hostName,
-                                    in: store.hosts
-                                )
-                                : nil
-                        )
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if !decision.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(decision.summary.trimmingCharacters(in: .whitespacesAndNewlines))
-                    .font(OrbitTypography.meta(.regular))
-                    .foregroundStyle(palette.fgSecondary)
-                    .lineLimit(2)
-            }
-
-            if let rec = decision.routerRecommendation {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(palette.fgSecondary)
-                        .padding(.top, 1)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(
-                            rec.decision.lowercased() == "deny"
-                                ? OrbitL10n.tr("PA recommends Deny")
-                                : OrbitL10n.tr("PA recommends Allow")
-                        )
-                        .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(rec.decision.lowercased() == "deny" ? palette.danger : palette.direct)
-
-                        if !rec.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text(rec.reason.trimmingCharacters(in: .whitespacesAndNewlines))
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.fgMuted)
-                                .lineLimit(2)
-                        }
-                    }
-                }
-                .padding(OrbitSpacing.sm)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
-
-                if decision.kind == .permission, let reqId = decision.requestId, !reqId.isEmpty {
-                    Button {
-                        OrbitHaptics.trigger(.warning)
-                        store.resolveChildPermission(
-                            childHostId: decision.hostId,
-                            childAgentId: decision.agentId,
-                            requestId: reqId,
-                            decision: "deny"
-                        )
-                        Task { await loadBriefing(showSpinner: false) }
-                    } label: {
-                        Text(OrbitL10n.tr("Deny"))
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(palette.danger)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(palette.danger.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        OrbitHaptics.trigger(.success)
-                        store.resolveChildPermission(
-                            childHostId: decision.hostId,
-                            childAgentId: decision.agentId,
-                            requestId: reqId,
-                            decision: "allow"
-                        )
-                        Task { await loadBriefing(showSpinner: false) }
-                    } label: {
-                        Text(OrbitL10n.tr("Allow"))
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(palette.onPrimary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(palette.primary, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button {
-                    openSession(hostId: decision.hostId, agentId: decision.agentId)
-                } label: {
-                    Text(decision.kind == .plan ? OrbitL10n.tr("Review") : OrbitL10n.tr("View"))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(palette.fgPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 26)
-                        .background(palette.subtleFill, in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(OrbitSpacing.md)
-        .orbitGroupedInsetCard(
-            cornerRadius: 12,
-            borderColor: (isDanger ? palette.danger : palette.warning).opacity(0.45),
-            borderWidth: 0.75
-        )
     }
 
     // MARK: - Section 2: In Progress
 
     @ViewBuilder
-    private var inProgressSection: some View {
+    private func inProgressSection(avatars: [String: OrbitSubagentAvatarAsset]) -> some View {
         if !inProgressWorkers.isEmpty {
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
                 HStack(spacing: 6) {
@@ -522,20 +388,25 @@ struct PersonalAgentBriefingRailView: View {
 
                     Spacer(minLength: 4)
 
-                    sectionCollapseButton(collapsed: $collapsedInProgress)
+                    BriefingSectionCollapseButton(collapsed: $collapsedInProgress)
                 }
 
                 if !collapsedInProgress {
-                    let avatars = avatarAssignments
                     let visible = showAllInProgress
                         ? inProgressWorkers
                         : Array(inProgressWorkers.prefix(Self.defaultVisibleWorkers))
                     VStack(spacing: 2) {
                         ForEach(visible, id: \.self) { worker in
-                            briefingWorkerRow(worker, avatar: avatars[worker.agentId])
+                            BriefingWorkerRowView(
+                                store: store,
+                                worker: worker,
+                                avatar: avatars[worker.agentId],
+                                showHostMeta: hostItems.count > 1,
+                                onOpenSession: openSession
+                            )
                         }
                         if inProgressWorkers.count > Self.defaultVisibleWorkers {
-                            showMoreToggle(
+                            BriefingShowMoreToggle(
                                 expanded: $showAllInProgress,
                                 hiddenCount: inProgressWorkers.count - Self.defaultVisibleWorkers
                             )
@@ -567,7 +438,7 @@ struct PersonalAgentBriefingRailView: View {
 
                     Spacer(minLength: 4)
 
-                    sectionCollapseButton(collapsed: $collapsedWaiting)
+                    BriefingSectionCollapseButton(collapsed: $collapsedWaiting)
                 }
 
                 if !collapsedWaiting {
@@ -576,7 +447,7 @@ struct PersonalAgentBriefingRailView: View {
                         : Array(waitingItems.prefix(Self.defaultVisibleWaiting))
                     VStack(spacing: 4) {
                         ForEach(visible, id: \.key) { item in
-                            Button {
+                            BriefingWaitRowView(item: item) {
                                 if let pa = briefing?.personalAgent,
                                    item.hostId == pa.hostId && item.agentId == pa.agentId {
                                     OrbitHaptics.trigger(.selection)
@@ -584,49 +455,11 @@ struct PersonalAgentBriefingRailView: View {
                                 } else {
                                     openSession(hostId: item.hostId, agentId: item.agentId)
                                 }
-                            } label: {
-                                HStack(spacing: OrbitSpacing.sm) {
-                                    Image(systemName: waitIconName(item.kind))
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(waitIconColor(item.kind))
-                                        .frame(width: 16)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 4) {
-                                            Text(item.title)
-                                                .font(OrbitTypography.subhead(.medium))
-                                                .foregroundStyle(palette.fgPrimary)
-                                                .lineLimit(1)
-
-                                            Spacer(minLength: 4)
-
-                                            if let due = item.dueAtMs, due > 0 {
-                                                Text(OrbitFormatters.waitCountdownLabel(dueAtMs: due))
-                                                    .font(OrbitTypography.meta(.medium))
-                                                    .foregroundStyle(palette.fgPrimary)
-                                                    .fixedSize()
-                                            }
-                                        }
-
-                                        if !item.detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                            Text(item.detail.trimmingCharacters(in: .whitespacesAndNewlines))
-                                                .font(OrbitTypography.meta(.regular))
-                                                .foregroundStyle(palette.fgMuted)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                                .frame(minHeight: 40)
-                                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
                         }
 
                         if waitingItems.count > Self.defaultVisibleWaiting {
-                            showMoreToggle(
+                            BriefingShowMoreToggle(
                                 expanded: $showAllWaiting,
                                 hiddenCount: waitingItems.count - Self.defaultVisibleWaiting
                             )
@@ -640,7 +473,7 @@ struct PersonalAgentBriefingRailView: View {
     // MARK: - Section 4: Completed
 
     @ViewBuilder
-    private var completedSection: some View {
+    private func completedSection(avatars: [String: OrbitSubagentAvatarAsset]) -> some View {
         if !completedWorkers.isEmpty {
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
                 HStack(spacing: 6) {
@@ -660,24 +493,31 @@ struct PersonalAgentBriefingRailView: View {
                         Text(OrbitL10n.tr("Archive Done"))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(palette.fgSecondary)
+                            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(isArchivingDone)
 
-                    sectionCollapseButton(collapsed: $collapsedCompleted)
+                    BriefingSectionCollapseButton(collapsed: $collapsedCompleted)
                 }
 
                 if !collapsedCompleted {
-                    let avatars = avatarAssignments
                     let visible = showAllCompleted
                         ? completedWorkers
                         : Array(completedWorkers.prefix(Self.defaultVisibleWorkers))
                     VStack(spacing: 2) {
                         ForEach(visible, id: \.self) { worker in
-                            briefingWorkerRow(worker, avatar: avatars[worker.agentId])
+                            BriefingWorkerRowView(
+                                store: store,
+                                worker: worker,
+                                avatar: avatars[worker.agentId],
+                                showHostMeta: hostItems.count > 1,
+                                onOpenSession: openSession
+                            )
                         }
                         if completedWorkers.count > Self.defaultVisibleWorkers {
-                            showMoreToggle(
+                            BriefingShowMoreToggle(
                                 expanded: $showAllCompleted,
                                 hiddenCount: completedWorkers.count - Self.defaultVisibleWorkers
                             )
@@ -705,7 +545,7 @@ struct PersonalAgentBriefingRailView: View {
 
                     Spacer(minLength: 4)
 
-                    sectionCollapseButton(collapsed: $collapsedHandled)
+                    BriefingSectionCollapseButton(collapsed: $collapsedHandled)
                 }
 
                 if !collapsedHandled {
@@ -716,70 +556,10 @@ struct PersonalAgentBriefingRailView: View {
                         ForEach(visible, id: \.self) { entry in
                             let entryKey = "\(entry.seq):\(entry.timestampMs)"
                             let isExpanded = expandedActivityKeys.contains(entryKey)
-                            let isDenied = entry.decision.lowercased() == "deny"
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(alignment: .top, spacing: 6) {
-                                    Image(systemName: isDenied ? "xmark" : "checkmark")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundStyle(isDenied ? palette.danger : palette.direct)
-                                        .padding(.top, 3)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 4) {
-                                            Text(entry.agentTitle)
-                                                .font(OrbitTypography.subhead(.medium))
-                                                .foregroundStyle(palette.fgPrimary)
-                                                .lineLimit(1)
-
-                                            Spacer(minLength: 4)
-
-                                            Text(OrbitFormatters.briefingElapsedLabel(timestampMs: entry.timestampMs))
-                                                .font(OrbitTypography.meta(.regular))
-                                                .foregroundStyle(palette.fgFaint)
-                                                .fixedSize()
-                                        }
-
-                                        Text(entry.summary)
-                                            .font(OrbitTypography.meta(.regular))
-                                            .foregroundStyle(palette.fgSecondary)
-                                            .lineLimit(1)
-
-                                        HStack(spacing: 4) {
-                                            Text(isDenied ? OrbitL10n.tr("Denied") : OrbitL10n.tr("Allowed"))
-                                                .font(OrbitTypography.meta(.medium))
-                                                .foregroundStyle(isDenied ? palette.danger : palette.direct)
-                                            Text("·")
-                                                .font(OrbitTypography.meta(.regular))
-                                                .foregroundStyle(palette.fgFaint)
-                                            Text(actorDisplayLabel(entry.actor))
-                                                .font(OrbitTypography.meta(.regular))
-                                                .foregroundStyle(palette.fgMuted)
-                                                .lineLimit(1)
-                                        }
-                                    }
-
-                                    if let targetAgentId = entry.agentId, !targetAgentId.isEmpty {
-                                        Button {
-                                            let targetHost = (entry.hostId?.isEmpty == false ? entry.hostId : nil)
-                                                ?? primaryRouterHostId
-                                                ?? store.selectedHostId
-                                                ?? ""
-                                            if !targetHost.isEmpty {
-                                                openSession(hostId: targetHost, agentId: targetAgentId)
-                                            }
-                                        } label: {
-                                            Image(systemName: "arrow.up.right")
-                                                .font(.system(size: 11, weight: .medium))
-                                                .foregroundStyle(palette.fgMuted)
-                                                .frame(width: 24, height: 24)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                                .onTapGesture {
+                            BriefingActivityRowView(
+                                entry: entry,
+                                isExpanded: isExpanded,
+                                onToggleExpand: {
                                     guard !entry.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                                         return
                                     }
@@ -791,26 +571,21 @@ struct PersonalAgentBriefingRailView: View {
                                             expandedActivityKeys.insert(entryKey)
                                         }
                                     }
+                                },
+                                onOpenSession: { targetAgentId in
+                                    let targetHost = (entry.hostId?.isEmpty == false ? entry.hostId : nil)
+                                        ?? primaryRouterHostId
+                                        ?? store.selectedHostId
+                                        ?? ""
+                                    if !targetHost.isEmpty {
+                                        openSession(hostId: targetHost, agentId: targetAgentId)
+                                    }
                                 }
-
-                                if isExpanded && !entry.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Text(entry.reason.trimmingCharacters(in: .whitespacesAndNewlines))
-                                        .font(OrbitTypography.meta(.regular))
-                                        .foregroundStyle(palette.fgMuted)
-                                        .padding(.leading, 16)
-                                        .transition(.orbitDisclosure(reduceMotion: reduceMotion))
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .background(
-                                isExpanded ? palette.recessed : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                             )
                         }
 
                         if activityEntries.count > Self.defaultVisibleActivity {
-                            showMoreToggle(
+                            BriefingShowMoreToggle(
                                 expanded: $showAllActivity,
                                 hiddenCount: activityEntries.count - Self.defaultVisibleActivity
                             )
@@ -840,49 +615,17 @@ struct PersonalAgentBriefingRailView: View {
                             .foregroundStyle(palette.fgSecondary)
                     }
 
-                    sectionCollapseButton(collapsed: $collapsedHosts)
+                    BriefingSectionCollapseButton(collapsed: $collapsedHosts)
                 }
 
                 if !collapsedHosts {
-                    OrbitFlowLayout(spacing: 6, rowSpacing: 6, alignment: .leading) {
+                    OrbitFlowLayout(spacing: 6, rowSpacing: 2, alignment: .leading) {
                         ForEach(hostItems, id: \.hostId) { host in
-                            Button {
+                            BriefingHostChipView(host: host, allHosts: store.hosts) {
                                 OrbitHaptics.trigger(.selection)
                                 store.selectHost(host.hostId)
                                 if dismissOnNavigate { onClose() }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(host.online ? palette.direct : palette.fgMuted)
-                                        .frame(width: 6, height: 6)
-                                    Text(
-                                        OrbitFormatters.compactHostLabel(
-                                            hostId: host.hostId,
-                                            displayName: host.name,
-                                            in: store.hosts
-                                        )
-                                    )
-                                        .font(OrbitTypography.meta(host.isPersonalAgentHost ? .medium : .regular))
-                                        .foregroundStyle(host.isPersonalAgentHost ? palette.fgPrimary : palette.fgSecondary)
-                                        .lineLimit(1)
-                                    if host.isPersonalAgentHost {
-                                        Image(systemName: "sparkles")
-                                            .font(.system(size: 9.5, weight: .medium))
-                                            .foregroundStyle(palette.fgPrimary)
-                                    }
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(
-                                    host.isPersonalAgentHost ? palette.recessed : palette.elevated,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                                )
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -890,161 +633,7 @@ struct PersonalAgentBriefingRailView: View {
         }
     }
 
-    // MARK: - Shared Row & Helper Builders
-
-    private func briefingWorkerRow(
-        _ worker: FfiBriefingWorker,
-        avatar: OrbitSubagentAvatarAsset?
-    ) -> some View {
-        let liveAgent = resolveLiveAgent(hostId: worker.hostId, agentId: worker.agentId)
-        let catalogs = store.detail(forHostId: worker.hostId)?.providerCatalogs ?? []
-        let modelLabel = OrbitFormatters.compactAgentModelLabel(agent: liveAgent, catalogs: catalogs)
-        let effortLabel = liveAgent?.effort.map(OrbitFormatters.compactEffortLabel)
-        let dotColor: Color? = {
-            switch worker.state {
-            case .awaiting: return palette.warning
-            case .error: return palette.danger
-            case .running: return palette.direct
-            case .done, .idle: return nil
-            }
-        }()
-        let statusInfo: (String, Color, Bool) = {
-            switch worker.state {
-            case .running: return (OrbitL10n.tr("Working"), palette.fgMuted, false)
-            case .awaiting: return (OrbitL10n.tr("Approval required"), palette.warning, true)
-            case .error: return (OrbitL10n.tr("Failed"), palette.danger, true)
-            case .done: return (OrbitL10n.tr("Finished"), palette.fgMuted, false)
-            case .idle: return (OrbitL10n.tr("Idle"), palette.fgMuted, false)
-            }
-        }()
-        let isSelected = !store.isDraftNewSession
-            && store.selectedHostId == worker.hostId
-            && store.selectedAgentId == worker.agentId
-
-        return Button {
-            openSession(hostId: worker.hostId, agentId: worker.agentId)
-        } label: {
-            HStack(spacing: OrbitSpacing.sm) {
-                CachedSubagentAvatarView(
-                    seed: worker.agentId,
-                    size: 24,
-                    assetOverride: avatar,
-                    statusDotColor: dotColor
-                )
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text(worker.title.isEmpty ? worker.agentId : worker.title)
-                            .font(OrbitTypography.rowTitle(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 4)
-
-                        let elapsed = OrbitFormatters.briefingElapsedLabel(timestampMs: worker.updatedAtMs)
-                        if !elapsed.isEmpty {
-                            Text(elapsed)
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.fgFaint)
-                                .fixedSize()
-                        }
-                    }
-
-                    OrbitAgentMetaLineView(
-                        provider: liveAgent?.provider ?? worker.provider,
-                        modelLabel: modelLabel,
-                        effortLabel: effortLabel,
-                        fallbackLabel: liveAgent.map(OrbitFormatters.agentFallbackProviderLabel)
-                            ?? OrbitFormatters.providerShortLabel(worker.provider),
-                        statusText: statusInfo.0,
-                        statusColor: statusInfo.1,
-                        statusEmphasis: statusInfo.2,
-                        secondaryMeta: hostItems.count > 1
-                            ? OrbitFormatters.compactHostLabel(
-                                hostId: worker.hostId,
-                                displayName: worker.hostName,
-                                in: store.hosts
-                            )
-                            : nil
-                    )
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(minHeight: 40)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(isSelected ? palette.activeRowFill : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func sectionCollapseButton(collapsed: Binding<Bool>) -> some View {
-        Button {
-            OrbitHaptics.trigger(.selection)
-            OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
-                collapsed.wrappedValue.toggle()
-            }
-        } label: {
-            Image(systemName: "chevron.right")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(palette.fgMuted)
-                .rotationEffect(.degrees(collapsed.wrappedValue ? 0 : 90))
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func showMoreToggle(expanded: Binding<Bool>, hiddenCount: Int) -> some View {
-        Button {
-            OrbitHaptics.trigger(.selection)
-            OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
-                expanded.wrappedValue.toggle()
-            }
-        } label: {
-            Text(
-                expanded.wrappedValue
-                    ? OrbitL10n.tr("Show less")
-                    : OrbitL10n.fmt("Show %d more…", hiddenCount)
-            )
-            .font(OrbitTypography.meta(.medium))
-            .foregroundStyle(palette.fgMuted)
-            .padding(.horizontal, 8)
-            .frame(height: 28, alignment: .leading)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func waitIconName(_ kind: FfiBriefingWaitKind) -> String {
-        switch kind {
-        case .timer: return "alarm"
-        case .goal: return "target"
-        case .background: return "clock"
-        }
-    }
-
-    private func waitIconColor(_ kind: FfiBriefingWaitKind) -> Color {
-        switch kind {
-        case .goal: return palette.direct
-        case .timer: return palette.accentSky
-        case .background: return palette.fgMuted
-        }
-    }
-
-    private func actorDisplayLabel(_ actor: String) -> String {
-        switch actor {
-        case "personal_agent": return OrbitL10n.tr("Personal Agent")
-        case "guardian_tier1": return OrbitL10n.tr("Guardian")
-        default: return OrbitL10n.tr("Rule")
-        }
-    }
-
-    private func resolveLiveAgent(hostId: String, agentId: String) -> FfiAgentCard? {
-        store.detail(forHostId: hostId)?.agents.first(where: { $0.agentId == agentId })
-    }
+    // MARK: - Data Loading & Actions
 
     private func openSession(hostId: String, agentId: String) {
         OrbitHaptics.trigger(.selection)
@@ -1077,6 +666,8 @@ struct PersonalAgentBriefingRailView: View {
             if case let .success(entries) = outcome {
                 self.activityEntries = entries
             }
+        } else {
+            self.activityEntries = []
         }
         isLoading = false
     }
@@ -1106,9 +697,6 @@ struct PersonalAgentBriefingRailView: View {
         isArchivingDone = true
         let pairs: [(hostId: String, agentId: String)] = targets.map { ($0.hostId, $0.agentId) }
         let affectedHosts = Set(targets.map(\.hostId))
-        let selectedWasArchived = targets.contains {
-            $0.hostId == store.selectedHostId && $0.agentId == store.selectedAgentId
-        }
 
         Task { @MainActor in
             defer { isArchivingDone = false }
@@ -1118,6 +706,9 @@ struct PersonalAgentBriefingRailView: View {
                 }
             }.value
             guard !Task.isCancelled else { return }
+            let selectedWasArchived = pairs.contains {
+                $0.hostId == store.selectedHostId && $0.agentId == store.selectedAgentId
+            }
             if selectedWasArchived {
                 store.startNewSessionDraft()
             }

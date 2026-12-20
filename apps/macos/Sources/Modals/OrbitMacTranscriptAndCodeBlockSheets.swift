@@ -224,8 +224,12 @@ public struct OrbitMacExportTranscriptSheet: View {
                     options: options
                 )
             }
+            guard !Task.isCancelled else { return }
             exported = result
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             exported = nil
             errorMessage = error.localizedDescription
         }
@@ -590,6 +594,7 @@ public struct OrbitMacCopyCodeBlocksSheet: View {
                 let ffiBlocks: [FfiExtractedCodeBlock] = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     try core.listAgentCodeBlocks(hostId: request.hostId, agentId: request.agentId)
                 }
+                guard !Task.isCancelled else { return }
                 if !ffiBlocks.isEmpty {
                     let mapped = ffiBlocks.reversed().map { blk in
                         OrbitMacCopyableCodeBlock(
@@ -608,7 +613,10 @@ public struct OrbitMacCopyCodeBlocksSheet: View {
                     }
                     return
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
             }
         }

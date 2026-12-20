@@ -318,12 +318,14 @@ public final class OrbitVoiceDictationController: ObservableObject {
                     self.audioEngine = engine
                     self.recognitionRequest = request
                     self.lifecycle = .recording
-                    self.elapsedTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                    let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
                         Task { @MainActor [weak self] in
                             guard let self, self.attemptId == attempt, self.lifecycle == .recording else { return }
                             self.meterState.elapsedSeconds += 1
                         }
                     }
+                    RunLoop.main.add(timer, forMode: .common)
+                    self.elapsedTimer = timer
 
                     self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
                         Task { @MainActor [weak self] in
@@ -405,14 +407,14 @@ private struct OrbitVoiceWaveformMeterView: View {
     private static let barFactors: [CGFloat] = [0.55, 0.85, 1.0, 0.78, 0.50]
 
     var body: some View {
-        HStack(spacing: 2.5) {
+        HStack(spacing: 3) {
             ForEach(0..<5, id: \.self) { idx in
                 let level = reduceMotion
                     ? 0.45
                     : max(0.18, min(1.0, meterState.audioLevel * Self.barFactors[idx]))
                 Capsule()
                     .fill(barColor)
-                    .frame(width: 2.5, height: 4 + (level * 12))
+                    .frame(width: 3, height: 4 + (level * 12))
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: meterState.audioLevel)
             }
         }

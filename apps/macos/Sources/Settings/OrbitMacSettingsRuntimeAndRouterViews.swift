@@ -230,9 +230,12 @@ struct OrbitCliHarnessesSectionContent: View {
 
 struct OrbitRuntimeConfigSectionContent: View {
     let hasHydratedRuntimeConfig: Bool
+    var isHydratingRuntime: Bool = false
+    var runtimeHydrationError: String? = nil
     @Binding var runtimeConfig: WireOrchestrationConfig
     let isSavingRuntime: Bool
     let highlightedSettingId: String?
+    var onRetryHydrateRuntime: (() -> Void)? = nil
     let onSaveRuntimeConfig: () -> Void
 
     private let l10n = OrbitLocalizationState.shared
@@ -242,14 +245,24 @@ struct OrbitRuntimeConfigSectionContent: View {
 
         if !hasHydratedRuntimeConfig {
             Section {
-                OrbitSettingsFeedbackBanner(
-                    message: OrbitL10n.tr(
-                        "Live host runtime settings cannot yet be fetched over this FFI bridge. Saving is disabled until the host configuration is hydrated to prevent overwriting installed skills, default session mode, or existing daemon settings."
-                    ),
-                    tone: .warning
-                )
+                if isHydratingRuntime {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(OrbitL10n.tr("Loading host runtime configuration…"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    OrbitSettingsFeedbackBanner(
+                        message: runtimeHydrationError
+                            ?? OrbitL10n.tr("Could not load live host runtime settings. Retry before saving to avoid overwriting daemon settings."),
+                        tone: runtimeHydrationError == nil ? .warning : .danger,
+                        onRetry: onRetryHydrateRuntime
+                    )
+                }
             } header: {
-                Text(OrbitL10n.tr("Runtime Hydration Required"))
+                Text(OrbitL10n.tr("Runtime Configuration"))
             }
         }
 
@@ -329,6 +342,7 @@ struct OrbitPersonalRouterSectionContent: View {
     @Binding var routerDraftSoulPrompt: String
     @Binding var routerDraftWebhookUrl: String
     @Binding var routerDraftWebhookSecret: String
+    @Binding var routerClearWebhookSecret: Bool
     let highlightedSettingId: String?
     let onSetPrimaryRouterHost: (RouterHostCapabilities) -> Void
     let onExportBridgeConfig: () -> Void
@@ -449,12 +463,34 @@ struct OrbitPersonalRouterSectionContent: View {
             }
 
             TextField(OrbitL10n.tr("External Webhook URL (optional)"), text: $routerDraftWebhookUrl)
-            SecureField(
-                routerSnapshot?.config.hasExternalWebhookSecret == true
-                    ? OrbitL10n.tr("Saved secret (enter new value to replace)")
-                    : OrbitL10n.tr("External Webhook Secret (optional)"),
-                text: $routerDraftWebhookSecret
-            )
+            HStack(spacing: 8) {
+                SecureField(
+                    routerClearWebhookSecret
+                        ? OrbitL10n.tr("Saved secret will be cleared on save")
+                        : (routerSnapshot?.config.hasExternalWebhookSecret == true
+                            ? OrbitL10n.tr("Saved secret (enter new value to replace)")
+                            : OrbitL10n.tr("External Webhook Secret (optional)")),
+                    text: $routerDraftWebhookSecret
+                )
+                .onChange(of: routerDraftWebhookSecret) { _, next in
+                    if !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && routerClearWebhookSecret {
+                        routerClearWebhookSecret = false
+                    }
+                }
+                if routerSnapshot?.config.hasExternalWebhookSecret == true {
+                    Button(
+                        routerClearWebhookSecret ? OrbitL10n.tr("Keep Secret") : OrbitL10n.tr("Clear Secret"),
+                        role: routerClearWebhookSecret ? nil : .destructive
+                    ) {
+                        routerClearWebhookSecret.toggle()
+                        if routerClearWebhookSecret {
+                            routerDraftWebhookSecret = ""
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(isSavingRouter)
+                }
+            }
 
             HStack(spacing: 10) {
                 Button(action: onExportBridgeConfig) {

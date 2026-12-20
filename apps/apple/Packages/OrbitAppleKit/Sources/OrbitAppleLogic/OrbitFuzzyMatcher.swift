@@ -46,6 +46,7 @@ public enum OrbitFuzzyMatcher {
     private static let penaltyLeadingMax = 24
     private static let penaltyUnmatchedMax = 80
     private static let maxDpTargetLength = 512
+    private static let maxDpQueryLength = 128
     private static let negInf = -1_000_000_000
 
     private static let typographicSeparators: Set<UInt16> = [
@@ -158,8 +159,8 @@ public enum OrbitFuzzyMatcher {
         }
         if qi < m { return nil }
 
-        // Bounded greedy fallback for extraordinarily long strings (> 512 UTF-16 code units).
-        if n > maxDpTargetLength {
+        // Bounded greedy fallback for extraordinarily long strings (> 512 target or > 128 query UTF-16 code units).
+        if n > maxDpTargetLength || m > maxDpQueryLength {
             return finalizeSingleTokenScore(
                 tokenUnits: tokenUnits,
                 targetUnits: targetUnits,
@@ -753,6 +754,7 @@ public enum OrbitNameConflictLogic {
             used.insert(item.lowercased())
         }
 
+        let safeMax = max(0, maxAttempts)
         var stem = base
         var start = 2
         if let regex = trailingCounterRegex {
@@ -760,15 +762,17 @@ public enum OrbitNameConflictLogic {
             if let match = regex.firstMatch(in: base, options: [], range: fullRange),
                let stemRange = Range(match.range(at: 1), in: base),
                let countRange = Range(match.range(at: 2), in: base),
-               let parsed = Int(base[countRange])
+               let parsed = Int(base[countRange]),
+               parsed >= 0,
+               parsed < Int.max - safeMax
             {
                 stem = String(base[stemRange])
                 start = parsed + 1
             }
         }
 
-        let safeMax = max(0, maxAttempts)
         for offset in 0..<safeMax {
+            guard offset <= Int.max - start else { break }
             let n = start + offset
             let candidate = "\(stem)-\(n)"
             if !used.contains(candidate.lowercased()) {
@@ -866,8 +870,36 @@ public enum OrbitSidebarFilterLogic {
         if trimmedFilter.isEmpty {
             return OrbitSidebarThreadMatchResult(matched: true)
         }
+        return matchSidebarThread(
+            parsed: parseSidebarFilterQuery(trimmedFilter),
+            effectiveTitle: effectiveTitle,
+            projectName: projectName,
+            hostDisplayName: hostDisplayName,
+            hostId: hostId,
+            provider: provider,
+            providerLabel: providerLabel,
+            branch: branch,
+            handle: handle,
+            groupTitle: groupTitle
+        )
+    }
 
-        let parsed = parseSidebarFilterQuery(trimmedFilter)
+    /// Pre-parsed overload avoiding redundant query tokenization when scanning hundreds of sidebar threads.
+    public static func matchSidebarThread(
+        parsed: OrbitParsedSidebarFilterQuery,
+        effectiveTitle: String,
+        projectName: String,
+        hostDisplayName: String,
+        hostId: String? = nil,
+        provider: String? = nil,
+        providerLabel: String? = nil,
+        branch: String? = nil,
+        handle: String? = nil,
+        groupTitle: String? = nil
+    ) -> OrbitSidebarThreadMatchResult {
+        if parsed.hostFilters.isEmpty && parsed.providerFilters.isEmpty && parsed.terms.isEmpty {
+            return OrbitSidebarThreadMatchResult(matched: true)
+        }
         if !parsed.hostFilters.isEmpty {
             let hName = hostDisplayName.lowercased()
             let hId = (hostId ?? "").lowercased()

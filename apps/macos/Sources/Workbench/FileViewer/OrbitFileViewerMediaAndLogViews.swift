@@ -224,6 +224,7 @@ struct OrbitMacLspServersPopoverView: View {
 
 struct OrbitMacAnsiLogViewerView: View {
     let rawText: String
+    var contentRevisionKey: String? = nil
     let isDark: Bool
     let palette: OrbitPalette
     let fontSize: CGFloat
@@ -233,20 +234,34 @@ struct OrbitMacAnsiLogViewerView: View {
     @State private var searchQuery: String = ""
     @State private var wrapLines: Bool = true
     @State private var parsedLines: [OrbitParsedAnsiLogLine] = []
+    @State private var cachedRenderedLines: [AttributedString] = []
+    @State private var renderedCacheKey: String = ""
     @State private var scrollToBottomNonce: UInt64 = 0
 
-    private var filteredIndexedLines: [(index: Int, line: OrbitParsedAnsiLogLine)] {
+    private var effectiveRevisionKey: String {
+        if let contentRevisionKey, !contentRevisionKey.isEmpty {
+            return contentRevisionKey
+        }
+        return "\(rawText.utf8.count)::\(rawText.prefix(48).hashValue)::\(rawText.suffix(48).hashValue)"
+    }
+
+    private var filteredIndexedLines: [(index: Int, line: OrbitParsedAnsiLogLine, rendered: AttributedString?)] {
         let needle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasValidCache = cachedRenderedLines.count == parsedLines.count
         if needle.isEmpty {
-            return parsedLines.enumerated().map { ($0.offset + 1, $0.element) }
+            return parsedLines.enumerated().map { idx, item in
+                (idx + 1, item, hasValidCache ? cachedRenderedLines[idx] : nil)
+            }
         }
         return parsedLines.enumerated().compactMap { idx, item in
-            item.plain.lowercased().contains(needle) ? (idx + 1, item) : nil
+            guard item.plain.lowercased().contains(needle) else { return nil }
+            return (idx + 1, item, hasValidCache ? cachedRenderedLines[idx] : nil)
         }
     }
 
     var body: some View {
         let rows = filteredIndexedLines
+        let renderStyleKey = "\(effectiveRevisionKey)::\(palette.isDark)::\(Int(fontSize.rounded()))::\(parsedLines.count)"
 
         VStack(spacing: 0) {
             HStack(spacing: 6) {
@@ -280,7 +295,7 @@ struct OrbitMacAnsiLogViewerView: View {
                             .font(.system(size: 11, weight: isTailFollowEnabled ? .semibold : .medium))
                     }
                     .foregroundStyle(isTailFollowEnabled ? palette.fgPrimary : palette.fgMuted)
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, 8)
                     .frame(height: 24)
                     .background(
                         isTailFollowEnabled ? palette.added.opacity(0.14) : palette.subtleFill,
@@ -297,8 +312,8 @@ struct OrbitMacAnsiLogViewerView: View {
                     scrollToBottomNonce &+= 1
                 }
             }
-            .padding(.horizontal, 10)
-            .frame(height: 34)
+            .padding(.horizontal, 12)
+            .frame(height: 36)
             .background(palette.drawer)
 
             OrbitMacHairline()
@@ -313,7 +328,7 @@ struct OrbitMacAnsiLogViewerView: View {
                                     .foregroundStyle(palette.fgFaint)
                                     .frame(minWidth: 34, alignment: .trailing)
 
-                                Text(OrbitAnsiAttributedRenderer.render(line: entry.line, fontSize: fontSize, palette: palette))
+                                Text(entry.rendered ?? OrbitAnsiAttributedRenderer.render(line: entry.line, fontSize: fontSize, palette: palette))
                                     .font(.system(size: fontSize, design: .monospaced))
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: !wrapLines, vertical: true)
@@ -331,20 +346,44 @@ struct OrbitMacAnsiLogViewerView: View {
                 .onChange(of: scrollToBottomNonce) { _, _ in
                     proxy.scrollTo("ansi-log-bottom", anchor: .bottom)
                 }
-                .onChange(of: parsedLines) { _, _ in
+                .onChange(of: parsedLines.count) { _, _ in
                     if isTailFollowEnabled {
                         proxy.scrollTo("ansi-log-bottom", anchor: .bottom)
                     }
                 }
             }
         }
-        .task(id: rawText) {
+        .task(id: effectiveRevisionKey) {
             let textSnapshot = rawText
-            let parsed = await Task.detached(priority: .utility) {
-                OrbitAnsiParser.parseLogLines(textSnapshot)
+            let stylePalette = palette
+            let styleFontSize = fontSize
+            let targetStyleKey = "\(effectiveRevisionKey)::\(stylePalette.isDark)::\(Int(styleFontSize.rounded()))"
+            let result: ([OrbitParsedAnsiLogLine], [AttributedString]) = await Task.detached(priority: .utility) {
+                let parsed = OrbitAnsiParser.parseLogLines(textSnapshot)
+                let rendered = parsed.map {
+                    OrbitAnsiAttributedRenderer.render(line: $0, fontSize: styleFontSize, palette: stylePalette)
+                }
+                return (parsed, rendered)
             }.value
             if !Task.isCancelled {
-                parsedLines = parsed
+                parsedLines = result.0
+                cachedRenderedLines = result.1
+                renderedCacheKey = "\(targetStyleKey)::\(result.0.count)"
+            }
+        }
+        .task(id: renderStyleKey) {
+            guard renderedCacheKey != renderStyleKey, !parsedLines.isEmpty else { return }
+            let linesSnapshot = parsedLines
+            let stylePalette = palette
+            let styleFontSize = fontSize
+            let rendered = await Task.detached(priority: .utility) {
+                linesSnapshot.map {
+                    OrbitAnsiAttributedRenderer.render(line: $0, fontSize: styleFontSize, palette: stylePalette)
+                }
+            }.value
+            if !Task.isCancelled {
+                cachedRenderedLines = rendered
+                renderedCacheKey = renderStyleKey
             }
         }
     }
@@ -376,8 +415,8 @@ struct OrbitMacFimSettingsPopoverView: View {
                     Text("\(ms)ms")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
                         .background(palette.subtleFill, in: Capsule())
                 }
             }

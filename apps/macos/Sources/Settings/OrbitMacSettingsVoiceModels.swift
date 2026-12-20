@@ -102,6 +102,7 @@ private final class OrbitSettingsTtsPlaybackBox: NSObject, AVSpeechSynthesizerDe
         var synthesizer: AVSpeechSynthesizer?
         var audioPlayer: AVAudioPlayer?
         var synthesisTask: Task<Void, Never>?
+        var generation: UInt64 = 0
         var onFinished: (@MainActor () -> Void)?
     }
 
@@ -113,13 +114,38 @@ private final class OrbitSettingsTtsPlaybackBox: NSObject, AVSpeechSynthesizerDe
         }
     }
 
-    nonisolated func replaceSynthesisTask(_ task: Task<Void, Never>?) {
-        let previous = lock.withLock { state -> Task<Void, Never>? in
+    nonisolated func beginSynthesisGeneration() -> UInt64 {
+        let result = lock.withLock { state -> (UInt64, Task<Void, Never>?) in
+            state.generation &+= 1
             let old = state.synthesisTask
-            state.synthesisTask = task
-            return old
+            state.synthesisTask = nil
+            return (state.generation, old)
         }
-        previous?.cancel()
+        result.1?.cancel()
+        return result.0
+    }
+
+    nonisolated func installSynthesisTask(_ task: Task<Void, Never>, forGeneration generation: UInt64) {
+        let stale = lock.withLock { state -> Bool in
+            guard state.generation == generation else { return true }
+            state.synthesisTask = task
+            return false
+        }
+        if stale {
+            task.cancel()
+        }
+    }
+
+    nonisolated func clearSynthesisTask(ifGeneration generation: UInt64) {
+        lock.withLock { state in
+            if state.generation == generation {
+                state.synthesisTask = nil
+            }
+        }
+    }
+
+    nonisolated func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        lock.withLock { $0.generation == generation }
     }
 
     nonisolated func speakUtterance(_ utterance: AVSpeechUtterance) {
@@ -157,6 +183,7 @@ private final class OrbitSettingsTtsPlaybackBox: NSObject, AVSpeechSynthesizerDe
 
     nonisolated func stopAll() {
         let snapshot = lock.withLock { state -> UncheckedMediaRef<(Task<Void, Never>?, AVSpeechSynthesizer?, AVAudioPlayer?)> in
+            state.generation &+= 1
             let t = state.synthesisTask
             let s = state.synthesizer
             let p = state.audioPlayer
@@ -194,6 +221,7 @@ private final class OrbitSettingsTtsPlaybackBox: NSObject, AVSpeechSynthesizerDe
 
     nonisolated func teardown() {
         let snapshot = lock.withLock { state -> UncheckedMediaRef<(Task<Void, Never>?, AVSpeechSynthesizer?, AVAudioPlayer?)> in
+            state.generation &+= 1
             let t = state.synthesisTask
             let s = state.synthesizer
             let p = state.audioPlayer
@@ -301,9 +329,10 @@ final class OrbitSettingsTtsPreviewPlayer {
 
         if ttsBackend != "system_native", let desktop, let hostId {
             isSpeaking = true
+            let generation = box.beginSynthesisGeneration()
             let task = Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { self.box.replaceSynthesisTask(nil) }
+                defer { self.box.clearSynthesisTask(ifGeneration: generation) }
                 do {
                     let wavBytes: Data? = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                         let rawJson = try desktop.synthesizeVoiceSpeechJson(
@@ -316,7 +345,7 @@ final class OrbitSettingsTtsPreviewPlayer {
                         let speech = try JSONDecoder().decode(OrbitMacVoiceSpeechResult.self, from: data)
                         return Data(base64Encoded: speech.audioWavBase64)
                     }
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.box.isCurrentGeneration(generation) else { return }
                     if let wavBytes, !wavBytes.isEmpty,
                        let player = try? AVAudioPlayer(data: wavBytes),
                        self.box.playAudio(player) {
@@ -324,11 +353,12 @@ final class OrbitSettingsTtsPreviewPlayer {
                         return
                     }
                 } catch {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.box.isCurrentGeneration(generation) else { return }
                 }
+                guard !Task.isCancelled, self.box.isCurrentGeneration(generation) else { return }
                 self.speakNative(trimmed, language: effectiveLanguage, voiceId: effectiveVoiceId)
             }
-            box.replaceSynthesisTask(task)
+            box.installSynthesisTask(task, forGeneration: generation)
             return
         }
 

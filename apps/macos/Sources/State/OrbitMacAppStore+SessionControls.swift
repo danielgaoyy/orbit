@@ -194,103 +194,107 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func submitComposerPrompt() async {
-        let rawText = composer.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let draftKey = composer.activeDraftKey
-        let attachments = attachmentsByDraftKey[draftKey] ?? []
-        guard (!rawText.isEmpty || !attachments.isEmpty),
-              let core = session?.core,
-              !inFlightSubmitKeys.contains(draftKey) else { return }
+    func computeActiveSubagentMiniSummaries() -> [OrbitActiveSubagentMiniSummary] {
+        guard workspacePanel == .conversation,
+              !isDraftNewSession,
+              let scope = activeScope else {
+            return []
+        }
+        let hostsById = Dictionary(uniqueKeysWithValues: fleet.hosts.map { ($0.hostId, $0) })
+        let insightsSubagents = activeStageStore?.insights?.subagents ?? []
+        let all = OrbitMacStageOverviewLogic.collectSubagents(
+            hostId: scope.hostId,
+            parentAgentId: scope.agentId,
+            hostDetailsById: fleet.hostDetailsById,
+            hostsById: hostsById,
+            insightsSubagents: insightsSubagents,
+            archivedProviderSubagentKeys: ui.archivedProviderSubagentKeys
+        )
+        let active = all.filter(\.isActive)
+        guard !active.isEmpty else { return [] }
+        let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(all)
+        return active.map { item in
+            OrbitActiveSubagentMiniSummary(
+                id: item.id,
+                hostId: item.hostId,
+                targetAgentId: item.childAgentId ?? item.id,
+                title: item.title,
+                role: item.role,
+                isAwaitingPermission: item.status == .awaitingPermission,
+                avatarSeed: item.avatarSeed,
+                avatarAsset: avatarsById[item.id],
+                avatarStatus: item.avatarStatus
+            )
+        }
+    }
 
-        // Capture target synchronously BEFORE the first `await` so session switches mid-flight
-        // never misdeliver prompts across sessions.
-        let capturedTarget = captureCurrentSubmissionTarget(draftKey: draftKey)
+    func applyFastModeSlashAction(
+        _ action: FfiFastModeSlashAction,
+        targetScope target: SubmissionTarget
+    ) {
+        switch target {
+        case let .existingSession(scope, _, _, provider, _, _, _, _, _):
+            let canonical = resolvedCanonicalScope(for: scope)
+            let agent = fleet.hostDetailsById[canonical.hostId]?.agents.first(where: { $0.agentId == canonical.agentId })
+                ?? stagePool.existingStoreUntracked(for: canonical)?.agentCard
+            let effectiveProvider = agent?.provider ?? provider
+            let catalog = providerCatalogs(forHostId: canonical.hostId).first(where: { $0.provider == effectiveProvider })
+            let spec = OrbitMacComposerLogic.resolveActiveModelSpec(modelId: agent?.model, catalog: catalog)
+            guard OrbitMacComposerLogic.modelSupportsFastMode(provider: effectiveProvider, spec: spec) else {
+                showToast(OrbitL10n.tr("Fast Mode is not supported by the active model"), style: .info)
+                return
+            }
+            let currentEnabled = agent?.fastMode ?? false
+            let nextEnabled: Bool = {
+                switch action {
+                case .enable: return true
+                case .disable: return false
+                case .toggle: return !currentEnabled
+                }
+            }()
+            if let core = session?.core {
+                Task { @MainActor [weak self] in
+                    await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                        core.setAgentFastMode(hostId: canonical.hostId, agentId: canonical.agentId, fastMode: nextEnabled)
+                    }
+                    guard let self, self.session != nil else { return }
+                    await self.refreshAndReconcileHostDetail(hostId: canonical.hostId, core: core)
+                    if let stage = self.stagePool.existingStore(for: canonical) {
+                        await stage.refreshDelta(core: core)
+                    }
+                    self.syncDerivedActiveState()
+                }
+            }
+            showToast(
+                nextEnabled ? OrbitL10n.tr("Fast Mode enabled") : OrbitL10n.tr("Fast Mode disabled"),
+                style: .info
+            )
 
-        inFlightSubmitKeys.insert(draftKey)
-        defer { inFlightSubmitKeys.remove(draftKey) }
-
-        let composedPrompt: String = {
-            guard !attachments.isEmpty else { return rawText }
-            let refs = attachments.map { item -> String in
-                let escaped = item.referencePath.contains(" ") ? "\"\(item.referencePath)\"" : item.referencePath
-                return "@\(escaped)"
-            }.joined(separator: " ")
-            return rawText.isEmpty ? refs : "\(refs)\n\(rawText)"
-        }()
-
-        switch capturedTarget {
         case let .newDraft(snapshot):
-            guard let hostId = snapshot.hostId, !hostId.isEmpty else {
-                showToast(OrbitL10n.tr("Connect or pair a host first"))
+            let catalog = providerCatalogs(forHostId: snapshot.hostId).first(where: { $0.provider == snapshot.provider })
+            let spec = OrbitMacComposerLogic.resolveActiveModelSpec(modelId: snapshot.model, catalog: catalog)
+            guard OrbitMacComposerLogic.modelSupportsFastMode(provider: snapshot.provider, spec: spec) else {
+                showToast(OrbitL10n.tr("Fast Mode is not supported by the active model"), style: .info)
                 return
             }
-            let createdAgentId: String = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.createSession(
-                    req: FfiCreateSessionRequest(
-                        hostId: hostId,
-                        cwd: snapshot.cwd,
-                        extraDirs: [],
-                        provider: snapshot.provider,
-                        acpAgentId: snapshot.acpAgentId,
-                        model: snapshot.model,
-                        effort: snapshot.effort,
-                        fastMode: snapshot.fastMode,
-                        mode: snapshot.mode,
-                        initialPrompt: composedPrompt,
-                        initialDisplayPrompt: rawText.isEmpty ? nil : rawText,
-                        initialBadges: [],
-                        worktreeBranch: nil
-                    )
-                )
-            }
-            guard !createdAgentId.isEmpty else {
-                showToast(OrbitL10n.tr("Failed to start new session"))
-                return
-            }
-            if composer.activeDraftKey == snapshot.draftKey {
-                composerParity.activeSlashDirective = nil
-            }
-            composer.clearDraft(forKey: snapshot.draftKey, core: core)
-            publishLiveComposerDraft(forDraftKey: snapshot.draftKey, text: "", immediate: true)
-            clearRichAttachments(forDraftKey: snapshot.draftKey)
-            promoteDraftSidePanelScope(hostId: hostId, toAgentId: createdAgentId)
-            if composer.activeDraftKey == snapshot.draftKey {
-                selectSession(hostId: hostId, agentId: createdAgentId)
-            }
-            await fleet.refreshSidebar(core: core)
-            if activeScope == OrbitSessionScopeKey(hostId: hostId, agentId: createdAgentId) {
-                revealSessionInSidebar(hostId: hostId, agentId: createdAgentId)
-            }
-
-        case let .existingSession(scope, _, capturedDraftKey, _, isBusy, isAwaitingDecision, isPersonalRouter, supportsServerQueue, deliveryBehavior):
-            let canonicalScope = resolvedCanonicalScope(for: scope)
-            do {
-                let dispatchMode = try await dispatchPromptToCapturedSession(
-                    scope: canonicalScope,
-                    prompt: composedPrompt,
-                    displayPrompt: rawText.isEmpty ? nil : rawText,
-                    badges: [],
-                    isBusy: isBusy,
-                    isAwaitingDecision: isAwaitingDecision,
-                    isPersonalRouter: isPersonalRouter,
-                    supportsServerQueue: supportsServerQueue,
-                    deliveryBehavior: deliveryBehavior,
-                    steerOverride: nil,
-                    core: core
-                )
-                if composer.activeDraftKey == capturedDraftKey {
-                    composerParity.activeSlashDirective = nil
+            let currentEnabled = snapshot.fastMode ?? draftFastModeByProvider[snapshot.provider] ?? false
+            let nextEnabled: Bool = {
+                switch action {
+                case .enable: return true
+                case .disable: return false
+                case .toggle: return !currentEnabled
                 }
-                composer.clearDraft(forKey: capturedDraftKey, core: core)
-                publishLiveComposerDraft(forDraftKey: capturedDraftKey, text: "", immediate: true)
-                clearRichAttachments(forDraftKey: capturedDraftKey)
-                if activeScope == canonicalScope && dispatchMode != .enqueueServer {
-                    stageScrollToBottomNonce &+= 1
-                }
-            } catch {
-                lastActionError = error.localizedDescription
-                showToast(error.localizedDescription)
+            }()
+            draftFastModeByProvider[snapshot.provider] = nextEnabled
+            if draftProvider == snapshot.provider {
+                draftFastMode = nextEnabled
             }
+            hasHydratedLiveDraftConfig = true
+            syncDraftConfigToPeersAndPreferences(fastModeChanged: true)
+            showToast(
+                nextEnabled ? OrbitL10n.tr("Fast Mode enabled") : OrbitL10n.tr("Fast Mode disabled"),
+                style: .info
+            )
         }
     }
 

@@ -222,6 +222,9 @@ extension OrbitMacAppStore {
         timelineDrainTask = nil
         pendingTimelineInvalidations.removeAll()
         lastObservedActiveStagePermissionCount = 0
+        lastObservedActiveInsightsSubagents.removeAll()
+        settingsRefreshGenerationByResource.removeAll()
+        inspectorRefreshGenerationByTabKey.removeAll()
         selectSessionTask?.cancel()
         selectSessionTask = nil
         sidebarSearchTask?.cancel()
@@ -314,6 +317,138 @@ extension OrbitMacAppStore {
         }
         session = nil
         syncDerivedActiveState()
+    }
+
+    /// Evicts app-store scoped/draft/wire/registry/pool caches for hosts absent from `liveHostIds`.
+    /// Returns `true` when the active host selection was removed or no live hosts remain.
+    func pruneAppStoreScopedHostCaches(keeping liveHostIds: Set<String>) -> Bool {
+        func belongsToLiveHostScoped(_ key: String) -> Bool {
+            guard !liveHostIds.isEmpty, let sep = key.range(of: "::") else { return false }
+            return liveHostIds.contains(String(key[..<sep.lowerBound]))
+        }
+        func belongsToLiveHostDraftKey(_ key: String) -> Bool {
+            guard !liveHostIds.isEmpty else { return false }
+            if key.hasPrefix("draft::") {
+                return liveHostIds.contains(String(key.dropFirst("draft::".count)))
+            }
+            return belongsToLiveHostScoped(key)
+        }
+        func collectPrefixHost(_ key: String, into set: inout Set<String>) {
+            guard let sep = key.range(of: "::") else { return }
+            let host = String(key[..<sep.lowerBound])
+            if !host.isEmpty && !liveHostIds.contains(host) {
+                set.insert(host)
+            }
+        }
+
+        var removedHostIds = Set<String>()
+        for host in ui.terminalTabsByHost.keys where !liveHostIds.contains(host) { removedHostIds.insert(host) }
+        for host in installedPluginsByHost.keys where !liveHostIds.contains(host) { removedHostIds.insert(host) }
+        for host in workbench.artifactsByHost.keys where !liveHostIds.contains(host) { removedHostIds.insert(host) }
+        for host in remoteDraftSnapshotSeqByHost.keys where !liveHostIds.contains(host) { removedHostIds.insert(host) }
+        for host in sidebarPrefs.paLastVisitMsByHost.keys where !liveHostIds.contains(host) { removedHostIds.insert(host) }
+        for scope in stagePool.storesByScope.keys where !liveHostIds.contains(scope.hostId) { removedHostIds.insert(scope.hostId) }
+        for scope in sidePanel.model.scopes.keys where !liveHostIds.contains(scope.hostId) { removedHostIds.insert(scope.hostId) }
+        for key in workbench.workspaceFilesByKey.keys { collectPrefixHost(key, into: &removedHostIds) }
+        for key in workbench.isLaunchpadActiveByScopeKey.keys { collectPrefixHost(key, into: &removedHostIds) }
+
+        if liveHostIds.isEmpty {
+            OrbitTerminalSurfaceRegistry.shared.closeAll()
+            OrbitMacBrowserSurfaceRegistry.shared.closeAll()
+        } else {
+            for (hostId, tabs) in ui.terminalTabsByHost where !liveHostIds.contains(hostId) {
+                for tab in tabs {
+                    OrbitTerminalSurfaceRegistry.shared.closeSurface(hostId: hostId, terminalId: tab.terminalId)
+                }
+            }
+            for removedHost in removedHostIds {
+                OrbitMacBrowserSurfaceRegistry.shared.evictScope(prefix: "\(removedHost)::")
+            }
+        }
+
+        if attachmentsByDraftKey.keys.contains(where: { !belongsToLiveHostDraftKey($0) }) {
+            attachmentsByDraftKey = attachmentsByDraftKey.filter { belongsToLiveHostDraftKey($0.key) }
+        }
+        if remoteDraftScopeSeqByKey.keys.contains(where: { !belongsToLiveHostScoped($0) }) {
+            remoteDraftScopeSeqByKey = remoteDraftScopeSeqByKey.filter { belongsToLiveHostScoped($0.key) }
+        }
+        if lastCheckedApprovalSeqByScope.keys.contains(where: { !belongsToLiveHostScoped($0) }) {
+            lastCheckedApprovalSeqByScope = lastCheckedApprovalSeqByScope.filter { belongsToLiveHostScoped($0.key) }
+        }
+        for (wireKey, task) in Array(composerDraftSyncTaskByWireKey) where !belongsToLiveHostScoped(wireKey) {
+            task.cancel()
+            composerDraftSyncTaskByWireKey.removeValue(forKey: wireKey)
+        }
+        if composerDraftSyncGenerationByWireKey.keys.contains(where: { !belongsToLiveHostScoped($0) }) {
+            composerDraftSyncGenerationByWireKey = composerDraftSyncGenerationByWireKey.filter {
+                belongsToLiveHostScoped($0.key)
+            }
+        }
+        if composerDraftSyncPendingImmediateByWireKey.keys.contains(where: { !belongsToLiveHostScoped($0) }) {
+            composerDraftSyncPendingImmediateByWireKey = composerDraftSyncPendingImmediateByWireKey.filter {
+                belongsToLiveHostScoped($0.key)
+            }
+        }
+        if locallyEditedComposerWireScopes.contains(where: { !belongsToLiveHostScoped($0) }) {
+            locallyEditedComposerWireScopes = locallyEditedComposerWireScopes.filter { belongsToLiveHostScoped($0) }
+            locallyEditedComposerWireScopeOrder.removeAll { !belongsToLiveHostScoped($0) }
+        }
+        for (key, task) in Array(inFlightFilePreviewTasksByKey) where !belongsToLiveHostScoped(key) {
+            task.cancel()
+            inFlightFilePreviewTasksByKey.removeValue(forKey: key)
+        }
+        if inspectorRefreshGenerationByTabKey.keys.contains(where: { key in
+            guard key.contains("::") else { return false }
+            return !belongsToLiveHostScoped(key)
+        }) {
+            inspectorRefreshGenerationByTabKey = inspectorRefreshGenerationByTabKey.filter { key, _ in
+                !key.contains("::") || belongsToLiveHostScoped(key)
+            }
+        }
+        if settingsRefreshGenerationByResource.keys.contains(where: { key in
+            guard let sep = key.range(of: "::") else { return false }
+            return !liveHostIds.contains(String(key[sep.upperBound...]))
+        }) {
+            settingsRefreshGenerationByResource = settingsRefreshGenerationByResource.filter { key, _ in
+                guard let sep = key.range(of: "::") else { return true }
+                return liveHostIds.contains(String(key[sep.upperBound...]))
+            }
+        }
+        if sidebarPrefs.paLastVisitMsByHost.keys.contains(where: { !liveHostIds.contains($0) }) {
+            sidebarPrefs.paLastVisitMsByHost = sidebarPrefs.paLastVisitMsByHost.filter {
+                liveHostIds.contains($0.key)
+            }
+        }
+
+        for scope in Array(stagePool.storesByScope.keys) where !liveHostIds.contains(scope.hostId) {
+            stagePool.evict(scope)
+        }
+        if let active = activeStageStore, !liveHostIds.contains(active.scope.hostId) {
+            activeStageStore = nil
+        }
+
+        for scope in Array(sidePanel.model.scopes.keys) where !liveHostIds.contains(scope.hostId) {
+            sidePanel.dropScope(scope)
+        }
+        if let insp = activeInspectorScope, !liveHostIds.contains(insp.hostId) {
+            sidePanel.setActiveScope(hostId: nil, agentId: nil)
+        }
+
+        if let selHost = fleet.selectedHostId, !liveHostIds.contains(selHost) {
+            let nextHost = fleet.hosts.first(where: { liveHostIds.contains($0.hostId) })?.hostId
+            fleet.selectSession(hostId: nextHost, agentId: nil)
+            if activeFilePreview != nil || activeFilePreviewPath != nil {
+                clearFilePreview()
+            }
+            return true
+        }
+        if liveHostIds.isEmpty {
+            if activeFilePreview != nil || activeFilePreviewPath != nil {
+                clearFilePreview()
+            }
+            return true
+        }
+        return false
     }
 
     public static func resolveOrbitHomeDirectory() -> URL {

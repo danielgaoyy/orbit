@@ -15,6 +15,7 @@ struct OrbitMacStageScrollObserverBridge: View {
     var body: some View {
         let currentTurns = stageStore?.turns ?? []
         let orderedKeys = stageStore?.cachedOrderedTurnKeys ?? currentTurns.map(\.key)
+        let turnsOrderVersion = stageStore?.turnsOrderVersion ?? 0
         let revision = stageStore?.revision ?? 0
         let latestSeq = stageStore?.latestSeq ?? 0
         let oldestLoadedSeq = stageStore?.oldestLoadedSeq ?? 0
@@ -25,6 +26,7 @@ struct OrbitMacStageScrollObserverBridge: View {
         OrbitMacScrollViewObserver(
             scopeKey: scopeKey,
             turnsCount: currentTurns.count,
+            turnsOrderVersion: turnsOrderVersion,
             contentRevision: revision,
             latestSeq: latestSeq,
             oldestLoadedSeq: oldestLoadedSeq,
@@ -98,6 +100,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
     let scopeKey: String
     let turnsCount: Int
+    let turnsOrderVersion: UInt64
     let contentRevision: UInt64
     let latestSeq: UInt64
     let oldestLoadedSeq: UInt64
@@ -153,6 +156,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
         private var lastScopeKey: String = ""
         private var lastTurnsCount: Int = 0
+        private var lastTurnsOrderVersion: UInt64 = 0
         private var lastContentRevision: UInt64 = 0
         private var lastLatestSeq: UInt64 = 0
         private var lastOldestLoadedSeq: UInt64 = 0
@@ -164,6 +168,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private var lastKnownOriginY: CGFloat = 0
         private var lastReportedNearBottom: Bool = true
         private var lastReportedActiveTurnKey: String?
+        private var lastActiveTurnPublishMediaTime: CFTimeInterval = 0
         private var lastReportedVisibleRange: ClosedRange<Int>?
 
         private var isPinnedToBottom: Bool = true
@@ -224,13 +229,14 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             canPaginateTop = rep.canPaginateTop
             lastIsLoadingOlderTurns = rep.isLoadingOlderTurns
 
+            let turnsOrderChanged = !scopeChanged && rep.turnsOrderVersion != lastTurnsOrderVersion
             let keysChanged = scopeChanged
+                || turnsOrderChanged
                 || turnsCountChanged
                 || prependChanged
                 || oldestChanged
                 || orderedTurnKeys.first != rep.orderedTurnKeys.first
                 || orderedTurnKeys.last != rep.orderedTurnKeys.last
-                || (contentChanged && orderedTurnKeys != rep.orderedTurnKeys)
             if keysChanged {
                 orderedTurnKeys = rep.orderedTurnKeys
                 rep.anchorRegistry.prune(keeping: Set(rep.orderedTurnKeys))
@@ -238,6 +244,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
             lastScopeKey = rep.scopeKey
             lastTurnsCount = rep.turnsCount
+            lastTurnsOrderVersion = rep.turnsOrderVersion
             lastContentRevision = rep.contentRevision
             lastLatestSeq = rep.latestSeq
             lastOldestLoadedSeq = rep.oldestLoadedSeq
@@ -247,6 +254,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
             if prependChanged || oldestChanged || loadingFinished {
                 topPaginationLatched = false
+            }
+            if loadingFinished && !prependChanged {
+                prePrependSnapshot = nil
             }
 
             if scopeChanged {
@@ -335,6 +345,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             if let old = didLiveScrollObserver { NotificationCenter.default.removeObserver(old) }
 
             observedScrollView = scrollView
+            OrbitMacScrollPhysicsController.calibrateScrollView(scrollView)
             scrollView.contentView.postsBoundsChangedNotifications = true
 
             boundsObserver = NotificationCenter.default.addObserver(
@@ -405,6 +416,15 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
         private func publishActiveTurn(_ turnKey: String?) {
             guard turnKey != lastReportedActiveTurnKey else { return }
+            if isLiveScrolling {
+                let now = CACurrentMediaTime()
+                if now - lastActiveTurnPublishMediaTime < 0.10 {
+                    return
+                }
+                lastActiveTurnPublishMediaTime = now
+            } else {
+                lastActiveTurnPublishMediaTime = CACurrentMediaTime()
+            }
             lastReportedActiveTurnKey = turnKey
             DispatchQueue.main.async { [weak self] in
                 self?.onActiveTurnChanged?(turnKey)
@@ -413,7 +433,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
         private func publishVisibleTurnRange(_ range: ClosedRange<Int>?) {
             if let prev = lastReportedVisibleRange, let next = range {
-                if abs(prev.lowerBound - next.lowerBound) < 2 && abs(prev.upperBound - next.upperBound) < 2 {
+                if abs(prev.lowerBound - next.lowerBound) < 6 && abs(prev.upperBound - next.upperBound) < 6 {
                     return
                 }
             } else if lastReportedVisibleRange == nil && range == nil {
@@ -550,6 +570,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         }
 
         private func scrollToTurn(key: String) {
+            guard !key.hasPrefix("__orbit_unloaded_seq__:") else { return }
             isPinnedToBottom = false
             if anchorRegistry?.frame(for: key) == nil {
                 observedScrollView?.layoutSubtreeIfNeeded()

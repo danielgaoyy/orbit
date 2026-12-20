@@ -1,0 +1,820 @@
+import Foundation
+
+// MARK: - Pure Presentation & Interaction Logic for the Native macOS Conversation Stage
+
+public enum OrbitStagePromptBadgeKind: String, Equatable, Hashable, Sendable {
+    case image
+    case video
+    case audio
+    case pdf
+    case file
+    case folder
+    case gitDiff = "git_diff"
+    case slash
+    case skill
+    case command
+    case pr
+    case web
+    case terminal
+    case quote
+    case paste
+    case element
+    case other
+
+    public init(rawKind: String) {
+        let normalized = rawKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = OrbitStagePromptBadgeKind(rawValue: normalized) ?? .other
+    }
+}
+
+public struct OrbitStagePromptPresentation: Equatable, Sendable {
+    public let cleanText: String
+    public let slashDirective: String?
+    public let imageBadges: [FfiPromptBadge]
+    public let videoBadges: [FfiPromptBadge]
+    public let attachmentBadges: [FfiPromptBadge]
+    public let sourceTitle: String?
+    public let sourceAgentId: String?
+    public let sourceHostId: String?
+    public let deliveryStatus: FfiAgentMessageDeliveryStatus?
+    public let timestampMs: Int64?
+    public let shouldAllowCollapse: Bool
+    public let copyPayload: String
+    public let isEmpty: Bool
+
+    public init(
+        cleanText: String,
+        slashDirective: String?,
+        imageBadges: [FfiPromptBadge],
+        videoBadges: [FfiPromptBadge],
+        attachmentBadges: [FfiPromptBadge],
+        sourceTitle: String?,
+        sourceAgentId: String?,
+        sourceHostId: String?,
+        deliveryStatus: FfiAgentMessageDeliveryStatus?,
+        timestampMs: Int64?,
+        shouldAllowCollapse: Bool,
+        copyPayload: String,
+        isEmpty: Bool
+    ) {
+        self.cleanText = cleanText
+        self.slashDirective = slashDirective
+        self.imageBadges = imageBadges
+        self.videoBadges = videoBadges
+        self.attachmentBadges = attachmentBadges
+        self.sourceTitle = sourceTitle
+        self.sourceAgentId = sourceAgentId
+        self.sourceHostId = sourceHostId
+        self.deliveryStatus = deliveryStatus
+        self.timestampMs = timestampMs
+        self.shouldAllowCollapse = shouldAllowCollapse
+        self.copyPayload = copyPayload
+        self.isEmpty = isEmpty
+    }
+}
+
+public struct OrbitStageCompletedWorkFold: Equatable, Sendable {
+    public let shouldWrap: Bool
+    public let items: [FfiTimelineItem]
+    public let durationMs: Int64?
+    public let fallbackLabel: String
+    public let unrecoveredFailureCount: UInt32
+    public let autoOpenForError: Bool
+    public let foldHint: FfiTurnFoldHint?
+    public let trailingSegment: FfiTurnLiveSegment?
+}
+
+public struct OrbitStageStepListVisibility: Equatable, Sendable {
+    public let hiddenCount: Int
+    public let visibleStartIndex: Int
+}
+
+public struct OrbitStageTurnFooterModel: Equatable, Sendable {
+    public let replyText: String?
+    public let forkUpToSeq: UInt64?
+    public let showFork: Bool
+    public let completedAtMs: Int64?
+}
+
+public struct OrbitStageResolvedToolStep: Equatable, Sendable {
+    public let kind: FfiToolStepKind
+    public let iconKind: FfiToolIconKind
+    public let verb: String
+    public let target: String
+    public let secondaryMeta: String?
+    public let openPath: String?
+    public let additions: UInt32
+    public let deletions: UInt32
+    public let exitCode: Int32?
+    public let isRunning: Bool
+    public let isFailed: Bool
+    public let isDenied: Bool
+    public let hasExpandableDetail: Bool
+}
+
+public struct OrbitStageActivityWaveModel: Equatable, Sendable {
+    public let headline: String
+    public let detail: String?
+    public let hasRunningWork: Bool
+}
+
+public struct OrbitStageFindMatch: Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let turnKey: String
+    public let turnIndex: Int
+    public let preview: String
+}
+
+public struct OrbitStageTurnFindSummary: Equatable, Hashable, Sendable {
+    public let turnKey: String
+    public let turnIndex: Int
+    public let anchorSeq: UInt64
+    public let preview: String
+    public let occurrenceCount: Int
+
+    public init(
+        turnKey: String,
+        turnIndex: Int,
+        anchorSeq: UInt64,
+        preview: String,
+        occurrenceCount: Int
+    ) {
+        self.turnKey = turnKey
+        self.turnIndex = turnIndex
+        self.anchorSeq = anchorSeq
+        self.preview = preview
+        self.occurrenceCount = occurrenceCount
+    }
+}
+
+public enum OrbitMacStageLogic {
+    public static let longStepListThreshold: Int = 12
+    public static let recentVisibleStepCount: Int = 8
+    public static let promptCollapseCharacterThreshold: Int = 360
+    public static let promptCollapseLineThreshold: Int = 7
+    public static let promptPreviewMaxHeight: CGFloat = 176
+    public static let jumpToLatestThresholdPx: CGFloat = 96
+    public static let topPaginateThresholdPx: CGFloat = 120
+
+    // MARK: - Canonical Chronological Segments
+
+    /// Resolves chronological body segments matching Tauri's `StageTurnCard`:
+    /// prefers Rust-projected `displaySegments`, falls back to `liveSegments`, and finally
+    /// synthesizes minimal segments from legacy fields if neither array is populated.
+    public static func resolvedSegments(for turn: FfiStageTurn) -> [FfiTurnLiveSegment] {
+        if let display = turn.displaySegments, !display.isEmpty {
+            return display
+        }
+        if !turn.liveSegments.isEmpty {
+            return turn.liveSegments
+        }
+        var fallback: [FfiTurnLiveSegment] = []
+        if !turn.foldedSteps.isEmpty {
+            let summary = FfiWorkSummaryResult(
+                counts: turn.workCounts,
+                label: turn.workSummaryLabel,
+                liveLabel: turn.workSummaryLiveLabel,
+                liveDetail: turn.workSummaryLiveDetail,
+                labelIncludesFailure: turn.workSummaryIncludesFailure
+            )
+            fallback.append(
+                .stepGroup(
+                    key: "\(turn.key):steps",
+                    firstSeq: turn.anchorSeq,
+                    items: turn.foldedSteps,
+                    summary: summary,
+                    thoughtDurationMs: turn.thoughtDurationMs,
+                    workDurationMs: turn.workDurationMs,
+                    startedAtMs: turn.startedAtMs,
+                    latestActivityMs: turn.latestActivityMs,
+                    hasFollowingContent: turn.terminalReply != nil || turn.lastAssistantReply != nil,
+                    hasRunningStep: turn.hasActiveItem,
+                    workOrdinal: 0,
+                    foldHint: turn.foldHint
+                )
+            )
+        }
+        for (idx, compaction) in turn.compactions.enumerated() {
+            fallback.append(.compaction(key: "\(turn.key):cmp:\(idx)", label: compaction.label))
+        }
+        for (idx, notice) in turn.notices.enumerated() {
+            fallback.append(.notice(key: "\(turn.key):notice:\(idx)", item: notice))
+        }
+        if let reply = turn.terminalReply ?? turn.lastAssistantReply {
+            fallback.append(.assistantMessage(key: "\(turn.key):reply", item: reply))
+        }
+        return fallback
+    }
+
+    /// True when the entire turn represents a standalone context compaction milestone.
+    public static func isCompactionMarkerTurn(_ turn: FfiStageTurn) -> Bool {
+        if turn.isCompactionCommand {
+            return true
+        }
+        guard turn.userPrompt == nil,
+              turn.agentMessage == nil,
+              turn.terminalReply == nil,
+              turn.lastAssistantReply == nil,
+              turn.foldedSteps.isEmpty,
+              turn.turnDiffs.isEmpty else {
+            return false
+        }
+        let segments = resolvedSegments(for: turn)
+        if !segments.isEmpty {
+            return segments.allSatisfy { seg in
+                if case .compaction = seg { return true }
+                return false
+            }
+        }
+        return !turn.compactions.isEmpty
+    }
+
+    /// Counts visible rendered units across turns (prompts + chronological segments + diffs)
+    /// so `OrbitStageContainerViewController.renderedDocumentEntriesCount` remains accurate.
+    public static func countRenderedEntries(turns: [FfiStageTurn]) -> Int {
+        var total = 0
+        for turn in turns {
+            if isCompactionMarkerTurn(turn) {
+                total += 1
+                continue
+            }
+            if let prompt = turn.userPrompt, !extractPromptPresentation(from: prompt).isEmpty {
+                total += 1
+            } else if let agentMsg = turn.agentMessage, !extractPromptPresentation(from: agentMsg).isEmpty {
+                total += 1
+            }
+            let segments = resolvedSegments(for: turn)
+            for seg in segments {
+                switch seg {
+                case let .assistantMessage(_, item):
+                    if case let .assistantMessage(_, _, text, _, blocks, _) = item,
+                       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !blocks.isEmpty {
+                        total += 1
+                    }
+                case let .stepGroup(_, _, items, _, _, _, _, _, _, _, _, _):
+                    if !items.isEmpty {
+                        total += 1
+                    }
+                case let .notice(_, item):
+                    if case let .notice(_, _, message, _, _) = item,
+                       !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        total += 1
+                    }
+                case .compaction, .wakeup:
+                    total += 1
+                case let .agentMessage(_, item):
+                    if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, visibility, cleanText, _, _) = item,
+                       visibility != .hidden,
+                       !((cleanText ?? text).trimmingCharacters(in: .whitespacesAndNewlines)).isEmpty {
+                        total += 1
+                    }
+                }
+            }
+            if !turn.turnDiffs.isEmpty {
+                total += 1
+            }
+        }
+        return total
+    }
+
+    // MARK: - Completed Turn Work Folding & Thought Summary Helpers
+
+    /// Mirrors Tauri's `TurnActivityDisclosure` thought-only detection (`stage-step-group.tsx`):
+    /// true when a step group has zero tool action steps and consists strictly of thinking items.
+    public static func isThoughtOnlyStepGroup(
+        items: [FfiTimelineItem],
+        summary: FfiWorkSummaryResult
+    ) -> Bool {
+        guard summary.counts.actionSteps == 0 else { return false }
+        if summary.counts.thoughtCount > 0 {
+            return true
+        }
+        return !items.isEmpty && items.allSatisfy { item in
+            if case .assistantThinking = item { return true }
+            return false
+        }
+    }
+
+    /// Mirrors Tauri's `formatThoughtSummaryLabel` (`timeline-coalesce.ts`):
+    /// - `Thought for 6s` when duration >= 1s
+    /// - `Thought process` (multiple blocks) or `Thought about it` (single block) otherwise.
+    public static func formatThoughtSummaryLabel(durationMs: Int64?, thoughtCount: Int) -> String {
+        if let durationMs, durationMs >= 1_000 {
+            return OrbitL10n.fmt("Thought for %@", formatCompactDuration(ms: durationMs))
+        }
+        return thoughtCount > 1 ? OrbitL10n.tr("Thought process") : OrbitL10n.tr("Thought about it")
+    }
+
+    /// Mirrors Tauri's `resolveCompletedTurnWorkFold`: when a completed turn has pure pre-final
+    /// tool-bearing step groups before a settled terminal assistant message, folds all pre-reply
+    /// work into a single calm `Worked for Xs` disclosure. Interim assistant replies, milestones,
+    /// notices, inter-agent reports, and pure thinking-only groups stay unwrapped so they keep
+    /// their chronological visibility or dedicated `[Brain] Thought` disclosure.
+    public static func resolveCompletedTurnWorkFold(
+        turn: FfiStageTurn,
+        segments: [FfiTurnLiveSegment],
+        isTurnActive: Bool
+    ) -> OrbitStageCompletedWorkFold {
+        let noFold = OrbitStageCompletedWorkFold(
+            shouldWrap: false,
+            items: [],
+            durationMs: nil,
+            fallbackLabel: "",
+            unrecoveredFailureCount: 0,
+            autoOpenForError: false,
+            foldHint: nil,
+            trailingSegment: nil
+        )
+        guard !isTurnActive, segments.count >= 2, let lastSeg = segments.last else {
+            return noFold
+        }
+        if let hint = turn.foldHint, !hint.isWorkedOnlyFoldable {
+            return noFold
+        }
+        guard case let .assistantMessage(_, lastItem) = lastSeg,
+              case let .assistantMessage(_, _, replyText, isStreaming, replyBlocks, _) = lastItem,
+              !isStreaming,
+              (!replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !replyBlocks.isEmpty) else {
+            return noFold
+        }
+
+        let leading = segments.dropLast()
+        var mergedItems: [FfiTimelineItem] = []
+        var stepGroupCount = 0
+        var totalActionSteps: UInt32 = 0
+        var unrecoveredFailures: UInt32 = 0
+        var sumWorkMs: Int64 = 0
+        var firstSummaryLabel = ""
+
+        for seg in leading {
+            switch seg {
+            case let .stepGroup(_, _, items, summary, _, workDurationMs, _, _, _, _, _, _):
+                stepGroupCount += 1
+                mergedItems.append(contentsOf: items)
+                totalActionSteps &+= summary.counts.actionSteps
+                if turn.hasUnrecoveredError {
+                    unrecoveredFailures &+= summary.counts.unrecoveredFailureCount
+                }
+                if let workDurationMs, workDurationMs > 0 {
+                    sumWorkMs += workDurationMs
+                }
+                if firstSummaryLabel.isEmpty && !summary.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    firstSummaryLabel = summary.label
+                }
+            case .assistantMessage, .compaction, .wakeup, .notice, .agentMessage:
+                // Keep interim replies, milestones, notices, and inter-agent reports visible at top level.
+                return noFold
+            }
+        }
+
+        let hasToolAction = totalActionSteps > 0 || mergedItems.contains { item in
+            if case .toolCall = item { return true }
+            return false
+        }
+        guard stepGroupCount >= 1, !mergedItems.isEmpty, hasToolAction else {
+            return noFold
+        }
+
+        let durationMs = turn.effectiveWorkDurationMs
+            ?? turn.workDurationMs
+            ?? turn.turnDurationMs
+            ?? (sumWorkMs >= 1_000 ? sumWorkMs : nil)
+        let fallbackLabel: String = {
+            if !turn.workSummaryLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return turn.workSummaryLabel
+            }
+            if !firstSummaryLabel.isEmpty {
+                return firstSummaryLabel
+            }
+            return OrbitL10n.tr("Worked")
+        }()
+
+        return OrbitStageCompletedWorkFold(
+            shouldWrap: true,
+            items: mergedItems,
+            durationMs: durationMs,
+            fallbackLabel: fallbackLabel,
+            unrecoveredFailureCount: unrecoveredFailures,
+            autoOpenForError: turn.hasUnrecoveredError && unrecoveredFailures > 0,
+            foldHint: (turn.foldHint?.isWorkedOnlyFoldable == true) ? turn.foldHint : nil,
+            trailingSegment: lastSeg
+        )
+    }
+
+    /// Mirrors Tauri's `resolveStepTimelineRailVisibility`: lists > threshold (default 12)
+    /// fold earlier items into a `Show N earlier steps` button showing the latest 8.
+    public static func resolveStepListVisibility(
+        totalCount: Int,
+        revealedEarlier: Bool,
+        foldHint: FfiTurnFoldHint?
+    ) -> OrbitStageStepListVisibility {
+        guard !revealedEarlier else {
+            return OrbitStageStepListVisibility(hiddenCount: 0, visibleStartIndex: 0)
+        }
+        let threshold = max(1, Int(foldHint?.threshold ?? UInt32(longStepListThreshold)))
+        let recent = max(1, Int(foldHint?.recentVisible ?? UInt32(recentVisibleStepCount)))
+        guard totalCount > threshold, totalCount > recent else {
+            return OrbitStageStepListVisibility(hiddenCount: 0, visibleStartIndex: 0)
+        }
+        let hidden = totalCount - recent
+        return OrbitStageStepListVisibility(hiddenCount: hidden, visibleStartIndex: hidden)
+    }
+
+    /// Mirrors Tauri's `needsTrailingActivity` (`stage-turn-card.tsx:676`):
+    /// While a turn is actively running, a trailing `.stepGroup` OWNS the live status indicator
+    /// even between tool calls (`hasRunning == false`) so `isTrailingLatest` never flaps and the
+    /// active step fold never collapses mid-turn or spawns a duplicate `"Thinking…"` spinner.
+    public static func resolveNeedsTrailingActivity(
+        isTurnActive: Bool,
+        isWaitingOnlyOnBackgroundTasks: Bool,
+        lastSegment: FfiTurnLiveSegment?
+    ) -> Bool {
+        guard isTurnActive, !isWaitingOnlyOnBackgroundTasks else { return false }
+        guard let last = lastSegment else { return true }
+        switch last {
+        case let .assistantMessage(_, item):
+            if case let .assistantMessage(_, _, _, streaming, _, _) = item {
+                return !streaming
+            }
+            return true
+        case let .stepGroup(_, _, _, _, _, _, _, _, hasFollowing, _, _, _):
+            return hasFollowing
+        case let .compaction(_, label):
+            let lowered = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !(lowered.contains("compacting") || lowered.hasSuffix("…"))
+        case .notice, .wakeup, .agentMessage:
+            return true
+        }
+    }
+
+    /// Returns the first index of the trailing unrecovered failure streak in `items`, or
+    /// `items.count` when every failed/denied tool call was later recovered by a completed call.
+    /// Mirrors Tauri `findTrailingUnrecoveredFailureStartIndex` (`stage-step-group.tsx`).
+    public static func findTrailingUnrecoveredFailureStartIndex(
+        items: [FfiTimelineItem],
+        foldHint: FfiTurnFoldHint?
+    ) -> Int {
+        if let hint = foldHint {
+            if let start = hint.trailingFailureStart {
+                return min(items.count, Int(start))
+            }
+            return items.count
+        }
+        var trailingFailureStartIdx = items.count
+        for (idx, item) in items.enumerated() {
+            guard case let .toolCall(_, _, status, _, _, _, _, _, _) = item else { continue }
+            if status == .failed || status == .denied {
+                if trailingFailureStartIdx == items.count {
+                    trailingFailureStartIdx = idx
+                }
+            } else if status == .completed {
+                trailingFailureStartIdx = items.count
+            }
+        }
+        return trailingFailureStartIdx
+    }
+
+    /// Evaluates whether a disclosure/rail identity update represents the SAME turn scope
+    /// (preserving live open/cooldown/reveal state across optimistic `anchorSeq == 0 -> > 0`
+    /// daemon confirmation) vs. a new turn, agent switch, or rewind (`oldConfirmed > 0 && next != old`).
+    public static func resolveDisclosureScopeTransition(
+        previousStructuralKey: String,
+        previousConfirmedAnchorSeq: Int64,
+        nextStructuralKey: String,
+        nextAnchorSeq: Int64
+    ) -> (isSameScope: Bool, nextConfirmedAnchorSeq: Int64) {
+        guard previousStructuralKey == nextStructuralKey else {
+            return (false, nextAnchorSeq)
+        }
+        if previousConfirmedAnchorSeq == nextAnchorSeq {
+            return (true, previousConfirmedAnchorSeq)
+        }
+        if previousConfirmedAnchorSeq == 0 && nextAnchorSeq > 0 {
+            return (true, nextAnchorSeq)
+        }
+        return (false, nextAnchorSeq)
+    }
+
+    // MARK: - User Prompt Bubble Presentation
+
+    public static func extractPromptPresentation(from item: FfiTimelineItem) -> OrbitStagePromptPresentation {
+        switch item {
+        case let .userPrompt(_, _, text, displayText, slashDirective, badges, inferredBadges, _, timestampMs):
+            let primaryRaw = displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : displayText
+            let clean = stripWireScaffolding(primaryRaw)
+            let effectiveBadges = badges.isEmpty ? inferredBadges : badges
+
+            var images: [FfiPromptBadge] = []
+            var videos: [FfiPromptBadge] = []
+            var attachments: [FfiPromptBadge] = []
+            var resolvedSlash = slashDirective?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            for badge in effectiveBadges {
+                let kind = OrbitStagePromptBadgeKind(rawKind: badge.kind)
+                if kind == .slash {
+                    if resolvedSlash == nil || resolvedSlash?.isEmpty == true {
+                        resolvedSlash = badge.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    continue
+                }
+                if kind == .image {
+                    images.append(badge)
+                    continue
+                }
+                if kind == .video || (kind == .file && isVideoPath(badge.path ?? badge.label)) {
+                    videos.append(badge)
+                    continue
+                }
+                attachments.append(badge)
+            }
+
+            let hasSlash = resolvedSlash.map { !$0.isEmpty } ?? false
+            let shouldCollapse = clean.count > promptCollapseCharacterThreshold
+                || lineCountExceeds(clean, threshold: promptCollapseLineThreshold)
+            let copyPayload = !clean.isEmpty ? clean : effectiveBadges.map(\.label).joined(separator: " ")
+            let isEmpty = clean.isEmpty && !hasSlash && images.isEmpty && videos.isEmpty && attachments.isEmpty
+
+            return OrbitStagePromptPresentation(
+                cleanText: clean,
+                slashDirective: hasSlash ? resolvedSlash : nil,
+                imageBadges: images,
+                videoBadges: videos,
+                attachmentBadges: attachments,
+                sourceTitle: nil,
+                sourceAgentId: nil,
+                sourceHostId: nil,
+                deliveryStatus: nil,
+                timestampMs: timestampMs,
+                shouldAllowCollapse: shouldCollapse,
+                copyPayload: copyPayload,
+                isEmpty: isEmpty
+            )
+
+        case let .agentMessage(
+            _,
+            _,
+            _,
+            sourceAgentId,
+            sourceHostId,
+            sourceTitle,
+            _,
+            displaySourceAgentId,
+            displaySourceHostId,
+            displaySourceTitle,
+            _,
+            text,
+            _,
+            deliveryStatus,
+            _,
+            _,
+            _,
+            _,
+            _,
+            visibility,
+            cleanText,
+            _,
+            timestampMs
+        ):
+            if visibility == .hidden {
+                return OrbitStagePromptPresentation(
+                    cleanText: "",
+                    slashDirective: nil,
+                    imageBadges: [],
+                    videoBadges: [],
+                    attachmentBadges: [],
+                    sourceTitle: nil,
+                    sourceAgentId: nil,
+                    sourceHostId: nil,
+                    deliveryStatus: nil,
+                    timestampMs: nil,
+                    shouldAllowCollapse: false,
+                    copyPayload: "",
+                    isEmpty: true
+                )
+            }
+            let clean = stripWireScaffolding(cleanText ?? text)
+            let resolvedSourceTitle = nonEmptyTrimmed(displaySourceTitle) ?? nonEmptyTrimmed(sourceTitle)
+            let resolvedSourceAgentId = nonEmptyTrimmed(displaySourceAgentId) ?? nonEmptyTrimmed(sourceAgentId)
+            let resolvedSourceHostId = nonEmptyTrimmed(displaySourceHostId) ?? nonEmptyTrimmed(sourceHostId)
+            let shouldCollapse = clean.count > promptCollapseCharacterThreshold
+                || lineCountExceeds(clean, threshold: promptCollapseLineThreshold)
+
+            return OrbitStagePromptPresentation(
+                cleanText: clean,
+                slashDirective: nil,
+                imageBadges: [],
+                videoBadges: [],
+                attachmentBadges: [],
+                sourceTitle: resolvedSourceTitle,
+                sourceAgentId: resolvedSourceAgentId,
+                sourceHostId: resolvedSourceHostId,
+                deliveryStatus: deliveryStatus,
+                timestampMs: timestampMs,
+                shouldAllowCollapse: shouldCollapse,
+                copyPayload: clean,
+                isEmpty: clean.isEmpty
+            )
+
+        default:
+            return OrbitStagePromptPresentation(
+                cleanText: "",
+                slashDirective: nil,
+                imageBadges: [],
+                videoBadges: [],
+                attachmentBadges: [],
+                sourceTitle: nil,
+                sourceAgentId: nil,
+                sourceHostId: nil,
+                deliveryStatus: nil,
+                timestampMs: nil,
+                shouldAllowCollapse: false,
+                copyPayload: "",
+                isEmpty: true
+            )
+        }
+    }
+
+    /// Strips legacy `<ATTACHED_CONTEXT>...</ATTACHED_CONTEXT>` or `<USER_REQUEST>` wrappers cleanly.
+    public static func stripWireScaffolding(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+        if let start = text.range(of: "<USER_REQUEST>"),
+           let end = text.range(of: "</USER_REQUEST>", range: start.upperBound..<text.endIndex) {
+            let inner = text[start.upperBound..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty {
+                return inner
+            }
+        }
+        // Strip leading `<ATTACHED_CONTEXT>...</ATTACHED_CONTEXT>` blocks if present.
+        while text.hasPrefix("<ATTACHED_CONTEXT>"),
+              let closeRange = text.range(of: "</ATTACHED_CONTEXT>") {
+            text = String(text[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text
+    }
+
+    // MARK: - Turn Sequence, Rhythm & Footer
+
+    public static func timelineItemSeq(_ item: FfiTimelineItem) -> UInt64 {
+        switch item {
+        case let .userPrompt(seq, _, _, _, _, _, _, _, _),
+             let .assistantThinking(seq, _, _, _, _),
+             let .assistantMessage(seq, _, _, _, _, _),
+             let .toolCall(seq, _, _, _, _, _, _, _, _),
+             let .permissionRequest(seq, _, _, _, _, _, _, _, _, _, _),
+             let .questionRequest(seq, _, _, _, _),
+             let .notice(seq, _, _, _, _),
+             let .agentMessage(seq, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
+            return seq
+        }
+    }
+
+    /// Resolves the highest positive sequence number belonging to `turn` across all items,
+    /// segments, compactions, and `anchorSeq` so historical `"Fork Here"` never falls back to `nil`.
+    public static func maxTurnSeq(_ turn: FfiStageTurn) -> UInt64? {
+        var highest: UInt64 = turn.anchorSeq
+        if let explicit = turn.forkUpToSeq, explicit > highest {
+            highest = explicit
+        }
+        if let prompt = turn.userPrompt {
+            highest = max(highest, timelineItemSeq(prompt))
+        }
+        if let agentMsg = turn.agentMessage {
+            highest = max(highest, timelineItemSeq(agentMsg))
+        }
+        if let reply = turn.terminalReply {
+            highest = max(highest, timelineItemSeq(reply))
+        }
+        if let lastReply = turn.lastAssistantReply {
+            highest = max(highest, timelineItemSeq(lastReply))
+        }
+        for step in turn.foldedSteps {
+            highest = max(highest, timelineItemSeq(step))
+        }
+        for notice in turn.notices {
+            highest = max(highest, timelineItemSeq(notice))
+        }
+        for cmp in turn.compactions {
+            highest = max(highest, cmp.seq)
+        }
+        for seg in resolvedSegments(for: turn) {
+            switch seg {
+            case let .assistantMessage(_, item),
+                 let .notice(_, item),
+                 let .agentMessage(_, item):
+                highest = max(highest, timelineItemSeq(item))
+            case let .stepGroup(_, firstSeq, items, _, _, _, _, _, _, _, _, _):
+                highest = max(highest, firstSeq)
+                for item in items {
+                    highest = max(highest, timelineItemSeq(item))
+                }
+            case .compaction, .wakeup:
+                break
+            }
+        }
+        return highest > 0 ? highest : nil
+    }
+
+    /// True when `turn` has any visible assistant/work/body content (using `turn.hasVisibleBody`
+    /// plus a live-segment fallback so prompt-only/aborted turns never render empty footers).
+    public static func turnHasVisibleBody(_ turn: FfiStageTurn) -> Bool {
+        if isCompactionMarkerTurn(turn) {
+            return false
+        }
+        if turn.hasVisibleBody {
+            return true
+        }
+        if nonEmptyTrimmed(turn.footerReplyText) != nil || !turn.turnDiffs.isEmpty {
+            return true
+        }
+        for seg in resolvedSegments(for: turn) {
+            switch seg {
+            case let .assistantMessage(_, item):
+                if case let .assistantMessage(_, _, text, _, blocks, _) = item,
+                   !blocks.isEmpty || nonEmptyTrimmed(text) != nil {
+                    return true
+                }
+            case let .stepGroup(_, _, items, _, _, _, _, _, _, _, _, _):
+                if !items.isEmpty {
+                    return true
+                }
+            case let .notice(_, item):
+                if case let .notice(_, _, message, _, _) = item,
+                   nonEmptyTrimmed(message) != nil {
+                    return true
+                }
+            case .compaction, .wakeup:
+                return true
+            case let .agentMessage(_, item):
+                if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, visibility, cleanText, _, _) = item,
+                   visibility != .hidden,
+                   visibility != .directPromptBubble,
+                   nonEmptyTrimmed(cleanText ?? text) != nil {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Mirrors Tauri Desktop's `getTurnTopGapPx(turn, previousHasFooter)` inter-turn vertical rhythm.
+    public static func turnTopGapPt(
+        turn: FfiStageTurn,
+        previousHasFooter: Bool?,
+        compactMode: Bool = false
+    ) -> CGFloat {
+        guard let prevFooter = previousHasFooter else { return 0 }
+        let hasOpeningBubble: Bool = {
+            if turn.userPrompt != nil { return true }
+            if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, visibility, _, _, _)? = turn.agentMessage {
+                return visibility == .directPromptBubble
+            }
+            return false
+        }()
+        if hasOpeningBubble {
+            if compactMode {
+                return prevFooter ? 12 : 18
+            }
+            return prevFooter ? 14 : 32
+        }
+        return prevFooter ? 8 : 12
+    }
+
+    public static func resolveTurnFooter(
+        turn: FfiStageTurn,
+        isTurnActive: Bool,
+        isLastTurn: Bool = false,
+        canFork: Bool
+    ) -> OrbitStageTurnFooterModel? {
+        guard !isTurnActive, turnHasVisibleBody(turn) else { return nil }
+        let replyText: String? = {
+            if let explicit = nonEmptyTrimmed(turn.footerReplyText) {
+                return explicit
+            }
+            if case let .assistantMessage(_, _, text, _, _, _)? = turn.terminalReply ?? turn.lastAssistantReply {
+                return nonEmptyTrimmed(text)
+            }
+            for seg in resolvedSegments(for: turn).reversed() {
+                if case let .assistantMessage(_, item) = seg,
+                   case let .assistantMessage(_, _, text, _, _, _) = item,
+                   let clean = nonEmptyTrimmed(text) {
+                    return clean
+                }
+            }
+            return nil
+        }()
+        let completedAt = turn.completedAtMs ?? turn.latestActivityMs ?? turn.startedAtMs
+        let explicitForkSeq = turn.forkUpToSeq.flatMap { $0 > 0 ? $0 : nil }
+        let resolvedForkSeq = explicitForkSeq ?? maxTurnSeq(turn)
+        let showFork = canFork && (isLastTurn || resolvedForkSeq != nil)
+        if replyText == nil && !showFork && completedAt == nil {
+            return nil
+        }
+        return OrbitStageTurnFooterModel(
+            replyText: replyText,
+            forkUpToSeq: resolvedForkSeq,
+            showFork: showFork,
+            completedAtMs: completedAt
+        )
+    }
+}

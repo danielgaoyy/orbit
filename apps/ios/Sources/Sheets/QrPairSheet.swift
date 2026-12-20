@@ -5,8 +5,10 @@ import UIKit
 struct QrPairSheet: View {
     @ObservedObject var store: OrbitIosStore
     var presentedFromSettings: Bool? = nil
+    var onPaired: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var manualUri = ""
     @State private var inlineErrorMessage: String?
@@ -16,6 +18,7 @@ struct QrPairSheet: View {
     @State private var isTorchAvailable = false
     @State private var isTorchOn = false
     @State private var scrollToSubmitTask: Task<Void, Never>?
+    @State private var rejectedScanClearTask: Task<Void, Never>?
 
     private var isSubmitting: Bool { submissionMessage != nil }
     private var isPresentedFromSettings: Bool { presentedFromSettings ?? (store.activeSheet == .settings) }
@@ -158,9 +161,16 @@ struct QrPairSheet: View {
             inlineErrorMessage = nil
             evaluateCameraAvailability()
         }
+        .onChange(of: scenePhase) { _, nextPhase in
+            if nextPhase == .active {
+                evaluateCameraAvailability()
+            }
+        }
         .onDisappear {
             scrollToSubmitTask?.cancel()
             scrollToSubmitTask = nil
+            rejectedScanClearTask?.cancel()
+            rejectedScanClearTask = nil
             isTorchOn = false
         }
     }
@@ -268,6 +278,10 @@ struct QrPairSheet: View {
     private func finishPairing() {
         manualUri = ""
         isTorchOn = false
+        rejectedScanClearTask?.cancel()
+        rejectedScanClearTask = nil
+        rejectedScan = nil
+        onPaired?()
         dismiss()
     }
 
@@ -275,6 +289,15 @@ struct QrPairSheet: View {
         inlineErrorMessage = message
         if fromCamera {
             rejectedScan = uri
+            rejectedScanClearTask?.cancel()
+            rejectedScanClearTask = Task { @MainActor in
+                do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                guard !Task.isCancelled else { return }
+                if rejectedScan == uri {
+                    rejectedScan = nil
+                }
+                rejectedScanClearTask = nil
+            }
             if manualUri.isEmpty { manualUri = uri }
         }
         scanGeneration &+= 1
@@ -302,6 +325,7 @@ struct QrPairSheet: View {
 
             Button {
                 OrbitHaptics.trigger(.selection)
+                store.pendingSettingsInitialSection = "cloud_sync"
                 dismiss()
                 store.presentSheetSafely(.settings)
             } label: {
@@ -415,6 +439,15 @@ struct QrPairSheet: View {
                                 .frame(width: 156, height: 156)
                                 .allowsHitTesting(false)
                                 .accessibilityHidden(true)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if rejectedScan != nil {
+                                rejectedScanClearTask?.cancel()
+                                rejectedScanClearTask = nil
+                                rejectedScan = nil
+                                OrbitHaptics.trigger(.selection)
+                            }
                         }
 
                         if isTorchAvailable {
@@ -671,6 +704,8 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
     private let sessionQueue = DispatchQueue(label: "dev.orbit.ios.qrscanner", qos: .userInitiated)
     private let observerBag = QrNotificationObserverBag()
     private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var rotationCoordinatorStorage: AnyObject?
+    private var previewRotationObservation: NSKeyValueObservation?
 
     // Main-thread scan delivery state
     private var hasDeliveredScan = false
@@ -699,6 +734,9 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
         onTorchAvailabilityChanged = nil
         onTorchStateChanged = nil
         onFailure = nil
+        previewRotationObservation?.invalidate()
+        previewRotationObservation = nil
+        rotationCoordinatorStorage = nil
         observerBag.removeAll()
         previewLayer?.session = nil
         previewLayer?.removeFromSuperlayer()
@@ -889,38 +927,54 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
         observerBag.add(backgroundToken)
     }
 
+    private func installRotationCoordinator(for device: AVCaptureDevice) {
+        guard #available(iOS 17.0, *), let previewLayer else { return }
+        previewRotationObservation?.invalidate()
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        rotationCoordinatorStorage = coordinator
+        applyPreviewRotationAngle(coordinator.videoRotationAngleForHorizonLevelPreview)
+        previewRotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview,
+            options: [.new]
+        ) { [weak self] _, change in
+            guard let angle = change.newValue else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.applyPreviewRotationAngle(angle)
+            }
+        }
+    }
+
+    @available(iOS 17.0, *)
+    private func applyPreviewRotationAngle(_ angle: CGFloat) {
+        guard let connection = previewLayer?.connection,
+              connection.isVideoRotationAngleSupported(angle),
+              connection.videoRotationAngle != angle else { return }
+        connection.videoRotationAngle = angle
+    }
+
     private func updateVideoOrientation() {
         guard let connection = previewLayer?.connection else { return }
-        let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
         if #available(iOS 17.0, *) {
-            let angle: CGFloat
-            switch orientation {
-            case .landscapeRight:
-                angle = 0
-            case .portrait:
-                angle = 90
-            case .landscapeLeft:
-                angle = 180
-            case .portraitUpsideDown:
-                angle = 270
-            default:
-                angle = 90
+            if let coordinator = rotationCoordinatorStorage as? AVCaptureDevice.RotationCoordinator {
+                applyPreviewRotationAngle(coordinator.videoRotationAngleForHorizonLevelPreview)
+                return
             }
-            if connection.isVideoRotationAngleSupported(angle), connection.videoRotationAngle != angle {
-                connection.videoRotationAngle = angle
+            let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+            let angle: CGFloat = switch orientation {
+            case .landscapeRight: 0
+            case .landscapeLeft: 180
+            case .portraitUpsideDown: 270
+            default: 90
             }
+            applyPreviewRotationAngle(angle)
         } else {
             guard connection.isVideoOrientationSupported else { return }
-            let videoOrientation: AVCaptureVideoOrientation
-            switch orientation {
-            case .landscapeLeft:
-                videoOrientation = .landscapeLeft
-            case .landscapeRight:
-                videoOrientation = .landscapeRight
-            case .portraitUpsideDown:
-                videoOrientation = .portraitUpsideDown
-            default:
-                videoOrientation = .portrait
+            let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+            let videoOrientation: AVCaptureVideoOrientation = switch orientation {
+            case .landscapeLeft: .landscapeLeft
+            case .landscapeRight: .landscapeRight
+            case .portraitUpsideDown: .portraitUpsideDown
+            default: .portrait
             }
             if connection.videoOrientation != videoOrientation {
                 connection.videoOrientation = videoOrientation
@@ -961,6 +1015,7 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.onTorchAvailabilityChanged?(torchAvailable)
+            self.installRotationCoordinator(for: videoDevice)
             self.updateVideoOrientation()
         }
         startSessionIfReadyOnQueue(session)

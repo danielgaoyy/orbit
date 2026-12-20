@@ -131,6 +131,7 @@ public final class OrbitMacBrowserSurfaceRegistry {
         initialURL: URL?,
         title: String,
         hostId: String?,
+        preferences: OrbitMacWindowPreferences? = nil,
         onDockBack: ((_ urlString: String, _ title: String, _ hostId: String?) -> Void)?
     ) {
         if let existing = detachedPopouts[surfaceKey] {
@@ -154,6 +155,7 @@ public final class OrbitMacBrowserSurfaceRegistry {
             initialURL: resolvedURL,
             initialTitle: resolvedTitle,
             hostId: hostId,
+            preferences: preferences,
             cascadeStep: cascadeOffsetIndex,
             onURLChanged: { [weak self] nextURL in
                 guard let self, !nextURL.isEmpty else { return }
@@ -281,7 +283,10 @@ public final class OrbitMacBrowserSurfaceRegistry {
         var idx = 0
         while order.count > Self.maxCachedWebViews && idx < order.count {
             let candidate = order[idx]
-            if candidate == protectedKey || detachedPopouts[candidate] != nil {
+            if candidate == protectedKey
+                || detachedPopouts[candidate] != nil
+                || webViews[candidate]?.window != nil
+            {
                 idx += 1
                 continue
             }
@@ -297,6 +302,7 @@ public final class OrbitMacBrowserSurfaceRegistry {
     private func teardown(_ webView: WKWebView) {
         webView.stopLoading()
         webView.navigationDelegate = nil
+        webView.uiDelegate = nil
         webView.removeFromSuperview()
         webView.loadHTMLString("", baseURL: nil)
     }
@@ -314,7 +320,8 @@ public extension OrbitBrowserPopoutWindowController {
         surfaceKey: String,
         urlString: String,
         title: String,
-        hostId: String?
+        hostId: String?,
+        preferences: OrbitMacWindowPreferences? = nil
     ) {
         let validated = OrbitSandboxedWebPolicy.normalizeSmartURL(urlString)
             .flatMap { OrbitSandboxedWebPolicy.isAllowedNavigationURL($0, isInlineHtmlMode: false) ? $0 : nil }
@@ -327,6 +334,7 @@ public extension OrbitBrowserPopoutWindowController {
             initialURL: validated,
             title: title,
             hostId: hostId,
+            preferences: preferences,
             onDockBack: { [weak self] finalURL, finalTitle, hostId in
                 self?.onDockBack?(finalURL, finalTitle, hostId)
             }
@@ -376,7 +384,7 @@ private final class OrbitReparentedPopoutModel {
 }
 
 @MainActor
-private final class OrbitReparentedBrowserPopoutWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate {
+private final class OrbitReparentedBrowserPopoutWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     private let surfaceKey: String
     private weak var webView: WKWebView?
     private let hostId: String?
@@ -392,6 +400,7 @@ private final class OrbitReparentedBrowserPopoutWindowController: NSWindowContro
         initialURL: URL?,
         initialTitle: String,
         hostId: String?,
+        preferences: OrbitMacWindowPreferences?,
         cascadeStep: Int,
         onURLChanged: @escaping (String) -> Void,
         onReattach: @escaping (_ finalURL: String, _ finalTitle: String, _ notifyDockBack: Bool) -> Void
@@ -424,6 +433,7 @@ private final class OrbitReparentedBrowserPopoutWindowController: NSWindowContro
         let toolbarHosting = NSHostingView(
             rootView: OrbitReparentedBrowserPopoutToolbarView(
                 model: model,
+                preferences: preferences,
                 onDockBack: { [weak self] in
                     self?.performDockBack(notifyHostDockBack: true)
                 }
@@ -487,6 +497,7 @@ private final class OrbitReparentedBrowserPopoutWindowController: NSWindowContro
             liveWebView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
         ])
         liveWebView.navigationDelegate = self
+        liveWebView.uiDelegate = self
         model.webView = liveWebView
         syncState(from: liveWebView)
     }
@@ -531,11 +542,29 @@ private final class OrbitReparentedBrowserPopoutWindowController: NSWindowContro
             if webView.navigationDelegate === self {
                 webView.navigationDelegate = nil
             }
+            if webView.uiDelegate === self {
+                webView.uiDelegate = nil
+            }
             if webView.superview === webContainer {
                 webView.removeFromSuperview()
             }
         }
         model.webView = nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if navigationAction.targetFrame == nil,
+           let target = navigationAction.request.url,
+           OrbitSandboxedWebPolicy.isAllowedNavigationURL(target, isInlineHtmlMode: false)
+        {
+            webView.load(URLRequest(url: target))
+        }
+        return nil
     }
 
     func webView(
@@ -588,18 +617,20 @@ private final class OrbitReparentedBrowserPopoutWindowController: NSWindowContro
 
 private struct OrbitReparentedBrowserPopoutToolbarView: View {
     @Bindable var model: OrbitReparentedPopoutModel
+    var preferences: OrbitMacWindowPreferences?
     let onDockBack: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette: OrbitPalette = colorScheme == .dark ? .raycastObsidian : .light
+        let palette: OrbitPalette = preferences?.resolvedPalette(for: colorScheme)
+            ?? (colorScheme == .dark ? .raycastObsidian : .light)
 
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button(action: model.goBack) {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(model.canGoBack ? palette.fgPrimary : palette.fgFaint)
                         .frame(width: 26, height: 26)
                         .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -609,7 +640,7 @@ private struct OrbitReparentedBrowserPopoutToolbarView: View {
 
                 Button(action: model.goForward) {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(model.canGoForward ? palette.fgPrimary : palette.fgFaint)
                         .frame(width: 26, height: 26)
                         .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -636,7 +667,7 @@ private struct OrbitReparentedBrowserPopoutToolbarView: View {
                     }
                     TextField("https://…", text: $model.addressText)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.system(size: 13, design: .monospaced))
                         .onSubmit { model.navigate(to: model.addressText) }
                 }
                 .padding(.horizontal, 10)
@@ -651,7 +682,7 @@ private struct OrbitReparentedBrowserPopoutToolbarView: View {
                     }
                 } label: {
                     Image(systemName: "arrow.up.right.square")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.fgSecondary)
                         .frame(width: 26, height: 26)
                         .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -683,7 +714,7 @@ private struct OrbitReparentedBrowserPopoutToolbarView: View {
                         model.loadError = nil
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(palette.fgMuted)
                     }
                     .buttonStyle(.plain)

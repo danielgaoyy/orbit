@@ -52,6 +52,8 @@ extension OrbitMacAppStore {
             let realDraftKey = OrbitComposerDomainStore.draftKey(hostId: cleanHost, agentId: realId)
 
             let pairToken = "\(optId)->\(realId)"
+            let optWireKey = "\(cleanHost)::\(optId)"
+            let optSubPrefix = "\(cleanHost)::\(optId)::"
             let hasLiveResidual = (fleet.selectedHostId == cleanHost && fleet.selectedAgentId == optId)
                 || stagePool.existingStore(for: optScope) != nil
                 || stagePool.existingStoreUntracked(for: optScope) != nil
@@ -59,7 +61,14 @@ extension OrbitMacAppStore {
                 || composer.activeDraftKey == optDraftKey
                 || composer.cachedDraftRecord(forKey: optDraftKey) != nil
                 || composerParity.richAttachmentsByDraftKey[optDraftKey] != nil
+                || composerParity.inFlightSubmitKeys.contains(optDraftKey)
                 || attachmentsByDraftKey[optDraftKey] != nil
+                || (ui.pendingJumpTarget?.hostId == cleanHost && ui.pendingJumpTarget?.agentId == optId)
+                || composerDraftSyncTaskByWireKey[optWireKey] != nil
+                || locallyEditedComposerWireScopes.contains(optWireKey)
+                || remoteDraftScopeSeqByKey[optWireKey] != nil
+                || ui.archivedProviderSubagentKeys.contains(where: { $0.hasPrefix(optSubPrefix) })
+                || workbench.sideQuestionDraftByThreadKey.keys.contains(where: { $0.hasPrefix(optSubPrefix) })
             if !seenPairs.insert(pairToken).inserted && !hasLiveResidual {
                 continue
             }
@@ -111,7 +120,18 @@ extension OrbitMacAppStore {
                 }
             }
 
-            // 3. Migrate `sidePanel` scope & any same-host or cross-host `.subagent` / `.peerSplit` tabs.
+            // 3. Migrate browser surfaces, `sidePanel` scope & any same-host or cross-host `.subagent` / `.peerSplit` tabs.
+            if let optSideState = sidePanel.model.scopes[optScope] {
+                for tab in optSideState.tabs where tab.kind == .browser {
+                    let oldSurfaceKey = "\(optScope.storageKey)::browser::\(tab.id)"
+                    let newSurfaceKey = "\(realScope.storageKey)::browser::\(tab.id)"
+                    if let saved = OrbitMacBrowserSurfaceRegistry.shared.state(for: oldSurfaceKey),
+                       OrbitMacBrowserSurfaceRegistry.shared.state(for: newSurfaceKey) == nil {
+                        OrbitMacBrowserSurfaceRegistry.shared.saveState(saved, for: newSurfaceKey)
+                    }
+                }
+            }
+            OrbitMacBrowserSurfaceRegistry.shared.evictScope(prefix: "\(optScope.storageKey)::browser::")
             sidePanel.remapOptimisticScope(hostId: cleanHost, oldAgentId: optId, newAgentId: realId)
             remapCrossHostSubagentAndPeerTabs(hostId: cleanHost, fromAgentId: optId, toAgentId: realId)
 
@@ -277,6 +297,42 @@ extension OrbitMacAppStore {
            composerParity.draftEpochByKey[realDraftKey] == nil {
             composerParity.draftEpochByKey[realDraftKey] = epoch
         }
+        if composerParity.inFlightSubmitKeys.remove(optDraftKey) != nil {
+            composerParity.inFlightSubmitKeys.insert(realDraftKey)
+        }
+
+        let optWireKey = "\(hostId)::\(optId)"
+        let realWireKey = "\(hostId)::\(realId)"
+        composerDraftSyncTaskByWireKey.removeValue(forKey: optWireKey)?.cancel()
+        composerDraftSyncGenerationByWireKey.removeValue(forKey: optWireKey)
+        composerDraftSyncPendingImmediateByWireKey.removeValue(forKey: optWireKey)
+        if locallyEditedComposerWireScopes.contains(optWireKey) {
+            unmarkComposerWireScopeLocallyEdited(optWireKey)
+            markComposerWireScopeLocallyEdited(realWireKey)
+        }
+        if let seq = remoteDraftScopeSeqByKey.removeValue(forKey: optWireKey) {
+            remoteDraftScopeSeqByKey[realWireKey] = max(remoteDraftScopeSeqByKey[realWireKey] ?? 0, seq)
+        }
+        if let jump = ui.pendingJumpTarget, jump.hostId == hostId, jump.agentId == optId {
+            ui.pendingJumpTarget = OrbitMacPendingJumpTarget(
+                hostId: hostId,
+                agentId: realId,
+                targetSeq: jump.targetSeq,
+                nonce: jump.nonce,
+                highlight: jump.highlight
+            )
+        }
+        let optSubPrefix = "\(hostId)::\(optId)::"
+        let realSubPrefix = "\(hostId)::\(realId)::"
+        let matchingArchivedSubs = ui.archivedProviderSubagentKeys.filter { $0.hasPrefix(optSubPrefix) }
+        if !matchingArchivedSubs.isEmpty {
+            var updated = ui.archivedProviderSubagentKeys
+            for oldKey in matchingArchivedSubs {
+                updated.remove(oldKey)
+                updated.insert(realSubPrefix + String(oldKey.dropFirst(optSubPrefix.count)))
+            }
+            ui.archivedProviderSubagentKeys = updated
+        }
 
         if let optRecord, !optRecord.isEmpty, composer.cachedDraftRecord(forKey: realDraftKey) == nil {
             composer.applyRemoteDraft(
@@ -398,6 +454,7 @@ extension OrbitMacAppStore {
         for k in workbench.sideQuestionPendingQuotesByThreadKey.keys where k.hasPrefix(oldPrefix) { allMatchingOldKeys.insert(k) }
         for k in workbench.sideQuestionPendingAttachmentsByThreadKey.keys where k.hasPrefix(oldPrefix) { allMatchingOldKeys.insert(k) }
         for k in workbench.sideQuestionModelOverrideByThreadKey.keys where k.hasPrefix(oldPrefix) { allMatchingOldKeys.insert(k) }
+        for k in workbench.sideQuestionDraftByThreadKey.keys where k.hasPrefix(oldPrefix) { allMatchingOldKeys.insert(k) }
         for k in workbench.sideQuestionDeltaPendingByThreadKey.keys where k.hasPrefix(oldPrefix) { allMatchingOldKeys.insert(k) }
         for k in workbench.sideQuestionGenerationByThreadKey.keys where k.hasPrefix(oldPrefix) { allMatchingOldKeys.insert(k) }
         guard !allMatchingOldKeys.isEmpty else { return }
@@ -456,6 +513,10 @@ extension OrbitMacAppStore {
                workbench.sideQuestionModelOverrideByThreadKey[newKey] == nil {
                 workbench.sideQuestionModelOverrideByThreadKey[newKey] = override
             }
+            if let draft = workbench.sideQuestionDraftByThreadKey.removeValue(forKey: oldKey),
+               (workbench.sideQuestionDraftByThreadKey[newKey]?.isEmpty ?? true) {
+                workbench.sideQuestionDraftByThreadKey[newKey] = draft
+            }
             if let gen = workbench.sideQuestionGenerationByThreadKey.removeValue(forKey: oldKey) {
                 workbench.sideQuestionGenerationByThreadKey[newKey] = max(
                     workbench.sideQuestionGenerationByThreadKey[newKey] ?? 0,
@@ -465,12 +526,13 @@ extension OrbitMacAppStore {
         }
     }
 
-    // MARK: - Complete Per-Host & Per-Session Cache Eviction (`P2-PERF-06`)
+    // MARK: - Complete Per-Host & Per-Session Cache Eviction (`P2-PERF-06` + `P3-STATE-01`)
 
-    /// Prunes all 13 per-host dictionaries (plus auxiliary host caches) whenever hosts are removed.
-    /// Mutates `@Observable` dictionaries ONLY when stale host keys actually exist to avoid spurious re-renders.
+    /// Prunes all per-host and `hostId::...`-scoped caches whenever hosts are removed (including
+    /// last-host unpair / Cloud Sync sign-out with `clearLocalHosts: true` after bootstrap).
+    /// Mutates `@Observable` dictionaries ONLY when stale host keys actually exist.
     public func pruneRemovedHosts(keeping liveHostIds: Set<String>) {
-        guard !liveHostIds.isEmpty else { return }
+        guard hasCompletedInitialBootstrap || !liveHostIds.isEmpty else { return }
 
         func filterIfNeeded<V>(_ dict: inout [String: V]) {
             if dict.keys.contains(where: { !liveHostIds.contains($0) }) {
@@ -478,35 +540,33 @@ extension OrbitMacAppStore {
             }
         }
 
-        // Close any detached/cached terminal NSViews belonging to removed hosts first.
-        for (hostId, tabs) in ui.terminalTabsByHost where !liveHostIds.contains(hostId) {
-            for tab in tabs {
-                OrbitTerminalSurfaceRegistry.shared.closeSurface(hostId: hostId, terminalId: tab.terminalId)
-            }
-        }
+        // Close surfaces, evict scoped/draft/wire caches, stagePool stores, and sidePanel scopes first
+        // while `ui.terminalTabsByHost` and `workbench` still enumerate removed host IDs.
+        let activeHostCleared = pruneAppStoreScopedHostCaches(keeping: liveHostIds)
 
         filterIfNeeded(&installedPluginsByHost)
         filterIfNeeded(&sandboxPolicyByHost)
         filterIfNeeded(&taskRoutingPolicyJsonByHost)
         filterIfNeeded(&voiceConfigJsonByHost)
         filterIfNeeded(&cliHarnessesJsonByHost)
-        filterIfNeeded(&composerParity.acpAgentsByHost)
-        filterIfNeeded(&composerParity.profilesByHost)
-        filterIfNeeded(&ui.terminalTabsByHost)
-        filterIfNeeded(&ui.activeTerminalIdByHost)
-        filterIfNeeded(&workbench.artifactsByHost)
-        filterIfNeeded(&workbench.terminalRevisionByHost)
         filterIfNeeded(&remoteDraftSnapshotSeqByHost)
         filterIfNeeded(&remoteSyncedComposerScopesByHost)
-
-        filterIfNeeded(&ui.dismissedVersionMismatchByHost)
         filterIfNeeded(&reconciledOptimisticPairsByHost)
         filterIfNeeded(&replacedOptimisticAgentMapByHost)
         onlineDraftSyncHostIds.formIntersection(liveHostIds)
+
+        workbench.pruneRemovedHosts(keeping: liveHostIds)
+        ui.pruneRemovedHosts(keeping: liveHostIds)
+        composerParity.pruneRemovedHosts(keeping: liveHostIds)
         notifications.pruneRemovedHosts(keeping: liveHostIds)
 
         if let sHost = ui.settingsHostId, !liveHostIds.contains(sHost) {
-            ui.settingsHostId = fleet.selectedHostId ?? fleet.hosts.first?.hostId
+            ui.settingsHostId = fleet.selectedHostId.flatMap { liveHostIds.contains($0) ? $0 : nil }
+                ?? fleet.hosts.first(where: { liveHostIds.contains($0.hostId) })?.hostId
+        }
+        if activeHostCleared {
+            syncActiveWorkbenchSingletonsFromCaches()
+            syncLegacySideQuestionMirrorForActiveScope()
         }
     }
 
@@ -542,6 +602,7 @@ extension OrbitMacAppStore {
         for k in workbench.sideQuestionPendingQuotesByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
         for k in workbench.sideQuestionPendingAttachmentsByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
         for k in workbench.sideQuestionModelOverrideByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+        for k in workbench.sideQuestionDraftByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
         for k in workbench.sideQuestionFlushTaskByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
         for k in workbench.sideQuestionDeltaPendingByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
         for k in workbench.sideQuestionFlushTokenByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
@@ -557,6 +618,7 @@ extension OrbitMacAppStore {
             workbench.sideQuestionPendingQuotesByThreadKey.removeValue(forKey: key)
             workbench.sideQuestionPendingAttachmentsByThreadKey.removeValue(forKey: key)
             workbench.sideQuestionModelOverrideByThreadKey.removeValue(forKey: key)
+            workbench.sideQuestionDraftByThreadKey.removeValue(forKey: key)
 
             if let reqId = ui.sideQuestionRequestIdByThreadKey.removeValue(forKey: key),
                let core = session?.core {
@@ -775,9 +837,7 @@ extension OrbitMacAppStore {
 
             if fleetTouched {
                 let liveHostIds = Set(fleet.hosts.map(\.hostId))
-                if !liveHostIds.isEmpty {
-                    pruneRemovedHosts(keeping: liveHostIds)
-                }
+                pruneRemovedHosts(keeping: liveHostIds)
 
                 // Reconcile `opt_* -> ag_*` BEFORE `reconcileActiveScopeWithLiveFleet()`!
                 for (hostId, detail) in fleet.hostDetailsById where !detail.replacedOptimisticAgents.isEmpty {
@@ -868,6 +928,7 @@ extension OrbitMacAppStore {
             selectSessionTask = nil
             stagePool.unpin(scope)
             stagePool.evict(scope)
+            purgeConversationClientState(hostId: scope.hostId, agentId: scope.agentId)
             fleet.selectSession(hostId: scope.hostId, agentId: nil)
             sidePanel.setActiveScope(hostId: nil, agentId: nil)
             activeStageStore = nil

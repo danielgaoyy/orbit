@@ -25,7 +25,13 @@ struct DirectoryBrowserSheet: View {
         return store.selectedHostId
     }
 
-    private func resolveInitialTargetCwd(listing: FfiDirectoryListing?) -> String {
+    private func resolveInitialTargetCwd(listing: FfiDirectoryListing?, initialPathOverride: String? = nil) -> String {
+        if let explicit = initialPathOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        if let pending = store.directoryBrowserInitialPath?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            return pending
+        }
         if targetHostId == store.selectedHostId {
             return store.activeCwd
         }
@@ -219,11 +225,34 @@ struct DirectoryBrowserSheet: View {
         }
         .onAppear {
             let initialListing = confirmedListing ?? targetHostId.flatMap { store.detail(forHostId: $0)?.directoryListing }
-            let initialCwd = resolveInitialTargetCwd(listing: initialListing)
-            manualPathInput = resolveCurrentPath(listing: initialListing)
-            if initialListing == nil {
+            let explicitInitial = store.directoryBrowserInitialPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if store.directoryBrowserInitialPath != nil {
+                store.directoryBrowserInitialPath = nil
+            }
+            let hasExplicit = (explicitInitial?.isEmpty == false)
+            let initialCwd = resolveInitialTargetCwd(listing: initialListing, initialPathOverride: explicitInitial)
+            manualPathInput = hasExplicit ? initialCwd : resolveCurrentPath(listing: initialListing)
+            let needsExplicitFetch = hasExplicit && (
+                initialListing == nil
+                    || !OrbitPathLogic.areCanonicalPathsEqual(initialListing?.currentPath ?? "", initialCwd)
+            )
+            if needsExplicitFetch || initialListing == nil {
+                if needsExplicitFetch {
+                    confirmedListing = nil
+                }
                 browseDirectoryScoped(initialCwd == "~" ? nil : initialCwd)
             }
+        }
+        .onChange(of: store.directoryBrowserInitialPath) { _, nextPath in
+            guard let trimmed = nextPath?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return
+            }
+            store.directoryBrowserInitialPath = nil
+            filterQuery = ""
+            isEditingPath = false
+            confirmedListing = nil
+            manualPathInput = trimmed
+            browseDirectoryScoped(trimmed == "~" ? nil : trimmed)
         }
         .onChange(of: targetHostId) {
             browseTask?.cancel()
@@ -236,8 +265,12 @@ struct DirectoryBrowserSheet: View {
             manualPathError = nil
             filterQuery = ""
             isEditingPath = false
+            let explicitInitial = store.directoryBrowserInitialPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if store.directoryBrowserInitialPath != nil {
+                store.directoryBrowserInitialPath = nil
+            }
             let initialListing = targetHostId.flatMap { store.detail(forHostId: $0)?.directoryListing }
-            let initialCwd = resolveInitialTargetCwd(listing: initialListing)
+            let initialCwd = resolveInitialTargetCwd(listing: initialListing, initialPathOverride: explicitInitial)
             manualPathInput = initialCwd
             browseDirectoryScoped(initialCwd == "~" ? nil : initialCwd)
         }

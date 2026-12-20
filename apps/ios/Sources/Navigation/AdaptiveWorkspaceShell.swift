@@ -108,6 +108,7 @@ struct AdaptiveWorkspaceShell: View {
     @State private var presentedModal: ShellPresentedModal?
     @State private var appearedPresentationId: UInt64?
     @State private var dismissingPresentationId: UInt64?
+    @State private var clearedStoreOnDismissStartPresentationId: UInt64?
     @State private var lastStoreSheetRequest = ShellStoreSheetRequest(destination: nil, pending: [])
     @State private var lastSubagentInspectorTarget: OrbitSubagentInspectorTarget?
     @State private var activeBottomSheet: ShellPresentedModal? = nil
@@ -313,9 +314,24 @@ struct AdaptiveWorkspaceShell: View {
         Binding(
             get: { isFullScreen ? activeFullScreenModal : activeBottomSheet },
             set: { modal in
-                guard modal == nil, let presentationId, presentedModal?.presentationId == presentationId else { return }
+                guard modal == nil, let presentationId, let closed = presentedModal,
+                      closed.presentationId == presentationId else { return }
                 dismissingPresentationId = presentationId
-                if let presentedModal { clearPresentationBinding(for: presentedModal) }
+                clearPresentationBinding(for: closed)
+                var clearedStore = false
+                if let destination = closed.storeDestination, store.activeSheet == destination {
+                    store.activeSheet = nil
+                    clearedStore = true
+                }
+                if let target = closed.subagentInspectorTarget, store.subagentInspectorTarget == target {
+                    store.subagentInspectorTarget = nil
+                    clearedStore = true
+                }
+                if clearedStore {
+                    clearedStoreOnDismissStartPresentationId = presentationId
+                    lastStoreSheetRequest = ShellStoreSheetRequest(destination: store.activeSheet, pending: [])
+                    lastSubagentInspectorTarget = store.subagentInspectorTarget
+                }
             }
         )
     }
@@ -427,15 +443,18 @@ struct AdaptiveWorkspaceShell: View {
             // into the inline side-by-side inspector pane instead of covering Stage with a sheet.
             lastSubagentInspectorTarget = nil
             store.subagentInspectorTarget = nil
-            if store.activeSheet == .subagentsList {
+            if store.activeSheet == .subagentsList || store.activeSheet == .sessionOverview {
                 store.activeSheet = nil
             }
             if presentedModal?.subagentInspectorTarget != nil
-                || presentedModal?.storeDestination == .subagentsList {
+                || presentedModal?.storeDestination == .subagentsList
+                || presentedModal?.storeDestination == .sessionOverview {
                 beginDismissal()
             }
             queuedModals.removeAll {
-                $0.subagentInspectorTarget != nil || $0.storeDestination == .subagentsList
+                $0.subagentInspectorTarget != nil
+                    || $0.storeDestination == .subagentsList
+                    || $0.storeDestination == .sessionOverview
             }
             syncShellModalPresentationFlag()
             store.promoteSubagentToInlineInspector(target)
@@ -468,14 +487,20 @@ struct AdaptiveWorkspaceShell: View {
             presentedModal = nil
             appearedPresentationId = nil
             dismissingPresentationId = nil
+            let alreadyClearedOnStart = clearedStoreOnDismissStartPresentationId == closedPresentationId
+            if alreadyClearedOnStart {
+                clearedStoreOnDismissStartPresentationId = nil
+            }
             if let next {
                 presentImmediately(next)
             } else {
-                if let destination = closed.storeDestination, store.activeSheet == destination {
-                    store.activeSheet = nil
-                }
-                if let target = closed.subagentInspectorTarget, store.subagentInspectorTarget == target {
-                    store.subagentInspectorTarget = nil
+                if !alreadyClearedOnStart {
+                    if let destination = closed.storeDestination, store.activeSheet == destination {
+                        store.activeSheet = nil
+                    }
+                    if let target = closed.subagentInspectorTarget, store.subagentInspectorTarget == target {
+                        store.subagentInspectorTarget = nil
+                    }
                 }
                 lastStoreSheetRequest = storeSheetRequest
                 lastSubagentInspectorTarget = store.subagentInspectorTarget

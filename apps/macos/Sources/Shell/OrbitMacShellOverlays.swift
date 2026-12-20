@@ -725,7 +725,7 @@ public struct OrbitMacToastBannerView: View {
                 .onDisappear {
                     store.setToastHoverPaused(false)
                 }
-                .transition(.move(edge: .top).combined(with: .opacity))
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .animation(OrbitMotion.resolve(OrbitMotion.overlay, reduceMotion: reduceMotion), value: resolvedToast?.id)

@@ -109,7 +109,8 @@ final class OrbitStageContainerViewController: NSViewController {
                 model: outlineRailModel,
                 onJumpToBlock: { [weak self] turnKey in
                     self?.conversationController.requestScrollToTurn(turnKey, highlight: false)
-                }
+                },
+                preferences: preferences
             )
         )
         outlineHost.railModel = outlineRailModel

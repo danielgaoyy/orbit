@@ -136,11 +136,11 @@ struct OrbitScheduleDetailPage: View {
                             detailRow(OrbitL10n.tr("Runs"), value: runsValue)
                             if let nextRun = sched.nextRunAtRfc3339, !nextRun.isEmpty {
                                 OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                                detailRow(OrbitL10n.tr("Next Run"), value: nextRun)
+                                detailRow(OrbitL10n.tr("Next Run"), value: Self.formatTimestamp(nextRun))
                             }
                             if let lastRun = sched.lastRunAtRfc3339, !lastRun.isEmpty {
                                 OrbitHairline().padding(.leading, OrbitSpacing.lg)
-                                detailRow(OrbitL10n.tr("Last Run"), value: lastRun)
+                                detailRow(OrbitL10n.tr("Last Run"), value: Self.formatTimestamp(lastRun))
                             }
                         }
                         .orbitGroupedInsetCard()
@@ -299,7 +299,7 @@ struct OrbitScheduleDetailPage: View {
                     .font(OrbitTypography.subhead(.medium))
                     .foregroundStyle(palette.fgPrimary)
                 Spacer(minLength: 4)
-                Text(run.startedAtRfc3339)
+                Text(Self.formatTimestamp(run.startedAtRfc3339))
                     .font(OrbitTypography.meta(.regular))
                     .monospacedDigit()
                     .foregroundStyle(palette.fgMuted)
@@ -321,6 +321,14 @@ struct OrbitScheduleDetailPage: View {
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.vertical, 11)
         .accessibilityElement(children: .combine)
+    }
+
+    private static func formatTimestamp(_ raw: String) -> String {
+        if let date = OrbitFormatters.parseRfc3339(raw) {
+            return date.formatted(date: .abbreviated, time: .shortened)
+        }
+        let rel = OrbitFormatters.relativeTimeFromRfc3339(raw)
+        return rel.isEmpty ? raw : rel
     }
 
     private func reloadRuns() async {
@@ -379,7 +387,8 @@ struct OrbitScheduleDetailPage: View {
                 pendingActive = nil
             case .failure(let msg):
                 pendingActive = nil
-                store.showToast(msg)
+                OrbitHaptics.trigger(.warning)
+                store.showToast(msg, isWarning: true)
             }
         }
     }
@@ -398,7 +407,8 @@ struct OrbitScheduleDetailPage: View {
             case .stale:
                 break
             case .failure(let msg):
-                store.showToast(msg)
+                OrbitHaptics.trigger(.warning)
+                store.showToast(msg, isWarning: true)
             }
         }
     }
@@ -417,7 +427,8 @@ struct OrbitScheduleDetailPage: View {
             case .stale:
                 break
             case .failure(let msg):
-                store.showToast(msg)
+                OrbitHaptics.trigger(.warning)
+                store.showToast(msg, isWarning: true)
             }
         }
     }
@@ -445,10 +456,20 @@ struct OrbitEditSchedulePage: View {
         OrbitCronLogic.validate(cronExpr)
     }
 
+    private var maxRunsValidationError: String? {
+        let trimmed = maxRunsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let value = UInt32(trimmed), value >= 1 else {
+            return OrbitL10n.tr("Max runs must be a whole number of at least 1.")
+        }
+        return nil
+    }
+
     private var canSubmit: Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && cronValidationError == nil
+            && maxRunsValidationError == nil
             && !isSubmitting
     }
 
@@ -491,6 +512,14 @@ struct OrbitEditSchedulePage: View {
                                 .font(OrbitTypography.subhead(.regular))
                                 .monospacedDigit()
                                 .keyboardType(.numberPad)
+                        }
+                        if let err = maxRunsValidationError {
+                            Text(err)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.danger)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, OrbitSpacing.lg)
+                                .padding(.bottom, 10)
                         }
                         OrbitHairline().padding(.leading, OrbitSpacing.lg)
                         Toggle(isOn: $archiveOnFinish) {
@@ -587,8 +616,14 @@ struct OrbitEditSchedulePage: View {
 
     private func saveChanges() async {
         guard canSubmit else { return }
+        let trimmedMax = maxRunsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMaxRuns: UInt32? = trimmedMax.isEmpty ? nil : UInt32(trimmedMax)
+        if !trimmedMax.isEmpty, (cleanMaxRuns ?? 0) < 1 {
+            OrbitHaptics.trigger(.warning)
+            store.showToast(OrbitL10n.tr("Max runs must be a whole number of at least 1."), isWarning: true)
+            return
+        }
         isSubmitting = true
-        let cleanMaxRuns = UInt32(maxRunsText.trimmingCharacters(in: .whitespacesAndNewlines))
         let cleanTz = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
         let outcome = await store.updateSchedule(
             hostId: hostId,
@@ -610,7 +645,8 @@ struct OrbitEditSchedulePage: View {
         case .stale:
             break
         case .failure(let msg):
-            store.showToast(msg)
+            OrbitHaptics.trigger(.warning)
+            store.showToast(msg, isWarning: true)
         }
     }
 }

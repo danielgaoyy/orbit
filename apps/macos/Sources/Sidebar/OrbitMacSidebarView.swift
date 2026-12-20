@@ -12,319 +12,40 @@ enum OrbitMacSidebarNavIcon {
     static let personalAgent = "sparkles"
 }
 
-// MARK: - Visibility-Gated Shared 60s Relative Clock (Zero Per-Row Tasks)
-
-/// Shared 60-second clock observed directly by `OrbitSidebarRelativeTimeText` without spawning
-/// per-row `AsyncStream` / `.task` allocations. Automatically pauses when all sidebar views unmount
-/// or when `OrbitMacAppVisibilityState.shared.isVisible` becomes `false` (hidden, minimized,
-/// occluded, or tray-only), and refreshes immediately on become-visible and Mac wake.
-@MainActor
-@Observable
-final class OrbitSidebarRelativeClock {
-    static let shared = OrbitSidebarRelativeClock()
-
-    var nowEpochSec: TimeInterval = Date().timeIntervalSince1970
-
-    @ObservationIgnored private var activeSidebarCount: Int = 0
-    @ObservationIgnored private var timerTask: Task<Void, Never>?
-    @ObservationIgnored private let wakeObserver = OrbitNotificationObserverHolder()
-
-    private init() {
-        OrbitMacAppVisibilityState.shared.addListener(self) { [weak self] _ in
-            self?.syncRunningState()
-        }
-    }
-
-    func sidebarDidAppear() {
-        activeSidebarCount += 1
-        syncRunningState()
-    }
-
-    func sidebarDidDisappear() {
-        activeSidebarCount = max(0, activeSidebarCount - 1)
-        syncRunningState()
-    }
-
-    private func syncRunningState() {
-        let shouldRun = activeSidebarCount > 0 && OrbitMacAppVisibilityState.shared.isVisible
-        if shouldRun {
-            nowEpochSec = Date().timeIntervalSince1970
-            if timerTask == nil {
-                startObserving()
-            }
-        } else {
-            stopObserving()
-        }
-    }
-
-    private func startObserving() {
-        stopObserving()
-        wakeObserver.observe(
-            center: NSWorkspace.shared.notificationCenter,
-            name: NSWorkspace.didWakeNotification,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self,
-                      self.activeSidebarCount > 0,
-                      OrbitMacAppVisibilityState.shared.isVisible else {
-                    return
-                }
-                self.nowEpochSec = Date().timeIntervalSince1970
-            }
-        }
-        timerTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(nanoseconds: 60_000_000_000)
-                } catch {
-                    return
-                }
-                guard let self,
-                      self.activeSidebarCount > 0,
-                      OrbitMacAppVisibilityState.shared.isVisible else {
-                    return
-                }
-                self.nowEpochSec = Date().timeIntervalSince1970
-            }
-        }
-    }
-
-    private func stopObserving() {
-        timerTask?.cancel()
-        timerTask = nil
-        wakeObserver.invalidate()
-    }
-}
-
-struct OrbitSidebarRelativeTimeText: View {
-    let epochSec: TimeInterval
-    var fontSize: CGFloat = 11
-
-    @Environment(\.orbitPalette) private var palette
-    private let clock = OrbitSidebarRelativeClock.shared
-
-    var body: some View {
-        let label = OrbitMacSidebarPresentation.formatCompactRelativeTime(
-            epochSec: epochSec,
-            nowEpochSec: clock.nowEpochSec
-        )
-        Text(label)
-            .font(.system(size: fontSize))
-            .monospacedDigit()
-            .foregroundStyle(palette.fgFaint)
-    }
-}
-
-// MARK: - Zero-Shift AppKit Inline Rename Field & Native NSSearchField Filter Bar
-
-/// Native AppKit `NSTextField` bridge matching sidebar row typography/insets with zero vertical
-/// layout shift, auto-focus + select-all, CJK IME composition safety, Enter/blur commit, and Esc cancel.
-struct OrbitMacInlineRenameField: NSViewRepresentable {
-    let initialText: String
-    let placeholder: String
-    let fontSize: CGFloat
-    let fontWeight: NSFont.Weight
-    let textColor: NSColor
-    let onCommit: (String) -> Void
-    let onCancel: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField()
-        field.delegate = context.coordinator
-        field.stringValue = initialText
-        field.placeholderString = placeholder
-        field.isBordered = false
-        field.isBezeled = false
-        field.drawsBackground = false
-        field.focusRingType = .none
-        field.usesSingleLineMode = true
-        field.lineBreakMode = .byTruncatingTail
-        field.cell?.isScrollable = true
-        field.font = NSFont.systemFont(ofSize: fontSize, weight: fontWeight)
-        field.textColor = textColor
-        context.coordinator.field = field
-        DispatchQueue.main.async { [weak field] in
-            guard let field, let window = field.window else { return }
-            window.makeFirstResponder(field)
-            field.currentEditor()?.selectAll(nil)
-        }
-        return field
-    }
-
-    func updateNSView(_ field: NSTextField, context: Context) {
-        context.coordinator.parent = self
-        field.font = NSFont.systemFont(ofSize: fontSize, weight: fontWeight)
-        field.textColor = textColor
-        field.placeholderString = placeholder
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, NSTextFieldDelegate {
-        var parent: OrbitMacInlineRenameField
-        weak var field: NSTextField?
-        private var didFinish: Bool = false
-
-        init(parent: OrbitMacInlineRenameField) {
-            self.parent = parent
-        }
-
-        private func finishCommit() {
-            guard !didFinish else { return }
-            didFinish = true
-            let value = field?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if value.isEmpty {
-                parent.onCancel()
-            } else {
-                parent.onCommit(value)
-            }
-        }
-
-        private func finishCancel() {
-            guard !didFinish else { return }
-            didFinish = true
-            parent.onCancel()
-        }
-
-        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-            if textView.hasMarkedText() {
-                return false
-            }
-            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-                finishCommit()
-                return true
-            }
-            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-                finishCancel()
-                return true
-            }
-            return false
-        }
-
-        func controlTextDidEndEditing(_ obj: Notification) {
-            guard !didFinish else { return }
-            // If the field was detached from its window mid-edit (e.g. unmounted because inlineRenameTarget
-            // moved to another row or the parent collapsed), do not fire a stale blur commit/cancel.
-            guard field?.window != nil else {
-                didFinish = true
-                return
-            }
-            finishCommit()
-        }
-    }
-}
-
-/// Native AppKit `NSSearchField` bridge for the collapsible sidebar inline filter bar (`⌘⇧F`),
-/// intercepting `↑`/`↓`/`↵`/`Esc` cleanly with CJK IME composition safety and nonce-based auto-focus.
-struct OrbitMacSidebarSearchField: NSViewRepresentable {
-    @Binding var text: String
-    let placeholder: String
-    let focusNonce: UInt64
-    let onMoveUp: () -> Void
-    let onMoveDown: () -> Void
-    let onSubmit: (_ openInSplit: Bool) -> Void
-    let onCancel: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeNSView(context: Context) -> NSSearchField {
-        let field = NSSearchField()
-        field.delegate = context.coordinator
-        field.controlSize = .small
-        field.isBordered = false
-        field.isBezeled = false
-        field.drawsBackground = false
-        field.focusRingType = .none
-        field.sendsSearchStringImmediately = true
-        field.sendsWholeSearchString = false
-        field.font = NSFont.systemFont(ofSize: 12, weight: .regular)
-        field.placeholderString = placeholder
-        field.stringValue = text
-        if let cell = field.cell as? NSSearchFieldCell {
-            cell.searchButtonCell = nil
-            cell.cancelButtonCell = nil
-        }
-        context.coordinator.field = field
-        context.coordinator.lastFocusNonce = focusNonce
-        DispatchQueue.main.async { [weak field] in
-            guard let field, let window = field.window else { return }
-            window.makeFirstResponder(field)
-        }
-        return field
-    }
-
-    func updateNSView(_ field: NSSearchField, context: Context) {
-        context.coordinator.parent = self
-        field.placeholderString = placeholder
-        if field.stringValue != text {
-            field.stringValue = text
-        }
-        if context.coordinator.lastFocusNonce != focusNonce {
-            context.coordinator.lastFocusNonce = focusNonce
-            DispatchQueue.main.async { [weak field] in
-                guard let field, let window = field.window else { return }
-                window.makeFirstResponder(field)
-            }
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, NSSearchFieldDelegate {
-        var parent: OrbitMacSidebarSearchField
-        weak var field: NSSearchField?
-        var lastFocusNonce: UInt64 = 0
-
-        init(parent: OrbitMacSidebarSearchField) {
-            self.parent = parent
-        }
-
-        func controlTextDidChange(_ obj: Notification) {
-            guard let field else { return }
-            if parent.text != field.stringValue {
-                parent.text = field.stringValue
-            }
-        }
-
-        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-            if textView.hasMarkedText() {
-                return false
-            }
-            if commandSelector == #selector(NSResponder.moveUp(_:)) {
-                parent.onMoveUp()
-                return true
-            }
-            if commandSelector == #selector(NSResponder.moveDown(_:)) {
-                parent.onMoveDown()
-                return true
-            }
-            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-                let openSplit = NSApp.currentEvent?.modifierFlags.contains(.command) == true
-                parent.onSubmit(openSplit)
-                return true
-            }
-            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-                parent.onCancel()
-                return true
-            }
-            return false
-        }
-    }
-}
-
 /// Non-observable memoization holder keyed on O(1) monotonic snapshot versions (`sidebarSnapshotVersion`
-/// and `hostsVersion`), so same-revision sidebar search/filter/read updates invalidate immediately while
-/// selection/collapse/hover transitions reuse the parsed structural index with zero O(N) work.
+/// and `hostsVersion`) plus a structural `FlatRowsKey` so hover, appearance, rename, and unrelated store
+/// ticks reuse both the parsed structural index and the flattened `[OrbitSidebarFlatRow]` array in O(1).
 @MainActor
 private final class OrbitMacSidebarIndexCache {
+    struct FlatRowsKey: Equatable {
+        let sidebarSnapshotVersion: UInt64
+        let hostsVersion: UInt64
+        let selectedHostId: String?
+        let selectedAgentId: String?
+        let activeCwdScalar: String
+        let isConversationMode: Bool
+        let isDraftNewSession: Bool
+        let hasFilterActive: Bool
+        let bootIsReady: Bool
+        let collapsedProjectIds: Set<String>
+        let collapsedWorkspaceIds: Set<String>
+        let expandedWorkspaceIds: Set<String>
+        let expandedMoreProjectIds: Set<String>
+        let filterQuery: String
+        let nonEmptyDraftKeys: Set<String>
+        let keyboardFocusedKey: String?
+        let hiddenProjectKeys: Set<String>
+        let threadManualOrder: [String: [String]]
+        let sortMode: FfiSidebarProjectSort
+        let organizeStatusByProjectKey: [String: FfiWorkspaceOrganizeStatus]
+        let inlineCreateGroupTarget: OrbitMacInlineCreateGroupTarget?
+    }
+
     private var cached: OrbitMacSidebarStructuralIndex?
     private var cachedSidebarVersion: UInt64 = .max
     private var cachedHostsVersion: UInt64 = .max
+    private var cachedFlatRowsKey: FlatRowsKey?
+    private var cachedFlatRows: [OrbitSidebarFlatRow] = []
 
     func resolve(
         sidebar: FfiFleetSidebar?,
@@ -344,13 +65,56 @@ private final class OrbitMacSidebarIndexCache {
         cached = rebuilt
         cachedSidebarVersion = sidebarSnapshotVersion
         cachedHostsVersion = hostsVersion
+        cachedFlatRowsKey = nil
         return rebuilt
     }
+
+    func resolveFlatRows(
+        index: OrbitMacSidebarStructuralIndex,
+        key: FlatRowsKey,
+        isProjectCollapsed: (FfiSidebarProjectGroup) -> Bool,
+        isWorkspaceExpanded: @escaping (FfiSidebarWorkspaceGroup) -> Bool
+    ) -> [OrbitSidebarFlatRow] {
+        if cachedFlatRowsKey == key {
+            return cachedFlatRows
+        }
+        let rows = index.buildFlatRows(
+            selectedHostId: key.selectedHostId,
+            selectedAgentId: key.selectedAgentId,
+            activeCwd: key.activeCwdScalar,
+            isConversationMode: key.isConversationMode,
+            isDraftNewSession: key.isDraftNewSession,
+            hasFilterActive: key.hasFilterActive,
+            bootIsReady: key.bootIsReady,
+            isProjectCollapsed: isProjectCollapsed,
+            collapsedWorkspaceIds: key.collapsedWorkspaceIds,
+            expandedMoreProjectIds: key.expandedMoreProjectIds,
+            isWorkspaceExpanded: isWorkspaceExpanded,
+            filterQuery: key.filterQuery,
+            nonEmptyDraftKeys: key.nonEmptyDraftKeys,
+            keyboardFocusedKey: key.keyboardFocusedKey,
+            hiddenProjectKeys: key.hiddenProjectKeys,
+            threadManualOrder: key.threadManualOrder,
+            sortMode: key.sortMode,
+            organizeStatusByProjectKey: key.organizeStatusByProjectKey,
+            inlineCreateGroupTarget: key.inlineCreateGroupTarget
+        )
+        cachedFlatRowsKey = key
+        cachedFlatRows = rows
+        return rows
+    }
+}
+
+private struct OrbitRemoteFolderPickerSheetItem: Identifiable {
+    let host: FfiHostCard
+    var id: String { host.hostId }
 }
 
 // MARK: - Main Sidebar View (Single Flat Virtualized LazyVStack)
 
 struct OrbitMacSidebarView: View {
+    private static let remoteFolderPickerSlot = "remoteFolderPicker"
+
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
     var sheetHostState: OrbitMacWindowSheetHostState? = nil
@@ -362,17 +126,20 @@ struct OrbitMacSidebarView: View {
     private let nativeMetrics = OrbitMacNativeSidebarMetrics.shared
     @State private var indexCache = OrbitMacSidebarIndexCache()
     @State private var actionRouter = OrbitMacSidebarActionRouter()
+    @State private var presentedRemoteFolderItem: OrbitRemoteFolderPickerSheetItem?
 
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
         let sizing = nativeMetrics.sizing
         let sidebar = store.fleet.sidebar
         let hosts = store.fleet.hosts
+        let sidebarSnapshotVersion = store.fleet.sidebarSnapshotVersion
+        let hostsVersion = store.fleet.hostsVersion
         let structuralIndex = indexCache.resolve(
             sidebar: sidebar,
-            sidebarSnapshotVersion: store.fleet.sidebarSnapshotVersion,
+            sidebarSnapshotVersion: sidebarSnapshotVersion,
             hosts: hosts,
-            hostsVersion: store.fleet.hostsVersion
+            hostsVersion: hostsVersion
         )
         let _ = actionRouter.bind(
             store: store,
@@ -382,18 +149,20 @@ struct OrbitMacSidebarView: View {
         )
         let hasFilterActive = store.fleet.filter == .activeUnread
         let activeFilterQuery = store.ui.isSidebarFilterOpen ? store.ui.sidebarFilterQuery : ""
-        let flatRows = structuralIndex.buildFlatRows(
+        let flatRowsKey = OrbitMacSidebarIndexCache.FlatRowsKey(
+            sidebarSnapshotVersion: sidebarSnapshotVersion,
+            hostsVersion: hostsVersion,
             selectedHostId: store.fleet.selectedHostId,
             selectedAgentId: store.fleet.selectedAgentId,
-            activeCwd: store.activeCwd,
+            activeCwdScalar: store.activeCwdScalar,
             isConversationMode: store.workspacePanel == .conversation,
             isDraftNewSession: store.isDraftNewSession,
             hasFilterActive: hasFilterActive,
             bootIsReady: store.bootState == .ready,
-            isProjectCollapsed: { store.isProjectCollapsed($0) },
+            collapsedProjectIds: store.collapsedProjectIds,
             collapsedWorkspaceIds: store.collapsedWorkspaceIds,
+            expandedWorkspaceIds: store.sidebarPrefs.expandedWorkspaceIds,
             expandedMoreProjectIds: store.expandedMoreProjectIds,
-            isWorkspaceExpanded: { store.isWorkspaceExpandedInSidebar($0) },
             filterQuery: activeFilterQuery,
             nonEmptyDraftKeys: store.composer.nonEmptyDraftKeys,
             keyboardFocusedKey: store.ui.isSidebarFilterOpen ? store.ui.sidebarKeyboardFocusedKey : nil,
@@ -402,6 +171,12 @@ struct OrbitMacSidebarView: View {
             sortMode: store.fleet.sort,
             organizeStatusByProjectKey: store.cachedOrganizeStatusByProjectKey,
             inlineCreateGroupTarget: store.ui.inlineCreateGroupTarget
+        )
+        let flatRows = indexCache.resolveFlatRows(
+            index: structuralIndex,
+            key: flatRowsKey,
+            isProjectCollapsed: { store.isProjectCollapsed($0) },
+            isWorkspaceExpanded: { store.isWorkspaceExpandedInSidebar($0) }
         )
         let visibleNavItems = store.ui.isSidebarFilterOpen
             ? OrbitMacSidebarPresentation.visibleNavigationItems(from: flatRows)
@@ -475,7 +250,7 @@ struct OrbitMacSidebarView: View {
         }
         .background {
             if palette.isDark {
-                Color(hex: "#0F1015").opacity(0.28)
+                palette.groupedCanvas.opacity(0.28)
                     .ignoresSafeArea()
             }
         }
@@ -483,32 +258,75 @@ struct OrbitMacSidebarView: View {
         .environment(\.orbitPalette, palette)
         .onAppear {
             OrbitSidebarRelativeClock.shared.sidebarDidAppear()
+            syncRemoteFolderPickerPresentation(hostsById: structuralIndex.hostsById)
         }
         .onDisappear {
             actionRouter.clearActiveDragPayload()
+            if presentedRemoteFolderItem != nil {
+                presentedRemoteFolderItem = nil
+                sheetHostState?.releaseSlot(Self.remoteFolderPickerSlot)
+            }
             OrbitSidebarRelativeClock.shared.sidebarDidDisappear()
         }
+        .onChange(of: store.remoteFolderPickerHostId, initial: true) { _, _ in
+            syncRemoteFolderPickerPresentation(hostsById: structuralIndex.hostsById)
+        }
+        .onChange(of: sheetHostState?.isActiveHost ?? true, initial: true) { _, _ in
+            syncRemoteFolderPickerPresentation(hostsById: structuralIndex.hostsById)
+        }
+        .onChange(of: hostsVersion) { _, _ in
+            syncRemoteFolderPickerPresentation(hostsById: structuralIndex.hostsById)
+        }
         .sheet(
-            isPresented: Binding(
-                get: {
-                    (sheetHostState?.isActiveHost ?? true) && store.remoteFolderPickerHostId != nil
-                },
-                set: { open in
-                    if !open, (sheetHostState?.isActiveHost ?? true) {
-                        store.remoteFolderPickerHostId = nil
-                    }
+            item: $presentedRemoteFolderItem,
+            onDismiss: {
+                let owned = sheetHostState?.ownsSlot(Self.remoteFolderPickerSlot) ?? true
+                sheetHostState?.releaseSlot(Self.remoteFolderPickerSlot)
+                if owned {
+                    store.remoteFolderPickerHostId = nil
+                }
+            }
+        ) { item in
+            OrbitMacRemoteFolderPickerSheet(
+                store: store,
+                host: item.host,
+                onDismiss: {
+                    presentedRemoteFolderItem = nil
+                    sheetHostState?.releaseSlot(Self.remoteFolderPickerSlot)
+                    store.remoteFolderPickerHostId = nil
                 }
             )
-        ) {
-            if let hostId = store.remoteFolderPickerHostId,
-               let host = structuralIndex.hostsById[hostId] {
-                OrbitMacRemoteFolderPickerSheet(
-                    store: store,
-                    host: host,
-                    onDismiss: { store.remoteFolderPickerHostId = nil }
-                )
-                .environment(\.orbitPalette, palette)
+            .environment(\.orbitPalette, palette)
+        }
+    }
+
+    private func syncRemoteFolderPickerPresentation(hostsById: [String: FfiHostCard]) {
+        guard let hostId = store.remoteFolderPickerHostId else {
+            if presentedRemoteFolderItem != nil {
+                presentedRemoteFolderItem = nil
+                sheetHostState?.releaseSlot(Self.remoteFolderPickerSlot)
             }
+            return
+        }
+        // Fail-closed when the target host no longer exists so we never open or retain an empty uncloseable sheet.
+        guard let host = hostsById[hostId] else {
+            if presentedRemoteFolderItem != nil {
+                presentedRemoteFolderItem = nil
+                sheetHostState?.releaseSlot(Self.remoteFolderPickerSlot)
+            }
+            if sheetHostState?.isActiveHost ?? true {
+                store.remoteFolderPickerHostId = nil
+            }
+            return
+        }
+        // Keep the existing owner window bound while open; focusing Window 2 must never steal or dismiss Window 1's sheet.
+        if let sheetHostState {
+            guard sheetHostState.claimSlotIfAvailable(Self.remoteFolderPickerSlot) else {
+                return
+            }
+        }
+        if presentedRemoteFolderItem?.id != host.hostId {
+            presentedRemoteFolderItem = OrbitRemoteFolderPickerSheetItem(host: host)
         }
     }
 
@@ -870,488 +688,5 @@ struct OrbitMacSidebarView: View {
         }
         .padding(.horizontal, sizing.horizontalInnerPadding)
         .frame(height: sizing.sectionHeaderHeight)
-    }
-}
-
-// MARK: - Isolated Sidebar Child Sections (Top Nav, Projects Header & Footer)
-
-struct OrbitMacSidebarTopNavSection: View {
-    @Bindable var store: OrbitMacAppStore
-    let sizing: OrbitMacNativeSidebarSizing
-    let palette: OrbitPalette
-    let onNewSession: () -> Void
-
-    var body: some View {
-        VStack(spacing: sizing.rowSpacing) {
-            OrbitMacSidebarNavRow(
-                title: OrbitL10n.tr("New Conversation"),
-                systemImage: OrbitMacSidebarNavIcon.newConversation,
-                shortcutHint: store.shortcuts.effectiveChord(for: .newConversation).macDisplayString,
-                isSelected: store.workspacePanel == .conversation && store.isDraftNewSession,
-                sizing: sizing,
-                action: onNewSession
-            )
-
-            OrbitMacSidebarNavRow(
-                title: OrbitL10n.tr("Automations"),
-                systemImage: OrbitMacSidebarNavIcon.automations,
-                shortcutHint: nil,
-                isSelected: store.workspacePanel == .automations,
-                sizing: sizing,
-                action: { store.openAutomations() }
-            )
-
-            OrbitMacSidebarNavRow(
-                title: OrbitL10n.tr("Personal Agent"),
-                systemImage: OrbitMacSidebarNavIcon.personalAgent,
-                shortcutHint: store.shortcuts.effectiveChord(for: .openGlobalOverview).macDisplayString,
-                badgeCount: store.personalAgentNeedsYouCount,
-                badgeTint: palette.warning,
-                isSelected: store.workspacePanel == .personalAgentOverview || store.isActiveSessionPersonalRouter,
-                sizing: sizing,
-                action: { store.openPersonalAgent() }
-            )
-        }
-        .padding(.horizontal, sizing.horizontalOuterPadding)
-        .padding(.top, 4)
-        .padding(.bottom, 8)
-    }
-}
-
-struct OrbitMacSidebarProjectsHeaderView: View {
-    @Bindable var store: OrbitMacAppStore
-    let projectIds: [String]
-    let projectCount: Int
-    let hasFilterActive: Bool
-    let anyProjectExpanded: Bool
-    let sizing: OrbitMacNativeSidebarSizing
-    let palette: OrbitPalette
-    let onOpenSettings: () -> Void
-
-    var body: some View {
-        let archivedCount = store.cachedTotalArchivedCount
-        HStack(spacing: 3) {
-            Text(OrbitL10n.tr("Projects"))
-                .font(.system(size: sizing.metaFontSize, weight: .semibold))
-                .foregroundStyle(palette.fgMuted)
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            Menu {
-                Section(OrbitL10n.tr("Sort by")) {
-                    Toggle(
-                        OrbitL10n.tr("Recent"),
-                        isOn: Binding(
-                            get: { store.fleet.sort == .recent },
-                            set: { if $0 { store.setSidebarSort(.recent) } }
-                        )
-                    )
-                    Toggle(
-                        OrbitL10n.tr("Name"),
-                        isOn: Binding(
-                            get: { store.fleet.sort == .alphabetical },
-                            set: { if $0 { store.setSidebarSort(.alphabetical) } }
-                        )
-                    )
-                    Toggle(
-                        OrbitL10n.tr("Custom"),
-                        isOn: Binding(
-                            get: { store.fleet.sort == .manual },
-                            set: { if $0 { store.setSidebarSort(.manual) } }
-                        )
-                    )
-                }
-
-                Section(OrbitL10n.tr("Show")) {
-                    Toggle(
-                        OrbitL10n.tr("All"),
-                        isOn: Binding(
-                            get: { store.fleet.filter == .all },
-                            set: { if $0 { store.setSidebarFilter(.all) } }
-                        )
-                    )
-                    Toggle(
-                        OrbitL10n.tr("Active & unread"),
-                        isOn: Binding(
-                            get: { store.fleet.filter == .activeUnread },
-                            set: { if $0 { store.setSidebarFilter(.activeUnread) } }
-                        )
-                    )
-                }
-
-                Section {
-                    if projectCount > 1 {
-                        Button(anyProjectExpanded ? OrbitL10n.tr("Collapse All") : OrbitL10n.tr("Expand All")) {
-                            store.setAllProjectsCollapsed(projectIds, collapsed: anyProjectExpanded)
-                        }
-                    }
-
-                    Button(
-                        archivedCount > 0
-                            ? OrbitL10n.fmt("Archived Conversations (%d)", archivedCount)
-                            : OrbitL10n.tr("Archived Conversations")
-                    ) {
-                        store.ui.isArchivedSheetPresented = true
-                    }
-                }
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(hasFilterActive ? palette.fgPrimary : palette.fgMuted)
-                        .frame(width: 22, height: 22)
-                    if hasFilterActive {
-                        Circle()
-                            .fill(palette.accentSky)
-                            .frame(width: 5, height: 5)
-                            .offset(x: -1, y: 2)
-                    }
-                }
-                .orbitNativeSidebarMenuIconSurface(isActive: hasFilterActive, cornerRadius: 6)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(OrbitL10n.tr("Sort and filter projects"))
-
-            addProjectControl
-        }
-        .padding(.horizontal, sizing.horizontalInnerPadding)
-        .frame(height: sizing.actionHeaderHeight)
-    }
-
-    @ViewBuilder
-    private var addProjectControl: some View {
-        let hosts = store.fleet.hosts
-        if hosts.isEmpty {
-            Button(action: onOpenSettings) {
-                Image(systemName: "folder.badge.plus")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(OrbitMacSidebarIconButtonStyle(cornerRadius: 6))
-            .help(OrbitL10n.tr("Add Project"))
-        } else if hosts.count == 1, let onlyHost = hosts.first {
-            Button {
-                triggerAddProject(for: onlyHost)
-            } label: {
-                Image(systemName: "folder.badge.plus")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(OrbitMacSidebarIconButtonStyle(cornerRadius: 6))
-            .help(OrbitL10n.tr("Add Project"))
-        } else {
-            Menu {
-                Section(OrbitL10n.tr("Add Project")) {
-                    ForEach(hosts, id: \.hostId) { host in
-                        Button {
-                            triggerAddProject(for: host)
-                        } label: {
-                            let isOnline = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
-                            let tag = host.isLocal
-                                ? OrbitL10n.tr("Local")
-                                : (host.sshAlias?.isEmpty == false ? "SSH" : (isOnline ? OrbitL10n.tr("Online") : OrbitL10n.tr("Offline")))
-                            Label("\(host.displayName) · \(tag)", systemImage: host.isLocal ? "laptopcomputer" : "server.rack")
-                        }
-                    }
-                }
-            } label: {
-                Image(systemName: "folder.badge.plus")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 22, height: 22)
-                    .orbitNativeSidebarMenuIconSurface(isActive: false, cornerRadius: 6)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(OrbitL10n.tr("Add Project"))
-        }
-    }
-
-    private func triggerAddProject(for host: FfiHostCard) {
-        OrbitProjectFolderPicker.presentForHost(
-            store: store,
-            hostId: host.hostId,
-            candidateCwd: store.activeCwd
-        )
-    }
-}
-
-struct OrbitMacSidebarFooterView: View {
-    @Bindable var store: OrbitMacAppStore
-    let palette: OrbitPalette
-    let sizing: OrbitMacNativeSidebarSizing
-    let onOpenSettings: () -> Void
-
-    var body: some View {
-        let hosts = store.fleet.hosts
-        let phases: [OrbitHostConnectionPhase] = hosts.map { host in
-            switch host.connectionState {
-            case .onlineDirect: return .onlineDirect
-            case .onlineRelay: return .onlineRelay
-            case .connectingDirect: return .connectingDirect
-            case .connectingRelay: return .connectingRelay
-            case .disconnected: return .disconnected
-            }
-        }
-        let health = OrbitFleetHealthLogic.summarize(phases: phases)
-        let isUpdaterBusy: Bool = {
-            switch store.updater.status {
-            case .checking, .upgradingRemoteFleet: return true
-            default: return false
-            }
-        }()
-        let hasUpdateReady = store.updater.status == .readyToRelaunch
-        let pillHeight: CGFloat = max(32, sizing.rowHeight + 2)
-
-        OrbitLiquidGlassGroup(spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    store.requestedSettingsSection = nil
-                    onOpenSettings()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: max(12, sizing.iconFontSize), weight: .medium))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-
-                        Text(OrbitL10n.tr("Settings"))
-                            .font(.system(size: sizing.titleFontSize, weight: .medium))
-                            .foregroundStyle(Color(nsColor: .labelColor))
-                            .lineLimit(1)
-
-                        if isUpdaterBusy {
-                            OrbitMacSidebarSpinner(size: 11)
-                        } else if hasUpdateReady {
-                            Circle()
-                                .fill(palette.direct)
-                                .frame(width: 6, height: 6)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: pillHeight)
-                    .orbitLiquidGlassCapsule(interactive: true)
-                }
-                .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .fixedSize()
-                .orbitPointingHandCursor()
-                .orbitKbdTooltip(
-                    OrbitL10n.tr("Settings"),
-                    shortcut: store.shortcuts.effectiveChord(for: .openSettings).macDisplayString
-                )
-                .accessibilityLabel(OrbitL10n.tr("Settings"))
-
-                Spacer(minLength: 6)
-
-                Button {
-                    store.requestedSettingsSection = .hosts
-                    onOpenSettings()
-                } label: {
-                    HStack(spacing: 6) {
-                        if hosts.isEmpty && store.bootState != .ready {
-                            OrbitMacSidebarSpinner(size: 11)
-                        } else if health.connecting > 0 {
-                            OrbitMacSidebarSpinner(size: 11)
-                        } else {
-                            Circle()
-                                .fill(
-                                    hosts.isEmpty
-                                        ? Color(nsColor: .tertiaryLabelColor)
-                                        : health.online == health.total
-                                            ? palette.direct
-                                            : health.online > 0
-                                                ? palette.warning
-                                                : Color(nsColor: .tertiaryLabelColor)
-                                )
-                                .frame(width: 6.5, height: 6.5)
-                        }
-
-                        Image(systemName: "desktopcomputer")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-
-                        Text(footerHostsPillText(hostsEmpty: hosts.isEmpty, health: health))
-                            .font(.system(size: sizing.secondaryFontSize, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(Color(nsColor: .labelColor))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: pillHeight)
-                    .orbitLiquidGlassCapsule(interactive: true)
-                }
-                .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .fixedSize()
-                .orbitPointingHandCursor()
-                .help(footerHostsTooltip(hostsEmpty: hosts.isEmpty, health: health))
-                .accessibilityLabel(OrbitL10n.tr("Manage Hosts"))
-            }
-        }
-        .padding(.horizontal, sizing.horizontalOuterPadding + 2)
-        .padding(.top, 6)
-        .padding(.bottom, 10)
-    }
-
-    private func footerHostsPillText(hostsEmpty: Bool, health: OrbitFleetHealthSummary) -> String {
-        if hostsEmpty {
-            return store.bootState == .ready ? OrbitL10n.tr("Offline") : OrbitL10n.tr("Connecting")
-        }
-        if health.total > 1 {
-            return "\(health.online)/\(health.total)"
-        }
-        if health.connecting > 0 {
-            return OrbitL10n.tr("Connecting")
-        }
-        if health.offline > 0 {
-            return OrbitL10n.tr("Offline")
-        }
-        return "\(health.online)/\(health.total)"
-    }
-
-    private func footerHostsTooltip(hostsEmpty: Bool, health: OrbitFleetHealthSummary) -> String {
-        if hostsEmpty {
-            return store.bootState == .ready ? OrbitL10n.tr("No host connected") : OrbitL10n.tr("Connecting…")
-        }
-        return OrbitL10n.fmt("%d of %d hosts online", health.online, health.total)
-    }
-}
-
-// MARK: - Inline Finder-Style "New Group" Creation Row & Top-Level Nav Row
-
-struct OrbitMacInlineCreateGroupRow: View {
-    let hostId: String
-    let projectRoot: String
-    let moveAgentId: String?
-    let sizing: OrbitMacNativeSidebarSizing
-    let router: OrbitMacSidebarActionRouter
-
-    @Environment(\.orbitPalette) private var palette
-
-    var body: some View {
-        HStack(spacing: 7) {
-            Image(systemName: "square.stack.3d.up")
-                .font(.system(size: sizing.secondaryFontSize, weight: .medium))
-                .foregroundStyle(palette.accentSky)
-                .frame(width: 16, height: 16)
-
-            OrbitMacInlineRenameField(
-                initialText: "",
-                placeholder: OrbitL10n.tr("New group name…"),
-                fontSize: sizing.titleFontSize,
-                fontWeight: .medium,
-                textColor: palette.isDark ? .orbitHex("#F1F2F7") : .orbitHex("#14161D"),
-                onCommit: { title in
-                    router.commitInlineCreateGroup(
-                        hostId: hostId,
-                        projectRoot: projectRoot,
-                        title: title,
-                        moveAgentId: moveAgentId
-                    )
-                },
-                onCancel: {
-                    router.cancelInlineCreateGroup()
-                }
-            )
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(Color(nsColor: .textBackgroundColor).opacity(0.65))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .strokeBorder(palette.accentSky.opacity(0.75), lineWidth: 1)
-            )
-        }
-        .padding(.leading, sizing.horizontalInnerPadding + 10)
-        .padding(.trailing, sizing.horizontalInnerPadding)
-        .frame(height: sizing.rowHeight)
-    }
-}
-
-struct OrbitMacSidebarNavRow: View {
-    let title: String
-    let systemImage: String
-    let shortcutHint: String?
-    var badgeCount: Int = 0
-    var badgeTint: Color? = nil
-    let isSelected: Bool
-    var showTrailingSpinner: Bool = false
-    var showUpdateDot: Bool = false
-    let sizing: OrbitMacNativeSidebarSizing
-    let action: () -> Void
-
-    @Environment(\.orbitPalette) private var palette
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 7) {
-                Image(systemName: systemImage)
-                    .font(.system(size: sizing.iconFontSize, weight: .medium))
-                    .symbolRenderingMode(.monochrome)
-                    .foregroundStyle(
-                        isSelected || isHovered
-                            ? palette.fgPrimary
-                            : palette.fgMuted.opacity(palette.isDark ? 0.84 : 0.90)
-                    )
-                    .frame(width: 16, height: 16)
-
-                Text(title)
-                    .font(.system(size: sizing.titleFontSize, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(
-                        isSelected || isHovered
-                            ? palette.fgPrimary
-                            : palette.fgSecondary.opacity(palette.isDark ? 0.86 : 0.90)
-                    )
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
-
-                if showTrailingSpinner {
-                    OrbitMacSidebarSpinner(size: 11)
-                } else if showUpdateDot {
-                    Circle()
-                        .fill(palette.accentSky)
-                        .frame(width: 6, height: 6)
-                } else if badgeCount > 0 {
-                    Text("\(badgeCount)")
-                        .font(.system(size: sizing.metaFontSize, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(badgeTint ?? palette.fgMuted)
-                } else if let shortcutHint, isHovered {
-                    OrbitMacKbdBadge(shortcutHint, compact: true)
-                        .transition(.opacity)
-                }
-            }
-            .padding(.horizontal, sizing.horizontalInnerPadding)
-            .frame(height: sizing.rowHeight)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(
-            OrbitMacSidebarRowButtonStyle(
-                isSelected: isSelected,
-                externalHovered: isHovered,
-                cornerRadius: sizing.rowCornerRadius
-            )
-        )
-        .onHover { hovering in
-            if reduceMotion {
-                isHovered = hovering
-            } else {
-                withAnimation(OrbitMotion.fast) {
-                    isHovered = hovering
-                }
-            }
-        }
-        .help(shortcutHint.map { "\(title) (\($0))" } ?? title)
-        .accessibilityLabel(title)
-        .accessibilityValue(badgeCount > 0 ? OrbitL10n.fmt("%d pending", badgeCount) : "")
     }
 }

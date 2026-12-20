@@ -499,9 +499,77 @@ public final class OrbitMacComposerParityState {
             }
         }
         richAttachmentsByDraftKey = trimmed
+        var retainedAttachmentIds = Set<String>()
+        for list in trimmed.values {
+            for item in list {
+                retainedAttachmentIds.insert(item.id)
+            }
+        }
+        if !failedUploadSourceURLById.isEmpty {
+            failedUploadSourceURLById = failedUploadSourceURLById.filter { retainedAttachmentIds.contains($0.key) }
+        }
         gitReposCache.removeAll()
         if managedSkillsByScopeKey.count > 16 {
             managedSkillsByScopeKey.removeAll()
+        }
+    }
+
+    public func pruneRemovedHosts(keeping liveHostIds: Set<String>) {
+        func belongsToLiveHostDraftKey(_ key: String) -> Bool {
+            guard !liveHostIds.isEmpty else { return false }
+            if key.hasPrefix("draft::") {
+                return liveHostIds.contains(String(key.dropFirst("draft::".count)))
+            }
+            guard let sep = key.range(of: "::") else { return false }
+            return liveHostIds.contains(String(key[..<sep.lowerBound]))
+        }
+        func belongsToLiveHostScoped(_ key: String) -> Bool {
+            guard !liveHostIds.isEmpty, let sep = key.range(of: "::") else { return false }
+            return liveHostIds.contains(String(key[..<sep.lowerBound]))
+        }
+
+        if acpAgentsByHost.keys.contains(where: { !liveHostIds.contains($0) }) {
+            acpAgentsByHost = acpAgentsByHost.filter { liveHostIds.contains($0.key) }
+        }
+        if profilesByHost.keys.contains(where: { !liveHostIds.contains($0) }) {
+            profilesByHost = profilesByHost.filter { liveHostIds.contains($0.key) }
+        }
+        if richAttachmentsByDraftKey.keys.contains(where: { !belongsToLiveHostDraftKey($0) }) {
+            var evictedIds = Set<String>()
+            richAttachmentsByDraftKey = richAttachmentsByDraftKey.filter { key, list in
+                let keep = belongsToLiveHostDraftKey(key)
+                if !keep {
+                    for item in list { evictedIds.insert(item.id) }
+                }
+                return keep
+            }
+            for id in evictedIds {
+                failedUploadSourceURLById.removeValue(forKey: id)
+            }
+        }
+        if dirtyRichAttachmentDraftKeys.contains(where: { !belongsToLiveHostDraftKey($0) }) {
+            dirtyRichAttachmentDraftKeys = dirtyRichAttachmentDraftKeys.filter { belongsToLiveHostDraftKey($0) }
+        }
+        if draftEpochByKey.keys.contains(where: { !belongsToLiveHostDraftKey($0) }) {
+            draftEpochByKey = draftEpochByKey.filter { belongsToLiveHostDraftKey($0.key) }
+        }
+        if inFlightSubmitKeys.contains(where: { !belongsToLiveHostDraftKey($0) }) {
+            inFlightSubmitKeys = inFlightSubmitKeys.filter { belongsToLiveHostDraftKey($0) }
+        }
+        if gitReposCache.keys.contains(where: { !belongsToLiveHostScoped($0) }) {
+            gitReposCache = gitReposCache.filter { belongsToLiveHostScoped($0.key) }
+        }
+        if inFlightGitInspectionKeys.contains(where: { !belongsToLiveHostScoped($0) }) {
+            inFlightGitInspectionKeys = inFlightGitInspectionKeys.filter { belongsToLiveHostScoped($0) }
+        }
+        if managedSkillsByScopeKey.keys.contains(where: { !belongsToLiveHostScoped($0) }) {
+            managedSkillsByScopeKey = managedSkillsByScopeKey.filter { belongsToLiveHostScoped($0.key) }
+        }
+        if let pending = pendingReplaceGoalRequest, !liveHostIds.contains(pending.hostId) {
+            pendingReplaceGoalRequest = nil
+        }
+        if liveHostIds.isEmpty {
+            failedUploadSourceURLById.removeAll()
         }
     }
 

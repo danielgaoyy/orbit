@@ -44,16 +44,25 @@ extension OrbitMacAppStore {
     public func deleteConversationPermanently(hostId: String, agentId: String) {
         guard let core = session?.core else { return }
         let targetScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
-        let wasSelected = activeScope == targetScope
-        let nextSibling = wasSelected ? nextSiblingSessionAfterRemoving(hostId: hostId, agentId: agentId) : nil
+        let preDeleteSibling = (activeScope == targetScope)
+            ? nextSiblingSessionAfterRemoving(hostId: hostId, agentId: agentId)
+            : nil
         Task { @MainActor [weak self] in
             await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                 core.deleteAgent(hostId: hostId, agentId: agentId)
             }
             guard let self, self.session != nil else { return }
+            let canonicalTarget = self.resolvedCanonicalScope(for: targetScope)
+            let isStillSelected = self.activeScope == targetScope || self.activeScope == canonicalTarget
+            let nextSibling = isStillSelected
+                ? (preDeleteSibling ?? self.nextSiblingSessionAfterRemoving(hostId: hostId, agentId: canonicalTarget.agentId))
+                : nil
             self.stagePool.evict(targetScope)
+            if canonicalTarget != targetScope {
+                self.stagePool.evict(canonicalTarget)
+            }
             self.purgeConversationClientState(hostId: hostId, agentId: agentId, clearPersistedDraft: true)
-            if wasSelected {
+            if isStillSelected {
                 if let nextSibling {
                     self.selectSession(hostId: nextSibling.hostId, agentId: nextSibling.agentId)
                 } else {
@@ -88,8 +97,9 @@ extension OrbitMacAppStore {
     ) {
         guard let desktop = session?.desktop, let core = session?.core else { return }
         let targetScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
-        let wasSelected = activeScope == targetScope
-        let nextSibling = wasSelected ? nextSiblingSessionAfterRemoving(hostId: hostId, agentId: agentId) : nil
+        let preReclaimSibling = (activeScope == targetScope)
+            ? nextSiblingSessionAfterRemoving(hostId: hostId, agentId: agentId)
+            : nil
         let title = conversationTitle(hostId: hostId, agentId: agentId)
         let draftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: agentId)
         let preReclaimSnapshot = captureArchiveUndoSnapshot(
@@ -136,9 +146,17 @@ extension OrbitMacAppStore {
                     finalSnapshot = preReclaimSnapshot
                 }
                 self.recordPendingArchiveUndo(finalSnapshot)
+                let canonicalTarget = self.resolvedCanonicalScope(for: targetScope)
+                let isStillSelected = self.activeScope == targetScope || self.activeScope == canonicalTarget
+                let nextSibling = isStillSelected
+                    ? (preReclaimSibling ?? self.nextSiblingSessionAfterRemoving(hostId: hostId, agentId: canonicalTarget.agentId))
+                    : nil
                 self.stagePool.evict(targetScope)
+                if canonicalTarget != targetScope {
+                    self.stagePool.evict(canonicalTarget)
+                }
                 self.purgeConversationClientState(hostId: hostId, agentId: agentId, clearPersistedDraft: true)
-                if wasSelected {
+                if isStillSelected {
                     if let nextSibling {
                         self.selectSession(hostId: nextSibling.hostId, agentId: nextSibling.agentId)
                     } else {
@@ -372,14 +390,30 @@ extension OrbitMacAppStore {
                         }
                     }
                     guard let self, self.session != nil else { return }
+                    var archivedScopes = Set<OrbitSessionScopeKey>()
                     for aid in allIds {
                         let scope = OrbitSessionScopeKey(hostId: project.hostId, agentId: aid)
+                        let canonical = self.resolvedCanonicalScope(for: scope)
+                        archivedScopes.insert(scope)
+                        archivedScopes.insert(canonical)
                         self.stagePool.evict(scope)
+                        if canonical != scope {
+                            self.stagePool.evict(canonical)
+                        }
                         self.purgeConversationClientState(
                             hostId: project.hostId,
                             agentId: aid,
                             clearPersistedDraft: true
                         )
+                    }
+                    if let currentScope = self.activeScope, archivedScopes.contains(currentScope) {
+                        let nextSibling = self.flattenedVisibleSidebarSessions().first { !archivedScopes.contains($0) }
+                        self.activeStageStore = nil
+                        if let nextSibling {
+                            self.selectSession(hostId: nextSibling.hostId, agentId: nextSibling.agentId)
+                        } else {
+                            self.startNewSessionDraft(hostId: project.hostId)
+                        }
                     }
                 }
                 if let pinnedId = project.pinnedProjectId, !pinnedId.isEmpty {
@@ -397,7 +431,11 @@ extension OrbitMacAppStore {
                     patch: FfiClientUiPreferencesPatch(hiddenProjectKeys: [hiddenKey: true]),
                     refreshSidebarAfter: true
                 )
+                if !allIds.isEmpty {
+                    await self.refreshAndReconcileHostDetail(hostId: project.hostId, core: core)
+                }
                 await self.fleet.refreshSidebar(core: core)
+                self.syncDerivedActiveState()
                 self.showToast(OrbitL10n.fmt("Removed project %@", project.name), style: .info)
             } catch {
                 self?.lastActionError = error.localizedDescription

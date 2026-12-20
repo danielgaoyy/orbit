@@ -237,7 +237,7 @@ public enum OrbitPathLogic {
     /// Parses file references such as `file:///path/to/file.swift#L12-L20`, `src/foo.rs:42`, or `src/foo.rs:42:5`.
     public static func parseFileTargetAndLine(_ rawTarget: String, cwd: String? = nil) -> FileTarget {
         var working = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
-        if working.hasPrefix("file://") {
+        if working.lowercased().hasPrefix("file://") {
             if let url = URL(string: working), url.isFileURL {
                 let pathPart = url.path
                 if let fragment = url.fragment, !fragment.isEmpty {
@@ -664,14 +664,18 @@ public enum OrbitMarkdownLinkLogic {
             return .unknown(trimmed)
         }
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            if let url = URL(string: trimmed) {
+            if OrbitExternalLinkLogic.extractNormalizedHost(from: trimmed) != nil,
+               let url = URL(string: trimmed) {
                 return .externalWeb(url)
             }
+            return .unknown(trimmed)
         }
         if lower.hasPrefix("mailto:") {
-            if let url = URL(string: trimmed) {
+            let afterMailto = String(trimmed.dropFirst("mailto:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !afterMailto.isEmpty, let url = URL(string: trimmed) {
                 return .mailto(url)
             }
+            return .unknown(trimmed)
         }
         if OrbitExternalLinkLogic.isSafeNonWebSchemeLink(trimmed), let url = URL(string: trimmed) {
             return .externalWeb(url)

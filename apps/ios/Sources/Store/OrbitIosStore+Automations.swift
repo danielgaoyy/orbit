@@ -18,6 +18,8 @@ extension OrbitIosStore {
         guard let core, let hid = selectedHostId else { return }
         let cwd = activeCwd
         let hostEpoch = hostSelectionEpoch
+        automationsRefreshGeneration &+= 1
+        let generation = automationsRefreshGeneration
         automationsLoading = true
         Task { @MainActor [weak self] in
             let fetched: (
@@ -39,7 +41,8 @@ extension OrbitIosStore {
             guard let self,
                   self.core === core,
                   self.selectedHostId == hid,
-                  self.hostSelectionEpoch == hostEpoch else {
+                  self.hostSelectionEpoch == hostEpoch,
+                  self.automationsRefreshGeneration == generation else {
                 return
             }
             self.goalRuns = fetched.0
@@ -56,21 +59,13 @@ extension OrbitIosStore {
 
     public func activeGoalRun(forHostId hostId: String?, agentId: String?) -> FfiGoalRunRecord? {
         guard let aid = agentId, !aid.isEmpty else { return nil }
-        let detailGoals: [FfiGoalRunRecord] = {
-            if let hid = hostId, !hid.isEmpty {
-                if let cached = hostDetailsByHostId[hid] {
-                    return cached.goalRuns
-                }
-                if currentHostDetail?.host.hostId == hid {
-                    return currentHostDetail?.goalRuns ?? []
-                }
-                return []
-            }
-            return currentHostDetail?.goalRuns ?? []
-        }()
+        let trimmedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHostId = (trimmedHost?.isEmpty == false) ? trimmedHost : selectedHostId
+        let detailGoals = detail(forHostId: resolvedHostId)?.goalRuns ?? []
+        let scopedStoreGoals: [FfiGoalRunRecord] = (resolvedHostId != nil && resolvedHostId == selectedHostId) ? goalRuns : []
         guard let goal = OrbitGoalShelfModel.selectSessionGoalRun(
             hostDetailGoals: detailGoals,
-            storeGoals: goalRuns,
+            storeGoals: scopedStoreGoals,
             agentId: aid
         ), OrbitGoalShelfModel.isActiveOrPaused(goal.status) else {
             return nil
@@ -172,7 +167,7 @@ extension OrbitIosStore {
     ) {
         guard let core, let hid = selectedHostId else { return }
         let targetAgentId = selectedAgentId
-            ?? currentHostDetail?.agents.first(where: { $0.archivedAtRfc3339 == nil })?.agentId
+            ?? selectedHostDetail?.agents.first(where: { $0.archivedAtRfc3339 == nil })?.agentId
             ?? ""
         guard !targetAgentId.isEmpty else {
             showToast("Start or select a session first")
@@ -225,6 +220,60 @@ extension OrbitIosStore {
         }
     }
 
+    @discardableResult
+    public func controlGoalRunScoped(
+        hostId: String? = nil,
+        goalId: String,
+        action: FfiGoalControlAction
+    ) async -> OrbitScopedOutcome<FfiGoalRunRecord> {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        let outcome = await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.controlGoalRun(hostId: hid, goalId: goalId, action: action)
+        }
+        if case let .success(updated) = outcome, let hid = targetHost, !hid.isEmpty {
+            if selectedHostId == hid {
+                upsertGoalRecord(updated)
+            }
+            reloadHostDetail(hid)
+        }
+        return outcome
+    }
+
+    @discardableResult
+    public func updateGoalRunScoped(
+        hostId: String? = nil,
+        goalId: String,
+        objective: String?,
+        criteria: [String]?,
+        verifyCommand: String?,
+        clearVerifyCommand: Bool = false,
+        maxIterations: UInt32? = nil,
+        maxDurationSecs: UInt64? = nil
+    ) async -> OrbitScopedOutcome<FfiGoalRunRecord> {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        let outcome = await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.updateGoalRun(
+                hostId: hid,
+                goalId: goalId,
+                objective: objective,
+                criteria: criteria,
+                verifyCommand: verifyCommand,
+                clearVerifyCommand: clearVerifyCommand,
+                maxIterations: maxIterations,
+                maxDurationSecs: maxDurationSecs
+            )
+        }
+        if case let .success(updated) = outcome, let hid = targetHost, !hid.isEmpty {
+            if selectedHostId == hid {
+                upsertGoalRecord(updated)
+            }
+            reloadHostDetail(hid)
+        }
+        return outcome
+    }
+
     func upsertGoalRecord(_ record: FfiGoalRunRecord) {
         if let idx = goalRuns.firstIndex(where: { $0.goalId == record.goalId }) {
             goalRuns[idx] = record
@@ -243,7 +292,7 @@ extension OrbitIosStore {
     ) {
         guard let core, let hid = selectedHostId else { return }
         let targetAgentId = selectedAgentId
-            ?? currentHostDetail?.agents.first(where: { $0.archivedAtRfc3339 == nil })?.agentId
+            ?? selectedHostDetail?.agents.first(where: { $0.archivedAtRfc3339 == nil })?.agentId
             ?? ""
         guard !targetAgentId.isEmpty else {
             showToast("Start or select a session first")
@@ -308,7 +357,7 @@ extension OrbitIosStore {
     ) {
         guard let core, let hid = selectedHostId else { return }
         let targetAgentId = selectedAgentId
-            ?? currentHostDetail?.agents.first(where: { $0.archivedAtRfc3339 == nil })?.agentId
+            ?? selectedHostDetail?.agents.first(where: { $0.archivedAtRfc3339 == nil })?.agentId
             ?? ""
         guard !targetAgentId.isEmpty else {
             showToast("Start or select a session first")

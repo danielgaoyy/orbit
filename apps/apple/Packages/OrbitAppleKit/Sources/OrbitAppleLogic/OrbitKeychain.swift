@@ -98,7 +98,10 @@ public final class OrbitKeychain: @unchecked Sendable {
     /// Loads or generates the 32-byte master key for `OrbitMobileCore.newWithMasterKey` / `openDesktop`.
     /// Never overwrites an existing key. When `policy.allowProtectedFileFallback == false` (default on macOS),
     /// `fallbackDirectory` is ignored and any Keychain entitlement failure throws immediately.
-    public func loadOrCreateMasterKey(fallbackDirectory: URL? = nil) throws -> MasterKeyResult {
+    public func loadOrCreateMasterKey(
+        fallbackDirectory: URL? = nil,
+        databaseFileName: String = "orbit_ios_v3.sqlite"
+    ) throws -> MasterKeyResult {
         let effectiveFallbackDir: URL? = policy.allowProtectedFileFallback ? fallbackDirectory : nil
         var keychainUnavailable = false
         var keychainReadError: Error?
@@ -109,6 +112,16 @@ public final class OrbitKeychain: @unchecked Sendable {
                 }
                 return MasterKeyResult(key: existing, source: .hardwareKeychain, newlyGenerated: false)
             }
+        } catch let err as OrbitKeychainError {
+            // Never swallow a corrupted/wrong-length existing Keychain master key into fallback generation.
+            if case .invalidKeyLength = err {
+                throw err
+            }
+            if effectiveFallbackDir == nil {
+                throw err
+            }
+            keychainUnavailable = true
+            keychainReadError = err
         } catch {
             if effectiveFallbackDir == nil {
                 throw error
@@ -120,9 +133,18 @@ public final class OrbitKeychain: @unchecked Sendable {
         // If a protected fallback key already exists (e.g. from an unsigned local iOS build),
         // prefer reusing it directly rather than generating a conflicting new key.
         if let dir = effectiveFallbackDir, let migrated = readProtectedFallbackKey(in: dir) {
-            if !keychainUnavailable, (try? writeKeychainData(migrated, account: Self.masterKeyAccount)) != nil {
-                try? FileManager.default.removeItem(at: fallbackKeyURL(in: dir))
-                return MasterKeyResult(key: migrated, source: .hardwareKeychain, newlyGenerated: false)
+            if !keychainUnavailable {
+                do {
+                    let stored = try addKeychainDataIfAbsent(migrated, account: Self.masterKeyAccount)
+                    if stored.data == migrated {
+                        try? FileManager.default.removeItem(at: fallbackKeyURL(in: dir))
+                    }
+                    return MasterKeyResult(key: stored.data, source: .hardwareKeychain, newlyGenerated: false)
+                } catch let err as OrbitKeychainError {
+                    if case .invalidKeyLength = err {
+                        throw err
+                    }
+                } catch {}
             }
             return MasterKeyResult(key: migrated, source: .protectedFileFallback, newlyGenerated: false)
         }
@@ -130,7 +152,7 @@ public final class OrbitKeychain: @unchecked Sendable {
         // Never fabricate a brand-new fallback key when Keychain failed transiently (e.g. pre-first-unlock
         // `errSecInteractionNotAllowed`) and an existing encrypted SQLite database is already on disk.
         if keychainUnavailable, let dir = effectiveFallbackDir {
-            let existingDb = dir.appendingPathComponent("orbit_ios_v3.sqlite", isDirectory: false)
+            let existingDb = dir.appendingPathComponent(databaseFileName, isDirectory: false)
             if FileManager.default.fileExists(atPath: existingDb.path), let err = keychainReadError {
                 throw err
             }
@@ -139,11 +161,28 @@ public final class OrbitKeychain: @unchecked Sendable {
         let fresh = try Self.generateRandomBytes(count: Self.masterKeyByteCount)
         if !keychainUnavailable {
             do {
-                try writeKeychainData(fresh, account: Self.masterKeyAccount)
-                return MasterKeyResult(key: fresh, source: .hardwareKeychain, newlyGenerated: true)
+                let stored = try addKeychainDataIfAbsent(fresh, account: Self.masterKeyAccount)
+                return MasterKeyResult(
+                    key: stored.data,
+                    source: .hardwareKeychain,
+                    newlyGenerated: stored.newlyAdded
+                )
+            } catch let err as OrbitKeychainError {
+                if case .invalidKeyLength = err {
+                    throw err
+                }
+                if let dir = effectiveFallbackDir {
+                    let existingDb = dir.appendingPathComponent(databaseFileName, isDirectory: false)
+                    if FileManager.default.fileExists(atPath: existingDb.path) {
+                        throw err
+                    }
+                    try writeProtectedFallbackKey(fresh, in: dir)
+                    return MasterKeyResult(key: fresh, source: .protectedFileFallback, newlyGenerated: true)
+                }
+                throw err
             } catch {
                 if let dir = effectiveFallbackDir {
-                    let existingDb = dir.appendingPathComponent("orbit_ios_v3.sqlite", isDirectory: false)
+                    let existingDb = dir.appendingPathComponent(databaseFileName, isDirectory: false)
                     if FileManager.default.fileExists(atPath: existingDb.path) {
                         throw error
                     }
@@ -231,6 +270,29 @@ public final class OrbitKeychain: @unchecked Sendable {
         return result as? Data
     }
 
+    /// Inserts `data` strictly if absent (`SecItemAdd`). If a concurrent caller inserted an item
+    /// first (`errSecDuplicateItem`), reads and returns the existing 32-byte key instead of calling
+    /// `SecItemUpdate` — ensuring an existing master key is never overwritten.
+    private func addKeychainDataIfAbsent(_ data: Data, account: String) throws -> (data: Data, newlyAdded: Bool) {
+        var attributes = baseQuery(account: account)
+        attributes[kSecValueData] = data
+        attributes[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        if status == errSecSuccess {
+            return (data, true)
+        }
+        if status == errSecDuplicateItem {
+            guard let existing = try readKeychainData(account: account) else {
+                throw OrbitKeychainError.keychainStatus(errSecItemNotFound)
+            }
+            guard existing.count == Self.masterKeyByteCount else {
+                throw OrbitKeychainError.invalidKeyLength(existing.count)
+            }
+            return (existing, false)
+        }
+        throw OrbitKeychainError.keychainStatus(status)
+    }
+
     private func writeKeychainData(_ data: Data, account: String) throws {
         let query = baseQuery(account: account)
         var attributes = query
@@ -271,18 +333,51 @@ public final class OrbitKeychain: @unchecked Sendable {
 
     private func writeProtectedFallbackKey(_ data: Data, in directory: URL) throws {
         let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        var url = fallbackKeyURL(in: directory)
-        try data.write(to: url, options: [.atomic])
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try fm.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        var targetURL = fallbackKeyURL(in: directory)
+        let tempURL = directory.appendingPathComponent(
+            ".orbit_master_key.tmp.\(UUID().uuidString)",
+            isDirectory: false
+        )
+        var creationAttrs: [FileAttributeKey: Any] = [.posixPermissions: 0o600]
+        #if os(iOS)
+        creationAttrs[.protectionKey] = FileProtectionType.completeUntilFirstUserAuthentication
+        #endif
+        guard fm.createFile(atPath: tempURL.path, contents: nil, attributes: creationAttrs) else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        do {
+            #if os(iOS)
+            try data.write(to: tempURL, options: [.completeFileProtectionUntilFirstUserAuthentication])
+            #else
+            let handle = try FileHandle(forWritingTo: tempURL)
+            do {
+                try handle.write(contentsOf: data)
+                try handle.synchronize()
+                try handle.close()
+            } catch {
+                try? handle.close()
+                throw error
+            }
+            #endif
+            _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL, backupItemName: nil, options: [])
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
         #if os(iOS)
         try? fm.setAttributes(
             [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: url.path
+            ofItemAtPath: targetURL.path
         )
         #endif
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
-        try? url.setResourceValues(values)
+        try? targetURL.setResourceValues(values)
     }
 }

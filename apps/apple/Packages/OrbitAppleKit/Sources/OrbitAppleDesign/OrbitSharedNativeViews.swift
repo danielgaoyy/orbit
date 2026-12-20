@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreImage
 import Foundation
 import OrbitAppleLogic
+import os
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -205,17 +206,20 @@ public struct OrbitHighlightedCodeBlock: Equatable, Hashable, Sendable {
 /// Converts pre-tokenized syntax highlight spans into SwiftUI `AttributedString` and native
 /// AppKit/UIKit `NSAttributedString` calibrated to `OrbitPalette` and `OrbitPlatformDensity`.
 public enum OrbitSyntaxHighlightRenderer {
-    /// Resolves the theme-appropriate foreground hex color for `token`, returning `nil` when empty
-    /// so callers fall back to `palette.fgPrimary`.
-    public static func resolveTokenHex(
-        _ token: OrbitSyntaxToken,
-        palette: OrbitPalette
-    ) -> String? {
-        let candidate = palette.isDark
-            ? token.fgHex
-            : (token.lightFgHex ?? token.fgHex)
-        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+    private struct FontQuadKey: Hashable, Sendable {
+        let family: String?
+        let sizeBits: UInt64
+        let scaleBits: UInt64
+
+        init(density: OrbitPlatformDensity, fontSize: CGFloat?) {
+            self.family = OrbitFontFamilySettings.normalizeFamilyName(density.fontFamilies.codeFontFamily)
+            let resolvedBase: CGFloat = {
+                if let fontSize, fontSize.isFinite, fontSize > 0 { return fontSize }
+                return density.codeFontSize
+            }()
+            self.sizeBits = Double(resolvedBase).bitPattern
+            self.scaleBits = Double(density.uiScale).bitPattern
+        }
     }
 
     private struct SwiftUICodeFonts {
@@ -239,6 +243,284 @@ public enum OrbitSyntaxHighlightRenderer {
         }
     }
 
+    #if canImport(AppKit) && !canImport(UIKit)
+    private struct AppKitCodeFonts {
+        let regular: NSFont
+        let bold: NSFont
+        let italic: NSFont
+        let boldItalic: NSFont
+
+        init(density: OrbitPlatformDensity, fontSize: CGFloat?) {
+            self.regular = density.nsCodeFont(size: fontSize, weight: .regular, italic: false)
+            self.bold = density.nsCodeFont(size: fontSize, weight: .semibold, italic: false)
+            self.italic = density.nsCodeFont(size: fontSize, weight: .regular, italic: true)
+            self.boldItalic = density.nsCodeFont(size: fontSize, weight: .semibold, italic: true)
+        }
+
+        func font(bold isBold: Bool, italic isItalic: Bool) -> NSFont {
+            if isBold && isItalic { return boldItalic }
+            if isBold { return bold }
+            if isItalic { return italic }
+            return regular
+        }
+    }
+    #elseif canImport(UIKit)
+    private struct UIKitCodeFonts {
+        let regular: UIFont
+        let bold: UIFont
+        let italic: UIFont
+        let boldItalic: UIFont
+
+        init(density: OrbitPlatformDensity, fontSize: CGFloat?) {
+            self.regular = density.uiPlatformCodeFont(size: fontSize, weight: .regular, italic: false)
+            self.bold = density.uiPlatformCodeFont(size: fontSize, weight: .semibold, italic: false)
+            self.italic = density.uiPlatformCodeFont(size: fontSize, weight: .regular, italic: true)
+            self.boldItalic = density.uiPlatformCodeFont(size: fontSize, weight: .semibold, italic: true)
+        }
+
+        func font(bold isBold: Bool, italic isItalic: Bool) -> UIFont {
+            if isBold && isItalic { return boldItalic }
+            if isBold { return bold }
+            if isItalic { return italic }
+            return regular
+        }
+    }
+    #endif
+
+    #if canImport(AppKit) || canImport(UIKit)
+    /// Immutable `NSParagraphStyle` wrapper (`copy()`-frozen) safe to share across threads.
+    private struct ParagraphStyleBox: @unchecked Sendable {
+        let style: NSParagraphStyle
+    }
+    #endif
+
+    private final class RenderCache: @unchecked Sendable {
+        static let shared = RenderCache()
+
+        private static let maxFontQuads = 64
+        private static let maxColors = 512
+        private static let maxParagraphStyles = 64
+
+        private struct State {
+            var swiftUIFonts: [FontQuadKey: SwiftUICodeFonts] = [:]
+            var swiftUIColors: [String: Color] = [:]
+            #if canImport(AppKit) && !canImport(UIKit)
+            var nsFonts: [FontQuadKey: AppKitCodeFonts] = [:]
+            var nsColors: [String: NSColor] = [:]
+            var nsParagraphStyles: [UInt64: ParagraphStyleBox] = [:]
+            #elseif canImport(UIKit)
+            var uiFonts: [FontQuadKey: UIKitCodeFonts] = [:]
+            var uiColors: [String: UIColor] = [:]
+            var uiParagraphStyles: [UInt64: ParagraphStyleBox] = [:]
+            #endif
+        }
+
+        private let lock = OSAllocatedUnfairLock(initialState: State())
+
+        private init() {
+            OrbitDesignCacheManager.registerPurgeHook("OrbitSyntaxHighlightRenderer") { [weak self] in
+                self?.purgeAll()
+            }
+        }
+
+        func swiftUIFontQuad(density: OrbitPlatformDensity, fontSize: CGFloat?) -> SwiftUICodeFonts {
+            let key = FontQuadKey(density: density, fontSize: fontSize)
+            if let hit = lock.withLock({ $0.swiftUIFonts[key] }) {
+                return hit
+            }
+            let built = SwiftUICodeFonts(density: density, fontSize: fontSize)
+            lock.withLock { st in
+                if st.swiftUIFonts.count >= Self.maxFontQuads {
+                    st.swiftUIFonts.removeAll(keepingCapacity: true)
+                }
+                st.swiftUIFonts[key] = built
+            }
+            return built
+        }
+
+        func swiftUIColor(forHex hex: String) -> Color? {
+            if let hit = lock.withLock({ $0.swiftUIColors[hex] }) {
+                return hit
+            }
+            guard let rgba = OrbitTimeLogic.parseHexColor(hex) else { return nil }
+            let color = Color(.sRGB, red: rgba.red, green: rgba.green, blue: rgba.blue, opacity: rgba.alpha)
+            lock.withLock { st in
+                if st.swiftUIColors.count >= Self.maxColors {
+                    st.swiftUIColors.removeAll(keepingCapacity: true)
+                }
+                st.swiftUIColors[hex] = color
+            }
+            return color
+        }
+
+        #if canImport(AppKit) && !canImport(UIKit)
+        func nsFontQuad(density: OrbitPlatformDensity, fontSize: CGFloat?) -> AppKitCodeFonts {
+            let key = FontQuadKey(density: density, fontSize: fontSize)
+            if let hit = lock.withLock({ $0.nsFonts[key] }) {
+                return hit
+            }
+            let built = AppKitCodeFonts(density: density, fontSize: fontSize)
+            lock.withLock { st in
+                if st.nsFonts.count >= Self.maxFontQuads {
+                    st.nsFonts.removeAll(keepingCapacity: true)
+                }
+                st.nsFonts[key] = built
+            }
+            return built
+        }
+
+        func nsColor(forHex hex: String) -> NSColor? {
+            if let hit = lock.withLock({ $0.nsColors[hex] }) {
+                return hit
+            }
+            guard let rgba = OrbitTimeLogic.parseHexColor(hex) else { return nil }
+            let color = NSColor(
+                srgbRed: CGFloat(rgba.red),
+                green: CGFloat(rgba.green),
+                blue: CGFloat(rgba.blue),
+                alpha: CGFloat(rgba.alpha)
+            )
+            lock.withLock { st in
+                if st.nsColors.count >= Self.maxColors {
+                    st.nsColors.removeAll(keepingCapacity: true)
+                }
+                st.nsColors[hex] = color
+            }
+            return color
+        }
+
+        func nsParagraphStyle(lineHeight: CGFloat?) -> NSParagraphStyle? {
+            guard let lineHeight, lineHeight.isFinite, lineHeight > 0 else { return nil }
+            let key = Double(lineHeight).bitPattern
+            if let hit = lock.withLock({ $0.nsParagraphStyles[key] }) {
+                return hit.style
+            }
+            let mutable = NSMutableParagraphStyle()
+            mutable.minimumLineHeight = lineHeight
+            mutable.maximumLineHeight = lineHeight
+            let box = ParagraphStyleBox(style: (mutable.copy() as? NSParagraphStyle) ?? mutable)
+            lock.withLock { st in
+                if st.nsParagraphStyles.count >= Self.maxParagraphStyles {
+                    st.nsParagraphStyles.removeAll(keepingCapacity: true)
+                }
+                st.nsParagraphStyles[key] = box
+            }
+            return box.style
+        }
+        #elseif canImport(UIKit)
+        func uiFontQuad(density: OrbitPlatformDensity, fontSize: CGFloat?) -> UIKitCodeFonts {
+            let key = FontQuadKey(density: density, fontSize: fontSize)
+            if let hit = lock.withLock({ $0.uiFonts[key] }) {
+                return hit
+            }
+            let built = UIKitCodeFonts(density: density, fontSize: fontSize)
+            lock.withLock { st in
+                if st.uiFonts.count >= Self.maxFontQuads {
+                    st.uiFonts.removeAll(keepingCapacity: true)
+                }
+                st.uiFonts[key] = built
+            }
+            return built
+        }
+
+        func uiColor(forHex hex: String) -> UIColor? {
+            if let hit = lock.withLock({ $0.uiColors[hex] }) {
+                return hit
+            }
+            guard let rgba = OrbitTimeLogic.parseHexColor(hex) else { return nil }
+            let color = UIColor(
+                red: CGFloat(rgba.red),
+                green: CGFloat(rgba.green),
+                blue: CGFloat(rgba.blue),
+                alpha: CGFloat(rgba.alpha)
+            )
+            lock.withLock { st in
+                if st.uiColors.count >= Self.maxColors {
+                    st.uiColors.removeAll(keepingCapacity: true)
+                }
+                st.uiColors[hex] = color
+            }
+            return color
+        }
+
+        func uiParagraphStyle(lineHeight: CGFloat?) -> NSParagraphStyle? {
+            guard let lineHeight, lineHeight.isFinite, lineHeight > 0 else { return nil }
+            let key = Double(lineHeight).bitPattern
+            if let hit = lock.withLock({ $0.uiParagraphStyles[key] }) {
+                return hit.style
+            }
+            let mutable = NSMutableParagraphStyle()
+            mutable.minimumLineHeight = lineHeight
+            mutable.maximumLineHeight = lineHeight
+            let box = ParagraphStyleBox(style: (mutable.copy() as? NSParagraphStyle) ?? mutable)
+            lock.withLock { st in
+                if st.uiParagraphStyles.count >= Self.maxParagraphStyles {
+                    st.uiParagraphStyles.removeAll(keepingCapacity: true)
+                }
+                st.uiParagraphStyles[key] = box
+            }
+            return box.style
+        }
+        #endif
+
+        func purgeAll() {
+            lock.withLock { st in
+                st.swiftUIFonts.removeAll(keepingCapacity: false)
+                st.swiftUIColors.removeAll(keepingCapacity: false)
+                #if canImport(AppKit) && !canImport(UIKit)
+                st.nsFonts.removeAll(keepingCapacity: false)
+                st.nsColors.removeAll(keepingCapacity: false)
+                st.nsParagraphStyles.removeAll(keepingCapacity: false)
+                #elseif canImport(UIKit)
+                st.uiFonts.removeAll(keepingCapacity: false)
+                st.uiColors.removeAll(keepingCapacity: false)
+                st.uiParagraphStyles.removeAll(keepingCapacity: false)
+                #endif
+            }
+        }
+
+        var debugCounts: (fontQuads: Int, colors: Int, paragraphStyles: Int) {
+            lock.withLock { st in
+                #if canImport(AppKit) && !canImport(UIKit)
+                return (
+                    st.swiftUIFonts.count + st.nsFonts.count,
+                    st.swiftUIColors.count + st.nsColors.count,
+                    st.nsParagraphStyles.count
+                )
+                #elseif canImport(UIKit)
+                return (
+                    st.swiftUIFonts.count + st.uiFonts.count,
+                    st.swiftUIColors.count + st.uiColors.count,
+                    st.uiParagraphStyles.count
+                )
+                #else
+                return (st.swiftUIFonts.count, st.swiftUIColors.count, 0)
+                #endif
+            }
+        }
+    }
+
+    public static func purgeCache() {
+        RenderCache.shared.purgeAll()
+    }
+
+    internal static var _debugCacheCounts: (fontQuads: Int, colors: Int, paragraphStyles: Int) {
+        RenderCache.shared.debugCounts
+    }
+
+    /// Resolves the theme-appropriate foreground hex color for `token`, returning `nil` when empty
+    /// so callers fall back to `palette.fgPrimary`.
+    public static func resolveTokenHex(
+        _ token: OrbitSyntaxToken,
+        palette: OrbitPalette
+    ) -> String? {
+        let candidate = palette.isDark
+            ? token.fgHex
+            : (token.lightFgHex ?? token.fgHex)
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     private static func resolveSwiftUIColor(
         for token: OrbitSyntaxToken,
         palette: OrbitPalette,
@@ -250,12 +532,7 @@ public enum OrbitSyntaxHighlightRenderer {
         if let cached = cache[hex] {
             return cached
         }
-        let resolved: Color
-        if let rgba = OrbitTimeLogic.parseHexColor(hex) {
-            resolved = Color(.sRGB, red: rgba.red, green: rgba.green, blue: rgba.blue, opacity: rgba.alpha)
-        } else {
-            resolved = palette.fgPrimary
-        }
+        let resolved = RenderCache.shared.swiftUIColor(forHex: hex) ?? palette.fgPrimary
         cache[hex] = resolved
         return resolved
     }
@@ -283,14 +560,14 @@ public enum OrbitSyntaxHighlightRenderer {
         density: OrbitPlatformDensity = .platformDefault,
         fontSize: CGFloat? = nil
     ) -> AttributedString {
+        let fonts = RenderCache.shared.swiftUIFontQuad(density: density, fontSize: fontSize)
         if tokens.isEmpty {
             var plain = AttributedString(fallbackText)
             plain.swiftUI.foregroundColor = palette.fgPrimary
-            plain.swiftUI.font = density.codeFont(size: fontSize, weight: .regular, italic: false)
+            plain.swiftUI.font = fonts.regular
             return plain
         }
 
-        let fonts = SwiftUICodeFonts(density: density, fontSize: fontSize)
         var colorCache: [String: Color] = Dictionary(minimumCapacity: min(16, tokens.count))
         var combined = AttributedString()
         appendSwiftUITokens(tokens, to: &combined, fonts: fonts, palette: palette, colorCache: &colorCache)
@@ -305,7 +582,7 @@ public enum OrbitSyntaxHighlightRenderer {
         fontSize: CGFloat? = nil
     ) -> AttributedString {
         guard !lines.isEmpty else { return AttributedString() }
-        let fonts = SwiftUICodeFonts(density: density, fontSize: fontSize)
+        let fonts = RenderCache.shared.swiftUIFontQuad(density: density, fontSize: fontSize)
         var colorCache: [String: Color] = Dictionary(minimumCapacity: 16)
         var newline = AttributedString("\n")
         newline.swiftUI.foregroundColor = palette.fgPrimary
@@ -332,27 +609,6 @@ public enum OrbitSyntaxHighlightRenderer {
     }
 
     #if canImport(AppKit) && !canImport(UIKit)
-    private struct AppKitCodeFonts {
-        let regular: NSFont
-        let bold: NSFont
-        let italic: NSFont
-        let boldItalic: NSFont
-
-        init(density: OrbitPlatformDensity, fontSize: CGFloat?) {
-            self.regular = density.nsCodeFont(size: fontSize, weight: .regular, italic: false)
-            self.bold = density.nsCodeFont(size: fontSize, weight: .semibold, italic: false)
-            self.italic = density.nsCodeFont(size: fontSize, weight: .regular, italic: true)
-            self.boldItalic = density.nsCodeFont(size: fontSize, weight: .semibold, italic: true)
-        }
-
-        func font(bold isBold: Bool, italic isItalic: Bool) -> NSFont {
-            if isBold && isItalic { return boldItalic }
-            if isBold { return bold }
-            if isItalic { return italic }
-            return regular
-        }
-    }
-
     private static func resolveNSColor(
         for token: OrbitSyntaxToken,
         palette: OrbitPalette,
@@ -365,17 +621,7 @@ public enum OrbitSyntaxHighlightRenderer {
         if let cached = cache[hex] {
             return cached
         }
-        let resolved: NSColor
-        if let rgba = OrbitTimeLogic.parseHexColor(hex) {
-            resolved = NSColor(
-                srgbRed: CGFloat(rgba.red),
-                green: CGFloat(rgba.green),
-                blue: CGFloat(rgba.blue),
-                alpha: CGFloat(rgba.alpha)
-            )
-        } else {
-            resolved = defaultColor
-        }
+        let resolved = RenderCache.shared.nsColor(forHex: hex) ?? defaultColor
         cache[hex] = resolved
         return resolved
     }
@@ -418,13 +664,13 @@ public enum OrbitSyntaxHighlightRenderer {
         fontSize: CGFloat? = nil,
         lineHeight: CGFloat? = nil
     ) -> NSAttributedString {
+        let fonts = RenderCache.shared.nsFontQuad(density: density, fontSize: fontSize)
         let defaultColor = NSColor(palette.fgPrimary)
-        let paragraphStyle = makeParagraphStyle(lineHeight: lineHeight)
+        let paragraphStyle = RenderCache.shared.nsParagraphStyle(lineHeight: lineHeight)
 
         if tokens.isEmpty {
-            let regularFont = density.nsCodeFont(size: fontSize, weight: .regular, italic: false)
             var attrs: [NSAttributedString.Key: Any] = [
-                .font: regularFont,
+                .font: fonts.regular,
                 .foregroundColor: defaultColor,
             ]
             if let paragraphStyle {
@@ -433,7 +679,6 @@ public enum OrbitSyntaxHighlightRenderer {
             return NSAttributedString(string: fallbackText, attributes: attrs)
         }
 
-        let fonts = AppKitCodeFonts(density: density, fontSize: fontSize)
         var colorCache: [String: NSColor] = Dictionary(minimumCapacity: min(16, tokens.count))
         let result = NSMutableAttributedString()
         appendAppKitTokens(
@@ -457,9 +702,9 @@ public enum OrbitSyntaxHighlightRenderer {
         lineHeight: CGFloat? = nil
     ) -> NSAttributedString {
         guard !lines.isEmpty else { return NSAttributedString() }
-        let fonts = AppKitCodeFonts(density: density, fontSize: fontSize)
+        let fonts = RenderCache.shared.nsFontQuad(density: density, fontSize: fontSize)
         let defaultColor = NSColor(palette.fgPrimary)
-        let paragraphStyle = makeParagraphStyle(lineHeight: lineHeight)
+        let paragraphStyle = RenderCache.shared.nsParagraphStyle(lineHeight: lineHeight)
         var colorCache: [String: NSColor] = Dictionary(minimumCapacity: 16)
         var newlineAttrs: [NSAttributedString.Key: Any] = [
             .font: fonts.regular,
@@ -504,38 +749,9 @@ public enum OrbitSyntaxHighlightRenderer {
             lineHeight: lineHeight
         )
     }
-
-    private static func makeParagraphStyle(lineHeight: CGFloat?) -> NSParagraphStyle? {
-        guard let lineHeight, lineHeight.isFinite, lineHeight > 0 else { return nil }
-        let style = NSMutableParagraphStyle()
-        style.minimumLineHeight = lineHeight
-        style.maximumLineHeight = lineHeight
-        return style
-    }
     #endif
 
     #if canImport(UIKit)
-    private struct UIKitCodeFonts {
-        let regular: UIFont
-        let bold: UIFont
-        let italic: UIFont
-        let boldItalic: UIFont
-
-        init(density: OrbitPlatformDensity, fontSize: CGFloat?) {
-            self.regular = density.uiPlatformCodeFont(size: fontSize, weight: .regular, italic: false)
-            self.bold = density.uiPlatformCodeFont(size: fontSize, weight: .semibold, italic: false)
-            self.italic = density.uiPlatformCodeFont(size: fontSize, weight: .regular, italic: true)
-            self.boldItalic = density.uiPlatformCodeFont(size: fontSize, weight: .semibold, italic: true)
-        }
-
-        func font(bold isBold: Bool, italic isItalic: Bool) -> UIFont {
-            if isBold && isItalic { return boldItalic }
-            if isBold { return bold }
-            if isItalic { return italic }
-            return regular
-        }
-    }
-
     private static func resolveUIColor(
         for token: OrbitSyntaxToken,
         palette: OrbitPalette,
@@ -548,17 +764,7 @@ public enum OrbitSyntaxHighlightRenderer {
         if let cached = cache[hex] {
             return cached
         }
-        let resolved: UIColor
-        if let rgba = OrbitTimeLogic.parseHexColor(hex) {
-            resolved = UIColor(
-                red: CGFloat(rgba.red),
-                green: CGFloat(rgba.green),
-                blue: CGFloat(rgba.blue),
-                alpha: CGFloat(rgba.alpha)
-            )
-        } else {
-            resolved = defaultColor
-        }
+        let resolved = RenderCache.shared.uiColor(forHex: hex) ?? defaultColor
         cache[hex] = resolved
         return resolved
     }
@@ -600,13 +806,13 @@ public enum OrbitSyntaxHighlightRenderer {
         fontSize: CGFloat? = nil,
         lineHeight: CGFloat? = nil
     ) -> NSAttributedString {
+        let fonts = RenderCache.shared.uiFontQuad(density: density, fontSize: fontSize)
         let defaultColor = UIColor(palette.fgPrimary)
-        let paragraphStyle = makeUIKitParagraphStyle(lineHeight: lineHeight)
+        let paragraphStyle = RenderCache.shared.uiParagraphStyle(lineHeight: lineHeight)
 
         if tokens.isEmpty {
-            let regularFont = density.uiPlatformCodeFont(size: fontSize, weight: .regular, italic: false)
             var attrs: [NSAttributedString.Key: Any] = [
-                .font: regularFont,
+                .font: fonts.regular,
                 .foregroundColor: defaultColor,
             ]
             if let paragraphStyle {
@@ -615,7 +821,6 @@ public enum OrbitSyntaxHighlightRenderer {
             return NSAttributedString(string: fallbackText, attributes: attrs)
         }
 
-        let fonts = UIKitCodeFonts(density: density, fontSize: fontSize)
         var colorCache: [String: UIColor] = Dictionary(minimumCapacity: min(16, tokens.count))
         let result = NSMutableAttributedString()
         appendUIKitTokens(
@@ -639,9 +844,9 @@ public enum OrbitSyntaxHighlightRenderer {
         lineHeight: CGFloat? = nil
     ) -> NSAttributedString {
         guard !lines.isEmpty else { return NSAttributedString() }
-        let fonts = UIKitCodeFonts(density: density, fontSize: fontSize)
+        let fonts = RenderCache.shared.uiFontQuad(density: density, fontSize: fontSize)
         let defaultColor = UIColor(palette.fgPrimary)
-        let paragraphStyle = makeUIKitParagraphStyle(lineHeight: lineHeight)
+        let paragraphStyle = RenderCache.shared.uiParagraphStyle(lineHeight: lineHeight)
         var colorCache: [String: UIColor] = Dictionary(minimumCapacity: 16)
         var newlineAttrs: [NSAttributedString.Key: Any] = [
             .font: fonts.regular,
@@ -685,14 +890,6 @@ public enum OrbitSyntaxHighlightRenderer {
             fontSize: fontSize,
             lineHeight: lineHeight
         )
-    }
-
-    private static func makeUIKitParagraphStyle(lineHeight: CGFloat?) -> NSParagraphStyle? {
-        guard let lineHeight, lineHeight.isFinite, lineHeight > 0 else { return nil }
-        let style = NSMutableParagraphStyle()
-        style.minimumLineHeight = lineHeight
-        style.maximumLineHeight = lineHeight
-        return style
     }
     #endif
 }

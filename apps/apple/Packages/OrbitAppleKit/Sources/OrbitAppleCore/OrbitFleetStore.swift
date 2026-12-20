@@ -52,10 +52,22 @@ public final class OrbitFleetStore {
         var activeWaiters: Set<UInt64>
     }
 
+    private struct SidebarFlight {
+        var task: Task<Void, Never>
+        var pendingTrailingLane: OrbitCoreLane?
+        var activeWaiters: Set<UInt64>
+    }
+
     @ObservationIgnored
     private var overviewGeneration: UInt64 = 0
     @ObservationIgnored
     private var sidebarGeneration: UInt64 = 0
+    @ObservationIgnored
+    private var sidebarFlight: SidebarFlight?
+    @ObservationIgnored
+    private var sidebarWaiterSeed: UInt64 = 0
+    @ObservationIgnored
+    private var sidebarEpoch: UInt64 = 0
     @ObservationIgnored
     private var hostDetailFlightsByHost: [String: HostDetailFlight] = [:]
     @ObservationIgnored
@@ -267,11 +279,28 @@ public final class OrbitFleetStore {
     }
 
     private func recordHostDetailWatermarks(_ detail: FfiHostDetail, hostId: String) {
+        let normalizedHostId = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var liveScopes = Set<OrbitSessionScopeKey>()
+        liveScopes.reserveCapacity(detail.agents.count + detail.archivedAgents.count)
         for card in detail.agents {
-            recordAgentWatermark(hostId: hostId, card: card)
+            let scope = OrbitSessionScopeKey(hostId: hostId, agentId: card.agentId)
+            if scope.isValid {
+                liveScopes.insert(scope)
+                recordAgentWatermark(hostId: hostId, card: card)
+            }
         }
         for card in detail.archivedAgents {
-            recordAgentWatermark(hostId: hostId, card: card)
+            let scope = OrbitSessionScopeKey(hostId: hostId, agentId: card.agentId)
+            if scope.isValid {
+                liveScopes.insert(scope)
+                recordAgentWatermark(hostId: hostId, card: card)
+            }
+        }
+        if !normalizedHostId.isEmpty,
+           latestActivityByScope.keys.contains(where: { $0.hostId == normalizedHostId && !liveScopes.contains($0) }) {
+            latestActivityByScope = latestActivityByScope.filter { key, _ in
+                key.hostId != normalizedHostId || liveScopes.contains(key)
+            }
         }
     }
 
@@ -352,35 +381,107 @@ public final class OrbitFleetStore {
         applyOverview(fetched)
     }
 
-    /// Pulls `fleetSidebar(...)` off the main thread with stale-response and cancellation suppression.
+    private func detachSidebarWaiter(_ waiterId: UInt64, epoch: UInt64) {
+        guard sidebarEpoch == epoch, var flight = sidebarFlight else {
+            return
+        }
+        flight.activeWaiters.remove(waiterId)
+        if flight.activeWaiters.isEmpty {
+            flight.task.cancel()
+            sidebarFlight = nil
+        } else {
+            sidebarFlight = flight
+        }
+    }
+
+    /// Pulls `fleetSidebar(...)` off the main thread with single-flight coalescing
+    /// (plus at most one trailing catch-up pull when concurrent invalidations or filter
+    /// changes arrive mid-flight), mirroring `refreshHostDetail`.
     public func refreshSidebar(
         core: OrbitMobileCoreProtocol,
         executor: OrbitCoreExecutor = .shared,
         lane: OrbitCoreLane = .userInitiated
     ) async {
-        sidebarGeneration &+= 1
-        let gen = sidebarGeneration
-        let capturedSort = sort
-        let capturedFilter = filter
-        let capturedQuery = searchQuery
-        let capturedHostId = selectedHostId
-        let capturedAgentId = selectedAgentId
-        let capturedCwd = activeCwd
+        guard !Task.isCancelled else { return }
+        sidebarWaiterSeed &+= 1
+        let waiterId = sidebarWaiterSeed
+        let capturedEpoch = sidebarEpoch
 
-        guard let fetched = await executor.runCancellable(lane: lane, {
-            core.fleetSidebar(
-                sort: capturedSort,
-                filter: capturedFilter,
-                query: capturedQuery,
-                activeHostId: capturedHostId,
-                activeAgentId: capturedAgentId,
-                activeCwd: capturedCwd
-            )
-        }) else {
+        if var existing = sidebarFlight {
+            existing.pendingTrailingLane = existing.pendingTrailingLane
+                .map { Self.higherPriorityLane($0, lane) } ?? lane
+            existing.activeWaiters.insert(waiterId)
+            sidebarFlight = existing
+            let sharedTask = existing.task
+            await withTaskCancellationHandler {
+                await sharedTask.value
+            } onCancel: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.detachSidebarWaiter(waiterId, epoch: capturedEpoch)
+                }
+            }
+            if sidebarEpoch == capturedEpoch, var current = sidebarFlight {
+                current.activeWaiters.remove(waiterId)
+                if !current.activeWaiters.isEmpty {
+                    sidebarFlight = current
+                }
+            }
             return
         }
-        guard !Task.isCancelled, sidebarGeneration == gen else { return }
-        applySidebar(fetched)
+
+        let flightTask = Task { @MainActor [weak self] in
+            var currentLane = lane
+            while !Task.isCancelled, let self, self.sidebarEpoch == capturedEpoch {
+                self.sidebarGeneration &+= 1
+                let gen = self.sidebarGeneration
+                let capturedSort = self.sort
+                let capturedFilter = self.filter
+                let capturedQuery = self.searchQuery
+                let capturedHostId = self.selectedHostId
+                let capturedAgentId = self.selectedAgentId
+                let capturedCwd = self.activeCwd
+
+                let fetched = await executor.runCancellable(lane: currentLane, {
+                    core.fleetSidebar(
+                        sort: capturedSort,
+                        filter: capturedFilter,
+                        query: capturedQuery,
+                        activeHostId: capturedHostId,
+                        activeAgentId: capturedAgentId,
+                        activeCwd: capturedCwd
+                    )
+                })
+                guard !Task.isCancelled, self.sidebarEpoch == capturedEpoch else { break }
+                if let fetched, self.sidebarGeneration == gen {
+                    self.applySidebar(fetched)
+                }
+                if var flight = self.sidebarFlight,
+                   let nextLane = flight.pendingTrailingLane {
+                    flight.pendingTrailingLane = nil
+                    self.sidebarFlight = flight
+                    currentLane = nextLane
+                    continue
+                }
+                break
+            }
+            if let self, self.sidebarEpoch == capturedEpoch {
+                self.sidebarFlight = nil
+            }
+        }
+
+        sidebarFlight = SidebarFlight(
+            task: flightTask,
+            pendingTrailingLane: nil,
+            activeWaiters: [waiterId]
+        )
+
+        await withTaskCancellationHandler {
+            await flightTask.value
+        } onCancel: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.detachSidebarWaiter(waiterId, epoch: capturedEpoch)
+            }
+        }
     }
 
     private enum HostDetailPullOutcome: Sendable {
@@ -587,6 +688,9 @@ public final class OrbitFleetStore {
     public func reset() {
         overviewGeneration &+= 1
         sidebarGeneration &+= 1
+        sidebarEpoch &+= 1
+        sidebarFlight?.task.cancel()
+        sidebarFlight = nil
         hostDetailEpoch &+= 1
         for flight in hostDetailFlightsByHost.values {
             flight.task.cancel()

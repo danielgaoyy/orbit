@@ -293,8 +293,7 @@ extension OrbitMacAppStore {
     }
 
     public var isComposerSubmitting: Bool {
-        let key = composer.activeDraftKey
-        return inFlightSubmitKeys.contains(key) || composerParity.inFlightSubmitKeys.contains(key)
+        composerParity.inFlightSubmitKeys.contains(composer.activeDraftKey)
     }
 
     public var activeHostAcpAgents: [FfiAcpAgentAvailability] {
@@ -451,7 +450,7 @@ extension OrbitMacAppStore {
                     return (rawData, thumb)
                 }.value
 
-                guard let self else { return }
+                guard let self, self.session != nil else { return }
                 guard (self.composerParity.draftEpochByKey[draftKey] ?? 0) == expectedEpoch,
                       self.hasRichAttachment(id: attachmentId, inDraftKey: draftKey) else {
                     self.composerParity.failedUploadSourceURLById.removeValue(forKey: attachmentId)
@@ -469,6 +468,7 @@ extension OrbitMacAppStore {
                     try desktop.stageHostAttachmentBytes(hostId: hostId, filename: filename, bytes: prepared.bytes)
                 }
 
+                guard self.session != nil else { return }
                 guard (self.composerParity.draftEpochByKey[draftKey] ?? 0) == expectedEpoch,
                       self.hasRichAttachment(id: attachmentId, inDraftKey: draftKey) else {
                     self.composerParity.failedUploadSourceURLById.removeValue(forKey: attachmentId)
@@ -493,7 +493,7 @@ extension OrbitMacAppStore {
                     self.showToast(OrbitL10n.fmt("Attached %@", filename), style: .success)
                 }
             } catch {
-                guard let self else { return }
+                guard let self, self.session != nil else { return }
                 let message = error.localizedDescription
                 self.lastActionError = message
                 if (self.composerParity.draftEpochByKey[draftKey] ?? 0) == expectedEpoch {
@@ -740,14 +740,24 @@ extension OrbitMacAppStore {
 
     private func pruneRichAttachmentsCacheIfNeeded(keeping activeKey: String) {
         guard composerParity.richAttachmentsByDraftKey.count > 32 else { return }
-        composerParity.richAttachmentsByDraftKey = composerParity.richAttachmentsByDraftKey.filter {
-            $0.key == activeKey || !$0.value.isEmpty
+        var evictedIds = Set<String>()
+        composerParity.richAttachmentsByDraftKey = composerParity.richAttachmentsByDraftKey.filter { key, list in
+            let keep = key == activeKey || !list.isEmpty
+            if !keep {
+                for item in list { evictedIds.insert(item.id) }
+            }
+            return keep
         }
         if composerParity.richAttachmentsByDraftKey.count > 32 {
-            for key in composerParity.richAttachmentsByDraftKey.keys where key != activeKey {
-                composerParity.richAttachmentsByDraftKey.removeValue(forKey: key)
+            for key in Array(composerParity.richAttachmentsByDraftKey.keys) where key != activeKey {
+                if let removed = composerParity.richAttachmentsByDraftKey.removeValue(forKey: key) {
+                    for item in removed { evictedIds.insert(item.id) }
+                }
                 if composerParity.richAttachmentsByDraftKey.count <= 32 { break }
             }
+        }
+        for id in evictedIds {
+            composerParity.failedUploadSourceURLById.removeValue(forKey: id)
         }
     }
 

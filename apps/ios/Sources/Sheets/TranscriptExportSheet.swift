@@ -271,6 +271,12 @@ struct TranscriptExportSheet: View {
                 copiedResetTask = nil
                 exportGeneration &+= 1
                 isExporting = false
+                if let dirToRemove = export?.url.deletingLastPathComponent() {
+                    export = nil
+                    Task.detached(priority: .utility) {
+                        try? FileManager.default.removeItem(at: dirToRemove)
+                    }
+                }
             }
         }
     }
@@ -365,7 +371,7 @@ struct TranscriptExportSheet: View {
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                     let url = dir.appendingPathComponent(safeName)
                     do {
-                        try Data(info.content.utf8).write(to: url, options: [.atomic])
+                        try Data(info.content.utf8).write(to: url, options: [.atomic, .completeFileProtection])
                         return url
                     } catch {
                         try? FileManager.default.removeItem(at: dir)

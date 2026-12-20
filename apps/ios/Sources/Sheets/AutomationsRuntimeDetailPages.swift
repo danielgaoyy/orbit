@@ -196,7 +196,8 @@ struct OrbitGoalDetailPage: View {
         case .stale:
             break
         case .failure(let msg):
-            store.showToast(msg)
+            OrbitHaptics.trigger(.warning)
+            store.showToast(msg, isWarning: true)
         }
     }
 }
@@ -358,7 +359,8 @@ struct OrbitTimerDetailPage: View {
         case .stale:
             break
         case .failure(let msg):
-            store.showToast(msg)
+            OrbitHaptics.trigger(.warning)
+            store.showToast(msg, isWarning: true)
         }
     }
 
@@ -376,7 +378,8 @@ struct OrbitTimerDetailPage: View {
         case .stale:
             break
         case .failure(let msg):
-            store.showToast(msg)
+            OrbitHaptics.trigger(.warning)
+            store.showToast(msg, isWarning: true)
         }
     }
 }
@@ -511,7 +514,8 @@ struct OrbitMonitorDetailPage: View {
         case .stale:
             break
         case .failure(let msg):
-            store.showToast(msg)
+            OrbitHaptics.trigger(.warning)
+            store.showToast(msg, isWarning: true)
         }
     }
 }
@@ -698,7 +702,8 @@ struct OrbitWorkflowDetailPage: View {
         case .stale:
             break
         case .failure(let msg):
-            store.showToast(msg)
+            OrbitHaptics.trigger(.warning)
+            store.showToast(msg, isWarning: true)
         }
     }
 }

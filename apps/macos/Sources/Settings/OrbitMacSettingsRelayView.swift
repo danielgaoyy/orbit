@@ -33,8 +33,27 @@ struct OrbitMacSettingsRelayView: View {
     @State private var deployingSshAlias: String? = nil
     @State private var relaySshSearchQuery: String = ""
     @State private var showAllRelaySshHosts: Bool = false
+    private enum PendingRelayDeploy: Identifiable {
+        case ssh(FfiSshHostItem)
+        case cloudflare(FfiSshHostItem)
+
+        var id: String {
+            switch self {
+            case let .ssh(item): return "ssh:\(item.alias)"
+            case let .cloudflare(item): return "cf:\(item.alias)"
+            }
+        }
+
+        var alias: String {
+            switch self {
+            case let .ssh(item), let .cloudflare(item): return item.alias
+            }
+        }
+    }
+
     @State private var showConfirmClearRelay: Bool = false
     @State private var showConfirmApplyFleet: Bool = false
+    @State private var pendingRelayDeploy: PendingRelayDeploy? = nil
 
     private static let initialVisibleSshCount: Int = 12
     private static let stripFleetTokenRegex = try? NSRegularExpression(
@@ -299,6 +318,43 @@ struct OrbitMacSettingsRelayView: View {
             }
             Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
         }
+        .confirmationDialog(
+            pendingRelayDeploy.map { pending in
+                switch pending {
+                case let .ssh(ssh):
+                    return OrbitL10n.fmt("Deploy SSH Relay on \"%@\" & Apply Fleet-Wide?", ssh.alias)
+                case let .cloudflare(ssh):
+                    return OrbitL10n.fmt("Deploy Cloudflare Tunnel Relay on \"%@\" & Apply Fleet-Wide?", ssh.alias)
+                }
+            } ?? OrbitL10n.tr("Deploy Relay Fleet-Wide?"),
+            isPresented: Binding(
+                get: { pendingRelayDeploy != nil },
+                set: { if !$0 { pendingRelayDeploy = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let pending = pendingRelayDeploy {
+                Button(OrbitL10n.tr("Deploy & Apply to All Hosts"), role: .destructive) {
+                    pendingRelayDeploy = nil
+                    switch pending {
+                    case let .ssh(ssh):
+                        Task { @MainActor in await deploySshRelay(ssh: ssh) }
+                    case let .cloudflare(ssh):
+                        Task { @MainActor in await deployCloudflareRelay(ssh: ssh) }
+                    }
+                }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                pendingRelayDeploy = nil
+            }
+        } message: {
+            Text(
+                OrbitL10n.fmt(
+                    "This provisions the relay service over SSH and updates the relay URL across all %d paired fleet hosts.",
+                    store.fleet.hosts.count
+                )
+            )
+        }
     }
 
     private var selfHostedRelayDeploymentSection: some View {
@@ -374,7 +430,7 @@ struct OrbitMacSettingsRelayView: View {
                             }
                             Spacer()
                             Button {
-                                Task { @MainActor in await deployCloudflareRelay(ssh: ssh) }
+                                pendingRelayDeploy = .cloudflare(ssh)
                             } label: {
                                 if deployingSshAlias == "cf:\(ssh.alias)" {
                                     ProgressView().controlSize(.mini)
@@ -386,7 +442,7 @@ struct OrbitMacSettingsRelayView: View {
                             .disabled(deployingSshAlias != nil)
 
                             Button {
-                                Task { @MainActor in await deploySshRelay(ssh: ssh) }
+                                pendingRelayDeploy = .ssh(ssh)
                             } label: {
                                 if deployingSshAlias == "ssh:\(ssh.alias)" {
                                     ProgressView().controlSize(.mini)

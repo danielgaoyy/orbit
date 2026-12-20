@@ -68,7 +68,7 @@ public final class OrbitMathLatexRenderer {
     private let cache: NSCache<CacheKeyBox, RenderedMathBox>
     private let evictionTracker = EvictionTracker()
     private var liveKeys: Set<CacheKey> = []
-    private var inFlight: [CacheKey: Task<RenderedMath?, Never>] = [:]
+    private var inFlight: [CacheKey: (token: UUID, task: Task<RenderedMath?, Never>)] = [:]
     private var inFlightWaiters: [CacheKey: Int] = [:]
 
     public convenience init(capacity: Int = 256) {
@@ -124,8 +124,8 @@ public final class OrbitMathLatexRenderer {
     public func clearCache() {
         liveKeys.removeAll()
         cache.removeAllObjects()
-        for task in inFlight.values {
-            task.cancel()
+        for entry in inFlight.values {
+            entry.task.cancel()
         }
         inFlight.removeAll()
         inFlightWaiters.removeAll()
@@ -145,10 +145,11 @@ public final class OrbitMathLatexRenderer {
             return hit
         }
 
-        let task: Task<RenderedMath?, Never>
+        let entry: (token: UUID, task: Task<RenderedMath?, Never>)
         if let existing = inFlight[key] {
-            task = existing
+            entry = existing
         } else {
+            let token = UUID()
             let created = Task<RenderedMath?, Never> { @MainActor [weak self] in
                 guard let self else { return nil }
                 let resolvedMathML = await Self.resolveSanitizedMathML(
@@ -157,8 +158,10 @@ public final class OrbitMathLatexRenderer {
                     isDisplay: isDisplay
                 )
                 guard !Task.isCancelled, let resolvedMathML else {
-                    self.inFlight.removeValue(forKey: key)
-                    self.inFlightWaiters.removeValue(forKey: key)
+                    if self.inFlight[key]?.token == token {
+                        self.inFlight.removeValue(forKey: key)
+                        self.inFlightWaiters.removeValue(forKey: key)
+                    }
                     return nil
                 }
 
@@ -168,35 +171,41 @@ public final class OrbitMathLatexRenderer {
                     fontSize: fontSize,
                     isDark: isDark
                 )
-                self.inFlight.removeValue(forKey: key)
-                self.inFlightWaiters.removeValue(forKey: key)
+                if self.inFlight[key]?.token == token {
+                    self.inFlight.removeValue(forKey: key)
+                    self.inFlightWaiters.removeValue(forKey: key)
+                }
                 guard !Task.isCancelled, let snap else { return nil }
                 let rendered = RenderedMath(image: snap.image, logicalSize: snap.logicalSize)
                 self.store(rendered, for: key)
                 return rendered
             }
-            inFlight[key] = created
-            task = created
+            let createdEntry = (token: token, task: created)
+            inFlight[key] = createdEntry
+            entry = createdEntry
         }
 
+        let waiterGuard = OrbitCacheWaiterReleaseGuard()
         inFlightWaiters[key, default: 0] += 1
         return await withTaskCancellationHandler {
-            let result = await task.value
-            if let waiters = inFlightWaiters[key] {
-                if waiters <= 1 {
+            let result = await entry.task.value
+            if waiterGuard.tryAcquireRelease(), inFlight[key]?.token == entry.token {
+                let remaining = (inFlightWaiters[key] ?? 1) - 1
+                if remaining <= 0 {
                     inFlightWaiters.removeValue(forKey: key)
                 } else {
-                    inFlightWaiters[key] = waiters - 1
+                    inFlightWaiters[key] = remaining
                 }
             }
             return result
         } onCancel: {
+            guard waiterGuard.tryAcquireRelease() else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.inFlight[key]?.token == entry.token else { return }
                 let remaining = (self.inFlightWaiters[key] ?? 1) - 1
                 if remaining <= 0 {
                     self.inFlightWaiters.removeValue(forKey: key)
-                    self.inFlight.removeValue(forKey: key)?.cancel()
+                    self.inFlight.removeValue(forKey: key)?.task.cancel()
                 } else {
                     self.inFlightWaiters[key] = remaining
                 }
@@ -235,9 +244,14 @@ public final class OrbitMathLatexRenderer {
     ) async -> String? {
         if let provided = providedMathML?.trimmingCharacters(in: .whitespacesAndNewlines),
            !provided.isEmpty {
-            let clean: String? = await Task.detached(priority: .userInitiated) {
+            let sanitizeTask = Task.detached(priority: .userInitiated) {
                 sanitizeMathML(provided, isDisplay: isDisplay)
-            }.value
+            }
+            let clean: String? = await withTaskCancellationHandler {
+                await sanitizeTask.value
+            } onCancel: {
+                sanitizeTask.cancel()
+            }
             if let clean {
                 return clean
             }
@@ -265,13 +279,18 @@ public final class OrbitMathLatexRenderer {
         }
         guard !Task.isCancelled else { return nil }
 
-        return await Task.detached(priority: .userInitiated) {
+        let compileTask = Task.detached(priority: .userInitiated) { () -> String? in
             if let ffiMathML, !ffiMathML.isEmpty, let clean = sanitizeMathML(ffiMathML, isDisplay: isDisplay) {
                 return clean
             }
             let compiled = latexToMathML(latex, isDisplay: isDisplay)
             return sanitizeMathML(compiled, isDisplay: isDisplay)
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await compileTask.value
+        } onCancel: {
+            compileTask.cancel()
+        }
     }
 
     // MARK: - Strict MathML XML Sanitizer (Allowlist matching `apps/desktop/src/components/math-block.tsx`)

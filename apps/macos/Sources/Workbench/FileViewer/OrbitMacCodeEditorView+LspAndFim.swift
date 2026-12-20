@@ -108,6 +108,10 @@ extension OrbitMacCodeEditorView {
         isApplyingCodeAction = true
         Task { @MainActor in
             defer { isApplyingCodeAction = false }
+            if isDirty {
+                guard await flushGuardedSaveBeforeDiskMutation() else { return }
+                guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
+            }
             let ok = await store.applyLspWorkspaceEditJson(
                 editJson,
                 hostId: sc.hostId,
@@ -265,12 +269,16 @@ extension OrbitMacCodeEditorView {
         let wirePath = normalizedRelPath
         let line = renameTargetLine
         let col = renameTargetCol
-        let content = documentBox.text
 
         isLspBusy = true
         lspActionTask?.cancel()
         lspActionTask = Task { @MainActor in
             defer { isLspBusy = false }
+            if isDirty {
+                guard await flushGuardedSaveBeforeDiskMutation() else { return }
+                guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
+            }
+            let content = documentBox.text
             let json = await store.requestLspRenameJson(
                 path: wirePath,
                 line: line,
@@ -302,7 +310,7 @@ extension OrbitMacCodeEditorView {
     }
 
     func triggerLspFormat() {
-        guard activeFile?.writable == true else { return }
+        guard isCurrentFileWritableAndComplete else { return }
         let sc = scope
         let activeDocPath = path
         let wirePath = normalizedRelPath

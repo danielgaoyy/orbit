@@ -152,6 +152,14 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
                 .onChange(of: jumpNonce) { _, _ in
                     applyRequestedSubTabIfNeeded()
                 }
+                .onChange(of: mcpProjectScopeEnabled) { _, _ in
+                    liveProbeByServerId = [:]
+                    expandedToolsServerId = nil
+                }
+                .onChange(of: mcpProjectCwd) { _, _ in
+                    liveProbeByServerId = [:]
+                    expandedToolsServerId = nil
+                }
                 .task(id: "\(isSettingsVisible)::\(hid)::\(activeTab.rawValue)::\(mcpProjectScopeEnabled)::\(mcpProjectCwd)") {
                     guard isSettingsVisible else { return }
                     let workspaces = OrbitSettingsHostScope.workspaceOptions(for: hid, store: store)
@@ -546,7 +554,7 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
         guard let desktop = store.session?.desktop else { return }
         probingServerId = server.id
         defer {
-            if isCurrentHost(capturedHostId) {
+            if isCurrentHost(capturedHostId) && probingServerId == server.id {
                 probingServerId = nil
             }
         }
@@ -554,7 +562,7 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.probeExternalMcpServerJson(hostId: capturedHostId, serverId: server.id, cwd: capturedCwd)
             }
-            guard isCurrentHost(capturedHostId) else { return }
+            guard !Task.isCancelled, isCurrentHost(capturedHostId), effectiveMcpCwd == capturedCwd else { return }
             if let data = raw.data(using: .utf8) {
                 let decoded = try JSONDecoder().decode(OrbitWireMcpProbeResult.self, from: data)
                 liveProbeByServerId[server.id] = decoded
@@ -568,8 +576,10 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
                     store.showToast(decoded.error ?? OrbitL10n.tr("MCP probe failed"), style: .error)
                 }
             }
+        } catch is CancellationError {
+            return
         } catch {
-            guard isCurrentHost(capturedHostId) else { return }
+            guard isCurrentHost(capturedHostId), effectiveMcpCwd == capturedCwd else { return }
             errorMessage = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)
         }

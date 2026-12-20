@@ -98,6 +98,8 @@ struct OrbitAgentProfileEditorSheet: View {
     let existing: OrbitMacAgentProfileSummary?
     let existingFull: OrbitWireAgentProfile?
     let catalogs: [FfiProviderModelCatalog]
+    var isHydratingFull: Bool = false
+    var onRetryHydrate: (() -> Void)? = nil
     let onSave: @MainActor (OrbitWireAgentProfile) async throws -> Void
     let onCancel: () -> Void
 
@@ -124,12 +126,16 @@ struct OrbitAgentProfileEditorSheet: View {
         existing: OrbitMacAgentProfileSummary?,
         existingFull: OrbitWireAgentProfile?,
         catalogs: [FfiProviderModelCatalog],
+        isHydratingFull: Bool = false,
+        onRetryHydrate: (() -> Void)? = nil,
         onSave: @escaping @MainActor (OrbitWireAgentProfile) async throws -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.existing = existing
         self.existingFull = existingFull
         self.catalogs = catalogs
+        self.isHydratingFull = isHydratingFull
+        self.onRetryHydrate = onRetryHydrate
         self.onSave = onSave
         self.onCancel = onCancel
         _name = State(initialValue: existingFull?.name ?? existing?.name ?? "")
@@ -157,12 +163,29 @@ struct OrbitAgentProfileEditorSheet: View {
             }
 
             if isUnhydratedExistingEdit {
-                OrbitSettingsFeedbackBanner(
-                    message: OrbitL10n.tr(
-                        "Full profile settings (system prompt append, MCP tool/pack policy, and creation metadata) were not hydrated from the host for this summary. Saving is disabled to prevent overwriting unhydrated fields."
-                    ),
-                    tone: .warning
-                )
+                if isHydratingFull {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(OrbitL10n.tr("Loading full profile settings from host…"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let onRetryHydrate {
+                    OrbitSettingsFeedbackBanner(
+                        message: OrbitL10n.tr(
+                            "Full profile settings (system prompt append, MCP tool/pack policy, and creation metadata) were not hydrated from the host for this summary. Retry loading before saving to prevent overwriting unhydrated fields."
+                        ),
+                        tone: .warning,
+                        onRetry: onRetryHydrate
+                    )
+                } else {
+                    OrbitSettingsFeedbackBanner(
+                        message: OrbitL10n.tr(
+                            "Full profile settings (system prompt append, MCP tool/pack policy, and creation metadata) were not hydrated from the host for this summary. Retry loading before saving to prevent overwriting unhydrated fields."
+                        ),
+                        tone: .warning
+                    )
+                }
             }
 
             Form {
@@ -229,6 +252,18 @@ struct OrbitAgentProfileEditorSheet: View {
         }
         .padding(20)
         .frame(width: 520, height: 570)
+        .onChange(of: existingFull) { _, hydrated in
+            guard let hydrated else { return }
+            name = hydrated.name
+            provider = hydrated.provider
+            model = hydrated.model ?? ""
+            mode = hydrated.mode
+            whenToUse = hydrated.when_to_use
+            systemPromptAppend = hydrated.system_prompt_append ?? ""
+            disabledToolsText = hydrated.mcp_policy.disabled_tools.joined(separator: ", ")
+            mcpEnabled = hydrated.mcp_policy.enabled
+            fastMode = hydrated.fast_mode
+        }
     }
 
     private func buildWireProfile() -> OrbitWireAgentProfile {

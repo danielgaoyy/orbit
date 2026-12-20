@@ -539,9 +539,9 @@ public enum OrbitComposerLogic {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         let cmdLower = command.lowercased()
-        guard lower.hasPrefix(cmdLower) else { return false }
-        let afterIdx = trimmed.index(trimmed.startIndex, offsetBy: cmdLower.count)
-        return afterIdx == trimmed.endIndex || trimmed[afterIdx].isWhitespace
+        guard !cmdLower.isEmpty, lower.hasPrefix(cmdLower) else { return false }
+        let afterIdx = lower.index(lower.startIndex, offsetBy: cmdLower.count)
+        return afterIdx == lower.endIndex || lower[afterIdx].isWhitespace
     }
 
     /// Finds an active `@mention` or `/slash` trigger immediately before `cursorUtf16Offset`,

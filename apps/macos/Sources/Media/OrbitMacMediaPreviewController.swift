@@ -317,7 +317,13 @@ final class OrbitMacMediaPreviewWindowController: NSWindowController, NSWindowDe
                 } else if let store = (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore {
                     let path = targetItem.sourcePathOrUrl
                     let title = targetItem.displayTitle.isEmpty ? OrbitPathLogic.basename(path) : targetItem.displayTitle
-                    store.openInspectorTab(.fileViewer, title: title, targetId: path)
+                    store.openInspectorTab(
+                        .fileViewer,
+                        title: title,
+                        targetId: path,
+                        explicitHostId: targetItem.hostId,
+                        explicitCwd: targetItem.cwd
+                    )
                 }
             },
             onSaveAs: { [weak self] in self?.promptSaveAs() },
@@ -381,7 +387,9 @@ final class OrbitMacMediaPreviewWindowController: NSWindowController, NSWindowDe
             Task { @MainActor [weak self] in
                 if let inMemory = item.inMemoryImageData {
                     do {
-                        try inMemory.write(to: destURL, options: .atomic)
+                        try await Task.detached(priority: .userInitiated) {
+                            try inMemory.write(to: destURL, options: .atomic)
+                        }.value
                         (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore.showToast(
                             OrbitL10n.fmt("Saved %@", destURL.lastPathComponent),
                             style: .success
@@ -487,7 +495,9 @@ final class OrbitMacInWindowMediaLightboxController {
             Task { @MainActor [weak self] in
                 if let inMemory = item.inMemoryImageData {
                     do {
-                        try inMemory.write(to: destURL, options: .atomic)
+                        try await Task.detached(priority: .userInitiated) {
+                            try inMemory.write(to: destURL, options: .atomic)
+                        }.value
                         (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore.showToast(
                             OrbitL10n.fmt("Saved %@", destURL.lastPathComponent),
                             style: .success
@@ -576,7 +586,13 @@ struct OrbitMacInWindowMediaLightboxOverlayView: View {
                         if let store = (NSApp?.delegate as? OrbitMacAppDelegate)?.appStore {
                             let path = targetItem.sourcePathOrUrl
                             let title = targetItem.displayTitle.isEmpty ? OrbitPathLogic.basename(path) : targetItem.displayTitle
-                            store.openInspectorTab(.fileViewer, title: title, targetId: path)
+                            store.openInspectorTab(
+                                .fileViewer,
+                                title: title,
+                                targetId: path,
+                                explicitHostId: targetItem.hostId,
+                                explicitCwd: targetItem.cwd
+                            )
                         }
                         controller.dismiss()
                     },

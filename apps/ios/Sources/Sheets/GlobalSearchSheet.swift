@@ -15,19 +15,33 @@ struct GlobalSearchSheet: View {
     @State private var isSearchPresented = false
     @State private var hasHydratedOnAppear = false
     @State private var isHydratingInitialQuery = false
+    @State private var retainedHits: [ConversationSearchHit] = []
 
     private var isSearching: Bool {
         isDebouncing || store.isSearchingGlobal
     }
 
     private func resolvedHits(for trimmedQuery: String) -> [ConversationSearchHit] {
-        guard !trimmedQuery.isEmpty,
-              !isSearching,
-              store.searchHostId == selectedHostFilter,
-              store.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery else {
-            return []
+        guard !trimmedQuery.isEmpty else { return [] }
+        if !isSearching,
+           store.searchHostId == selectedHostFilter,
+           store.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery {
+            return store.globalSearchHits
         }
-        return store.globalSearchHits
+        return isSearching ? retainedHits : []
+    }
+
+    private func syncRetainedHits() {
+        let trimmed = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            retainedHits = []
+            return
+        }
+        if !isSearching,
+           store.searchHostId == selectedHostFilter,
+           store.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+            retainedHits = store.globalSearchHits
+        }
     }
 
     var body: some View {
@@ -39,9 +53,12 @@ struct GlobalSearchSheet: View {
         let trimmedQuery = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
         let hits = resolvedHits(for: trimmedQuery)
         let showFilterChips = hosts.count > 1
-        let showStats = !trimmedQuery.isEmpty && !isSearching
-            && store.searchHostId == selectedHostFilter
-            && store.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery
+        let showStats = !trimmedQuery.isEmpty && (
+            (isSearching && !hits.isEmpty)
+                || (!isSearching
+                    && store.searchHostId == selectedHostFilter
+                    && store.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery)
+        )
 
         NavigationStack {
             VStack(spacing: 0) {
@@ -94,6 +111,13 @@ struct GlobalSearchSheet: View {
             }
             .onAppear {
                 hydrateOnAppearIfNeeded()
+                syncRetainedHits()
+            }
+            .onChange(of: store.isSearchingGlobal) {
+                syncRetainedHits()
+            }
+            .onChange(of: store.globalSearchHits.count) {
+                syncRetainedHits()
             }
             .onDisappear {
                 debounceTask?.cancel()
@@ -176,6 +200,10 @@ struct GlobalSearchSheet: View {
 
             if showStats {
                 HStack(spacing: 6) {
+                    if isSearching {
+                        OrbitSpinnerRingView(color: palette.fgMuted, size: 11)
+                            .accessibilityHidden(true)
+                    }
                     let hitText = hitCount == 1
                         ? OrbitL10n.fmt("%d hit", hitCount)
                         : OrbitL10n.fmt("%d hits", hitCount)
@@ -216,6 +244,7 @@ struct GlobalSearchSheet: View {
             OrbitHaptics.trigger(.selection)
             guard selectedHostFilter != hostId else { return }
             selectedHostFilter = hostId
+            retainedHits = []
             if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 triggerSearch(queryText, immediate: true)
             }
@@ -273,7 +302,7 @@ struct GlobalSearchSheet: View {
                 .padding(.horizontal, OrbitSpacing.lg)
             }
             .scrollDismissesKeyboard(.interactively)
-        } else if isSearching {
+        } else if isSearching && hits.isEmpty {
             ScrollView(.vertical, showsIndicators: false) {
                 ProgressView(OrbitL10n.tr("Searching…"))
                     .frame(maxWidth: .infinity)
@@ -306,9 +335,13 @@ struct GlobalSearchSheet: View {
             }
             .scrollDismissesKeyboard(.interactively)
         } else {
+            let stableHits = orbitStableItems(hits) { hit in
+                "\(hit.hostId)::\(hit.agentId)::\(hit.role)::\(hit.updatedAtRfc3339)::\(hit.snippet.prefix(32))"
+            }
             ScrollView(.vertical, showsIndicators: true) {
                 LazyVStack(spacing: OrbitSpacing.sm) {
-                    ForEach(Array(hits.enumerated()), id: \.offset) { _, hit in
+                    ForEach(stableHits) { entry in
+                        let hit = entry.value
                         let hostLabel = compactHostLabels[hit.hostId]
                             ?? OrbitFormatters.compactHostLabel(
                                 hostId: hit.hostId,
@@ -321,6 +354,7 @@ struct GlobalSearchSheet: View {
                 .padding(.horizontal, OrbitSpacing.lg)
                 .padding(.vertical, OrbitSpacing.md)
             }
+            .opacity(isSearching ? 0.65 : 1.0)
             .scrollDismissesKeyboard(.interactively)
         }
     }
@@ -421,7 +455,7 @@ struct GlobalSearchSheet: View {
         return segments.reduce(Text("")) { acc, seg in
             var piece = Text(seg.text)
             if seg.highlighted {
-                piece = piece.bold().foregroundColor(palette.primary)
+                piece = piece.bold().foregroundStyle(palette.primary)
             }
             return acc + piece
         }
@@ -437,6 +471,7 @@ struct GlobalSearchSheet: View {
 
         if trimmed.isEmpty {
             isDebouncing = false
+            retainedHits = []
             if !store.globalSearchQuery.isEmpty || !store.globalSearchHits.isEmpty || store.isSearchingGlobal {
                 store.performGlobalSearch(query: "", hostId: hostId)
             }

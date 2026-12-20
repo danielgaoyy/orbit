@@ -87,6 +87,9 @@ public enum OrbitL10n {
             ) { [weak self] _ in
                 self?.handleDefaultsDidChange()
             }
+            OrbitDesignCacheManager.registerPurgeHook("OrbitLocalization") { [weak self] in
+                self?.purgeMemoryCaches()
+            }
         }
 
         deinit {
@@ -119,8 +122,25 @@ public enum OrbitL10n {
             }
         }
 
+        func purgeMemoryCaches() {
+            state.withLock { st in
+                st.memoByLanguage.removeAll(keepingCapacity: false)
+            }
+            rawCatalog.withLock { cat in
+                cat.loaded = false
+                cat.allByKey.removeAll(keepingCapacity: false)
+                cat.distinctEnglishByKey.removeAll(keepingCapacity: false)
+            }
+        }
+
         var debugStats: (generation: UInt64, missCount: UInt64) {
             state.withLock { ($0.generation, $0.missCount) }
+        }
+
+        var debugMemoEntryCount: Int {
+            state.withLock { st in
+                st.memoByLanguage.values.reduce(0) { $0 + $1.count }
+            }
         }
 
         func fastMemoHit(cacheKey: String) -> String? {
@@ -363,6 +383,10 @@ public enum OrbitL10n {
 
     internal static var _debugCacheStats: (generation: UInt64, missCount: UInt64) {
         cacheState.debugStats
+    }
+
+    internal static var _debugMemoEntryCount: Int {
+        cacheState.debugMemoEntryCount
     }
 
     public static func invalidateCache() {

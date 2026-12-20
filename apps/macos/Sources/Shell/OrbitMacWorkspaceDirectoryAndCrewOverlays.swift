@@ -69,13 +69,20 @@ public struct OrbitMacWorkspaceDirectoryPopover: View {
         return nil
     }
 
-    private var otherCuratedWorkspaces: [(hostId: String, workspace: FfiSidebarWorkspaceGroup)] {
-        guard let sidebar = store.fleet.sidebar else { return [] }
+    private struct OtherCuratedWorkspaceEntry: Identifiable {
+        let hostId: String
+        let workspace: FfiSidebarWorkspaceGroup
+        var id: String { "\(hostId)::\(workspace.workspaceId)" }
+    }
+
+    private var otherCuratedWorkspaces: [OtherCuratedWorkspaceEntry] {
+        guard let sidebar = store.fleet.sidebar,
+              let activeHostId = store.activeScope?.hostId else { return [] }
         let currentWsId = store.activeWorkspaceId
-        var out: [(String, FfiSidebarWorkspaceGroup)] = []
-        for project in sidebar.projects {
+        var out: [OtherCuratedWorkspaceEntry] = []
+        for project in sidebar.projects where project.hostId == activeHostId {
             for ws in project.workspaces where ws.isCurated && ws.workspaceId != currentWsId {
-                out.append((project.hostId, ws))
+                out.append(OtherCuratedWorkspaceEntry(hostId: project.hostId, workspace: ws))
             }
         }
         return Array(out.prefix(5))
@@ -257,7 +264,7 @@ public struct OrbitMacWorkspaceDirectoryPopover: View {
                                 .foregroundStyle(pal.fgFaint)
                                 .padding(.horizontal, 8)
 
-                            ForEach(otherCuratedWorkspaces, id: \.workspace.workspaceId) { entry in
+                            ForEach(otherCuratedWorkspaces) { entry in
                                 OrbitMacOtherWorkspaceRowView(
                                     workspace: entry.workspace,
                                     palette: pal,
@@ -423,7 +430,6 @@ public struct OrbitMacSubagentCrewMiniDock: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulseActive: Bool = false
 
     public init(
         store: OrbitMacAppStore,
@@ -447,46 +453,35 @@ public struct OrbitMacSubagentCrewMiniDock: View {
         return store.isOverviewPopoverOpen
     }
 
-    private var allSubagents: [OrbitOverviewSubagentItem] {
+    private var activeSummaries: [OrbitActiveSubagentMiniSummary] {
         guard !isOverviewVisible,
               store.workspacePanel == .conversation,
-              !store.isDraftNewSession,
-              let scope = store.activeScope else {
+              !store.isDraftNewSession else {
             return []
         }
-        let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
-        let insightsSubagents = store.activeStageStore?.insights?.subagents ?? []
-        return OrbitMacStageOverviewLogic.collectSubagents(
-            hostId: scope.hostId,
-            parentAgentId: scope.agentId,
-            hostDetailsById: store.fleet.hostDetailsById,
-            hostsById: hostsById,
-            insightsSubagents: insightsSubagents
-        )
+        return store.cachedActiveSubagentSummaries
     }
 
     public var body: some View {
         let pal = palette
         let isAppVisible = OrbitMacAppVisibilityState.shared.isVisible
         let shouldPulse = !reduceMotion && isAppVisible
-        let all = allSubagents
-        let active = all.filter(\.isActive)
-        let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(all)
+        let active = activeSummaries
 
         Group {
             if !active.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(active) { item in
-                            let dotColor: Color = item.status == .awaitingPermission ? pal.warning : pal.direct
+                            let dotColor: Color = item.isAwaitingPermission ? pal.warning : pal.direct
                             Button {
-                                onSelectSubagent(item.hostId, item.childAgentId ?? item.id)
+                                onSelectSubagent(item.hostId, item.targetAgentId)
                             } label: {
                                 HStack(spacing: 6) {
                                     OrbitSubagentAvatarView(
                                         seed: item.avatarSeed,
                                         size: 20,
-                                        assetOverride: avatarsById[item.id],
+                                        assetOverride: item.avatarAsset,
                                         status: item.avatarStatus
                                     )
                                     Text(item.title)
@@ -495,10 +490,14 @@ public struct OrbitMacSubagentCrewMiniDock: View {
                                         .lineLimit(1)
                                         .frame(maxWidth: 130, alignment: .leading)
 
-                                    Circle()
-                                        .fill(dotColor)
-                                        .frame(width: 6, height: 6)
-                                        .opacity(!shouldPulse ? 1.0 : (pulseActive ? 1.0 : 0.35))
+                                    OrbitMacGpuPulseDotView(
+                                        size: 6,
+                                        color: NSColor(dotColor),
+                                        minOpacity: 0.35,
+                                        duration: 1.0,
+                                        isAnimating: shouldPulse
+                                    )
+                                    .frame(width: 6, height: 6)
                                 }
                                 .padding(.leading, 5)
                                 .padding(.trailing, 9)
@@ -506,7 +505,7 @@ public struct OrbitMacSubagentCrewMiniDock: View {
                                 .background(pal.subtleFill, in: Capsule())
                                 .overlay(
                                     Capsule().strokeBorder(
-                                        item.status == .awaitingPermission
+                                        item.isAwaitingPermission
                                             ? pal.warning.opacity(0.45)
                                             : pal.hairline,
                                         lineWidth: 0.5
@@ -521,28 +520,9 @@ public struct OrbitMacSubagentCrewMiniDock: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 .orbitLiquidGlassSurface(cornerRadius: 18, interactive: true)
                 .frame(maxWidth: 520)
-                .task(id: shouldPulse) {
-                    var resetTx = Transaction()
-                    resetTx.disablesAnimations = true
-                    withTransaction(resetTx) {
-                        pulseActive = false
-                    }
-                    guard shouldPulse else { return }
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
-                        pulseActive = true
-                    }
-                }
-                .onDisappear {
-                    var resetTx = Transaction()
-                    resetTx.disablesAnimations = true
-                    withTransaction(resetTx) {
-                        pulseActive = false
-                    }
-                }
             }
         }
         .environment(\.orbitPalette, pal)

@@ -687,9 +687,7 @@ extension OrbitMacAppStore {
             reconcileReplacedOptimisticAgents(forHostId: hostId, detail: detail)
         }
         let liveHostIds = Set(fleet.hosts.map(\.hostId))
-        if !liveHostIds.isEmpty {
-            pruneRemovedHosts(keeping: liveHostIds)
-        }
+        pruneRemovedHosts(keeping: liveHostIds)
         await fleet.refreshSidebar(core: core)
         if let scope = activeScope, let stage = stagePool.existingStore(for: scope) {
             await stage.refreshDelta(core: core)

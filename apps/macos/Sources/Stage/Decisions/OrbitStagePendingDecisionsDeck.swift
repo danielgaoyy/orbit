@@ -66,6 +66,7 @@ struct OrbitQuestionDraftState: Equatable {
 struct OrbitEscalatedSubagentContext: Equatable {
     let hostId: String
     let agentId: String
+    let parentAgentId: String
     let title: String
     let avatarSeed: String
     let avatarAsset: OrbitSubagentAvatarAsset?
@@ -220,9 +221,8 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
                 for (hid, detail) in store.fleet.hostDetailsById {
                     for agent in detail.agents where agent.archivedAtRfc3339 == nil {
                         guard agent.parentAgentId == parent.agentId else { continue }
-                        if let pHost = agent.parentHostId, !pHost.isEmpty, pHost != parent.hostId {
-                            continue
-                        }
+                        let resolvedParentHost = (agent.parentHostId?.isEmpty == false ? agent.parentHostId! : hid)
+                        guard resolvedParentHost == parent.hostId else { continue }
                         let compositeKey = "\(hid)::\(agent.agentId)"
                         guard visited.insert(compositeKey).inserted else { continue }
                         nextFrontier.append((hid, agent.agentId))
@@ -234,6 +234,7 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
                                 OrbitEscalatedSubagentContext(
                                     hostId: hid,
                                     agentId: agent.agentId,
+                                    parentAgentId: agent.parentAgentId ?? parent.agentId,
                                     title: resolvedTitle,
                                     avatarSeed: agent.agentId,
                                     avatarAsset: avatarsByCompositeKey[compositeKey],

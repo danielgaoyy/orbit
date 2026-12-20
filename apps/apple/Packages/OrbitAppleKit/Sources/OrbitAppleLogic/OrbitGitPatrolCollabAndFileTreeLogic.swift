@@ -799,13 +799,16 @@ public enum OrbitFileTreeModel {
                 let isLast = idx == parts.count - 1
                 curPath = curPath.isEmpty ? part : "\(curPath)/\(part)"
                 if isLast {
-                    if seenFiles.insert(curPath).inserted {
+                    if dirIndex[curPath] == nil && seenFiles.insert(curPath).inserted {
                         parent.children.append(MutableNode(name: part, path: curPath, isDirectory: false))
                     }
                 } else {
                     if let existing = dirIndex[curPath] {
                         parent = existing
                     } else {
+                        if seenFiles.remove(curPath) != nil {
+                            parent.children.removeAll { !$0.isDirectory && $0.path == curPath }
+                        }
                         let dir = MutableNode(name: part, path: curPath, isDirectory: true)
                         dirIndex[curPath] = dir
                         parent.children.append(dir)

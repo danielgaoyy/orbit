@@ -35,6 +35,8 @@ struct OrbitMacPeerSplitWorkbenchView: View {
     private func resolvePeerScope() -> OrbitSessionScopeKey? {
         let tabHost = tab?.hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackHost = (tabHost?.isEmpty == false ? tabHost : nil)
+            ?? store.activeInspectorScope?.hostId
+            ?? store.activeScope?.hostId
             ?? store.fleet.selectedHostId
             ?? store.fleet.hosts.first?.hostId
             ?? ""
@@ -59,9 +61,12 @@ struct OrbitMacPeerSplitWorkbenchView: View {
                 ?? store.stagePool.existingStore(for: s)?.agentCard
         }
         let workspacePeers: [FfiAgentCard] = {
-            guard let wsId = peerCard?.workspaceId ?? scopeCtx.workspaceId ?? store.activeWorkspaceId,
+            let activeStoreHost = store.activeScope?.hostId ?? store.activeComposerHostId
+            let activeWsFallback: String? = (scope?.hostId == activeStoreHost) ? store.activeWorkspaceId : nil
+            guard let wsId = peerCard?.workspaceId ?? scopeCtx.workspaceId ?? activeWsFallback,
                   !wsId.isEmpty,
-                  let agents = hostDetail?.agents else {
+                  let agents = hostDetail?.agents else
+            {
                 return []
             }
             return agents
@@ -390,14 +395,34 @@ struct OrbitMacPeerSplitWorkbenchView: View {
 
     private func swapWithMainStage(peerScope: OrbitSessionScopeKey) {
         let previousMain = store.activeScope
-        let scopeCtx = OrbitInspectorTabScopeContext.resolve(tab: tab, paneSlot: paneSlot, store: store)
+        let previousCard: FfiAgentCard? = previousMain.flatMap { prev in
+            store.fleet.hostDetailsById[prev.hostId]?.agents.first(where: { $0.agentId == prev.agentId })
+                ?? store.stagePool.existingStore(for: prev)?.agentCard
+                ?? (store.activeScope == prev ? store.activeAgent : nil)
+        }
+        let previousCwd: String? = {
+            if let cardCwd = OrbitMacAppStore.validNonHomeCwd(previousCard?.cwd) {
+                return cardCwd
+            }
+            if previousMain != nil, previousMain == store.activeScope {
+                return OrbitMacAppStore.validNonHomeCwd(store.activeCwd)
+            }
+            return nil
+        }()
+        let previousTitle: String = {
+            if let handle = previousCard?.handle, !handle.isEmpty { return "@\(handle)" }
+            if let title = previousCard?.title, !title.isEmpty { return title }
+            return OrbitL10n.tr("Peer")
+        }()
+
         store.selectSession(hostId: peerScope.hostId, agentId: peerScope.agentId)
         if let previousMain, previousMain != peerScope {
-            scopeCtx.openInspectorTab(
+            store.openInspectorTab(
                 .peerSplit,
-                title: OrbitL10n.tr("Peer"),
+                title: previousTitle,
                 targetId: "\(previousMain.hostId)::\(previousMain.agentId)",
-                store: store
+                explicitHostId: previousMain.hostId,
+                explicitCwd: previousCwd
             )
         }
     }

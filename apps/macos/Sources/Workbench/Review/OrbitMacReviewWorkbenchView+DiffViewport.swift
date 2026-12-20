@@ -201,7 +201,12 @@ extension OrbitMacReviewWorkbenchView {
                                 total: findMatches.count
                             )
                             activeFindMatchIndex = next
-                            jumpToFindMatch(findMatches[next], scrollProxy: scrollProxy)
+                            jumpToFindMatch(
+                                findMatches[next],
+                                files: filteredFiles,
+                                review: review,
+                                scrollProxy: scrollProxy
+                            )
                         },
                         onClose: {
                             showFindBar = false
@@ -217,22 +222,55 @@ extension OrbitMacReviewWorkbenchView {
             .onChange(of: cachedFindMatches) { _, updated in
                 activeFindMatchIndex = 0
                 if showFindBar, let first = updated.first {
-                    jumpToFindMatch(first, scrollProxy: scrollProxy)
+                    jumpToFindMatch(
+                        first,
+                        files: filteredFiles,
+                        review: review,
+                        scrollProxy: scrollProxy
+                    )
                 }
             }
         }
     }
 
-    private func jumpToFindMatch(_ match: OrbitDiffFindMatch, scrollProxy: ScrollViewProxy) {
-        if showAllFiles && collapsedFilePaths.contains(match.filePath) {
+    private func jumpToFindMatch(
+        _ match: OrbitDiffFindMatch,
+        files: [FfiDiffFile],
+        review: FfiGitReview?,
+        scrollProxy: ScrollViewProxy
+    ) {
+        let wasCollapsed = showAllFiles && collapsedFilePaths.contains(match.filePath)
+        if wasCollapsed {
             collapsedFilePaths.remove(match.filePath)
         }
-        if reduceMotion {
-            scrollProxy.scrollTo(match.rowAnchorId, anchor: .center)
-        } else {
-            withAnimation(.easeOut(duration: 0.16)) {
-                scrollProxy.scrollTo(match.rowAnchorId, anchor: .center)
+        var didBuildRows = false
+        if preferences.diffLayoutMode == .split,
+           let targetFile = files.first(where: { $0.path == match.filePath })
+        {
+            let key = fileCacheKey(for: targetFile, review: review)
+            if renderCache.cachedSideBySideRows(forKey: key) == nil {
+                _ = renderCache.ensureSideBySideRows(for: targetFile, key: key)
+                renderCacheRevision &+= 1
+                didBuildRows = true
             }
+        }
+        let anchorId = match.rowAnchorId
+        let scrollNow = {
+            if reduceMotion {
+                scrollProxy.scrollTo(anchorId, anchor: .center)
+            } else {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    scrollProxy.scrollTo(anchorId, anchor: .center)
+                }
+            }
+        }
+        if wasCollapsed || didBuildRows {
+            scrollProxy.scrollTo(OrbitDiffFindLogic.fileHeaderAnchorId(filePath: match.filePath), anchor: .top)
+            DispatchQueue.main.async {
+                scrollNow()
+            }
+        } else {
+            scrollNow()
         }
     }
 
@@ -268,21 +306,40 @@ extension OrbitMacReviewWorkbenchView {
             ) else { return }
             activeJumpTargetIndex = nextIdx
             let target = targets[nextIdx]
-            collapsedFilePaths.remove(target.filePath)
-            if reduceMotion {
-                scrollProxy.scrollTo(target.anchorId, anchor: .top)
-            } else {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    scrollProxy.scrollTo(target.anchorId, anchor: .top)
+            let wasCollapsed = collapsedFilePaths.remove(target.filePath) != nil
+            var didBuildRows = false
+            if isSplit,
+               let targetFile = files.first(where: { $0.path == target.filePath })
+            {
+                let key = fileCacheKey(for: targetFile, review: review)
+                if renderCache.cachedSideBySideRows(forKey: key) == nil {
+                    _ = renderCache.ensureSideBySideRows(for: targetFile, key: key)
+                    renderCacheRevision &+= 1
+                    didBuildRows = true
                 }
+            }
+            let scrollNow = {
+                if reduceMotion {
+                    scrollProxy.scrollTo(target.anchorId, anchor: .top)
+                } else {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        scrollProxy.scrollTo(target.anchorId, anchor: .top)
+                    }
+                }
+            }
+            if wasCollapsed || didBuildRows {
+                scrollProxy.scrollTo(OrbitDiffFindLogic.fileHeaderAnchorId(filePath: target.filePath), anchor: .top)
+                DispatchQueue.main.async {
+                    scrollNow()
+                }
+            } else {
+                scrollNow()
             }
         } else if let currentFile = activeDiffFile {
             var rowsByPath: [String: [OrbitSideBySideDiffRow]] = [:]
             if isSplit {
                 let key = fileCacheKey(for: currentFile, review: review)
-                if let cached = renderCache.cachedSideBySideRows(forKey: key) {
-                    rowsByPath[currentFile.path] = cached
-                }
+                rowsByPath[currentFile.path] = renderCache.ensureSideBySideRows(for: currentFile, key: key)
             }
             let targets = OrbitDiffNavigationLogic.buildJumpTargets(
                 files: [currentFile],
@@ -359,52 +416,47 @@ extension OrbitMacReviewWorkbenchView {
             return inspectorWidth < (columnWidth * 2 + 1)
         }()
 
-        VStack(spacing: 0) {
-            ScrollView(needsOuterHorizontalScroll ? [.vertical, .horizontal] : [.vertical]) {
-                if file.lines.isEmpty && Self.isUntrackedPath(file.path, in: review) {
-                    untrackedPlaceholderRow(scope: scope, wsKey: wsKey, file: file, palette: palette)
-                } else if !isSplit {
-                    unifiedDiffBody(
-                        scope: scope,
-                        file: file,
-                        review: review,
-                        wsKey: wsKey,
-                        cacheKey: cacheKey,
-                        identityKey: cacheKey,
-                        scopeKey: scopeKey,
-                        commentsByLineKey: commentsByLineKey,
-                        patrolFindings: patrolFindings,
-                        findMatchesByFileLine: findMatchesByFileLine,
-                        activeFindMatchId: activeFindMatchId,
-                        palette: palette
-                    )
-                } else {
-                    sideBySideDiffBody(
-                        scope: scope,
-                        file: file,
-                        review: review,
-                        wsKey: wsKey,
-                        cacheKey: cacheKey,
-                        identityKey: "sbs::\(cacheKey)",
-                        scopeKey: scopeKey,
-                        commentsByLineKey: commentsByLineKey,
-                        patrolFindings: patrolFindings,
-                        findMatchesByFileLine: findMatchesByFileLine,
-                        activeFindMatchId: activeFindMatchId,
-                        columnWidth: columnWidth,
-                        horizontalOffset: wrapLines ? 0 : min(maxOverflow, max(0, sbsHorizontalOffset)),
-                        palette: palette
-                    )
-                }
-            }
-            .background(palette.code)
-
-            if isSplit && !wrapLines && maxOverflow > 0 {
-                OrbitMacHairline()
-                sideBySideHorizontalScrollbar(
-                    offset: $sbsHorizontalOffset,
-                    maxOverflow: maxOverflow,
-                    viewportWidth: columnWidth,
+        OrbitReviewSideBySideScrollContainer(
+            resetKey: "\(scopeKey)::\(file.path)::\(wrapLines ? 1 : 0)",
+            isSplit: isSplit,
+            wrapLines: wrapLines,
+            needsOuterHorizontalScroll: needsOuterHorizontalScroll,
+            maxOverflow: maxOverflow,
+            columnWidth: columnWidth,
+            palette: palette
+        ) { clampedOffset in
+            if file.lines.isEmpty && Self.isUntrackedPath(file.path, in: review) {
+                untrackedPlaceholderRow(scope: scope, wsKey: wsKey, file: file, palette: palette)
+            } else if !isSplit {
+                unifiedDiffBody(
+                    scope: scope,
+                    file: file,
+                    review: review,
+                    wsKey: wsKey,
+                    cacheKey: cacheKey,
+                    identityKey: cacheKey,
+                    scopeKey: scopeKey,
+                    commentsByLineKey: commentsByLineKey,
+                    patrolFindings: patrolFindings,
+                    findMatchesByFileLine: findMatchesByFileLine,
+                    activeFindMatchId: activeFindMatchId,
+                    palette: palette
+                )
+            } else {
+                sideBySideDiffBody(
+                    scope: scope,
+                    file: file,
+                    review: review,
+                    wsKey: wsKey,
+                    cacheKey: cacheKey,
+                    identityKey: "sbs::\(cacheKey)",
+                    scopeKey: scopeKey,
+                    commentsByLineKey: commentsByLineKey,
+                    patrolFindings: patrolFindings,
+                    findMatchesByFileLine: findMatchesByFileLine,
+                    activeFindMatchId: activeFindMatchId,
+                    columnWidth: columnWidth,
+                    horizontalOffset: clampedOffset,
                     palette: palette
                 )
             }
@@ -442,76 +494,71 @@ extension OrbitMacReviewWorkbenchView {
             return inspectorWidth < (columnWidth * 2 + 1)
         }()
 
-        VStack(spacing: 0) {
-            ScrollView(needsOuterHorizontalScroll ? [.vertical, .horizontal] : [.vertical]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(files, id: \.path) { file in
-                        let isCollapsed = collapsedFilePaths.contains(file.path)
-                        stackedFileSectionHeader(
-                            scope: scope,
-                            file: file,
-                            review: review,
-                            scopeKey: scopeKey,
-                            isViewed: viewedPaths.contains(file.path),
-                            isCollapsed: isCollapsed,
-                            palette: palette
-                        )
-                        .id(OrbitDiffFindLogic.fileHeaderAnchorId(filePath: file.path))
+        OrbitReviewSideBySideScrollContainer(
+            resetKey: "\(scopeKey)::all::\(wrapLines ? 1 : 0)",
+            isSplit: isSplit,
+            wrapLines: wrapLines,
+            needsOuterHorizontalScroll: needsOuterHorizontalScroll,
+            maxOverflow: maxOverflow,
+            columnWidth: columnWidth,
+            palette: palette
+        ) { clampedOffset in
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(files, id: \.path) { file in
+                    let isCollapsed = collapsedFilePaths.contains(file.path)
+                    stackedFileSectionHeader(
+                        scope: scope,
+                        file: file,
+                        review: review,
+                        scopeKey: scopeKey,
+                        isViewed: viewedPaths.contains(file.path),
+                        isCollapsed: isCollapsed,
+                        palette: palette
+                    )
+                    .id(OrbitDiffFindLogic.fileHeaderAnchorId(filePath: file.path))
 
-                        OrbitMacHairline()
+                    OrbitMacHairline()
 
-                        if !isCollapsed {
-                            let cacheKey = fileCacheKey(for: file, review: review)
-                            if file.lines.isEmpty && Self.isUntrackedPath(file.path, in: review) {
-                                untrackedPlaceholderRow(scope: scope, wsKey: wsKey, file: file, palette: palette)
-                            } else if !isSplit {
-                                unifiedDiffBody(
-                                    scope: scope,
-                                    file: file,
-                                    review: review,
-                                    wsKey: wsKey,
-                                    cacheKey: cacheKey,
-                                    identityKey: "all::\(cacheKey)",
-                                    scopeKey: scopeKey,
-                                    commentsByLineKey: commentsByLineKey,
-                                    patrolFindings: patrolFindings,
-                                    findMatchesByFileLine: findMatchesByFileLine,
-                                    activeFindMatchId: activeFindMatchId,
-                                    palette: palette
-                                )
-                            } else {
-                                sideBySideDiffBody(
-                                    scope: scope,
-                                    file: file,
-                                    review: review,
-                                    wsKey: wsKey,
-                                    cacheKey: cacheKey,
-                                    identityKey: "all-sbs::\(cacheKey)",
-                                    scopeKey: scopeKey,
-                                    commentsByLineKey: commentsByLineKey,
-                                    patrolFindings: patrolFindings,
-                                    findMatchesByFileLine: findMatchesByFileLine,
-                                    activeFindMatchId: activeFindMatchId,
-                                    columnWidth: columnWidth,
-                                    horizontalOffset: wrapLines ? 0 : min(maxOverflow, max(0, sbsHorizontalOffset)),
-                                    palette: palette
-                                )
-                            }
-                            OrbitMacHairline()
+                    if !isCollapsed {
+                        let cacheKey = fileCacheKey(for: file, review: review)
+                        if file.lines.isEmpty && Self.isUntrackedPath(file.path, in: review) {
+                            untrackedPlaceholderRow(scope: scope, wsKey: wsKey, file: file, palette: palette)
+                        } else if !isSplit {
+                            unifiedDiffBody(
+                                scope: scope,
+                                file: file,
+                                review: review,
+                                wsKey: wsKey,
+                                cacheKey: cacheKey,
+                                identityKey: "all::\(cacheKey)",
+                                scopeKey: scopeKey,
+                                commentsByLineKey: commentsByLineKey,
+                                patrolFindings: patrolFindings,
+                                findMatchesByFileLine: findMatchesByFileLine,
+                                activeFindMatchId: activeFindMatchId,
+                                palette: palette
+                            )
+                        } else {
+                            sideBySideDiffBody(
+                                scope: scope,
+                                file: file,
+                                review: review,
+                                wsKey: wsKey,
+                                cacheKey: cacheKey,
+                                identityKey: "all-sbs::\(cacheKey)",
+                                scopeKey: scopeKey,
+                                commentsByLineKey: commentsByLineKey,
+                                patrolFindings: patrolFindings,
+                                findMatchesByFileLine: findMatchesByFileLine,
+                                activeFindMatchId: activeFindMatchId,
+                                columnWidth: columnWidth,
+                                horizontalOffset: clampedOffset,
+                                palette: palette
+                            )
                         }
+                        OrbitMacHairline()
                     }
                 }
-            }
-            .background(palette.code)
-
-            if isSplit && !wrapLines && maxOverflow > 0 {
-                OrbitMacHairline()
-                sideBySideHorizontalScrollbar(
-                    offset: $sbsHorizontalOffset,
-                    maxOverflow: maxOverflow,
-                    viewportWidth: columnWidth,
-                    palette: palette
-                )
             }
         }
     }
@@ -662,20 +709,52 @@ extension OrbitMacReviewWorkbenchView {
         let estimatedWidth = CGFloat(maxChars) * charAdvance + 48
         return max(0, (estimatedWidth - codeViewport).rounded(.up))
     }
+}
 
-    @ViewBuilder
-    private func sideBySideHorizontalScrollbar(
-        offset: Binding<CGFloat>,
-        maxOverflow: CGFloat,
-        viewportWidth: CGFloat,
-        palette: OrbitPalette
-    ) -> some View {
+// MARK: - Isolated Side-by-Side Horizontal Scroll Container (Zero 120Hz Root View Invalidations)
+
+private struct OrbitReviewSideBySideScrollContainer<Content: View>: View {
+    let resetKey: String
+    let isSplit: Bool
+    let wrapLines: Bool
+    let needsOuterHorizontalScroll: Bool
+    let maxOverflow: CGFloat
+    let columnWidth: CGFloat
+    let palette: OrbitPalette
+    @ViewBuilder let content: (CGFloat) -> Content
+
+    @State private var horizontalOffset: CGFloat = 0
+
+    var body: some View {
+        let clampedOffset: CGFloat = (isSplit && !wrapLines)
+            ? min(maxOverflow, max(0, horizontalOffset))
+            : 0
+
+        VStack(spacing: 0) {
+            ScrollView(needsOuterHorizontalScroll ? [.vertical, .horizontal] : [.vertical]) {
+                content(clampedOffset)
+            }
+            .background(palette.code)
+
+            if isSplit && !wrapLines && maxOverflow > 0 {
+                OrbitMacHairline()
+                horizontalScrollbar
+            }
+        }
+        .onChange(of: resetKey) { _, _ in
+            if horizontalOffset != 0 {
+                horizontalOffset = 0
+            }
+        }
+    }
+
+    private var horizontalScrollbar: some View {
         GeometryReader { geo in
             let trackWidth = max(40, geo.size.width - 16)
-            let totalSpan = max(viewportWidth, viewportWidth + maxOverflow)
-            let thumbWidth = max(32, trackWidth * (viewportWidth / totalSpan))
+            let totalSpan = max(columnWidth, columnWidth + maxOverflow)
+            let thumbWidth = max(32, trackWidth * (columnWidth / totalSpan))
             let travel = max(1, trackWidth - thumbWidth)
-            let fraction = maxOverflow > 0 ? min(1, max(0, offset.wrappedValue / maxOverflow)) : 0
+            let fraction = maxOverflow > 0 ? min(1, max(0, horizontalOffset / maxOverflow)) : 0
             let thumbX = travel * fraction
 
             ZStack(alignment: .leading) {
@@ -694,7 +773,7 @@ extension OrbitMacReviewWorkbenchView {
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         let localX = min(max(0, value.location.x - 8 - thumbWidth / 2), travel)
-                        offset.wrappedValue = (localX / travel) * maxOverflow
+                        horizontalOffset = (localX / travel) * maxOverflow
                     }
             )
         }

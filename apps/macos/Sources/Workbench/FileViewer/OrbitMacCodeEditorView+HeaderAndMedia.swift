@@ -6,7 +6,199 @@ import OrbitAppleLogic
 import PDFKit
 import SwiftUI
 
-// MARK: - Header, Breadcrumbs & Multi-Modality Media Viewports
+// MARK: - Isolated Leaf Menu View (Prevents Cursor Keystroke Subscription on `OrbitMacCodeEditorView.body`)
+
+private struct OrbitCodeEditorMoreMenuView: View {
+    let cursorState: OrbitCodeEditorCursorState
+    let documentBox: OrbitCodeEditorDocumentBox
+    let modality: OrbitFileViewerModality
+    let detectedLineEnding: OrbitLineEnding
+    let fileSizeBytes: UInt64?
+    let normalizedRelPath: String
+    let isFileInGitDiff: Bool
+    let isCodeCanvasVisible: Bool
+    let supportsTextEditing: Bool
+    let isCurrentBufferEditable: Bool
+    let isMarkdownSplit: Bool
+    let wordWrap: Bool
+    let diagnosticsCount: Int
+    let showRevealInFinder: Bool
+    let palette: OrbitPalette
+    let onFind: () -> Void
+    let onGoToLine: () -> Void
+    let onSymbolOutline: () -> Void
+    let onToggleMarkdownSplit: () -> Void
+    let onToggleWordWrap: () -> Void
+    let onOpenGitDiff: () -> Void
+    let onInlineAiEdit: () -> Void
+    let onLspHover: (Int, Int) -> Void
+    let onLspDefinition: (Int, Int) -> Void
+    let onLspReferences: (Int, Int) -> Void
+    let onLspCodeActions: (Int, Int) -> Void
+    let onLspCompletions: (Int, Int) -> Void
+    let onLspRename: (Int, Int) -> Void
+    let onLspFormat: () -> Void
+    let onOpenDiagnostics: () -> Void
+    let onOpenLspServers: () -> Void
+    let onOpenFimSettings: () -> Void
+    let onAskSideQuestion: () -> Void
+    let onCopyRelativePath: () -> Void
+    let onCopyFileContent: () -> Void
+    let onSaveAs: () -> Void
+    let onOpenExternally: () -> Void
+    let onRevealInFinder: () -> Void
+    let onReload: () -> Void
+
+    var body: some View {
+        Menu {
+            if modality == .code || modality == .markdown || modality == .ansiLog {
+                Section(
+                    "Ln \(cursorState.line), Col \(cursorState.column) · \(detectedLineEnding.rawValue) · \(OrbitCodeEditorLogic.formatByteCount(fileSizeBytes ?? UInt64(documentBox.text.utf8.count)))"
+                ) {
+                    Button(action: onFind) {
+                        Label(OrbitL10n.tr("Find in File… (⌘F)"), systemImage: "magnifyingglass")
+                    }
+                    Button(action: onGoToLine) {
+                        Label(OrbitL10n.tr("Go to Line… (⌃G)"), systemImage: "arrow.right.to.line")
+                    }
+                    if modality == .code || modality == .markdown {
+                        Button(action: onSymbolOutline) {
+                            Label(OrbitL10n.tr("Document Symbols… (⌘⇧O)"), systemImage: "list.bullet.indent")
+                        }
+                    }
+                    if modality == .markdown {
+                        Button(action: onToggleMarkdownSplit) {
+                            Label(
+                                isMarkdownSplit
+                                    ? OrbitL10n.tr("Exit Split Preview")
+                                    : OrbitL10n.tr("Side-by-Side Markdown Split"),
+                                systemImage: "rectangle.split.2x1"
+                            )
+                        }
+                    }
+                    Button(action: onToggleWordWrap) {
+                        Label(
+                            wordWrap ? OrbitL10n.tr("Disable Word Wrap") : OrbitL10n.tr("Enable Word Wrap"),
+                            systemImage: wordWrap ? "checkmark.circle" : "text.word.spacing"
+                        )
+                    }
+                }
+            }
+
+            if isFileInGitDiff {
+                Button(action: onOpenGitDiff) {
+                    Label(OrbitL10n.tr("View Git Diff"), systemImage: "arrow.left.arrow.right")
+                }
+            }
+
+            if isCodeCanvasVisible {
+                Divider()
+                if supportsTextEditing {
+                    Button(action: onInlineAiEdit) {
+                        Label(OrbitL10n.tr("Inline AI Edit… (⌘⇧E)"), systemImage: "sparkles")
+                    }
+                }
+
+                Menu(OrbitL10n.tr("Language Server (LSP)")) {
+                    Button { onLspHover(cursorState.line, cursorState.column) } label: {
+                        Label(OrbitL10n.tr("Hover Documentation (⌘I)"), systemImage: "info.circle")
+                    }
+                    Button { onLspDefinition(cursorState.line, cursorState.column) } label: {
+                        Label(OrbitL10n.tr("Go to Definition (F12)"), systemImage: "arrow.turn.down.right")
+                    }
+                    Button { onLspReferences(cursorState.line, cursorState.column) } label: {
+                        Label(OrbitL10n.tr("Find References (⇧F12)"), systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    if isCurrentBufferEditable {
+                        Button { onLspCodeActions(cursorState.line, cursorState.column) } label: {
+                            Label(OrbitL10n.tr("Quick Fix / Refactor… (⌘.)"), systemImage: "lightbulb")
+                        }
+                        Button { onLspCompletions(cursorState.line, cursorState.column) } label: {
+                            Label(OrbitL10n.tr("Code Completions (⌃Space)"), systemImage: "text.badge.star")
+                        }
+                        Button { onLspRename(cursorState.line, cursorState.column) } label: {
+                            Label(OrbitL10n.tr("Rename Symbol… (F2)"), systemImage: "pencil.line")
+                        }
+                        Button(action: onLspFormat) {
+                            Label(OrbitL10n.tr("Format Document (⇧⌥F)"), systemImage: "text.alignleft")
+                        }
+                    }
+                    Divider()
+                    Button(action: onOpenDiagnostics) {
+                        Label(
+                            diagnosticsCount == 0
+                                ? OrbitL10n.tr("Check Diagnostics")
+                                : OrbitL10n.fmt("Diagnostics (%d)", diagnosticsCount),
+                            systemImage: "stethoscope"
+                        )
+                    }
+                    Button(action: onOpenLspServers) {
+                        Label(OrbitL10n.tr("LSP Server Status…"), systemImage: "server.rack")
+                    }
+                }
+
+                Button(action: onOpenFimSettings) {
+                    Label(OrbitL10n.tr("FIM Autocomplete Settings…"), systemImage: "wand.and.stars")
+                }
+            }
+
+            Divider()
+
+            Button(action: onAskSideQuestion) {
+                Label(
+                    cursorState.selectedCharCount > 0
+                        ? OrbitL10n.tr("Ask /btw About Selection")
+                        : OrbitL10n.tr("Ask /btw About File"),
+                    systemImage: "bubble.left.and.text.bubble.right"
+                )
+            }
+
+            Button(action: onCopyRelativePath) {
+                Label(OrbitL10n.tr("Copy Relative Path"), systemImage: "doc.on.doc")
+            }
+
+            if modality == .code || modality == .markdown || modality == .ansiLog {
+                Button(action: onCopyFileContent) {
+                    Label(OrbitL10n.tr("Copy File Content"), systemImage: "doc.on.clipboard")
+                }
+            }
+
+            Divider()
+
+            Button(action: onSaveAs) {
+                Label(OrbitL10n.tr("Save As…"), systemImage: "square.and.arrow.down.on.square")
+            }
+
+            Button(action: onOpenExternally) {
+                Label(OrbitL10n.tr("Open in External Editor"), systemImage: "arrow.up.right.square")
+            }
+
+            if showRevealInFinder {
+                Button(action: onRevealInFinder) {
+                    Label(OrbitL10n.tr("Reveal in Finder"), systemImage: "folder")
+                }
+            }
+
+            Divider()
+
+            Button(action: onReload) {
+                Label(OrbitL10n.tr("Reload from Disk"), systemImage: "arrow.clockwise")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.fgMuted)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(OrbitL10n.tr("File Actions"))
+    }
+}
+
+// MARK: - Header, Breadcrumbs, Truncation Banner & Multi-Modality Media Viewports
 
 extension OrbitMacCodeEditorView {
 
@@ -20,7 +212,10 @@ extension OrbitMacCodeEditorView {
         palette: OrbitPalette
     ) -> some View {
         let iconInfo = OrbitMacFilesExplorerTreeLogic.semanticIcon(forPath: normalizedRelPath, isDirectory: false)
-        let supportsTextEditing = (modality == .code || modality == .markdown || modality == .ansiLog) && (file?.writable == true)
+        let isWritableComplete = file?.writable == true && file?.truncated == false
+        let supportsTextEditing = (modality == .code || modality == .markdown || modality == .ansiLog) && isWritableComplete
+        let showRevealInFinder = scope.isLocalHost
+            && OrbitInspectorTabScopeContext.localFilesystemPath(for: path, tab: tab, store: store) != nil
 
         OrbitInspectorPaneHeader(palette: palette) {
             Image(systemName: iconInfo.symbol)
@@ -60,6 +255,7 @@ extension OrbitMacCodeEditorView {
                     )
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .help(OrbitL10n.tr("Toggle LSP Diagnostics"))
             }
 
@@ -68,9 +264,10 @@ extension OrbitMacCodeEditorView {
             if file != nil && (modality == .markdown || modality == .ansiLog || modality == .code) {
                 modeToggleControl(
                     modality: modality,
-                    writable: file?.writable == true,
+                    writable: isWritableComplete,
                     palette: palette
                 )
+                .fixedSize()
             }
 
             if supportsTextEditing && isDirty {
@@ -85,17 +282,138 @@ extension OrbitMacCodeEditorView {
                         .background(palette.primary, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .disabled(isSaving)
                 .help(OrbitL10n.tr("Save (⌘S)"))
             }
 
-            moreActionsMenu(
-                file: file,
-                scope: scope,
+            OrbitCodeEditorMoreMenuView(
+                cursorState: cursorState,
+                documentBox: documentBox,
+                modality: modality,
+                detectedLineEnding: detectedLineEnding,
+                fileSizeBytes: file?.sizeBytes,
+                normalizedRelPath: normalizedRelPath,
+                isFileInGitDiff: isFileInGitDiff,
+                isCodeCanvasVisible: isCodeCanvasVisible,
                 supportsTextEditing: supportsTextEditing,
-                palette: palette
+                isCurrentBufferEditable: isCurrentBufferEditable,
+                isMarkdownSplit: markdownViewMode == .split,
+                wordWrap: preferences.editorWordWrap,
+                diagnosticsCount: diagnostics.count,
+                showRevealInFinder: showRevealInFinder,
+                palette: palette,
+                onFind: { handleInspectorFindShortcut() },
+                onGoToLine: { openGoToLineBar() },
+                onSymbolOutline: { openSymbolOutline() },
+                onToggleMarkdownSplit: {
+                    setMarkdownViewMode(markdownViewMode == .split ? .preview : .split)
+                },
+                onToggleWordWrap: { preferences.editorWordWrap.toggle() },
+                onOpenGitDiff: {
+                    scope.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: normalizedRelPath, store: store)
+                },
+                onInlineAiEdit: {
+                    if !isEditingMode { setEditingMode(true) }
+                    openInlineAiEdit()
+                },
+                onLspHover: { line, col in triggerLspHover(line: line, col: col) },
+                onLspDefinition: { line, col in triggerLspDefinition(line: line, col: col) },
+                onLspReferences: { line, col in triggerLspReferences(line: line, col: col) },
+                onLspCodeActions: { line, col in triggerLspCodeActions(line: line, col: col) },
+                onLspCompletions: { line, col in triggerLspCompletions(line: line, col: col) },
+                onLspRename: { line, col in beginLspRename(line: line, col: col) },
+                onLspFormat: { triggerLspFormat() },
+                onOpenDiagnostics: {
+                    refreshDiagnostics()
+                    isDiagnosticsDrawerOpen = true
+                },
+                onOpenLspServers: {
+                    isLspServersPopoverPresented = true
+                    refreshLspServers()
+                },
+                onOpenFimSettings: {
+                    isFimSettingsPresented = true
+                    loadFimSettingsFromHost()
+                },
+                onAskSideQuestion: { askSideQuestionAboutFile() },
+                onCopyRelativePath: {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(normalizedRelPath, forType: .string)
+                    store.showToast(OrbitL10n.tr("Copied relative path"), style: .info)
+                },
+                onCopyFileContent: {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(documentBox.text, forType: .string)
+                    store.showToast(OrbitL10n.tr("Copied file content"), style: .info)
+                },
+                onSaveAs: { saveFileAsWithPanel(scope: scope) },
+                onOpenExternally: { openCurrentFileExternally(scope: scope) },
+                onRevealInFinder: { revealCurrentFileInFinder() },
+                onReload: { reloadFileFromDisk() }
             )
         }
+    }
+
+    @ViewBuilder
+    func truncatedReadOnlyBanner(
+        file: FfiWorkspaceFile,
+        scope: OrbitInspectorTabScopeContext,
+        palette: OrbitPalette
+    ) -> some View {
+        let shownBytes = UInt64(file.content.utf8.count)
+        let shownLabel = OrbitCodeEditorLogic.formatByteCount(shownBytes)
+        let totalLabel = OrbitCodeEditorLogic.formatByteCount(max(shownBytes, file.sizeBytes))
+        let message = OrbitL10n.fmt(
+            "Large file preview (%@ of %@ shown) — read-only to prevent truncation.",
+            shownLabel,
+            totalLabel
+        )
+
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.badge.ellipsis")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
+                Text(message)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button(OrbitL10n.tr("Save Full File…")) {
+                    saveFileAsWithPanel(scope: scope)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "doc.badge.ellipsis")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .padding(.top, 1)
+                    Text(message)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 6) {
+                    Spacer(minLength: 0)
+                    Button(OrbitL10n.tr("Save Full File…")) {
+                        saveFileAsWithPanel(scope: scope)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(palette.subtleFill)
     }
 
     @ViewBuilder
@@ -104,7 +422,7 @@ extension OrbitMacCodeEditorView {
         let dirSegments = segments.filter(\.isDirectory)
         let fileName = segments.last?.name ?? OrbitPathLogic.basename(normalizedRelPath)
 
-        HStack(spacing: 3) {
+        HStack(spacing: 4) {
             if !dirSegments.isEmpty {
                 Menu {
                     ForEach(dirSegments) { segment in
@@ -120,9 +438,9 @@ extension OrbitMacCodeEditorView {
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(palette.fgMuted)
                             .lineLimit(1)
-                            .frame(maxWidth: 86, alignment: .trailing)
+                            .frame(maxWidth: 68, alignment: .trailing)
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 8, weight: .semibold))
+                            .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(palette.fgFaint)
                     }
                 }
@@ -139,7 +457,7 @@ extension OrbitMacCodeEditorView {
                 .truncationMode(.middle)
                 .layoutPriority(3)
         }
-        .frame(minWidth: 64, alignment: .leading)
+        .frame(minWidth: 44, alignment: .leading)
     }
 
     func revealDirectoryInFilesExplorer(_ folderPath: String) {
@@ -196,225 +514,10 @@ extension OrbitMacCodeEditorView {
             Text(OrbitL10n.tr("Read-only"))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(palette.fgFaint)
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 8)
                 .frame(height: 22)
                 .background(palette.subtleFill, in: Capsule())
         }
-    }
-
-    @ViewBuilder
-    func moreActionsMenu(
-        file: FfiWorkspaceFile?,
-        scope: OrbitInspectorTabScopeContext,
-        supportsTextEditing: Bool,
-        palette: OrbitPalette
-    ) -> some View {
-        Menu {
-            if modality == .code || modality == .markdown || modality == .ansiLog {
-                Section(
-                    "Ln \(cursorState.line), Col \(cursorState.column) · \(detectedLineEnding.rawValue) · \(OrbitCodeEditorLogic.formatByteCount(file?.sizeBytes ?? UInt64(documentBox.text.utf8.count)))"
-                ) {
-                    Button {
-                        handleInspectorFindShortcut()
-                    } label: {
-                        Label(OrbitL10n.tr("Find in File… (⌘F)"), systemImage: "magnifyingglass")
-                    }
-                    Button {
-                        openGoToLineBar()
-                    } label: {
-                        Label(OrbitL10n.tr("Go to Line… (⌃G)"), systemImage: "arrow.right.to.line")
-                    }
-                    if modality == .code || modality == .markdown {
-                        Button {
-                            openSymbolOutline()
-                        } label: {
-                            Label(OrbitL10n.tr("Document Symbols… (⌘⇧O)"), systemImage: "list.bullet.indent")
-                        }
-                    }
-                    if modality == .markdown {
-                        Button {
-                            setMarkdownViewMode(markdownViewMode == .split ? .preview : .split)
-                        } label: {
-                            Label(
-                                markdownViewMode == .split
-                                    ? OrbitL10n.tr("Exit Split Preview")
-                                    : OrbitL10n.tr("Side-by-Side Markdown Split"),
-                                systemImage: "rectangle.split.2x1"
-                            )
-                        }
-                    }
-                    Button {
-                        preferences.editorWordWrap.toggle()
-                    } label: {
-                        Label(
-                            preferences.editorWordWrap ? OrbitL10n.tr("Disable Word Wrap") : OrbitL10n.tr("Enable Word Wrap"),
-                            systemImage: preferences.editorWordWrap ? "checkmark.circle" : "text.word.spacing"
-                        )
-                    }
-                }
-            }
-
-            if isFileInGitDiff {
-                Button {
-                    scope.openInspectorTab(.review, title: OrbitL10n.tr("Review"), targetId: normalizedRelPath, store: store)
-                } label: {
-                    Label(OrbitL10n.tr("View Git Diff"), systemImage: "arrow.left.arrow.right")
-                }
-            }
-
-            if isCodeCanvasVisible {
-                Divider()
-                if supportsTextEditing {
-                    Button {
-                        if !isEditingMode {
-                            setEditingMode(true)
-                        }
-                        openInlineAiEdit()
-                    } label: {
-                        Label(OrbitL10n.tr("Inline AI Edit… (⌘⇧E)"), systemImage: "sparkles")
-                    }
-                }
-
-                Menu(OrbitL10n.tr("Language Server (LSP)")) {
-                    Button {
-                        triggerLspHover(line: cursorState.line, col: cursorState.column)
-                    } label: {
-                        Label(OrbitL10n.tr("Hover Documentation (⌘I)"), systemImage: "info.circle")
-                    }
-                    Button {
-                        triggerLspDefinition(line: cursorState.line, col: cursorState.column)
-                    } label: {
-                        Label(OrbitL10n.tr("Go to Definition (F12)"), systemImage: "arrow.turn.down.right")
-                    }
-                    Button {
-                        triggerLspReferences(line: cursorState.line, col: cursorState.column)
-                    } label: {
-                        Label(OrbitL10n.tr("Find References (⇧F12)"), systemImage: "point.3.connected.trianglepath.dotted")
-                    }
-                    if isCurrentBufferEditable {
-                        Button {
-                            triggerLspCodeActions(line: cursorState.line, col: cursorState.column)
-                        } label: {
-                            Label(OrbitL10n.tr("Quick Fix / Refactor… (⌘.)"), systemImage: "lightbulb")
-                        }
-                        Button {
-                            triggerLspCompletions(line: cursorState.line, col: cursorState.column)
-                        } label: {
-                            Label(OrbitL10n.tr("Code Completions (⌃Space)"), systemImage: "text.badge.star")
-                        }
-                        Button {
-                            beginLspRename(line: cursorState.line, col: cursorState.column)
-                        } label: {
-                            Label(OrbitL10n.tr("Rename Symbol… (F2)"), systemImage: "pencil.line")
-                        }
-                        Button {
-                            triggerLspFormat()
-                        } label: {
-                            Label(OrbitL10n.tr("Format Document (⇧⌥F)"), systemImage: "text.alignleft")
-                        }
-                    }
-                    Divider()
-                    Button {
-                        refreshDiagnostics()
-                        isDiagnosticsDrawerOpen = true
-                    } label: {
-                        Label(
-                            diagnostics.isEmpty
-                                ? OrbitL10n.tr("Check Diagnostics")
-                                : OrbitL10n.fmt("Diagnostics (%d)", diagnostics.count),
-                            systemImage: "stethoscope"
-                        )
-                    }
-                    Button {
-                        isLspServersPopoverPresented = true
-                        refreshLspServers()
-                    } label: {
-                        Label(OrbitL10n.tr("LSP Server Status…"), systemImage: "server.rack")
-                    }
-                }
-
-                Button {
-                    isFimSettingsPresented = true
-                    loadFimSettingsFromHost()
-                } label: {
-                    Label(OrbitL10n.tr("FIM Autocomplete Settings…"), systemImage: "wand.and.stars")
-                }
-            }
-
-            Divider()
-
-            Button {
-                askSideQuestionAboutFile()
-            } label: {
-                Label(
-                    cursorState.selectedCharCount > 0
-                        ? OrbitL10n.tr("Ask /btw About Selection")
-                        : OrbitL10n.tr("Ask /btw About File"),
-                    systemImage: "bubble.left.and.text.bubble.right"
-                )
-            }
-
-            Button {
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(normalizedRelPath, forType: .string)
-                store.showToast(OrbitL10n.tr("Copied relative path"), style: .info)
-            } label: {
-                Label(OrbitL10n.tr("Copy Relative Path"), systemImage: "doc.on.doc")
-            }
-
-            if modality == .code || modality == .markdown || modality == .ansiLog {
-                Button {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(documentBox.text, forType: .string)
-                    store.showToast(OrbitL10n.tr("Copied file content"), style: .info)
-                } label: {
-                    Label(OrbitL10n.tr("Copy File Content"), systemImage: "doc.on.clipboard")
-                }
-            }
-
-            Divider()
-
-            Button {
-                saveFileAsWithPanel(scope: scope)
-            } label: {
-                Label(OrbitL10n.tr("Save As…"), systemImage: "square.and.arrow.down.on.square")
-            }
-
-            Button {
-                openCurrentFileExternally(scope: scope)
-            } label: {
-                Label(OrbitL10n.tr("Open in External Editor"), systemImage: "arrow.up.right.square")
-            }
-
-            if scope.isLocalHost,
-               OrbitInspectorTabScopeContext.localFilesystemPath(for: path, tab: tab, store: store) != nil {
-                Button {
-                    revealCurrentFileInFinder()
-                } label: {
-                    Label(OrbitL10n.tr("Reveal in Finder"), systemImage: "folder")
-                }
-            }
-
-            Divider()
-
-            Button {
-                reloadFileFromDisk()
-            } label: {
-                Label(OrbitL10n.tr("Reload from Disk"), systemImage: "arrow.clockwise")
-            }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(palette.fgMuted)
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help(OrbitL10n.tr("File Actions"))
     }
 
     // MARK: - Markdown Preview & Multi-Modality Viewports
@@ -432,11 +535,11 @@ extension OrbitMacCodeEditorView {
                     fallbackText: documentBox.text,
                     density: preferences.density,
                     compact: markdownViewMode == .split,
-                    highlightQuery: isMarkdownFindBarOpen ? markdownFindQuery : "",
+                    highlightQuery: isMarkdownFindBarOpen ? debouncedMarkdownFindQuery : "",
                     router: markdownRouter
                 )
                 .equatable()
-                .padding(markdownViewMode == .split ? 14 : 18)
+                .padding(markdownViewMode == .split ? 16 : 20)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .background(palette.canvas)
@@ -445,7 +548,7 @@ extension OrbitMacCodeEditorView {
 
     @ViewBuilder
     func markdownFindBar(palette: OrbitPalette) -> some View {
-        let matchCount = OrbitCodeEditorLogic.countOccurrences(of: markdownFindQuery, in: documentBox.text)
+        let hasQuery = !markdownFindQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         HStack(spacing: 6) {
             OrbitInspectorFilterBar(
                 placeholder: OrbitL10n.tr("Find in preview…"),
@@ -455,31 +558,60 @@ extension OrbitMacCodeEditorView {
                 onEscape: {
                     isMarkdownFindBarOpen = false
                     markdownFindQuery = ""
+                    debouncedMarkdownFindQuery = ""
+                    markdownFindMatchCount = 0
                 }
             )
 
-            if !markdownFindQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(matchCount == 1 ? OrbitL10n.tr("1") : "\(matchCount)")
+            if hasQuery {
+                Text(markdownFindMatchCount == 1 ? OrbitL10n.tr("1") : "\(markdownFindMatchCount)")
                     .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                    .foregroundStyle(matchCount > 0 ? palette.fgMuted : palette.warning)
+                    .foregroundStyle(markdownFindMatchCount > 0 ? palette.fgMuted : palette.warning)
             }
 
             OrbitInspectorIconButton(
                 systemName: "xmark",
                 palette: palette,
                 size: 20,
-                iconSize: 10,
+                iconSize: 11,
                 tooltip: OrbitL10n.tr("Close Find Bar")
             ) {
                 isMarkdownFindBarOpen = false
                 markdownFindQuery = ""
+                debouncedMarkdownFindQuery = ""
+                markdownFindMatchCount = 0
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 34)
+        .padding(.horizontal, 12)
+        .frame(height: 36)
         .background(palette.drawer)
         .onAppear {
             markdownFindFieldFocused = true
+        }
+    }
+
+    func scheduleDebouncedMarkdownFindCount(query: String) {
+        markdownFindTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            debouncedMarkdownFindQuery = ""
+            markdownFindMatchCount = 0
+            return
+        }
+        let textSnapshot = documentBox.text
+        markdownFindTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 120_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let count = await Task.detached(priority: .utility) {
+                OrbitCodeEditorLogic.countOccurrences(of: trimmed, in: textSnapshot)
+            }.value
+            guard !Task.isCancelled else { return }
+            debouncedMarkdownFindQuery = trimmed
+            markdownFindMatchCount = count
         }
     }
 
@@ -515,7 +647,7 @@ extension OrbitMacCodeEditorView {
                     )
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .frame(height: 32)
             .background(palette.drawer)
             OrbitMacHairline()
@@ -590,7 +722,7 @@ extension OrbitMacCodeEditorView {
                     )
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .frame(height: 32)
             .background(palette.drawer)
             OrbitMacHairline()
@@ -643,7 +775,7 @@ extension OrbitMacCodeEditorView {
                     )
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .frame(height: 32)
             .background(palette.drawer)
             OrbitMacHairline()
@@ -654,9 +786,9 @@ extension OrbitMacCodeEditorView {
                 if isVideo {
                     OrbitEditorAVPlayerView(player: player)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.black)
+                        .background(palette.code)
                 } else {
-                    VStack(spacing: 14) {
+                    VStack(spacing: 16) {
                         Image(systemName: "waveform.circle")
                             .font(.system(size: 40, weight: .light))
                             .foregroundStyle(palette.fgMuted)
@@ -679,7 +811,7 @@ extension OrbitMacCodeEditorView {
     func binaryMetadataViewport(file: FfiWorkspaceFile?, palette: OrbitPalette) -> some View {
         let iconInfo = OrbitMacFilesExplorerTreeLogic.semanticIcon(forPath: normalizedRelPath, isDirectory: false)
         let sc = scope
-        VStack(spacing: 14) {
+        VStack(spacing: 16) {
             Image(systemName: iconInfo.symbol)
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(palette.fgMuted)

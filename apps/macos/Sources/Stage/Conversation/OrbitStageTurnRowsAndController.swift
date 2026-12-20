@@ -153,7 +153,11 @@ struct OrbitMacStageUnifiedTurnRow: View, Equatable {
             && lhs.isWaitingOnlyOnBackgroundTasks == rhs.isWaitingOnlyOnBackgroundTasks
             && lhs.foregroundPhase == rhs.foregroundPhase
             && lhs.liveSubagents == rhs.liveSubagents
-            && lhs.subagentEntries == rhs.subagentEntries else {
+            && OrbitMacStageTurnCardView.subagentEntriesEqual(
+                lhs.subagentEntries,
+                rhs.subagentEntries,
+                requiresLiveStatus: !lhs.liveSubagents.isEmpty || !rhs.liveSubagents.isEmpty
+            ) else {
             return false
         }
         if lhs.collapsedHeight != nil && rhs.collapsedHeight != nil {

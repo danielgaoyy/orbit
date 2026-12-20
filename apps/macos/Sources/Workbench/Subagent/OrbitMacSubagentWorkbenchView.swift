@@ -21,9 +21,6 @@ struct OrbitMacSubagentWorkbenchView: View {
     @State private var activeOverrideParentAgentId: String? = nil
     @State private var activeOverrideParentHostId: String? = nil
     @State private var isLineagePopoverOpen: Bool = false
-    @State private var providerTurns: [FfiStageTurn] = []
-    @State private var isLoadingProviderTurns: Bool = false
-    @State private var loadedProviderSubagentKey: String = ""
     @State private var providerRouter: OrbitMacStageActionRouter
 
     @Environment(\.colorScheme) private var colorScheme
@@ -104,6 +101,8 @@ struct OrbitMacSubagentWorkbenchView: View {
     private func resolveTargetScope(rawTarget: String?) -> (hostId: String, agentId: String) {
         let tabHost = tab?.hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackHost = (tabHost?.isEmpty == false ? tabHost : nil)
+            ?? store.activeInspectorScope?.hostId
+            ?? store.activeScope?.hostId
             ?? store.fleet.selectedHostId
             ?? store.fleet.hosts.first?.hostId
             ?? ""
@@ -155,7 +154,8 @@ struct OrbitMacSubagentWorkbenchView: View {
 
         // 1. Explicit provider-native subagent descriptor
         if let provId = explicitProvId, !provId.isEmpty {
-            let resolvedParent = explicitParentId ?? store.activeScope?.agentId ?? parsed.agentId
+            let sameHostActiveAgent = (preferredParentHost == store.activeScope?.hostId) ? store.activeScope?.agentId : nil
+            let resolvedParent = explicitParentId ?? sameHostActiveAgent ?? parsed.agentId
             let parentHostDetail = store.fleet.hostDetailsById[preferredParentHost] ?? store.fleet.hostDetailsById[hostId]
             let descriptor = parentHostDetail?.providerSubagents[resolvedParent]?.first(where: { $0.subagentId == provId })
                 ?? parentHostDetail?.providerSubagents.values.flatMap({ $0 }).first(where: { $0.subagentId == provId })
@@ -313,13 +313,6 @@ struct OrbitMacSubagentWorkbenchView: View {
             return OrbitSessionScopeKey(hostId: parentHostId, agentId: pId)
         }()
         let desiredPinnedScope: OrbitSessionScopeKey? = managedScope ?? (selection.providerSubagentId != nil ? parentScope : nil)
-
-        // Observe parent stageStore revision & latestSeq so provider-native subagent transcripts
-        // update live on every `TimelineChanged` delta!
-        let parentStage = parentScope.flatMap { store.stagePool.existingStore(for: $0) }
-        let parentStageRevision = parentStage?.revision ?? 0
-        let parentStageLatestSeq = parentStage?.latestSeq ?? 0
-        let hostDetailRevision = store.fleet.hostDetailsById[parentHostId]?.revision ?? 0
 
         let crew = siblingCrew(hostId: hostId, parentHostId: parentHostId, parentId: selection.parentAgentId)
         let currentCrewIndex: Int? = {
@@ -533,13 +526,23 @@ struct OrbitMacSubagentWorkbenchView: View {
                 .id(scope.storageKey)
             } else if let provId = selection.providerSubagentId,
                       let pId = selection.parentAgentId,
-                      !parentHostId.isEmpty {
-                providerNativeSubagentBody(
-                    palette: palette,
-                    cwd: scopeCtx.validCwd ?? store.activeCwd,
+                      !parentHostId.isEmpty
+            {
+                let parentAgentCwd = store.fleet.hostDetailsById[parentHostId]?.agents
+                    .first(where: { $0.agentId == pId })?.cwd
+                let scopedCwd = scopeCtx.validCwd
+                    ?? OrbitMacAppStore.validNonHomeCwd(parentAgentCwd)
+                    ?? scopeCtx.effectiveCwd
+                OrbitProviderNativeSubagentTranscriptView(
+                    store: store,
+                    preferences: preferences,
+                    parentHostId: parentHostId,
                     parentAgentId: pId,
                     subagentId: provId,
-                    descriptor: selection.providerDescriptor
+                    cwd: scopedCwd,
+                    descriptor: selection.providerDescriptor,
+                    router: providerRouter,
+                    palette: palette
                 )
             } else {
                 OrbitInspectorStateView(
@@ -578,45 +581,6 @@ struct OrbitMacSubagentWorkbenchView: View {
                 cwd: scopeCtx.validCwd ?? scopeCtx.effectiveCwd
             )
         }
-        .onChange(of: "\(parentHostId)::\(selection.parentAgentId ?? "")::\(selection.providerSubagentId ?? "")") { _, nextKey in
-            if nextKey != loadedProviderSubagentKey {
-                providerTurns = []
-                isLoadingProviderTurns = selection.providerSubagentId != nil
-                loadedProviderSubagentKey = nextKey
-            }
-        }
-        // Re-query provider-native subagent turns on every parent `TimelineChanged` (`parentStageRevision` / `parentStageLatestSeq`)!
-        .task(id: "prov::\(parentHostId)::\(selection.parentAgentId ?? "")::\(selection.providerSubagentId ?? "")::\(hostDetailRevision)::\(parentStageRevision)::\(parentStageLatestSeq)") {
-            guard let provId = selection.providerSubagentId,
-                  let pId = selection.parentAgentId,
-                  !parentHostId.isEmpty,
-                  let core = store.session?.core else {
-                providerTurns = []
-                isLoadingProviderTurns = false
-                return
-            }
-            let currentKey = "\(parentHostId)::\(pId)::\(provId)"
-            if currentKey != loadedProviderSubagentKey {
-                providerTurns = []
-                loadedProviderSubagentKey = currentKey
-            }
-            if providerTurns.isEmpty {
-                isLoadingProviderTurns = true
-            }
-            let fallbackSubtitle = selection.providerDescriptor?.subtitle
-            let turns: [FfiStageTurn] = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.openProviderSubagentTimeline(hostId: parentHostId, parentAgentId: pId, subagentId: provId)
-                return core.providerSubagentTurns(
-                    hostId: parentHostId,
-                    parentAgentId: pId,
-                    subagentId: provId,
-                    fallbackPrompt: fallbackSubtitle
-                )
-            }
-            guard !Task.isCancelled else { return }
-            providerTurns = turns
-            isLoadingProviderTurns = false
-        }
     }
 
     // MARK: - Clean StagePool Retain / Release (Zero `Task.sleep(UInt64.max / 2)`)
@@ -639,72 +603,6 @@ struct OrbitMacSubagentWorkbenchView: View {
         if let old = currentlyPinnedScope {
             store.stagePool.unpin(old, owner: pinOwnerId)
             currentlyPinnedScope = nil
-        }
-    }
-
-    // MARK: - Provider-Native Subagent Body
-
-    @ViewBuilder
-    private func providerNativeSubagentBody(
-        palette: OrbitPalette,
-        cwd: String,
-        parentAgentId: String,
-        subagentId: String,
-        descriptor: FfiProviderSubagentDescriptor?
-    ) -> some View {
-        let router = providerRouter
-        VStack(spacing: 0) {
-            if isLoadingProviderTurns && providerTurns.isEmpty {
-                OrbitInspectorStateView(
-                    kind: .loading,
-                    title: OrbitL10n.tr("Loading subagent transcript…"),
-                    palette: palette
-                )
-            } else if providerTurns.isEmpty {
-                OrbitInspectorStateView(
-                    kind: .empty,
-                    systemImage: "sparkles",
-                    title: descriptor?.title ?? subagentId,
-                    message: descriptor?.subtitle ?? OrbitL10n.tr("Waiting for delegated subagent turns…"),
-                    palette: palette
-                )
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(Array(providerTurns.enumerated()), id: \.element.key) { idx, turn in
-                            OrbitMacStageTurnCardView(
-                                turn: turn,
-                                cwd: cwd,
-                                density: preferences.density,
-                                isTurnActive: (descriptor?.status == .running) && (idx == providerTurns.count - 1),
-                                isLastTurn: idx == providerTurns.count - 1,
-                                isHighlighted: false,
-                                canForkWorktree: false,
-                                highlightQuery: "",
-                                router: router,
-                                agentId: parentAgentId,
-                                stepDisplayMode: preferences.stepDisplayMode,
-                                hasParentAgent: true
-                            )
-                        }
-                    }
-                    .padding(12)
-                }
-            }
-
-            OrbitMacHairline()
-            HStack(spacing: 6) {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.fgMuted)
-                Text(OrbitL10n.tr("Provider-managed subagent transcript (read-only)"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.fgMuted)
-                Spacer()
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(palette.drawer)
         }
     }
 
@@ -864,6 +762,140 @@ struct OrbitMacSubagentWorkbenchView: View {
             await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
                 core.interruptAgent(hostId: scope.hostId, agentId: scope.agentId)
             }
+        }
+    }
+}
+
+// MARK: - Isolated Provider-Native Subagent Transcript View (Coalesced Turn Polling + LazyVStack)
+
+private struct OrbitProviderNativeSubagentTranscriptView: View {
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var preferences: OrbitMacWindowPreferences
+    let parentHostId: String
+    let parentAgentId: String
+    let subagentId: String
+    let cwd: String
+    let descriptor: FfiProviderSubagentDescriptor?
+    let router: OrbitMacStageActionRouter
+    let palette: OrbitPalette
+
+    @State private var providerTurns: [FfiStageTurn] = []
+    @State private var isLoadingProviderTurns: Bool = false
+    @State private var loadedKey: String = ""
+
+    private var subagentKey: String {
+        "\(parentHostId)::\(parentAgentId)::\(subagentId)"
+    }
+
+    var body: some View {
+        // Parent stageStore observation is strictly isolated to provider-native subagents
+        // so managed subagent panes never invalidate on parent streaming deltas.
+        let parentScope = OrbitSessionScopeKey(hostId: parentHostId, agentId: parentAgentId)
+        let parentStage = store.stagePool.existingStore(for: parentScope)
+        let parentStageRevision = parentStage?.revision ?? 0
+        let parentStageLatestSeq = parentStage?.latestSeq ?? 0
+        let hostDetailRevision = store.fleet.hostDetailsById[parentHostId]?.revision ?? 0
+        let pollTaskId = "prov::\(subagentKey)::\(hostDetailRevision)::\(parentStageRevision)::\(parentStageLatestSeq)"
+
+        VStack(spacing: 0) {
+            if isLoadingProviderTurns && providerTurns.isEmpty {
+                OrbitInspectorStateView(
+                    kind: .loading,
+                    title: OrbitL10n.tr("Loading subagent transcript…"),
+                    palette: palette
+                )
+            } else if providerTurns.isEmpty {
+                OrbitInspectorStateView(
+                    kind: .empty,
+                    systemImage: "sparkles",
+                    title: descriptor?.title ?? subagentId,
+                    message: descriptor?.subtitle ?? OrbitL10n.tr("Waiting for delegated subagent turns…"),
+                    palette: palette
+                )
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(Array(providerTurns.enumerated()), id: \.element.key) { idx, turn in
+                            OrbitMacStageTurnCardView(
+                                turn: turn,
+                                cwd: cwd,
+                                density: preferences.density,
+                                isTurnActive: (descriptor?.status == .running) && (idx == providerTurns.count - 1),
+                                isLastTurn: idx == providerTurns.count - 1,
+                                isHighlighted: false,
+                                canForkWorktree: false,
+                                highlightQuery: "",
+                                router: router,
+                                agentId: parentAgentId,
+                                stepDisplayMode: preferences.stepDisplayMode,
+                                hasParentAgent: true
+                            )
+                        }
+                    }
+                    .padding(12)
+                }
+            }
+
+            OrbitMacHairline()
+            HStack(spacing: 6) {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.fgMuted)
+                Text(OrbitL10n.tr("Provider-managed subagent transcript (read-only)"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.fgMuted)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(palette.drawer)
+        }
+        .onChange(of: subagentKey) { _, nextKey in
+            if nextKey != loadedKey {
+                providerTurns = []
+                isLoadingProviderTurns = true
+                loadedKey = nextKey
+            }
+        }
+        .task(id: pollTaskId) {
+            guard !parentHostId.isEmpty, let core = store.session?.core else {
+                providerTurns = []
+                isLoadingProviderTurns = false
+                return
+            }
+            let currentKey = subagentKey
+            let isFirstLoadForKey = currentKey != loadedKey || providerTurns.isEmpty
+            if currentKey != loadedKey {
+                providerTurns = []
+                loadedKey = currentKey
+            }
+            if isFirstLoadForKey {
+                isLoadingProviderTurns = true
+            } else {
+                // Coalesce bursty parent streaming deltas (~120ms) to avoid hammering FFI turn queries.
+                do {
+                    try await Task.sleep(nanoseconds: 120_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+            }
+            let host = parentHostId
+            let parent = parentAgentId
+            let subId = subagentId
+            let fallbackSubtitle = descriptor?.subtitle
+            let turns: [FfiStageTurn] = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                core.openProviderSubagentTimeline(hostId: host, parentAgentId: parent, subagentId: subId)
+                return core.providerSubagentTurns(
+                    hostId: host,
+                    parentAgentId: parent,
+                    subagentId: subId,
+                    fallbackPrompt: fallbackSubtitle
+                )
+            }
+            guard !Task.isCancelled, subagentKey == currentKey else { return }
+            providerTurns = turns
+            isLoadingProviderTurns = false
         }
     }
 }

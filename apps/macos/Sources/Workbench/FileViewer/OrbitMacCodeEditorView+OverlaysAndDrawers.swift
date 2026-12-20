@@ -36,7 +36,7 @@ extension OrbitMacCodeEditorView {
 
     @ViewBuilder
     func conflictBannerStrip(message: String, palette: OrbitPalette) -> some View {
-        HStack(spacing: 8) {
+        let messageContent = HStack(spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 11))
                 .foregroundStyle(palette.warning)
@@ -44,7 +44,9 @@ extension OrbitMacCodeEditorView {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(palette.fgPrimary)
                 .lineLimit(2)
-            Spacer(minLength: 6)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        let buttons = HStack(spacing: 6) {
             Button(OrbitL10n.tr("Copy Mine")) {
                 let pb = NSPasteboard.general
                 pb.clearContents()
@@ -73,8 +75,24 @@ extension OrbitMacCodeEditorView {
             .tint(palette.warning)
             .controlSize(.mini)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .fixedSize()
+
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                messageContent
+                Spacer(minLength: 6)
+                buttons
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                messageContent
+                HStack(spacing: 6) {
+                    Spacer(minLength: 0)
+                    buttons
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .background(palette.warning.opacity(0.11))
     }
 
@@ -671,29 +689,50 @@ extension OrbitMacCodeEditorView {
         }()
 
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(OrbitL10n.fmt("Diagnostics (%d)", diagnostics.count))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.fgPrimary)
+            let filterControl = OrbitInspectorSegmentedControl(
+                segments: [
+                    .init(value: "all", label: OrbitL10n.tr("All")),
+                    .init(value: "error", label: OrbitL10n.tr("Errors"), countBadge: errorCount > 0 ? "\(errorCount)" : nil),
+                    .init(value: "warning", label: OrbitL10n.tr("Warnings"), countBadge: warningCount > 0 ? "\(warningCount)" : nil),
+                ],
+                selection: $diagnosticsSeverityFilter,
+                palette: palette
+            )
+            .fixedSize()
 
-                OrbitInspectorSegmentedControl(
-                    segments: [
-                        .init(value: "all", label: OrbitL10n.tr("All")),
-                        .init(value: "error", label: OrbitL10n.tr("Errors"), countBadge: errorCount > 0 ? "\(errorCount)" : nil),
-                        .init(value: "warning", label: OrbitL10n.tr("Warnings"), countBadge: warningCount > 0 ? "\(warningCount)" : nil),
-                    ],
-                    selection: $diagnosticsSeverityFilter,
-                    palette: palette
-                )
-
-                Spacer()
-
-                OrbitInspectorIconButton(systemName: "xmark", palette: palette, size: 18, iconSize: 9) {
-                    isDiagnosticsDrawerOpen = false
-                }
+            let closeButton = OrbitInspectorIconButton(systemName: "xmark", palette: palette, size: 18, iconSize: 10) {
+                isDiagnosticsDrawerOpen = false
             }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text(OrbitL10n.fmt("Diagnostics (%d)", diagnostics.count))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                    filterControl
+                    Spacer(minLength: 4)
+                    closeButton
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(OrbitL10n.fmt("Diagnostics (%d)", diagnostics.count))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        closeButton
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        filterControl
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+            }
             .background(palette.drawer)
 
             OrbitMacHairline()

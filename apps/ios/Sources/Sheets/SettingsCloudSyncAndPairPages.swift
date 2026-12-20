@@ -12,6 +12,7 @@ struct OrbitSettingsPairHostPage: View {
     @State private var isPairing: Bool = false
     @State private var errorMessage: String? = nil
     @State private var isMounted: Bool = true
+    @State private var syncPairTask: Task<Void, Never>? = nil
 
     private var trimmedUri: String {
         pairUriInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -119,9 +120,13 @@ struct OrbitSettingsPairHostPage: View {
         .navigationTitle(OrbitL10n.tr("Pair New Host"))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { isMounted = true }
-        .onDisappear { isMounted = false }
+        .onDisappear {
+            isMounted = false
+            syncPairTask?.cancel()
+            syncPairTask = nil
+        }
         .sheet(isPresented: $isScannerSheetPresented) {
-            QrPairSheet(store: store)
+            QrPairSheet(store: store, onPaired: onPaired)
                 .environment(\.orbitPalette, palette)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
@@ -135,13 +140,18 @@ struct OrbitSettingsPairHostPage: View {
         errorMessage = nil
         OrbitHaptics.trigger(.action)
         if uri.lowercased().hasPrefix("orbit://sync") {
-            let ok = store.handleScannedOrPastedUri(uri)
-            isPairing = false
-            if ok {
-                pairUriInput = ""
-                onPaired()
-            } else {
-                errorMessage = store.lastError ?? OrbitL10n.tr("Invalid pairing or sync URI.")
+            syncPairTask?.cancel()
+            syncPairTask = Task { @MainActor in
+                let result = await store.importCloudSyncDeviceLinkAsync(uri: uri)
+                guard !Task.isCancelled, isMounted else { return }
+                isPairing = false
+                syncPairTask = nil
+                if result.ok {
+                    pairUriInput = ""
+                    onPaired()
+                } else {
+                    errorMessage = result.error ?? store.lastError ?? OrbitL10n.tr("Invalid pairing or sync URI.")
+                }
             }
             return
         }
@@ -328,7 +338,7 @@ struct OrbitSettingsCloudSyncPage: View {
             HStack(spacing: OrbitSpacing.sm) {
                 Button {
                     if let url = URL(string: flow.authorizeUrl) {
-                        UIApplication.shared.open(url)
+                        OrbitExternalLinkRouter.open(url, mode: .externalBrowser)
                     }
                 } label: {
                     Text(OrbitL10n.tr("Reopen Browser"))

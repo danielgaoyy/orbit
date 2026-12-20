@@ -59,24 +59,51 @@ final class OrbitMacDisclosureCoordinator {
 @MainActor
 enum OrbitStepTracePresentationCache {
     private final class StringArrayBox: NSObject {
+        let key: String
+        let raw: String
         let value: [String]
-        init(_ value: [String]) { self.value = value }
+        init(key: String, raw: String, value: [String]) {
+            self.key = key
+            self.raw = raw
+            self.value = value
+        }
     }
 
     private final class PeerArgsBox: NSObject {
+        let raw: String
         let recipient: String?
         let message: String?
-        init(recipient: String?, message: String?) {
+        init(raw: String, recipient: String?, message: String?) {
+            self.raw = raw
             self.recipient = recipient
             self.message = message
         }
     }
 
     private final class DirectAgentMsgBox: NSObject {
+        let text: String
+        let sourceAgentId: String?
+        let sourceHostId: String?
+        let sourceTitle: String?
+        let event: String?
         let presentation: OrbitDirectAgentMessagePresentation
         let resolvedBody: String
         let preview: String
-        init(presentation: OrbitDirectAgentMessagePresentation, resolvedBody: String, preview: String) {
+        init(
+            text: String,
+            sourceAgentId: String?,
+            sourceHostId: String?,
+            sourceTitle: String?,
+            event: String?,
+            presentation: OrbitDirectAgentMessagePresentation,
+            resolvedBody: String,
+            preview: String
+        ) {
+            self.text = text
+            self.sourceAgentId = sourceAgentId
+            self.sourceHostId = sourceHostId
+            self.sourceTitle = sourceTitle
+            self.event = event
             self.presentation = presentation
             self.resolvedBody = resolvedBody
             self.preview = preview
@@ -84,9 +111,11 @@ enum OrbitStepTracePresentationCache {
     }
 
     private final class CleanReportBox: NSObject {
+        let text: String
         let cleanBody: String
         let preview: String
-        init(cleanBody: String, preview: String) {
+        init(text: String, cleanBody: String, preview: String) {
+            self.text = text
             self.cleanBody = cleanBody
             self.preview = preview
         }
@@ -100,8 +129,34 @@ enum OrbitStepTracePresentationCache {
     }
 
     private final class GenericToolClassBox: NSObject {
+        let toolName: String
+        let argumentsJson: String
         let value: GenericToolClassification
-        init(_ value: GenericToolClassification) { self.value = value }
+        init(toolName: String, argumentsJson: String, value: GenericToolClassification) {
+            self.toolName = toolName
+            self.argumentsJson = argumentsJson
+            self.value = value
+        }
+    }
+
+    private static let purgeHookRegistration: Void = {
+        OrbitDesignCacheManager.registerPurgeHook("OrbitStepTracePresentationCache") {
+            Task { @MainActor in
+                OrbitStepTracePresentationCache.clearAll()
+            }
+        }
+    }()
+
+    private static func ensurePurgeHookRegistered() {
+        _ = purgeHookRegistration
+    }
+
+    static func clearAll() {
+        stringArrayCache.removeAllObjects()
+        peerArgsCache.removeAllObjects()
+        directAgentMsgCache.removeAllObjects()
+        cleanReportCache.removeAllObjects()
+        genericToolClassCache.removeAllObjects()
     }
 
     private static let stringArrayCache: NSCache<NSString, StringArrayBox> = {
@@ -135,8 +190,11 @@ enum OrbitStepTracePresentationCache {
     }()
 
     static func classifyGenericTool(toolName: String, argumentsJson: String) -> GenericToolClassification {
+        ensurePurgeHookRegistered()
         let key = "\(toolName):\(argumentsJson.hashValue):\(argumentsJson.utf8.count)" as NSString
-        if let hit = genericToolClassCache.object(forKey: key) {
+        if let hit = genericToolClassCache.object(forKey: key),
+           hit.toolName == toolName,
+           hit.argumentsJson == argumentsJson {
             return hit.value
         }
         let resolved: GenericToolClassification
@@ -155,13 +213,19 @@ enum OrbitStepTracePresentationCache {
         } else {
             resolved = .standard
         }
-        genericToolClassCache.setObject(GenericToolClassBox(resolved), forKey: key)
+        genericToolClassCache.setObject(
+            GenericToolClassBox(toolName: toolName, argumentsJson: argumentsJson, value: resolved),
+            forKey: key
+        )
         return resolved
     }
 
     static func stringArray(key: String, fromJson raw: String) -> [String] {
+        ensurePurgeHookRegistered()
         let cacheKey = "\(key):\(raw.hashValue):\(raw.utf8.count)" as NSString
-        if let hit = stringArrayCache.object(forKey: cacheKey) {
+        if let hit = stringArrayCache.object(forKey: cacheKey),
+           hit.key == key,
+           hit.raw == raw {
             return hit.value
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -178,20 +242,21 @@ enum OrbitStepTracePresentationCache {
         } else {
             parsed = []
         }
-        stringArrayCache.setObject(StringArrayBox(parsed), forKey: cacheKey)
+        stringArrayCache.setObject(StringArrayBox(key: key, raw: raw, value: parsed), forKey: cacheKey)
         return parsed
     }
 
     static func peerMessageArgs(_ raw: String) -> (recipient: String?, message: String?) {
+        ensurePurgeHookRegistered()
         let cacheKey = "\(raw.hashValue):\(raw.utf8.count)" as NSString
-        if let hit = peerArgsCache.object(forKey: cacheKey) {
+        if let hit = peerArgsCache.object(forKey: cacheKey), hit.raw == raw {
             return (hit.recipient, hit.message)
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("{"),
               let data = trimmed.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            peerArgsCache.setObject(PeerArgsBox(recipient: nil, message: nil), forKey: cacheKey)
+            peerArgsCache.setObject(PeerArgsBox(raw: raw, recipient: nil, message: nil), forKey: cacheKey)
             return (nil, nil)
         }
         func firstString(_ keys: [String]) -> String? {
@@ -205,7 +270,7 @@ enum OrbitStepTracePresentationCache {
         }
         let recipient = firstString(["Recipient", "recipient", "agent_id", "target_agent_id", "to", "peer"])
         let message = firstString(["Message", "message", "prompt", "text", "content"])
-        peerArgsCache.setObject(PeerArgsBox(recipient: recipient, message: message), forKey: cacheKey)
+        peerArgsCache.setObject(PeerArgsBox(raw: raw, recipient: recipient, message: message), forKey: cacheKey)
         return (recipient, message)
     }
 
@@ -216,8 +281,14 @@ enum OrbitStepTracePresentationCache {
         sourceTitle: String?,
         event: String?
     ) -> (presentation: OrbitDirectAgentMessagePresentation, resolvedBody: String, preview: String) {
+        ensurePurgeHookRegistered()
         let key = "\(text.hashValue):\(text.utf8.count):\(sourceAgentId ?? ""):\(sourceHostId ?? ""):\(sourceTitle ?? ""):\(event ?? "")" as NSString
-        if let hit = directAgentMsgCache.object(forKey: key) {
+        if let hit = directAgentMsgCache.object(forKey: key),
+           hit.text == text,
+           hit.sourceAgentId == sourceAgentId,
+           hit.sourceHostId == sourceHostId,
+           hit.sourceTitle == sourceTitle,
+           hit.event == event {
             return (hit.presentation, hit.resolvedBody, hit.preview)
         }
         let cleaned = OrbitStageParityLogic.extractDirectAgentMessagePresentation(
@@ -232,20 +303,30 @@ enum OrbitStepTracePresentationCache {
             : cleaned.cleanText
         let preview = OrbitStageParityLogic.formatCleanAgentMessagePreview(resolvedBody)
         directAgentMsgCache.setObject(
-            DirectAgentMsgBox(presentation: cleaned, resolvedBody: resolvedBody, preview: preview),
+            DirectAgentMsgBox(
+                text: text,
+                sourceAgentId: sourceAgentId,
+                sourceHostId: sourceHostId,
+                sourceTitle: sourceTitle,
+                event: event,
+                presentation: cleaned,
+                resolvedBody: resolvedBody,
+                preview: preview
+            ),
             forKey: key
         )
         return (cleaned, resolvedBody, preview)
     }
 
     static func cleanFinishReport(text: String) -> (cleanBody: String, preview: String) {
+        ensurePurgeHookRegistered()
         let key = "\(text.hashValue):\(text.utf8.count)" as NSString
-        if let hit = cleanReportCache.object(forKey: key) {
+        if let hit = cleanReportCache.object(forKey: key), hit.text == text {
             return (hit.cleanBody, hit.preview)
         }
         let cleanBody = OrbitStageParityLogic.extractCleanAgentMessageBody(text)
         let preview = OrbitStageParityLogic.formatCleanAgentMessagePreview(cleanBody)
-        cleanReportCache.setObject(CleanReportBox(cleanBody: cleanBody, preview: preview), forKey: key)
+        cleanReportCache.setObject(CleanReportBox(text: text, cleanBody: cleanBody, preview: preview), forKey: key)
         return (cleanBody, preview)
     }
 }
@@ -510,31 +591,23 @@ struct OrbitMacPulsingLucideIcon: View {
     var size: CGFloat = 13
     let isActive: Bool
 
-    @State private var dimmed: Bool = false
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        OrbitLucideIcon(glyph, size: round(size))
-            .opacity(isActive && dimmed ? 0.42 : 1.0)
-            .onAppear {
-                syncPulse()
-            }
-            .onChange(of: isActive) { _, _ in
-                syncPulse()
-            }
-            .onDisappear {
-                dimmed = false
-            }
-    }
-
-    private func syncPulse() {
-        if isActive {
-            withAnimation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true)) {
-                dimmed = true
-            }
+        let roundedSize = round(size)
+        let shouldAnimate = isActive && !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
+        if shouldAnimate {
+            OrbitMacGpuPulsingLucideView(
+                glyph: glyph,
+                size: roundedSize,
+                color: NSColor(palette.fgMuted),
+                isAnimating: true
+            )
+            .frame(width: roundedSize, height: roundedSize)
+            .accessibilityHidden(true)
         } else {
-            withAnimation(nil) {
-                dimmed = false
-            }
+            OrbitLucideIcon(glyph, size: roundedSize)
         }
     }
 }

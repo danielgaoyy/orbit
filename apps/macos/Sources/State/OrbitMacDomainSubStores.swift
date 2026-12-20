@@ -71,9 +71,11 @@ public final class OrbitMacUIState {
     // ZERO `@Observable` invalidations across Inspector tab pills and FilesExplorer!
     public static let maxCachedFilePreviews: Int = 24
     @ObservationIgnored
-    private var rawDirtyFileDraftsByKey: [String: String] = [:]
+    var rawDirtyFileDraftsByKey: [String: String] = [:]
+    @ObservationIgnored
+    public var dirtyFileEtagByKey: [String: String] = [:]
     public private(set) var dirtyFileDraftsVersion: UInt64 = 0
-    public private(set) var dirtyFileKeys: Set<String> = [] {
+    public internal(set) var dirtyFileKeys: Set<String> = [] {
         didSet {
             if oldValue != dirtyFileKeys {
                 dirtyFileDraftsVersion &+= 1
@@ -89,6 +91,7 @@ public final class OrbitMacUIState {
         set {
             rawDirtyFileDraftsByKey = newValue
             let nextKeys = Set(newValue.keys)
+            dirtyFileEtagByKey = dirtyFileEtagByKey.filter { nextKeys.contains($0.key) }
             if dirtyFileKeys != nextKeys {
                 dirtyFileKeys = nextKeys
             }
@@ -114,7 +117,7 @@ public final class OrbitMacUIState {
     public var cloudAuthLastError: String?
 
     @ObservationIgnored
-    private var filePreviewOrder: [String] = []
+    var filePreviewOrder: [String] = []
     @ObservationIgnored
     var toastDismissTask: Task<Void, Never>?
     @ObservationIgnored
@@ -137,16 +140,30 @@ public final class OrbitMacUIState {
         dirtyFileKeys.contains(key)
     }
 
-    public func setDirtyFileDraft(_ content: String, forKey key: String) {
+    public func setDirtyFileDraft(_ content: String, etag: String? = nil, forKey key: String) {
         let wasDirty = rawDirtyFileDraftsByKey[key] != nil
         rawDirtyFileDraftsByKey[key] = content
+        if let etag {
+            if etag.isEmpty {
+                dirtyFileEtagByKey.removeValue(forKey: key)
+            } else {
+                dirtyFileEtagByKey[key] = etag
+            }
+        } else if !wasDirty {
+            dirtyFileEtagByKey.removeValue(forKey: key)
+        }
         if !wasDirty {
             dirtyFileKeys.insert(key)
         }
     }
 
+    public func etagForDirtyFile(forKey key: String) -> String? {
+        dirtyFileEtagByKey[key]
+    }
+
     @discardableResult
     public func removeDirtyFileDraft(forKey key: String) -> String? {
+        dirtyFileEtagByKey.removeValue(forKey: key)
         guard let removed = rawDirtyFileDraftsByKey.removeValue(forKey: key) else { return nil }
         dirtyFileKeys.remove(key)
         return removed
@@ -157,6 +174,12 @@ public final class OrbitMacUIState {
         guard !cleanPrefix.isEmpty else { return }
         let matching = rawDirtyFileDraftsByKey.keys.filter {
             $0 == cleanPrefix || $0.hasPrefix(cleanPrefix + "/")
+        }
+        let matchingEtags = dirtyFileEtagByKey.keys.filter {
+            $0 == cleanPrefix || $0.hasPrefix(cleanPrefix + "/")
+        }
+        for key in matchingEtags {
+            dirtyFileEtagByKey.removeValue(forKey: key)
         }
         guard !matching.isEmpty else { return }
         for key in matching {
@@ -172,6 +195,14 @@ public final class OrbitMacUIState {
         let cleanOld = oldPrefix.hasSuffix("/") ? String(oldPrefix.dropLast()) : oldPrefix
         let cleanNew = newPrefix.hasSuffix("/") ? String(newPrefix.dropLast()) : newPrefix
         guard !cleanOld.isEmpty, cleanOld != cleanNew else { return }
+        let matchingEtags = dirtyFileEtagByKey.keys.filter {
+            $0 == cleanOld || $0.hasPrefix(cleanOld + "/")
+        }
+        for key in matchingEtags {
+            guard let etag = dirtyFileEtagByKey.removeValue(forKey: key) else { continue }
+            let suffix = String(key.dropFirst(cleanOld.count))
+            dirtyFileEtagByKey[cleanNew + suffix] = etag
+        }
         let matching = rawDirtyFileDraftsByKey.keys.filter {
             $0 == cleanOld || $0.hasPrefix(cleanOld + "/")
         }
@@ -331,6 +362,7 @@ public final class OrbitMacUIState {
         lastArchivedUndo = nil
         clearFilePreviews()
         rawDirtyFileDraftsByKey.removeAll()
+        dirtyFileEtagByKey.removeAll()
         if !dirtyFileKeys.isEmpty { dirtyFileKeys.removeAll() }
         if !staleFileKeys.isEmpty { staleFileKeys.removeAll() }
         terminalTabsByHost.removeAll()
@@ -458,6 +490,7 @@ public final class OrbitMacWorkbenchDomainStore {
 
     // Scoped reactive keyed caches for Primary + Secondary split Inspector & pinned cross-workspace tabs
     public var workspaceFilesByKey: [String: [String]] = [:]
+    public var workspaceFilesRevisionByKey: [String: UInt64] = [:]
     public var workspaceFilesPhaseByKey: [String: OrbitLoadPhase] = [:]
     public var gitReviewByModeKey: [String: FfiGitReviewSnapshot] = [:]
     public var gitReviewPhaseByKey: [String: OrbitLoadPhase] = [:]
@@ -568,6 +601,8 @@ public final class OrbitMacWorkbenchDomainStore {
     var artifactDetailOrder: [String] = []
     @ObservationIgnored
     var pendingUntrackedDiffPathsByWorkspaceKey: [String: Set<String>] = [:]
+    @ObservationIgnored
+    public var sideQuestionDraftByThreadKey: [String: String] = [:]
     @ObservationIgnored
     var sideQuestionDeltaPendingByThreadKey: [String: [String: String]] = [:]
     @ObservationIgnored
@@ -709,6 +744,13 @@ public final class OrbitMacWorkbenchDomainStore {
         filePreviewErrorByKey = updated
     }
 
+    public func setWorkspaceFiles(_ files: [String], forKey key: String) {
+        if workspaceFilesByKey[key] != files {
+            workspaceFilesByKey[key] = files
+            workspaceFilesRevisionByKey[key, default: 0] &+= 1
+        }
+    }
+
     public func cleanupScopeState(scopeKey: String) {
         isLaunchpadActiveByScopeKey.removeValue(forKey: scopeKey)
         reviewCommentsByScopeKey.removeValue(forKey: scopeKey)
@@ -716,14 +758,29 @@ public final class OrbitMacWorkbenchDomainStore {
         reviewViewStateByScopeKey.removeValue(forKey: scopeKey)
         reviewViewStateOrder.removeAll(where: { $0 == scopeKey })
         let threadPrefix = "\(scopeKey)::"
-        for key in Array(sideQuestionMetaByThreadKey.keys) where key.hasPrefix(threadPrefix) {
+        var threadKeys = Set<String>()
+        for k in sideQuestionMetaByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+        for k in pendingSideQuestionContextByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+        for k in sideQuestionPendingQuotesByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+        for k in sideQuestionPendingAttachmentsByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+        for k in sideQuestionModelOverrideByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+        for k in sideQuestionDraftByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+        for k in sideQuestionDeltaPendingByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+        for k in sideQuestionFlushTaskByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+        for k in sideQuestionFlushTokenByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+        for k in sideQuestionGenerationByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+
+        for key in threadKeys {
+            sideQuestionFlushTaskByThreadKey.removeValue(forKey: key)?.cancel()
             sideQuestionMetaByThreadKey.removeValue(forKey: key)
             pendingSideQuestionContextByThreadKey.removeValue(forKey: key)
             sideQuestionPendingQuotesByThreadKey.removeValue(forKey: key)
             sideQuestionPendingAttachmentsByThreadKey.removeValue(forKey: key)
             sideQuestionModelOverrideByThreadKey.removeValue(forKey: key)
-            sideQuestionFlushTaskByThreadKey.removeValue(forKey: key)?.cancel()
+            sideQuestionDraftByThreadKey.removeValue(forKey: key)
             sideQuestionDeltaPendingByThreadKey.removeValue(forKey: key)
+            sideQuestionFlushTokenByThreadKey.removeValue(forKey: key)
+            sideQuestionGenerationByThreadKey.removeValue(forKey: key)
         }
     }
 
@@ -740,6 +797,7 @@ public final class OrbitMacWorkbenchDomainStore {
         }()
         if workspaceFilesByKey.count > 8 {
             workspaceFilesByKey = workspaceFilesByKey.filter { $0.key == keepWsKey }
+            workspaceFilesRevisionByKey = workspaceFilesRevisionByKey.filter { $0.key == keepWsKey }
             workspaceFilesPhaseByKey = workspaceFilesPhaseByKey.filter { $0.key == keepWsKey }
         }
         if gitReviewByModeKey.count > 8 {
@@ -799,6 +857,7 @@ public final class OrbitMacWorkbenchDomainStore {
         sideQuestionDeltaPendingByThreadKey.removeAll()
         sideQuestionFlushTokenByThreadKey.removeAll()
         sideQuestionGenerationByThreadKey.removeAll()
+        sideQuestionDraftByThreadKey.removeAll()
         inFlightWorkspaceFilesKeys.removeAll()
         inFlightGitReviewModeKeys.removeAll()
         inFlightWorkspaceBoardKeys.removeAll()
@@ -808,6 +867,7 @@ public final class OrbitMacWorkbenchDomainStore {
         pendingUntrackedDiffPathsByWorkspaceKey.removeAll()
 
         workspaceFilesByKey.removeAll()
+        workspaceFilesRevisionByKey.removeAll()
         workspaceFilesPhaseByKey.removeAll()
         gitReviewByModeKey.removeAll()
         gitReviewPhaseByKey.removeAll()

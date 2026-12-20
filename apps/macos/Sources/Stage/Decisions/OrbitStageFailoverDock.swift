@@ -48,6 +48,7 @@ public struct OrbitMacStageFailoverDock: View {
         let connectionState: FfiConnectionState?
         let agentProvider: FfiProviderKind?
         let agentAttentionLabel: String?
+        let agentStatusLabel: String?
         let agentWaitingOn: FfiAgentWaitingSummary?
         let quotaSignatures: [QuotaTriggerSignature]
         let isAccountLoginModalOpen: Bool
@@ -85,6 +86,7 @@ public struct OrbitMacStageFailoverDock: View {
             connectionState: detail?.host.connectionState,
             agentProvider: agent?.provider,
             agentAttentionLabel: agent?.attentionLabel,
+            agentStatusLabel: agent?.statusLabel,
             agentWaitingOn: agent?.waitingOn,
             quotaSignatures: quotaSignatures,
             isAccountLoginModalOpen: store.ui.accountLoginRequest != nil
@@ -92,7 +94,7 @@ public struct OrbitMacStageFailoverDock: View {
     }
 
     /// Gates `fetchAccountSlotsSnapshot` strictly on actual quota depletion, probe error,
-    /// failover/rate-limit attention signals, or open account login flows (`P2-PERF-05`).
+    /// failover/rate-limit attention/status signals, or open account login flows (`P2-PERF-05`).
     private static func hasFailoverAttentionSignal(_ key: FailoverTriggerKey) -> Bool {
         if key.isAccountLoginModalOpen {
             return true
@@ -104,13 +106,19 @@ public struct OrbitMacStageFailoverDock: View {
         }) {
             return true
         }
+        let keywords = [
+            "quota", "rate", "limit", "exhaust", "account", "slot",
+            "failover", "backoff", "pause", "reconcile", "login", "auth", "credit", "429"
+        ]
         if let rawLabel = key.agentAttentionLabel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !rawLabel.isEmpty {
-            let keywords = [
-                "quota", "rate", "limit", "exhaust", "account", "slot",
-                "failover", "backoff", "pause", "reconcile", "login", "auth", "credit", "429"
-            ]
-            if keywords.contains(where: { rawLabel.contains($0) }) {
+            if rawLabel == "error" || keywords.contains(where: { rawLabel.contains($0) }) {
+                return true
+            }
+        }
+        if let rawStatus = key.agentStatusLabel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawStatus.isEmpty {
+            if keywords.contains(where: { rawStatus.contains($0) }) {
                 return true
             }
         }
@@ -175,6 +183,7 @@ public struct OrbitMacStageFailoverDock: View {
                 trackedScopeKey = currentScopeKey
                 isDismissedLocally = false
                 lastFailoverEpoch = 0
+                snapshot = nil
             }
             guard !hostId.isEmpty, !agentId.isEmpty else {
                 snapshot = nil
@@ -183,10 +192,9 @@ public struct OrbitMacStageFailoverDock: View {
             let hasActiveFailoverInSnapshot = snapshot?.activeFailovers.contains(where: {
                 $0.agentId == agentId && $0.status.isActive
             }) == true
-            guard hasActiveFailoverInSnapshot || Self.hasFailoverAttentionSignal(triggerKey) else {
-                if scopeChanged {
-                    snapshot = nil
-                }
+            // Always run one initial in-memory FFI read on scope change so an already-active
+            // failover state surfaces immediately even before a new attention/quota signal arrives.
+            guard scopeChanged || hasActiveFailoverInSnapshot || Self.hasFailoverAttentionSignal(triggerKey) else {
                 return
             }
             await refreshFailoverSnapshot()
@@ -209,10 +217,12 @@ public struct OrbitMacStageFailoverDock: View {
     }
 
     private func refreshFailoverSnapshot() async {
-        let loaded = await store.fetchAccountSlotsSnapshot(hostId: hostId)
-        guard !Task.isCancelled else { return }
+        let expectedHostId = hostId
+        let expectedAgentId = agentId
+        let loaded = await store.fetchAccountSlotsSnapshot(hostId: expectedHostId)
+        guard !Task.isCancelled, hostId == expectedHostId, agentId == expectedAgentId else { return }
         snapshot = loaded
-        if let nextFailover = loaded?.activeFailovers.first(where: { $0.agentId == agentId }),
+        if let nextFailover = loaded?.activeFailovers.first(where: { $0.agentId == expectedAgentId }),
            nextFailover.epoch != lastFailoverEpoch {
             lastFailoverEpoch = nextFailover.epoch
             isDismissedLocally = false
@@ -628,25 +638,32 @@ public struct OrbitMacStageFailoverDock: View {
 
     private func triggerFailoverAction(key: String, targetSlotId: String?, action: String) {
         guard busyActionKey == nil else { return }
+        let expectedHostId = hostId
+        let expectedAgentId = agentId
         busyActionKey = key
         Task { @MainActor in
+            defer { busyActionKey = nil }
             await store.reconcileFailover(
-                hostId: hostId,
-                agentId: agentId,
+                hostId: expectedHostId,
+                agentId: expectedAgentId,
                 targetSlotId: targetSlotId,
                 action: action
             )
-            let updated = await store.fetchAccountSlotsSnapshot(hostId: hostId)
+            let updated = await store.fetchAccountSlotsSnapshot(hostId: expectedHostId)
+            guard hostId == expectedHostId else { return }
             snapshot = updated
-            busyActionKey = nil
         }
     }
 
     private func triggerRefreshLogin(for failover: OrbitStageFailoverState) {
         guard busyActionKey == nil else { return }
+        let expectedHostId = hostId
+        let expectedAgentId = agentId
         busyActionKey = "refresh"
         Task { @MainActor in
-            let latestSnap = await store.refreshQuotasAndAccountSlotsSnapshot(hostId: hostId)
+            defer { busyActionKey = nil }
+            let latestSnap = await store.refreshQuotasAndAccountSlotsSnapshot(hostId: expectedHostId)
+            guard hostId == expectedHostId else { return }
             snapshot = latestSnap
             let latestSlots = latestSnap?.slots ?? []
             let latestQuotas = OrbitStageFailoverLogic.convertQuotas(hostDetail?.quotas ?? [])
@@ -656,16 +673,17 @@ public struct OrbitMacStageFailoverDock: View {
                 quotas: latestQuotas
             ) {
                 await store.reconcileFailover(
-                    hostId: hostId,
-                    agentId: agentId,
+                    hostId: expectedHostId,
+                    agentId: expectedAgentId,
                     targetSlotId: targetSlot,
                     action: failover.status == .pausedPartialTurn ? "switch_and_resume" : "switch"
                 )
-                snapshot = await store.fetchAccountSlotsSnapshot(hostId: hostId)
+                let refreshed = await store.fetchAccountSlotsSnapshot(hostId: expectedHostId)
+                guard hostId == expectedHostId else { return }
+                snapshot = refreshed
             } else {
                 store.showToast(OrbitL10n.tr("Refreshed account quotas"), style: .info)
             }
-            busyActionKey = nil
         }
     }
 

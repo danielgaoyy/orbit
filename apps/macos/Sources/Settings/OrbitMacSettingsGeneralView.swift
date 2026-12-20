@@ -547,9 +547,7 @@ struct OrbitMacSettingsGeneralView: View {
             HStack {
                 Text(OrbitL10n.tr("Workspace Language Servers (LSP)"))
                 Spacer()
-                if let host = OrbitSettingsHostScope.hostCard(for: effectiveHostId, store: store) {
-                    OrbitSettingsStatusBadge(text: host.displayName, tone: .neutral)
-                }
+                OrbitSettingsInlineHostPickerMenu(store: store, selectedHostId: effectiveHostId)
             }
         }
         .orbitSettingsScrollAnchor("settings.subTabLsp", highlightedId: highlightedSettingId)
@@ -713,6 +711,58 @@ struct OrbitMacSettingsGeneralView: View {
         case "error": return OrbitL10n.tr("Error")
         case "stopped": return OrbitL10n.tr("Idle")
         default: return OrbitL10n.tr("Unavailable")
+        }
+    }
+}
+
+/// Compact inline host switcher used in host-scoped General Settings section headers (LSP, Mobile Push)
+/// so users can target any fleet host without leaving General Settings or losing scroll position.
+struct OrbitSettingsInlineHostPickerMenu: View {
+    @Bindable var store: OrbitMacAppStore
+    let selectedHostId: String?
+
+    var body: some View {
+        let hosts = store.fleet.hosts
+        let activeHost = OrbitSettingsHostScope.hostCard(for: selectedHostId, store: store)
+        if hosts.count > 1 {
+            Menu {
+                ForEach(hosts, id: \.hostId) { host in
+                    let badge = OrbitSettingsHostBadge.transportLabel(for: host)
+                    Toggle(
+                        "\(host.displayName) · \(badge)",
+                        isOn: Binding(
+                            get: { host.hostId == activeHost?.hostId },
+                            set: { selected in
+                                if selected {
+                                    store.ui.settingsHostId = host.hostId
+                                }
+                            }
+                        )
+                    )
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    if let activeHost {
+                        OrbitSettingsHostStatusDot(state: activeHost.connectionState, size: 6)
+                        Text(activeHost.displayName)
+                            .font(.system(size: 11, weight: .medium))
+                    } else {
+                        Text(OrbitL10n.tr("Select Host"))
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(OrbitL10n.tr("Switch target host for this section"))
+        } else if let activeHost {
+            OrbitSettingsStatusBadge(text: activeHost.displayName, tone: .neutral)
         }
     }
 }

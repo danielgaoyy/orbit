@@ -566,7 +566,7 @@ public final class OrbitAnimatedAvatarNSView: NSView {
     private var isEffectivelyVisible: Bool {
         guard desiredMotionMode != nil, !isHiddenOrHasHiddenAncestor else { return false }
         guard let window else { return false }
-        guard window.isVisible, !window.isMiniaturized, !NSApp.isHidden else { return false }
+        guard window.isVisible, !window.isMiniaturized, !(NSApp?.isHidden ?? false) else { return false }
         guard window.occlusionState.contains(.visible) else { return false }
         guard bounds.width > 0, bounds.height > 0 else { return false }
         return !visibleRect.isEmpty
@@ -596,12 +596,14 @@ public final class OrbitAnimatedAvatarNSView: NSView {
         observerTokens.append(
             center.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: window, queue: .main, using: syncBlock)
         )
-        observerTokens.append(
-            center.addObserver(forName: NSApplication.didHideNotification, object: NSApp, queue: .main, using: syncBlock)
-        )
-        observerTokens.append(
-            center.addObserver(forName: NSApplication.didUnhideNotification, object: NSApp, queue: .main, using: syncBlock)
-        )
+        if let app = NSApp {
+            observerTokens.append(
+                center.addObserver(forName: NSApplication.didHideNotification, object: app, queue: .main, using: syncBlock)
+            )
+            observerTokens.append(
+                center.addObserver(forName: NSApplication.didUnhideNotification, object: app, queue: .main, using: syncBlock)
+            )
+        }
 
         if let clipView = enclosingScrollView?.contentView {
             if !clipView.postsBoundsChangedNotifications {
@@ -663,7 +665,9 @@ private final class OrbitAnimatedAvatarUIView: UIView {
     private let rig = OrbitAvatarRigLayerController(isTopDown: true)
     private var desiredMotionMode: OrbitSubagentAvatarMotionMode?
     private var configuredSize: CGFloat = 24
+    private var lastVisible: Bool?
     nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var scrollOffsetObservation: NSKeyValueObservation?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -677,6 +681,8 @@ private final class OrbitAnimatedAvatarUIView: UIView {
     }
 
     deinit {
+        scrollOffsetObservation?.invalidate()
+        scrollOffsetObservation = nil
         let center = NotificationCenter.default
         for token in observerTokens {
             center.removeObserver(token)
@@ -686,6 +692,7 @@ private final class OrbitAnimatedAvatarUIView: UIView {
     override func willMove(toWindow newWindow: UIWindow?) {
         if newWindow == nil {
             teardownObservers()
+            lastVisible = nil
             rig.stopAnimations()
         }
         super.willMove(toWindow: newWindow)
@@ -695,13 +702,23 @@ private final class OrbitAnimatedAvatarUIView: UIView {
         super.didMoveToWindow()
         if window != nil {
             installObservers()
+        } else {
+            teardownObservers()
         }
-        syncAnimationVisibility()
+        lastVisible = nil
+        syncAnimationVisibility(fromScroll: false)
+    }
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        if window != nil && scrollOffsetObservation == nil {
+            installScrollObserver()
+        }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        syncAnimationVisibility()
+        syncAnimationVisibility(fromScroll: false)
     }
 
     func configure(
@@ -714,16 +731,28 @@ private final class OrbitAnimatedAvatarUIView: UIView {
         configuredSize = max(size, 1.0)
         desiredMotionMode = motionMode
         rig.updateContent(asset: asset, size: configuredSize, displayScale: displayScale, isDark: isDark)
-        syncAnimationVisibility()
+        syncAnimationVisibility(fromScroll: false)
     }
 
     func teardown() {
         desiredMotionMode = nil
+        lastVisible = nil
         teardownObservers()
         rig.teardown()
     }
 
-    private func syncAnimationVisibility() {
+    private func enclosingScrollView() -> UIScrollView? {
+        var cursor = superview
+        while let current = cursor {
+            if let scrollView = current as? UIScrollView {
+                return scrollView
+            }
+            cursor = current.superview
+        }
+        return nil
+    }
+
+    private func syncAnimationVisibility(fromScroll: Bool) {
         let appActive = UIApplication.shared.applicationState != .background
         let inViewport: Bool = {
             guard let window, bounds.width > 0, bounds.height > 0 else { return false }
@@ -731,7 +760,31 @@ private final class OrbitAnimatedAvatarUIView: UIView {
             return !rectInWindow.isNull && !rectInWindow.isEmpty && window.bounds.intersects(rectInWindow)
         }()
         let visible = desiredMotionMode != nil && !isHidden && alpha > 0 && appActive && inViewport
+        if fromScroll && lastVisible == visible {
+            return
+        }
+        lastVisible = visible
         rig.syncAnimations(mode: desiredMotionMode, size: configuredSize, isVisible: visible)
+    }
+
+    private func installScrollObserver() {
+        scrollOffsetObservation?.invalidate()
+        scrollOffsetObservation = nil
+        guard let scrollView = enclosingScrollView() else { return }
+        scrollOffsetObservation = scrollView.observe(
+            \.contentOffset,
+            options: [.new]
+        ) { [weak self] _, _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.syncAnimationVisibility(fromScroll: true)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncAnimationVisibility(fromScroll: true)
+                }
+            }
+        }
     }
 
     private func installObservers() {
@@ -739,7 +792,7 @@ private final class OrbitAnimatedAvatarUIView: UIView {
         let center = NotificationCenter.default
         let syncBlock: @Sendable (Notification) -> Void = { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.syncAnimationVisibility()
+                self?.syncAnimationVisibility(fromScroll: false)
             }
         }
         observerTokens.append(
@@ -748,9 +801,12 @@ private final class OrbitAnimatedAvatarUIView: UIView {
         observerTokens.append(
             center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main, using: syncBlock)
         )
+        installScrollObserver()
     }
 
     private func teardownObservers() {
+        scrollOffsetObservation?.invalidate()
+        scrollOffsetObservation = nil
         guard !observerTokens.isEmpty else { return }
         let center = NotificationCenter.default
         for token in observerTokens {

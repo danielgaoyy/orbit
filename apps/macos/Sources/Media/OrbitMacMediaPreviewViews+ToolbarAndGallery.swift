@@ -476,7 +476,7 @@ extension OrbitMacMediaPreviewSheetView {
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .strokeBorder(
-                                            isSelected ? Color.white.opacity(0.92) : palette.hairline,
+                                            isSelected ? (isFloatingLightbox ? Color.white.opacity(0.92) : palette.primary) : palette.hairline,
                                             lineWidth: isSelected ? 2 : 0.5
                                         )
                                 )

@@ -309,7 +309,7 @@ struct OrbitMacSettingsCloudSyncView: View {
                         .padding(.vertical, 5)
                         .background(palette.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     Button {
-                        OrbitSettingsPasteboard.copy(recovery)
+                        OrbitSettingsPasteboard.copySecret(recovery)
                         store.showToast(OrbitL10n.tr("Copied Recovery Key — save it in your password manager"), style: .success)
                     } label: {
                         Label(OrbitL10n.tr("Copy Key"), systemImage: "doc.on.doc")
@@ -585,7 +585,7 @@ struct OrbitMacSettingsCloudSyncView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    OrbitSettingsPasteboard.copy(uri)
+                    OrbitSettingsPasteboard.copySecret(uri)
                     store.showToast(OrbitL10n.tr("Copied Device-Link URI"), style: .success)
                 } label: {
                     Label(OrbitL10n.tr("Copy Device-Link URI"), systemImage: "doc.on.doc")

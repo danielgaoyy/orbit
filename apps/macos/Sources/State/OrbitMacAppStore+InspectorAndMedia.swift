@@ -556,8 +556,6 @@ extension OrbitMacAppStore {
 
     public func refreshActiveInspectorContent(targetKind: OrbitSidePanelTabKind? = nil) async {
         guard let core = session?.core else { return }
-        inspectorRefreshGeneration &+= 1
-        let gen = inspectorRefreshGeneration
 
         var tabsToRefresh: [(tab: OrbitSidePanelTab, isPrimary: Bool)] = []
         if let primary = sidePanel.activeTab,
@@ -586,6 +584,23 @@ extension OrbitMacAppStore {
             tabsToRefresh.append((synthetic, true))
         }
 
+        let scopeKey = activeInspectorScope?.storageKey ?? "__global__"
+        if inspectorRefreshGenerationByTabKey.count > 256 {
+            let livePrefix = "\(scopeKey)::"
+            inspectorRefreshGenerationByTabKey = inspectorRefreshGenerationByTabKey.filter {
+                $0.key.hasPrefix(livePrefix)
+            }
+        }
+
+        struct TabRefreshItem {
+            let tab: OrbitSidePanelTab
+            let isPrimary: Bool
+            let genKey: String
+            let gen: UInt64
+            let ctx: (hostId: String, cwd: String, agentId: String?, workspaceId: String?)
+            let shouldRefreshHostArtifacts: Bool
+        }
+
         var refreshedFilesKeys = Set<String>()
         var refreshedReviewKeys = Set<String>()
         var refreshedBoardKeys = Set<String>()
@@ -593,17 +608,18 @@ extension OrbitMacAppStore {
         var refreshedScriptKeys = Set<String>()
         var refreshedTerminalHosts = Set<String>()
 
+        var workItems: [TabRefreshItem] = []
+        workItems.reserveCapacity(tabsToRefresh.count)
+
         for (tab, isPrimary) in tabsToRefresh {
-            guard !Task.isCancelled, session != nil, inspectorRefreshGeneration == gen else { return }
             guard let ctx = resolvedInspectorTabContext(for: tab) else { continue }
+            var shouldRefreshHostArtifacts = false
 
             switch tab.kind {
             case .files:
                 guard let normCwd = Self.validNonHomeCwd(ctx.cwd) else { continue }
                 let key = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: ctx.hostId, cwd: normCwd)
                 guard refreshedFilesKeys.insert(key).inserted else { continue }
-                await refreshWorkspaceFilesScoped(hostId: ctx.hostId, cwd: normCwd, force: false)
-
             case .review, .overview:
                 guard let normCwd = Self.validNonHomeCwd(ctx.cwd) else { continue }
                 let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: ctx.hostId, cwd: normCwd)
@@ -614,68 +630,145 @@ extension OrbitMacAppStore {
                     staged: staged
                 )
                 guard refreshedReviewKeys.insert(modeKey).inserted else { continue }
-                await refreshGitReviewScoped(hostId: ctx.hostId, cwd: normCwd, staged: staged)
-
-            case .fileViewer:
-                guard let path = tab.targetId, !path.isEmpty else { continue }
-                let previewKey = Self.filePreviewCacheKey(hostId: ctx.hostId, cwd: ctx.cwd, path: path)
-                if ui.filePreviewsByKey[previewKey] == nil
-                    || workbench.filePreviewErrorByKey[previewKey] != nil
-                    || (isPrimary && (activeFilePreviewPath != path || activeFilePreview == nil)) {
-                    _ = await loadFilePreviewReturning(
-                        path: path,
-                        hostId: ctx.hostId,
-                        cwd: ctx.cwd,
-                        updateActiveSingleton: isPrimary
-                    )
-                }
-
             case .board:
                 guard let wsId = ctx.workspaceId, !wsId.isEmpty else { continue }
                 let key = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: ctx.hostId, workspaceId: wsId)
                 guard refreshedBoardKeys.insert(key).inserted else { continue }
-                await refreshWorkspaceBoardScoped(hostId: ctx.hostId, workspaceId: wsId)
-
             case .artifacts:
-                if refreshedArtifactHosts.insert(ctx.hostId).inserted {
-                    await refreshArtifactsScoped(hostId: ctx.hostId, workspaceId: ctx.workspaceId)
+                shouldRefreshHostArtifacts = refreshedArtifactHosts.insert(ctx.hostId).inserted
+                if !shouldRefreshHostArtifacts, (tab.targetId?.isEmpty ?? true) {
+                    continue
                 }
-                if let artId = tab.targetId, !artId.isEmpty {
-                    _ = await loadArtifactDetailForTab(artifactId: artId, version: nil, hostId: ctx.hostId)
-                }
-
             case .scripts:
                 guard let wsId = ctx.workspaceId, !wsId.isEmpty else { continue }
                 let key = "\(ctx.hostId)::\(wsId)"
                 guard refreshedScriptKeys.insert(key).inserted else { continue }
-                await refreshWorkspaceScriptsScoped(hostId: ctx.hostId, workspaceId: wsId)
-
             case .terminal:
                 guard refreshedTerminalHosts.insert(ctx.hostId).inserted else { continue }
-                await refreshAndReconcileHostDetail(hostId: ctx.hostId, core: core)
-                await reconcileTerminalPlaceholders(forHostId: ctx.hostId)
-
-            case .subagent, .peerSplit:
-                if tab.providerSubagentId == nil,
-                   let targetAgent = ctx.agentId,
-                   !targetAgent.isEmpty,
-                   targetAgent != OrbitSessionScopeKey.draftAgentId {
-                    let childScope = resolvedCanonicalScope(
-                        for: OrbitSessionScopeKey(hostId: ctx.hostId, agentId: targetAgent)
-                    )
-                    await hydrateAuxStageStore(scope: childScope, pinOwner: "inspector:\(tab.id)")
-                } else {
-                    await refreshAndReconcileHostDetail(hostId: ctx.hostId, core: core)
-                }
-
-            case .sideQuestion:
-                let tKey = (tab.threadKey?.isEmpty == false) ? tab.threadKey! : "default"
-                let ownerAgent = tab.parentAgentId ?? activeScope?.agentId ?? ""
-                await loadSideQuestionThread(hostId: ctx.hostId, agentId: ownerAgent, threadKey: tKey)
-
-            case .browser:
+            case .fileViewer, .subagent, .peerSplit, .sideQuestion:
                 break
+            case .browser:
+                continue
             }
+
+            let genKey = "\(scopeKey)::\(tab.id)"
+            let nextGen = (inspectorRefreshGenerationByTabKey[genKey] ?? 0) &+ 1
+            inspectorRefreshGenerationByTabKey[genKey] = nextGen
+            workItems.append(
+                TabRefreshItem(
+                    tab: tab,
+                    isPrimary: isPrimary,
+                    genKey: genKey,
+                    gen: nextGen,
+                    ctx: ctx,
+                    shouldRefreshHostArtifacts: shouldRefreshHostArtifacts
+                )
+            )
+        }
+
+        guard !workItems.isEmpty else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            for item in workItems {
+                group.addTask { @MainActor in
+                    await self.refreshSingleInspectorTab(
+                        tab: item.tab,
+                        isPrimary: item.isPrimary,
+                        ctx: item.ctx,
+                        genKey: item.genKey,
+                        gen: item.gen,
+                        shouldRefreshHostArtifacts: item.shouldRefreshHostArtifacts,
+                        core: core
+                    )
+                }
+            }
+        }
+    }
+
+    private func refreshSingleInspectorTab(
+        tab: OrbitSidePanelTab,
+        isPrimary: Bool,
+        ctx: (hostId: String, cwd: String, agentId: String?, workspaceId: String?),
+        genKey: String,
+        gen: UInt64,
+        shouldRefreshHostArtifacts: Bool,
+        core: OrbitMobileCore
+    ) async {
+        guard !Task.isCancelled,
+              session != nil,
+              inspectorRefreshGenerationByTabKey[genKey] == gen else { return }
+
+        switch tab.kind {
+        case .files:
+            guard let normCwd = Self.validNonHomeCwd(ctx.cwd) else { return }
+            await refreshWorkspaceFilesScoped(hostId: ctx.hostId, cwd: normCwd, force: false)
+
+        case .review, .overview:
+            guard let normCwd = Self.validNonHomeCwd(ctx.cwd) else { return }
+            let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: ctx.hostId, cwd: normCwd)
+            let staged = workbench.activeGitReviewStagedByWorkspaceKey[wsKey] ?? false
+            await refreshGitReviewScoped(hostId: ctx.hostId, cwd: normCwd, staged: staged)
+
+        case .fileViewer:
+            guard let path = tab.targetId, !path.isEmpty else { return }
+            let previewKey = Self.filePreviewCacheKey(hostId: ctx.hostId, cwd: ctx.cwd, path: path)
+            if ui.filePreviewsByKey[previewKey] == nil
+                || workbench.filePreviewErrorByKey[previewKey] != nil
+                || (isPrimary && (activeFilePreviewPath != path || activeFilePreview == nil)) {
+                _ = await loadFilePreviewReturning(
+                    path: path,
+                    hostId: ctx.hostId,
+                    cwd: ctx.cwd,
+                    updateActiveSingleton: isPrimary
+                )
+            }
+
+        case .board:
+            guard let wsId = ctx.workspaceId, !wsId.isEmpty else { return }
+            await refreshWorkspaceBoardScoped(hostId: ctx.hostId, workspaceId: wsId)
+
+        case .artifacts:
+            if shouldRefreshHostArtifacts {
+                await refreshArtifactsScoped(hostId: ctx.hostId, workspaceId: ctx.workspaceId)
+                guard !Task.isCancelled,
+                      session != nil,
+                      inspectorRefreshGenerationByTabKey[genKey] == gen else { return }
+            }
+            if let artId = tab.targetId, !artId.isEmpty {
+                _ = await loadArtifactDetailForTab(artifactId: artId, version: nil, hostId: ctx.hostId)
+            }
+
+        case .scripts:
+            guard let wsId = ctx.workspaceId, !wsId.isEmpty else { return }
+            await refreshWorkspaceScriptsScoped(hostId: ctx.hostId, workspaceId: wsId)
+
+        case .terminal:
+            await refreshAndReconcileHostDetail(hostId: ctx.hostId, core: core)
+            guard !Task.isCancelled,
+                  session != nil,
+                  inspectorRefreshGenerationByTabKey[genKey] == gen else { return }
+            await reconcileTerminalPlaceholders(forHostId: ctx.hostId)
+
+        case .subagent, .peerSplit:
+            if tab.providerSubagentId == nil,
+               let targetAgent = ctx.agentId,
+               !targetAgent.isEmpty,
+               targetAgent != OrbitSessionScopeKey.draftAgentId {
+                let childScope = resolvedCanonicalScope(
+                    for: OrbitSessionScopeKey(hostId: ctx.hostId, agentId: targetAgent)
+                )
+                await hydrateAuxStageStore(scope: childScope, pinOwner: "inspector:\(tab.id)")
+            } else {
+                await refreshAndReconcileHostDetail(hostId: ctx.hostId, core: core)
+            }
+
+        case .sideQuestion:
+            let tKey = (tab.threadKey?.isEmpty == false) ? tab.threadKey! : "default"
+            let ownerAgent = tab.parentAgentId ?? activeScope?.agentId ?? ""
+            await loadSideQuestionThread(hostId: ctx.hostId, agentId: ownerAgent, threadKey: tKey)
+
+        case .browser:
+            break
         }
     }
 

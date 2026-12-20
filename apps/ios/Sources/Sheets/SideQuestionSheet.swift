@@ -38,6 +38,7 @@ struct SideQuestionPanel: View {
     @Environment(\.orbitPalette) private var palette
     @State private var scopeKey: String
     @State private var draftInput: String
+    @State private var canUseWorktree: Bool
     @State private var scrollTracker = SideQuestionScrollTracker()
     @State private var isPinnedToBottom = true
     @State private var isClearConfirmPresented = false
@@ -55,6 +56,7 @@ struct SideQuestionPanel: View {
         let key = store.activeSideQuestionScopeKey
         self._scopeKey = State(initialValue: key)
         self._draftInput = State(initialValue: store.sideQuestionDraft(for: key))
+        self._canUseWorktree = State(initialValue: store.isActiveFolderGitRepo())
     }
 
     private var quickPrompts: [String] {
@@ -71,6 +73,7 @@ struct SideQuestionPanel: View {
     }
 
     private func syncScopeKeyIfNeeded() {
+        canUseWorktree = store.isActiveFolderGitRepo()
         let key = store.activeSideQuestionScopeKey
         guard scopeKey != key else { return }
         scopeKey = key
@@ -82,7 +85,6 @@ struct SideQuestionPanel: View {
     var body: some View {
         let currentEntries = sideQuestionState.entries(for: scopeKey)
         let isStreaming = currentEntries.contains(where: { $0.isStreaming })
-        let canUseWorktree = store.isActiveFolderGitRepo()
 
         VStack(spacing: 0) {
             if onDismiss == nil && !currentEntries.isEmpty {
@@ -112,6 +114,14 @@ struct SideQuestionPanel: View {
         }
         .onReceive(store.$activeCwd.removeDuplicates().dropFirst()) { _ in
             syncScopeKeyIfNeeded()
+        }
+        .onReceive(store.$isGitRepoCache) { _ in
+            let next = store.isActiveFolderGitRepo()
+            if canUseWorktree != next { canUseWorktree = next }
+        }
+        .onReceive(store.$hostDetailsByHostId) { _ in
+            let next = store.isActiveFolderGitRepo()
+            if canUseWorktree != next { canUseWorktree = next }
         }
         .onChange(of: scopeKey) { _, key in
             guard store.activeSideQuestionScopeKey == key else { return }
@@ -320,6 +330,7 @@ struct SideQuestionPanel: View {
     private func rebindDraft(to key: String) {
         scopeKey = key
         draftInput = store.sideQuestionDraft(for: key)
+        canUseWorktree = store.isActiveFolderGitRepo()
         scrollTracker.reset()
         isPinnedToBottom = true
         store.hydrateAndWarmSideQuestion()
@@ -453,11 +464,27 @@ struct SideQuestionPanel: View {
 
             if !entry.answer.isEmpty {
                 if let blocks = entry.blocks {
+                    let blockVersion = "btw-\(entry.isStreaming ? "s" : "f")-\(blocks.count)-\(entry.answer.utf8.count)"
                     RichMarkdownView(
                         blocks: blocks,
                         fallbackText: entry.answer,
                         isStreaming: entry.isStreaming,
-                        workspaceCwd: store.activeCwd
+                        workspaceCwd: store.activeCwd,
+                        mediaHostId: store.selectedHostId,
+                        rowKey: "btw::\(scopeKey)::\(entry.id)",
+                        blockVersion: blockVersion,
+                        onOpenFileLink: { target in
+                            let hostId = store.selectedHostId
+                            let rootCwd = store.activeCwd
+                            onDismiss?()
+                            store.openWorkspaceFiles(
+                                initialPath: target.path,
+                                line: target.line,
+                                endLine: target.endLine,
+                                hostId: hostId,
+                                rootCwd: rootCwd
+                            )
+                        }
                     )
                 } else {
                     Text(entry.answer)

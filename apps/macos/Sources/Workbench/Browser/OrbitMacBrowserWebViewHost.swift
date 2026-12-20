@@ -16,6 +16,15 @@ final class OrbitBrowserNavController {
     @ObservationIgnored
     weak var webView: WKWebView?
 
+    func reset() {
+        canGoBack = false
+        canGoForward = false
+        isLoading = false
+        currentURLString = ""
+        pageTitle = ""
+        webView = nil
+    }
+
     func goBack() { webView?.goBack() }
     func goForward() { webView?.goForward() }
     func reloadOrStop() {
@@ -85,9 +94,14 @@ struct OrbitPersistentBrowserWebView: NSViewRepresentable {
         // tab so hidden WebKit layouts / ResizeObservers pause completely without retaining the SwiftUI coordinator.
         if !OrbitMacBrowserSurfaceRegistry.shared.isDetached(surfaceKey: coordinator.surfaceKey) {
             if let liveWebView = container.mountedWebView
-                ?? OrbitMacBrowserSurfaceRegistry.shared.existingWebView(for: coordinator.surfaceKey),
-               liveWebView.navigationDelegate === coordinator {
-                liveWebView.navigationDelegate = nil
+                ?? OrbitMacBrowserSurfaceRegistry.shared.existingWebView(for: coordinator.surfaceKey)
+            {
+                if liveWebView.navigationDelegate === coordinator {
+                    liveWebView.navigationDelegate = nil
+                }
+                if liveWebView.uiDelegate === coordinator {
+                    liveWebView.uiDelegate = nil
+                }
             }
             if coordinator.navController.webView != nil {
                 coordinator.navController.webView = nil
@@ -102,8 +116,13 @@ struct OrbitPersistentBrowserWebView: NSViewRepresentable {
             return
         }
         guard isTabVisible else {
-            if let mounted = container.mountedWebView, mounted.navigationDelegate === coordinator {
-                mounted.navigationDelegate = nil
+            if let mounted = container.mountedWebView {
+                if mounted.navigationDelegate === coordinator {
+                    mounted.navigationDelegate = nil
+                }
+                if mounted.uiDelegate === coordinator {
+                    mounted.uiDelegate = nil
+                }
             }
             container.unmountIfPresent()
             return
@@ -115,6 +134,7 @@ struct OrbitPersistentBrowserWebView: NSViewRepresentable {
 
         container.mountIfNeeded(webView)
         webView.navigationDelegate = coordinator
+        webView.uiDelegate = coordinator
         navController.webView = webView
         coordinator.syncFromWebView(webView)
 
@@ -132,7 +152,7 @@ struct OrbitPersistentBrowserWebView: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var surfaceKey: String
         let navController: OrbitBrowserNavController
         var lastRequestedURL: URL?
@@ -141,6 +161,21 @@ struct OrbitPersistentBrowserWebView: NSViewRepresentable {
         init(surfaceKey: String, navController: OrbitBrowserNavController) {
             self.surfaceKey = surfaceKey
             self.navController = navController
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if navigationAction.targetFrame == nil,
+               let target = navigationAction.request.url,
+               OrbitSandboxedWebPolicy.isAllowedNavigationURL(target, isInlineHtmlMode: false)
+            {
+                webView.load(URLRequest(url: target))
+            }
+            return nil
         }
 
         func webView(
@@ -447,10 +482,10 @@ extension OrbitMacBrowserWorkbenchView {
         }
 
         let scripts: [FfiWorkspaceScriptInfo] = {
-            if let wsId = scope.workspaceId {
+            if let wsId = scope.workspaceId, !wsId.isEmpty {
                 return store.workspaceScripts(hostId: scope.hostId, workspaceId: wsId)
             }
-            if scope.hostId == store.resolvedWorkbenchHostId() {
+            if scope.matchesActiveStoreHostAndCwd(store) {
                 return store.activeWorkspaceScripts
             }
             return []

@@ -10,6 +10,7 @@ struct StepRowView: View, Equatable {
     var autoExpandError: Bool = false
     var isActivelyThinking: Bool = false
     var isLiveActive: Bool = false
+    var livePendingPermissionIds: Set<String>? = nil
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -26,6 +27,7 @@ struct StepRowView: View, Equatable {
             && lhs.autoExpandError == rhs.autoExpandError
             && lhs.isActivelyThinking == rhs.isActivelyThinking
             && lhs.isLiveActive == rhs.isLiveActive
+            && lhs.livePendingPermissionIds == rhs.livePendingPermissionIds
             && lhs.item == rhs.item
     }
 
@@ -94,6 +96,16 @@ struct StepRowView: View, Equatable {
                     )
                     .padding(.vertical, OrbitStepRailMetrics.embeddedCardVerticalPadding)
                 } else {
+                    let isPermissionStillLive: Bool = {
+                        guard let perm = permissionContext else { return false }
+                        if let liveSet = livePendingPermissionIds {
+                            let host = (perm.childHostId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                                ? (perm.childHostId ?? "")
+                                : (actions.currentHostId ?? selectedHostId ?? "")
+                            return liveSet.contains("\(host)::\(perm.childAgentId)::\(perm.permissionRequestId)")
+                        }
+                        return actions.isChildPermissionStillLive(perm, fallbackHostId: selectedHostId)
+                    }()
                     AgentMessageCardView(
                         selectedHostId: selectedHostId,
                         actions: actions,
@@ -104,6 +116,7 @@ struct StepRowView: View, Equatable {
                         event: displayEvent ?? event,
                         text: resolvedBody,
                         permissionContext: permissionContext,
+                        isPermissionStillLive: isPermissionStillLive,
                         deliveryStatus: deliveryStatus,
                         queuedAtMs: queuedAtMs,
                         dispatchedAtMs: dispatchedAtMs,
@@ -169,7 +182,7 @@ struct StepRowView: View, Equatable {
             Spacer(minLength: 0)
         }
         .padding(.vertical, OrbitStepRailMetrics.childRowVerticalPadding)
-        .frame(minHeight: OrbitStepRailMetrics.childRowMinHeight, alignment: .leading)
+        .frame(minHeight: canExpand ? OrbitSpacing.hitTarget : OrbitStepRailMetrics.childRowMinHeight, alignment: .leading)
         .contentShape(Rectangle())
 
         let a11yLabel = titleText
@@ -286,7 +299,7 @@ struct StepRowView: View, Equatable {
                             Spacer(minLength: 0)
                         }
                         .padding(.vertical, OrbitStepRailMetrics.childRowVerticalPadding)
-                        .frame(minHeight: OrbitStepRailMetrics.childRowMinHeight, alignment: .leading)
+                        .frame(minHeight: OrbitSpacing.hitTarget, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -300,6 +313,7 @@ struct StepRowView: View, Equatable {
                             blocks: blocks,
                             fallbackText: trimmed,
                             workspaceCwd: resolvedCwd,
+                            mediaHostId: actions.currentHostId ?? selectedHostId,
                             onOpenFileLink: { target in
                                 actions.openWorkspaceFiles(
                                     initialPath: target.path,
@@ -400,7 +414,7 @@ struct StepRowView: View, Equatable {
             summaryTitle: summaryTitle,
             detail: detail,
             descriptor: descriptor,
-            cwd: activeCwd
+            cwd: resolvedCwd
         )
         let verb = localizedStep.verb
         let target = localizedStep.target
@@ -545,7 +559,7 @@ struct StepRowView: View, Equatable {
             Spacer(minLength: 0)
         }
         .padding(.vertical, OrbitStepRailMetrics.childRowVerticalPadding)
-        .frame(minHeight: OrbitStepRailMetrics.childRowMinHeight, alignment: .leading)
+        .frame(minHeight: isInteractive ? OrbitSpacing.hitTarget : OrbitStepRailMetrics.childRowMinHeight, alignment: .leading)
         .contentShape(Rectangle())
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -664,7 +678,7 @@ struct StepRowView: View, Equatable {
                     }
                     .foregroundStyle(palette.fgSecondary)
                     .padding(.vertical, 4)
-                    .frame(minHeight: OrbitStepRailMetrics.headerRowMinHeight, alignment: .leading)
+                    .frame(minHeight: OrbitSpacing.hitTarget, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -812,7 +826,7 @@ struct StepRowView: View, Equatable {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(copiedStepDetail ? palette.direct : palette.fgMuted)
                         .orbitSymbolReplaceTransition()
-                        .frame(width: 34, height: 34)
+                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

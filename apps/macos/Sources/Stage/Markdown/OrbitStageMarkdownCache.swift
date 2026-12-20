@@ -278,7 +278,7 @@ enum OrbitStageMarkdownCache {
         var isDark: Bool = false
         var lastAccessTick: UInt64 = 0
         var settledLines: [FfiHighlightedLine] = []
-        var prefixAttributed: NSMutableAttributedString = NSMutableAttributedString()
+        var prefixAttributed: AttributedString = AttributedString()
 
         func matchesPrefix(
             of lines: [FfiHighlightedLine],
@@ -716,39 +716,41 @@ enum OrbitStageMarkdownCache {
             streamingCodePrefixRing[slotIdx].lastAccessTick = tick
             let startIdx = streamingCodePrefixRing[slotIdx].settledLines.count
             if startIdx < settledCount {
-                streamingCodePrefixRing[slotIdx].prefixAttributed.beginEditing()
+                let deltaMutable = NSMutableAttributedString()
+                deltaMutable.beginEditing()
                 for idx in startIdx..<settledCount {
                     if idx > 0 {
-                        streamingCodePrefixRing[slotIdx].prefixAttributed.append(newlineAttr)
+                        deltaMutable.append(newlineAttr)
                     }
                     appendTokens(
                         of: lines[idx],
                         baseFont: baseFont,
                         codeFontSize: codeFontSize,
                         isDark: isDark,
-                        into: streamingCodePrefixRing[slotIdx].prefixAttributed
+                        into: deltaMutable
                     )
                     streamingCodePrefixRing[slotIdx].settledLines.append(lines[idx])
                 }
-                streamingCodePrefixRing[slotIdx].prefixAttributed.endEditing()
+                deltaMutable.endEditing()
+                streamingCodePrefixRing[slotIdx].prefixAttributed.append(AttributedString(deltaMutable))
             }
 
-            let prefixAttr = streamingCodePrefixRing[slotIdx].prefixAttributed
-            let combined = (prefixAttr.mutableCopy() as? NSMutableAttributedString)
-                ?? NSMutableAttributedString(attributedString: prefixAttr)
-            combined.beginEditing()
+            let tailMutable = NSMutableAttributedString()
+            tailMutable.beginEditing()
             if settledCount > 0 {
-                combined.append(newlineAttr)
+                tailMutable.append(newlineAttr)
             }
             appendTokens(
                 of: lines[settledCount],
                 baseFont: baseFont,
                 codeFontSize: codeFontSize,
                 isDark: isDark,
-                into: combined
+                into: tailMutable
             )
-            combined.endEditing()
-            return AttributedString(combined)
+            tailMutable.endEditing()
+            var combined = streamingCodePrefixRing[slotIdx].prefixAttributed
+            combined.append(AttributedString(tailMutable))
+            return combined
         }
 
         let mutable = NSMutableAttributedString()

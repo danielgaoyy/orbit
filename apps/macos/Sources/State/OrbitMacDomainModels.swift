@@ -246,6 +246,42 @@ public struct OrbitSideQuestionTraceStep: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Lightweight Equatable active-subagent projection cached on `OrbitMacAppStore` so floating
+/// overlays (`OrbitMacSubagentCrewMiniDock`) never observe `fleet.hostDetailsById` directly.
+public struct OrbitActiveSubagentMiniSummary: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let hostId: String
+    public let targetAgentId: String
+    public let title: String
+    public let role: String
+    public let isAwaitingPermission: Bool
+    public let avatarSeed: String
+    public let avatarAsset: OrbitSubagentAvatarAsset?
+    public let avatarStatus: OrbitSubagentAvatarStatus
+
+    public init(
+        id: String,
+        hostId: String,
+        targetAgentId: String,
+        title: String,
+        role: String,
+        isAwaitingPermission: Bool,
+        avatarSeed: String,
+        avatarAsset: OrbitSubagentAvatarAsset?,
+        avatarStatus: OrbitSubagentAvatarStatus
+    ) {
+        self.id = id
+        self.hostId = hostId
+        self.targetAgentId = targetAgentId
+        self.title = title
+        self.role = role
+        self.isAwaitingPermission = isAwaitingPermission
+        self.avatarSeed = avatarSeed
+        self.avatarAsset = avatarAsset
+        self.avatarStatus = avatarStatus
+    }
+}
+
 public struct OrbitMacTerminalTabItem: Identifiable, Equatable, Sendable {
     public let id: String
     public let hostId: String
@@ -376,7 +412,10 @@ public final class OrbitMacNotificationState {
     }
 
     public func pruneRemovedHosts(keeping liveHostIds: Set<String>) {
-        guard !liveHostIds.isEmpty else { return }
+        if liveHostIds.isEmpty {
+            resetTrackingState()
+            return
+        }
         let belongsToLiveHost: (String) -> Bool = { key in
             guard let sep = key.range(of: "::") else { return false }
             return liveHostIds.contains(String(key[..<sep.lowerBound]))
@@ -508,5 +547,188 @@ public final class OrbitMacSidebarExtraPrefs {
         } else {
             self.expandedWorkspaceIds = []
         }
+    }
+}
+
+// MARK: - Complete Per-Host Cache Eviction Helpers (`P3-STATE-01`)
+
+private func orbitScopedKeyBelongsToLiveHost(_ key: String, liveHostIds: Set<String>) -> Bool {
+    guard !liveHostIds.isEmpty, let sep = key.range(of: "::") else { return false }
+    return liveHostIds.contains(String(key[..<sep.lowerBound]))
+}
+
+extension OrbitMacUIState {
+    /// Evicts all direct-host and `hostId::...`-scoped caches belonging to hosts not in `liveHostIds`.
+    /// Mutates `@Observable` properties only when stale keys exist to avoid spurious re-renders.
+    public func pruneRemovedHosts(keeping liveHostIds: Set<String>) {
+        func filterHostDict<V>(_ dict: inout [String: V]) {
+            if dict.keys.contains(where: { !liveHostIds.contains($0) }) {
+                dict = dict.filter { liveHostIds.contains($0.key) }
+            }
+        }
+        func filterScopedDict<V>(_ dict: inout [String: V]) {
+            if dict.keys.contains(where: { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }) {
+                dict = dict.filter { orbitScopedKeyBelongsToLiveHost($0.key, liveHostIds: liveHostIds) }
+            }
+        }
+        func filterScopedSet(_ set: inout Set<String>) {
+            if set.contains(where: { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }) {
+                set = set.filter { orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
+            }
+        }
+
+        filterHostDict(&terminalTabsByHost)
+        filterHostDict(&activeTerminalIdByHost)
+        filterHostDict(&dismissedVersionMismatchByHost)
+
+        if filePreviewsByKey.keys.contains(where: { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }) {
+            filePreviewsByKey = filePreviewsByKey.filter { orbitScopedKeyBelongsToLiveHost($0.key, liveHostIds: liveHostIds) }
+            filePreviewOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
+        }
+        if rawDirtyFileDraftsByKey.keys.contains(where: { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }) {
+            rawDirtyFileDraftsByKey = rawDirtyFileDraftsByKey.filter {
+                orbitScopedKeyBelongsToLiveHost($0.key, liveHostIds: liveHostIds)
+            }
+            let nextKeys = Set(rawDirtyFileDraftsByKey.keys)
+            if dirtyFileKeys != nextKeys {
+                dirtyFileKeys = nextKeys
+            }
+        }
+        if dirtyFileEtagByKey.keys.contains(where: { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }) {
+            dirtyFileEtagByKey = dirtyFileEtagByKey.filter {
+                orbitScopedKeyBelongsToLiveHost($0.key, liveHostIds: liveHostIds)
+            }
+        }
+        filterScopedSet(&staleFileKeys)
+        filterScopedDict(&patrolReportByWorkspaceKey)
+        filterScopedDict(&sessionCreatedPrsByScope)
+        filterScopedSet(&rewoundToZeroScopes)
+        filterScopedSet(&archivedProviderSubagentKeys)
+        filterScopedDict(&lastSelectedAgentByWorkspace)
+
+        let staleSideQuestionKeys = sideQuestionsByThreadKey.keys.filter {
+            !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds)
+        }
+        if !staleSideQuestionKeys.isEmpty {
+            var updated = sideQuestionsByThreadKey
+            for key in staleSideQuestionKeys {
+                if let messages = updated.removeValue(forKey: key) {
+                    for msg in messages {
+                        sideQuestionStepsByEntryId.removeValue(forKey: msg.id)
+                        sideQuestionWriteBlockedByEntryId.removeValue(forKey: msg.id)
+                        if let eid = msg.entryId {
+                            sideQuestionStepsByEntryId.removeValue(forKey: eid)
+                            sideQuestionWriteBlockedByEntryId.removeValue(forKey: eid)
+                        }
+                    }
+                }
+            }
+            sideQuestionsByThreadKey = updated
+        }
+        filterScopedDict(&sideQuestionStreamingByThreadKey)
+        filterScopedDict(&sideQuestionRequestIdByThreadKey)
+        filterScopedDict(&sideQuestionWriteBlockedByThreadKey)
+        filterScopedDict(&sideQuestionStepsByThreadKey)
+        if liveHostIds.isEmpty {
+            if !sideQuestionStepsByEntryId.isEmpty { sideQuestionStepsByEntryId.removeAll() }
+            if !sideQuestionWriteBlockedByEntryId.isEmpty { sideQuestionWriteBlockedByEntryId.removeAll() }
+        }
+
+        if let jump = pendingJumpTarget, !liveHostIds.contains(jump.hostId) {
+            pendingJumpTarget = nil
+        }
+        if let undo = lastArchivedUndo, !liveHostIds.contains(undo.hostId) {
+            lastArchivedUndo = nil
+            undoArchiveClearTask?.cancel()
+            undoArchiveClearTask = nil
+        }
+    }
+}
+
+extension OrbitMacWorkbenchDomainStore {
+    /// Evicts all direct-host and `hostId::...`-scoped workbench caches belonging to removed hosts.
+    /// Mutates `@Observable` properties only when stale keys exist to avoid spurious re-renders.
+    public func pruneRemovedHosts(keeping liveHostIds: Set<String>) {
+        func filterHostDict<V>(_ dict: inout [String: V]) {
+            if dict.keys.contains(where: { !liveHostIds.contains($0) }) {
+                dict = dict.filter { liveHostIds.contains($0.key) }
+            }
+        }
+        func filterScopedDict<V>(_ dict: inout [String: V]) {
+            if dict.keys.contains(where: { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }) {
+                dict = dict.filter { orbitScopedKeyBelongsToLiveHost($0.key, liveHostIds: liveHostIds) }
+            }
+        }
+        func filterScopedSet(_ set: inout Set<String>) {
+            if set.contains(where: { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }) {
+                set = set.filter { orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
+            }
+        }
+
+        filterHostDict(&artifactsByHost)
+        filterHostDict(&terminalRevisionByHost)
+        inFlightArtifactHosts.formIntersection(liveHostIds)
+
+        filterScopedDict(&workspaceFilesByKey)
+        filterScopedDict(&workspaceFilesRevisionByKey)
+        filterScopedDict(&workspaceFilesPhaseByKey)
+        filterScopedDict(&gitReviewByModeKey)
+        filterScopedDict(&gitReviewPhaseByKey)
+        filterScopedDict(&activeGitReviewStagedByWorkspaceKey)
+        filterScopedDict(&gitStashesByWorkspaceKey)
+        filterScopedDict(&gitConflictsByWorkspaceKey)
+        filterScopedDict(&gitRebaseStatusByWorkspaceKey)
+        filterScopedDict(&gitBranchesByWorkspaceKey)
+        filterScopedDict(&gitPrStatusByWorkspaceKey)
+        filterScopedDict(&isGitPrStatusLoadingByWorkspaceKey)
+        filterScopedDict(&gitUnstagedCountByWorkspaceKey)
+        filterScopedDict(&gitStagedCountByWorkspaceKey)
+        filterScopedDict(&patrolMetadataByWorkspaceKey)
+        filterScopedDict(&isPatrolRunningByWorkspaceKey)
+        filterScopedDict(&commitHistoryByWorkspaceKey)
+        filterScopedDict(&workspaceBoardByKey)
+        filterScopedDict(&workspaceBoardPhaseByKey)
+        filterScopedDict(&workspaceScriptsByKey)
+        filterScopedDict(&filePreviewErrorByKey)
+        filterScopedDict(&reviewCommentsByScopeKey)
+        filterScopedDict(&viewedDiffPathsByScopeKey)
+        if reviewViewStateByScopeKey.keys.contains(where: { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }) {
+            reviewViewStateByScopeKey = reviewViewStateByScopeKey.filter {
+                orbitScopedKeyBelongsToLiveHost($0.key, liveHostIds: liveHostIds)
+            }
+            reviewViewStateOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
+        }
+        filterScopedDict(&expandedDirsByWorkspaceKey)
+        if artifactDetailByCacheKey.keys.contains(where: { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }) {
+            artifactDetailByCacheKey = artifactDetailByCacheKey.filter {
+                orbitScopedKeyBelongsToLiveHost($0.key, liveHostIds: liveHostIds)
+            }
+            artifactDetailOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
+        }
+
+        for (key, task) in Array(sideQuestionFlushTaskByThreadKey)
+        where !orbitScopedKeyBelongsToLiveHost(key, liveHostIds: liveHostIds) {
+            task.cancel()
+            sideQuestionFlushTaskByThreadKey.removeValue(forKey: key)
+        }
+        filterScopedDict(&sideQuestionMetaByThreadKey)
+        filterScopedDict(&pendingSideQuestionContextByThreadKey)
+        filterScopedDict(&sideQuestionPendingQuotesByThreadKey)
+        filterScopedDict(&sideQuestionPendingAttachmentsByThreadKey)
+        filterScopedDict(&sideQuestionModelOverrideByThreadKey)
+        filterScopedDict(&sideQuestionDraftByThreadKey)
+        filterScopedDict(&sideQuestionDeltaPendingByThreadKey)
+        filterScopedDict(&sideQuestionFlushTokenByThreadKey)
+        filterScopedDict(&sideQuestionGenerationByThreadKey)
+
+        filterScopedDict(&activePreviewTunnelsByKey)
+        filterScopedDict(&untrackedFileDiffsByKey)
+        filterScopedDict(&pendingUntrackedDiffPathsByWorkspaceKey)
+        filterScopedDict(&isLaunchpadActiveByScopeKey)
+        filterScopedDict(&pendingTerminalBeforeIdsByHostSlot)
+        filterScopedDict(&pendingTerminalCwdByHostSlot)
+        filterScopedSet(&inFlightWorkspaceFilesKeys)
+        filterScopedSet(&inFlightGitReviewModeKeys)
+        filterScopedSet(&inFlightWorkspaceBoardKeys)
     }
 }

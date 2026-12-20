@@ -198,7 +198,7 @@ struct OrbitDecisionPermissionCard: View {
                             .subagent,
                             title: subagent.title.isEmpty ? OrbitL10n.tr("Subagent") : subagent.title,
                             targetId: targetId,
-                            parentAgentId: targetAgentId,
+                            parentAgentId: subagent.parentAgentId,
                             explicitHostId: subagent.hostId.isEmpty ? nil : subagent.hostId
                         )
                     } label: {

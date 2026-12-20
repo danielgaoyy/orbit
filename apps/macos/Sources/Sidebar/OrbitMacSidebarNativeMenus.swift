@@ -648,19 +648,34 @@ final class OrbitMacSidebarNativeMenuController: NSObject {
 private final class OrbitMacSidebarContextMenuRegistry {
     static let shared = OrbitMacSidebarContextMenuRegistry()
 
-    private let probes = NSHashTable<OrbitMacSidebarContextProbeView>.weakObjects()
+    private struct WeakProbe {
+        weak var view: OrbitMacSidebarContextProbeView?
+    }
+
+    private var probes: [WeakProbe] = []
     private var monitor: Any?
 
     func register(_ view: OrbitMacSidebarContextProbeView) {
-        probes.add(view)
+        pruneDeallocated()
+        if !probes.contains(where: { $0.view === view }) {
+            probes.append(WeakProbe(view: view))
+        }
         if monitor == nil {
             installMonitor()
         }
     }
 
     func unregister(_ view: OrbitMacSidebarContextProbeView) {
-        probes.remove(view)
-        if probes.allObjects.isEmpty, let monitor {
+        probes.removeAll { $0.view == nil || $0.view === view }
+        teardownMonitorIfEmpty()
+    }
+
+    private func pruneDeallocated() {
+        probes.removeAll { $0.view == nil }
+    }
+
+    private func teardownMonitorIfEmpty() {
+        if probes.isEmpty, let monitor {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
         }
@@ -669,6 +684,11 @@ private final class OrbitMacSidebarContextMenuRegistry {
     private func installMonitor() {
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { [weak self] event in
             guard let self else { return event }
+            self.pruneDeallocated()
+            if self.probes.isEmpty {
+                self.teardownMonitorIfEmpty()
+                return event
+            }
             if event.type == .leftMouseDown {
                 let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
                 guard flags == [.control] else { return event }
@@ -680,7 +700,7 @@ private final class OrbitMacSidebarContextMenuRegistry {
             }
             let loc = event.locationInWindow
             let hitView = window.contentView?.hitTest(loc)
-            let activeProbes = self.probes.allObjects.filter { probe in
+            let activeProbes = self.probes.compactMap(\.view).filter { probe in
                 guard probe.window === window,
                       !probe.isHiddenOrHasHiddenAncestor,
                       probe.alphaValue > 0.01 else {
@@ -722,12 +742,6 @@ final class OrbitMacSidebarContextProbeView: NSView {
             OrbitMacSidebarContextMenuRegistry.shared.unregister(self)
         }
     }
-
-    deinit {
-        MainActor.assumeIsolated {
-            OrbitMacSidebarContextMenuRegistry.shared.unregister(self)
-        }
-    }
 }
 
 struct OrbitMacNativeContextMenuBridge: NSViewRepresentable {
@@ -744,6 +758,10 @@ struct OrbitMacNativeContextMenuBridge: NSViewRepresentable {
     func updateNSView(_ nsView: OrbitMacSidebarContextProbeView, context: Context) {
         nsView.isBlocker = isBlocker
         nsView.buildMenu = buildMenu
+    }
+
+    static func dismantleNSView(_ nsView: OrbitMacSidebarContextProbeView, coordinator: ()) {
+        OrbitMacSidebarContextMenuRegistry.shared.unregister(nsView)
     }
 }
 

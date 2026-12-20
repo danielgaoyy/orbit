@@ -214,6 +214,7 @@ struct OrbitMacGitBranchSwitcherPopover: View {
                 placeholder: OrbitL10n.tr("Search or new branch…"),
                 text: $query,
                 palette: palette,
+                isFocused: $isSearchFocused,
                 onSubmit: {
                     if let first = ordered.first(where: { !$0.isCurrent && $0.worktreePath == nil }) {
                         switchToBranch(first.name, create: false)
@@ -222,7 +223,6 @@ struct OrbitMacGitBranchSwitcherPopover: View {
                     }
                 }
             )
-            .focused($isSearchFocused)
 
             if eligibility.canCreate {
                 Button {

@@ -38,6 +38,7 @@ public final class OrbitTerminalHostNSView: NSView, NSTextViewDelegate {
     static let defaultFgAttrKey = NSAttributedString.Key("orbitDefaultFg")
     static let defaultDimFgAttrKey = NSAttributedString.Key("orbitDefaultDimFg")
     nonisolated static let linkScanQueue = DispatchQueue(label: "dev.orbit.terminal.link-scan", qos: .utility)
+    nonisolated static let searchQueue = DispatchQueue(label: "dev.orbit.terminal.search", qos: .utility)
 
     public let hostId: String
     public private(set) var terminalId: String
@@ -71,6 +72,7 @@ public final class OrbitTerminalHostNSView: NSView, NSTextViewDelegate {
     let textView = OrbitPtyFallbackTextView()
     var pendingHiddenOps: [OrbitTerminalOutputOp] = []
     var pendingHiddenResync = false
+    var needsCleanDaemonResyncOnVisible = false
     var osc133Tracker = OrbitOsc133Tracker()
     var vt100 = OrbitTerminalVt100Core<NSAttributedString>(
         cols: 100,
@@ -100,16 +102,18 @@ public final class OrbitTerminalHostNSView: NSView, NSTextViewDelegate {
     // Debounced off-main-thread link scanning state
     var linkScanGeneration: UInt64 = 0
     var pendingLinkScanVirtualRange: Range<Int>? = nil
+    var pendingLinkScanHadExistingMutation: Bool = false
     var linkScanPendingSinceNs: UInt64? = nil
     var linkScanDebounceTask: Task<Void, Never>? = nil
     var windowVisibilityObservers: [NSObjectProtocol] = []
 
-    // In-terminal search state (with 120ms live-PTY debounce)
+    // In-terminal search state (with 120ms live-PTY debounce + off-main regex worker)
     var searchQuery: String = ""
     var searchCaseSensitive: Bool = false
     var searchRegex: Bool = false
     var searchMatchRanges: [NSRange] = []
     var searchActiveMatchIdx: Int = 0
+    var searchGeneration: UInt64 = 0
     var liveOutputSearchDebounceTask: Task<Void, Never>? = nil
 
     #if canImport(GhosttyKit)
@@ -570,11 +574,14 @@ public final class OrbitTerminalHostNSView: NSView, NSTextViewDelegate {
     public func clearDisplay() {
         pendingHiddenOps.removeAll(keepingCapacity: true)
         pendingHiddenResync = false
+        needsCleanDaemonResyncOnVisible = false
         cancelPendingLinkScan()
         liveOutputSearchDebounceTask?.cancel()
         liveOutputSearchDebounceTask = nil
+        searchGeneration &+= 1
         linkScanGeneration &+= 1
         pendingLinkScanVirtualRange = nil
+        pendingLinkScanHadExistingMutation = false
         osc133Tracker.reset()
         surfaceState.oscBlocks = []
         surfaceState.selectedOscBlockId = nil
@@ -777,6 +784,7 @@ public final class OrbitTerminalHostNSView: NSView, NSTextViewDelegate {
         cancelPendingLinkScan()
         liveOutputSearchDebounceTask?.cancel()
         liveOutputSearchDebounceTask = nil
+        searchGeneration &+= 1
         textView.discardInlineMarkedText()
         let relayIdToClose = relaySession?.relayId
         relaySession = nil

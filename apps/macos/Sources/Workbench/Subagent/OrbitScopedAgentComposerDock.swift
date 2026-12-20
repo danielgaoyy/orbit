@@ -58,7 +58,11 @@ struct OrbitScopedAgentComposerDock: View {
     let palette: OrbitPalette
 
     @State private var stagedAttachments: [OrbitMacComposerAttachment] = []
-    @State private var isStagingAttachment: Bool = false
+    @State private var inFlightStagingCount: Int = 0
+
+    private var isStagingAttachment: Bool {
+        inFlightStagingCount > 0
+    }
 
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp", "svg",
@@ -124,7 +128,7 @@ struct OrbitScopedAgentComposerDock: View {
                     }
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
                         .frame(width: 28, height: 28)
                         .background(palette.elevated, in: Circle())
@@ -161,7 +165,7 @@ struct OrbitScopedAgentComposerDock: View {
         .background(palette.drawer)
         .onChange(of: scope.storageKey) { _, _ in
             stagedAttachments.removeAll()
-            isStagingAttachment = false
+            inFlightStagingCount = 0
         }
     }
 
@@ -202,13 +206,31 @@ struct OrbitScopedAgentComposerDock: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         panel.prompt = OrbitL10n.tr("Attach")
-        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        stageLocalFileURLs(panel.urls)
+        let expectedScopeKey = scope.storageKey
+        let handleSelection: @MainActor (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK,
+                  expectedScopeKey == scope.storageKey,
+                  !panel.urls.isEmpty else
+            {
+                return
+            }
+            stageLocalFileURLs(panel.urls)
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            panel.beginSheetModal(for: window) { response in
+                Task { @MainActor in handleSelection(response) }
+            }
+        } else {
+            panel.begin { response in
+                Task { @MainActor in handleSelection(response) }
+            }
+        }
     }
 
     private func pasteClipboardImage() {
         guard let pngData = OrbitClipboardAndDropExtractor.extractClipboardPngData(),
-              !pngData.isEmpty else {
+              !pngData.isEmpty else
+        {
             store.showToast(OrbitL10n.tr("No image found on clipboard"), style: .info)
             return
         }
@@ -219,6 +241,7 @@ struct OrbitScopedAgentComposerDock: View {
     private func stageLocalFileURLs(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         let targetHostId = scope.hostId
+        let expectedScopeKey = scope.storageKey
         let isLocal = store.isHostLocal(targetHostId)
 
         for url in urls where url.isFileURL {
@@ -235,9 +258,13 @@ struct OrbitScopedAgentComposerDock: View {
                     )
                 )
             } else {
-                isStagingAttachment = true
+                inFlightStagingCount += 1
                 Task { @MainActor in
-                    defer { isStagingAttachment = false }
+                    defer {
+                        if expectedScopeKey == scope.storageKey {
+                            inFlightStagingCount = max(0, inFlightStagingCount - 1)
+                        }
+                    }
                     do {
                         let data = try await Task.detached(priority: .userInitiated) {
                             let values = try url.resourceValues(forKeys: [.fileSizeKey])
@@ -246,8 +273,16 @@ struct OrbitScopedAgentComposerDock: View {
                             }
                             return try Data(contentsOf: url, options: [.mappedIfSafe])
                         }.value
-                        await stageBytesAsync(data: data, filename: filename, isImage: isImg)
+                        guard expectedScopeKey == scope.storageKey else { return }
+                        await stageBytesAsync(
+                            data: data,
+                            filename: filename,
+                            isImage: isImg,
+                            targetHost: targetHostId,
+                            expectedScopeKey: expectedScopeKey
+                        )
                     } catch {
+                        guard expectedScopeKey == scope.storageKey else { return }
                         store.showToast(error.localizedDescription, style: .error)
                     }
                 }
@@ -256,15 +291,33 @@ struct OrbitScopedAgentComposerDock: View {
     }
 
     private func stageBytesToHost(data: Data, filename: String, isImage: Bool) {
-        isStagingAttachment = true
+        let targetHostId = scope.hostId
+        let expectedScopeKey = scope.storageKey
+        inFlightStagingCount += 1
         Task { @MainActor in
-            defer { isStagingAttachment = false }
-            await stageBytesAsync(data: data, filename: filename, isImage: isImage)
+            defer {
+                if expectedScopeKey == scope.storageKey {
+                    inFlightStagingCount = max(0, inFlightStagingCount - 1)
+                }
+            }
+            await stageBytesAsync(
+                data: data,
+                filename: filename,
+                isImage: isImage,
+                targetHost: targetHostId,
+                expectedScopeKey: expectedScopeKey
+            )
         }
     }
 
-    private func stageBytesAsync(data: Data, filename: String, isImage: Bool) async {
-        guard let desktop = store.desktopBridge, !scope.hostId.isEmpty else {
+    private func stageBytesAsync(
+        data: Data,
+        filename: String,
+        isImage: Bool,
+        targetHost: String,
+        expectedScopeKey: String
+    ) async {
+        guard let desktop = store.desktopBridge, !targetHost.isEmpty else {
             store.showToast(OrbitL10n.tr("Connect a host first"), style: .warning)
             return
         }
@@ -273,10 +326,10 @@ struct OrbitScopedAgentComposerDock: View {
             return
         }
         do {
-            let targetHost = scope.hostId
             let staged: FfiStagedAttachmentInfo = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.stageHostAttachmentBytes(hostId: targetHost, filename: filename, bytes: data)
             }
+            guard expectedScopeKey == scope.storageKey else { return }
             stagedAttachments.append(
                 OrbitMacComposerAttachment(
                     displayName: filename,
@@ -285,6 +338,7 @@ struct OrbitScopedAgentComposerDock: View {
                 )
             )
         } catch {
+            guard expectedScopeKey == scope.storageKey else { return }
             store.showToast(error.localizedDescription, style: .error)
         }
     }

@@ -25,7 +25,7 @@ extension OrbitMacBrowserWorkbenchView {
                                 Text(String(session.sessionId.prefix(isCompactCdpBar ? 6 : 10)))
                                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
                             }
                             .foregroundStyle(palette.fgPrimary)
                         }
@@ -161,7 +161,7 @@ extension OrbitMacBrowserWorkbenchView {
                         systemName: "xmark",
                         palette: palette,
                         size: 20,
-                        iconSize: 10,
+                        iconSize: 11,
                         isDisabled: cdpBusy,
                         tooltip: OrbitL10n.tr("Close CDP Session")
                     ) {
@@ -233,15 +233,8 @@ extension OrbitMacBrowserWorkbenchView {
                         .foregroundStyle(palette.fgMuted)
 
                     TextField(OrbitL10n.tr("Type into active element…"), text: $cdpTypeInput)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .padding(.horizontal, 8)
-                        .frame(height: 26)
-                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(palette.hairline, lineWidth: 0.5)
-                        )
+                        .font(.system(size: 13, design: .monospaced))
+                        .orbitQuietFieldChrome(palette: palette, height: 26, cornerRadius: 6)
                         .onSubmit { sendCdpTypedText(hostId: scope.hostId, sessionId: session.sessionId) }
 
                     Button {
@@ -306,7 +299,7 @@ extension OrbitMacBrowserWorkbenchView {
                             ForEach(session.recentActions.reversed()) { audit in
                                 HStack(spacing: 6) {
                                     Image(systemName: audit.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                        .font(.system(size: 10))
+                                        .font(.system(size: 11))
                                         .foregroundStyle(audit.ok ? palette.direct : palette.danger)
                                     Text(audit.action)
                                         .font(.system(size: 11, weight: .semibold, design: .monospaced))

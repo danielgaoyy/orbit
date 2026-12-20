@@ -52,10 +52,12 @@ extension OrbitIosStore {
         hapticMedium()
         Task { @MainActor [weak self] in
             do {
-                let message: String = try await Task.detached(priority: .userInitiated) {
+                let message: String = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                     try coreRef.upgradeHostDaemonOverWire(hostId: hostId, targetVersion: targetVersion)
-                }.value
-                guard let self else { return }
+                }
+                guard let self,
+                      self.core === coreRef,
+                      self.hosts.contains(where: { $0.hostId == hostId }) else { return }
                 self.hostUpgradeStates[hostId] = HostDaemonUpgradeState(
                     isUpgrading: false,
                     statusMessage: message.isEmpty ? "Upgrade triggered" : message,
@@ -64,9 +66,13 @@ extension OrbitIosStore {
                 self.hapticSuccess()
                 self.showToast(OrbitL10n.tr("Daemon upgrade sent"))
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard self.core === coreRef,
+                      self.hosts.contains(where: { $0.hostId == hostId }) else { return }
                 self.reconnectHost(hostId)
             } catch {
-                guard let self else { return }
+                guard let self,
+                      self.core === coreRef,
+                      self.hosts.contains(where: { $0.hostId == hostId }) else { return }
                 let detail: String
                 if case let FfiOrbitError.Core(msg) = error {
                     detail = msg

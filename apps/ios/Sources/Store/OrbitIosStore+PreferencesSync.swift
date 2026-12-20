@@ -73,16 +73,26 @@ extension OrbitIosStore {
 
     public func refreshCloudSyncStatus() {
         guard let core else { return }
-        coreReadQueue.async { [weak self] in
-            let status = core.cloudSyncStatus()
-            Task { @MainActor [weak self] in
-                self?.cloudSyncStatus = status
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let status: FfiCloudSyncStatus = await self.runOnCoreRpcQueue(lane: .localStore) {
+                core.cloudSyncStatus()
             }
+            guard self.core === core else { return }
+            self.cloudSyncStatus = status
         }
     }
 
+    /// Synchronous compatibility wrapper retained for existing view callers until Wave B4/B5 adopts `generateCloudSyncPassphraseAsync()`.
     public func generateCloudSyncPassphrase() -> String {
         core?.cloudSyncGeneratePassphrase() ?? ""
+    }
+
+    public func generateCloudSyncPassphraseAsync() async -> String {
+        guard let core else { return "" }
+        return await OrbitCoreExecutor.shared.run(lane: .localStore) {
+            core.cloudSyncGeneratePassphrase()
+        }
     }
 
     public func setCloudServerUrl(_ serverUrl: String?) {
@@ -103,10 +113,10 @@ extension OrbitIosStore {
         cloudDeviceFlowTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let started: FfiCloudAuthFlowStart = try await Task.detached(priority: .userInitiated) {
+                let started: FfiCloudAuthFlowStart = try await self.runOnCoreRpcQueue(lane: .userInitiated) {
                     try core.cloudSyncStartAuthFlow(provider: provider, serverUrlOverride: effectiveUrl)
-                }.value
-                guard !Task.isCancelled else { return }
+                }
+                guard !Task.isCancelled, self.core === core else { return }
                 self.cloudSyncBusy = false
                 self.cloudSyncAuthFlow = started
                 self.cloudSyncError = nil
@@ -121,22 +131,30 @@ extension OrbitIosStore {
 
                 while !Task.isCancelled && Date() < deadline {
                     try? await Task.sleep(nanoseconds: intervalSecs * 1_000_000_000)
-                    guard !Task.isCancelled else { return }
-                    let polled: FfiCloudSyncDevicePoll = try await Task.detached(priority: .userInitiated) {
+                    guard !Task.isCancelled, self.core === core else { return }
+                    let polled: FfiCloudSyncDevicePoll = try await self.runOnCoreRpcQueue(lane: .userInitiated) {
                         try core.cloudSyncPollAuthFlow(
                             flowId: started.flowId,
                             pollSecret: started.pollSecret,
                             serverUrlOverride: effectiveUrl
                         )
-                    }.value
-                    guard !Task.isCancelled else { return }
+                    }
+                    guard !Task.isCancelled, self.core === core else { return }
                     switch polled.status {
                     case .pending:
                         continue
                     case .slowDown:
                         intervalSecs = max(intervalSecs + 2, polled.intervalSecs ?? 5)
                     case .authorized:
-                        let nextStatus = polled.syncStatus ?? core.cloudSyncStatus()
+                        let nextStatus: FfiCloudSyncStatus
+                        if let syncStatus = polled.syncStatus {
+                            nextStatus = syncStatus
+                        } else {
+                            nextStatus = await self.runOnCoreRpcQueue(lane: .localStore) {
+                                core.cloudSyncStatus()
+                            }
+                        }
+                        guard !Task.isCancelled, self.core === core else { return }
                         self.cloudSyncAuthFlow = nil
                         self.cloudSyncStatus = nextStatus
                         self.cloudSyncError = nil
@@ -156,12 +174,12 @@ extension OrbitIosStore {
                         return
                     }
                 }
-                if !Task.isCancelled {
+                if !Task.isCancelled, self.core === core {
                     self.cloudSyncAuthFlow = nil
                     self.cloudSyncError = OrbitL10n.tr("Sign-in timed out — please try again.")
                 }
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled, self.core === core {
                     self.cloudSyncBusy = false
                     self.cloudSyncAuthFlow = nil
                     self.cloudSyncError = Self.describeCloudSyncError(error)
@@ -190,11 +208,13 @@ extension OrbitIosStore {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let result: FfiCloudSyncResult = try await Task.detached(priority: .userInitiated) {
-                    try core.cloudSyncUnlockWithPassphrase(passphrase: trimmed)
-                }.value
+                let (result, status): (FfiCloudSyncResult, FfiCloudSyncStatus) = try await self.runOnCoreRpcQueue(lane: .userInitiated) {
+                    let res = try core.cloudSyncUnlockWithPassphrase(passphrase: trimmed)
+                    return (res, core.cloudSyncStatus())
+                }
+                guard self.core === core else { return }
                 self.cloudSyncBusy = false
-                self.cloudSyncStatus = core.cloudSyncStatus()
+                self.cloudSyncStatus = status
                 self.cloudSyncError = nil
                 self.hydrateCloudSyncPreferences()
                 self.reloadFleet()
@@ -202,8 +222,12 @@ extension OrbitIosStore {
                 self.hapticSuccess()
                 self.showToast(Self.formatCloudSyncResult(result))
             } catch {
+                let status: FfiCloudSyncStatus = await self.runOnCoreRpcQueue(lane: .localStore) {
+                    core.cloudSyncStatus()
+                }
+                guard self.core === core else { return }
                 self.cloudSyncBusy = false
-                self.cloudSyncStatus = core.cloudSyncStatus()
+                self.cloudSyncStatus = status
                 self.cloudSyncError = Self.describeCloudSyncError(error)
             }
         }
@@ -216,11 +240,13 @@ extension OrbitIosStore {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let result: FfiCloudSyncResult = try await Task.detached(priority: .userInitiated) {
-                    try core.cloudSyncNow()
-                }.value
+                let (result, status): (FfiCloudSyncResult, FfiCloudSyncStatus) = try await self.runOnCoreRpcQueue(lane: .userInitiated) {
+                    let res = try core.cloudSyncNow()
+                    return (res, core.cloudSyncStatus())
+                }
+                guard self.core === core else { return }
                 self.cloudSyncBusy = false
-                self.cloudSyncStatus = core.cloudSyncStatus()
+                self.cloudSyncStatus = status
                 self.cloudSyncError = nil
                 self.hydrateCloudSyncPreferences()
                 self.reloadFleet()
@@ -228,8 +254,12 @@ extension OrbitIosStore {
                 self.hapticSuccess()
                 self.showToast(Self.formatCloudSyncResult(result))
             } catch {
+                let status: FfiCloudSyncStatus = await self.runOnCoreRpcQueue(lane: .localStore) {
+                    core.cloudSyncStatus()
+                }
+                guard self.core === core else { return }
                 self.cloudSyncBusy = false
-                self.cloudSyncStatus = core.cloudSyncStatus()
+                self.cloudSyncStatus = status
                 self.cloudSyncError = Self.describeCloudSyncError(error)
             }
         }
@@ -237,14 +267,29 @@ extension OrbitIosStore {
 
     public func hydrateUiPreferencesFromCore() {
         guard let core else { return }
-        coreReadQueue.async { [weak self] in
-            let prefs = core.uiPreferences()
-            let routerSelection = core.getPrimaryRouterSelection()
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.syncedPrimaryRouterSelection = routerSelection
-                self.applyUiPreferences(prefs)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let fetched: (FfiClientUiPreferences, FfiPrimaryRouterSelection?, [String]) =
+                await self.runOnCoreRpcQueue(lane: .localStore) {
+                    let prefs = core.uiPreferences()
+                    let routerSelection = core.getPrimaryRouterSelection()
+                    let cloudJson = core.cloudSyncGetPreferencesJson()
+                    let undismissed: [String] = {
+                        guard let data = cloudJson.data(using: .utf8),
+                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let rawIds = obj["undismissedGoalIds"] as? [String] else {
+                            return []
+                        }
+                        return rawIds
+                    }()
+                    return (prefs, routerSelection, undismissed)
+                }
+            guard self.core === core else { return }
+            self.syncedPrimaryRouterSelection = fetched.1
+            if !fetched.2.isEmpty {
+                self.composerState.mergeSyncedUndismissedGoalIds(fetched.2)
             }
+            self.applyUiPreferences(fetched.0)
         }
     }
 
@@ -377,7 +422,8 @@ extension OrbitIosStore {
             if !prefs.dismissedGoalIds.isEmpty {
                 var merged = composerState.dismissedGoalIds
                 var changed = false
-                for gid in prefs.dismissedGoalIds where !gid.isEmpty && !merged.contains(gid) {
+                let undismissed = composerState.undismissedGoalIds
+                for gid in prefs.dismissedGoalIds where !gid.isEmpty && !undismissed.contains(gid) && !merged.contains(gid) {
                     merged.append(gid)
                     changed = true
                 }
@@ -528,9 +574,10 @@ extension OrbitIosStore {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let status: FfiCloudSyncStatus = try await Task.detached(priority: .userInitiated) {
+                let status: FfiCloudSyncStatus = try await self.runOnCoreRpcQueue(lane: .userInitiated) {
                     try core.cloudSyncSetManualPassphraseMode(requireManual: requireManual)
-                }.value
+                }
+                guard self.core === core else { return }
                 self.cloudSyncBusy = false
                 self.cloudSyncStatus = status
                 self.cloudSyncError = nil
@@ -541,6 +588,7 @@ extension OrbitIosStore {
                         : "Manual passphrase required on new devices"
                 )
             } catch {
+                guard self.core === core else { return }
                 self.cloudSyncBusy = false
                 self.cloudSyncError = Self.describeCloudSyncError(error)
             }
@@ -596,7 +644,17 @@ extension OrbitIosStore {
     #endif
 
     public func getPrimaryRouterSelection() -> FfiPrimaryRouterSelection? {
-        syncedPrimaryRouterSelection ?? core?.getPrimaryRouterSelection()
+        syncedPrimaryRouterSelection
+    }
+
+    public func fetchPrimaryRouterSelectionAsync() async -> FfiPrimaryRouterSelection? {
+        guard let core else { return syncedPrimaryRouterSelection }
+        let selection: FfiPrimaryRouterSelection? = await runOnCoreRpcQueue(lane: .localStore) {
+            core.getPrimaryRouterSelection()
+        }
+        guard self.core === core else { return nil }
+        syncedPrimaryRouterSelection = selection
+        return selection
     }
 
     public func setPrimaryRouterSelection(hostId: String?, agentId: String? = nil) {
@@ -652,17 +710,20 @@ extension OrbitIosStore {
         return boxed.value
     }
 
-    public func providerSubagentTurns(
+    public func providerSubagentTurnsAsync(
         hostId: String,
         parentAgentId: String,
         subagentId: String,
         fallbackPrompt: String? = nil
-    ) -> [FfiStageTurn] {
-        core?.providerSubagentTurns(
-            hostId: hostId,
-            parentAgentId: parentAgentId,
-            subagentId: subagentId,
-            fallbackPrompt: fallbackPrompt
-        ) ?? []
+    ) async -> [FfiStageTurn] {
+        guard let core else { return [] }
+        return await runOnCoreRpcQueue(lane: .userInitiated) {
+            core.providerSubagentTurns(
+                hostId: hostId,
+                parentAgentId: parentAgentId,
+                subagentId: subagentId,
+                fallbackPrompt: fallbackPrompt
+            )
+        }
     }
 }

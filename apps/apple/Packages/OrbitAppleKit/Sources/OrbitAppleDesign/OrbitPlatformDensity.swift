@@ -133,7 +133,7 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
         mode: .pointer,
         hitTargetHeight: defaultMacOSSidebarRowHeight,
         sidebarRowHeight: defaultMacOSSidebarRowHeight,
-        toolbarHeight: 38,
+        toolbarHeight: 40,
         stageMaxReadingWidth: 740,
         primaryFontSize: 15,
         secondaryFontSize: 13,

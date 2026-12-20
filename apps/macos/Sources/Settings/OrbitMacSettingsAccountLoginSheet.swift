@@ -32,6 +32,7 @@ public struct OrbitAccountLoginSheet: View {
     @State private var cancelledSessionIds: Set<String> = []
     @State private var authModeOverride: String?
     @State private var customLabelDraft: String = ""
+    @State private var isDismissed: Bool = false
 
     public init(
         store: OrbitMacAppStore,
@@ -190,6 +191,7 @@ public struct OrbitAccountLoginSheet: View {
             await pollForOutOfBandCompletion(session: session)
         }
         .onDisappear {
+            isDismissed = true
             guard isWaiting,
                   let session = loginSession,
                   !cancelledSessionIds.contains(session.session_id),
@@ -466,6 +468,10 @@ public struct OrbitAccountLoginSheet: View {
         }
 
         do {
+            guard !Task.isCancelled, !isDismissed else {
+                isStarting = false
+                return
+            }
             let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.startAccountSlotLoginJson(
                     hostId: hostId,
@@ -481,12 +487,34 @@ public struct OrbitAccountLoginSheet: View {
                 return
             }
             let started = try JSONDecoder().decode(OrbitWireAccountLoginSession.self, from: data)
+            if Task.isCancelled || isDismissed {
+                if (started.status == "starting" || started.status == "waiting_for_browser"),
+                   !cancelledSessionIds.contains(started.session_id) {
+                    cancelledSessionIds.insert(started.session_id)
+                    let cancelHostId = hostId
+                    let cancelSessionId = started.session_id
+                    Task.detached(priority: .utility) {
+                        _ = try? await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                            try desktop.cancelAccountSlotLoginJson(hostId: cancelHostId, sessionId: cancelSessionId)
+                        }
+                    }
+                }
+                isStarting = false
+                return
+            }
             applyUpdatedSession(started)
             maybeAutoOpenBrowser(for: started)
             if started.status == "completed" {
                 await handleCompletion(session: started)
             }
+        } catch is CancellationError {
+            isStarting = false
+            return
         } catch {
+            guard !Task.isCancelled, !isDismissed else {
+                isStarting = false
+                return
+            }
             errorMessage = error.localizedDescription
         }
         isStarting = false
@@ -665,7 +693,7 @@ public struct OrbitAccountLoginSheet: View {
         await OrbitCoreExecutor.shared.run(lane: .utility) {
             core.refreshQuotas(hostId: hostId)
         }
-        await store.fleet.refreshHostDetail(hostId: hostId, core: core)
+        await store.refreshAndReconcileHostDetail(hostId: hostId, core: core)
 
         if let switchAgentId = request.switchAgentId, !switchAgentId.isEmpty {
             isSwitchingAfterLogin = true
@@ -710,6 +738,7 @@ public struct OrbitAccountLoginSheet: View {
     }
 
     private func cancelAndDismiss() async {
+        isDismissed = true
         await cancelActiveLoginSessionIfNeeded()
         onDismiss()
     }

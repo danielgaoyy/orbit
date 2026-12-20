@@ -57,6 +57,7 @@ struct OrbitPermissionRulesSections: View {
     let onDeleteRule: (String) -> Void
 
     private let l10n = OrbitLocalizationState.shared
+    @State private var pendingDeleteRule: OrbitPermissionRuleRecord? = nil
 
     private var domainPermissionRules: [OrbitPermissionRuleRecord] {
         rawPermissionRules.map { rec in
@@ -125,18 +126,19 @@ struct OrbitPermissionRulesSections: View {
         }
         .orbitSettingsScrollAnchor("permissionRules.sectionTitle", highlightedId: highlightedSettingId)
 
-        if groups.isEmpty {
-            Section {
-                Text(
-                    rawPermissionRules.isEmpty
-                        ? OrbitL10n.tr("No persistent permission rules configured on this host.")
-                        : OrbitL10n.tr("No permission rules match your current filter.")
-                )
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-            }
-        } else {
-            ForEach(groups) { group in
+        Group {
+            if groups.isEmpty {
+                Section {
+                    Text(
+                        rawPermissionRules.isEmpty
+                            ? OrbitL10n.tr("No persistent permission rules configured on this host.")
+                            : OrbitL10n.tr("No permission rules match your current filter.")
+                    )
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(groups) { group in
                 Section {
                     ForEach(group.rules) { rule in
                         let raw = rawById[rule.id]
@@ -178,7 +180,7 @@ struct OrbitPermissionRulesSections: View {
                             }
                             Spacer()
                             Button(role: .destructive) {
-                                onDeleteRule(rule.id)
+                                pendingDeleteRule = rule
                             } label: {
                                 Image(systemName: "trash")
                             }
@@ -190,6 +192,35 @@ struct OrbitPermissionRulesSections: View {
                 } header: {
                     Text("\(group.scopeLabel) (\(group.rules.count))")
                 }
+            }
+            }
+        }
+        .confirmationDialog(
+            OrbitL10n.tr("Delete Permission Rule?"),
+            isPresented: Binding(
+                get: { pendingDeleteRule != nil },
+                set: { if !$0 { pendingDeleteRule = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let rule = pendingDeleteRule {
+                Button(OrbitL10n.tr("Delete Rule"), role: .destructive) {
+                    let ruleId = rule.id
+                    pendingDeleteRule = nil
+                    onDeleteRule(ruleId)
+                }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                pendingDeleteRule = nil
+            }
+        } message: {
+            if let rule = pendingDeleteRule {
+                Text(
+                    OrbitL10n.fmt(
+                        "Delete rule \"%@\"? Future matching operations will prompt for approval again.",
+                        rule.pattern
+                    )
+                )
             }
         }
     }
@@ -252,6 +283,7 @@ struct AddPermissionRuleSheet: View {
     let onCancel: () -> Void
 
     private let l10n = OrbitLocalizationState.shared
+    @State private var pendingDeleteRule: OrbitPermissionRuleRecord? = nil
     @State private var draft = OrbitPermissionRulesModel.createInitialDraft()
     @State private var exactCommandMode: Bool = false
     @State private var isSaving: Bool = false

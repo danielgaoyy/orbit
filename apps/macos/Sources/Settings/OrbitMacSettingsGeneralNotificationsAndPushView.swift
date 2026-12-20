@@ -22,10 +22,14 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
     @State private var isRequestingOsNotifPermission: Bool = false
 
     @State private var pushSnapshot: FfiPushDevicesSnapshot? = nil
+    @State private var optimisticPushPrefs: PushPreferences? = nil
+    @State private var pushMutationGeneration: UInt64 = 0
+    @State private var activePushMutationTask: Task<Void, Never>? = nil
     @State private var isLoadingPush: Bool = false
     @State private var isSavingPushGateway: Bool = false
     @State private var pushError: String? = nil
     @State private var testingPushDeviceId: String? = nil
+    @State private var pendingUnregisterDevice: FfiPushDeviceRecord? = nil
 
     @State private var isGatewayDisclosureExpanded: Bool = false
     @State private var pushGatewayUrlDraft: String = ""
@@ -57,7 +61,43 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
         }
         .task(id: "\(isSettingsVisible)::\(effectiveHostId ?? "")::\(isHostOnline)") {
             guard isSettingsVisible else { return }
+            activePushMutationTask?.cancel()
+            activePushMutationTask = nil
+            pushMutationGeneration &+= 1
+            optimisticPushPrefs = nil
             await loadPushDevices()
+        }
+        .onDisappear {
+            activePushMutationTask?.cancel()
+            activePushMutationTask = nil
+        }
+        .confirmationDialog(
+            OrbitL10n.tr("Unregister Push Device?"),
+            isPresented: Binding(
+                get: { pendingUnregisterDevice != nil },
+                set: { if !$0 { pendingUnregisterDevice = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let device = pendingUnregisterDevice {
+                Button(OrbitL10n.tr("Unregister Device"), role: .destructive) {
+                    let targetId = device.deviceId
+                    pendingUnregisterDevice = nil
+                    Task { @MainActor in await unregisterPushDevice(deviceId: targetId) }
+                }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                pendingUnregisterDevice = nil
+            }
+        } message: {
+            if let device = pendingUnregisterDevice {
+                Text(
+                    OrbitL10n.fmt(
+                        "\"%@\" will stop receiving mobile push alerts from this host until paired again.",
+                        device.deviceName.isEmpty ? device.deviceId : device.deviceName
+                    )
+                )
+            }
         }
     }
 
@@ -261,16 +301,14 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                         .foregroundStyle(palette.fgMuted)
                 }
             } else if let snapshot = pushSnapshot {
-                let prefs = snapshot.preferences
+                let prefs = optimisticPushPrefs ?? Self.toMutablePushPreferences(snapshot.preferences)
 
                 Toggle(
                     OrbitL10n.tr("Enable Mobile Push Delivery"),
                     isOn: Binding(
                         get: { prefs.enabled },
                         set: { enabled in
-                            Task { @MainActor in
-                                await updatePushPreference(current: prefs) { $0.enabled = enabled }
-                            }
+                            enqueuePushPreferenceMutation { $0.enabled = enabled }
                         }
                     )
                 )
@@ -281,9 +319,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                         isOn: Binding(
                             get: { prefs.notifyPermissionRequired },
                             set: { next in
-                                Task { @MainActor in
-                                    await updatePushPreference(current: prefs) { $0.notifyPermissionRequired = next }
-                                }
+                                enqueuePushPreferenceMutation { $0.notifyPermissionRequired = next }
                             }
                         )
                     )
@@ -293,9 +329,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                         isOn: Binding(
                             get: { prefs.notifyTurnCompleted },
                             set: { next in
-                                Task { @MainActor in
-                                    await updatePushPreference(current: prefs) { $0.notifyTurnCompleted = next }
-                                }
+                                enqueuePushPreferenceMutation { $0.notifyTurnCompleted = next }
                             }
                         )
                     )
@@ -305,9 +339,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                         isOn: Binding(
                             get: { prefs.notifyAgentError },
                             set: { next in
-                                Task { @MainActor in
-                                    await updatePushPreference(current: prefs) { $0.notifyAgentError = next }
-                                }
+                                enqueuePushPreferenceMutation { $0.notifyAgentError = next }
                             }
                         )
                     )
@@ -317,9 +349,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                         isOn: Binding(
                             get: { prefs.notifyGoalFinished },
                             set: { next in
-                                Task { @MainActor in
-                                    await updatePushPreference(current: prefs) { $0.notifyGoalFinished = next }
-                                }
+                                enqueuePushPreferenceMutation { $0.notifyGoalFinished = next }
                             }
                         )
                     )
@@ -329,9 +359,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                         isOn: Binding(
                             get: { prefs.notifyTimerFired },
                             set: { next in
-                                Task { @MainActor in
-                                    await updatePushPreference(current: prefs) { $0.notifyTimerFired = next }
-                                }
+                                enqueuePushPreferenceMutation { $0.notifyTimerFired = next }
                             }
                         )
                     )
@@ -341,9 +369,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                         isOn: Binding(
                             get: { prefs.includeMessagePreview },
                             set: { include in
-                                Task { @MainActor in
-                                    await updatePushPreference(current: prefs) { $0.includeMessagePreview = include }
-                                }
+                                enqueuePushPreferenceMutation { $0.includeMessagePreview = include }
                             }
                         )
                     )
@@ -353,9 +379,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                         isOn: Binding(
                             get: { prefs.quietHoursEnabled },
                             set: { next in
-                                Task { @MainActor in
-                                    await updatePushPreference(current: prefs) { $0.quietHoursEnabled = next }
-                                }
+                                enqueuePushPreferenceMutation { $0.quietHoursEnabled = next }
                             }
                         )
                     )
@@ -367,10 +391,8 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                                 selection: Binding(
                                     get: { Int(prefs.quietStartHour) },
                                     set: { hour in
-                                        Task { @MainActor in
-                                            await updatePushPreference(current: prefs) {
-                                                $0.quietStartHour = UInt8(clamping: hour)
-                                            }
+                                        enqueuePushPreferenceMutation {
+                                            $0.quietStartHour = UInt8(clamping: hour)
                                         }
                                     }
                                 )
@@ -385,10 +407,8 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                                 selection: Binding(
                                     get: { Int(prefs.quietEndHour) },
                                     set: { hour in
-                                        Task { @MainActor in
-                                            await updatePushPreference(current: prefs) {
-                                                $0.quietEndHour = UInt8(clamping: hour)
-                                            }
+                                        enqueuePushPreferenceMutation {
+                                            $0.quietEndHour = UInt8(clamping: hour)
                                         }
                                     }
                                 )
@@ -509,7 +529,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
                             .disabled(testingPushDeviceId != nil)
 
                             Button(role: .destructive) {
-                                Task { @MainActor in await unregisterPushDevice(deviceId: device.deviceId) }
+                                pendingUnregisterDevice = device
                             } label: {
                                 Image(systemName: "trash")
                             }
@@ -527,9 +547,7 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
             HStack {
                 Text(OrbitL10n.tr("Mobile Push Devices"))
                 Spacer()
-                if let host = OrbitSettingsHostScope.hostCard(for: effectiveHostId, store: store) {
-                    OrbitSettingsStatusBadge(text: host.displayName, tone: .neutral)
-                }
+                OrbitSettingsInlineHostPickerMenu(store: store, selectedHostId: effectiveHostId)
             }
         }
     }
@@ -617,52 +635,80 @@ struct OrbitMacSettingsGeneralNotificationsAndPushSections: View {
         }
     }
 
+    private static func toMutablePushPreferences(_ prefs: FfiPushPreferences) -> PushPreferences {
+        PushPreferences(
+            enabled: prefs.enabled,
+            notifyPermissionRequired: prefs.notifyPermissionRequired,
+            notifyTurnCompleted: prefs.notifyTurnCompleted,
+            notifyAgentError: prefs.notifyAgentError,
+            notifyGoalFinished: prefs.notifyGoalFinished,
+            notifyTimerFired: prefs.notifyTimerFired,
+            includeMessagePreview: prefs.includeMessagePreview,
+            quietHoursEnabled: prefs.quietHoursEnabled,
+            quietStartHour: prefs.quietStartHour,
+            quietEndHour: prefs.quietEndHour,
+            pushGatewayUrl: prefs.pushGatewayUrl,
+            hasGatewayAuthToken: prefs.hasGatewayAuthToken
+        )
+    }
+
     private func applyPushSnapshot(_ fetched: FfiPushDevicesSnapshot) {
         pushSnapshot = fetched
+        optimisticPushPrefs = Self.toMutablePushPreferences(fetched.preferences)
         pushGatewayUrlDraft = fetched.preferences.pushGatewayUrl ?? ""
         pushGatewayTokenDraft = ""
         clearExistingGatewayToken = false
     }
 
-    private func updatePushPreference(
-        current: FfiPushPreferences,
-        mutate: (inout PushPreferences) -> Void
-    ) async {
-        guard let capturedHostId = effectiveHostId, let core = store.session?.core else { return }
-        var next = PushPreferences(
-            enabled: current.enabled,
-            notifyPermissionRequired: current.notifyPermissionRequired,
-            notifyTurnCompleted: current.notifyTurnCompleted,
-            notifyAgentError: current.notifyAgentError,
-            notifyGoalFinished: current.notifyGoalFinished,
-            notifyTimerFired: current.notifyTimerFired,
-            includeMessagePreview: current.includeMessagePreview,
-            quietHoursEnabled: current.quietHoursEnabled,
-            quietStartHour: current.quietStartHour,
-            quietEndHour: current.quietEndHour,
-            pushGatewayUrl: current.pushGatewayUrl,
-            hasGatewayAuthToken: current.hasGatewayAuthToken
-        )
+    private func enqueuePushPreferenceMutation(mutate: (inout PushPreferences) -> Void) {
+        guard let capturedHostId = effectiveHostId,
+              let core = store.session?.core,
+              let base = optimisticPushPrefs ?? pushSnapshot.map({ Self.toMutablePushPreferences($0.preferences) }) else {
+            return
+        }
+        var next = base
         mutate(&next)
-        let req = UpdatePushPreferencesRequest(
-            preferences: next,
-            gatewayAuthToken: nil,
-            keepExistingGatewayToken: true
-        )
-        do {
-            let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.updatePushPreferences(hostId: capturedHostId, req: req)
+        optimisticPushPrefs = next
+        pushError = nil
+
+        pushMutationGeneration &+= 1
+        let generation = pushMutationGeneration
+        let targetPrefs = next
+        let previousTask = activePushMutationTask
+
+        activePushMutationTask = Task { @MainActor in
+            _ = await previousTask?.value
+            guard !Task.isCancelled, isCurrentHost(capturedHostId) else { return }
+            guard pushMutationGeneration == generation else { return }
+            let req = UpdatePushPreferencesRequest(
+                preferences: targetPrefs,
+                gatewayAuthToken: nil,
+                keepExistingGatewayToken: true
+            )
+            do {
+                let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                    try core.updatePushPreferences(hostId: capturedHostId, req: req)
+                }
+                guard isCurrentHost(capturedHostId) else { return }
+                if pushMutationGeneration == generation {
+                    applyPushSnapshot(updated)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard isCurrentHost(capturedHostId) else { return }
+                if pushMutationGeneration == generation {
+                    if let snap = pushSnapshot {
+                        optimisticPushPrefs = Self.toMutablePushPreferences(snap.preferences)
+                    }
+                    pushError = error.localizedDescription
+                    store.showToast(error.localizedDescription, style: .error)
+                }
             }
-            guard isCurrentHost(capturedHostId) else { return }
-            applyPushSnapshot(updated)
-        } catch {
-            guard isCurrentHost(capturedHostId) else { return }
-            pushError = error.localizedDescription
-            store.showToast(error.localizedDescription, style: .error)
         }
     }
 
-    private func savePushGatewaySettings(current: FfiPushPreferences) async {
+    private func savePushGatewaySettings(current: PushPreferences) async {
         guard let capturedHostId = effectiveHostId, let core = store.session?.core else { return }
         isSavingPushGateway = true
         pushError = nil

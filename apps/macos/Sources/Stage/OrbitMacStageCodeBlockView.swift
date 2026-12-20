@@ -389,6 +389,7 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
                         .padding(.vertical, 12)
                         .textSelection(.enabled)
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
         }
     }
@@ -457,28 +458,48 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
         }
     }
 
+    private static func prefixLines(of text: String, maxLines: Int) -> String {
+        guard maxLines > 0, !text.isEmpty else { return "" }
+        var newlinesFound = 0
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            if text[idx] == "\n" {
+                newlinesFound += 1
+                if newlinesFound == maxLines {
+                    return String(text[..<idx])
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return text
+    }
+
     private func buildPerLineAttributedRows(limit: Int) -> [AttributedString] {
-        OrbitStageMarkdownCache.cachedWrappedCode(
-            contentHash: contentHash,
-            rawCode: rawCode,
-            lines: lines,
+        let isTruncated = limit < totalLineCount
+        let sliceLines: [FfiHighlightedLine] = isTruncated ? Array(lines.prefix(limit)) : lines
+        let sliceRaw: String = isTruncated ? Self.prefixLines(of: rawCode, maxLines: limit) : rawCode
+        let effectiveHash = isTruncated ? "" : contentHash
+
+        return OrbitStageMarkdownCache.cachedWrappedCode(
+            contentHash: effectiveHash,
+            rawCode: sliceRaw,
+            lines: sliceLines,
             limit: limit,
             codeFontSize: codeFontSize,
             isDark: isDark,
             highlightQuery: highlightQuery,
             skipCacheWrite: isStreamingTail
         ) {
-            if !lines.isEmpty {
-                let sliced = Array(lines.prefix(limit))
+            if !sliceLines.isEmpty {
                 return OrbitStageMarkdownCache.buildHighlightedLineRows(
-                    lines: sliced,
+                    lines: sliceLines,
                     codeFontSize: codeFontSize,
                     isDark: isDark,
                     highlightQuery: highlightQuery,
                     useStreamingPrefixCache: isStreamingTail
                 )
             }
-            let rawLines = rawCode.split(separator: "\n", omittingEmptySubsequences: false).prefix(limit)
+            let rawLines = sliceRaw.split(separator: "\n", omittingEmptySubsequences: false).prefix(limit)
             return rawLines.map { sub in
                 var plain = AttributedString(sub.isEmpty ? " " : String(sub))
                 plain.font = .system(size: codeFontSize, design: .monospaced)
@@ -495,9 +516,10 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
         let effectiveHash: String
         if let maxLines, maxLines < totalLineCount {
             sliceLines = Array(lines.prefix(maxLines))
-            let rawParts = rawCode.split(separator: "\n", omittingEmptySubsequences: false).prefix(maxLines)
-            sliceRaw = rawParts.joined(separator: "\n")
-            effectiveHash = contentHash.isEmpty ? "" : "\(contentHash)::\(maxLines)"
+            sliceRaw = Self.prefixLines(of: rawCode, maxLines: maxLines)
+            // Hash the truncated first-`maxLines` slice (via unhashed cache path + exact slice equality)
+            // instead of the full-block `contentHash`, so streaming lines past the fold never bust cache.
+            effectiveHash = ""
         } else {
             sliceLines = lines
             sliceRaw = rawCode

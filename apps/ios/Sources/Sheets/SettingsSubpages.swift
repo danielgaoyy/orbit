@@ -19,6 +19,20 @@ private final class OrbitQrCodeGenerator: @unchecked Sendable {
     }
 }
 
+private func isValidWebSocketEndpoint(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+          let components = URLComponents(string: trimmed),
+          let scheme = components.scheme?.lowercased(),
+          scheme == "ws" || scheme == "wss",
+          let host = components.host,
+          !host.isEmpty else {
+        return false
+    }
+    return true
+}
+
 // MARK: - Group 2: Fleet & Sync Subpages (Hosts, Host Detail, Pair New Host, Cloud Sync)
 
 struct OrbitSettingsHostsPage: View {
@@ -141,14 +155,14 @@ struct OrbitSettingsHostsPage: View {
                             .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                         Button {
-                            OrbitHaptics.trigger(.action)
                             let trimmed = fleetRelayDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !trimmed.isEmpty else {
-                                relayErrorMessage = OrbitL10n.tr("Enter a valid relay URL.")
+                            guard isValidWebSocketEndpoint(trimmed) else {
+                                relayErrorMessage = OrbitL10n.tr("Enter a valid ws:// or wss:// relay URL with a host.")
                                 relayStatusMessage = nil
                                 OrbitHaptics.trigger(.warning)
                                 return
                             }
+                            OrbitHaptics.trigger(.action)
                             relayErrorMessage = nil
                             store.applyRelayToFleet(trimmed)
                             relayStatusMessage = OrbitL10n.fmt("Applied relay to %d host(s).", store.hosts.count)
@@ -295,8 +309,11 @@ struct OrbitSettingsHostDetailPage: View {
 
     @State private var customHostName = ""
     @State private var selectedRouteMode: FfiHostRouteMode = .auto
+    @State private var initialRouteMode: FfiHostRouteMode = .auto
+    @State private var routeModeExplicitlyChanged = false
     @State private var customDirectEndpoint = ""
     @State private var relayUrl = ""
+    @State private var connectionErrorText: String? = nil
     @State private var confirmRemoveHost = false
 
     @State private var exportedPairingUri: String? = nil
@@ -402,9 +419,12 @@ struct OrbitSettingsHostDetailPage: View {
     private func syncFields() {
         guard let host = host else { return }
         customHostName = host.customName ?? ""
+        initialRouteMode = host.routeMode
+        routeModeExplicitlyChanged = false
         selectedRouteMode = (host.routeMode == .sshTunnel) ? .auto : host.routeMode
         customDirectEndpoint = host.customDirectEndpoint ?? ""
         relayUrl = host.relayUrl ?? ""
+        connectionErrorText = nil
     }
 
     private func diagnosticsSection(_ host: FfiHostCard) -> some View {
@@ -730,15 +750,29 @@ struct OrbitSettingsHostDetailPage: View {
                         .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.fgSecondary)
 
-                    Picker(OrbitL10n.tr("Route Mode"), selection: $selectedRouteMode) {
+                    Picker(
+                        OrbitL10n.tr("Route Mode"),
+                        selection: Binding(
+                            get: { selectedRouteMode },
+                            set: { nextMode in
+                                guard nextMode != selectedRouteMode || !routeModeExplicitlyChanged else { return }
+                                selectedRouteMode = nextMode
+                                routeModeExplicitlyChanged = true
+                                OrbitHaptics.trigger(.selection)
+                            }
+                        )
+                    ) {
                         ForEach(selectableRouteModes, id: \.self) { mode in
                             Text(OrbitL10n.tr(OrbitFormatters.routeModeLabel(mode))).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .onChange(of: selectedRouteMode) {
-                        OrbitHaptics.trigger(.selection)
+
+                    if initialRouteMode == .sshTunnel && !routeModeExplicitlyChanged {
+                        Text(OrbitL10n.tr("SSH Tunnel mode is active and will be preserved unless you choose another route above."))
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
                     }
                 }
                 .orbitSubpageRowSurface(
@@ -778,14 +812,37 @@ struct OrbitSettingsHostDetailPage: View {
 
             Section {
                 VStack(spacing: OrbitSpacing.sm) {
+                    if let err = connectionErrorText, !err.isEmpty {
+                        Text(err)
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.danger)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
                     Button {
+                        let cleanDirect = customDirectEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanRelay = relayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleanDirect.isEmpty && !isValidWebSocketEndpoint(cleanDirect) {
+                            connectionErrorText = OrbitL10n.tr("Direct endpoint must be a valid ws:// or wss:// URL with a host.")
+                            OrbitHaptics.trigger(.warning)
+                            return
+                        }
+                        if !cleanRelay.isEmpty && !isValidWebSocketEndpoint(cleanRelay) {
+                            connectionErrorText = OrbitL10n.tr("Relay URL must be a valid ws:// or wss:// URL with a host.")
+                            OrbitHaptics.trigger(.warning)
+                            return
+                        }
+                        connectionErrorText = nil
+                        let effectiveRouteMode = (!routeModeExplicitlyChanged && initialRouteMode == .sshTunnel)
+                            ? .sshTunnel
+                            : selectedRouteMode
                         OrbitHaptics.trigger(.success)
                         store.saveHostConfig(
                             hostId: host.hostId,
                             customName: customHostName,
-                            routeMode: selectedRouteMode,
-                            customDirectEndpoint: customDirectEndpoint,
-                            relayUrl: relayUrl
+                            routeMode: effectiveRouteMode,
+                            customDirectEndpoint: cleanDirect,
+                            relayUrl: cleanRelay
                         )
                     } label: {
                         Text(OrbitL10n.tr("Save & Reconnect"))
@@ -799,8 +856,15 @@ struct OrbitSettingsHostDetailPage: View {
 
                     if store.hosts.count > 1, !relayUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Button {
+                            let cleanRelay = relayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard isValidWebSocketEndpoint(cleanRelay) else {
+                                connectionErrorText = OrbitL10n.tr("Relay URL must be a valid ws:// or wss:// URL with a host.")
+                                OrbitHaptics.trigger(.warning)
+                                return
+                            }
+                            connectionErrorText = nil
                             OrbitHaptics.trigger(.action)
-                            store.applyRelayToFleet(relayUrl)
+                            store.applyRelayToFleet(cleanRelay)
                         } label: {
                             Text(OrbitL10n.tr("Share Relay with All Hosts"))
                                 .font(OrbitTypography.subhead(.medium))

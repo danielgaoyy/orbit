@@ -90,6 +90,21 @@ public enum OrbitMacDiagramLanguage: String, Equatable, Hashable, Sendable {
 
 // MARK: - Bounded ImageIO-Downsampled Stage Image Cache (48MB Cap + Memory-Pressure Purge)
 
+/// Thread-safe single-release gate so a cancelled cache waiter decrements/cancels an in-flight
+/// task at most once even if cancellation races with normal task completion.
+final class OrbitCacheWaiterReleaseGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var released = false
+
+    func tryAcquireRelease() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !released else { return false }
+        released = true
+        return true
+    }
+}
+
 /// Decodes and caches Stage inline images, video posters, and prompt thumbnails off `@MainActor`
 /// using `ImageIO` (`CGImageSourceCreateThumbnailAtIndex`) so 4K screenshots never allocate 32MB
 /// RGBA bitmaps for a 280pt inline preview or 56pt prompt thumbnail, and scrolling back hits memory in O(1).
@@ -104,7 +119,7 @@ final class OrbitStageImageCache {
         return c
     }()
 
-    private var inFlight: [String: Task<NSImage?, Never>] = [:]
+    private var inFlight: [String: (token: UUID, task: Task<NSImage?, Never>)] = [:]
     private var inFlightWaiters: [String: Int] = [:]
 
     private init() {
@@ -127,10 +142,11 @@ final class OrbitStageImageCache {
             return hit
         }
 
-        let task: Task<NSImage?, Never>
+        let entry: (token: UUID, task: Task<NSImage?, Never>)
         if let existing = inFlight[key] {
-            task = existing
+            entry = existing
         } else {
+            let token = UUID()
             let maxPx = max(64, maxPixelDimension)
             let created = Task.detached(priority: .userInitiated) { () -> (CGImage, Int, CGFloat)? in
                 guard !Task.isCancelled else { return nil }
@@ -156,7 +172,11 @@ final class OrbitStageImageCache {
                 return Self.downsampleImage(data: data, maxPixelDimension: maxPx)
             }
             let wrapped = Task<NSImage?, Never> { @MainActor [weak self] in
-                let decoded = await created.value
+                let decoded = await withTaskCancellationHandler {
+                    await created.value
+                } onCancel: {
+                    created.cancel()
+                }
                 let image: NSImage? = decoded.map { cgImage, _, scaleFactor in
                     let scale = max(1.0, scaleFactor)
                     let logicalSize = NSSize(
@@ -166,35 +186,41 @@ final class OrbitStageImageCache {
                     return NSImage(cgImage: cgImage, size: logicalSize)
                 }
                 guard let self else { return image }
-                if let image, let cost = decoded?.1 {
+                if !Task.isCancelled, let image, let cost = decoded?.1 {
                     self.cache.setObject(image, forKey: key as NSString, cost: max(1, cost))
                 }
-                self.inFlight.removeValue(forKey: key)
-                self.inFlightWaiters.removeValue(forKey: key)
+                if self.inFlight[key]?.token == token {
+                    self.inFlight.removeValue(forKey: key)
+                    self.inFlightWaiters.removeValue(forKey: key)
+                }
                 return image
             }
-            inFlight[key] = wrapped
-            task = wrapped
+            let createdEntry = (token: token, task: wrapped)
+            inFlight[key] = createdEntry
+            entry = createdEntry
         }
 
+        let waiterGuard = OrbitCacheWaiterReleaseGuard()
         inFlightWaiters[key, default: 0] += 1
         return await withTaskCancellationHandler {
-            let result = await task.value
-            if let waiters = inFlightWaiters[key] {
-                if waiters <= 1 {
+            let result = await entry.task.value
+            if waiterGuard.tryAcquireRelease(), inFlight[key]?.token == entry.token {
+                let remaining = (inFlightWaiters[key] ?? 1) - 1
+                if remaining <= 0 {
                     inFlightWaiters.removeValue(forKey: key)
                 } else {
-                    inFlightWaiters[key] = waiters - 1
+                    inFlightWaiters[key] = remaining
                 }
             }
             return result
         } onCancel: {
+            guard waiterGuard.tryAcquireRelease() else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.inFlight[key]?.token == entry.token else { return }
                 let remaining = (self.inFlightWaiters[key] ?? 1) - 1
                 if remaining <= 0 {
                     self.inFlightWaiters.removeValue(forKey: key)
-                    self.inFlight.removeValue(forKey: key)?.cancel()
+                    self.inFlight.removeValue(forKey: key)?.task.cancel()
                 } else {
                     self.inFlightWaiters[key] = remaining
                 }
@@ -204,8 +230,8 @@ final class OrbitStageImageCache {
 
     func clear() {
         cache.removeAllObjects()
-        for task in inFlight.values {
-            task.cancel()
+        for entry in inFlight.values {
+            entry.task.cancel()
         }
         inFlight.removeAll()
         inFlightWaiters.removeAll()
@@ -299,6 +325,7 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
     private var loadGeneration: UInt64 = 0
     private var activeNavigation: WKNavigation?
     private var activeTimeoutTask: Task<Void, Never>?
+    private var activeMeasureAbort: (() -> Void)?
     private var idleReclaimTask: Task<Void, Never>?
 
     private override init() {
@@ -423,6 +450,10 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         idleReclaimTask?.cancel()
         idleReclaimTask = nil
         guard !isProcessing && queue.isEmpty && activeJob == nil else { return }
+        tearDownWebView()
+    }
+
+    private func tearDownWebView() {
         activeTimeoutTask?.cancel()
         activeTimeoutTask = nil
         webView?.stopLoading()
@@ -446,6 +477,10 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
             if activeLoadContinuation != nil {
                 webView?.stopLoading()
                 finishActiveLoad(navigation: activeNavigation, succeeded: false)
+            }
+            if let abortMeasure = activeMeasureAbort {
+                activeMeasureAbort = nil
+                abortMeasure()
             }
         }
     }
@@ -646,7 +681,28 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         }
     }
 
-    private func measureBoundingBox(webView: WKWebView) async -> CGSize {
+    @MainActor
+    private final class MeasureGate {
+        private var continuation: CheckedContinuation<CGSize, Never>?
+        var evalTask: Task<Void, Never>?
+        var timeoutTask: Task<Void, Never>?
+
+        init(continuation: CheckedContinuation<CGSize, Never>) {
+            self.continuation = continuation
+        }
+
+        func finish(_ size: CGSize) {
+            guard let cont = continuation else { return }
+            continuation = nil
+            timeoutTask?.cancel()
+            timeoutTask = nil
+            evalTask?.cancel()
+            evalTask = nil
+            cont.resume(returning: size)
+        }
+    }
+
+    private func measureBoundingBox(webView: WKWebView, timeoutSeconds: Double = 2.5) async -> CGSize {
         let script = """
         (() => {
           const el = document.getElementById('orbit-measure');
@@ -655,18 +711,57 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
           return [Math.ceil(r.width), Math.ceil(r.height)];
         })()
         """
-        do {
-            let value = try await webView.evaluateJavaScript(script, in: nil, contentWorld: .defaultClient)
-            if let pair = value as? [NSNumber], pair.count >= 2 {
-                return CGSize(width: pair[0].doubleValue, height: pair[1].doubleValue)
+        return await withCheckedContinuation { continuation in
+            let gate = MeasureGate(continuation: continuation)
+            activeMeasureAbort = { [weak self] in
+                self?.activeMeasureAbort = nil
+                gate.finish(.zero)
             }
-        } catch {
-            return .zero
+            let nanos = UInt64(max(0.5, timeoutSeconds) * 1_000_000_000)
+            gate.timeoutTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: nanos)
+                } catch {
+                    return
+                }
+                self?.activeMeasureAbort = nil
+                gate.finish(.zero)
+            }
+            gate.evalTask = Task { @MainActor [weak self] in
+                do {
+                    let value = try await webView.evaluateJavaScript(script, in: nil, contentWorld: .defaultClient)
+                    self?.activeMeasureAbort = nil
+                    if let pair = value as? [NSNumber], pair.count >= 2 {
+                        gate.finish(CGSize(width: pair[0].doubleValue, height: pair[1].doubleValue))
+                    } else {
+                        gate.finish(.zero)
+                    }
+                } catch {
+                    self?.activeMeasureAbort = nil
+                    gate.finish(.zero)
+                }
+            }
         }
-        return .zero
     }
 
     // MARK: - WKNavigationDelegate (Strict Zero-Network / Zero-Navigation Sandbox)
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView else { return }
+        activeTimeoutTask?.cancel()
+        activeTimeoutTask = nil
+        activeNavigation = nil
+        isInitialLoadInFlight = false
+        if let pending = activeLoadContinuation {
+            activeLoadContinuation = nil
+            pending.resume(returning: false)
+        }
+        if let abortMeasure = activeMeasureAbort {
+            activeMeasureAbort = nil
+            abortMeasure()
+        }
+        tearDownWebView()
+    }
 
     func webView(
         _ webView: WKWebView,

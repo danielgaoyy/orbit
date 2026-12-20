@@ -130,6 +130,7 @@ final class OrbitComposerUITextView: UITextView {
 struct ComposerTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var cursorOffset: Int
+    var draftScope: String = ""
     let focusNonce: Int
     let blurNonce: Int
     let firstLineHeadIndent: CGFloat
@@ -184,8 +185,8 @@ struct ComposerTextView: UIViewRepresentable {
         let labelWidth = (directive.rawValue as NSString)
             .size(withAttributes: [.font: font])
             .width
-        // 15pt icon + 5.5pt gap + directive text + 8pt breathing gap before text/caret
-        return ceil(15 + 5.5 + labelWidth + 8)
+        // 15pt icon + 6pt gap + directive text + 8pt breathing gap before text/caret
+        return ceil(15 + 6 + labelWidth + 8)
     }
 
     static func makeTypingAttributes(
@@ -260,6 +261,7 @@ struct ComposerTextView: UIViewRepresentable {
             }
             coordinator?.parent.onSubmit?()
         }
+        context.coordinator.lastDraftScope = draftScope
         context.coordinator.lastAppliedIndent = firstLineHeadIndent
         context.coordinator.lastAppliedCGColor = resolvedCG
         context.coordinator.lastAppliedFontPointSize = activeFont.pointSize
@@ -320,13 +322,23 @@ struct ComposerTextView: UIViewRepresentable {
 
         context.coordinator.scheduleResponderUpdate(for: uiView)
 
+        let scopeChanged = context.coordinator.lastDraftScope != draftScope
+        if scopeChanged {
+            context.coordinator.lastDraftScope = draftScope
+            if uiView.markedTextRange != nil {
+                context.coordinator.isUpdatingProgrammatically = true
+                uiView.unmarkText()
+                context.coordinator.isUpdatingProgrammatically = false
+            }
+        }
+
         // Never overwrite attributedText while Chinese/Japanese IME composition or Apple Pencil Scribble is active
         guard uiView.markedTextRange == nil, !context.coordinator.isScribbleWriting else { return }
 
         let activeFont = Self.scaledBodyFont(for: uiView.traitCollection)
         let maxHeight = resolvedMaxHeight(for: activeFont)
         let resolvedCG = textColor.resolvedColor(with: uiView.traitCollection).cgColor
-        let textChanged = uiView.text != text
+        let textChanged = scopeChanged || uiView.text != text
         let indentChanged = abs(context.coordinator.lastAppliedIndent - firstLineHeadIndent) > 0.25
         let colorChanged = context.coordinator.lastAppliedCGColor != resolvedCG
         let categoryChanged = context.coordinator.lastContentSizeCategory != uiView.traitCollection.preferredContentSizeCategory
@@ -380,6 +392,7 @@ struct ComposerTextView: UIViewRepresentable {
             }
         }
 
+        context.coordinator.lastDraftScope = draftScope
         context.coordinator.lastAppliedIndent = firstLineHeadIndent
         context.coordinator.lastAppliedCGColor = resolvedCG
         context.coordinator.lastAppliedFontPointSize = activeFont.pointSize
@@ -452,6 +465,7 @@ struct ComposerTextView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate, UIScribbleInteractionDelegate {
         var parent: ComposerTextView
+        var lastDraftScope: String
         var isScribbleWriting: Bool = false
         var lastAppliedIndent: CGFloat = 0
         var lastAppliedCGColor: CGColor? = nil
@@ -469,6 +483,7 @@ struct ComposerTextView: UIViewRepresentable {
 
         init(_ parent: ComposerTextView) {
             self.parent = parent
+            self.lastDraftScope = parent.draftScope
             self.lastHandledBlurNonce = parent.blurNonce
         }
 

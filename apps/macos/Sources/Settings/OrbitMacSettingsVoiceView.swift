@@ -21,6 +21,7 @@ struct OrbitMacSettingsVoiceView: View {
     @State private var models: [OrbitVoiceModelDescriptor] = []
     @State private var isSaving: Bool = false
     @State private var busyModelId: String? = nil
+    @State private var pendingDeleteModel: OrbitVoiceModelDescriptor? = nil
     @State private var errorMessage: String? = nil
 
     @State private var availableMics: [(id: String, name: String)] = []
@@ -149,6 +150,34 @@ struct OrbitMacSettingsVoiceView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)) { _ in
             refreshMicrophones()
+        }
+        .confirmationDialog(
+            OrbitL10n.tr("Delete Local Voice Model?"),
+            isPresented: Binding(
+                get: { pendingDeleteModel != nil },
+                set: { if !$0 { pendingDeleteModel = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let model = pendingDeleteModel {
+                Button(OrbitL10n.tr("Delete Model"), role: .destructive) {
+                    let targetId = model.id
+                    pendingDeleteModel = nil
+                    Task { @MainActor in await deleteVoiceModel(targetId) }
+                }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                pendingDeleteModel = nil
+            }
+        } message: {
+            if let model = pendingDeleteModel {
+                Text(
+                    OrbitL10n.fmt(
+                        "\"%@\" will be removed from this host and must be downloaded again if needed.",
+                        model.name
+                    )
+                )
+            }
         }
     }
 
@@ -298,15 +327,34 @@ struct OrbitMacSettingsVoiceView: View {
                         get: { config.tts_backend },
                         set: { backend in
                             config.tts_backend = backend
-                            if backend == "local_kokoro" {
-                                if (config.voice_id ?? "").hasPrefix("com.apple.voice.") {
+                            let currentVoice = (config.voice_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            let isAppleVoice = currentVoice.hasPrefix("com.apple.")
+                            let isKokoroVoice = OrbitVoiceModelCatalog.kokoroPresetVoices.contains(where: { $0.id == currentVoice })
+                                || currentVoice.hasPrefix("af_")
+                                || currentVoice.hasPrefix("am_")
+                                || currentVoice.hasPrefix("bf_")
+                                || currentVoice.hasPrefix("bm_")
+                                || currentVoice.hasPrefix("zf_")
+                                || currentVoice.hasPrefix("jf_")
+
+                            if backend == "system_native" {
+                                if !currentVoice.isEmpty
+                                    && !isAppleVoice
+                                    && !availableVoices.contains(where: { $0.id == currentVoice }) {
+                                    config.voice_id = nil
+                                }
+                            } else if backend == "local_kokoro" {
+                                if currentVoice.isEmpty || isAppleVoice || !isKokoroVoice {
                                     config.voice_id = "af_heart"
                                 }
-                                if config.tts_model_id.isEmpty || config.tts_model_id == "tts-1" || config.tts_model_id == "gpt-4o-mini-tts" {
+                                if config.tts_model_id.isEmpty
+                                    || config.tts_model_id == "tts-1"
+                                    || config.tts_model_id == "tts-1-hd"
+                                    || config.tts_model_id == "gpt-4o-mini-tts" {
                                     config.tts_model_id = kokoroModelOptions.first?.id ?? "kokoro-82m-q8"
                                 }
                             } else if backend == "open_ai_compatible" {
-                                if (config.voice_id ?? "").hasPrefix("com.apple.voice.") || (config.voice_id ?? "").hasPrefix("af_") {
+                                if currentVoice.isEmpty || isAppleVoice || isKokoroVoice {
                                     config.voice_id = "alloy"
                                 }
                                 if config.tts_model_id.isEmpty || config.tts_model_id.hasPrefix("kokoro") {
@@ -545,7 +593,7 @@ struct OrbitMacSettingsVoiceView: View {
                     Spacer()
                     if model.installed {
                         Button(role: .destructive) {
-                            Task { @MainActor in await deleteVoiceModel(model.id) }
+                            pendingDeleteModel = model
                         } label: {
                             if busyModelId == model.id {
                                 ProgressView().controlSize(.mini)

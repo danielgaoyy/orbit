@@ -6,29 +6,6 @@ import SwiftUI
 // MARK: - Raycast Agents + Apple HIG Native AppKit Window & Automatic Liquid Glass Split Shell
 
 @MainActor
-@Observable
-final class OrbitMacWindowSheetHostState {
-    var isActiveHost: Bool = false
-}
-
-final class OrbitNonInteractiveOverlayHostingView<Content: View>: NSHostingView<Content> {
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-}
-
-final class OrbitAutoPassThroughHostingView<Content: View>: NSHostingView<Content> {
-    var isInteractive: () -> Bool = { true }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard isInteractive(), bounds.height > 1, bounds.width > 1 else {
-            return nil
-        }
-        return super.hitTest(point)
-    }
-}
-
-@MainActor
 private final class OrbitMainWorkspaceWindow: NSWindow {
     override func performClose(_ sender: Any?) {
         if attachedSheet == nil,
@@ -183,8 +160,10 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     let windowDoubleClickMonitor = OrbitEventMonitorHolder()
     var suppressNextTitlebarDoubleClickUp = false
     var isZoomHudVisible = false
+    weak var commandPaletteToolbarItem: NSToolbarItem?
     weak var overviewToolbarItem: NSToolbarItem?
     weak var inspectorToolbarItem: NSToolbarItem?
+    weak var conversationActionsToolbarItem: NSToolbarItem?
 
     // Per-window Inspector focus isolation (`⌘⇧N` multi-window safe)
     var isInspectorFocused: Bool = false

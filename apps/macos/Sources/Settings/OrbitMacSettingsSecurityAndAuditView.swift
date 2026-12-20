@@ -340,13 +340,14 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
 
     // MARK: Parsing & Non-Blocking Sheet Export
 
-    private func parseAuditJsonl(_ jsonl: String) -> [ParsedAuditEventRow] {
+    private func parseAuditJsonl(_ jsonl: String, indexOffset: Int = 0) -> [ParsedAuditEventRow] {
         var rows: [ParsedAuditEventRow] = []
         let lines = jsonl.split(whereSeparator: \.isNewline)
         for (idx, sub) in lines.enumerated() {
             let line = String(sub).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
-            var seq: UInt64 = UInt64(idx + 1)
+            let globalIndex = indexOffset + idx
+            var seq: UInt64 = UInt64(globalIndex + 1)
             var timestamp = ""
             var eventType = "event"
             var actor = ""
@@ -382,7 +383,7 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
             }
             rows.append(
                 ParsedAuditEventRow(
-                    id: "\(seq)::\(idx)",
+                    id: "\(seq)::\(globalIndex)::\(hashPrefix)",
                     seq: seq,
                     timestamp: timestamp,
                     eventType: eventType,
@@ -449,7 +450,7 @@ public struct OrbitMacSettingsSecurityAndAuditView: View {
             guard isCurrentHost(capturedHostId) else { return }
             if let data = exportRaw.data(using: .utf8) {
                 let page = try JSONDecoder().decode(WireAuditChainExportView.self, from: data)
-                let more = parseAuditJsonl(page.jsonl)
+                let more = parseAuditJsonl(page.jsonl, indexOffset: auditEvents.count)
                 auditEvents.append(contentsOf: more)
                 nextAfterSeq = page.next_after_seq
             }

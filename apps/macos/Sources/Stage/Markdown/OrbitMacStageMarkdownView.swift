@@ -20,16 +20,51 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.orbitPalette) private var environmentPalette
 
+    private static func subagentEntriesEqualForMarkdown(
+        _ lhs: [FfiSessionSubagentEntry],
+        _ rhs: [FfiSessionSubagentEntry],
+        requiresLiveStatus: Bool
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        if requiresLiveStatus {
+            return lhs == rhs
+        }
+        for idx in lhs.indices {
+            let a = lhs[idx]
+            let b = rhs[idx]
+            if a.id != b.id
+                || a.role != b.role
+                || a.childAgentId != b.childAgentId
+                || a.providerSubagentId != b.providerSubagentId
+                || a.hostId != b.hostId
+                || a.parentHostId != b.parentHostId
+                || a.parentAgentId != b.parentAgentId
+                || a.depth != b.depth
+                || a.avatarSlug != b.avatarSlug {
+                return false
+            }
+        }
+        return true
+    }
+
     static func == (lhs: OrbitMacStageMarkdownView, rhs: OrbitMacStageMarkdownView) -> Bool {
-        lhs.router === rhs.router
+        guard lhs.router === rhs.router
             && lhs.compact == rhs.compact
             && lhs.isBubble == rhs.isBubble
             && lhs.isStreaming == rhs.isStreaming
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.density == rhs.density
-            && lhs.subagentEntries == rhs.subagentEntries
             && lhs.fallbackText == rhs.fallbackText
-            && lhs.blocks == rhs.blocks
+            && lhs.blocks == rhs.blocks else {
+            return false
+        }
+        let needsLiveStatus = Self.containsInlineDirectiveOpenTag(lhs.fallbackText)
+            || Self.containsInlineDirectiveOpenTag(rhs.fallbackText)
+        return Self.subagentEntriesEqualForMarkdown(
+            lhs.subagentEntries,
+            rhs.subagentEntries,
+            requiresLiveStatus: needsLiveStatus
+        )
     }
 
     private var baseFontSize: CGFloat {
@@ -52,7 +87,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         compact ? 3.5 : 5.0
     }
 
-    fileprivate static func proseInk(_ palette: OrbitPalette, isBubble: Bool) -> Color {
+    static func proseInk(_ palette: OrbitPalette, isBubble: Bool) -> Color {
         if isBubble {
             return palette.fgPrimary.opacity(palette.isDark ? 0.94 : 0.95)
         }
@@ -558,7 +593,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
     }
 
-    fileprivate static func sanitizeDirectiveSpans(_ spans: [FfiInlineSpan]) -> [FfiInlineSpan] {
+    static func sanitizeDirectiveSpans(_ spans: [FfiInlineSpan]) -> [FfiInlineSpan] {
         guard spans.contains(where: { !$0.inlineCode && containsInlineDirectiveOpenTag($0.text) }) else {
             return spans
         }
@@ -589,7 +624,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         return inner
     }
 
-    fileprivate static func extractStandaloneDisplayMath(from spans: [FfiInlineSpan]) -> String? {
+    static func extractStandaloneDisplayMath(from spans: [FfiInlineSpan]) -> String? {
         guard !spans.isEmpty else { return nil }
         var hasDollar = false
         for span in spans {
@@ -608,13 +643,13 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         return extractStandaloneDisplayMath(from: joined)
     }
 
-    fileprivate struct InlineAudioVideoLink: Equatable {
+    struct InlineAudioVideoLink: Equatable {
         let url: String
         let label: String
         let modality: OrbitMacMediaModality
     }
 
-    fileprivate static func extractInlineAudioVideoLinks(from spans: [FfiInlineSpan]) -> [InlineAudioVideoLink] {
+    static func extractInlineAudioVideoLinks(from spans: [FfiInlineSpan]) -> [InlineAudioVideoLink] {
         guard spans.contains(where: { $0.linkUrl != nil }) else { return [] }
         var found: [InlineAudioVideoLink] = []
         var seen = Set<String>()
@@ -630,7 +665,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         return found
     }
 
-    fileprivate static func isParagraphOnlyMediaLink(_ spans: [FfiInlineSpan], matching url: String) -> Bool {
+    static func isParagraphOnlyMediaLink(_ spans: [FfiInlineSpan], matching url: String) -> Bool {
         for span in spans {
             if let link = span.linkUrl?.trimmingCharacters(in: .whitespacesAndNewlines), link == url {
                 continue
@@ -640,297 +675,5 @@ struct OrbitMacStageMarkdownView: View, Equatable {
             }
         }
         return true
-    }
-}
-
-// MARK: - Equatable Per-Block Row Wrapper (Short-Circuits Settled 0..<B-1 Blocks in O(1) at 32ms Cadence)
-
-private struct OrbitMacMarkdownBlockRow: View, Equatable {
-    let block: FfiRichBlock
-    let topGap: CGFloat
-    let baseFontSize: CGFloat
-    let codeFontSize: CGFloat
-    let bodyLineSpacing: CGFloat
-    let listLineSpacing: CGFloat
-    let compact: Bool
-    let isBubble: Bool
-    let highlightQuery: String
-    let isStreamingTail: Bool
-    let palette: OrbitPalette
-    let subagentMatcher: OrbitSubagentNameMatcher?
-    let subagentKeyTag: Int
-    let router: OrbitMacStageActionRouter
-
-    static func == (lhs: OrbitMacMarkdownBlockRow, rhs: OrbitMacMarkdownBlockRow) -> Bool {
-        lhs.router === rhs.router
-            && lhs.isStreamingTail == rhs.isStreamingTail
-            && lhs.topGap == rhs.topGap
-            && lhs.compact == rhs.compact
-            && lhs.isBubble == rhs.isBubble
-            && lhs.baseFontSize == rhs.baseFontSize
-            && lhs.codeFontSize == rhs.codeFontSize
-            && lhs.palette.isDark == rhs.palette.isDark
-            && lhs.highlightQuery == rhs.highlightQuery
-            && lhs.subagentKeyTag == rhs.subagentKeyTag
-            && lhs.block == rhs.block
-    }
-
-    var body: some View {
-        blockContent
-            .padding(.top, topGap)
-    }
-
-    @ViewBuilder
-    private var blockContent: some View {
-        let proseInk = OrbitMacStageMarkdownView.proseInk(palette, isBubble: isBubble)
-
-        switch block {
-        case let .heading(level, spans):
-            let scale: CGFloat = switch level {
-            case 1: 1.33
-            case 2: 1.14
-            case 3: 1.03
-            default: 1.0
-            }
-            let tracking: CGFloat = switch level {
-            case 1: -0.3
-            case 2: -0.2
-            case 3: -0.1
-            default: 0
-            }
-            let size = (baseFontSize * scale).rounded(.toNearestOrAwayFromZero)
-            let cleaned = OrbitMacStageMarkdownView.sanitizeDirectiveSpans(spans)
-            OrbitMacRichInlineTextView(
-                spans: cleaned,
-                baseSize: size,
-                baseWeight: .semibold,
-                codeSize: codeFontSize,
-                lineSpacing: 3.5,
-                foregroundColor: palette.fgPrimary,
-                palette: palette,
-                highlightQuery: highlightQuery,
-                subagentMatcher: subagentMatcher,
-                subagentKeyTag: subagentKeyTag,
-                isStreamingTail: isStreamingTail
-            )
-            .equatable()
-            .tracking(tracking)
-
-        case let .paragraph(spans):
-            let cleaned = OrbitMacStageMarkdownView.sanitizeDirectiveSpans(spans)
-            let mediaLinks = OrbitMacStageMarkdownView.extractInlineAudioVideoLinks(from: cleaned)
-            if let singleMedia = mediaLinks.first,
-               mediaLinks.count == 1,
-               OrbitMacStageMarkdownView.isParagraphOnlyMediaLink(cleaned, matching: singleMedia.url) {
-                OrbitMacInlineMediaPlayerView(
-                    optionalStore: router.resolvedStore,
-                    pathOrUrl: singleMedia.url,
-                    alt: singleMedia.label,
-                    modality: singleMedia.modality,
-                    palette: palette,
-                    onResolveURL: router.onResolveMediaURL,
-                    onExpandOverride: { router.onOpenMedia(singleMedia.url, singleMedia.label, singleMedia.modality.rawValue) },
-                    onCiteOverride: router.onCiteMediaTimestamp
-                )
-            } else if let standaloneLatex = OrbitMacStageMarkdownView.extractStandaloneDisplayMath(from: cleaned) {
-                OrbitMacMathBlockView(
-                    latex: standaloneLatex,
-                    isDisplay: true,
-                    fontSize: baseFontSize,
-                    palette: palette,
-                    isStreaming: isStreamingTail
-                )
-                .equatable()
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    if !cleaned.isEmpty {
-                        OrbitMacRichInlineTextView(
-                            spans: cleaned,
-                            baseSize: baseFontSize,
-                            baseWeight: .regular,
-                            codeSize: codeFontSize,
-                            lineSpacing: bodyLineSpacing,
-                            foregroundColor: proseInk,
-                            palette: palette,
-                            highlightQuery: highlightQuery,
-                            subagentMatcher: subagentMatcher,
-                            subagentKeyTag: subagentKeyTag,
-                            isStreamingTail: isStreamingTail
-                        )
-                        .equatable()
-                    }
-                    ForEach(mediaLinks.indices, id: \.self) { idx in
-                        let item = mediaLinks[idx]
-                        OrbitMacInlineMediaPlayerView(
-                            optionalStore: router.resolvedStore,
-                            pathOrUrl: item.url,
-                            alt: item.label,
-                            modality: item.modality,
-                            palette: palette,
-                            onResolveURL: router.onResolveMediaURL,
-                            onExpandOverride: { router.onOpenMedia(item.url, item.label, item.modality.rawValue) },
-                            onCiteOverride: router.onCiteMediaTimestamp
-                        )
-                    }
-                }
-            }
-
-        case let .listItem(ordered, index, checked, depth, spans):
-            let indent = CGFloat(min(depth, 4)) * 18
-            let cleaned = OrbitMacStageMarkdownView.sanitizeDirectiveSpans(spans)
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                listMarkerView(ordered: ordered, index: index, checked: checked, depth: depth)
-                    .frame(minWidth: ordered ? 20 : 12, alignment: ordered ? .trailing : .center)
-                OrbitMacRichInlineTextView(
-                    spans: cleaned,
-                    baseSize: baseFontSize,
-                    baseWeight: .regular,
-                    codeSize: codeFontSize,
-                    lineSpacing: listLineSpacing,
-                    foregroundColor: proseInk,
-                    palette: palette,
-                    highlightQuery: highlightQuery,
-                    subagentMatcher: subagentMatcher,
-                    subagentKeyTag: subagentKeyTag,
-                    isStreamingTail: isStreamingTail
-                )
-                .equatable()
-            }
-            .padding(.leading, indent)
-
-        case let .blockQuote(spans):
-            let cleaned = OrbitMacStageMarkdownView.sanitizeDirectiveSpans(spans)
-            HStack(alignment: .top, spacing: 12) {
-                Capsule(style: .continuous)
-                    .fill(palette.borderStrong)
-                    .frame(width: 2.5)
-                    .padding(.vertical, 2)
-                OrbitMacRichInlineTextView(
-                    spans: cleaned,
-                    baseSize: baseFontSize,
-                    baseWeight: .regular,
-                    codeSize: codeFontSize,
-                    lineSpacing: listLineSpacing,
-                    foregroundColor: palette.fgSecondary,
-                    palette: palette,
-                    highlightQuery: highlightQuery,
-                    subagentMatcher: subagentMatcher,
-                    subagentKeyTag: subagentKeyTag,
-                    isStreamingTail: isStreamingTail
-                )
-                .equatable()
-            }
-            .padding(.leading, 2)
-            .padding(.vertical, 2)
-
-        case .horizontalRule:
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(height: 0.75)
-
-        case let .codeBlock(language, rawCode, lines, diagramKind, contentHash):
-            let effectiveLanguage = (diagramKind?.isEmpty == false ? diagramKind : nil) ?? language
-            if OrbitMacDiagramLanguage.detect(language: effectiveLanguage, source: rawCode) != nil {
-                OrbitMacDiagramBlockView(
-                    optionalStore: router.resolvedStore,
-                    language: effectiveLanguage,
-                    source: rawCode,
-                    palette: palette,
-                    lines: lines,
-                    contentHash: contentHash,
-                    codeFontSize: codeFontSize,
-                    highlightQuery: highlightQuery,
-                    isStreaming: isStreamingTail,
-                    onRenderDiagram: router.onRenderDiagram
-                )
-                .equatable()
-            } else {
-                OrbitMacStageCodeBlockView(
-                    language: effectiveLanguage,
-                    rawCode: rawCode,
-                    lines: lines,
-                    contentHash: contentHash,
-                    codeFontSize: codeFontSize,
-                    palette: palette,
-                    highlightQuery: highlightQuery,
-                    compact: compact,
-                    isStreamingTail: isStreamingTail,
-                    router: router
-                )
-                .equatable()
-            }
-
-        case let .table(alignments, headers, rows):
-            OrbitMacStageTableView(
-                alignments: alignments,
-                headers: headers,
-                rows: rows,
-                fontSize: max(12, (baseFontSize - 1).rounded()),
-                codeSize: max(11, codeFontSize.rounded()),
-                palette: palette,
-                highlightQuery: highlightQuery,
-                subagentMatcher: subagentMatcher,
-                subagentKeyTag: subagentKeyTag
-            )
-            .equatable()
-
-        case let .mathBlock(tex, mathMl, unicodeFallback, _):
-            OrbitMacMathBlockView(
-                latex: tex,
-                isDisplay: true,
-                fontSize: baseFontSize,
-                palette: palette,
-                mathMl: mathMl.isEmpty ? nil : mathMl,
-                unicodeFallback: unicodeFallback,
-                isStreaming: isStreamingTail
-            )
-            .equatable()
-
-        case let .media(url, alt, mediaKind, _):
-            let modality = OrbitMacMediaModality.classify(mediaKind: mediaKind, mimeType: "", pathOrUrl: url)
-            if modality == .video || modality == .audio {
-                OrbitMacInlineMediaPlayerView(
-                    optionalStore: router.resolvedStore,
-                    pathOrUrl: url,
-                    alt: alt,
-                    modality: modality,
-                    palette: palette,
-                    onResolveURL: router.onResolveMediaURL,
-                    onExpandOverride: { router.onOpenMedia(url, alt, mediaKind) },
-                    onCiteOverride: router.onCiteMediaTimestamp
-                )
-            } else {
-                OrbitMacStageInlineMediaCard(
-                    pathOrUrl: url,
-                    alt: alt,
-                    mediaKind: mediaKind,
-                    palette: palette,
-                    router: router
-                )
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func listMarkerView(
-        ordered: Bool,
-        index: UInt32,
-        checked: Bool?,
-        depth: UInt8
-    ) -> some View {
-        if let checked {
-            Image(systemName: checked ? "checkmark.square.fill" : "square")
-                .font(.system(size: max(12, (baseFontSize - 2).rounded()), weight: .regular))
-                .foregroundStyle(checked ? Color.accentColor : palette.fgMuted)
-        } else if ordered {
-            Text("\(index).")
-                .font(.system(size: max(12, (baseFontSize - 1).rounded()), weight: .regular).monospacedDigit())
-                .foregroundStyle(palette.fgMuted)
-        } else {
-            let bullets = ["•", "◦", "▪"]
-            Text(bullets[Int(depth) % bullets.count])
-                .font(.system(size: baseFontSize, weight: .semibold))
-                .foregroundStyle(palette.fgMuted)
-        }
     }
 }

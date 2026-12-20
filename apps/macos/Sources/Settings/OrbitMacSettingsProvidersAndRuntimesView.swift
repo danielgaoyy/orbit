@@ -49,10 +49,13 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
     @State private var editingProfile: OrbitMacAgentProfileSummary?
     @State private var deleteTargetProfile: OrbitMacAgentProfileSummary?
     @State private var fullProfilesById: [String: OrbitWireAgentProfile] = [:]
+    @State private var isHydratingProfiles: Bool = false
 
     // Runtime / Orchestration Config
     @State private var runtimeConfig = WireOrchestrationConfig()
     @State private var hasHydratedRuntimeConfig: Bool = false
+    @State private var isHydratingRuntime: Bool = false
+    @State private var runtimeHydrationError: String? = nil
     @State private var isSavingRuntime: Bool = false
 
     // Personal Router
@@ -70,6 +73,7 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
     @State private var routerDraftSoulPrompt: String = ""
     @State private var routerDraftWebhookUrl: String = ""
     @State private var routerDraftWebhookSecret: String = ""
+    @State private var routerClearWebhookSecret: Bool = false
     @State private var isSavingRouter: Bool = false
     @State private var bridgeBundle: OrbitWireHermesBridgeBundle?
 
@@ -122,7 +126,7 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                         .labelsHidden()
                         .frame(maxWidth: 480)
                         Spacer()
-                        if isLoadingRouter || isUpdatingHarnesses || isRefreshingModels || isSavingRouter || isSavingRuntime {
+                        if isLoadingRouter || isHydratingRuntime || isHydratingProfiles || isUpdatingHarnesses || isRefreshingModels || isSavingRouter || isSavingRuntime {
                             ProgressView().controlSize(.small)
                         }
                     }
@@ -173,9 +177,14 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                             case .runtimeConfig:
                                 OrbitRuntimeConfigSectionContent(
                                     hasHydratedRuntimeConfig: hasHydratedRuntimeConfig,
+                                    isHydratingRuntime: isHydratingRuntime,
+                                    runtimeHydrationError: runtimeHydrationError,
                                     runtimeConfig: $runtimeConfig,
                                     isSavingRuntime: isSavingRuntime,
                                     highlightedSettingId: highlightedSettingId,
+                                    onRetryHydrateRuntime: {
+                                        Task { @MainActor in await hydrateRuntimeAndProfiles(hostId: hid) }
+                                    },
                                     onSaveRuntimeConfig: {
                                         Task { @MainActor in await saveRuntimeConfig(hostId: hid) }
                                     }
@@ -197,6 +206,7 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                                     routerDraftSoulPrompt: $routerDraftSoulPrompt,
                                     routerDraftWebhookUrl: $routerDraftWebhookUrl,
                                     routerDraftWebhookSecret: $routerDraftWebhookSecret,
+                                    routerClearWebhookSecret: $routerClearWebhookSecret,
                                     highlightedSettingId: highlightedSettingId,
                                     onSetPrimaryRouterHost: { cap in
                                         Task { @MainActor in await setPrimaryRouterHost(cap) }
@@ -249,7 +259,11 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                 OrbitAgentProfileEditorSheet(
                     existing: editingProfile,
                     existingFull: existingFull,
-                    catalogs: hostDetail?.providerCatalogs ?? []
+                    catalogs: hostDetail?.providerCatalogs ?? [],
+                    isHydratingFull: isHydratingProfiles,
+                    onRetryHydrate: {
+                        Task { @MainActor in await hydrateRuntimeAndProfiles(hostId: hid) }
+                    }
                 ) { wireProfile in
                     try await saveProfile(hostId: hid, profile: wireProfile)
                     isProfileSheetPresented = false
@@ -346,6 +360,11 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                         Spacer()
                         Button(OrbitL10n.tr("Edit")) {
                             editingProfile = profile
+                            if fullProfilesById[fullProfileKey(hostId: hostId, profileId: profile.profileId)] == nil {
+                                Task { @MainActor in
+                                    await hydrateRuntimeAndProfiles(hostId: hostId)
+                                }
+                            }
                             isProfileSheetPresented = true
                         }
                         .controlSize(.small)
@@ -462,7 +481,22 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
 
     private func hydrateRuntimeAndProfiles(hostId: String) async {
         let capturedHostId = hostId
-        guard let desktop = store.session?.desktop else { return }
+        guard let desktop = store.session?.desktop else {
+            if isCurrentHost(capturedHostId) {
+                runtimeHydrationError = OrbitL10n.tr("Orbit Core desktop bridge is not ready yet.")
+            }
+            return
+        }
+
+        isHydratingRuntime = true
+        isHydratingProfiles = true
+        runtimeHydrationError = nil
+        defer {
+            if isCurrentHost(capturedHostId) {
+                isHydratingRuntime = false
+                isHydratingProfiles = false
+            }
+        }
 
         await withTaskGroup(of: Void.self) { group in
             group.addTask { @MainActor in
@@ -474,10 +508,17 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                         }
                         return try JSONDecoder().decode(WireOrchestrationConfig.self, from: data)
                     }
-                    guard self.isCurrentHost(capturedHostId) else { return }
+                    guard !Task.isCancelled, self.isCurrentHost(capturedHostId) else { return }
                     self.runtimeConfig = decoded
                     self.hasHydratedRuntimeConfig = true
-                } catch {}
+                    self.runtimeHydrationError = nil
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled, self.isCurrentHost(capturedHostId) else { return }
+                    self.runtimeHydrationError = error.localizedDescription
+                    self.errorMessage = error.localizedDescription
+                }
             }
             group.addTask { @MainActor in
                 do {
@@ -488,7 +529,7 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                         }
                         return try JSONDecoder().decode([OrbitWireAgentProfile].self, from: data)
                     }
-                    guard self.isCurrentHost(capturedHostId) else { return }
+                    guard !Task.isCancelled, self.isCurrentHost(capturedHostId) else { return }
                     let prefix = "\(capturedHostId)::"
                     self.fullProfilesById = self.fullProfilesById.filter { !$0.key.hasPrefix(prefix) }
                     for profile in decodedProfiles {
@@ -508,7 +549,12 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                         )
                     }
                     self.store.registerHostProfiles(summaries, forHostId: capturedHostId)
-                } catch {}
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled, self.isCurrentHost(capturedHostId) else { return }
+                    self.errorMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -572,6 +618,7 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
         routerDraftSoulPrompt = snap.config.soulPromptOverride ?? ""
         routerDraftWebhookUrl = snap.config.externalWebhookUrl ?? ""
         routerDraftWebhookSecret = ""
+        routerClearWebhookSecret = false
     }
 
     private func updateHarnesses(hostId: String, harnessIds: [String]) async {
@@ -784,6 +831,15 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
         let cleanSecret = routerDraftWebhookSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanAcp = routerDraftAcpId.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let secretPayload: String? = {
+            if !cleanSecret.isEmpty { return cleanSecret }
+            if routerClearWebhookSecret { return "" }
+            return nil
+        }()
+        let nextHasSecret = routerClearWebhookSecret
+            ? !cleanSecret.isEmpty
+            : ((routerSnapshot?.config.hasExternalWebhookSecret ?? false) || !cleanSecret.isEmpty)
+
         let config = PersonalRouterConfig(
             enabled: activate ? true : routerDraftEnabled,
             routerAgentId: routerSnapshot?.config.routerAgentId,
@@ -797,19 +853,30 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
             shareHostHermesMemory: routerDraftShareHermesMemory,
             soulPromptOverride: cleanSoul.isEmpty ? nil : cleanSoul,
             externalWebhookUrl: cleanWebhook.isEmpty ? nil : cleanWebhook,
-            hasExternalWebhookSecret: (routerSnapshot?.config.hasExternalWebhookSecret ?? false) || !cleanSecret.isEmpty
+            hasExternalWebhookSecret: nextHasSecret
         )
         do {
             let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try core.updateRouterConfig(
                     hostId: capturedHostId,
                     config: config,
-                    externalWebhookSecret: cleanSecret.isEmpty ? nil : cleanSecret,
+                    externalWebhookSecret: secretPayload,
                     activate: activate
                 )
             }
             if activate {
+                let selection = FfiPrimaryRouterSelection(
+                    hostId: capturedHostId,
+                    agentId: updated.config.routerAgentId,
+                    updatedAtMs: UInt64(Date().timeIntervalSince1970 * 1000.0)
+                )
+                let savedSelection = try? await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                    try core.setPrimaryRouterSelection(selection: selection)
+                }
                 store.sidebarPrefs.primaryRouterHostId = capturedHostId
+                if isCurrentHost(capturedHostId) {
+                    primarySelection = savedSelection ?? selection
+                }
             }
             guard isCurrentHost(capturedHostId) else { return }
             applyRouterSnapshot(updated)

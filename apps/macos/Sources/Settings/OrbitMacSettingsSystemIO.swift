@@ -81,6 +81,15 @@ enum OrbitSettingsPasteboard {
         pb.setString(value, forType: .string)
     }
 
+    @MainActor
+    static func copySecret(_ value: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(value, forType: .string)
+        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+    }
+
     static func redactRelayURL(_ raw: String) -> String {
         var result = raw
         for item in redactRelayPatterns {

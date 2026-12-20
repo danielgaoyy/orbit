@@ -229,6 +229,7 @@ public final class OrbitTerminalSurfaceRegistry {
 
 @MainActor
 final class OrbitDetachedTerminalWindowController: NSWindowController, NSWindowDelegate {
+    private weak var mountedSurface: OrbitTerminalHostNSView?
     private var onWillClose: (@MainActor () -> Void)?
     private var onSizeChanged: (@MainActor (CGSize) -> Void)?
     private var suppressCloseCallback = false
@@ -270,6 +271,10 @@ final class OrbitDetachedTerminalWindowController: NSWindowController, NSWindowD
 
     func mount(surfaceView: OrbitTerminalHostNSView) {
         guard let content = window?.contentView else { return }
+        if mountedSurface !== surfaceView {
+            mountedSurface?.removeFromSuperview()
+        }
+        mountedSurface = surfaceView
         surfaceView.removeFromSuperview()
         surfaceView.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(surfaceView)
@@ -284,6 +289,8 @@ final class OrbitDetachedTerminalWindowController: NSWindowController, NSWindowD
 
     func closeWithoutCallback() {
         persistCurrentWindowSize()
+        mountedSurface?.removeFromSuperview()
+        mountedSurface = nil
         suppressCloseCallback = true
         close()
     }
@@ -294,6 +301,8 @@ final class OrbitDetachedTerminalWindowController: NSWindowController, NSWindowD
 
     func windowWillClose(_ notification: Notification) {
         persistCurrentWindowSize()
+        mountedSurface?.removeFromSuperview()
+        mountedSurface = nil
         guard !suppressCloseCallback else { return }
         onWillClose?()
     }

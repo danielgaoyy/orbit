@@ -73,7 +73,7 @@ struct OrbitMacReviewWorkbenchView: View {
     @State var activeCommentAnchor: OrbitInlineCommentAnchor?
     @State var inlineCommentDraftText: String = ""
 
-    // Floating Find-in-Diff bar (`⌘F`) + Memoized Match Cache (`P2-PERF-05`)
+    // Floating Find-in-Diff bar (`⌘F`) + Debounced Off-Main Match Cache (`P2-PERF-05`)
     @State var showFindBar: Bool = false
     @State var findQuery: String = ""
     @State var findCaseSensitive: Bool = false
@@ -81,7 +81,8 @@ struct OrbitMacReviewWorkbenchView: View {
     @State var findFocusNonce: UInt64 = 0
     @State var cachedFindMatches: [OrbitDiffFindMatch] = []
     @State var cachedFindMatchesByFileLine: [String: [OrbitDiffFindMatch]] = [:]
-    @State var lastComputedFindSignature: String = ""
+    @State var lastScheduledFindSignature: String = ""
+    @State var findSearchTask: Task<Void, Never>? = nil
 
     // Expandable hidden context gaps
     @State var expandedGapLinesById: [String: Int] = [:]
@@ -89,9 +90,6 @@ struct OrbitMacReviewWorkbenchView: View {
 
     // Inline Patrol expanded cards
     @State var expandedPatrolFindingIds: Set<String> = []
-
-    // Side-by-side synchronized horizontal scroll
-    @State var sbsHorizontalOffset: CGFloat = 0
 
     // Keyboard `[` / `]` hunk/file cursor
     @State var activeJumpTargetIndex: Int? = nil
@@ -126,13 +124,14 @@ struct OrbitMacReviewWorkbenchView: View {
     }
 
     var diffCodeFontSize: CGFloat {
-        max(12, preferences.density.codeFontSize)
+        max(11, preferences.density.codeFontSize)
     }
 
     func resolvedSessionTurnDiffs(for scope: OrbitInspectorTabScopeContext) -> [FfiDiffFile] {
         if let key = scope.sessionScope {
             return store.stagePool.existingStore(for: key)?.sessionTurnDiffs ?? []
         }
+        guard scope.matchesActiveStoreHost(store) else { return [] }
         return store.activeStageStore?.sessionTurnDiffs ?? []
     }
 
@@ -358,22 +357,26 @@ struct OrbitMacReviewWorkbenchView: View {
         .onAppear {
             restoreScopeState(for: scopeKey, preferSavedSelection: initialSelectedPath == nil)
             lastFocusNonce = tab?.focusNonce ?? 0
-            recomputeFindMatchesIfNeeded(
+            scheduleFindMatchesIfNeeded(
                 signature: findSignature,
                 visibleFiles: visibleFilesForFind,
-                review: review
+                review: review,
+                immediate: true
             )
         }
         .onDisappear {
+            findSearchTask?.cancel()
+            findSearchTask = nil
             if let loaded = loadedScopeKey {
                 store.workbench.storeReviewViewState(currentScopeViewState, forScopeKey: loaded)
             }
         }
         .onChange(of: findSignature) { _, nextSig in
-            recomputeFindMatchesIfNeeded(
+            scheduleFindMatchesIfNeeded(
                 signature: nextSig,
                 visibleFiles: visibleFilesForFind,
-                review: review
+                review: review,
+                immediate: false
             )
         }
         .onChange(of: scopeKey) { oldKey, newKey in
@@ -382,7 +385,6 @@ struct OrbitMacReviewWorkbenchView: View {
             }
             activeCommentAnchor = nil
             inlineCommentDraftText = ""
-            sbsHorizontalOffset = 0
             activeJumpTargetIndex = nil
             scopedPrStatus = nil
             restoreScopeState(for: newKey, preferSavedSelection: true)
@@ -414,11 +416,7 @@ struct OrbitMacReviewWorkbenchView: View {
             findFocusNonce &+= 1
         }
         .onChange(of: selectedFilePath) { _, _ in
-            sbsHorizontalOffset = 0
             activeJumpTargetIndex = nil
-        }
-        .onChange(of: wrapLines) { _, _ in
-            sbsHorizontalOffset = 0
         }
         .task(id: "git-review::\(scope.hostId)::\(validCwd)::\(showStaged ? 1 : 0)") {
             guard !scope.hostId.isEmpty, let cwd = scope.validCwd else { return }
@@ -514,7 +512,7 @@ struct OrbitMacReviewWorkbenchView: View {
         }
     }
 
-    // MARK: - Memoized Find-in-Diff Cache & Scope Persistence
+    // MARK: - Debounced Off-Main Find-in-Diff Cache & Scope Persistence
 
     private func computeFindSignature(
         visibleFiles: [FfiDiffFile],
@@ -525,40 +523,103 @@ struct OrbitMacReviewWorkbenchView: View {
         guard !trimmed.isEmpty else { return "empty" }
         let fileStamp = visibleFiles.map { "\($0.path):\($0.lines.count):\($0.additions):\($0.deletions)" }
             .joined(separator: "|")
-        return "\(trimmed)::\(findCaseSensitive ? 1 : 0)::\(preferences.diffLayoutMode.rawValue)::\(review?.diffRevision ?? 0)::\(renderCacheRevision)::\(fileStamp)"
+        return "\(trimmed)::\(findCaseSensitive ? 1 : 0)::\(preferences.diffLayoutMode.rawValue)::\(review?.diffRevision ?? 0)::\(fileStamp)"
     }
 
-    func recomputeFindMatchesIfNeeded(
+    func scheduleFindMatchesIfNeeded(
         signature: String,
         visibleFiles: [FfiDiffFile],
-        review: FfiGitReview?
+        review: FfiGitReview?,
+        immediate: Bool
     ) {
-        guard signature != lastComputedFindSignature else { return }
-        lastComputedFindSignature = signature
-        guard showFindBar, !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard signature != lastScheduledFindSignature else { return }
+        lastScheduledFindSignature = signature
+        findSearchTask?.cancel()
+        findSearchTask = nil
+
+        let trimmedQuery = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard showFindBar, !trimmedQuery.isEmpty else {
             cachedFindMatches = []
             cachedFindMatchesByFileLine = [:]
             return
         }
+
+        let query = findQuery
+        let caseSensitive = findCaseSensitive
         let isSplitMode = preferences.diffLayoutMode == .split
-        let matches = OrbitDiffFindLogic.findMatches(
-            in: visibleFiles,
-            query: findQuery,
-            caseSensitive: findCaseSensitive,
-            rowAnchorResolver: { filePath, lineIdx in
-                if isSplitMode,
-                   let file = visibleFiles.first(where: { $0.path == filePath })
-                {
-                    let key = fileCacheKey(for: file, review: review)
-                    if let rowId = renderCache.cachedSideBySideRowId(forKey: key, sourceLineIndex: lineIdx) {
-                        return OrbitDiffFindLogic.sideBySideRowAnchorId(filePath: filePath, rowId: rowId)
+
+        // Snapshot cache keys + already-computed SBS row maps on MainActor before hopping off-main.
+        var cacheKeyByPath: [String: String] = [:]
+        var cachedRowMapsByPath: [String: [Int: Int]] = [:]
+        if isSplitMode {
+            cacheKeyByPath.reserveCapacity(visibleFiles.count)
+            for file in visibleFiles {
+                let key = fileCacheKey(for: file, review: review)
+                cacheKeyByPath[file.path] = key
+                if let map = renderCache.cachedSideBySideLineToRowIdMap(forKey: key) {
+                    cachedRowMapsByPath[file.path] = map
+                }
+            }
+        }
+
+        findSearchTask = Task { @MainActor in
+            if !immediate {
+                do {
+                    try await Task.sleep(nanoseconds: 85_000_000)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, lastScheduledFindSignature == signature else { return }
+
+            let worker = Task.detached(priority: .userInitiated) {
+                var rowMapsByPath = cachedRowMapsByPath
+                var builtSbsRowsByKey: [String: [OrbitSideBySideDiffRow]] = [:]
+
+                if isSplitMode {
+                    for file in visibleFiles {
+                        if Task.isCancelled { return ([OrbitDiffFindMatch](), [String: [OrbitDiffFindMatch]](), [String: [OrbitSideBySideDiffRow]]()) }
+                        if rowMapsByPath[file.path] == nil {
+                            let rows = OrbitSideBySideDiffBuilder.buildRows(from: file.lines)
+                            rowMapsByPath[file.path] = OrbitSideBySideDiffBuilder.sourceLineToRowIdMap(from: rows)
+                            if let key = cacheKeyByPath[file.path] {
+                                builtSbsRowsByKey[key] = rows
+                            }
+                        }
                     }
                 }
-                return OrbitDiffFindLogic.unifiedRowAnchorId(filePath: filePath, lineIndex: lineIdx)
+
+                let matches = OrbitDiffFindLogic.findMatches(
+                    in: visibleFiles,
+                    query: query,
+                    caseSensitive: caseSensitive,
+                    rowAnchorResolver: { filePath, lineIdx in
+                        if isSplitMode, let rowId = rowMapsByPath[filePath]?[lineIdx] {
+                            return OrbitDiffFindLogic.sideBySideRowAnchorId(filePath: filePath, rowId: rowId)
+                        }
+                        return OrbitDiffFindLogic.unifiedRowAnchorId(filePath: filePath, lineIndex: lineIdx)
+                    }
+                )
+                let indexed = matches.isEmpty ? [:] : OrbitDiffFindLogic.indexByFileAndLine(matches)
+                return (matches, indexed, builtSbsRowsByKey)
             }
-        )
-        cachedFindMatches = matches
-        cachedFindMatchesByFileLine = matches.isEmpty ? [:] : OrbitDiffFindLogic.indexByFileAndLine(matches)
+
+            let (matches, indexed, builtSbsRowsByKey) = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+
+            guard !Task.isCancelled, lastScheduledFindSignature == signature else { return }
+            if !builtSbsRowsByKey.isEmpty {
+                for (key, rows) in builtSbsRowsByKey where renderCache.cachedSideBySideRows(forKey: key) == nil {
+                    renderCache.storeSideBySideRows(rows, forKey: key)
+                }
+                renderCacheRevision &+= 1
+            }
+            cachedFindMatches = matches
+            cachedFindMatchesByFileLine = indexed
+        }
     }
 
     func restoreScopeState(for scopeKey: String, preferSavedSelection: Bool) {

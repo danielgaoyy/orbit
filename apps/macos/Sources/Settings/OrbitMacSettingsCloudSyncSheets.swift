@@ -80,7 +80,7 @@ struct ManualPassphraseSetupSheet: View {
                 .help(isRevealed ? OrbitL10n.tr("Hide passphrase") : OrbitL10n.tr("Show passphrase"))
 
                 Button {
-                    OrbitSettingsPasteboard.copy(trimmedDraft)
+                    OrbitSettingsPasteboard.copySecret(trimmedDraft)
                     store.showToast(OrbitL10n.tr("Copied Recovery Key"), style: .success)
                 } label: {
                     Image(systemName: "doc.on.doc")

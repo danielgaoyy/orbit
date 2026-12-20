@@ -41,6 +41,7 @@ struct OrbitAddHostFormSection: View {
 
     @Environment(\.orbitPalette) private var palette
     private let l10n = OrbitLocalizationState.shared
+    @State private var pendingRemovePeer: (hostId: String, peer: ConnectedHostSummary)? = nil
 
     var body: some View {
         let _ = l10n.revision
@@ -209,6 +210,7 @@ struct OrbitConnectedHostMeshSection: View {
 
     @Environment(\.orbitPalette) private var palette
     private let l10n = OrbitLocalizationState.shared
+    @State private var pendingRemovePeer: (hostId: String, peer: ConnectedHostSummary)? = nil
 
     var body: some View {
         let _ = l10n.revision
@@ -294,6 +296,36 @@ struct OrbitConnectedHostMeshSection: View {
             }
         }
         .orbitSettingsScrollAnchor("settings.agentMesh", highlightedId: highlightedSettingId)
+        .confirmationDialog(
+            OrbitL10n.tr("Remove Connected Mesh Peer?"),
+            isPresented: Binding(
+                get: { pendingRemovePeer != nil },
+                set: { if !$0 { pendingRemovePeer = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingRemovePeer {
+                Button(OrbitL10n.tr("Remove Peer"), role: .destructive) {
+                    pendingRemovePeer = nil
+                    onRemoveMeshPeer(target.hostId, target.peer.registrationId)
+                }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                pendingRemovePeer = nil
+            }
+        } message: {
+            if let target = pendingRemovePeer {
+                let peerName = target.peer.label.isEmpty
+                    ? (target.peer.hostname ?? target.peer.registrationId)
+                    : target.peer.label
+                Text(
+                    OrbitL10n.fmt(
+                        "Remove \"%@\" from this host's Connected Host Mesh? You can re-add it later with its pairing URI.",
+                        peerName
+                    )
+                )
+            }
+        }
     }
 
     private func meshPeerRow(_ peer: ConnectedHostSummary, hostId: String) -> some View {
@@ -366,7 +398,7 @@ struct OrbitConnectedHostMeshSection: View {
             }
 
             Button(role: .destructive) {
-                onRemoveMeshPeer(hostId, peer.registrationId)
+                pendingRemovePeer = (hostId, peer)
             } label: {
                 Image(systemName: "trash")
             }
@@ -411,6 +443,7 @@ struct OrbitArchivedThreadsSection: View {
 
     @Environment(\.orbitPalette) private var palette
     private let l10n = OrbitLocalizationState.shared
+    @State private var pendingRemovePeer: (hostId: String, peer: ConnectedHostSummary)? = nil
 
     var body: some View {
         let _ = l10n.revision

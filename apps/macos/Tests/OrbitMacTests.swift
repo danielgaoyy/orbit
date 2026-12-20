@@ -8545,4 +8545,124 @@ final class OrbitMacTests: XCTestCase {
             .low
         )
     }
+
+    @MainActor
+    func testPass3ScrollPhysicsGpuAnimationsDirtyEtagPathMatchingAndMultiHostInvariants() throws {
+        // 1. P3-SCROLL-01: AppKit line-scroll calibration matches WebKit/Tauri 40pt step,
+        //    and preserves custom larger line-scroll values.
+        XCTAssertEqual(OrbitMacScrollPhysicsDecision.calibratedLineScroll(current: 10.0), 40.0)
+        XCTAssertEqual(OrbitMacScrollPhysicsDecision.calibratedLineScroll(current: 0.0), 40.0)
+        XCTAssertEqual(OrbitMacScrollPhysicsDecision.calibratedLineScroll(current: 24.0), 40.0)
+        XCTAssertEqual(OrbitMacScrollPhysicsDecision.calibratedLineScroll(current: 48.0), 48.0)
+
+        let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        sv.verticalLineScroll = 10
+        sv.horizontalLineScroll = 10
+        OrbitMacScrollPhysicsController.calibrateScrollView(sv)
+        XCTAssertEqual(sv.verticalLineScroll, 40.0)
+        XCTAssertEqual(sv.horizontalLineScroll, 40.0)
+
+        // Non-overflowing nested horizontal scroll views always forward vertical motion.
+        XCTAssertTrue(
+            OrbitMacScrollPhysicsDecision.shouldForwardNestedHorizontalScrollToOuterVertical(
+                deltaX: -6,
+                deltaY: -4,
+                innerDocumentWidth: 240,
+                innerViewportWidth: 400,
+                hasModifierKeys: false
+            )
+        )
+        // Overflowing nested horizontal scroll views forward vertical-dominant swipes
+        // while preserving intentional horizontal scrolling and modifier combos.
+        XCTAssertTrue(
+            OrbitMacScrollPhysicsDecision.shouldForwardNestedHorizontalScrollToOuterVertical(
+                deltaX: -4,
+                deltaY: -15,
+                innerDocumentWidth: 1200,
+                innerViewportWidth: 400,
+                hasModifierKeys: false
+            )
+        )
+        XCTAssertFalse(
+            OrbitMacScrollPhysicsDecision.shouldForwardNestedHorizontalScrollToOuterVertical(
+                deltaX: -18,
+                deltaY: -4,
+                innerDocumentWidth: 1200,
+                innerViewportWidth: 400,
+                hasModifierKeys: false
+            )
+        )
+        XCTAssertFalse(
+            OrbitMacScrollPhysicsDecision.shouldForwardNestedHorizontalScrollToOuterVertical(
+                deltaX: 0,
+                deltaY: -20,
+                innerDocumentWidth: 240,
+                innerViewportWidth: 400,
+                hasModifierKeys: true
+            )
+        )
+
+        // GPU-composited spinner & pulse views construct cleanly with 0-CPU CoreAnimation layers.
+        let spinnerHost = NSHostingView(
+            rootView: OrbitMacGpuSpinnerView(size: 12, color: .secondaryLabelColor, isAnimating: true)
+        )
+        spinnerHost.frame = NSRect(x: 0, y: 0, width: 12, height: 12)
+        spinnerHost.layoutSubtreeIfNeeded()
+        let pulseHost = NSHostingView(
+            rootView: OrbitMacGpuPulseDotView(size: 6, color: .systemGreen, isAnimating: true)
+        )
+        pulseHost.frame = NSRect(x: 0, y: 0, width: 6, height: 6)
+        pulseHost.layoutSubtreeIfNeeded()
+
+        // 2. P3-MAC-INSP-01: Dirty file ETag tracking preserves ETag across edits and clears on discard.
+        let store = OrbitMacAppStore()
+        let fileKey = "h1::/tmp/repo::src/main.swift"
+        store.ui.setDirtyFileDraft("let x = 1", etag: "etag-v1", forKey: fileKey)
+        XCTAssertEqual(store.ui.etagForDirtyFile(forKey: fileKey), "etag-v1")
+        // Subsequent keystroke with nil etag preserves the previously recorded base ETag.
+        store.ui.setDirtyFileDraft("let x = 2", forKey: fileKey)
+        XCTAssertEqual(store.ui.etagForDirtyFile(forKey: fileKey), "etag-v1")
+        _ = store.ui.removeDirtyFileDraft(forKey: fileKey)
+        XCTAssertNil(store.ui.etagForDirtyFile(forKey: fileKey))
+
+        // 3. P3-MAC-INSP-01: `pathsMatchWorkspaceFile` never false-matches nested `/a/index.ts`
+        //    against root `index.ts`.
+        XCTAssertFalse(
+            OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
+                requestedPath: "/repo/packages/a/index.ts",
+                candidatePath: "index.ts",
+                cwd: "/repo"
+            )
+        )
+        XCTAssertTrue(
+            OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
+                requestedPath: "/repo/packages/a/index.ts",
+                candidatePath: "packages/a/index.ts",
+                cwd: "/repo"
+            )
+        )
+        XCTAssertTrue(
+            OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
+                requestedPath: "src/main.swift",
+                candidatePath: "./src/main.swift",
+                cwd: "/repo"
+            )
+        )
+
+        // 4. P3-STATE-01: `pruneRemovedHosts(keeping: [])` cleans up caches when last host is removed
+        //    once bootstrap has completed, and `workspaceFilesRevisionByKey` bumps monotonically.
+        store.workbench.setWorkspaceFiles(["src/a.swift"], forKey: "h_old::/tmp/repo")
+        let rev1 = store.workbench.workspaceFilesRevisionByKey["h_old::/tmp/repo"] ?? 0
+        store.workbench.setWorkspaceFiles(["src/b.swift"], forKey: "h_old::/tmp/repo")
+        let rev2 = store.workbench.workspaceFilesRevisionByKey["h_old::/tmp/repo"] ?? 0
+        XCTAssertEqual(rev2, rev1 + 1)
+
+        store.workbench.sideQuestionDraftByThreadKey["h_old::ag_1::sq_1"] = "unsaved btw draft"
+        store.ui.setDirtyFileDraft("dirty", etag: "e1", forKey: "h_old::/tmp/repo::a.swift")
+        store.pruneRemovedHosts(keeping: ["h_keep"])
+        XCTAssertNil(store.workbench.workspaceFilesByKey["h_old::/tmp/repo"])
+        XCTAssertNil(store.workbench.sideQuestionDraftByThreadKey["h_old::ag_1::sq_1"])
+        XCTAssertNil(store.ui.dirtyFileDraft(forKey: "h_old::/tmp/repo::a.swift"))
+        XCTAssertNil(store.ui.etagForDirtyFile(forKey: "h_old::/tmp/repo::a.swift"))
+    }
 }

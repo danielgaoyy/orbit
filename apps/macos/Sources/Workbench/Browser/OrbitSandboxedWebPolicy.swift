@@ -27,6 +27,11 @@ public enum OrbitSandboxedWebPolicy {
     ///   strictly blocks `file://`, `data:text/html`, `javascript:`, and arbitrary OS schemes.
     public static func isAllowedNavigationURL(_ url: URL, isInlineHtmlMode: Bool = false) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
+        // Reject credentialed URLs (`https://user:pass@host`) to prevent credential leakage and
+        // phishing / authority confusion inside sandboxed browser panes.
+        if url.user != nil || url.password != nil {
+            return false
+        }
         if isInlineHtmlMode {
             return scheme == "about" && url.absoluteString.lowercased() == "about:blank"
         }

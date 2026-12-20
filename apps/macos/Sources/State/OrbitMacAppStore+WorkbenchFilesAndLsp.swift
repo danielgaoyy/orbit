@@ -131,88 +131,6 @@ extension OrbitMacAppStore {
         }
     }
 
-    private func remapOpenFileViewerTabs(hostId: String, cwd: String, oldPath: String, newPath: String) {
-        let cleanOld = oldPath.hasSuffix("/") ? String(oldPath.dropLast()) : oldPath
-        let cleanNew = newPath.hasSuffix("/") ? String(newPath.dropLast()) : newPath
-        guard !cleanOld.isEmpty, cleanOld != cleanNew else { return }
-
-        for scope in Array(sidePanel.model.scopes.keys) {
-            let state = sidePanel.state(for: scope)
-            let matchingTabs = state.tabs.filter { tab in
-                guard tab.kind == .fileViewer, let target = tab.targetId else { return false }
-                let tabHost = Self.nonEmptyTrimmed(tab.hostId) ?? scope.hostId
-                guard tabHost == hostId else { return false }
-                let tabCwd: String = {
-                    if let explicitCwd = Self.nonEmptyPath(tab.cwd) {
-                        return explicitCwd
-                    }
-                    if scope.isDraftScope {
-                        return (scope.hostId == fleet.selectedHostId) ? draftCwd : ""
-                    }
-                    return resolvedConversationCwd(hostId: scope.hostId, agentId: scope.agentId) ?? ""
-                }()
-                guard !tabCwd.isEmpty,
-                      OrbitPathLogic.areCanonicalPathsEqual(tabCwd, cwd) else {
-                    return false
-                }
-                return target == cleanOld || target.hasPrefix(cleanOld + "/")
-            }
-            guard !matchingTabs.isEmpty else { continue }
-
-            let wasOpen = state.isOpen
-            let previousActiveId = state.activeTabId
-            let previousSplitId = state.splitSecondaryTabId
-            var remappedActiveId = previousActiveId
-            var remappedSplitId = previousSplitId
-
-            for tab in matchingTabs {
-                guard let target = tab.targetId else { continue }
-                let suffix = String(target.dropFirst(cleanOld.count))
-                let newTarget = cleanNew + suffix
-                let newTabId = "\(OrbitSidePanelTabKind.fileViewer.rawValue):\(newTarget)"
-                let newTitle = OrbitPathLogic.basename(newTarget)
-                let replacement = OrbitSidePanelTab(
-                    id: newTabId,
-                    kind: .fileViewer,
-                    title: newTitle.isEmpty ? newTarget : newTitle,
-                    targetId: newTarget,
-                    isPinned: tab.isPinned,
-                    focusLine: tab.focusLine,
-                    focusEndLine: tab.focusEndLine,
-                    focusColumn: tab.focusColumn,
-                    focusNonce: tab.focusNonce,
-                    providerSubagentId: tab.providerSubagentId,
-                    parentAgentId: tab.parentAgentId,
-                    threadKey: tab.threadKey,
-                    hostId: tab.hostId ?? hostId,
-                    cwd: tab.cwd ?? cwd,
-                    parentHostId: tab.parentHostId
-                )
-                sidePanel.openTab(replacement, in: scope, source: .auto, activate: false)
-                sidePanel.reorderTabs(sourceId: replacement.id, targetId: tab.id, insertAfter: true, in: scope)
-                sidePanel.closeTab(id: tab.id, in: scope)
-                if previousActiveId == tab.id {
-                    remappedActiveId = replacement.id
-                }
-                if previousSplitId == tab.id {
-                    remappedSplitId = replacement.id
-                }
-            }
-
-            if let remappedActiveId {
-                sidePanel.selectTab(id: remappedActiveId, in: scope)
-            }
-            if let remappedSplitId, remappedSplitId != remappedActiveId {
-                sidePanel.setSplitSecondaryTab(id: remappedSplitId, in: scope)
-            }
-            if wasOpen {
-                sidePanel.markAllTabsSeen(in: scope)
-            } else {
-                sidePanel.setOpen(false, in: scope)
-            }
-        }
-    }
-
     @discardableResult
     public func deleteWorkspaceEntry(
         relativePath: String,
@@ -249,6 +167,7 @@ extension OrbitMacAppStore {
                (curPreviewPath == cleanTrimmed || curPreviewPath.hasPrefix(cleanTrimmed + "/")) {
                 clearFilePreview()
             }
+            closeOpenFileViewerTabs(hostId: targetHostId, cwd: targetCwd, deletedPath: cleanTrimmed)
             requestWorkspaceFiles(hostId: targetHostId, cwd: targetCwd, force: true)
             showToast(OrbitL10n.fmt("Deleted %@", OrbitPathLogic.basename(trimmed)), style: .success)
             return true
@@ -834,8 +753,9 @@ extension OrbitMacAppStore {
                 accumulated: String,
                 continuation: CheckedContinuation<Result<String, Error>, Never>?,
                 finished: Bool,
+                cancelled: Bool,
                 requestId: String?
-            )>(initialState: ("", nil, false, nil))
+            )>(initialState: ("", nil, false, false, nil))
         }
         let collector = InlineEditCollector()
 
@@ -844,18 +764,19 @@ extension OrbitMacAppStore {
             case let .delta(_, textDelta):
                 guard !textDelta.isEmpty else { return }
                 collector.state.withLock { st in
+                    guard !st.finished && !st.cancelled else { return }
                     st.accumulated.append(textDelta)
                 }
             case let .done(_, fullText, error, cancelled):
-                let continuation: CheckedContinuation<Result<String, Error>, Never>? = collector.state.withLock { st in
-                    guard !st.finished else { return nil }
+                let (continuation, resolvedText): (CheckedContinuation<Result<String, Error>, Never>?, String) = collector.state.withLock { st in
+                    guard !st.finished && !st.cancelled else { return (nil, "") }
                     st.finished = true
                     let cont = st.continuation
                     st.continuation = nil
                     if !fullText.isEmpty {
                         st.accumulated = fullText
                     }
-                    return cont
+                    return (cont, st.accumulated)
                 }
                 if let continuation {
                     if let error, !error.isEmpty {
@@ -863,8 +784,7 @@ extension OrbitMacAppStore {
                     } else if cancelled {
                         continuation.resume(returning: .success(""))
                     } else {
-                        let resolved = collector.state.withLock { $0.accumulated }
-                        continuation.resume(returning: .success(resolved))
+                        continuation.resume(returning: .success(resolvedText))
                     }
                 }
             case .rich:
@@ -874,26 +794,34 @@ extension OrbitMacAppStore {
 
         let outcome: Result<String, Error> = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                collector.state.withLock { st in
+                let alreadySettled: Bool = collector.state.withLock { st in
+                    if st.finished || st.cancelled {
+                        return true
+                    }
                     st.continuation = continuation
+                    return false
+                }
+                if alreadySettled {
+                    continuation.resume(returning: .success(""))
+                    return
                 }
                 Task {
                     do {
                         let reqId = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                             try desktop.askSideQuestionJson(reqJson: reqJson, listener: adapter)
                         }
-                        let alreadyFinished: Bool = collector.state.withLock { st in
+                        let shouldCancel: Bool = collector.state.withLock { st in
                             st.requestId = reqId
-                            return st.finished
+                            return st.cancelled
                         }
-                        if alreadyFinished {
+                        if shouldCancel {
                             _ = try? await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                                 try core.cancelSideQuestion(hostId: targetHostId, requestId: reqId)
                             }
                         }
                     } catch {
                         let cont: CheckedContinuation<Result<String, Error>, Never>? = collector.state.withLock { st in
-                            guard !st.finished else { return nil }
+                            guard !st.finished && !st.cancelled else { return nil }
                             st.finished = true
                             let c = st.continuation
                             st.continuation = nil
@@ -905,12 +833,12 @@ extension OrbitMacAppStore {
             }
         } onCancel: {
             let (cont, reqId): (CheckedContinuation<Result<String, Error>, Never>?, String?) = collector.state.withLock { st in
-                let r = st.requestId
-                guard !st.finished else { return (nil, r) }
+                guard !st.finished else { return (nil, nil) }
+                st.cancelled = true
                 st.finished = true
                 let c = st.continuation
                 st.continuation = nil
-                return (c, r)
+                return (c, st.requestId)
             }
             cont?.resume(returning: .success(""))
             if let reqId {

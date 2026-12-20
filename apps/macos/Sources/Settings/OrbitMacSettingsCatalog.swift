@@ -130,10 +130,10 @@ public enum OrbitMacSettingsSection: String, CaseIterable, Identifiable, Sendabl
     /// without mutating the main Stage's active host selection.
     public var isHostScoped: Bool {
         switch self {
-        case .hosts, .relay, .quotas, .providers, .routing, .sandbox, .security,
+        case .general, .hosts, .relay, .quotas, .providers, .routing, .sandbox, .security,
              .plugins, .skills, .automations, .migration, .voice:
             return true
-        case .general, .appearance, .shortcuts, .cloudSync:
+        case .appearance, .shortcuts, .cloudSync:
             return false
         }
     }

@@ -532,7 +532,7 @@ extension OrbitMathLatexRenderer {
         "phi": "ϕ", "varphi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
         "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ",
         "Xi": "Ξ", "Pi": "Π", "Sigma": "Σ", "Upsilon": "Υ",
-        "Phi": "Φ", "Psi": "Psi" == "Psi" ? "Ψ" : "Ψ", "Omega": "Ω",
+        "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
         "sum": "∑", "prod": "∏", "coprod": "∐",
         "int": "∫", "iint": "∬", "iiint": "∭", "oint": "∮",
         "infty": "∞", "partial": "∂", "nabla": "∇", "hbar": "ℏ", "ell": "ℓ",

@@ -129,8 +129,10 @@ public struct OrbitMacBrowserWorkbenchView: View {
                 ?? (sc.hostId == store.activeScope?.hostId && sc.agentId == store.activeScope?.agentId
                     ? (store.activeStageStore?.insights?.detectedLocalUrls ?? [])
                     : [])
-        } else {
+        } else if sc.matchesActiveStoreHostAndCwd(store) {
             rawList = store.activeStageStore?.insights?.detectedLocalUrls ?? []
+        } else {
+            rawList = []
         }
         var seen = Set<String>()
         var out: [String] = []
@@ -154,10 +156,34 @@ public struct OrbitMacBrowserWorkbenchView: View {
         )
     }
 
+    private func resetTransientPerTabState() {
+        navController.reset()
+        isOpeningTunnel = false
+        isTunnelsPopoverOpen = false
+        cdpSessions = []
+        activeCdpSessionId = nil
+        cdpChromeBinary = nil
+        cdpBusy = false
+        pickElementMode = false
+        consoleDrawerOpen = false
+        auditDrawerOpen = false
+        cdpTypeInput = ""
+        cdpAutoRefreshEnabled = false
+        pickedHighlight = nil
+        highlightClearTask?.cancel()
+        highlightClearTask = nil
+        cdpScreenshotDecodeTask?.cancel()
+        cdpScreenshotDecodeTask = nil
+        cachedCdpScreenshotImage = nil
+        cachedCdpScreenshotSource = nil
+    }
+
     private func restoreBrowserStateIfNeeded() {
         let key = browserSurfaceKey
         guard didRestoreSurfaceKey != key else { return }
         didRestoreSurfaceKey = key
+        resetTransientPerTabState()
+
         if let saved = OrbitMacBrowserSurfaceRegistry.shared.state(for: key) {
             urlInput = saved.urlInput
             if let loadedStr = saved.loadedURLString,
@@ -167,19 +193,22 @@ public struct OrbitMacBrowserWorkbenchView: View {
             } else {
                 loadedURL = nil
             }
-            if let restoredPreset = OrbitBrowserViewportPreset(rawValue: saved.viewportPresetRaw) {
-                viewportPreset = restoredPreset
-            }
-            if let restoredMode = OrbitBrowserMode(rawValue: saved.modeRaw) {
-                mode = restoredMode
-            }
+            viewportPreset = OrbitBrowserViewportPreset(rawValue: saved.viewportPresetRaw) ?? .fluid
+            mode = OrbitBrowserMode(rawValue: saved.modeRaw) ?? .preview
             return
         }
         if let liveURL = OrbitMacBrowserSurfaceRegistry.shared.existingWebView(for: key)?.url {
             urlInput = liveURL.absoluteString
             loadedURL = liveURL
+            viewportPreset = .fluid
+            mode = .preview
             persistBrowserState()
+            return
         }
+        urlInput = ""
+        loadedURL = nil
+        viewportPreset = .fluid
+        mode = .preview
     }
 
     public var body: some View {
@@ -441,7 +470,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
 
                 TextField(OrbitL10n.tr(":3000, localhost, or https://…"), text: $urlInput)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.system(size: 13, design: .monospaced))
                     .foregroundStyle(palette.fgPrimary)
                     .focused($isAddressBarFocused)
                     .onSubmit { navigate(scope: scope) }
@@ -473,7 +502,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "network.badge.shield.half.filled")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                         Text("\(activeTunnels.count)")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
@@ -552,7 +581,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
                 .disabled(!hasExternalURL)
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
                     .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
@@ -603,7 +632,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
                             systemName: "doc.on.doc",
                             palette: palette,
                             size: 20,
-                            iconSize: 10,
+                            iconSize: 11,
                             tooltip: OrbitL10n.tr("Copy URL")
                         ) {
                             NSPasteboard.general.clearContents()
@@ -615,7 +644,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
                             systemName: "arrow.up.right.square",
                             palette: palette,
                             size: 20,
-                            iconSize: 10,
+                            iconSize: 11,
                             tooltip: OrbitL10n.tr("Open in Browser")
                         ) {
                             urlInput = entry.localUrl
@@ -628,7 +657,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
                             systemName: "xmark",
                             palette: palette,
                             size: 20,
-                            iconSize: 10,
+                            iconSize: 11,
                             tooltip: OrbitL10n.tr("Close Tunnel")
                         ) {
                             Task { @MainActor in
@@ -656,7 +685,8 @@ public struct OrbitMacBrowserWorkbenchView: View {
                 surfaceKey: browserSurfaceKey,
                 urlString: effectiveExternalURL,
                 title: title,
-                hostId: hostId
+                hostId: hostId,
+                preferences: preferences
             )
         } else {
             OrbitBrowserPopoutWindowController.shared.openPopout(

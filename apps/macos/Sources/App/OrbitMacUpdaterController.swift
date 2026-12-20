@@ -628,6 +628,11 @@ public final class OrbitMacUpdaterController: NSObject {
                     observedOffline = true
                 }
 
+                let sameTargetVersion: Bool = {
+                    guard let fromVersion, !fromVersion.isEmpty,
+                          let targetVersion, !targetVersion.isEmpty else { return false }
+                    return OrbitMacFleetUpgradePlanner.compareSemver(fromVersion, targetVersion) == 0
+                }()
                 let versionAdvanced: Bool = {
                     guard let live = host.daemonVersion, !live.isEmpty else { return false }
                     if let fromVersion, !fromVersion.isEmpty {
@@ -641,7 +646,7 @@ public final class OrbitMacUpdaterController: NSObject {
                     return OrbitMacFleetUpgradePlanner.compareSemver(live, targetVersion) >= 0
                 }()
 
-                if isOnline && meetsTarget && (versionAdvanced || (observedOffline && targetVersion == nil)) {
+                if isOnline && meetsTarget && (versionAdvanced || (observedOffline && (targetVersion == nil || sameTargetVersion))) {
                     return (true, host.daemonVersion)
                 }
 

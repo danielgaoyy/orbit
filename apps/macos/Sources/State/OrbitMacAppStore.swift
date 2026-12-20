@@ -60,6 +60,8 @@ public final class OrbitMacAppStore {
     public internal(set) var activeRepoIsGit: Bool = false
     public internal(set) var isActiveSessionPersonalRouter: Bool = false
     public internal(set) var activeAgentBusy: Bool = false
+    public internal(set) var activeCwdScalar: String = "~"
+    public internal(set) var cachedActiveSubagentSummaries: [OrbitActiveSubagentMiniSummary] = []
     public internal(set) var cachedTotalArchivedCount: Int = 0
     public internal(set) var cachedOrganizeStatusByProjectKey: [String: FfiWorkspaceOrganizeStatus] = [:]
     public internal(set) var cachedHiddenOverviewIndicatorTone: OrbitOverviewIndicatorTone = .none
@@ -220,7 +222,6 @@ public final class OrbitMacAppStore {
     public internal(set) var toastBanner: String?
     public internal(set) var lastActionError: String?
     public internal(set) var attachmentsByDraftKey: [String: [OrbitMacComposerAttachment]] = [:]
-    public internal(set) var inFlightSubmitKeys: Set<String> = []
 
     @ObservationIgnored
     public weak var windowPreferences: OrbitMacWindowPreferences?
@@ -269,7 +270,7 @@ public final class OrbitMacAppStore {
     @ObservationIgnored
     var uiPreferencesWriteTailTask: Task<Void, Never>?
     @ObservationIgnored
-    var settingsRefreshGeneration: UInt64 = 0
+    var settingsRefreshGenerationByResource: [String: UInt64] = [:]
     @ObservationIgnored
     var composerDraftSyncTaskByWireKey: [String: Task<Void, Never>] = [:]
     @ObservationIgnored
@@ -301,7 +302,15 @@ public final class OrbitMacAppStore {
     public var draftEffort: FfiReasoningEffort? = nil
     public var draftFastMode: Bool = false
     public var draftMode: FfiSessionMode = .acceptEdits
-    public var draftCwd: String = "~"
+    public var draftCwd: String = "~" {
+        didSet {
+            guard oldValue != draftCwd else { return }
+            let nextCwd = activeCwd
+            if activeCwdScalar != nextCwd {
+                activeCwdScalar = nextCwd
+            }
+        }
+    }
     public var draftModelsByProvider: [FfiProviderKind: String] = [:]
     public var draftEffortsByProvider: [FfiProviderKind: FfiReasoningEffort] = [:]
     public var draftFastModeByProvider: [FfiProviderKind: Bool] = [:]
@@ -340,16 +349,20 @@ public final class OrbitMacAppStore {
     @ObservationIgnored
     var lastObservedActiveStagePermissionCount: Int = 0
     @ObservationIgnored
+    var lastObservedActiveInsightsSubagents: [FfiSessionSubagentEntry] = []
+    @ObservationIgnored
     var selectSessionTask: Task<Void, Never>?
     @ObservationIgnored
     var sidebarSearchTask: Task<Void, Never>?
     @ObservationIgnored
     var toastClearTask: Task<Void, Never>?
+    @ObservationIgnored
     var toastRemainingDuration: TimeInterval = 3.5
+    @ObservationIgnored
     var toastScheduledAt: Date?
     public internal(set) var isToastHoverPaused: Bool = false
     @ObservationIgnored
-    var inspectorRefreshGeneration: UInt64 = 0
+    var inspectorRefreshGenerationByTabKey: [String: UInt64] = [:]
     @ObservationIgnored
     var filePreviewGeneration: UInt64 = 0
     @ObservationIgnored
@@ -437,6 +450,14 @@ public final class OrbitMacAppStore {
             dispatchNewApprovalNotificationsIfNeeded()
         }
         lastObservedActiveStagePermissionCount = permCount
+        let insightsSubagents = activeStageStore?.insights?.subagents ?? []
+        if insightsSubagents != lastObservedActiveInsightsSubagents {
+            lastObservedActiveInsightsSubagents = insightsSubagents
+            let nextSummaries = computeActiveSubagentMiniSummaries()
+            if cachedActiveSubagentSummaries != nextSummaries {
+                cachedActiveSubagentSummaries = nextSummaries
+            }
+        }
     }
 
     /// Synchronizes narrow derived scalar observables only when values actually change,
@@ -486,9 +507,18 @@ public final class OrbitMacAppStore {
         if cachedOrganizeStatusByProjectKey != nextOrganizeByKey {
             cachedOrganizeStatusByProjectKey = nextOrganizeByKey
         }
+        let nextActiveCwd = activeCwd
+        if activeCwdScalar != nextActiveCwd {
+            activeCwdScalar = nextActiveCwd
+        }
         let nextIndicatorTone = computeHiddenOverviewIndicatorTone()
         if cachedHiddenOverviewIndicatorTone != nextIndicatorTone {
             cachedHiddenOverviewIndicatorTone = nextIndicatorTone
+        }
+        lastObservedActiveInsightsSubagents = activeStageStore?.insights?.subagents ?? []
+        let nextSubagentSummaries = computeActiveSubagentMiniSummaries()
+        if cachedActiveSubagentSummaries != nextSubagentSummaries {
+            cachedActiveSubagentSummaries = nextSubagentSummaries
         }
     }
 
@@ -502,9 +532,10 @@ public final class OrbitMacAppStore {
         let insights = activeStageStore?.insights
 
         var hasRunningSubagent = false
-        for (_, detail) in fleet.hostDetailsById {
+        for (detailHostId, detail) in fleet.hostDetailsById {
             for agent in detail.agents where agent.archivedAtRfc3339 == nil && agent.parentAgentId == scope.agentId {
-                if let parentHost = agent.parentHostId, !parentHost.isEmpty, parentHost != scope.hostId {
+                let effectiveParentHost = (agent.parentHostId?.isEmpty == false) ? agent.parentHostId! : detailHostId
+                guard effectiveParentHost == scope.hostId else {
                     continue
                 }
                 if agent.isAwaitingPermission {

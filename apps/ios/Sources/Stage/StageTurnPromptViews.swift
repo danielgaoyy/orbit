@@ -43,8 +43,23 @@ private enum PromptRegexCache {
 }
 
 final class PromptPresentationBox: NSObject {
+    let rawSource: String
     let value: PromptPresentation
-    init(_ value: PromptPresentation) { self.value = value }
+    init(rawSource: String, value: PromptPresentation) {
+        self.rawSource = rawSource
+        self.value = value
+    }
+}
+
+final class UserPromptAttributedBox: NSObject {
+    let rawClean: String
+    let slashKey: String
+    let attributed: NSAttributedString
+    init(rawClean: String, slashKey: String, attributed: NSAttributedString) {
+        self.rawClean = rawClean
+        self.slashKey = slashKey
+        self.attributed = attributed
+    }
 }
 
 enum UserPromptRenderCache {
@@ -55,9 +70,9 @@ enum UserPromptRenderCache {
         c.totalCostLimit = 4 * 1024 * 1024
         return c
     }()
-    static let attributedStrings: NSCache<NSString, NSAttributedString> = {
+    static let attributedStrings: NSCache<NSString, UserPromptAttributedBox> = {
         StageTurnRenderCacheEvictor.install()
-        let c = NSCache<NSString, NSAttributedString>()
+        let c = NSCache<NSString, UserPromptAttributedBox>()
         c.countLimit = 512
         c.totalCostLimit = 4 * 1024 * 1024
         return c
@@ -65,8 +80,12 @@ enum UserPromptRenderCache {
 }
 
 final class ParsedMarkdownBlocksBox: NSObject {
+    let rawSource: String
     let blocks: [FfiRichBlock]
-    init(_ blocks: [FfiRichBlock]) { self.blocks = blocks }
+    init(rawSource: String, blocks: [FfiRichBlock]) {
+        self.rawSource = rawSource
+        self.blocks = blocks
+    }
 }
 
 enum AgentMessageMarkdownCache {
@@ -94,9 +113,11 @@ enum TurnNoticeRenderCache {
 }
 
 final class ReportMarkdownBox: NSObject {
+    let rawSource: String
     let cleanBody: String
     let attributed: AttributedString?
-    init(cleanBody: String, attributed: AttributedString?) {
+    init(rawSource: String, cleanBody: String, attributed: AttributedString?) {
+        self.rawSource = rawSource
         self.cleanBody = cleanBody
         self.attributed = attributed
     }
@@ -125,7 +146,7 @@ private func extractUserPromptPresentation(
     }
 
     let cacheKey = "\(text.hashValue):\(text.utf8.count):\(text.prefix(24)):\(text.suffix(16))" as NSString
-    if let hit = UserPromptRenderCache.presentations.object(forKey: cacheKey) {
+    if let hit = UserPromptRenderCache.presentations.object(forKey: cacheKey), hit.rawSource == text {
         return hit.value
     }
 
@@ -213,7 +234,10 @@ private func extractUserPromptPresentation(
     }
 
     let result = PromptPresentation(cleanText: working, badges: inferred, sanitizedLegacy: sanitized)
-    UserPromptRenderCache.presentations.setObject(PromptPresentationBox(result), forKey: cacheKey)
+    UserPromptRenderCache.presentations.setObject(
+        PromptPresentationBox(rawSource: text, value: result),
+        forKey: cacheKey
+    )
     return result
 }
 
@@ -531,7 +555,7 @@ struct UserPromptBubbleView: View {
                                 if palette.isDark {
                                     shape.strokeBorder(
                                         LinearGradient(
-                                            colors: [Color.white.opacity(0.055), .clear, .clear],
+                                            colors: [palette.hairline, .clear, .clear],
                                             startPoint: .top,
                                             endPoint: .bottom
                                         ),
@@ -541,7 +565,7 @@ struct UserPromptBubbleView: View {
                             }
                             .overlay(
                                 shape.strokeBorder(
-                                    palette.isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.075),
+                                    palette.isDark ? palette.borderDefault : palette.hairline,
                                     lineWidth: 0.5
                                 )
                             )
@@ -653,6 +677,7 @@ struct UserPromptBubbleView: View {
                     blocks: blocks,
                     fallbackText: clean,
                     workspaceCwd: cwd,
+                    mediaHostId: hostId,
                     onOpenFileLink: { target in
                         onOpenFileLink?(target.path, target.line, target.endLine)
                     }
@@ -678,8 +703,10 @@ struct UserPromptBubbleView: View {
         let dtToken = OrbitDynamicType.cacheToken(for: dynamicTypeSize)
         let keyStr = "up:\(palette.isDark ? 1 : 0):\(dtToken):\(slashKey):\(clean.hashValue):\(clean.utf8.count)"
         let cacheKey = keyStr as NSString
-        if let hit = UserPromptRenderCache.attributedStrings.object(forKey: cacheKey) {
-            return (hit, keyStr)
+        if let hit = UserPromptRenderCache.attributedStrings.object(forKey: cacheKey),
+           hit.rawClean == clean,
+           hit.slashKey == slashKey {
+            return (hit.attributed, keyStr)
         }
         let uiPrimary = UIColor(palette.fgPrimary)
         let uiSecondary = UIColor(palette.fgSecondary)
@@ -743,7 +770,7 @@ struct UserPromptBubbleView: View {
             ))
         }
         UserPromptRenderCache.attributedStrings.setObject(
-            result,
+            UserPromptAttributedBox(rawClean: clean, slashKey: slashKey, attributed: result),
             forKey: cacheKey,
             cost: max(64, clean.utf8.count * 2)
         )
@@ -765,7 +792,7 @@ struct UserPromptBubbleView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(palette.isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04))
+        .background(palette.subtleFill)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)

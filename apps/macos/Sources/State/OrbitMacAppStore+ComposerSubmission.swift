@@ -85,7 +85,6 @@ extension OrbitMacAppStore {
         let draftKey = composer.activeDraftKey
         guard !draftKey.isEmpty,
               let core = session?.core,
-              !inFlightSubmitKeys.contains(draftKey),
               !composerParity.inFlightSubmitKeys.contains(draftKey) else {
             return
         }
@@ -221,7 +220,15 @@ extension OrbitMacAppStore {
             }
 
             composerParity.inFlightSubmitKeys.insert(capturedTarget.draftKey)
-            defer { composerParity.inFlightSubmitKeys.remove(capturedTarget.draftKey) }
+            defer {
+                composerParity.inFlightSubmitKeys.remove(capturedTarget.draftKey)
+                if let existing = capturedTarget.existingScope {
+                    let canonical = resolvedCanonicalScope(for: existing)
+                    composerParity.inFlightSubmitKeys.remove(
+                        OrbitComposerDomainStore.draftKey(hostId: canonical.hostId, agentId: canonical.agentId)
+                    )
+                }
+            }
 
             let targetHostId = capturedTarget.hostId
             let targetCwd = capturedTarget.cwd
@@ -313,7 +320,7 @@ extension OrbitMacAppStore {
             }
             if let fastAction = composed.fastModeAction {
                 clearSubmittedDraft(draftKey: capturedTarget.draftKey, core: core)
-                applyFastModeSlashAction(fastAction)
+                applyFastModeSlashAction(fastAction, targetScope: capturedTarget)
                 return
             }
             if composed.effectiveDirective == .goal {
@@ -626,7 +633,7 @@ extension OrbitMacAppStore {
             } else {
                 action = .toggle
             }
-            applyFastModeSlashAction(action)
+            applyFastModeSlashAction(action, targetScope: target)
             return true
 
         case "default", "supervised", "ask":
@@ -720,25 +727,6 @@ extension OrbitMacAppStore {
                 self?.showToast(error.localizedDescription)
             }
         }
-    }
-
-    private func applyFastModeSlashAction(_ action: FfiFastModeSlashAction) {
-        guard effectiveComposerSupportsFastMode else {
-            showToast(OrbitL10n.tr("Fast Mode is not supported by the active model"), style: .info)
-            return
-        }
-        let nextEnabled: Bool = {
-            switch action {
-            case .enable: return true
-            case .disable: return false
-            case .toggle: return !effectiveComposerFastMode
-            }
-        }()
-        setComposerFastMode(nextEnabled)
-        showToast(
-            nextEnabled ? OrbitL10n.tr("Fast Mode enabled") : OrbitL10n.tr("Fast Mode disabled"),
-            style: .info
-        )
     }
 
     private func executeCompactCommand(target: SubmissionTarget, core: OrbitMobileCore) async {
@@ -863,11 +851,13 @@ extension OrbitMacAppStore {
             }
             return core.createSession(req: req)
         }
+        guard session != nil else { return }
         guard !createdAgentId.isEmpty else {
             showToast(OrbitL10n.tr("Failed to start new session"), style: .error)
             return
         }
 
+        let createdScope = OrbitSessionScopeKey(hostId: hostId, agentId: createdAgentId)
         let shouldAutoSelect = composer.activeDraftKey == snapshot.draftKey
         clearSubmittedDraft(draftKey: snapshot.draftKey, core: core)
         let createdCwd = resolvedConversationCwd(hostId: hostId, agentId: createdAgentId) ?? effectiveCwd
@@ -876,8 +866,12 @@ extension OrbitMacAppStore {
             selectSession(hostId: hostId, agentId: createdAgentId)
         }
         await fleet.refreshSidebar(core: core)
-        if shouldAutoSelect && activeScope == OrbitSessionScopeKey(hostId: hostId, agentId: createdAgentId) {
-            revealSessionInSidebar(hostId: hostId, agentId: createdAgentId)
+        guard session != nil else { return }
+        let canonicalCreatedScope = resolvedCanonicalScope(for: createdScope)
+        if shouldAutoSelect,
+           let currentScope = activeScope,
+           (currentScope == createdScope || currentScope == canonicalCreatedScope) {
+            revealSessionInSidebar(hostId: canonicalCreatedScope.hostId, agentId: canonicalCreatedScope.agentId)
         }
     }
 

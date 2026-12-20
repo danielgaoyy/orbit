@@ -67,6 +67,18 @@ public final class OrbitLiveActivityManager: ObservableObject {
 
     func submitPresentation(_ presentation: OrbitLiveActivityPresentation) {
         submittedPresentation = presentation
+        // Cancel any pending graceful-end hold as soon as an active running/awaiting session arrives
+        // or Live Activities are explicitly disabled — BEFORE the `appliedPresentation == presentation`
+        // early return so an active session returning to the same presentation never gets ended by
+        // a stale grace timer.
+        if case let .session(session) = presentation, session.isRunning || session.pendingDecisionCount > 0 {
+            pendingGraceEndTask?.cancel()
+            pendingGraceEndTask = nil
+        } else if presentation == .disabled {
+            pendingGraceEndTask?.cancel()
+            pendingGraceEndTask = nil
+        }
+
         #if canImport(ActivityKit)
         let hasPendingMutation = (pendingMutation != nil)
         #else
@@ -79,15 +91,6 @@ public final class OrbitLiveActivityManager: ObservableObject {
         }
 
         let elapsed = ProcessInfo.processInfo.systemUptime - lastPresentationTime
-        // Cancel any pending graceful-end hold as soon as an active running/awaiting session arrives
-        // or Live Activities are explicitly disabled.
-        if case let .session(session) = presentation, session.isRunning || session.pendingDecisionCount > 0 {
-            pendingGraceEndTask?.cancel()
-            pendingGraceEndTask = nil
-        } else if presentation == .disabled {
-            pendingGraceEndTask?.cancel()
-            pendingGraceEndTask = nil
-        }
 
         // Hold brief inter-turn / subagent-callback pauses before tearing down an active Live Activity,
         // preventing repeated `end` -> `Activity.request("Working")` Dynamic Island popups.
@@ -353,6 +356,7 @@ public final class OrbitLiveActivityManager: ObservableObject {
         trailingPresentationTask = nil
         pendingGraceEndTask?.cancel()
         pendingGraceEndTask = nil
+        submittedPresentation = nil
         lastAttemptedPresentation = nil
         appliedPresentation = nil
         #if canImport(ActivityKit)

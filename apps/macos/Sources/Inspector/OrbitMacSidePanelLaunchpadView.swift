@@ -38,8 +38,8 @@ struct OrbitMacSidePanelLaunchpadView: View {
             let keyed = store.workspaceScripts(hostId: sc.hostId, workspaceId: wsId)
             if !keyed.isEmpty { return keyed }
         }
-        if sc.hostId == (store.fleet.selectedHostId ?? store.fleet.hosts.first?.hostId),
-           OrbitPathLogic.areCanonicalPathsEqual(sc.rawCwd, store.activeCwd) {
+        if sc.matchesActiveStoreHostAndCwd(store),
+           sc.workspaceId == nil || sc.workspaceId == store.activeWorkspaceId {
             return store.activeWorkspaceScripts
         }
         return []
@@ -47,13 +47,17 @@ struct OrbitMacSidePanelLaunchpadView: View {
 
     private var scopedDetectedLocalUrls: [String] {
         let sc = scope
-        guard !sc.hostId.isEmpty, !sc.agentId.isEmpty else {
+        if !sc.hostId.isEmpty, !sc.agentId.isEmpty {
+            let sessionScope = OrbitSessionScopeKey(hostId: sc.hostId, agentId: sc.agentId)
+            if let urls = store.stagePool.existingStore(for: sessionScope)?.insights?.detectedLocalUrls {
+                return urls
+            }
+        }
+        if sc.matchesActiveStoreHost(store),
+           (sc.agentId.isEmpty || sc.agentId == store.activeScope?.agentId) {
             return store.activeStageStore?.insights?.detectedLocalUrls ?? []
         }
-        let sessionScope = OrbitSessionScopeKey(hostId: sc.hostId, agentId: sc.agentId)
-        return store.stagePool.existingStore(for: sessionScope)?.insights?.detectedLocalUrls
-            ?? store.activeStageStore?.insights?.detectedLocalUrls
-            ?? []
+        return []
     }
 
     var body: some View {
@@ -76,7 +80,7 @@ struct OrbitMacSidePanelLaunchpadView: View {
         let scripts = scopedScripts
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 // Universal Omnibox (`/btw`, URL, Fuzzy Actions & Cold-Open Reactive Files)
                 HStack(spacing: 8) {
                     Image(
@@ -84,7 +88,7 @@ struct OrbitMacSidePanelLaunchpadView: View {
                             ? "bubble.left.and.text.bubble.right"
                             : (detectedUrl != nil ? "globe" : "magnifyingglass")
                     )
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(btwQuestion != nil || detectedUrl != nil ? palette.accentSky : palette.fgMuted)
 
                     TextField(
@@ -157,9 +161,9 @@ struct OrbitMacSidePanelLaunchpadView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(palette.hairline, lineWidth: 0.5)
                 )
 
@@ -187,9 +191,9 @@ struct OrbitMacSidePanelLaunchpadView: View {
                                 .foregroundStyle(palette.fgFaint)
                         }
                         .padding(10)
-                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(palette.hairline, lineWidth: 0.5)
                         )
                     }
@@ -217,9 +221,9 @@ struct OrbitMacSidePanelLaunchpadView: View {
                                 .foregroundStyle(palette.fgFaint)
                         }
                         .padding(10)
-                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(palette.hairline, lineWidth: 0.5)
                         )
                     }
@@ -231,7 +235,7 @@ struct OrbitMacSidePanelLaunchpadView: View {
                     if !matchedFiles.isEmpty {
                         sectionHeader(OrbitL10n.tr("Workspace Files"))
 
-                        VStack(spacing: 3) {
+                        VStack(spacing: 4) {
                             let fileOffset = (btwQuestion != nil || detectedUrl != nil) ? 1 : 0
                             ForEach(Array(matchedFiles.prefix(12).enumerated()), id: \.element) { idx, path in
                                 let isHighlighted = selectedResultIndex == (fileOffset + idx)
@@ -249,7 +253,7 @@ struct OrbitMacSidePanelLaunchpadView: View {
                                         sc.openFileAtLocation(path: path, store: store)
                                     }
                                 ) {
-                                    HStack(spacing: 7) {
+                                    HStack(spacing: 8) {
                                         Image(systemName: OrbitFileTreeModel.sfSymbolName(forFilename: OrbitPathLogic.basename(path)))
                                             .font(.system(size: 11))
                                             .foregroundStyle(palette.fgMuted)
@@ -291,14 +295,14 @@ struct OrbitMacSidePanelLaunchpadView: View {
                         ForEach(filteredTiles) { tile in
                             OrbitLaunchpadHoverButton(
                                 isHighlighted: false,
-                                cornerRadius: 9,
+                                cornerRadius: 8,
                                 palette: palette,
                                 action: tile.action
                             ) {
-                                VStack(alignment: .leading, spacing: 5) {
+                                VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 6) {
                                         Image(systemName: tile.icon)
-                                            .font(.system(size: 12, weight: .medium))
+                                            .font(.system(size: 13, weight: .medium))
                                             .foregroundStyle(palette.fgSecondary)
                                         Spacer(minLength: 4)
                                         if let badge = tile.badge, !badge.isEmpty {
@@ -306,8 +310,8 @@ struct OrbitMacSidePanelLaunchpadView: View {
                                                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                                                 .monospacedDigit()
                                                 .foregroundStyle(tile.badgePositive ? palette.direct : palette.fgMuted)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1.5)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
                                                 .background(
                                                     tile.badgePositive ? palette.direct.opacity(0.12) : palette.subtleFill,
                                                     in: Capsule()
@@ -329,7 +333,6 @@ struct OrbitMacSidePanelLaunchpadView: View {
                             }
                         }
                     }
-
                 }
 
                 // Conditional Inline Workspace Scripts Section (ONLY rendered when scripts exist; 0pt otherwise!)
@@ -364,7 +367,7 @@ struct OrbitMacSidePanelLaunchpadView: View {
                                     sc.openFileAtLocation(path: item.path, store: store)
                                 }
                             ) {
-                                HStack(spacing: 7) {
+                                HStack(spacing: 8) {
                                     Image(systemName: OrbitFileTreeModel.sfSymbolName(forFilename: OrbitPathLogic.basename(item.path)))
                                         .font(.system(size: 11))
                                         .foregroundStyle(palette.fgMuted)
@@ -586,7 +589,6 @@ struct OrbitMacSidePanelLaunchpadView: View {
             },
         ]
 
-        // Only expose Scripts tile when workspace scripts actually exist!
         if !scripts.isEmpty {
             tiles.append(
                 LaunchpadTile(
@@ -856,23 +858,25 @@ private struct WorkspaceScriptsSection: View {
                             .controlSize(.mini)
                         }
 
-                        Button(script.status == .running ? OrbitL10n.tr("Stop") : OrbitL10n.tr("Start")) {
-                            if script.status == .running {
-                                store.stopWorkspaceScript(
-                                    name: script.name,
-                                    hostId: scope.hostId,
-                                    workspaceId: scope.workspaceId
-                                )
-                            } else {
-                                store.startWorkspaceScript(
-                                    name: script.name,
-                                    hostId: scope.hostId,
-                                    workspaceId: scope.workspaceId
-                                )
+                        if let wsId = scope.workspaceId, !wsId.isEmpty {
+                            Button(script.status == .running ? OrbitL10n.tr("Stop") : OrbitL10n.tr("Start")) {
+                                if script.status == .running {
+                                    store.stopWorkspaceScript(
+                                        name: script.name,
+                                        hostId: scope.hostId,
+                                        workspaceId: wsId
+                                    )
+                                } else {
+                                    store.startWorkspaceScript(
+                                        name: script.name,
+                                        hostId: scope.hostId,
+                                        workspaceId: wsId
+                                    )
+                                }
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -883,252 +887,6 @@ private struct WorkspaceScriptsSection: View {
                     )
                 }
             }
-        }
-    }
-}
-
-// MARK: - Conditional Inspector Header Services & Plugins Popovers (`0pt` when empty!)
-
-struct OrbitInspectorServicesHeaderButton: View {
-    @Bindable var store: OrbitMacAppStore
-    @Bindable var preferences: OrbitMacWindowPreferences
-    @Environment(\.orbitPalette) private var palette
-    @State private var showServicesPopover: Bool = false
-
-    private var activeScripts: [FfiWorkspaceScriptInfo] {
-        let scope = OrbitInspectorTabScopeContext.resolve(tab: store.sidePanel.activeTab, store: store)
-        if let wsId = scope.workspaceId, !wsId.isEmpty {
-            let scoped = store.workspaceScripts(hostId: scope.hostId, workspaceId: wsId)
-            if !scoped.isEmpty { return scoped }
-        }
-        return store.activeWorkspaceScripts
-    }
-
-    var body: some View {
-        let scripts = activeScripts
-        // Strictly conditional: 0pt when 0 workspace scripts exist (matching Tauri!)
-        if !scripts.isEmpty {
-            let runningCount = scripts.filter { $0.status == .running }.count
-            Button {
-                showServicesPopover.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(runningCount > 0 ? palette.direct : palette.fgFaint)
-                        .frame(width: 6, height: 6)
-                    Text("\(runningCount)/\(scripts.count)")
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(runningCount > 0 ? palette.fgPrimary : palette.fgMuted)
-                }
-                .padding(.horizontal, 6)
-                .frame(height: 22)
-                .background(
-                    showServicesPopover ? palette.activeRowFill : palette.subtleFill,
-                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                )
-            }
-            .buttonStyle(.plain)
-            .help(OrbitL10n.tr("Workspace Services"))
-            .popover(isPresented: $showServicesPopover, arrowEdge: .bottom) {
-                OrbitMacInspectorServicesPopover(
-                    store: store,
-                    preferences: preferences,
-                    scripts: scripts
-                ) {
-                    showServicesPopover = false
-                }
-            }
-        }
-    }
-}
-
-struct OrbitInspectorPluginsHeaderButton: View {
-    @Bindable var store: OrbitMacAppStore
-    @Environment(\.orbitPalette) private var palette
-    @State private var showPluginsPopover: Bool = false
-
-    var body: some View {
-        let hasUiPlugins = store.installedPlugins.contains { plugin in
-            plugin.enabled && plugin.manifest.uiSlots.contains(where: {
-                $0.slot == .sidePanelTab || $0.slot == .stageCard
-            })
-        }
-        if hasUiPlugins {
-            OrbitInspectorIconButton(
-                systemName: "puzzlepiece.extension",
-                palette: palette,
-                isActive: showPluginsPopover,
-                size: 22,
-                iconSize: 11,
-                tooltip: OrbitL10n.tr("Workspace Plugins")
-            ) {
-                showPluginsPopover.toggle()
-            }
-            .popover(isPresented: $showPluginsPopover, arrowEdge: .bottom) {
-                OrbitMacWorkspacePluginsPopover(store: store)
-            }
-        }
-    }
-}
-
-private struct OrbitMacInspectorServicesPopover: View {
-    @Bindable var store: OrbitMacAppStore
-    @Bindable var preferences: OrbitMacWindowPreferences
-    let scripts: [FfiWorkspaceScriptInfo]
-    let onDismiss: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let palette = preferences.resolvedPalette(for: colorScheme)
-        let scope = OrbitInspectorTabScopeContext.resolve(tab: store.sidePanel.activeTab, store: store)
-
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(OrbitL10n.tr("Workspace Services"))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.fgPrimary)
-                Spacer()
-                Button(OrbitL10n.tr("Open Tab")) {
-                    onDismiss()
-                    scope.openInspectorTab(.scripts, title: OrbitL10n.tr("Services"), store: store)
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(palette.fgSecondary)
-            }
-
-            OrbitMacHairline()
-
-            ScrollView {
-                VStack(spacing: 6) {
-                    ForEach(scripts, id: \.name) { script in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(statusColor(script.status, palette: palette))
-                                    .frame(width: 6, height: 6)
-                                Text(script.name)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .lineLimit(1)
-                                if let port = script.port {
-                                    Text(":\(port)")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .monospacedDigit()
-                                        .foregroundStyle(palette.fgMuted)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(palette.subtleFill, in: Capsule())
-                                }
-                                Spacer(minLength: 4)
-                                if let tid = script.terminalId, !tid.isEmpty {
-                                    Button(OrbitL10n.tr("Logs")) {
-                                        onDismiss()
-                                        scope.openInspectorTab(.terminal, title: script.name, targetId: tid, store: store)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                }
-                                Button(script.status == .running ? OrbitL10n.tr("Stop") : OrbitL10n.tr("Start")) {
-                                    if script.status == .running {
-                                        store.stopWorkspaceScript(
-                                            name: script.name,
-                                            hostId: scope.hostId,
-                                            workspaceId: scope.workspaceId
-                                        )
-                                    } else {
-                                        store.startWorkspaceScript(
-                                            name: script.name,
-                                            hostId: scope.hostId,
-                                            workspaceId: scope.workspaceId
-                                        )
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-
-                            if script.status == .running,
-                               let targetUrl = script.proxyUrl ?? script.port.map({ "http://127.0.0.1:\($0)" }) {
-                                HStack(spacing: 6) {
-                                    Button {
-                                        openServiceUrl(script: script, fallbackUrl: targetUrl, scope: scope)
-                                    } label: {
-                                        Label(targetUrl, systemImage: scope.isLocalHost ? "globe" : "lock.shield")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(palette.fgSecondary)
-                                            .lineLimit(1)
-                                    }
-                                    .buttonStyle(.plain)
-                                    Spacer()
-                                    OrbitInspectorIconButton(
-                                        systemName: "doc.on.doc",
-                                        palette: palette,
-                                        size: 20,
-                                        iconSize: 10,
-                                        tooltip: OrbitL10n.tr("Copy URL")
-                                    ) {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(targetUrl, forType: .string)
-                                        store.showToast(OrbitL10n.tr("Copied service URL"), style: .info)
-                                    }
-                                }
-                            } else {
-                                Text(script.command)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(palette.fgFaint)
-                                    .lineLimit(1)
-                            }
-
-                            if let err = script.lastError, !err.isEmpty {
-                                Text(err)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(palette.danger)
-                                    .lineLimit(2)
-                            }
-                        }
-                        .padding(8)
-                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                }
-            }
-            .frame(maxHeight: 280)
-        }
-        .padding(10)
-        .frame(width: 280)
-        .background(palette.drawer)
-        .environment(\.orbitPalette, palette)
-    }
-
-    private func statusColor(_ status: FfiWorkspaceScriptStatus, palette: OrbitPalette) -> Color {
-        switch status {
-        case .running: return palette.direct
-        case .failed: return palette.danger
-        case .stopped: return palette.fgFaint
-        }
-    }
-
-    private func openServiceUrl(
-        script: FfiWorkspaceScriptInfo,
-        fallbackUrl: String,
-        scope: OrbitInspectorTabScopeContext
-    ) {
-        onDismiss()
-        if !scope.isLocalHost, !scope.hostId.isEmpty, let port = script.port {
-            Task { @MainActor in
-                let proxyHost = script.proxyUrl.flatMap { URL(string: $0)?.host }
-                if let tunneled = await store.openRemotePreviewTunnel(
-                    hostId: scope.hostId,
-                    port: port,
-                    proxyHost: proxyHost
-                ) {
-                    scope.openInspectorTab(.browser, title: script.name, targetId: tunneled, store: store)
-                }
-            }
-        } else {
-            scope.openInspectorTab(.browser, title: script.name, targetId: fallbackUrl, store: store)
         }
     }
 }

@@ -15,6 +15,9 @@ public final class OrbitSidePanelScopeStore {
 
     public private(set) var model: OrbitSidePanelScopeModel
     public private(set) var activeScope: OrbitSessionScopeKey?
+    /// Isolated `@Observable` panel width so 120Hz sash drags update width observers only,
+    /// without mutating `model` or invalidating `tabs`/`activeTab`/`unseenTabIDs` observers.
+    public private(set) var panelWidth: Double
     /// Scalar mirror of `isOpen` for the active scope so AppKit split-view observers can track
     /// open/collapse state without re-firing on unrelated tab switches or width drags.
     public private(set) var isActiveScopeOpen: Bool = false
@@ -33,6 +36,8 @@ public final class OrbitSidePanelScopeStore {
     private let clockMs: () -> Int64
     @ObservationIgnored
     private var debouncedPersistTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var pendingWidthSyncScope: OrbitSessionScopeKey?
 
     public init(
         defaults: UserDefaults? = .standard,
@@ -42,13 +47,16 @@ public final class OrbitSidePanelScopeStore {
         self.defaults = defaults
         self.persistenceKey = persistenceKey
         self.clockMs = clockMs
+        let initialModel: OrbitSidePanelScopeModel
         if let defaults,
            let data = defaults.data(forKey: persistenceKey),
            let decoded = try? JSONDecoder().decode(OrbitSidePanelScopeModel.self, from: data) {
-            self.model = decoded
+            initialModel = decoded
         } else {
-            self.model = OrbitSidePanelScopeModel()
+            initialModel = OrbitSidePanelScopeModel()
         }
+        self.model = initialModel
+        self.panelWidth = initialModel.panelWidth
         self.isActiveScopeOpen = false
     }
 
@@ -68,7 +76,6 @@ public final class OrbitSidePanelScopeStore {
     public var tabs: [OrbitSidePanelTab] { activeState.tabs }
     public var activeTab: OrbitSidePanelTab? { activeState.activeTab }
     public var splitSecondaryTab: OrbitSidePanelTab? { activeState.splitSecondaryTab }
-    public var panelWidth: Double { model.panelWidth }
     public var userDismissed: Bool { activeState.userDismissed }
     public var unseenTabIDs: Set<String> { activeState.unseenTabIDs }
     public var splitRatio: Double { activeState.splitRatio }
@@ -252,8 +259,11 @@ public final class OrbitSidePanelScopeStore {
         in scope: OrbitSessionScopeKey? = nil,
         persistImmediately: Bool = false
     ) {
-        let target = resolvedScope(scope)
-        model.setWidth(width, viewportWidth: viewportWidth, in: target, nowMs: clockMs())
+        let clamped = OrbitSidePanelScopeModel.clampWidth(width, viewportWidth: viewportWidth)
+        if panelWidth != clamped {
+            panelWidth = clamped
+        }
+        pendingWidthSyncScope = resolvedScope(scope)
         if persistImmediately {
             persist()
         } else {
@@ -295,8 +305,9 @@ public final class OrbitSidePanelScopeStore {
         model.removeScope(scope)
         if activeScope == scope {
             activeScope = nil
+            scopeSwitchNonce &+= 1
         }
-        syncActiveOpenFlag()
+        syncActiveOpenFlag(fromScopeSwitch: true)
         scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
     }
 
@@ -306,8 +317,11 @@ public final class OrbitSidePanelScopeStore {
         model.dropScope(scope, nowMs: clockMs())
         if activeScope == scope {
             activeScope = nil
+            scopeSwitchNonce &+= 1
+        } else if isActiveScopeOpen != activeState.isOpen {
+            scopeSwitchNonce &+= 1
         }
-        syncActiveOpenFlag()
+        syncActiveOpenFlag(fromScopeSwitch: true)
         scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
     }
 
@@ -321,9 +335,15 @@ public final class OrbitSidePanelScopeStore {
     public func resetAll() {
         debouncedPersistTask?.cancel()
         debouncedPersistTask = nil
-        model = OrbitSidePanelScopeModel()
+        pendingWidthSyncScope = nil
+        let fresh = OrbitSidePanelScopeModel()
+        model = fresh
+        if panelWidth != fresh.panelWidth {
+            panelWidth = fresh.panelWidth
+        }
         activeScope = nil
-        syncActiveOpenFlag()
+        scopeSwitchNonce &+= 1
+        syncActiveOpenFlag(fromScopeSwitch: true)
         defaults?.removeObject(forKey: persistenceKey)
     }
 
@@ -331,10 +351,18 @@ public final class OrbitSidePanelScopeStore {
         debouncedPersistTask?.cancel()
         debouncedPersistTask = nil
         guard let defaults else { return }
-        let snapshot = model.sanitizedForPersistence()
+        let snapshot = makePersistableSnapshot()
         if let encoded = try? JSONEncoder().encode(snapshot) {
             defaults.set(encoded, forKey: persistenceKey)
         }
+    }
+
+    private func makePersistableSnapshot() -> OrbitSidePanelScopeModel {
+        var copy = model
+        if copy.panelWidth != panelWidth || pendingWidthSyncScope != nil {
+            copy.setWidth(panelWidth, in: pendingWidthSyncScope, nowMs: clockMs())
+        }
+        return copy.sanitizedForPersistence()
     }
 
     private func syncActiveOpenFlag(fromScopeSwitch: Bool = false) {
@@ -357,7 +385,7 @@ public final class OrbitSidePanelScopeStore {
             } catch {
                 return
             }
-            guard !Task.isCancelled, let snapshot = self?.model.sanitizedForPersistence() else { return }
+            guard !Task.isCancelled, let snapshot = self?.makePersistableSnapshot() else { return }
             let encoded: Data? = await Task.detached(priority: .utility) {
                 try? JSONEncoder().encode(snapshot)
             }.value

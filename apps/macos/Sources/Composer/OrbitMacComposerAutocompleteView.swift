@@ -191,7 +191,6 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
             }
 
             observeWindowIfNeeded(parentWindow)
-            refreshAncestorGeometryObservers()
 
             guard isVisible else {
                 hidePanel()
@@ -255,6 +254,7 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
                 parentWindow.addChildWindow(activePanel, ordered: .above)
             }
 
+            refreshAncestorGeometryObservers()
             repositionNow()
             if !activePanel.isVisible {
                 activePanel.orderFront(nil)
@@ -307,20 +307,20 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
         func handleWindowChanged(_ newWindow: NSWindow?) {
             if let newWindow {
                 observeWindowIfNeeded(newWindow)
-                refreshAncestorGeometryObservers()
                 if currentIsVisible {
                     refreshPresentationForWindowState()
+                } else {
+                    clearAncestorGeometryObservers()
                 }
             } else {
                 hidePanel()
-                clearAncestorGeometryObservers()
                 clearWindowObservers()
             }
         }
 
         func repositionIfVisible() {
             guard currentIsVisible, panel?.isVisible == true else { return }
-            repositionNow()
+            scheduleDeferredReposition()
         }
 
         func teardown() {
@@ -337,6 +337,7 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
         }
 
         private func hidePanel() {
+            clearAncestorGeometryObservers()
             guard let panel else { return }
             panel.parent?.removeChildWindow(panel)
             if panel.isVisible {
@@ -377,9 +378,17 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
 
             let anchorRectInWindow = anchor.convert(anchor.bounds, to: nil)
             let anchorScreenRect = parentWindow.convertToScreen(anchorRectInWindow)
+            let composerPillScreenRect: NSRect = {
+                if let superview = anchor.superview, superview.bounds.height > 20 {
+                    let superRectInWindow = superview.convert(superview.bounds, to: nil)
+                    return parentWindow.convertToScreen(superRectInWindow)
+                }
+                return anchorScreenRect
+            }()
 
+            let gap: CGFloat = 8
             var originX = anchorScreenRect.minX
-            var originY = anchorScreenRect.maxY + 8
+            var originY = anchorScreenRect.maxY + gap
             var finalHeight = clampedHeight
 
             if let screenFrame = (parentWindow.screen ?? NSScreen.main)?.visibleFrame {
@@ -389,10 +398,24 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
                 if originX < screenFrame.minX + 8 {
                     originX = screenFrame.minX + 8
                 }
-                let availableAbove = screenFrame.maxY - 8 - originY
-                if availableAbove > 96 && finalHeight > availableAbove {
-                    finalHeight = floor(availableAbove)
-                } else if originY + finalHeight > screenFrame.maxY - 8 {
+
+                let availableAbove = floor(screenFrame.maxY - 8 - originY)
+                let belowTopY = composerPillScreenRect.minY - gap
+                let availableBelow = floor(belowTopY - (screenFrame.minY + 8))
+
+                if availableAbove >= 96 {
+                    // Preferred upward-anchored placement: clamp height cleanly if taller than space above.
+                    if finalHeight > availableAbove {
+                        finalHeight = max(38, availableAbove)
+                    }
+                } else if availableBelow > availableAbove && availableBelow >= 64 {
+                    // Insufficient space above the Composer pill: flip below instead of sliding over the editor.
+                    finalHeight = min(clampedHeight, max(38, availableBelow))
+                    originY = max(screenFrame.minY + 8, belowTopY - finalHeight)
+                } else if availableAbove >= 38 {
+                    finalHeight = min(clampedHeight, availableAbove)
+                } else {
+                    finalHeight = min(clampedHeight, max(38, floor(screenFrame.height - 16)))
                     originY = max(screenFrame.minY + 8, screenFrame.maxY - 8 - finalHeight)
                 }
             }
@@ -408,10 +431,14 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
             }
         }
 
-        /// Observes `frameDidChangeNotification` / `boundsDidChangeNotification` up the entire
-        /// enclosing dock & split-view ancestor chain so shelf height changes or split-divider X
-        /// shifts reposition the child `NSPanel` synchronously on the exact layout pass.
+        /// Observes `frameDidChangeNotification` / `boundsDidChangeNotification` up the enclosing
+        /// dock & split-view ancestor chain strictly while the autocomplete panel is visible, and
+        /// coalesces repositions via `scheduleDeferredReposition()`.
         func refreshAncestorGeometryObservers() {
+            guard currentIsVisible else {
+                clearAncestorGeometryObservers()
+                return
+            }
             var chain: [NSView] = []
             var cursor = anchorView?.superview
             while let current = cursor {
@@ -591,7 +618,7 @@ private struct OrbitMacComposerAutocompleteActiveContent: View {
                                     .scaleEffect(0.75)
                                 Text(OrbitL10n.tr("composer.searchingSymbols", defaultValue: "Searching symbols…"))
                                     .font(.system(size: 12))
-                                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                    .foregroundStyle(palette.fgSecondary)
                             } else {
                                 Image(systemName: "magnifyingglass")
                                     .font(.system(size: 12))
@@ -648,6 +675,7 @@ private struct OrbitMacComposerAutocompleteActiveContent: View {
                                             isFastOnRow: isFastOnRow,
                                             onSelect: { onSelect(item, token) }
                                         )
+                                        .equatable()
                                         .id(item.id)
                                     }
 
@@ -658,7 +686,7 @@ private struct OrbitMacComposerAutocompleteActiveContent: View {
                                                 .scaleEffect(0.7)
                                             Text(OrbitL10n.tr("composer.searchingSymbols", defaultValue: "Searching symbols…"))
                                                 .font(.system(size: 11))
-                                                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                                .foregroundStyle(palette.fgSecondary)
                                             Spacer(minLength: 0)
                                         }
                                         .padding(.horizontal, 10)
@@ -749,7 +777,7 @@ private struct OrbitAutocompleteSectionHeader: View, Equatable {
     }
 }
 
-private struct OrbitAutocompleteRowView: View {
+private struct OrbitAutocompleteRowView: View, Equatable {
     let item: OrbitComposerCompletionItem
     let isSelected: Bool
     let isModeActive: Bool
@@ -758,6 +786,13 @@ private struct OrbitAutocompleteRowView: View {
 
     @Environment(\.orbitPalette) private var palette
     @State private var isHovered: Bool = false
+
+    static func == (lhs: OrbitAutocompleteRowView, rhs: OrbitAutocompleteRowView) -> Bool {
+        lhs.item == rhs.item
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isModeActive == rhs.isModeActive
+            && lhs.isFastOnRow == rhs.isFastOnRow
+    }
 
     var body: some View {
         Button(action: onSelect) {

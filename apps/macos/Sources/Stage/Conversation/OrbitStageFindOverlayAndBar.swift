@@ -51,11 +51,7 @@ struct OrbitMacStageFindOverlay: View {
                         stepFindMatch(delta: delta)
                     },
                     onClose: {
-                        cancelAllFindTasks()
-                        loadedMatches = []
-                        unloadedMatches = []
-                        isSearchingRemote = false
-                        isPaginatingToMatch = false
+                        resetFindState()
                         controller.closeFindBar()
                     }
                 )
@@ -69,11 +65,7 @@ struct OrbitMacStageFindOverlay: View {
                 stepFindMatch(delta: controller.findStepDelta)
             }
             .onChange(of: stageStore?.scope) { _, _ in
-                cancelAllFindTasks()
-                loadedMatches = []
-                unloadedMatches = []
-                isSearchingRemote = false
-                isPaginatingToMatch = false
+                resetFindState()
                 controller.activeFindMatchIndex = 0
                 if !controller.findQuery.isEmpty {
                     scheduleQueryDebounce(query: controller.findQuery, autoScroll: false, delayNs: 60_000_000)
@@ -90,9 +82,17 @@ struct OrbitMacStageFindOverlay: View {
                 }
             }
             .onDisappear {
-                cancelAllFindTasks()
+                resetFindState()
             }
         }
+    }
+
+    private func resetFindState() {
+        cancelAllFindTasks()
+        loadedMatches = []
+        unloadedMatches = []
+        isSearchingRemote = false
+        isPaginatingToMatch = false
     }
 
     private func cancelAllFindTasks() {
@@ -512,6 +512,10 @@ struct OrbitMacStageFindBar: View {
         return OrbitL10n.fmt("%d of %d", displayPos, totalMatches)
     }
 
+    private var isComposingMarkedText: Bool {
+        (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true
+    }
+
     var body: some View {
         HStack(spacing: 6) {
             if isSearchingRemote || isPaginatingToMatch {
@@ -530,24 +534,27 @@ struct OrbitMacStageFindBar: View {
                 .font(.system(size: 13))
                 .focused($isFieldFocused)
                 .onSubmit {
+                    guard !isComposingMarkedText else { return }
                     let shiftPressed = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
                     onStep(shiftPressed ? -1 : 1)
                 }
                 .onKeyPress(.upArrow) {
-                    guard totalMatches > 0 else { return .ignored }
+                    guard !isComposingMarkedText, totalMatches > 0 else { return .ignored }
                     onStep(-1)
                     return .handled
                 }
                 .onKeyPress(.downArrow) {
-                    guard totalMatches > 0 else { return .ignored }
+                    guard !isComposingMarkedText, totalMatches > 0 else { return .ignored }
                     onStep(1)
                     return .handled
                 }
                 .onKeyPress(.escape) {
+                    guard !isComposingMarkedText else { return .ignored }
                     closeAndRestoreFocus()
                     return .handled
                 }
                 .onExitCommand {
+                    guard !isComposingMarkedText else { return }
                     closeAndRestoreFocus()
                 }
                 .frame(minWidth: 160, maxWidth: 210)

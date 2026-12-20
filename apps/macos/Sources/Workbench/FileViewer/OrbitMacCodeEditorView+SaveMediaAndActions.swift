@@ -10,8 +10,12 @@ import SwiftUI
 extension OrbitMacCodeEditorView {
 
     func saveFile(forceOverwrite: Bool) {
-        let isWritable = activeFile?.writable == true
+        let isWritable = isCurrentFileWritableAndComplete
         guard isWritable, isDirty || forceOverwrite, !isSaving else { return }
+        if !forceOverwrite && loadedEtag == nil {
+            conflictBanner = OrbitL10n.tr("File changed on disk — Copy Mine, Reload, or Overwrite.")
+            return
+        }
         isSaving = true
         let sc = scope
         let targetPath = path
@@ -74,6 +78,77 @@ extension OrbitMacCodeEditorView {
                     }
                 }
             }
+        }
+    }
+
+    /// Flushes a guarded ETag save before disk-mutating LSP operations (`applyLspWorkspaceEditJson` /
+    /// `requestLspRenameJson`) so unsaved buffer edits are never silently overwritten or lost.
+    /// Returns `false` and surfaces the conflict banner on ETag mismatch or missing ETag.
+    func flushGuardedSaveBeforeDiskMutation() async -> Bool {
+        guard isDirty else { return true }
+        guard isCurrentFileWritableAndComplete else {
+            store.showToast(OrbitL10n.tr("Read-only or truncated file cannot be modified"), style: .warning)
+            return false
+        }
+        guard let expectedEtag = loadedEtag ?? activeFile?.etag, !expectedEtag.isEmpty else {
+            conflictBanner = OrbitL10n.tr("File changed on disk — Copy Mine, Reload, or Overwrite.")
+            store.showToast(OrbitL10n.tr("Resolve file conflict before applying refactoring"), style: .warning)
+            return false
+        }
+        let sc = scope
+        let targetPath = path
+        let wirePath = normalizedRelPath
+        let targetDraftKey = draftKey
+        let targetRawDraftKey = rawDraftKey
+        let lfSnapshot = documentBox.text
+        let wireContent = OrbitCodeEditorLogic.applyLineEnding(lfSnapshot, lineEnding: detectedLineEnding)
+
+        isSaving = true
+        defer {
+            if documentBox.activePath == targetPath {
+                isSaving = false
+            }
+        }
+        let result = await OrbitInspectorTabScopeContext.saveWorkspaceFileScoped(
+            store: store,
+            hostId: sc.hostId,
+            cwd: sc.effectiveCwd,
+            path: wirePath,
+            content: wireContent,
+            expectedEtag: expectedEtag
+        )
+        guard !Task.isCancelled, documentBox.activePath == targetPath else { return false }
+        switch result {
+        case let .success(savedFile):
+            if savedFile.etagMismatch {
+                conflictBanner = OrbitL10n.tr("File changed on disk — Copy Mine, Reload, or Overwrite.")
+                return false
+            }
+            loadedFile = savedFile
+            loadedEtag = savedFile.etag
+            hydratedFileSignature = "\(savedFile.path)::\(savedFile.etag ?? "")::\(wireContent.utf8.count)::\(savedFile.contentKind)"
+            if documentBox.text == lfSnapshot {
+                isDirty = false
+                store.ui.removeDirtyFileDraft(forKey: targetDraftKey)
+                if targetRawDraftKey != targetDraftKey {
+                    store.ui.removeDirtyFileDraft(forKey: targetRawDraftKey)
+                }
+            }
+            conflictBanner = nil
+            return true
+        case let .failure(error):
+            if case .etagConflict = error as? OrbitWorkbenchFileError {
+                conflictBanner = OrbitL10n.tr("File changed on disk — Copy Mine, Reload, or Overwrite.")
+            } else {
+                let desc = error.localizedDescription
+                let lower = desc.lowercased()
+                if lower.contains("etag") || lower.contains("conflict") || lower.contains("mismatch") || lower.contains("changed on disk") {
+                    conflictBanner = OrbitL10n.tr("File changed on disk — Copy Mine, Reload, or Overwrite.")
+                } else {
+                    store.showToast(desc, style: .error)
+                }
+            }
+            return false
         }
     }
 
@@ -243,6 +318,7 @@ extension OrbitMacCodeEditorView {
             return
         }
         let currentModality = modality
+        let isTruncatedFile = activeFile?.truncated == true
         let textSnapshot = documentBox.text
         let lineEndingSnapshot = detectedLineEnding
         let wirePath = normalizedRelPath
@@ -250,7 +326,9 @@ extension OrbitMacCodeEditorView {
         panel.beginSheetModal(for: hostWindow) { response in
             guard response == .OK, let destinationURL = panel.url else { return }
             Task { @MainActor in
-                if currentModality == .code || currentModality == .markdown || currentModality == .ansiLog {
+                // Stream truncated large files directly from the host via `saveMediaFile` so the full
+                // un-truncated file is saved rather than the truncated preview buffer.
+                if !isTruncatedFile && (currentModality == .code || currentModality == .markdown || currentModality == .ansiLog) {
                     let content = OrbitCodeEditorLogic.applyLineEnding(textSnapshot, lineEnding: lineEndingSnapshot)
                     do {
                         try content.write(to: destinationURL, atomically: true, encoding: .utf8)
@@ -262,7 +340,7 @@ extension OrbitMacCodeEditorView {
                 }
 
                 guard let desktop = store.desktopBridge, !scope.hostId.isEmpty else {
-                    store.showToast(OrbitL10n.tr("Connect a host to download remote media"), style: .warning)
+                    store.showToast(OrbitL10n.tr("Connect a host to download remote file"), style: .warning)
                     return
                 }
                 let cwd = scope.effectiveCwd
@@ -364,5 +442,6 @@ extension OrbitMacCodeEditorView {
         symbolOutlineTask?.cancel()
         lspServersTask?.cancel()
         markdownPreviewRefreshTask?.cancel()
+        markdownFindTask?.cancel()
     }
 }

@@ -108,6 +108,7 @@ extension OrbitMacAppStore {
                   self.composerDraftSyncGenerationByWireKey[wireKey] == gen else {
                 return
             }
+            self.composerDraftSyncPendingImmediateByWireKey[wireKey] = false
             await OrbitCoreExecutor.shared.run(lane: .utility) {
                 core.syncComposerDraft(
                     hostId: target.hostId,

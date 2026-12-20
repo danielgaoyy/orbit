@@ -17,6 +17,16 @@ extension MainWorkspaceWindowController {
         }
         window.toolbar = toolbar
         syncDynamicToolbarItems()
+        splitResizeObserver.observe(
+            name: OrbitLocalizationState.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isObservingWindowState else { return }
+                self.refreshNativeToolbarToggleAppearance()
+            }
+        }
     }
 
     func syncDynamicToolbarItems() {
@@ -52,7 +62,7 @@ extension MainWorkspaceWindowController {
         }
     }
 
-    private func installAvailableUpdate() async {
+    func installAvailableUpdate() async {
         guard let core = store.session?.core else {
             store.showToast(OrbitL10n.tr("Orbit Core is not ready yet"), style: .warning)
             return
@@ -470,6 +480,7 @@ extension MainWorkspaceWindowController {
             _ = preferences.isOverviewPanelOpen
             _ = preferences.appearanceMode
             _ = preferences.systemAppearanceEpoch
+            _ = store.shortcuts.revision
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isObservingWindowState else { return }
@@ -482,7 +493,20 @@ extension MainWorkspaceWindowController {
     func refreshNativeToolbarToggleAppearance() {
         let isDark = window?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let palette = preferences.resolvedPalette(for: isDark ? .dark : .light)
+        let appearance = window?.effectiveAppearance
         window?.backgroundColor = NSColor(palette.canvas)
+
+        if let searchItem = commandPaletteToolbarItem {
+            let searchTitle = OrbitL10n.tr("Search")
+            let searchChord = store.shortcuts.effectiveChord(for: .commandPalette).macDisplayString
+            searchItem.label = searchTitle
+            searchItem.toolTip = searchChord.isEmpty ? searchTitle : "\(searchTitle) (\(searchChord))"
+        }
+
+        if let actionsItem = conversationActionsToolbarItem {
+            actionsItem.label = OrbitL10n.tr("Actions")
+            actionsItem.toolTip = OrbitL10n.tr("Conversation Actions")
+        }
 
         if let overviewItem = overviewToolbarItem {
             let isVisible = store.workspacePanel == .conversation
@@ -497,36 +521,48 @@ extension MainWorkspaceWindowController {
                 case .goal: return NSColor(palette.accentSky)
                 }
             }()
+            overviewItem.label = OrbitL10n.tr("Overview")
             overviewItem.image = Self.makeNativeToolbarSymbolImage(
                 systemName: "list.bullet",
                 accessibilityDescription: OrbitL10n.tr("Overview"),
                 dotColor: dotNSColor,
-                activeTint: isVisible ? NSColor.labelColor : nil
+                activeTint: isVisible ? NSColor.labelColor : nil,
+                appearance: appearance
             )
+            let overviewChord = store.shortcuts.effectiveChord(for: .toggleOverviewHud).macDisplayString
+            let overviewBase = overviewChord.isEmpty
+                ? OrbitL10n.tr("Toggle Overview")
+                : "\(OrbitL10n.tr("Toggle Overview")) (\(overviewChord))"
             switch tone {
             case .none:
-                overviewItem.toolTip = OrbitL10n.tr("Toggle Overview (⌘⌥O)")
+                overviewItem.toolTip = overviewBase
             case .approval:
-                overviewItem.toolTip = "\(OrbitL10n.tr("Toggle Overview (⌘⌥O)")) — \(OrbitL10n.tr("Pending approval"))"
+                overviewItem.toolTip = "\(overviewBase) — \(OrbitL10n.tr("Pending approval"))"
             case .running:
-                overviewItem.toolTip = "\(OrbitL10n.tr("Toggle Overview (⌘⌥O)")) — \(OrbitL10n.tr("Active background work"))"
+                overviewItem.toolTip = "\(overviewBase) — \(OrbitL10n.tr("Active background work"))"
             case .goal:
-                overviewItem.toolTip = "\(OrbitL10n.tr("Toggle Overview (⌘⌥O)")) — \(OrbitL10n.tr("Goal or timer active"))"
+                overviewItem.toolTip = "\(overviewBase) — \(OrbitL10n.tr("Goal or timer active"))"
             }
         }
 
         if let inspectorItem = inspectorToolbarItem {
             let isOpen = store.sidePanel.isActiveScopeOpen
             let hasUnseen = !isOpen && !store.sidePanel.unseenTabIDs.isEmpty
+            inspectorItem.label = OrbitL10n.tr("Inspector")
             inspectorItem.image = Self.makeNativeToolbarSymbolImage(
                 systemName: "sidebar.right",
                 accessibilityDescription: OrbitL10n.tr("Inspector"),
                 dotColor: hasUnseen ? NSColor(palette.accentSky) : nil,
-                activeTint: isOpen ? NSColor.labelColor : nil
+                activeTint: isOpen ? NSColor.labelColor : nil,
+                appearance: appearance
             )
+            let inspectorChord = store.shortcuts.effectiveChord(for: .toggleSidePanel).macDisplayString
+            let inspectorBase = inspectorChord.isEmpty
+                ? OrbitL10n.tr("Toggle Inspector")
+                : "\(OrbitL10n.tr("Toggle Inspector")) (\(inspectorChord))"
             inspectorItem.toolTip = hasUnseen
-                ? "\(OrbitL10n.tr("Toggle Inspector (⌘\\)")) — \(OrbitL10n.tr("Unseen updates"))"
-                : OrbitL10n.tr("Toggle Inspector (⌘\\)")
+                ? "\(inspectorBase) — \(OrbitL10n.tr("Unseen updates"))"
+                : inspectorBase
         }
     }
 
@@ -534,7 +570,8 @@ extension MainWorkspaceWindowController {
         systemName: String,
         accessibilityDescription: String,
         dotColor: NSColor?,
-        activeTint: NSColor?
+        activeTint: NSColor?,
+        appearance: NSAppearance?
     ) -> NSImage? {
         guard let base = NSImage(systemSymbolName: systemName, accessibilityDescription: accessibilityDescription) else {
             return nil
@@ -544,383 +581,46 @@ extension MainWorkspaceWindowController {
             return base
         }
         let canvasSize = NSSize(width: 22, height: 18)
+        let resolvedAppearance = appearance ?? NSApp.effectiveAppearance
         let composed = NSImage(size: canvasSize, flipped: false) { rect in
-            let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-            let styled = base.withSymbolConfiguration(symbolConfig) ?? base
-            let drawTint = activeTint ?? NSColor.secondaryLabelColor
-            let symbolSize = styled.size
-            let drawRect = NSRect(
-                x: floor((rect.width - symbolSize.width) * 0.5),
-                y: floor((rect.height - symbolSize.height) * 0.5),
-                width: symbolSize.width,
-                height: symbolSize.height
-            )
-            if let tinted = styled.copy() as? NSImage {
-                tinted.isTemplate = false
-                tinted.lockFocus()
-                drawTint.set()
-                NSRect(origin: .zero, size: tinted.size).fill(using: .sourceAtop)
-                tinted.unlockFocus()
-                tinted.draw(in: drawRect)
-            } else {
-                styled.draw(in: drawRect)
+            var rendered = false
+            resolvedAppearance.performAsCurrentDrawingAppearance {
+                guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+                let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+                let styled = base.withSymbolConfiguration(symbolConfig) ?? base
+                let drawTint = activeTint ?? NSColor.secondaryLabelColor
+                let symbolSize = styled.size
+                let drawRect = NSRect(
+                    x: floor((rect.width - symbolSize.width) * 0.5),
+                    y: floor((rect.height - symbolSize.height) * 0.5),
+                    width: symbolSize.width,
+                    height: symbolSize.height
+                )
+                var proposedRect = drawRect
+                if let cgSymbol = styled.cgImage(
+                    forProposedRect: &proposedRect,
+                    context: NSGraphicsContext.current,
+                    hints: nil
+                ) {
+                    ctx.saveGState()
+                    ctx.clip(to: drawRect, mask: cgSymbol)
+                    ctx.setFillColor(drawTint.cgColor)
+                    ctx.fill(drawRect)
+                    ctx.restoreGState()
+                } else {
+                    styled.draw(in: drawRect)
+                }
+                let dotRect = CGRect(x: rect.width - 6.5, y: rect.height - 6.5, width: 6, height: 6)
+                ctx.saveGState()
+                ctx.setFillColor(dotColor.cgColor)
+                ctx.fillEllipse(in: dotRect)
+                ctx.restoreGState()
+                rendered = true
             }
-            let dotRect = NSRect(x: rect.width - 6.5, y: rect.height - 6.5, width: 6, height: 6)
-            dotColor.setFill()
-            NSBezierPath(ovalIn: dotRect).fill()
-            return true
+            return rendered
         }
         composed.isTemplate = false
         composed.accessibilityDescription = accessibilityDescription
         return composed
-    }
-
-    // MARK: - NSToolbarDelegate (Serene Native Unified Toolbar — macOS 26 Tahoe Liquid Glass)
-
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        Self.defaultToolbarItemIdentifiers + [
-            ToolbarID.updateAvailable,
-            ToolbarID.conversationActions,
-        ]
-    }
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        Self.defaultToolbarItemIdentifiers
-    }
-
-    func toolbar(
-        _ toolbar: NSToolbar,
-        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
-        willBeInsertedIntoToolbar flag: Bool
-    ) -> NSToolbarItem? {
-        switch itemIdentifier {
-        case ToolbarID.titleBreadcrumb:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            let hosting = NSHostingView(
-                rootView: OrbitMacToolbarBreadcrumbView(
-                    store: store,
-                    preferences: preferences,
-                    sheetHostState: sheetHostState,
-                    onRequestTitlebarZoom: { [weak self] in
-                        self?.performTitlebarMaximizeToggle()
-                    }
-                )
-            )
-            hosting.sizingOptions = [.intrinsicContentSize]
-            hosting.translatesAutoresizingMaskIntoConstraints = false
-            hosting.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-            hosting.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            NSLayoutConstraint.activate([
-                hosting.heightAnchor.constraint(equalToConstant: 28),
-                hosting.widthAnchor.constraint(
-                    lessThanOrEqualToConstant: OrbitMacToolbarBreadcrumbView.maxPreferredWidth
-                ),
-            ])
-            item.visibilityPriority = .high
-            item.view = hosting
-            return item
-
-        case ToolbarID.commandPalette:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = OrbitL10n.tr("Search")
-            item.toolTip = "\(OrbitL10n.tr("Search")) (\(store.shortcuts.effectiveChord(for: .commandPalette).macDisplayString))"
-            item.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: OrbitL10n.tr("Search"))
-            item.target = self
-            item.action = #selector(handleCommandPaletteToolbar(_:))
-            return item
-
-        case ToolbarID.updateAvailable:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = OrbitL10n.tr("Update")
-            let hosting = NSHostingView(
-                rootView: OrbitMacAmbientUpdateToolbarPill(
-                    store: store,
-                    preferences: preferences,
-                    onInstall: { [weak self] in
-                        Task { @MainActor [weak self] in
-                            await self?.installAvailableUpdate()
-                        }
-                    }
-                )
-            )
-            hosting.sizingOptions = [.intrinsicContentSize]
-            hosting.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                hosting.heightAnchor.constraint(equalToConstant: 26),
-            ])
-            item.view = hosting
-            return item
-
-        case ToolbarID.toggleOverview:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = OrbitL10n.tr("Overview")
-            item.toolTip = OrbitL10n.tr("Toggle Overview (⌘⌥O)")
-            item.isBordered = true
-            item.image = NSImage(
-                systemSymbolName: "list.bullet",
-                accessibilityDescription: OrbitL10n.tr("Overview")
-            )
-            item.target = self
-            item.action = #selector(handleToggleOverviewToolbar(_:))
-            overviewToolbarItem = item
-            refreshNativeToolbarToggleAppearance()
-            return item
-
-        case ToolbarID.toggleInspector:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = OrbitL10n.tr("Inspector")
-            item.toolTip = OrbitL10n.tr("Toggle Inspector (⌘\\)")
-            item.isBordered = true
-            item.image = NSImage(
-                systemSymbolName: "sidebar.right",
-                accessibilityDescription: OrbitL10n.tr("Inspector")
-            )
-            item.target = self
-            item.action = #selector(handleToggleInspectorToolbar(_:))
-            inspectorToolbarItem = item
-            refreshNativeToolbarToggleAppearance()
-            return item
-
-        case ToolbarID.conversationActions:
-            let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = OrbitL10n.tr("Actions")
-            item.toolTip = OrbitL10n.tr("Conversation Actions")
-            item.image = NSImage(
-                systemSymbolName: "ellipsis.circle",
-                accessibilityDescription: OrbitL10n.tr("Conversation Actions")
-            )
-            item.showsIndicator = false
-            item.menu = conversationActionsMenu
-            return item
-
-        default:
-            return nil
-        }
-    }
-
-    // MARK: - NSMenuDelegate (Trailing `···` Conversation Actions Menu with Remote Guards)
-
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === conversationActionsMenu else { return }
-        menu.removeAllItems()
-
-        let hasConversation = store.workspacePanel == .conversation && store.activeScope != nil
-        let isPinned = store.activeAgent?.isPinned ?? false
-        let hasWorktreeOrGit = hasConversation
-            && ((store.activeAgent?.worktreeBranch?.isEmpty == false) || store.activeRepoIsGit)
-        let hasHosts = !store.fleet.hosts.isEmpty
-        let hasCwd = !resolvedActiveCwdPath().isEmpty
-        let isLocalHost = store.isActiveHostLocal
-
-        func addActionItem(
-            title: String,
-            symbolName: String,
-            action: Selector,
-            enabled: Bool
-        ) {
-            let item = NSMenuItem(title: title, action: enabled ? action : nil, keyEquivalent: "")
-            item.target = self
-            item.isEnabled = enabled
-            item.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: title)
-            menu.addItem(item)
-        }
-
-        addActionItem(
-            title: OrbitL10n.tr("Rename Conversation"),
-            symbolName: "pencil",
-            action: #selector(handleToolbarRenameConversation(_:)),
-            enabled: hasConversation
-        )
-        addActionItem(
-            title: isPinned ? OrbitL10n.tr("Unpin Conversation") : OrbitL10n.tr("Pin Conversation"),
-            symbolName: isPinned ? "pin.slash" : "pin",
-            action: #selector(handleToolbarTogglePinConversation(_:)),
-            enabled: hasConversation
-        )
-        menu.addItem(.separator())
-
-        addActionItem(
-            title: OrbitL10n.tr("Export Transcript…"),
-            symbolName: "square.and.arrow.up",
-            action: #selector(handleToolbarExportTranscript(_:)),
-            enabled: hasConversation
-        )
-        addActionItem(
-            title: OrbitL10n.tr("Copy Code Blocks…"),
-            symbolName: "chevron.left.forwardslash.chevron.right",
-            action: #selector(handleToolbarCopyCodeBlocks(_:)),
-            enabled: hasConversation
-        )
-        addActionItem(
-            title: OrbitL10n.tr("Worktree Handoff…"),
-            symbolName: "arrow.triangle.branch",
-            action: #selector(handleToolbarWorktreeHandoff(_:)),
-            enabled: hasWorktreeOrGit
-        )
-        addActionItem(
-            title: OrbitL10n.tr("Pair Mobile / QR Code…"),
-            symbolName: "qrcode",
-            action: #selector(handleToolbarPairingQr(_:)),
-            enabled: hasHosts
-        )
-        menu.addItem(.separator())
-
-        addActionItem(
-            title: OrbitL10n.tr("Open in External Editor"),
-            symbolName: "arrow.up.forward.app",
-            action: #selector(handleToolbarOpenExternalEditor(_:)),
-            enabled: hasCwd
-        )
-        if isLocalHost {
-            addActionItem(
-                title: OrbitL10n.tr("Reveal in Finder"),
-                symbolName: "folder",
-                action: #selector(handleToolbarRevealInFinder(_:)),
-                enabled: hasCwd
-            )
-        }
-        menu.addItem(.separator())
-
-        addActionItem(
-            title: OrbitL10n.tr("Fork Conversation"),
-            symbolName: "tuningfork",
-            action: #selector(handleToolbarForkConversation(_:)),
-            enabled: hasConversation
-        )
-        addActionItem(
-            title: OrbitL10n.tr("Archive Conversation"),
-            symbolName: "archivebox",
-            action: #selector(handleToolbarArchiveConversation(_:)),
-            enabled: hasConversation
-        )
-    }
-
-    private func resolvedActiveCwdPath() -> String {
-        let trimmed = store.activeCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        if store.isActiveHostLocal && trimmed.hasPrefix("~") {
-            return (trimmed as NSString).expandingTildeInPath
-        }
-        return trimmed
-    }
-
-    @objc private func handleCommandPaletteToolbar(_ sender: Any?) {
-        onOpenCommandPalette()
-    }
-
-    @objc private func handleToggleOverviewToolbar(_ sender: Any?) {
-        toggleOverviewPanel()
-    }
-
-    @objc private func handleToggleInspectorToolbar(_ sender: Any?) {
-        toggleInspector()
-    }
-
-    @objc private func handleToolbarRenameConversation(_ sender: Any?) {
-        guard store.activeScope != nil else { return }
-        store.ui.isBreadcrumbRenameRequested = true
-    }
-
-    @objc private func handleToolbarTogglePinConversation(_ sender: Any?) {
-        guard let scope = store.activeScope else { return }
-        let isPinned = store.activeAgent?.isPinned ?? false
-        store.setConversationPinned(hostId: scope.hostId, agentId: scope.agentId, pinned: !isPinned)
-    }
-
-    @objc private func handleToolbarExportTranscript(_ sender: Any?) {
-        store.openExportTranscriptSheet()
-    }
-
-    @objc private func handleToolbarCopyCodeBlocks(_ sender: Any?) {
-        store.openCopyCodeBlocksSheet()
-    }
-
-    @objc private func handleToolbarWorktreeHandoff(_ sender: Any?) {
-        guard let scope = store.activeScope else { return }
-        store.openWorktreeHandoffSheet(
-            hostId: scope.hostId,
-            agentId: scope.agentId,
-            direction: nil
-        )
-    }
-
-    @objc private func handleToolbarPairingQr(_ sender: Any?) {
-        store.openPairingQrSheet()
-    }
-
-    @objc private func handleToolbarOpenExternalEditor(_ sender: Any?) {
-        let rawCwd = store.activeCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawCwd.isEmpty else { return }
-        OrbitExternalEditorService.openWorkspaceOrFile(
-            store: store,
-            preferences: preferences,
-            pathOrCwd: rawCwd
-        )
-    }
-
-    @objc private func handleToolbarRevealInFinder(_ sender: Any?) {
-        guard store.isActiveHostLocal else { return }
-        let path = resolvedActiveCwdPath()
-        guard !path.isEmpty else { return }
-        _ = OrbitExternalEditorService.revealInFinder(path)
-    }
-
-    @objc private func handleToolbarForkConversation(_ sender: Any?) {
-        guard store.activeScope != nil else { return }
-        store.forkActiveSession(upToSeq: nil, worktree: false)
-    }
-
-    @objc private func handleToolbarArchiveConversation(_ sender: Any?) {
-        guard let scope = store.activeScope else { return }
-        store.archiveConversation(hostId: scope.hostId, agentId: scope.agentId)
-    }
-
-    // MARK: - NSWindowDelegate
-
-    func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
-        window.screen?.visibleFrame ?? newFrame
-    }
-
-    func windowDidBecomeKey(_ notification: Notification) {
-        claimActiveSheetHost()
-        syncGlobalInspectorFocusFromThisKeyWindow()
-    }
-
-    func windowDidResize(_ notification: Notification) {
-        updateResponsiveSidebarCollapseIfNeeded()
-    }
-
-    func windowDidEndLiveResize(_ notification: Notification) {
-        flushBufferedInspectorWidthIfNeeded(persistImmediately: true)
-        updateResponsiveSidebarCollapseIfNeeded()
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        flushBufferedInspectorWidthIfNeeded(persistImmediately: true)
-        isObservingWindowState = false
-        splitResizeObserver.invalidate()
-        inspectorCollapsedObservation?.invalidate()
-        inspectorCollapsedObservation = nil
-        windowDoubleClickMonitor.invalidate()
-        mediaLightboxController.dismiss()
-        clearWindowInspectorFocusOnClose()
-        inspectorHostState.isVisible = false
-        sheetHostState.isActiveHost = false
-        Self.liveControllers.remove(self)
-        if Self.activeSheetHost === self {
-            Self.activeSheetHost = nil
-            let liveOthers = Self.liveControllers.allObjects.filter { $0 !== self }
-            let visibleOthers = liveOthers.filter { $0.window?.isVisible == true }
-            if let nextHost = visibleOthers.first(where: { $0.window?.isKeyWindow == true })
-                ?? visibleOthers.first(where: { $0.window?.isMainWindow == true })
-                ?? visibleOthers.first
-                ?? liveOthers.first {
-                nextHost.claimActiveSheetHost()
-                nextHost.syncGlobalInspectorFocusFromThisKeyWindow()
-            } else if store.workbench.isInspectorFocused {
-                store.workbench.isInspectorFocused = false
-            }
-        }
-        onWindowWillClose?()
     }
 }

@@ -15,10 +15,21 @@ struct OrbitSettingsUsageQuotasPage: View {
         let days: UInt32
     }
 
+    private struct MemoizedProjections {
+        let partitionedQuotas: OrbitPartitionedQuotasProjection
+        let spendOverview: OrbitSpendOverviewProjection?
+        let breakdownRows: [OrbitUsageBreakdownRowProjection]
+    }
+
     @State private var selectedDays: UInt32 = 7
     @State private var breakdownKind: OrbitUsageBreakdownKind = .provider
     @State private var breakdownExpanded: Bool = false
     @State private var snapshot: FfiUsageInsightsSnapshot? = nil
+    @State private var cachedProjections: MemoizedProjections = MemoizedProjections(
+        partitionedQuotas: OrbitUsageQuotasLogic.projectQuotas([], forecasts: []),
+        spendOverview: nil,
+        breakdownRows: []
+    )
     @State private var loading: Bool = false
     @State private var errorText: String? = nil
     @State private var scopeNonce: UInt64 = 0
@@ -38,7 +49,28 @@ struct OrbitSettingsUsageQuotasPage: View {
             ?? []
     }
 
-    private var partitionedQuotas: OrbitPartitionedQuotasProjection {
+    private var quotasFingerprint: Int {
+        var hasher = Hasher()
+        hasher.combine(quotas.count)
+        for q in quotas {
+            hasher.combine(q.provider)
+            hasher.combine(q.status)
+            hasher.combine(q.accountSlotId)
+            hasher.combine(q.accountLabel)
+            hasher.combine(q.creditsRemaining)
+            hasher.combine(q.error)
+            hasher.combine(q.windows.count)
+            for w in q.windows {
+                hasher.combine(w.label)
+                hasher.combine(w.usedPercent)
+                hasher.combine(w.resetsAtRfc3339)
+                hasher.combine(w.unknown)
+            }
+        }
+        return hasher.finalize()
+    }
+
+    private func computeProjections() -> MemoizedProjections {
         let quotaInputs: [OrbitQuotaSnapshotInput] = quotas.map { q in
             OrbitQuotaSnapshotInput(
                 providerSlug: Self.providerSlug(q.provider),
@@ -68,52 +100,62 @@ struct OrbitSettingsUsageQuotasPage: View {
                 likelyToExhaustBeforeReset: fc.likelyToExhaustBeforeReset
             )
         }
-        return OrbitUsageQuotasLogic.projectQuotas(quotaInputs, forecasts: forecastInputs)
-    }
+        let projectedQuotas = OrbitUsageQuotasLogic.projectQuotas(quotaInputs, forecasts: forecastInputs)
 
-    private var spendOverview: OrbitSpendOverviewProjection? {
-        guard let snap = snapshot else { return nil }
-        let totalTokens = snap.totalInputTokens &+ snap.totalOutputTokens &+ snap.totalCacheReadTokens &+ snap.totalCacheWriteTokens
-        let dailyInputs = snap.daily.map { OrbitUsageDailyInput(costUsd: $0.costUsd, turns: $0.turns) }
-        return OrbitUsageQuotasLogic.buildSpendOverview(
-            totalCostUsd: snap.totalCostUsd,
-            totalCacheSavingsUsd: snap.totalCacheSavingsUsd,
-            totalTokens: totalTokens,
-            totalTurns: snap.totalTurns,
-            daily: dailyInputs,
-            selectedDays: selectedDays,
-            hasBreakdownItems: !snap.byModel.isEmpty || !snap.byProject.isEmpty
+        let overview: OrbitSpendOverviewProjection?
+        let breakdown: [OrbitUsageBreakdownRowProjection]
+        if let snap = snapshot {
+            let totalTokens = snap.totalInputTokens &+ snap.totalOutputTokens &+ snap.totalCacheReadTokens &+ snap.totalCacheWriteTokens
+            let dailyInputs = snap.daily.map { OrbitUsageDailyInput(costUsd: $0.costUsd, turns: $0.turns) }
+            overview = OrbitUsageQuotasLogic.buildSpendOverview(
+                totalCostUsd: snap.totalCostUsd,
+                totalCacheSavingsUsd: snap.totalCacheSavingsUsd,
+                totalTokens: totalTokens,
+                totalTurns: snap.totalTurns,
+                daily: dailyInputs,
+                selectedDays: selectedDays,
+                hasBreakdownItems: !snap.byModel.isEmpty || !snap.byProject.isEmpty
+            )
+            let models = snap.byModel.map { m in
+                OrbitUsageModelInput(
+                    providerSlug: m.provider,
+                    model: m.model,
+                    totalTokens: m.inputTokens &+ m.outputTokens &+ m.cacheReadTokens &+ m.cacheWriteTokens,
+                    costUsd: m.costUsd,
+                    turns: m.turns
+                )
+            }
+            let projects = snap.byProject.map { p in
+                OrbitUsageProjectInput(
+                    workspaceCwd: p.workspaceCwd,
+                    totalTokens: p.totalTokens,
+                    costUsd: p.costUsd,
+                    turns: p.turns
+                )
+            }
+            breakdown = OrbitUsageQuotasLogic.buildBreakdownRows(models: models, projects: projects, view: breakdownKind)
+        } else {
+            overview = nil
+            breakdown = []
+        }
+
+        return MemoizedProjections(
+            partitionedQuotas: projectedQuotas,
+            spendOverview: overview,
+            breakdownRows: breakdown
         )
     }
 
-    private var breakdownRows: [OrbitUsageBreakdownRowProjection] {
-        guard let snap = snapshot else { return [] }
-        let models = snap.byModel.map { m in
-            OrbitUsageModelInput(
-                providerSlug: m.provider,
-                model: m.model,
-                totalTokens: m.inputTokens &+ m.outputTokens &+ m.cacheReadTokens &+ m.cacheWriteTokens,
-                costUsd: m.costUsd,
-                turns: m.turns
-            )
-        }
-        let projects = snap.byProject.map { p in
-            OrbitUsageProjectInput(
-                workspaceCwd: p.workspaceCwd,
-                totalTokens: p.totalTokens,
-                costUsd: p.costUsd,
-                turns: p.turns
-            )
-        }
-        return OrbitUsageQuotasLogic.buildBreakdownRows(models: models, projects: projects, view: breakdownKind)
+    private func rebuildCachedProjections() {
+        cachedProjections = computeProjections()
     }
 
     var body: some View {
         let scope = currentScope
-        let projectedQuotas = partitionedQuotas
+        let projectedQuotas = cachedProjections.partitionedQuotas
         let hasQuotas = !projectedQuotas.active.isEmpty || !projectedQuotas.errors.isEmpty
-        let overview = spendOverview
-        let allBreakdown = breakdownRows
+        let overview = cachedProjections.spendOverview
+        let allBreakdown = cachedProjections.breakdownRows
         let visibleBreakdown = breakdownExpanded
             ? allBreakdown
             : Array(allBreakdown.prefix(Self.defaultVisibleBreakdownRows))
@@ -172,6 +214,7 @@ struct OrbitSettingsUsageQuotasPage: View {
                             .pickerStyle(.segmented)
                             .onChange(of: breakdownKind) {
                                 breakdownExpanded = false
+                                rebuildCachedProjections()
                                 OrbitHaptics.trigger(.selection)
                             }
                             .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
@@ -230,7 +273,11 @@ struct OrbitSettingsUsageQuotasPage: View {
             breakdownExpanded = false
             errorText = nil
             loading = false
+            rebuildCachedProjections()
             await loadUsage()
+        }
+        .onChange(of: quotasFingerprint) {
+            rebuildCachedProjections()
         }
         .onDisappear {
             scopeNonce &+= 1
@@ -627,10 +674,12 @@ struct OrbitSettingsUsageQuotasPage: View {
         switch outcome {
         case let .success(snap):
             snapshot = snap
+            rebuildCachedProjections()
         case .stale:
             break
         case let .failure(msg):
             errorText = msg
+            rebuildCachedProjections()
         }
     }
 }

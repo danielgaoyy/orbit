@@ -698,8 +698,10 @@ extension OrbitIosStore {
         showToast(OrbitL10n.tr("Generating AI summary…"))
     }
 
-    public func dismissClusterSuggestion(_ agentId: String) {
-        guard let core, let hid = selectedHostId else { return }
+    public func dismissClusterSuggestion(_ agentId: String, hostId: String? = nil) {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicit?.isEmpty == false) ? explicit : selectedHostId
+        guard let core, let hid = resolvedHost else { return }
         coreWriteQueue.async {
             core.dismissClusterSuggestion(hostId: hid, agentId: agentId)
         }
@@ -771,7 +773,9 @@ extension OrbitIosStore {
         coreWriteQueue.async { [weak self] in
             let newId = core.spawnWorkspacePeer(req: req)
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.core === core,
+                      self.hosts.contains(where: { $0.hostId == hid }) else { return }
                 if !newId.isEmpty {
                     self.selectAgent(hostId: hid, agentId: newId)
                     self.reloadHostDetail(hid)
@@ -855,7 +859,9 @@ extension OrbitIosStore {
                 decision: decision
             )
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.core === core,
+                      self.hosts.contains(where: { $0.hostId == hid }) else { return }
                 self.reloadHostDetail(hid)
                 self.timelineChangedSubject.send((hostId: hid, agentId: childAgentId))
                 self.refreshGlobalPendingDecisions()
@@ -863,10 +869,42 @@ extension OrbitIosStore {
         }
     }
 
+    @discardableResult
+    public func resolveChildPermissionAsync(
+        hostId: String?,
+        agentId: String,
+        requestId: String,
+        decision: String
+    ) async -> Bool {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hid = (explicit?.isEmpty == false) ? explicit : selectedHostId,
+              !hid.isEmpty,
+              let core else { return false }
+        resolvedChildDecisionsByRequestId[requestId] = decision
+        hapticMedium()
+        showToast(OrbitL10n.fmt("Sent decision: %@", OrbitFormatters.decisionLabel(decision)))
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            coreWriteQueue.async {
+                core.resolvePermission(
+                    hostId: hid,
+                    agentId: agentId,
+                    permissionRequestId: requestId,
+                    decision: decision
+                )
+                continuation.resume()
+            }
+        }
+        guard self.core === core, hosts.contains(where: { $0.hostId == hid }) else { return false }
+        reloadHostDetail(hid)
+        timelineChangedSubject.send((hostId: hid, agentId: agentId))
+        refreshGlobalPendingDecisions()
+        return true
+    }
+
     // MARK: - Git Repos Inspection (Non-Git Guard & Nested Repo Picker)
 
     public func gitReposInspection(for path: String) -> FfiGitReposInspection? {
-        if let map = currentHostDetail?.gitReposByCwd {
+        if let map = selectedHostDetail?.gitReposByCwd {
             if let direct = map[path] { return direct }
             if let matched = map.first(where: { OrbitPathLogic.areCanonicalPathsEqual($0.key, path) }) {
                 return matched.value

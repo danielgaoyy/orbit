@@ -161,9 +161,7 @@ extension OrbitMacAppStore {
         }
         guard let files, !Task.isCancelled, session != nil, sessionGeneration == startGen else { return }
 
-        if workbench.workspaceFilesByKey[key] != files {
-            workbench.workspaceFilesByKey[key] = files
-        }
+        workbench.setWorkspaceFiles(files, forKey: key)
         let hostOnline: Bool = {
             guard let card = fleet.hostDetailsById[hostId]?.host ?? fleet.hosts.first(where: { $0.hostId == hostId }) else {
                 return false
@@ -184,9 +182,7 @@ extension OrbitMacAppStore {
                     latestCore.workspaceFiles(hostId: hostId, cwd: normCwd)
                 }
                 guard self.sessionGeneration == startGen else { return }
-                if self.workbench.workspaceFilesByKey[key] != rechecked {
-                    self.workbench.workspaceFilesByKey[key] = rechecked
-                }
+                self.workbench.setWorkspaceFiles(rechecked, forKey: key)
                 self.workbench.workspaceFilesPhaseByKey[key] = .loaded
                 self.syncActiveWorkspaceFilesIfMatching(hostId: hostId, normCwd: normCwd, files: rechecked)
             }
@@ -433,9 +429,7 @@ extension OrbitMacAppStore {
         let currentActiveHost = fleet.selectedHostId ?? fleet.hosts.first?.hostId
         for out in outputs {
             let wsKey = out.req.wsKey
-            if workbench.workspaceFilesByKey[wsKey] != out.files {
-                workbench.workspaceFilesByKey[wsKey] = out.files
-            }
+            workbench.setWorkspaceFiles(out.files, forKey: wsKey)
             if workbench.workspaceFilesPhaseByKey[wsKey] != .loaded {
                 workbench.workspaceFilesPhaseByKey[wsKey] = .loaded
             }
@@ -625,7 +619,19 @@ extension OrbitMacAppStore {
 
     func syncActiveWorkbenchSingletonsFromCaches() {
         let hostId = activeScope?.hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId
-        guard let hostId, !hostId.isEmpty else { return }
+        guard let hostId, !hostId.isEmpty else {
+            workspaceFilesLoadedKey = nil
+            if activeGitReview != nil { activeGitReview = nil }
+            if !activeWorkspaceFiles.isEmpty {
+                activeWorkspaceFiles = []
+                workspaceFilesVersion &+= 1
+            }
+            if activeWorkspaceBoard != nil { activeWorkspaceBoard = nil }
+            if !activeWorkspaceScripts.isEmpty { activeWorkspaceScripts = [] }
+            if !activeArtifacts.isEmpty { activeArtifacts = [] }
+            if activeArtifactDetail != nil { activeArtifactDetail = nil }
+            return
+        }
 
         if let normCwd = Self.validNonHomeCwd(activeCwd) {
             let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: hostId, cwd: normCwd)
@@ -635,6 +641,12 @@ extension OrbitMacAppStore {
                     activeWorkspaceFiles = cachedFiles
                     workspaceFilesVersion &+= 1
                 }
+            } else {
+                workspaceFilesLoadedKey = nil
+                if !activeWorkspaceFiles.isEmpty {
+                    activeWorkspaceFiles = []
+                    workspaceFilesVersion &+= 1
+                }
             }
             let preferStaged = workbench.activeGitReviewStagedByWorkspaceKey[wsKey] ?? false
             let modeKey = OrbitMacWorkbenchDomainStore.gitReviewModeCacheKey(
@@ -642,11 +654,15 @@ extension OrbitMacAppStore {
                 cwd: normCwd,
                 staged: preferStaged
             )
-            if let cachedReview = workbench.gitReviewByModeKey[modeKey],
-               activeGitReview != cachedReview {
-                activeGitReview = cachedReview
+            if let cachedReview = workbench.gitReviewByModeKey[modeKey] {
+                if activeGitReview != cachedReview {
+                    activeGitReview = cachedReview
+                }
+            } else if activeGitReview != nil {
+                activeGitReview = nil
             }
         } else {
+            workspaceFilesLoadedKey = nil
             if activeGitReview != nil { activeGitReview = nil }
             if !activeWorkspaceFiles.isEmpty {
                 activeWorkspaceFiles = []

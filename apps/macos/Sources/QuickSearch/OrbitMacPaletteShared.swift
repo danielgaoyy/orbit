@@ -409,7 +409,7 @@ struct OrbitMacPaletteSearchField: NSViewRepresentable {
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 15, weight: .regular)
         field.placeholderString = placeholder
-        field.textColor = isDark ? .orbitHex("#F3F4F8") : .orbitHex("#14161D")
+        field.textColor = NSColor((isDark ? OrbitPalette.raycastObsidian : OrbitPalette.light).fgPrimary)
         context.coordinator.field = field
         return field
     }
@@ -417,7 +417,7 @@ struct OrbitMacPaletteSearchField: NSViewRepresentable {
     func updateNSView(_ field: NSTextField, context: Context) {
         context.coordinator.parent = self
         field.placeholderString = placeholder
-        field.textColor = isDark ? .orbitHex("#F3F4F8") : .orbitHex("#14161D")
+        field.textColor = NSColor((isDark ? OrbitPalette.raycastObsidian : OrbitPalette.light).fgPrimary)
         if field.stringValue != text {
             field.stringValue = text
             if let editor = field.currentEditor() {

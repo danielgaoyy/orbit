@@ -512,7 +512,7 @@ public extension OrbitStageParityLogic {
         }
 
         let isMultiline = cleanedCommand.contains("\n")
-        let isDestructive = StageParityRegexes.matches(StageParityRegexes.destructiveShell, in: cleanedCommand)
+        let isDestructive = OrbitShellRiskAnalyzer.isPotentiallyDestructiveShellSnippet(cleanedCommand)
         let hasControlCharsInCleaned = cleanedCommand.unicodeScalars.contains { scalar in
             let v = scalar.value
             return v <= 0x1F || (v >= 0x7F && v <= 0x9F) || v == 0x2028 || v == 0x2029
@@ -645,10 +645,6 @@ enum StageParityRegexes {
     static let mdBold = try? NSRegularExpression(pattern: #"\*\*([^*]+)\*\*"#)
     static let mdInlineCode = try? NSRegularExpression(pattern: #"`([^`]+)`"#)
     static let shellPromptPrefix = try? NSRegularExpression(pattern: #"^\s*(?:\$|%)\s+(?=\S)"#)
-    static let destructiveShell = try? NSRegularExpression(
-        pattern: #"(?:^|[;&|]\s*)(?:sudo\s+|rm\s+-[a-zA-Z]*[rf]|mkfs\b|dd\s+if=|shutdown\b|reboot\b|halt\b|poweroff\b|chmod\s+-R\s+777\b|chown\s+-R\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-zA-Z]*f|git\s+push\s+(?:--force|-f)\b|:\(\)\s*\{)|>\s*/dev/(?:sd|nvme|disk|hd)"#,
-        options: [.caseInsensitive]
-    )
 
     static func matches(_ regex: NSRegularExpression?, in text: String) -> Bool {
         guard let regex, !text.isEmpty else { return false }

@@ -39,7 +39,7 @@ struct OrbitMacConversationRow: View, Equatable {
                         placeholder: OrbitL10n.tr("Conversation title"),
                         fontSize: sizing.titleFontSize,
                         fontWeight: isEmphasized ? .medium : .regular,
-                        textColor: palette.isDark ? .orbitHex("#F1F2F7") : .orbitHex("#14161D"),
+                        textColor: NSColor(palette.fgPrimary),
                         onCommit: { newTitle in
                             router.commitInlineRenameConversation(
                                 hostId: model.hostId,
@@ -196,6 +196,9 @@ struct OrbitMacConversationRow: View, Equatable {
             }
         }
         .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
             isHovered = hovering
             if hovering {
                 lazyTooltip = router.conversationTooltip(for: model)
@@ -457,6 +460,9 @@ private struct OrbitMacSidebarIconButtonBody: View {
             )
             .orbitPointingHandCursor()
             .onHover { hovering in
+                if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                    return
+                }
                 isHovered = hovering
             }
     }
@@ -477,6 +483,9 @@ private struct OrbitMacNativeSidebarMenuIconModifier: ViewModifier {
             )
             .orbitPointingHandCursor()
             .onHover { hovering in
+                if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                    return
+                }
                 isHovered = hovering
             }
     }
@@ -504,40 +513,23 @@ extension View {
     }
 }
 
-// MARK: - Visibility-Gated GPU-Composited Monochrome Activity Spinner
+// MARK: - Visibility-Gated GPU-Composited Monochrome Activity Spinner (0% Main-Thread CPU)
 
 struct OrbitMacSidebarSpinner: View {
     var size: CGFloat = 12
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isSpinning: Bool = false
 
     var body: some View {
         let shouldAnimate = !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
-        Circle()
-            .trim(from: 0.08, to: 0.78)
-            .stroke(
-                palette.fgSecondary,
-                style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
-            )
-            .frame(width: size, height: size)
-            .rotationEffect(.degrees(isSpinning && shouldAnimate ? 360 : 0))
-            .animation(
-                isSpinning && shouldAnimate
-                    ? .linear(duration: 0.85).repeatForever(autoreverses: false)
-                    : nil,
-                value: isSpinning
-            )
-            .task(id: shouldAnimate) {
-                isSpinning = false
-                guard shouldAnimate else { return }
-                await Task.yield()
-                guard !Task.isCancelled else { return }
-                isSpinning = true
-            }
-            .onDisappear {
-                isSpinning = false
-            }
+        OrbitMacGpuSpinnerView(
+            size: size,
+            color: NSColor(palette.fgSecondary),
+            lineWidth: 1.5,
+            isAnimating: shouldAnimate
+        )
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }

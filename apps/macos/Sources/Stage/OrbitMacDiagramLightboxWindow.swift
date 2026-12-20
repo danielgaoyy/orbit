@@ -104,6 +104,7 @@ public final class OrbitMacDiagramLightboxWindow: NSWindow, NSWindowDelegate {
         )
 
         self.title = title
+        self.titleVisibility = .hidden
         self.titlebarAppearsTransparent = true
         self.minSize = NSSize(width: 560, height: 420)
         self.isReleasedWhenClosed = false

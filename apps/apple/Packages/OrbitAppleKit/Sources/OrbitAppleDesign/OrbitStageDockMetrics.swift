@@ -16,11 +16,12 @@ public final class OrbitStageDockMetrics {
     public var topChromeHeight: CGFloat
 
     public init(bottomDockHeight: CGFloat = 0, topChromeHeight: CGFloat = 0) {
-        self.bottomDockHeight = bottomDockHeight
-        self.topChromeHeight = topChromeHeight
+        self.bottomDockHeight = bottomDockHeight.isFinite ? max(0, bottomDockHeight) : 0
+        self.topChromeHeight = topChromeHeight.isFinite ? max(0, topChromeHeight) : 0
     }
 
     public func updateBottomDockHeight(_ height: CGFloat) {
+        guard height.isFinite else { return }
         let clamped = max(0, height)
         if abs(bottomDockHeight - clamped) > 0.5 || (clamped == 0 && bottomDockHeight != 0) {
             bottomDockHeight = clamped
@@ -28,6 +29,7 @@ public final class OrbitStageDockMetrics {
     }
 
     public func updateTopChromeHeight(_ height: CGFloat) {
+        guard height.isFinite else { return }
         let clamped = max(0, height)
         if abs(topChromeHeight - clamped) > 0.5 || (clamped == 0 && topChromeHeight != 0) {
             topChromeHeight = clamped

@@ -90,6 +90,7 @@ public enum OrbitTerminalScrollbackLogic {
         maxLines: Int = defaultMaxLines
     ) -> [String] {
         guard !visibleLines.isEmpty else { return history }
+        let safeWindowRows = max(1, windowRows)
         var next = history
         if next.isEmpty {
             next = visibleLines
@@ -108,10 +109,10 @@ public enum OrbitTerminalScrollbackLogic {
             }
             if matchedOverlap > 0 {
                 next.append(contentsOf: visibleLines.dropFirst(matchedOverlap))
-            } else if next.count > windowRows {
-                let prefixCount = next.count - windowRows
+            } else if next.count > safeWindowRows {
+                let prefixCount = next.count - safeWindowRows
                 let prefix = Array(next.prefix(prefixCount))
-                let prevScreen = Array(next.suffix(windowRows))
+                let prevScreen = Array(next.suffix(safeWindowRows))
                 if let firstNew = visibleLines.first,
                    !firstNew.isEmpty,
                    let shiftIdx = prevScreen.firstIndex(of: firstNew),
@@ -518,15 +519,28 @@ public enum OrbitExternalLinkLaunchStep: Equatable, Sendable {
 public enum OrbitExternalLinkLogic {
     private static let dangerousSchemes: Set<String> = [
         "javascript", "data", "vbscript", "blob", "file", "about", "intent",
-        "content", "android.resource", "android-app"
+        "content", "android.resource", "android-app",
+        "applescript", "smb", "afp", "ssh", "sftp", "telnet", "vnc", "rdp",
+        "ftp", "ftps", "itms-services", "x-man-page", "help", "orbit",
+        "nfs", "cifs", "ldap", "ldaps", "dict", "jar", "view-source", "ms-msdt", "search-ms"
     ]
 
     private static let internalOrEditorSchemes: Set<String> = [
         "orbit-link", "orbit-math", "vscode", "vscode-insiders", "cursor", "zed"
     ]
 
+    /// Strict allowlist of safe non-web external app schemes permitted for `scheme://...` launches.
+    private static let safeAuthorityNonWebSchemes: Set<String> = [
+        "facetime", "facetime-audio", "maps", "calshow",
+        "slack", "xcode", "linear", "notion", "figma", "github-mac", "x-github-client",
+        "discord", "zoommtg", "zoomus", "msteams", "tg", "whatsapp", "signal",
+        "obsidian", "raycast", "things", "bear", "craftdocs", "itms-apps",
+        "spotify", "music", "podcasts", "shortcuts", "notes", "reminders",
+        "lark", "feishu", "dingtalk", "weixin", "wechat"
+    ]
+
     private static let opaqueSafeNonWebSchemes: Set<String> = [
-        "mailto", "tel", "sms", "smsto", "facetime", "facetime-audio", "geo"
+        "mailto", "tel", "sms", "smsto", "facetime", "facetime-audio", "geo", "calshow", "maps"
     ]
 
     public static func extractValidScheme(from rawUrl: String) -> String? {
@@ -548,8 +562,10 @@ public enum OrbitExternalLinkLogic {
         return dangerousSchemes.contains(scheme)
     }
 
-    /// Returns true for safe non-web external schemes (`mailto:`, `tel:`, `sms:`, custom `app://...`)
-    /// while excluding dangerous schemes, Orbit/editor file schemes, and `file:line` suffixes like `README:12`.
+    /// Returns true strictly for allowlisted safe non-web external schemes (`mailto:`, `tel:`,
+    /// `sms:`, `slack://`, `linear://`, `notion://`, `figma://`, `xcode://`, `github-mac://`, etc.)
+    /// while blocking dangerous/arbitrary schemes (`applescript`, `smb`, `ssh`, `ftp`, `orbit`,
+    /// `itms-services`, `x-man-page`, `help`, etc.), editor file schemes, and `file:line` suffixes.
     public static func isSafeNonWebSchemeLink(_ rawUrl: String) -> Bool {
         let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let scheme = extractValidScheme(from: trimmed) else { return false }
@@ -561,7 +577,7 @@ public enum OrbitExternalLinkLogic {
         let afterColon = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: scheme.count + 1)...])
         guard !afterColon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         if afterColon.hasPrefix("//") {
-            return afterColon.count > 2
+            return afterColon.count > 2 && safeAuthorityNonWebSchemes.contains(scheme)
         }
         return opaqueSafeNonWebSchemes.contains(scheme)
     }
@@ -664,6 +680,7 @@ public enum OrbitExternalLinkLogic {
             || normalizedHost.hasSuffix(".ts.net")
             || normalizedHost == "::1"
             || normalizedHost == "::"
+            || normalizedHost == "0:0:0:0:0:0:0:0"
             || normalizedHost == "0:0:0:0:0:0:0:1" {
             return true
         }
@@ -674,18 +691,39 @@ public enum OrbitExternalLinkLogic {
         }
 
         if let octets = parseIpv4Octets(normalizedHost) {
-            let b0 = octets[0]
-            let b1 = octets[1]
-            return b0 == 127
-                || b0 == 10
-                || b0 == 0
-                || (b0 == 172 && (16...31).contains(b1))
-                || (b0 == 192 && b1 == 168)
-                || (b0 == 169 && b1 == 254)
-                || (b0 == 100 && (64...127).contains(b1))
+            return isPrivateOrLoopbackIpv4(b0: octets[0], b1: octets[1])
         }
 
         if normalizedHost.contains(":") {
+            if let bytes = parseIpv6Bytes(normalizedHost) {
+                // Unspecified `::` / `0:0:0:0:0:0:0:0`
+                if bytes.allSatisfy({ $0 == 0 }) {
+                    return true
+                }
+                // Loopback `::1` / `0:0:0:0:0:0:0:1`
+                if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
+                    return true
+                }
+                // Unique Local Address `fc00::/7`
+                if (bytes[0] & 0xFE) == 0xFC {
+                    return true
+                }
+                // Link-Local `fe80::/10`
+                if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 {
+                    return true
+                }
+                // IPv4-mapped `::ffff:0:0/96` (`::ffff:127.0.0.1`, `::ffff:10.0.0.1`, `::ffff:7f00:1`, etc.)
+                let isIpv4Mapped = bytes[0..<10].allSatisfy({ $0 == 0 })
+                    && bytes[10] == 0xFF
+                    && bytes[11] == 0xFF
+                // Deprecated IPv4-compatible `::/96`
+                let isIpv4Compatible = bytes[0..<12].allSatisfy({ $0 == 0 })
+                if isIpv4Mapped || isIpv4Compatible {
+                    return isPrivateOrLoopbackIpv4(b0: Int(bytes[12]), b1: Int(bytes[13]))
+                }
+                return false
+            }
+
             let firstHextet = normalizedHost.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
             if firstHextet.hasPrefix("fc") || firstHextet.hasPrefix("fd") {
                 return true
@@ -699,6 +737,81 @@ public enum OrbitExternalLinkLogic {
         }
 
         return false
+    }
+
+    private static func isPrivateOrLoopbackIpv4(b0: Int, b1: Int) -> Bool {
+        b0 == 127
+            || b0 == 10
+            || b0 == 0
+            || (b0 == 172 && (16...31).contains(b1))
+            || (b0 == 192 && b1 == 168)
+            || (b0 == 169 && b1 == 254)
+            || (b0 == 100 && (64...127).contains(b1))
+    }
+
+    private static func parseIpv6Bytes(_ rawHost: String) -> [UInt8]? {
+        let host: String
+        if let pct = rawHost.firstIndex(of: "%") {
+            host = String(rawHost[..<pct])
+        } else {
+            host = rawHost
+        }
+        guard !host.isEmpty, host.contains(":") else { return nil }
+
+        let halves: [String]
+        if let range = host.range(of: "::") {
+            let left = String(host[..<range.lowerBound])
+            let right = String(host[range.upperBound...])
+            if right.contains("::") { return nil }
+            halves = [left, right]
+        } else {
+            halves = [host]
+        }
+
+        func parseGroupList(_ part: String, allowTrailingIpv4: Bool) -> [UInt16]? {
+            if part.isEmpty { return [] }
+            let rawGroups = part.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            var out: [UInt16] = []
+            for (idx, group) in rawGroups.enumerated() {
+                if allowTrailingIpv4 && idx == rawGroups.count - 1 && group.contains(".") {
+                    guard let octets = parseIpv4Octets(group) else { return nil }
+                    out.append(UInt16((octets[0] << 8) | octets[1]))
+                    out.append(UInt16((octets[2] << 8) | octets[3]))
+                    continue
+                }
+                guard !group.isEmpty, group.count <= 4,
+                      let val = UInt16(group, radix: 16) else {
+                    return nil
+                }
+                out.append(val)
+            }
+            return out
+        }
+
+        let words: [UInt16]
+        if halves.count == 1 {
+            guard let parsed = parseGroupList(halves[0], allowTrailingIpv4: true),
+                  parsed.count == 8 else {
+                return nil
+            }
+            words = parsed
+        } else {
+            guard let leftWords = parseGroupList(halves[0], allowTrailingIpv4: false),
+                  let rightWords = parseGroupList(halves[1], allowTrailingIpv4: true),
+                  leftWords.count + rightWords.count <= 8 else {
+                return nil
+            }
+            let zeroFill = 8 - (leftWords.count + rightWords.count)
+            words = leftWords + Array(repeating: UInt16(0), count: zeroFill) + rightWords
+        }
+
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(16)
+        for w in words {
+            bytes.append(UInt8((w >> 8) & 0xFF))
+            bytes.append(UInt8(w & 0xFF))
+        }
+        return bytes
     }
 
     private static func parseIpv4Octets(_ host: String) -> [Int]? {

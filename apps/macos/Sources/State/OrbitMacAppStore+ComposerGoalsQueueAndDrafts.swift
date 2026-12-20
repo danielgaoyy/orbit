@@ -139,15 +139,20 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func reorderQueuedPrompts(hostId: String, agentId: String, orderedIds: [String]) {
+    public func reorderQueuedPromptsAsync(hostId: String, agentId: String, orderedIds: [String]) async {
         guard !hostId.isEmpty, !agentId.isEmpty, !orderedIds.isEmpty, let core = session?.core else { return }
+        await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+            core.reorderQueuedPrompts(hostId: hostId, agentId: agentId, queueIds: orderedIds)
+        }
+        guard session != nil else { return }
+        await refreshAndReconcileHostDetail(hostId: hostId, core: core)
+        syncDerivedActiveState()
+    }
+
+    public func reorderQueuedPrompts(hostId: String, agentId: String, orderedIds: [String]) {
+        guard !hostId.isEmpty, !agentId.isEmpty, !orderedIds.isEmpty, session?.core != nil else { return }
         Task { @MainActor [weak self] in
-            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.reorderQueuedPrompts(hostId: hostId, agentId: agentId, queueIds: orderedIds)
-            }
-            guard let self, self.session != nil else { return }
-            await self.refreshAndReconcileHostDetail(hostId: hostId, core: core)
-            self.syncDerivedActiveState()
+            await self?.reorderQueuedPromptsAsync(hostId: hostId, agentId: agentId, orderedIds: orderedIds)
         }
     }
 
@@ -491,6 +496,7 @@ extension OrbitMacAppStore {
             return
         }
 
+        let prevEffort = draftEffort
         if let provider = profile.providerKind {
             draftProvider = provider
         }
@@ -498,10 +504,14 @@ extension OrbitMacAppStore {
         if let model = profile.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
             draftModel = model
             draftModelsByProvider[draftProvider] = model
+        } else {
+            draftModel = draftModelsByProvider[draftProvider]
         }
         if let rawEffort = profile.effort, let effort = Self.parseReasoningEffort(rawEffort) {
             draftEffort = effort
             draftEffortsByProvider[draftProvider] = effort
+        } else {
+            draftEffort = draftEffortsByProvider[draftProvider]
         }
         draftFastMode = profile.fastMode
         draftFastModeByProvider[draftProvider] = profile.fastMode
@@ -512,7 +522,7 @@ extension OrbitMacAppStore {
         syncDraftConfigToPeersAndPreferences(
             providerChanged: true,
             modelChanged: true,
-            effortChanged: draftEffort != nil,
+            effortChanged: draftEffort != nil || draftEffort != prevEffort,
             fastModeChanged: true,
             modeChanged: true
         )
@@ -555,25 +565,18 @@ extension OrbitMacAppStore {
             return "~"
         }()
 
-        startNewSessionDraft(hostId: hostId, cwd: defaultCwd)
+        startNewSessionDraft(
+            hostId: hostId,
+            cwd: defaultCwd,
+            initialDraftText: (preserveDraftText && !previousText.isEmpty) ? previousText : nil,
+            initialSlashDirective: preserveDraftText ? previousDirective : nil
+        )
         inspectDraftGitReposIfNeeded(hostId: hostId, path: defaultCwd)
 
         guard let core = session?.core else { return }
         Task { @MainActor [weak self] in
             guard let self, self.session != nil else { return }
             await self.refreshAndReconcileHostDetail(hostId: hostId, core: core)
-            if preserveDraftText,
-               !previousText.isEmpty,
-               self.isDraftNewSession,
-               self.fleet.selectedHostId == hostId,
-               self.composer.text.isEmpty {
-                self.composer.text = previousText
-                if let previousDirective {
-                    self.setComposerSlashDirective(previousDirective)
-                } else {
-                    self.scheduleComposerDraftPersist()
-                }
-            }
         }
     }
 

@@ -63,18 +63,18 @@ public struct OrbitMacCodeEditorView: View {
     @State var lastHandledFocusSignature: String = ""
 
     // Progressive / Lazy & Incremental Dirty Syntax Highlighting State
-    @State var highlightedLines: [FfiHighlightedLine] = []
-    @State var highlightedByLineNumber: [Int: FfiHighlightedLine] = [:]
-    @State var completedHighlightChunks: Set<Int> = []
-    @State var inFlightHighlightChunks: Set<Int> = []
+    // (Highlighted arrays & chunk sets live on non-observable `documentBox` so offscreen chunks never re-render SwiftUI.)
     @State var highlightRevision: UInt64 = 0
     @State var lastVisibleLineRange: ClosedRange<Int> = 1...120
 
-    // Markdown preview cache + Find bar
+    // Markdown preview cache + Debounced Find bar
     @State var markdownBlocks: [FfiRichBlock] = []
     @State var markdownRouter = OrbitMacStageActionRouter()
     @State var isMarkdownFindBarOpen: Bool = false
     @State var markdownFindQuery: String = ""
+    @State var debouncedMarkdownFindQuery: String = ""
+    @State var markdownFindMatchCount: Int = 0
+    @State var markdownFindTask: Task<Void, Never>? = nil
     @FocusState var markdownFindFieldFocused: Bool
 
     // Go-to-Line (`⌃G`) & Document Symbol Outline (`⌘⇧O`)
@@ -306,8 +306,12 @@ public struct OrbitMacCodeEditorView: View {
         }
     }
 
+    var isCurrentFileWritableAndComplete: Bool {
+        activeFile?.writable == true && activeFile?.truncated == false
+    }
+
     var isCurrentBufferEditable: Bool {
-        guard activeFile?.writable == true else { return false }
+        guard isCurrentFileWritableAndComplete else { return false }
         switch modality {
         case .markdown:
             return markdownViewMode == .edit || markdownViewMode == .split
@@ -336,11 +340,20 @@ public struct OrbitMacCodeEditorView: View {
     }
 
     var gitMarkersByLine: [Int: OrbitGutterGitMarker] {
-        OrbitCodeEditorLogic.extractGitGutterMarkers(
+        guard let review = scopedGitReview else { return [:] }
+        let sc = scope
+        let key = "\(sc.hostId)::\(sc.effectiveCwd)::\(path)::\(review.diffRevision)::\(review.revision)"
+        if documentBox.cachedGitMarkersKey == key {
+            return documentBox.cachedGitMarkersByLine
+        }
+        let computed = OrbitCodeEditorLogic.extractGitGutterMarkers(
             path: path,
-            cwd: scope.effectiveCwd,
-            review: scopedGitReview
+            cwd: sc.effectiveCwd,
+            review: review
         )
+        documentBox.cachedGitMarkersKey = key
+        documentBox.cachedGitMarkersByLine = computed
+        return computed
     }
 
     var errorCount: Int {
@@ -385,6 +398,12 @@ public struct OrbitMacCodeEditorView: View {
                         showReloadDiscardConfirm = false
                     }
                 )
+            }
+
+            if let file, file.truncated,
+               (currentModality == .code || currentModality == .markdown || currentModality == .ansiLog) {
+                truncatedReadOnlyBanner(file: file, scope: sc, palette: palette)
+                OrbitMacHairline()
             }
 
             if let conflictBanner {
@@ -500,10 +519,16 @@ public struct OrbitMacCodeEditorView: View {
             guard isFocusedFilePane else { return }
             handleInspectorFindShortcut()
         }
-        .onChange(of: store.ui.staleFileKeys.contains(draftKey)) { _, isStale in
-            if isStale && !isDirty {
+        .onChange(of: store.ui.staleFileKeys.contains(draftKey) || store.ui.staleFileKeys.contains(rawDraftKey)) { _, isStale in
+            guard isStale else { return }
+            if !isDirty {
                 silentlyRevalidateIfClean()
+            } else if conflictBanner == nil {
+                conflictBanner = OrbitL10n.tr("File changed on disk — Copy Mine, Reload, or Overwrite.")
             }
+        }
+        .onChange(of: markdownFindQuery) { _, nextQuery in
+            scheduleDebouncedMarkdownFindCount(query: nextQuery)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             silentlyRevalidateIfClean()
@@ -565,6 +590,7 @@ public struct OrbitMacCodeEditorView: View {
             } else if !isEditingMode {
                 OrbitMacAnsiLogViewerView(
                     rawText: documentBox.text,
+                    contentRevisionKey: "\(file?.etag ?? "")::\(documentBox.text.utf8.count)::\(externalDocumentVersion)",
                     isDark: palette.isDark,
                     palette: palette,
                     fontSize: preferences.density.codeFontSize,
@@ -627,7 +653,6 @@ public struct OrbitMacCodeEditorView: View {
             focusLineRange: activeFocusRange,
             diagnostics: diagnostics,
             gitMarkersByLine: gitMarkersByLine,
-            highlightedLines: highlightedLines,
             highlightRevision: highlightRevision,
             ghostText: fimGhostText,
             ghostAnchorOffset: fimGhostAnchorOffset,
@@ -635,7 +660,7 @@ public struct OrbitMacCodeEditorView: View {
             onSave: { saveFile(forceOverwrite: false) },
             onToggleEdit: { toggleEditModeFromShortcut() },
             onInlineAiEdit: {
-                if file?.writable == true {
+                if file?.writable == true && file?.truncated == false {
                     if !isEditingMode { setEditingMode(true) }
                     openInlineAiEdit()
                 }

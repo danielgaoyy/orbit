@@ -396,7 +396,7 @@ public final class OrbitMacShortcutController {
         return false
     }
 
-    private static func isResponderInsideTerminal(_ responder: NSResponder?) -> Bool {
+    static func isResponderInsideTerminal(_ responder: NSResponder?) -> Bool {
         var current = responder
         while let node = current {
             if node is OrbitTerminalHostNSView {
@@ -417,7 +417,7 @@ public final class OrbitMacShortcutController {
         return false
     }
 
-    private static func isResponderInsideCodeEditor(_ responder: NSResponder?) -> Bool {
+    static func isResponderInsideCodeEditor(_ responder: NSResponder?) -> Bool {
         var current = responder
         while let node = current {
             let className = NSStringFromClass(type(of: node))

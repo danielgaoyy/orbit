@@ -424,6 +424,7 @@ private func workspaceHeaderFolderMenuButtons(
 private func workspaceHeaderEnvironmentMenuItems(
     store: OrbitIosStore,
     canShowInlineInspector: Bool,
+    reduceMotion: Bool,
     ctx: WorkspaceHeaderContext,
     onOpenWorkspaceScripts: @escaping (String, String, String) -> Void,
     onOpenWorktreeHandoff: @escaping (String?, String) -> Void
@@ -469,11 +470,11 @@ private func workspaceHeaderEnvironmentMenuItems(
                 store.refreshGitReview()
                 store.padInspectorTab = .diff
                 store.syncSidePanelScopeOpenTab(.diff)
-                OrbitMotion.withResolvedAnimation(OrbitMotion.panel) {
+                OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
                     store.isPadDiffInspectorVisible = true
                 }
             } else {
-                store.openGitDiff()
+                store.openGitDiff(hostId: scopedHostId)
             }
         } label: {
             Text(OrbitL10n.tr("Git Review"))
@@ -583,6 +584,7 @@ private struct WorkspaceHeaderTitleLabel: View, Equatable {
     let isDark: Bool
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .headline) private var singleLineTitleSize: CGFloat = 17
     @ScaledMetric(relativeTo: .headline) private var sessionTitleSize: CGFloat = 16
     @ScaledMetric(relativeTo: .caption) private var subtitleSize: CGFloat = 12
@@ -703,6 +705,7 @@ struct WorkspaceHeaderTitleTrigger: View {
     let onOpenWorktreeHandoff: (String?, String) -> Void
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .headline) private var singleLineTitleSize: CGFloat = 17
 
     var body: some View {
@@ -754,6 +757,7 @@ struct WorkspaceHeaderTitleTrigger: View {
                 workspaceHeaderEnvironmentMenuItems(
                     store: ctx.store,
                     canShowInlineInspector: ctx.canShowInlineInspector,
+                    reduceMotion: reduceMotion,
                     ctx: ctx,
                     onOpenWorkspaceScripts: onOpenWorkspaceScripts,
                     onOpenWorktreeHandoff: onOpenWorktreeHandoff
@@ -780,6 +784,7 @@ func workspaceHeaderMoreMenuItems(
     store: OrbitIosStore,
     palette: OrbitPalette,
     canShowInlineInspector: Bool,
+    reduceMotion: Bool = false,
     ctx: WorkspaceHeaderContext,
     isWideBriefingLayout: Bool = false,
     isBriefingRailVisible: Bool = false,
@@ -837,6 +842,7 @@ func workspaceHeaderMoreMenuItems(
                         workspaceHeaderEnvironmentMenuItems(
                             store: store,
                             canShowInlineInspector: canShowInlineInspector,
+                            reduceMotion: reduceMotion,
                             ctx: ctx,
                             onOpenWorkspaceScripts: onOpenWorkspaceScripts,
                             onOpenWorktreeHandoff: onOpenWorktreeHandoff
@@ -1017,6 +1023,7 @@ func workspaceHeaderMoreMenuItems(
             workspaceHeaderEnvironmentMenuItems(
                 store: store,
                 canShowInlineInspector: canShowInlineInspector,
+                reduceMotion: reduceMotion,
                 ctx: ctx,
                 onOpenWorkspaceScripts: onOpenWorkspaceScripts,
                 onOpenWorktreeHandoff: onOpenWorktreeHandoff

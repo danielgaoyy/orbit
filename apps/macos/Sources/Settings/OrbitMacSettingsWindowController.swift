@@ -326,7 +326,7 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
         presentingParentWindow = parentWindow
 
         parentWindow.beginSheet(sheetWindow) { [weak self, weak sheetWindow] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 if let nextParent = self.pendingParentWindow, let sheetWindow {
                     self.pendingParentWindow = nil
@@ -341,12 +341,14 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
                 }
                 guard self.presentationGeneration == gen else {
                     if self.pendingParentWindow == nil && !self.isPresentedAsSheet {
+                        sheetWindow?.orderOut(nil)
                         self.pauseContentIfHidden()
                     }
                     return
                 }
                 self.presentingParentWindow = nil
                 sheetWindow?.isPresentedAsSheet = false
+                sheetWindow?.orderOut(nil)
                 self.store.shortcuts.isRecordingShortcut = false
                 self.pauseContentIfHidden()
             }

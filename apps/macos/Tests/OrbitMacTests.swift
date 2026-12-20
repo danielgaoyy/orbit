@@ -3476,7 +3476,10 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertNotNil(settingsController.window?.contentViewController, "Settings sheet must mount SwiftUI when presented")
 
         settingsController.dismissSheet()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        let dismissDeadline = Date().addingTimeInterval(2.0)
+        while settingsController.window?.contentViewController != nil && Date() < dismissDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
         XCTAssertNil(settingsController.window?.contentViewController, "Settings sheet must release SwiftUI content after dismissal")
 
         // 2. Command Palette lazily mounts on presentCentered and tears down on orderOut.

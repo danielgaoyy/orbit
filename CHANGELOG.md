@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.5] - 2026-12-21
+
+### Added
+- **Native macOS Two-Layer AppKit Text Selection & Tahoe Liquid Glass Polish (`apps/macos`, `OrbitAppleKit`)**: upgraded conversation reading, status chrome, and Overview ergonomics across the native macOS client ([#354](https://github.com/danielgaoyy/orbit/pull/354)):
+  - **Two-Layer Cross-Paragraph & Cross-Block Text Selection**: Layer 1 (`OrbitMacRichProseBlockView`) merges contiguous prose blocks (`heading`, `paragraph`, `listItem`, `blockQuote`) into one unified AppKit `NSAttributedString`; Layer 2 (`OrbitStageCrossBlockSelectionCoordinator`) coordinates drag selection and `⌘C` across prose segments, syntax-highlighted code blocks, markdown table cells, and user prompt bubbles with pre-attach mount discovery and click-outside deselection.
+  - **Optical Vertical Line Centering & 0pt Code Gutter Alignment**: introduced shared `OrbitTextLineMetrics` (`lineSpacing = 0` + `minimumLineHeight` + optical `baselineOffset`) centering CJK/Latin prose and monospace code cleanly inside AppKit selection rects (`0.0pt` vertical delta), paired with symmetric inline-code pill insets and pixel-aligned `OrbitMacCodeLineNumberGutterView`.
+  - **macOS 26 Tahoe Floating Liquid Glass Chrome & Link Previews**: replaced full-width translucent status bars with compact floating Liquid Glass status pills (`OrbitMacConnectionStatusBanner`), removed the header busy green dot and added `OrbitToolbarTitleAndBranchLayout` so branch pills hug content without swallowing titles, upgraded Overview to floating Liquid Glass with bleed pass-through hit testing and SSRF-hardened HTML/favicon link previews (`OrbitOverviewLinkMetadataService`), and expanded trilingual (`en`/`zh-Hans`/`ja`) Stage & `Localizable.xcstrings` localization.
+
+### Fixed
+- **macOS Instant 0ms Composer Clear, Lossless Rollback & Sidebar Switch Latency (`apps/macos`, `OrbitAppleKit`)**: synchronously captures and clears active Composer text, slash directives, inline mentions, and rich attachments on submit (`beginComposerSubmission`) before waiting for daemon `Ack` (matching Tauri Desktop & iOS), dispatches in-memory `composePrompt` on `.userInteractive`, scrolls immediately to bottom, and losslessly restores/merges concurrent follow-up typing via `OrbitComposerDomainStore.restoreDraft` on RPC failure without clobbering switched scopes; reduced conversation switch latency via single-hop `OrbitStageStore.openAndRefreshDelta`, turn-height estimation & LRU caching, instant-select sidebar click/drag bridge, and non-restarting progressive tail backfill ([#354](https://github.com/danielgaoyy/orbit/pull/354)).
+
+---
+
 ## [0.16.4] - 2026-12-20
 
 ### Added

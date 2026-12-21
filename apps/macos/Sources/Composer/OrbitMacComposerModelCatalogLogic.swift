@@ -69,12 +69,41 @@ extension OrbitMacComposerLogic {
 
     static func selectableProviders(
         from catalogs: [FfiProviderModelCatalog],
+        availableProviders: [FfiProviderKind]? = nil,
         currentProvider: FfiProviderKind,
         acpAgents: [FfiAcpAgentAvailability] = []
     ) -> [FfiProviderKind] {
         let hasInstalledAcp = !installedAcpAgents(from: acpAgents).isEmpty
         var result: [FfiProviderKind] = []
         var seen: Set<FfiProviderKind> = []
+
+        if let installed = availableProviders, !installed.isEmpty || hasInstalledAcp {
+            let installedSet = Set(installed)
+            // Prefer catalog order for consistent UX while strictly restricting to installed host CLIs.
+            for catalog in catalogs where installedSet.contains(catalog.provider) {
+                if catalog.provider == .acp && !hasInstalledAcp {
+                    continue
+                }
+                if seen.insert(catalog.provider).inserted {
+                    result.append(catalog.provider)
+                }
+            }
+            for provider in installed {
+                if provider == .acp && !hasInstalledAcp {
+                    continue
+                }
+                if seen.insert(provider).inserted {
+                    result.append(provider)
+                }
+            }
+            if hasInstalledAcp && seen.insert(.acp).inserted {
+                result.append(.acp)
+            }
+            if result.isEmpty, seen.insert(currentProvider).inserted {
+                result.append(currentProvider)
+            }
+            return result
+        }
 
         for catalog in catalogs where !catalog.models.isEmpty {
             if catalog.provider == .acp && !hasInstalledAcp {

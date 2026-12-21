@@ -98,7 +98,7 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
         Group {
             if let hid = resolvedHostId {
                 VStack(spacing: 0) {
-                    HStack(spacing: 12) {
+                    OrbitSettingsSubTabBar {
                         Picker("", selection: $activeTab) {
                             ForEach(SubTab.allCases) { tab in
                                 Text(tab.title).tag(tab)
@@ -107,16 +107,11 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .frame(maxWidth: 420)
-                        Spacer()
+                    } trailing: {
                         if isLoading {
-                            ProgressView().controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                         }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .background(.bar)
-
-                    OrbitMacHairline()
 
                     if let errorMessage {
                         OrbitSettingsFeedbackBanner(
@@ -331,8 +326,7 @@ public struct OrbitMacSettingsPluginsMcpChannelsView: View {
                 } label: {
                     Label(OrbitL10n.tr("Install Plugin…"), systemImage: "plus")
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
             }
         } header: {
             Text(OrbitL10n.tr("WASM Extension Runtime"))

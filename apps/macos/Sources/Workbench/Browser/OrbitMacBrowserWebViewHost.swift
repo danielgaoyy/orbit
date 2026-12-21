@@ -543,8 +543,7 @@ extension OrbitMacBrowserWorkbenchView {
                     Button(OrbitL10n.tr("Dock Back")) {
                         OrbitMacBrowserSurfaceRegistry.shared.dockBack(surfaceKey: browserSurfaceKey)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 }
             }
             .padding(24)

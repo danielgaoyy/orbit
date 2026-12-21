@@ -134,10 +134,8 @@ public struct OrbitMacSettingsContextSkillsHooksView: View {
                             .orbitSettingsScrollAnchor("context.workspace", highlightedId: highlightedSettingId)
                         }
                         .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .background(.bar)
-
-                        OrbitMacHairline()
+                        .padding(.top, 8)
+                        .padding(.bottom, 6)
 
                         switch activeTab {
                         case .skills:

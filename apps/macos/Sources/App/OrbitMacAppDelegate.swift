@@ -57,6 +57,8 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
         // Calibrate NSScrollView line-scroll steps (40pt matching WebKit/Tauri) and eliminate
         // nested horizontal ScrollView axis-lock stalls across all Orbit windows.
         OrbitMacScrollPhysicsController.shared.start()
+        // Dismiss Settings & business modal sheets cleanly when clicking the dimmed parent backdrop.
+        OrbitSheetBackdropDismissMonitor.shared.start()
 
         // Wire store -> shell, updater SSH fallback & interactive safety-gated notifications.
         appStore.updater.desktopCoreProvider = { [weak self] in
@@ -188,6 +190,7 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         isObservingShortcuts = false
+        OrbitMacAppVisibilityState.shared.removeListener(self)
         OrbitMacScrollPhysicsController.shared.stop()
         shortcutController?.uninstall()
         shortcutController = nil
@@ -239,14 +242,11 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
                 self?.appStore.handleAppForeground()
             }
         }
-        notificationObservers.observe(
-            name: NSApplication.didResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.appStore.handleAppBackground()
-            }
+        // Only enter Rust background mode when Orbit is truly hidden, minimized, closed to tray,
+        // or completely occluded (never on `didResignActive` while still visible side-by-side or
+        // on a second monitor, matching Tauri Desktop's `document.visibilityState` contract).
+        OrbitMacAppVisibilityState.shared.addListener(self) { [weak self] isVisible in
+            self?.appStore.handleAppVisibilityChanged(isVisible: isVisible)
         }
         notificationObservers.observe(
             center: NSWorkspace.shared.notificationCenter,

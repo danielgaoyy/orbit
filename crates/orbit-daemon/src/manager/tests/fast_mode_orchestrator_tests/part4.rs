@@ -8583,6 +8583,62 @@ async fn live_composer_draft_sync_enforces_monotonic_rev_rejects_stale_and_trunc
             .iter()
             .any(|d| d.scope_key == "ag_draft_1")
     );
+    // Drain broadcasts from steps 4 and 5
+    while rx.try_recv().is_ok() {}
+
+    // 6. Unconditional clear broadcasts even when daemon memory has no entry for the scope
+    //    (e.g., sender submitted before 80ms coalescer flushed or after daemon restart).
+    orch.clear_live_composer_draft(session_a, "ag_never_flushed", false);
+    assert!(
+        rx.try_recv().is_err(),
+        "default clear stays silent for missing scope"
+    );
+
+    orch.clear_live_composer_draft_with_options(session_a, "ag_never_flushed", false, true);
+    match rx.try_recv().expect("unconditional clear broadcast") {
+        DaemonBroadcast::ComposerDraftUpdated {
+            origin_session_id,
+            draft,
+        } => {
+            assert_eq!(origin_session_id, session_a);
+            assert_eq!(draft.scope_key, "ag_never_flushed");
+            assert!(draft.text.is_empty());
+            assert!(draft.config.is_none());
+            assert!(draft.origin_client_id.is_none());
+            assert_eq!(draft.revision, 5);
+        }
+        other => panic!("expected ComposerDraftUpdated, got {other:?}"),
+    }
+    assert!(
+        !orch
+            .snapshot_live_composer_drafts()
+            .iter()
+            .any(|d| d.scope_key == "ag_never_flushed"),
+        "unconditional clear must not leave empty entry in memory"
+    );
+
+    // 7. Unconditional clear on config-only __draft__ still broadcasts clear while preserving config.
+    orch.clear_live_composer_draft_with_options(
+        session_a,
+        orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE,
+        true,
+        true,
+    );
+    match rx
+        .try_recv()
+        .expect("unconditional __draft__ clear broadcast")
+    {
+        DaemonBroadcast::ComposerDraftUpdated { draft, .. } => {
+            assert_eq!(
+                draft.scope_key,
+                orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE
+            );
+            assert!(draft.text.is_empty());
+            assert_eq!(draft.config.as_ref(), Some(&cfg));
+            assert_eq!(draft.revision, 6);
+        }
+        other => panic!("expected ComposerDraftUpdated, got {other:?}"),
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -115,7 +115,7 @@ extension OrbitMacReviewWorkbenchView {
 
         HStack(spacing: 8) {
             if isLoading {
-                ProgressView().controlSize(.mini)
+                OrbitMacActivitySpinner(.inline)
             } else {
                 Image(systemName: "arrow.up.and.down")
                     .font(.system(size: 11, weight: .medium))
@@ -393,7 +393,7 @@ extension OrbitMacReviewWorkbenchView {
         Group {
             if cachedRows == nil && !file.lines.isEmpty {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                     Text(OrbitL10n.tr("Formatting side-by-side diff…"))
                         .font(.system(size: 13))
                         .foregroundStyle(palette.fgMuted)

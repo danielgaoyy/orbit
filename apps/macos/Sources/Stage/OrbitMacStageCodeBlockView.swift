@@ -627,6 +627,7 @@ struct OrbitMacCodeLineNumberGutterView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSTextView {
         let storage = NSTextStorage()
         let lm = NSLayoutManager()
+        lm.allowsNonContiguousLayout = true
         storage.addLayoutManager(lm)
         let tc = NSTextContainer(containerSize: NSSize(width: max(minWidth, 24), height: CGFloat.greatestFiniteMagnitude))
         tc.lineFragmentPadding = 0
@@ -634,6 +635,8 @@ struct OrbitMacCodeLineNumberGutterView: NSViewRepresentable {
         lm.addTextContainer(tc)
 
         let tv = NSTextView(frame: .zero, textContainer: tc)
+        tv.wantsLayer = true
+        tv.layerContentsRedrawPolicy = .onSetNeedsDisplay
         tv.isEditable = false
         tv.isSelectable = false
         tv.drawsBackground = false

@@ -258,7 +258,9 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                     Text(errorMessage)
                         .font(.system(size: 12))
                         .foregroundStyle(palette.fgPrimary)
-                        .lineLimit(2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(errorMessage)
                     Spacer(minLength: 4)
                     Button(OrbitL10n.tr("Home (~)")) {
                         Task { @MainActor in await loadPath(nil) }
@@ -315,8 +317,7 @@ struct OrbitMacRemoteFolderPickerSheet: View {
             Group {
                 if isLoading && listing == nil {
                     VStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                         Text(OrbitL10n.tr("Loading folders…"))
                             .font(.system(size: 12))
                             .foregroundStyle(palette.fgMuted)
@@ -396,8 +397,7 @@ struct OrbitMacRemoteFolderPickerSheet: View {
             // 7. Footer
             HStack(spacing: 8) {
                 if isLoading && listing != nil {
-                    ProgressView()
-                        .controlSize(.mini)
+                    OrbitMacActivitySpinner(.inline)
                 }
                 Text(OrbitProjectMatcher.formatTildeProjectPath(effectiveSelectionPath))
                     .font(.system(size: 11, design: .monospaced))

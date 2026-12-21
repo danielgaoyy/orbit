@@ -2,7 +2,73 @@ import AppKit
 import Foundation
 import SwiftUI
 
-// MARK: - Raycast-Inspired Floating Glass Command Palette (`⌘K`)
+// MARK: - Shared Native macOS 26+ Liquid Glass Floating Panel Backdrop
+
+@MainActor
+final class OrbitMacGlassPanelBackdrop {
+    nonisolated static let cornerRadius: CGFloat = 18
+
+    let rootView: NSView
+    private let legacyVisualEffectView: NSVisualEffectView?
+
+    var usesNativeLiquidGlass: Bool {
+        legacyVisualEffectView == nil
+    }
+
+    init(frame: NSRect, cornerRadius: CGFloat = OrbitMacGlassPanelBackdrop.cornerRadius) {
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: frame)
+            glass.cornerRadius = cornerRadius
+            glass.style = .regular
+            let inner = NSView(frame: glass.bounds)
+            inner.autoresizingMask = [.width, .height]
+            glass.contentView = inner
+            self.rootView = glass
+            self.legacyVisualEffectView = nil
+        } else {
+            let visualEffect = NSVisualEffectView(frame: frame)
+            visualEffect.material = .popover
+            visualEffect.blendingMode = .behindWindow
+            // Start `.inactive` while hidden and toggle `.active` on present so hidden panels cost zero blur.
+            visualEffect.state = .inactive
+            visualEffect.wantsLayer = true
+            visualEffect.layer?.cornerRadius = cornerRadius
+            visualEffect.layer?.masksToBounds = true
+            self.rootView = visualEffect
+            self.legacyVisualEffectView = visualEffect
+        }
+    }
+
+    func setActive(_ active: Bool) {
+        legacyVisualEffectView?.state = active ? .active : .inactive
+    }
+
+    var mountedSubviewsCount: Int {
+        if #available(macOS 26.0, *), let glass = rootView as? NSGlassEffectView, let content = glass.contentView {
+            return content.subviews.count
+        }
+        return rootView.subviews.count
+    }
+
+    func mount(_ subview: NSView) {
+        let host: NSView = {
+            if #available(macOS 26.0, *), let glass = rootView as? NSGlassEffectView, let content = glass.contentView {
+                return content
+            }
+            return rootView
+        }()
+        subview.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(subview)
+        NSLayoutConstraint.activate([
+            subview.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            subview.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            subview.topAnchor.constraint(equalTo: host.topAnchor),
+            subview.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
+    }
+}
+
+// MARK: - Raycast-Inspired Floating Liquid Glass Command Palette (`⌘K`)
 
 @MainActor
 public final class OrbitMacCommandPalettePanel: NSPanel {
@@ -15,9 +81,13 @@ public final class OrbitMacCommandPalettePanel: NSPanel {
     private var initialPrefix: String = ""
     private weak var lastParentWindow: NSWindow?
     private var fallbackQuickOpenPanel: OrbitMacQuickOpenPanel?
-    private let visualEffectView: NSVisualEffectView
+    private let glassBackdrop: OrbitMacGlassPanelBackdrop
     private var hostingView: NSHostingView<OrbitMacCommandPaletteContentView>?
     private var isOrderingOut: Bool = false
+
+    var mountedContentHostCountForTest: Int {
+        glassBackdrop.mountedSubviewsCount
+    }
 
     public override var canBecomeKey: Bool { true }
     public override var canBecomeMain: Bool { false }
@@ -35,16 +105,9 @@ public final class OrbitMacCommandPalettePanel: NSPanel {
         self.onOpenQuickOpen = onOpenQuickOpen
         self.onEnsureWorkspaceWindow = onEnsureWorkspaceWindow
 
-        let panelRect = NSRect(x: 0, y: 0, width: 660, height: 470)
-        let visualEffect = NSVisualEffectView(frame: panelRect)
-        visualEffect.material = .hudWindow
-        visualEffect.blendingMode = .behindWindow
-        // Start `.inactive` while hidden and toggle `.active` on present so hidden panels cost zero blur.
-        visualEffect.state = .inactive
-        visualEffect.wantsLayer = true
-        visualEffect.layer?.cornerRadius = 16
-        visualEffect.layer?.masksToBounds = true
-        self.visualEffectView = visualEffect
+        let panelRect = NSRect(x: 0, y: 0, width: 660, height: 480)
+        let backdrop = OrbitMacGlassPanelBackdrop(frame: panelRect)
+        self.glassBackdrop = backdrop
 
         super.init(
             contentRect: panelRect,
@@ -60,7 +123,7 @@ public final class OrbitMacCommandPalettePanel: NSPanel {
         hasShadow = true
         isMovableByWindowBackground = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        contentView = visualEffect
+        contentView = backdrop.rootView
     }
 
     public func presentCentered() {
@@ -71,7 +134,7 @@ public final class OrbitMacCommandPalettePanel: NSPanel {
         self.lastParentWindow = parentWindow
         self.initialPrefix = initialPrefix
         openNonce &+= 1
-        visualEffectView.state = .active
+        glassBackdrop.setActive(true)
         mountHostingViewIfNeeded()
         let origin = OrbitMacPaletteHelpers.anchoredOrigin(for: frame.size, in: parentWindow)
         if origin != .zero {
@@ -112,7 +175,7 @@ public final class OrbitMacCommandPalettePanel: NSPanel {
         if firstResponder != nil {
             makeFirstResponder(nil)
         }
-        visualEffectView.state = .inactive
+        glassBackdrop.setActive(false)
         super.orderOut(sender)
         // Tear down SwiftUI hierarchy while hidden so background fleet updates cost 0 CPU/RAM.
         hostingView?.removeFromSuperview()
@@ -126,14 +189,7 @@ public final class OrbitMacCommandPalettePanel: NSPanel {
         }
         let content = NSHostingView(rootView: makeContentView())
         content.sizingOptions = []
-        content.translatesAutoresizingMaskIntoConstraints = false
-        visualEffectView.addSubview(content)
-        NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: visualEffectView.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: visualEffectView.trailingAnchor),
-            content.topAnchor.constraint(equalTo: visualEffectView.topAnchor),
-            content.bottomAnchor.constraint(equalTo: visualEffectView.bottomAnchor),
-        ])
+        glassBackdrop.mount(content)
         hostingView = content
     }
 
@@ -253,11 +309,11 @@ struct OrbitMacCommandPaletteContentView: View {
 
         VStack(spacing: 0) {
             // Search input header
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Image(systemName: leadingSearchIcon(for: parsed.mode))
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(parsed.mode == .all ? palette.fgMuted : palette.accentSky)
-                    .frame(width: 18)
+                    .frame(width: 20)
 
                 OrbitMacPaletteSearchField(
                     text: $query,
@@ -279,11 +335,10 @@ struct OrbitMacCommandPaletteContentView: View {
                     },
                     onCancel: onDismiss
                 )
-                .frame(height: 24)
+                .frame(height: 26)
 
                 if isSearchingMessages {
-                    ProgressView()
-                        .controlSize(.mini)
+                    OrbitMacActivitySpinner(.inline)
                 }
 
                 if !query.isEmpty {
@@ -291,20 +346,21 @@ struct OrbitMacCommandPaletteContentView: View {
                         query = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 13))
+                            .font(.system(size: 13.5))
                             .foregroundStyle(palette.fgFaint)
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
                     .orbitPointingHandCursor()
                     .help(OrbitL10n.tr("Clear search"))
+                } else {
+                    OrbitMacKbdBadge("Esc", compact: true)
                 }
-
-                OrbitMacKbdBadge("Esc", compact: true)
             }
-            .padding(.horizontal, 16)
-            .frame(height: 50)
+            .padding(.horizontal, 18)
+            .frame(height: 54)
 
             OrbitMacHairline()
+                .opacity(0.65)
 
             // Grouped results list
             if rows.isEmpty {
@@ -324,10 +380,10 @@ struct OrbitMacCommandPaletteContentView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
+                        LazyVStack(alignment: .leading, spacing: 4) {
                             ForEach(sections) { group in
-                                sectionHeader(group.kind, count: group.rows.count, palette: palette)
-                                VStack(spacing: 2) {
+                                sectionHeader(group.kind, palette: palette)
+                                VStack(spacing: 1) {
                                     ForEach(group.rows) { row in
                                         let isSelected = row.id == selectedRowId
                                         OrbitMacPaletteRowView(
@@ -345,6 +401,7 @@ struct OrbitMacCommandPaletteContentView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                     }
+                    .orbitGlassScrollEdgeEffect(.vertical)
                     .onChange(of: selectedIndex) { _, nextIdx in
                         if rows.indices.contains(nextIdx) {
                             proxy.scrollTo(rows[nextIdx].id, anchor: .center)
@@ -354,9 +411,10 @@ struct OrbitMacCommandPaletteContentView: View {
             }
 
             OrbitMacHairline()
+                .opacity(0.65)
 
-            // Footer with interactive prefix mode pills + keyboard hints
-            HStack(spacing: 6) {
+            // Footer with borderless glass mode pills + whisper-quiet keyboard hints
+            HStack(spacing: 4) {
                 ForEach(OrbitMacPaletteMode.allCases, id: \.rawValue) { mode in
                     let active = parsed.mode == mode
                     Button {
@@ -365,15 +423,14 @@ struct OrbitMacCommandPaletteContentView: View {
                         Text(mode.pillLabel)
                             .font(.system(size: 11, weight: active ? .semibold : .medium))
                             .foregroundStyle(active ? palette.fgPrimary : palette.fgMuted)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
                             .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(active ? palette.activeRowFill : Color.clear)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(active ? palette.borderDefault : Color.clear, lineWidth: 0.5)
+                                Capsule().fill(
+                                    active
+                                        ? (palette.isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.08))
+                                        : Color.clear
+                                )
                             )
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
@@ -404,13 +461,15 @@ struct OrbitMacCommandPaletteContentView: View {
                 }
                 .lineLimit(1)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
+            .padding(.horizontal, 14)
+            .frame(height: 38)
         }
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(palette.borderDefault, lineWidth: 0.5)
-        )
+        .overlay {
+            if #unavailable(macOS 26.0) {
+                RoundedRectangle(cornerRadius: OrbitMacGlassPanelBackdrop.cornerRadius, style: .continuous)
+                    .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+            }
+        }
         .environment(\.orbitPalette, palette)
         .onAppear {
             prepareOnOpen()
@@ -482,25 +541,21 @@ struct OrbitMacCommandPaletteContentView: View {
     }
 
     @ViewBuilder
-    private func sectionHeader(_ kind: OrbitMacPaletteSectionKind, count: Int, palette: OrbitPalette) -> some View {
+    private func sectionHeader(_ kind: OrbitMacPaletteSectionKind, palette: OrbitPalette) -> some View {
         HStack(spacing: 6) {
             if kind == .needsApproval {
                 Circle()
                     .fill(palette.warning)
                     .frame(width: 6, height: 6)
             }
-            Text(kind.title.uppercased())
-                .font(.system(size: 10, weight: .semibold))
-                .tracking(0.5)
+            Text(kind.title)
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(kind == .needsApproval ? palette.warning : palette.fgFaint)
-            Text("\(count)")
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundStyle(palette.fgFaint)
             Spacer()
         }
         .padding(.horizontal, 10)
-        .padding(.top, 4)
-        .padding(.bottom, 1)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
     }
 
     private func prepareOnOpen() {

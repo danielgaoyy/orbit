@@ -71,12 +71,22 @@ struct OrbitMacStageInlineMediaCard: View {
                             .help(OrbitL10n.tr("Expand"))
                         }
                         .padding(3)
-                        .orbitLiquidGlassSurface(cornerRadius: 8, interactive: true)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(palette.elevated.opacity(0.92))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(palette.hairline, lineWidth: 0.5)
+                        )
                         .padding(8)
                         .opacity(isHovered ? 1.0 : 0.0)
                         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
                     }
                     .onHover { hovering in
+                        if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                            return
+                        }
                         isHovered = hovering
                     }
 
@@ -133,7 +143,7 @@ struct OrbitMacStageInlineMediaCard: View {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
             .fill(palette.subtleFill)
             .frame(width: 220, height: 140)
-            .overlay(ProgressView().controlSize(.small))
+            .overlay(OrbitMacActivitySpinner(.compact))
     }
 
     private var imageFailureCard: some View {

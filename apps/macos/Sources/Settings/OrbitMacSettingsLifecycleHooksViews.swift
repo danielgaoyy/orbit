@@ -198,8 +198,7 @@ struct OrbitLifecycleHooksTab: View {
                             } label: {
                                 Label(OrbitL10n.tr("New Hook"), systemImage: "plus")
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                             .orbitSettingsScrollAnchor("hooks.addHook", highlightedId: highlightedSettingId)
                         }
                     } header: {

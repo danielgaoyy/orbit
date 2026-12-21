@@ -12,12 +12,46 @@ enum OrbitMacScrollPhysicsDecision {
     static let targetLineScroll: CGFloat = 40.0
     static let targetPageScroll: CGFloat = 40.0
     static let defaultThresholdToCalibrate: CGFloat = 24.0
+    /// Tauri (`WKWebView`) on macOS uses exact 1.0× native AppKit trackpad `scrollingDeltaY`
+    /// without artificial velocity multipliers (only discrete wheel steps differ: `40pt` vs `10pt`).
+    /// Keep extra trackpad gain at `0.0` so macOS Stage trackpad travel, velocity curve, and
+    /// momentum decay match Tauri 1:1 now that 120Hz scrolling and nested-scroll pass-through are smooth.
+    static let trackpadBaseExtraGain: CGFloat = 0.0
+    static let trackpadVelocityExtraGain: CGFloat = 0.0
+    static let trackpadVelocityRampDelta: CGFloat = 14.0
 
     static func calibratedLineScroll(current: CGFloat) -> CGFloat {
         if current <= 0 || current <= defaultThresholdToCalibrate {
             return targetLineScroll
         }
         return current
+    }
+
+    /// Computes the clamped extra `contentView.bounds.origin.y` adjustment to layer on top of
+    /// AppKit's native 1.0x trackpad handling without interfering with momentum or rubber-banding.
+    /// Returns `nil` when overscrolled, nearly zero, or already pinned at the edge in that direction.
+    static func extraTrackpadScrollOriginStepY(
+        scrollingDeltaY: CGFloat,
+        isFlipped: Bool,
+        currentOriginY: CGFloat,
+        minOriginY: CGFloat,
+        maxOriginY: CGFloat
+    ) -> CGFloat? {
+        let absDelta = abs(scrollingDeltaY)
+        guard absDelta > 0.01 else { return nil }
+        guard maxOriginY - minOriginY > 1.0 else { return nil }
+        // Never fight native AppKit elastic rubber-banding when already outside content bounds.
+        guard currentOriginY >= minOriginY - 0.1 && currentOriginY <= maxOriginY + 0.1 else {
+            return nil
+        }
+        let velocityFactor = min(1.0, absDelta / trackpadVelocityRampDelta)
+        let extraGain = trackpadBaseExtraGain + trackpadVelocityExtraGain * velocityFactor
+        let extraDelta = scrollingDeltaY * extraGain
+        let rawStep = isFlipped ? -extraDelta : extraDelta
+        let targetY = min(maxOriginY, max(minOriginY, currentOriginY + rawStep))
+        let clampedStep = targetY - currentOriginY
+        guard abs(clampedStep) >= 0.05 else { return nil }
+        return clampedStep
     }
 
     /// Returns true when a scroll-wheel event targeting a nested horizontal-only scroll view
@@ -58,18 +92,49 @@ enum OrbitMacScrollPhysicsDecision {
 final class OrbitMacScrollPhysicsController {
     static let shared = OrbitMacScrollPhysicsController()
 
+    private struct CachedScrollGestureTarget {
+        weak var window: NSWindow?
+        var locationInWindow: NSPoint
+        var isWebView: Bool
+        weak var innerScrollView: NSScrollView?
+        weak var outerVerticalScrollView: NSScrollView?
+    }
+
     private let notificationObservers = OrbitNotificationObserverHolder()
     private let wheelMonitor = OrbitEventMonitorHolder()
     private let activeLiveScrollViews = NSHashTable<NSScrollView>.weakObjects()
-    private var wheelCooldownWorkItem: DispatchWorkItem?
-    private var isWheelRecentlyActive: Bool = false
+    private let boostedTrackpadScrollViews = NSHashTable<NSScrollView>.weakObjects()
+    /// Zero-allocation monotonic media timestamp of the most recent scroll-wheel event.
+    /// Replaces per-event `DispatchWorkItem` + `asyncAfter` churn at 120Hz.
+    private var lastWheelEventMediaTime: CFTimeInterval = 0
+    private var cachedGestureTarget: CachedScrollGestureTarget?
+    /// True strictly during the pre-step `clipView.setBoundsOrigin` inside `applyTrackpadBoostIfEligible`
+    /// so `OrbitStageScrollObserver` skips the redundant first `boundsDidChangeNotification` and lets
+    /// AppKit's immediately-following `scrollWheel(with:)` deliver a single consolidated 120Hz update.
+    private(set) var isApplyingTrackpadBoost: Bool = false
     private var isStarted: Bool = false
+
+    private static let wheelCooldownSeconds: CFTimeInterval = 0.11
 
     private init() {}
 
+    /// Registers a primary vertical stream `NSScrollView` (Main Stage + Subagent/Peer views)
+    /// for smooth, native rubber-band-preserving trackpad travel calibration matching Tauri/WKWebView.
+    func registerBoostedScrollView(_ scrollView: NSScrollView) {
+        boostedTrackpadScrollViews.add(scrollView)
+    }
+
+    func unregisterBoostedScrollView(_ scrollView: NSScrollView) {
+        boostedTrackpadScrollViews.remove(scrollView)
+    }
+
     /// True while any `NSScrollView` is in a live trackpad scroll or within 110ms of a wheel event.
     var isActivelyScrolling: Bool {
-        activeLiveScrollViews.count > 0 || isWheelRecentlyActive
+        if activeLiveScrollViews.count > 0 {
+            return true
+        }
+        guard lastWheelEventMediaTime > 0 else { return false }
+        return (CACurrentMediaTime() - lastWheelEventMediaTime) < Self.wheelCooldownSeconds
     }
 
     func start() {
@@ -97,12 +162,14 @@ final class OrbitMacScrollPhysicsController {
             guard let sv = note.object as? NSScrollView else { return }
             MainActor.assumeIsolated {
                 self?.activeLiveScrollViews.remove(sv)
+                self?.cachedGestureTarget = nil
             }
         }
 
         wheelMonitor.installLocal(matching: .scrollWheel) { [weak self] event in
             MainActor.assumeIsolated {
-                self?.handleLocalScrollWheel(event) ?? event
+                guard let self else { return event }
+                return self.handleLocalScrollWheel(event)
             }
         }
     }
@@ -111,10 +178,11 @@ final class OrbitMacScrollPhysicsController {
         isStarted = false
         notificationObservers.invalidate()
         wheelMonitor.invalidate()
-        wheelCooldownWorkItem?.cancel()
-        wheelCooldownWorkItem = nil
-        isWheelRecentlyActive = false
+        lastWheelEventMediaTime = 0
+        cachedGestureTarget = nil
+        isApplyingTrackpadBoost = false
         activeLiveScrollViews.removeAllObjects()
+        boostedTrackpadScrollViews.removeAllObjects()
     }
 
     static func calibrateScrollView(_ scrollView: NSScrollView) {
@@ -148,15 +216,60 @@ final class OrbitMacScrollPhysicsController {
     }
 
     private func markWheelActive() {
-        isWheelRecentlyActive = true
-        wheelCooldownWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                self?.isWheelRecentlyActive = false
+        lastWheelEventMediaTime = CACurrentMediaTime()
+    }
+
+    private func resolveScrollTarget(
+        for event: NSEvent,
+        in window: NSWindow,
+        contentView: NSView
+    ) -> (isWebView: Bool, innerSV: NSScrollView?, outerVertical: NSScrollView?, fromCache: Bool) {
+        let phase = event.phase
+        let momentumPhase = event.momentumPhase
+        let isContinuation = phase == .changed || momentumPhase == .began || momentumPhase == .changed
+        let isTerminalEnd = phase == .cancelled || momentumPhase == .ended || momentumPhase == .cancelled
+        let loc = event.locationInWindow
+
+        if isContinuation,
+           let cached = cachedGestureTarget,
+           cached.window === window,
+           hypot(loc.x - cached.locationInWindow.x, loc.y - cached.locationInWindow.y) <= 14.0 {
+            if cached.isWebView {
+                return (true, nil, nil, true)
+            }
+            if let inner = cached.innerScrollView, inner.window === window {
+                let outer = (cached.outerVerticalScrollView?.window === window) ? cached.outerVerticalScrollView : nil
+                return (false, inner, outer, true)
             }
         }
-        wheelCooldownWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.11, execute: item)
+
+        let pointInContent = contentView.convert(loc, from: nil)
+        guard let hitView = contentView.hitTest(pointInContent) else {
+            cachedGestureTarget = nil
+            return (false, nil, nil, false)
+        }
+
+        if Self.isInsideWebView(hitView) {
+            cachedGestureTarget = isTerminalEnd ? nil : CachedScrollGestureTarget(
+                window: window,
+                locationInWindow: loc,
+                isWebView: true,
+                innerScrollView: nil,
+                outerVerticalScrollView: nil
+            )
+            return (true, nil, nil, false)
+        }
+
+        let innerSV = Self.nearestScrollView(from: hitView)
+        let outerVertical = innerSV.flatMap { Self.enclosingVerticalScrollView(above: $0) }
+        cachedGestureTarget = (isTerminalEnd || innerSV == nil) ? nil : CachedScrollGestureTarget(
+            window: window,
+            locationInWindow: loc,
+            isWebView: false,
+            innerScrollView: innerSV,
+            outerVerticalScrollView: outerVertical
+        )
+        return (false, innerSV, outerVertical, false)
     }
 
     private func handleLocalScrollWheel(_ event: NSEvent) -> NSEvent? {
@@ -168,34 +281,32 @@ final class OrbitMacScrollPhysicsController {
             return event
         }
 
-        let pointInContent = contentView.convert(event.locationInWindow, from: nil)
-        guard let hitView = contentView.hitTest(pointInContent) else {
-            return event
-        }
+        let resolved = resolveScrollTarget(for: event, in: window, contentView: contentView)
 
         // Never interfere with native WebKit views (Browser / Artifacts / Diagrams) which run
         // their own compositor scrolling tree.
-        if Self.isInsideWebView(hitView) {
+        if resolved.isWebView {
             return event
         }
 
-        guard let innerSV = Self.nearestScrollView(from: hitView) else {
+        guard let innerSV = resolved.innerSV else {
             return event
         }
 
-        Self.calibrateScrollView(innerSV)
-
-        let outerVertical = Self.enclosingVerticalScrollView(above: innerSV)
-        if let outerVertical {
-            Self.calibrateScrollView(outerVertical)
+        let outerVertical = resolved.outerVertical
+        if !resolved.fromCache {
+            Self.calibrateScrollView(innerSV)
+            if let outerVertical {
+                Self.calibrateScrollView(outerVertical)
+            }
         }
 
         // Forward vertical scroll events directly past nested horizontal-only scroll views
         // (code blocks, tables, math blocks, diagram previews, horizontal pill strips) to the
         // enclosing vertical scroll view so trackpad momentum and wheel clicks stay 1:1 responsive.
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if innerSV.hasHorizontalScroller && !innerSV.hasVerticalScroller,
            let outerVertical {
-            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
             let docWidth = innerSV.documentView?.frame.width ?? 0
             let clipWidth = innerSV.contentView.bounds.width
             if OrbitMacScrollPhysicsDecision.shouldForwardNestedHorizontalScrollToOuterVertical(
@@ -205,12 +316,82 @@ final class OrbitMacScrollPhysicsController {
                 innerViewportWidth: clipWidth,
                 hasModifierKeys: !mods.isEmpty
             ) {
+                applyTrackpadBoostIfEligible(to: outerVertical, event: event, hasModifiers: !mods.isEmpty)
                 outerVertical.scrollWheel(with: event)
                 return nil
             }
         }
 
+        // Apply calibrated trackpad travel gain ONLY to registered primary Stage streams (never
+        // editors, popovers, WebKit views, or inner scrollable disclosures).
+        applyTrackpadBoostIfEligible(to: innerSV, event: event, hasModifiers: !mods.isEmpty)
+
+        // During continuous vertical trackpad/momentum frames on ANY top-level vertical NSScrollView
+        // (Stage, Sidebar, Diff Review, File Viewer, Overview, Settings, Popovers, Command Palette),
+        // dispatch directly to the locked `NSScrollView` so AppKit neither re-runs full-tree
+        // `NSWindow.hitTest` at 120Hz nor lets passing horizontal code blocks / tables hijack momentum.
+        if resolved.fromCache,
+           mods.isEmpty,
+           outerVertical == nil,
+           innerSV.hasVerticalScroller,
+           !innerSV.hasHorizontalScroller,
+           (event.phase == .changed || event.momentumPhase == .changed),
+           abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) * 1.15 {
+            innerSV.scrollWheel(with: event)
+            return nil
+        }
+
         return event
+    }
+
+    private func applyTrackpadBoostIfEligible(
+        to scrollView: NSScrollView,
+        event: NSEvent,
+        hasModifiers: Bool
+    ) {
+        guard OrbitMacScrollPhysicsDecision.trackpadBaseExtraGain > 0
+                || OrbitMacScrollPhysicsDecision.trackpadVelocityExtraGain > 0 else {
+            return
+        }
+        guard !hasModifiers,
+              event.hasPreciseScrollingDeltas,
+              boostedTrackpadScrollViews.contains(scrollView),
+              abs(event.scrollingDeltaY) > 0.01,
+              abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) * 1.1,
+              let docView = scrollView.documentView else {
+            return
+        }
+        let clipView = scrollView.contentView
+        let insets = clipView.contentInsets
+        let docHeight = docView.frame.height
+        let visibleHeight = clipView.bounds.height
+        let minOriginY: CGFloat = docView.isFlipped ? -insets.top : -insets.bottom
+        let maxOriginY: CGFloat = docView.isFlipped
+            ? max(minOriginY, docHeight + insets.bottom - visibleHeight)
+            : max(minOriginY, docHeight + insets.top - visibleHeight)
+        let currentOriginY = clipView.bounds.origin.y
+        guard let stepY = OrbitMacScrollPhysicsDecision.extraTrackpadScrollOriginStepY(
+            scrollingDeltaY: event.scrollingDeltaY,
+            isFlipped: docView.isFlipped,
+            currentOriginY: currentOriginY,
+            minOriginY: minOriginY,
+            maxOriginY: maxOriginY
+        ) else {
+            return
+        }
+        let targetY = currentOriginY + stepY
+        // When interior to scrollable bounds, suppress the pre-step observer notification & skip
+        // duplicate `reflectScrolledClipView` because AppKit's immediately-following `scrollWheel`
+        // moves the clip view further and delivers a single consolidated notification + scroller update.
+        let hitBoundary = (targetY <= minOriginY + 0.5) || (targetY >= maxOriginY - 0.5)
+        if hitBoundary {
+            clipView.setBoundsOrigin(NSPoint(x: clipView.bounds.origin.x, y: targetY))
+            scrollView.reflectScrolledClipView(clipView)
+        } else {
+            isApplyingTrackpadBoost = true
+            clipView.setBoundsOrigin(NSPoint(x: clipView.bounds.origin.x, y: targetY))
+            isApplyingTrackpadBoost = false
+        }
     }
 
     private static func isInsideWebView(_ view: NSView) -> Bool {
@@ -282,7 +463,11 @@ struct OrbitMacGpuSpinnerView: NSViewRepresentable {
 
     final class SpinnerLayerView: NSView {
         private static let animationKey = "orbit.gpu.spinner.rotation"
-        private let arcLayer = CAShapeLayer()
+        private let trackLayer = CAShapeLayer()
+        private let spinnerContainerLayer = CALayer()
+        private let gradientLayer = CAGradientLayer()
+        private let maskRingLayer = CAShapeLayer()
+        private let headDotLayer = CAShapeLayer()
         private var currentSize: CGFloat = 0
         private var currentLineWidth: CGFloat = 1.5
         private var currentColor: NSColor = .secondaryLabelColor
@@ -292,12 +477,20 @@ struct OrbitMacGpuSpinnerView: NSViewRepresentable {
             super.init(frame: frameRect)
             wantsLayer = true
             layer?.masksToBounds = false
-            arcLayer.fillColor = NSColor.clear.cgColor
-            arcLayer.lineCap = .round
-            arcLayer.strokeStart = 0.08
-            arcLayer.strokeEnd = 0.78
-            arcLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-            layer?.addSublayer(arcLayer)
+
+            trackLayer.fillColor = NSColor.clear.cgColor
+            layer?.addSublayer(trackLayer)
+
+            spinnerContainerLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            gradientLayer.type = .conic
+            gradientLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+            gradientLayer.endPoint = CGPoint(x: 1.0, y: 0.5)
+            gradientLayer.locations = [0.0, 0.22, 0.58, 0.88, 1.0]
+            maskRingLayer.fillColor = NSColor.clear.cgColor
+            gradientLayer.mask = maskRingLayer
+            spinnerContainerLayer.addSublayer(gradientLayer)
+            spinnerContainerLayer.addSublayer(headDotLayer)
+            layer?.addSublayer(spinnerContainerLayer)
         }
 
         required init?(coder: NSCoder) { nil }
@@ -340,15 +533,53 @@ struct OrbitMacGpuSpinnerView: NSViewRepresentable {
             let side = max(4, currentSize)
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            arcLayer.bounds = CGRect(x: 0, y: 0, width: side, height: side)
-            arcLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
-            arcLayer.lineWidth = currentLineWidth
             let inset = currentLineWidth * 0.5
             let rect = CGRect(x: inset, y: inset, width: max(1, side - currentLineWidth), height: max(1, side - currentLineWidth))
-            arcLayer.path = CGPath(ellipseIn: rect, transform: nil)
-            arcLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            let circlePath = CGPath(ellipseIn: rect, transform: nil)
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            let localBounds = CGRect(x: 0, y: 0, width: side, height: side)
+
+            trackLayer.bounds = localBounds
+            trackLayer.position = center
+            trackLayer.lineWidth = currentLineWidth
+            trackLayer.path = circlePath
+            trackLayer.contentsScale = scale
+
+            spinnerContainerLayer.bounds = localBounds
+            spinnerContainerLayer.position = center
+            spinnerContainerLayer.contentsScale = scale
+
+            gradientLayer.frame = localBounds
+            gradientLayer.contentsScale = scale
+            maskRingLayer.frame = localBounds
+            maskRingLayer.lineWidth = currentLineWidth
+            maskRingLayer.path = circlePath
+            maskRingLayer.contentsScale = scale
+
+            // Crisp rounded comet head dot pinned to the 3 o'clock (`location == 0.0`) leading edge
+            // so the gradient sweep (`0.0 -> 0.88 -> 1.0`) terminates seamlessly with zero hard seam.
+            let dotRect = CGRect(
+                x: side - currentLineWidth,
+                y: (side - currentLineWidth) * 0.5,
+                width: currentLineWidth,
+                height: currentLineWidth
+            )
+            headDotLayer.frame = localBounds
+            headDotLayer.path = CGPath(ellipseIn: dotRect, transform: nil)
+            headDotLayer.contentsScale = scale
+
             effectiveAppearance.performAsCurrentDrawingAppearance {
-                arcLayer.strokeColor = currentColor.cgColor
+                trackLayer.strokeColor = currentColor.withAlphaComponent(0.14).cgColor
+                gradientLayer.colors = [
+                    currentColor.cgColor,
+                    currentColor.withAlphaComponent(0.76).cgColor,
+                    currentColor.withAlphaComponent(0.28).cgColor,
+                    currentColor.withAlphaComponent(0.0).cgColor,
+                    currentColor.withAlphaComponent(0.0).cgColor,
+                ]
+                maskRingLayer.strokeColor = NSColor.black.cgColor
+                headDotLayer.fillColor = currentColor.cgColor
             }
             CATransaction.commit()
         }
@@ -356,19 +587,69 @@ struct OrbitMacGpuSpinnerView: NSViewRepresentable {
         private func syncAnimationState() {
             let shouldRun = desiredAnimating && window != nil && !isHiddenOrHasHiddenAncestor
             if shouldRun {
-                if arcLayer.animation(forKey: Self.animationKey) == nil {
+                if spinnerContainerLayer.animation(forKey: Self.animationKey) == nil {
                     let anim = CABasicAnimation(keyPath: "transform.rotation.z")
                     anim.fromValue = 0.0
                     anim.toValue = -Double.pi * 2.0
                     anim.duration = 0.85
                     anim.repeatCount = .infinity
                     anim.isRemovedOnCompletion = false
-                    arcLayer.add(anim, forKey: Self.animationKey)
+                    spinnerContainerLayer.add(anim, forKey: Self.animationKey)
                 }
             } else {
-                arcLayer.removeAnimation(forKey: Self.animationKey)
+                spinnerContainerLayer.removeAnimation(forKey: Self.animationKey)
             }
         }
+    }
+}
+
+/// Unified GPU-composited ring spinner replacing native macOS daisy-wheel `OrbitMacActivitySpinner(.regular)`
+/// indicators across Stage, Composer, Plan Shelf, Trace, Inspector, Workbench, Modals, and Settings.
+/// Runs 100% on `CARenderServer` (0% main-thread CPU) and honors Reduce Motion & app visibility.
+struct OrbitMacActivitySpinner: View {
+    enum Scale {
+        case inline   // 13pt, 1.6pt stroke — Plan items, trace fold headers, step rows, chips
+        case compact  // 14pt, 1.7pt stroke — Banners, headers, row actions, compact cards
+        case regular  // 20pt, 2.0pt stroke — Loading panes, modals, sheets, previews
+
+        var diameter: CGFloat {
+            switch self {
+            case .inline: return 13
+            case .compact: return 14
+            case .regular: return 20
+            }
+        }
+
+        var lineWidth: CGFloat {
+            switch self {
+            case .inline: return 1.6
+            case .compact: return 1.7
+            case .regular: return 2.0
+            }
+        }
+    }
+
+    let scale: Scale
+    var tint: Color? = nil
+
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(_ scale: Scale = .compact, tint: Color? = nil) {
+        self.scale = scale
+        self.tint = tint
+    }
+
+    var body: some View {
+        let resolvedColor: NSColor = tint.map { NSColor($0) } ?? NSColor(palette.fgMuted)
+        OrbitMacGpuSpinnerView(
+            size: scale.diameter,
+            color: resolvedColor,
+            lineWidth: scale.lineWidth,
+            isAnimating: !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
+        )
+        .frame(width: scale.diameter, height: scale.diameter)
+        .accessibilityLabel(OrbitL10n.tr("Loading"))
     }
 }
 

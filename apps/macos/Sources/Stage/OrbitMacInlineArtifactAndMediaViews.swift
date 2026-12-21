@@ -159,12 +159,21 @@ struct OrbitMacInlineArtifactCard: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .frame(maxWidth: 440, alignment: .leading)
-            .orbitLiquidGlassSurface(cornerRadius: 11, interactive: true)
-            .scaleEffect(isHovered ? 1.005 : 1.0)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isHovered ? palette.activeRowFill : palette.elevated)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(isHovered ? palette.borderDefault : palette.hairline, lineWidth: 0.5)
+            )
             .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
         }
         .buttonStyle(.plain)
         .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
             isHovered = hovering
         }
         .onAppear {

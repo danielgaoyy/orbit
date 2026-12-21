@@ -207,7 +207,7 @@ struct OrbitMacScriptsWorkbenchView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 if isTunneling {
-                                    ProgressView().controlSize(.mini).scaleEffect(0.6)
+                                    OrbitMacActivitySpinner(.inline)
                                 } else {
                                     Image(systemName: "network.badge.shield.half.filled")
                                         .font(.system(size: 11))

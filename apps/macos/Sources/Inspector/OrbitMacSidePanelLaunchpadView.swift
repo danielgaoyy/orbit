@@ -274,8 +274,7 @@ struct OrbitMacSidePanelLaunchpadView: View {
                         }
                     } else if filesPhase == .loading && !sc.isHomeOrInvalidCwd {
                         HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                             Text(OrbitL10n.tr("Indexing workspace files…"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.fgMuted)

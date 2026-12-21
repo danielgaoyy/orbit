@@ -8,7 +8,6 @@ extension MainWorkspaceWindowController {
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         Self.defaultToolbarItemIdentifiers + [
-            ToolbarID.updateAvailable,
             ToolbarID.conversationActions,
         ]
     }
@@ -59,28 +58,6 @@ extension MainWorkspaceWindowController {
             item.target = self
             item.action = #selector(handleCommandPaletteToolbar(_:))
             commandPaletteToolbarItem = item
-            return item
-
-        case ToolbarID.updateAvailable:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            item.label = OrbitL10n.tr("Update")
-            let hosting = NSHostingView(
-                rootView: OrbitMacAmbientUpdateToolbarPill(
-                    store: store,
-                    preferences: preferences,
-                    onInstall: { [weak self] in
-                        Task { @MainActor [weak self] in
-                            await self?.installAvailableUpdate()
-                        }
-                    }
-                )
-            )
-            hosting.sizingOptions = [.intrinsicContentSize]
-            hosting.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                hosting.heightAnchor.constraint(equalToConstant: 26),
-            ])
-            item.view = hosting
             return item
 
         case ToolbarID.toggleOverview:
@@ -329,6 +306,8 @@ extension MainWorkspaceWindowController {
     }
 
     func windowWillClose(_ notification: Notification) {
+        pendingInspectorRefreshTask?.cancel()
+        pendingInspectorRefreshTask = nil
         flushBufferedInspectorWidthIfNeeded(persistImmediately: true)
         isObservingWindowState = false
         splitResizeObserver.invalidate()

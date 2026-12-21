@@ -26,8 +26,7 @@ public struct OrbitMacPairingQrCard: View {
         VStack(spacing: 14) {
             if isLoading && pairingUri == nil {
                 VStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.regular)
+                    OrbitMacActivitySpinner(.regular)
                     Text(OrbitL10n.tr("Generating zero-knowledge pairing code…"))
                         .font(.system(size: 12))
                         .foregroundStyle(palette.fgMuted)

@@ -66,18 +66,10 @@ struct OrbitMacSettingsRootView: View {
         )
     }
 
-    private var sidebarSectionBinding: Binding<OrbitMacSettingsSection> {
-        Binding(
-            get: { selectedSection },
-            set: { next in
-                if selectedSection != next {
-                    requestedSubTab = nil
-                    selectedSection = next
-                    presentationState.lastSelectedSection = next
-                }
-            }
-        )
-    }
+    @State private var hostMenuAnchorView: NSView? = nil
+    @FocusState private var isSearchFieldFocused: Bool
+
+    private static let headerHeight: CGFloat = 52
 
     var body: some View {
         let _ = l10n.revision
@@ -86,27 +78,56 @@ struct OrbitMacSettingsRootView: View {
         let filteredSections = OrbitMacSettingsSection.matching(query: debouncedSearchQuery)
         let rowHits = OrbitMacSettingsSection.searchRowHits(query: debouncedSearchQuery, limit: 12)
 
-        NavigationSplitView(columnVisibility: .constant(.all)) {
-            List(selection: sidebarSectionBinding) {
-                ForEach(OrbitMacSettingsGroup.allCases) { group in
-                    let items = filteredSections.filter { $0.group == group }
-                    if !items.isEmpty {
-                        Section(group.title) {
-                            ForEach(items) { section in
-                                OrbitMacSettingsSidebarRow(
-                                    section: section,
-                                    isSelected: selectedSection == section,
-                                    sizing: sidebarSizing
-                                )
-                                .tag(section)
-                            }
+        HStack(spacing: 0) {
+            // MARK: Left Sidebar Rail (Fixed 240pt from Frame 0 — Zero Traffic-Light Void!)
+            VStack(spacing: 0) {
+                // Top 52pt Sheet Title aligned pixel-for-pixel with Detail Section Title
+                HStack(spacing: 8) {
+                    Text(OrbitL10n.tr("Settings"))
+                        .font(.system(size: 16, weight: .semibold))
+                        .tracking(-0.25)
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .frame(height: Self.headerHeight)
+
+                // Restrained Native-Style Capsule Search Bar
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                    TextField(OrbitL10n.tr("Search settings…"), text: $searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.fgPrimary)
+                        .focused($isSearchFieldFocused)
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(palette.fgFaint)
                         }
+                        .buttonStyle(.plain)
+                        .orbitPointingHandCursor()
+                        .help(OrbitL10n.tr("Clear search"))
                     }
                 }
-            }
-            .listStyle(.sidebar)
-            .listItemTint(.monochrome)
-            .overlay {
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(
+                    Capsule().fill(
+                        palette.isDark ? Color.white.opacity(0.075) : Color.black.opacity(0.055)
+                    )
+                )
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+
+                // Grouped Navigation List
                 if filteredSections.isEmpty {
                     VStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
@@ -119,52 +140,105 @@ struct OrbitMacSettingsRootView: View {
                     }
                     .padding(.horizontal, 16)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            ForEach(OrbitMacSettingsGroup.allCases) { group in
+                                let items = filteredSections.filter { $0.group == group }
+                                if !items.isEmpty {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(group.title)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(palette.fgFaint)
+                                            .padding(.horizontal, 10)
+                                            .padding(.bottom, 2)
+
+                                        ForEach(items) { section in
+                                            OrbitMacSettingsSidebarRow(
+                                                section: section,
+                                                isSelected: selectedSection == section,
+                                                sizing: sidebarSizing,
+                                                palette: palette
+                                            ) {
+                                                if selectedSection != section {
+                                                    requestedSubTab = nil
+                                                    selectedSection = section
+                                                    presentationState.lastSelectedSection = section
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 2)
+                        .padding(.bottom, 16)
+                    }
+                    .orbitGlassScrollEdgeEffect(.vertical)
                 }
             }
-            .navigationSplitViewColumnWidth(
-                min: OrbitMacSettingsWindowController.sidebarMinWidth,
-                ideal: OrbitMacSettingsWindowController.sidebarIdealWidth,
-                max: OrbitMacSettingsWindowController.sidebarMaxWidth
+            .frame(width: OrbitMacSettingsWindowController.sidebarIdealWidth)
+            .frame(maxHeight: .infinity)
+            .background(
+                OrbitSettingsSidebarMaterialBackground(isDark: palette.isDark)
             )
-            .toolbar(removing: .sidebarToggle)
-        } detail: {
-            detailDestinationView
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    if !rowHits.isEmpty {
-                        VStack(spacing: 0) {
-                            searchHitsPillStrip(hits: rowHits, palette: palette)
-                            OrbitMacHairline()
+            .background(
+                OrbitSettingsSidebarWidthProbe()
+            )
+
+            OrbitMacHairline(axis: .vertical)
+
+            // MARK: Right Detail Column
+            VStack(spacing: 0) {
+                // Unified 52pt Header Bar (Section Title Left | Two Independent Liquid Glass Capsules Right)
+                HStack(spacing: 10) {
+                    Text(selectedSection.title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .tracking(-0.25)
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+
+                    Spacer(minLength: 12)
+
+                    OrbitLiquidGlassGroup(spacing: 8) {
+                        HStack(spacing: 8) {
+                            if selectedSection.isHostScoped, !store.fleet.hosts.isEmpty {
+                                scopedHostSwitcherToolbarMenu(palette: palette)
+                            }
+                            closeSheetButton(palette: palette)
                         }
                     }
                 }
-                .navigationTitle(selectedSection.title)
-                .toolbar {
-                    if selectedSection.isHostScoped, !store.fleet.hosts.isEmpty {
-                        ToolbarItem(placement: .automatic) {
-                            scopedHostSwitcherToolbarMenu()
-                        }
-                    }
-                    ToolbarItem(placement: .primaryAction) {
-                        Button(action: onDismiss) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .help("\(OrbitL10n.tr("Close")) (Esc)")
-                        .accessibilityLabel(OrbitL10n.tr("Close"))
-                    }
+                .padding(.leading, 22)
+                .padding(.trailing, 16)
+                .frame(height: Self.headerHeight)
+
+                OrbitMacHairline()
+                    .opacity(0.75)
+
+                if !rowHits.isEmpty {
+                    searchHitsPillStrip(hits: rowHits, palette: palette)
+                    OrbitMacHairline()
+                        .opacity(0.65)
                 }
+
+                detailDestinationView
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.canvas)
         }
-        .searchable(
-            text: $searchQuery,
-            placement: .sidebar,
-            prompt: OrbitL10n.tr("Search settings…")
-        )
         .environment(\.orbitPalette, palette)
         .environment(\.orbitDensity, preferences.density)
         .environment(\.orbitSettingsIsVisible, presentationState.isVisible)
         .onExitCommand {
             guard !store.shortcuts.isRecordingShortcut else { return }
+            if !searchQuery.isEmpty {
+                searchQuery = ""
+                return
+            }
             onDismiss()
         }
         .onAppear {
@@ -240,51 +314,94 @@ struct OrbitMacSettingsRootView: View {
         store.ui.settingsHostId = store.effectiveSettingsHostId
     }
 
-    // MARK: - Independent Scoped Host Switcher (Toolbar)
+    // MARK: - Independent Scoped Host Switcher & Separate Liquid Glass Close Capsule
 
     @ViewBuilder
-    private func scopedHostSwitcherToolbarMenu() -> some View {
-        Menu {
-            ForEach(store.fleet.hosts, id: \.hostId) { host in
-                let badge = OrbitSettingsHostBadge.transportLabel(for: host)
-                Toggle(
-                    "\(host.displayName) · \(badge)",
-                    isOn: Binding(
-                        get: { host.hostId == targetHostId },
-                        set: { selected in
-                            if selected {
-                                store.ui.settingsHostId = host.hostId
-                            }
-                        }
-                    )
-                )
-            }
+    private func closeSheetButton(palette: OrbitPalette) -> some View {
+        Button(action: onDismiss) {
+            Image(systemName: "xmark")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.fgSecondary)
+                .frame(width: 30, height: 30)
+                .orbitLiquidGlassCapsule(interactive: true)
+        }
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor()
+        .help("\(OrbitL10n.tr("Close")) (Esc)")
+        .accessibilityLabel(OrbitL10n.tr("Close"))
+    }
+
+    @ViewBuilder
+    private func scopedHostSwitcherToolbarMenu(palette: OrbitPalette) -> some View {
+        Button {
+            presentScopedHostMenu()
         } label: {
             HStack(spacing: 6) {
                 if let host = effectiveSettingsHost {
                     OrbitSettingsHostStatusDot(state: host.connectionState, size: 7)
                     Text(host.displayName)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
-                    Text("· \(OrbitSettingsHostBadge.transportLabel(for: host))")
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    if store.fleet.hosts.count > 1 {
+                        Text(OrbitSettingsHostBadge.transportLabel(for: host))
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                    }
                 } else {
                     Image(systemName: "desktopcomputer")
                         .symbolRenderingMode(.monochrome)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
                     Text(OrbitL10n.tr("No Host"))
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
                 }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(palette.fgMuted)
             }
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .orbitLiquidGlassCapsule(interactive: true)
+            .background(
+                OrbitAnchorNSViewProbe { view in
+                    hostMenuAnchorView = view
+                }
+            )
         }
-        .menuStyle(.borderlessButton)
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .orbitPointingHandCursor()
         .fixedSize()
         .help(OrbitL10n.tr("Inspect and configure a specific host without changing your active conversation"))
+    }
+
+    private func presentScopedHostMenu() {
+        let menu = NSMenu(title: OrbitL10n.tr("Hosts"))
+        var proxies: [OrbitSettingsHostMenuActionProxy] = []
+        for host in store.fleet.hosts {
+            let badge = OrbitSettingsHostBadge.transportLabel(for: host)
+            let proxy = OrbitSettingsHostMenuActionProxy {
+                store.ui.settingsHostId = host.hostId
+            }
+            proxies.append(proxy)
+            let item = NSMenuItem(
+                title: "\(host.displayName) · \(badge)",
+                action: #selector(OrbitSettingsHostMenuActionProxy.invoke(_:)),
+                keyEquivalent: ""
+            )
+            item.target = proxy
+            item.state = (host.hostId == targetHostId) ? .on : .off
+            menu.addItem(item)
+        }
+        defer { withExtendedLifetime(proxies) {} }
+        if let anchor = hostMenuAnchorView, anchor.window != nil {
+            let y: CGFloat = anchor.isFlipped ? (anchor.bounds.maxY + 6) : -6
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: y), in: anchor)
+        } else {
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
     }
 
     // MARK: - Row-Level Search Jump Pills
@@ -293,11 +410,6 @@ struct OrbitMacSettingsRootView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             OrbitLiquidGlassGroup(spacing: 6) {
                 HStack(spacing: 6) {
-                    Label(OrbitL10n.tr("Matches"), systemImage: "magnifyingglass")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.trailing, 2)
-
                     ForEach(hits) { hit in
                         let isActive = selectedSection == hit.section && highlightedSettingId == hit.settingId
                         Button {
@@ -328,7 +440,6 @@ struct OrbitMacSettingsRootView: View {
                 .padding(.vertical, 8)
             }
         }
-        .background(.bar)
     }
 
     private func jumpToSearchHit(_ hit: OrbitMacSettingsSearchRowHit) {
@@ -524,29 +635,99 @@ private struct OrbitMacSettingsSidebarRow: View {
     let section: OrbitMacSettingsSection
     let isSelected: Bool
     let sizing: OrbitMacNativeSidebarSizing
+    let palette: OrbitPalette
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: section.systemImage)
-                .symbolRenderingMode(.monochrome)
-                .font(.system(size: max(13, sizing.iconFontSize.rounded()), weight: isSelected ? .medium : .regular))
-                .foregroundStyle(
-                    isSelected
-                        ? HierarchicalShapeStyle.primary
-                        : HierarchicalShapeStyle.secondary
-                )
-                .frame(width: 18, alignment: .center)
+        let selectionFill = palette.isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.068)
+        let hoverFill = palette.isDark ? Color.white.opacity(0.055) : Color.black.opacity(0.035)
 
-            Text(section.title)
-                .font(.system(size: sizing.titleFontSize, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(HierarchicalShapeStyle.primary)
-                .lineLimit(1)
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: section.systemImage)
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: max(13, sizing.iconFontSize.rounded()), weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
+                    .frame(width: 18, alignment: .center)
 
-            Spacer(minLength: 0)
+                Text(section.title)
+                    .font(.system(size: sizing.titleFontSize, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? selectionFill : (isHovered ? hoverFill : Color.clear))
+            )
+            .contentShape(Rectangle())
         }
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
+        .orbitPointingHandCursor()
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
         .accessibilityElement(children: .combine)
-        .listItemTint(.monochrome)
+    }
+}
+
+/// Native sidebar translucent material backdrop for the sheet's left 240pt navigation rail.
+private struct OrbitSettingsSidebarMaterialBackground: NSViewRepresentable {
+    let isDark: Bool
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = .sidebar
+        v.blendingMode = .withinWindow
+        v.state = .active
+        return v
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = .sidebar
+        nsView.blendingMode = .withinWindow
+    }
+}
+
+/// Lightweight marker view so unit tests can measure the exact laid-out Settings sidebar width.
+final class OrbitSettingsSidebarColumnMarkerView: NSView {}
+
+private struct OrbitSettingsSidebarWidthProbe: NSViewRepresentable {
+    func makeNSView(context: Context) -> OrbitSettingsSidebarColumnMarkerView {
+        OrbitSettingsSidebarColumnMarkerView(frame: .zero)
+    }
+    func updateNSView(_ nsView: OrbitSettingsSidebarColumnMarkerView, context: Context) {}
+}
+
+private final class OrbitSettingsHostMenuActionProxy: NSObject {
+    private let handler: () -> Void
+    init(_ handler: @escaping () -> Void) {
+        self.handler = handler
+    }
+    @objc func invoke(_ sender: Any?) {
+        handler()
+    }
+}
+
+private struct OrbitAnchorNSViewProbe: NSViewRepresentable {
+    let onAttach: (NSView) -> Void
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async { onAttach(view) }
+        return view
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { onAttach(nsView) }
     }
 }
 

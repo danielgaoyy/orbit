@@ -216,7 +216,7 @@ final class OrbitMacVoicePlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate
 // MARK: - Thread-Safe Resource Box (macOS 14.0-Compatible Zero-Unsafe `deinit` Teardown)
 
 final class OrbitMacVoiceResourcesBox: @unchecked Sendable {
-    private struct Storage {
+    private final class Storage: @unchecked Sendable {
         var audioEngine: AVAudioEngine?
         var audioConfigObserver: NSObjectProtocol?
         var speechRecognizer: SFSpeechRecognizer?

@@ -66,13 +66,12 @@ struct OrbitAddHostFormSection: View {
                             .font(.system(size: 12, design: .monospaced))
                         Button(action: onPairWithUri) {
                             if isPairingUri {
-                                ProgressView().controlSize(.small)
+                                OrbitMacActivitySpinner(.compact)
                             } else {
                                 Text(OrbitL10n.tr("Pair Host"))
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                         .disabled(isPairingUri || pairingUriInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
@@ -96,13 +95,12 @@ struct OrbitAddHostFormSection: View {
                         Button(action: onSubmitCustomSshPair) {
                             let trimmedAlias = customSshAlias.trimmingCharacters(in: .whitespacesAndNewlines)
                             if pairingSshAlias == trimmedAlias, pairingSshAlias != nil {
-                                ProgressView().controlSize(.small)
+                                OrbitMacActivitySpinner(.compact)
                             } else {
                                 Text(OrbitL10n.tr("Deploy & Pair"))
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                         .disabled(pairingSshAlias != nil || customSshAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
@@ -144,7 +142,7 @@ struct OrbitAddHostFormSection: View {
                                     onPairSshConfigAlias(ssh.alias, ssh.port)
                                 } label: {
                                     if pairingSshAlias == ssh.alias {
-                                        ProgressView().controlSize(.mini)
+                                        OrbitMacActivitySpinner(.inline)
                                     } else {
                                         Text(alreadyPaired ? OrbitL10n.tr("Re-pair") : OrbitL10n.tr("Pair"))
                                     }
@@ -172,13 +170,12 @@ struct OrbitAddHostFormSection: View {
                     Spacer()
                     Button(action: onPairLocalMachine) {
                         if isPairingLocal {
-                            ProgressView().controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                         } else {
                             Label(OrbitL10n.tr("Pair Local Host"), systemImage: "laptopcomputer")
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .disabled(isPairingLocal || !hasDesktopBridge)
                 }
             }
@@ -240,7 +237,7 @@ struct OrbitConnectedHostMeshSection: View {
                         onSyncMeshPeers(host.hostId)
                     } label: {
                         if isSyncingMesh {
-                            ProgressView().controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                         } else {
                             Label(OrbitL10n.tr("Sync Fleet Peers"), systemImage: "arrow.triangle.2.circlepath")
                         }
@@ -251,7 +248,7 @@ struct OrbitConnectedHostMeshSection: View {
 
                 if isLoadingMesh && scopedMeshPeers.isEmpty {
                     HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                         Text(OrbitL10n.tr("Loading mesh peers…")).font(.caption).foregroundStyle(palette.fgMuted)
                     }
                 } else {
@@ -279,7 +276,7 @@ struct OrbitConnectedHostMeshSection: View {
                             onAddMeshPeer(host.hostId)
                         } label: {
                             if isAddingMeshPeer {
-                                ProgressView().controlSize(.mini)
+                                OrbitMacActivitySpinner(.inline)
                             } else {
                                 Text(OrbitL10n.tr("Add Peer"))
                             }

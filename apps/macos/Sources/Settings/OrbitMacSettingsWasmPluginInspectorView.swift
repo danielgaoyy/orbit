@@ -203,17 +203,18 @@ struct OrbitInstallPluginSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Install"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(trimmedSource.isEmpty || isSaving)
             }
         }
         .padding(20)
         .frame(width: 480)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 }
 
@@ -267,8 +268,7 @@ struct OrbitWasmPluginInspectorSheet: View {
                 }
                 Spacer()
                 Button(OrbitL10n.tr("Done"), action: onDismiss)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
             }
 
             if let inspectorError {
@@ -313,8 +313,7 @@ struct OrbitWasmPluginInspectorSheet: View {
                                     Button(OrbitL10n.tr("Invoke")) {
                                         Task { @MainActor in await invokeOp() }
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
+                                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                                     .disabled(isRunningOp || selectedOp.isEmpty)
                                 }
                                 TextEditor(text: $opArgsJson)
@@ -344,7 +343,7 @@ struct OrbitWasmPluginInspectorSheet: View {
                                     Text(OrbitL10n.tr("Live UI Slots"))
                                         .font(.system(size: 12, weight: .semibold))
                                     Spacer()
-                                    if isRenderingUi { ProgressView().controlSize(.small) }
+                                    if isRenderingUi { OrbitMacActivitySpinner(.compact) }
                                 }
                                 HStack(spacing: 8) {
                                     ForEach(plugin.manifest.uiSlots, id: \.title) { decl in
@@ -520,8 +519,7 @@ private struct PluginUiNodeView: View {
         case let .button(label, actionId, variant, payload):
             if variant == "primary" {
                 Button(label) { onAction(actionId, payload) }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
             } else {
                 Button(label) { onAction(actionId, payload) }
                     .controlSize(.small)

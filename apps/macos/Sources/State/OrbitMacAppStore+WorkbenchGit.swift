@@ -687,6 +687,8 @@ extension OrbitMacAppStore {
                     startPoint: startPoint
                 )
             }
+            let normCwd = OrbitProjectMatcher.normalizeProjectPath(targetCwd)
+            updateCachedGitBranch(hostId: targetHostId, repoPath: normCwd, branch: trimmed)
             showToast(
                 create
                     ? OrbitL10n.fmt("Created & switched to %@", trimmed)
@@ -695,11 +697,48 @@ extension OrbitMacAppStore {
             )
             await fetchGitBranches(hostId: targetHostId, cwd: targetCwd)
             await refreshGitReview(staged: false, hostId: targetHostId, cwd: targetCwd)
+            if let core = session?.core {
+                await fleet.refreshSidebar(core: core)
+            }
             return true
         } catch {
             lastActionError = error.localizedDescription
             showToast(error.localizedDescription, style: .error)
             return false
+        }
+    }
+
+    /// Synchronously patches cached Git branch metadata in `composerParity.gitReposCache`
+    /// (direct repo and any nested repo entry) so the new-conversation Composer bar reflects
+    /// branch checkouts with zero latency.
+    func updateCachedGitBranch(hostId: String, repoPath: String, branch: String) {
+        let normRepo = OrbitProjectMatcher.normalizeProjectPath(repoPath)
+        guard !hostId.isEmpty, !normRepo.isEmpty else { return }
+        let prefix = "\(hostId)::"
+        for (key, existing) in composerParity.gitReposCache where key.hasPrefix(prefix) {
+            let keyPath = String(key.dropFirst(prefix.count))
+            let updatedDirect = (keyPath == normRepo) ? branch : existing.gitBranch
+            var changed = (keyPath == normRepo && existing.gitBranch != branch)
+            let updatedNested = existing.nestedGitRepos.map { nested -> FfiNestedGitRepo in
+                if OrbitProjectMatcher.normalizeProjectPath(nested.path) == normRepo {
+                    if nested.gitBranch != branch { changed = true }
+                    return FfiNestedGitRepo(
+                        path: nested.path,
+                        relativePath: nested.relativePath,
+                        name: nested.name,
+                        gitBranch: branch
+                    )
+                }
+                return nested
+            }
+            if changed {
+                composerParity.gitReposCache[key] = FfiGitReposInspection(
+                    path: existing.path,
+                    isGitRepo: existing.isGitRepo,
+                    gitBranch: updatedDirect,
+                    nestedGitRepos: updatedNested
+                )
+            }
         }
     }
 }

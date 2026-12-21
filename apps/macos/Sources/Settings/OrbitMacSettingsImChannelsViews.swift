@@ -111,8 +111,7 @@ struct OrbitImChannelsSectionContent: View {
                 Button(action: onAdd) {
                     Label(OrbitL10n.tr("Add Channel"), systemImage: "plus")
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .orbitSettingsScrollAnchor("im.addChannel", highlightedId: highlightedSettingId)
             }
         } header: {
@@ -411,17 +410,18 @@ struct OrbitImChannelEditorSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Save Channel"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(isSaving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(20)
         .frame(width: 540, height: 610)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 
     private func buildRequest() -> OrbitWireUpsertImChannelRequest {
@@ -516,12 +516,12 @@ struct OrbitImChannelTestMessageSheet: View {
                     Task { @MainActor in await sendTest() }
                 } label: {
                     if isSending {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Send Test"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(
                     isSending
                         || targetChatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -531,6 +531,7 @@ struct OrbitImChannelTestMessageSheet: View {
         }
         .padding(20)
         .frame(width: 440)
+        .orbitSheetBackdropDismissDisabled(isSending)
     }
 
     private func sendTest() async {

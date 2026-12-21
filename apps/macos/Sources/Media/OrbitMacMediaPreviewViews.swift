@@ -175,7 +175,7 @@ final class OrbitMediaPlaybackClock {
 struct OrbitMacMediaPreviewSheetView: View {
     static let minZoom: CGFloat = 0.25
     static let maxZoom: CGFloat = 4.0
-    static let maxDecodedImagePixelDimension: Int = 8_192
+    nonisolated static let maxDecodedImagePixelDimension: Int = 8_192
 
     @Bindable var state: OrbitMacMediaPreviewControllerState
     let initialPlayer: AVPlayer?
@@ -479,8 +479,7 @@ struct OrbitMacMediaPreviewSheetView: View {
                 }
             } else if isLoading {
                 VStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.regular)
+                    OrbitMacActivitySpinner(.regular)
                     Text(OrbitL10n.tr("Loading image…"))
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.75))
@@ -518,8 +517,7 @@ struct OrbitMacMediaPreviewSheetView: View {
 
                         if isUpgradingFullRes {
                             HStack(spacing: 4) {
-                                ProgressView()
-                                    .controlSize(.mini)
+                                OrbitMacActivitySpinner(.inline)
                                 Text(OrbitL10n.tr("HD…"))
                                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                                     .foregroundStyle(palette.fgMuted)

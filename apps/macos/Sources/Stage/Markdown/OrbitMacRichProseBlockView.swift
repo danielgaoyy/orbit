@@ -459,6 +459,36 @@ struct OrbitMacRichProseBlockView: View, Equatable {
             && lhs.blocks == rhs.blocks
     }
 
+    static func proseSignature(
+        length: Int,
+        blocks: [FfiRichBlock],
+        baseFontSize: CGFloat,
+        codeFontSize: CGFloat,
+        bodyLineSpacing: CGFloat,
+        listLineSpacing: CGFloat,
+        compact: Bool,
+        isBubble: Bool,
+        isMutedTrace: Bool,
+        isDark: Bool,
+        highlightQuery: String,
+        subagentKeyTag: Int
+    ) -> Int {
+        var h = Hasher()
+        h.combine(length)
+        h.combine(blocks)
+        h.combine(baseFontSize)
+        h.combine(codeFontSize)
+        h.combine(bodyLineSpacing)
+        h.combine(listLineSpacing)
+        h.combine(compact)
+        h.combine(isBubble)
+        h.combine(isMutedTrace)
+        h.combine(isDark)
+        h.combine(highlightQuery)
+        h.combine(subagentKeyTag)
+        return h.finalize()
+    }
+
     var body: some View {
         let nsAttr = OrbitStageProseDocumentBuilder.buildAttributedString(
             blocks: blocks,
@@ -475,22 +505,20 @@ struct OrbitMacRichProseBlockView: View, Equatable {
             subagentKeyTag: subagentKeyTag
         )
         if nsAttr.length > 0 {
-            let sig: Int = {
-                var h = Hasher()
-                h.combine(nsAttr.length)
-                h.combine(blocks)
-                h.combine(baseFontSize)
-                h.combine(codeFontSize)
-                h.combine(bodyLineSpacing)
-                h.combine(listLineSpacing)
-                h.combine(compact)
-                h.combine(isBubble)
-                h.combine(isMutedTrace)
-                h.combine(palette.isDark)
-                h.combine(highlightQuery)
-                h.combine(subagentKeyTag)
-                return h.finalize()
-            }()
+            let sig = Self.proseSignature(
+                length: nsAttr.length,
+                blocks: blocks,
+                baseFontSize: baseFontSize,
+                codeFontSize: codeFontSize,
+                bodyLineSpacing: bodyLineSpacing,
+                listLineSpacing: listLineSpacing,
+                compact: compact,
+                isBubble: isBubble,
+                isMutedTrace: isMutedTrace,
+                isDark: palette.isDark,
+                highlightQuery: highlightQuery,
+                subagentKeyTag: subagentKeyTag
+            )
             OrbitMacInteractiveInlineTextView(
                 attributed: nsAttr,
                 signature: sig,

@@ -373,7 +373,7 @@ extension OrbitMacAutomationsView {
                         }
                         Spacer()
                         if isLoadingRuns {
-                            ProgressView().controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                         }
                     }
                     .contentShape(Rectangle())

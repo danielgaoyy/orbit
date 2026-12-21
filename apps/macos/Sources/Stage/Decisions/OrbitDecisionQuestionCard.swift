@@ -72,7 +72,7 @@ struct OrbitDecisionQuestionCard: View {
             OrbitMacHairline()
 
             // Questions list
-            ScrollView(.vertical, showsIndicators: true) {
+            OrbitMacBoundedScrollBox(maxHeight: 300) {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(Array(questions.enumerated()), id: \.element.id) { qIdx, q in
                         questionSection(q, qIdx: qIdx)
@@ -81,7 +81,6 @@ struct OrbitDecisionQuestionCard: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
             }
-            .frame(maxHeight: 300)
 
             OrbitMacHairline()
 
@@ -114,13 +113,13 @@ struct OrbitDecisionQuestionCard: View {
                 } label: {
                     HStack(spacing: 5) {
                         if isSubmitting {
-                            ProgressView().controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                         }
                         Text(isSubmitting ? OrbitL10n.tr("Submitting…") : OrbitL10n.tr("Submit"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                .orbitPointingHandCursor(canSubmit && !isSubmitting)
                 .disabled(!canSubmit || isSubmitting)
             }
             .padding(.horizontal, 14)

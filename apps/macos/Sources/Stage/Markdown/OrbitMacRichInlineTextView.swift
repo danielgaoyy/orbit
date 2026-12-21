@@ -127,6 +127,9 @@ private final class OrbitInlinePillLayoutManager: NSLayoutManager {
         }
 
         // 3. Rounded inline-code capsules with hairline borders.
+        //    Use per-line tight glyph bounds rather than `enumerateEnclosingRects` so wrapped
+        //    inline code inside list items / blockquotes respects `headIndent` and never protrudes
+        //    into the left bullet margin or stretches across trailing line whitespace.
         storage.enumerateAttribute(.orbitInlineCodePill, in: charRange, options: []) { value, attrRange, _ in
             guard value != nil else { return }
             let isHoveredLink = hoveredPillRange.map { NSIntersectionRange($0, attrRange).length > 0 } ?? false
@@ -143,21 +146,14 @@ private final class OrbitInlinePillLayoutManager: NSLayoutManager {
             let pillGlyphRange = glyphRange(forCharacterRange: attrRange, actualCharacterRange: nil)
             guard pillGlyphRange.length > 0 else { return }
 
-            enumerateEnclosingRects(
-                forGlyphRange: pillGlyphRange,
-                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
-                in: textContainers[0]
-            ) { rect, _ in
-                guard rect.width > 0.5, rect.height > 0.5 else { return }
-                let minX = max(origin.x, rect.minX + origin.x - 2.0)
-                let maxX = rect.maxX + origin.x + 2.0
-                let verticalInset = min(2.5, max(1.0, (rect.height - 17.0) * 0.4))
-                let pillRect = NSRect(
-                    x: minX,
-                    y: rect.minY + origin.y + verticalInset,
-                    width: max(2, maxX - minX),
-                    height: max(4, rect.height - verticalInset * 2.0)
-                )
+            let pillRects = OrbitInlineCodePillLayout.pillRects(
+                in: self,
+                textContainer: textContainers[0],
+                textStorage: storage,
+                glyphRange: pillGlyphRange,
+                origin: origin
+            )
+            for pillRect in pillRects {
                 let path = NSBezierPath(roundedRect: pillRect, xRadius: 4.5, yRadius: 4.5)
                 fillColor.setFill()
                 path.fill()
@@ -166,6 +162,65 @@ private final class OrbitInlinePillLayoutManager: NSLayoutManager {
                 path.stroke()
             }
         }
+    }
+}
+
+/// Computes tight per-line rounded capsule rects for inline-code glyph ranges in TextKit 1.
+/// Preserves paragraph `headIndent` on wrapped continuation lines and trims soft-wrap trailing
+/// spaces on intermediate lines so pills never bleed into bullet margins or overextend right.
+@MainActor
+enum OrbitInlineCodePillLayout {
+    static func pillRects(
+        in layoutManager: NSLayoutManager,
+        textContainer: NSTextContainer,
+        textStorage: NSTextStorage,
+        glyphRange pillGlyphRange: NSRange,
+        origin: NSPoint
+    ) -> [NSRect] {
+        guard pillGlyphRange.length > 0 else { return [] }
+        let nsText = textStorage.string as NSString
+        let totalLength = nsText.length
+        let pillMaxGlyph = NSMaxRange(pillGlyphRange)
+        var results: [NSRect] = []
+
+        layoutManager.enumerateLineFragments(forGlyphRange: pillGlyphRange) { _, _, _, lineGlyphRange, _ in
+            var segment = NSIntersectionRange(pillGlyphRange, lineGlyphRange)
+            guard segment.length > 0 else { return }
+
+            // On intermediate wrapped lines, trim trailing soft-wrap whitespace so the capsule
+            // hugs the final visible glyph instead of extending an empty gray tail.
+            if NSMaxRange(segment) < pillMaxGlyph {
+                while segment.length > 0 {
+                    let lastGlyph = NSMaxRange(segment) - 1
+                    let charIdx = layoutManager.characterIndexForGlyph(at: lastGlyph)
+                    guard charIdx < totalLength else { break }
+                    let ch = nsText.character(at: charIdx)
+                    if ch == 0x20 || ch == 0x09 {
+                        segment.length -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            guard segment.length > 0 else { return }
+
+            let glyphRect = layoutManager.boundingRect(forGlyphRange: segment, in: textContainer)
+            guard glyphRect.width > 0.5, glyphRect.height > 0.5 else { return }
+
+            let horizontalPad: CGFloat = 2.0
+            let minX = max(origin.x, glyphRect.minX + origin.x - horizontalPad)
+            let maxX = glyphRect.maxX + origin.x + horizontalPad
+            let verticalInset = min(2.5, max(1.0, (glyphRect.height - 17.0) * 0.4))
+            results.append(
+                NSRect(
+                    x: minX,
+                    y: glyphRect.minY + origin.y + verticalInset,
+                    width: max(2.0, maxX - minX),
+                    height: max(4.0, glyphRect.height - verticalInset * 2.0)
+                )
+            )
+        }
+        return results
     }
 }
 
@@ -192,6 +247,9 @@ final class OrbitInlineLinkTextView: NSTextView {
             if let lm = layoutManager as? OrbitInlinePillLayoutManager {
                 lm.isDark = isDarkAppearance
             }
+            if oldValue != isDarkAppearance {
+                needsDisplay = true
+            }
         }
     }
 
@@ -203,10 +261,10 @@ final class OrbitInlineLinkTextView: NSTextView {
         let size: CGSize
     }
 
-    private static let maxMeasuredCacheSlots = 4
+    private static let maxMeasuredCacheSlots = 8
     private static let sharedMeasuredSizeCache: NSCache<NSString, NSValue> = {
         let c = NSCache<NSString, NSValue>()
-        c.countLimit = 2_000
+        c.countLimit = 4_000
         return c
     }()
     private static let sharedCachePurgeRegistration: Void = {
@@ -217,14 +275,93 @@ final class OrbitInlineLinkTextView: NSTextView {
         }
     }()
     private var hoverTrackingArea: NSTrackingArea?
+    private(set) var hasInteractiveLinks: Bool = false
+    var hasCustomHoverTrackingArea: Bool { hoverTrackingArea != nil }
     private var hoveredLinkRange: NSRange?
     private var hasAppliedContent: Bool = false
     private var appliedContentSignature: Int = 0
     private var appliedContentLength: Int = -1
     private var measuredSizeCache: [MeasuredCacheSlot] = []
+    /// Cached single-line / unwrapped natural bounds for the active content signature.
+    /// Any proposed `targetWidth >= naturalBounds.width` can return immediately in O(1)
+    /// without invoking `NSLayoutManager.ensureLayout(for:)` during window resizes.
+    private var cachedNaturalUnwrappedSize: (signature: Int, length: Int, size: CGSize)? = nil
+
+    private static let scratchMeasureStorage = NSTextStorage()
+    private static let scratchMeasureLayoutManager: NSLayoutManager = {
+        let lm = NSLayoutManager()
+        lm.allowsNonContiguousLayout = false
+        scratchMeasureStorage.addLayoutManager(lm)
+        lm.addTextContainer(scratchMeasureContainer)
+        return lm
+    }()
+    private static let scratchMeasureContainer: NSTextContainer = {
+        let tc = NSTextContainer(containerSize: NSSize(width: 10_000, height: CGFloat.greatestFiniteMagnitude))
+        tc.lineFragmentPadding = 0
+        tc.widthTracksTextView = false
+        return tc
+    }()
 
     static func clearSharedMeasuredSizeCache() {
         sharedMeasuredSizeCache.removeAllObjects()
+    }
+
+    static func hasCachedMeasuredSize(signature: Int, length: Int, forWidth targetWidth: CGFloat) -> Bool {
+        let bucketedWidth = max(1, targetWidth.rounded(.up))
+        let sharedKey = "\(signature)|\(length)|\(Int(bucketedWidth))" as NSString
+        return sharedMeasuredSizeCache.object(forKey: sharedKey) != nil
+    }
+
+    /// Pre-measures `attributed` into `sharedMeasuredSizeCache` using a single reusable scratch
+    /// TextKit pipeline (zero `NSTextView` allocation) so newly prepended historical turns hit
+    /// O(1) cached heights on their very first SwiftUI layout frame.
+    static func prewarmMeasuredSize(
+        attributed: NSAttributedString,
+        signature: Int,
+        forWidth targetWidth: CGFloat,
+        minHeight: CGFloat
+    ) {
+        _ = sharedCachePurgeRegistration
+        let length = attributed.length
+        guard length > 0, targetWidth.isFinite, targetWidth > 1 else { return }
+        let bucketedWidth = max(1, targetWidth.rounded(.up))
+        let sharedKey = "\(signature)|\(length)|\(Int(bucketedWidth))" as NSString
+        if sharedMeasuredSizeCache.object(forKey: sharedKey) != nil {
+            return
+        }
+        let lm = scratchMeasureLayoutManager
+        let tc = scratchMeasureContainer
+        if abs(tc.containerSize.width - bucketedWidth) > 0.5 {
+            tc.containerSize = NSSize(width: bucketedWidth, height: CGFloat.greatestFiniteMagnitude)
+        }
+        scratchMeasureStorage.setAttributedString(attributed)
+        lm.ensureLayout(for: tc)
+        let glyphCount = lm.numberOfGlyphs
+        guard glyphCount > 0 else {
+            scratchMeasureStorage.setAttributedString(NSAttributedString())
+            return
+        }
+        var maxLineX: CGFloat = 0
+        var maxLineY: CGFloat = 0
+        var glyphIdx = 0
+        var effectiveRange = NSRange(location: 0, length: 0)
+        while glyphIdx < glyphCount {
+            let used = lm.lineFragmentUsedRect(forGlyphAt: glyphIdx, effectiveRange: &effectiveRange)
+            maxLineX = max(maxLineX, used.maxX)
+            maxLineY = max(maxLineY, used.maxY)
+            let next = NSMaxRange(effectiveRange)
+            if next <= glyphIdx { break }
+            glyphIdx = next
+        }
+        let usedFallback = lm.usedRect(for: tc)
+        let rawWidth = ceil(maxLineX) + 4
+        let rawHeight = max(minHeight, ceil(max(maxLineY, usedFallback.maxY)))
+        let measured = CGSize(
+            width: max(1, min(bucketedWidth, rawWidth)),
+            height: rawHeight
+        )
+        sharedMeasuredSizeCache.setObject(NSValue(size: measured), forKey: sharedKey)
+        scratchMeasureStorage.setAttributedString(NSAttributedString())
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -241,6 +378,22 @@ final class OrbitInlineLinkTextView: NSTextView {
         return lineRect.minY + glyphBaseline - baselineOffset
     }
 
+    private static func containsLinkAttribute(in attributed: NSAttributedString) -> Bool {
+        guard attributed.length > 0 else { return false }
+        var found = false
+        attributed.enumerateAttribute(
+            .link,
+            in: NSRange(location: 0, length: attributed.length),
+            options: []
+        ) { value, _, stop in
+            if value != nil {
+                found = true
+                stop.pointee = true
+            }
+        }
+        return found
+    }
+
     func applyAttributedContent(_ attributed: NSAttributedString, signature: Int, isDark: Bool) {
         isDarkAppearance = isDark
         let nextLength = attributed.length
@@ -254,27 +407,43 @@ final class OrbitInlineLinkTextView: NSTextView {
         appliedContentSignature = signature
         appliedContentLength = nextLength
         measuredSizeCache.removeAll(keepingCapacity: true)
+        cachedNaturalUnwrappedSize = nil
         textStorage?.setAttributedString(attributed)
+        let nextHasLinks = Self.containsLinkAttribute(in: attributed)
+        if hasInteractiveLinks != nextHasLinks {
+            hasInteractiveLinks = nextHasLinks
+            syncHoverTrackingArea()
+        }
         invalidateIntrinsicContentSize()
         needsDisplay = true
     }
 
-    /// Measures tight glyph bounds for `targetWidth` with a 4-slot local ring cache plus a
-    /// process-wide bounded `NSCache` so SwiftUI's alternating `width: nil` (`10_000`) and finite
-    /// `width` probes — as well as return conversation switches — hit cache in O(1) without
-    /// thrashing `NSLayoutManager.ensureLayout(for:)`.
+    /// Measures tight glyph bounds for `targetWidth` with:
+    /// 1. O(1) natural unwrapped width short-circuit (wide resizes never re-layout short blocks);
+    /// 2. Live-resize width bucketing (`4pt` during `inLiveResize`, `1pt` at rest) to eliminate
+    ///    sub-pixel `NSLayoutManager.ensureLayout(for:)` storms across every mounted turn;
+    /// 3. 8-slot local ring cache + bounded shared `NSCache`.
     func measureTightSize(forWidth targetWidth: CGFloat, minHeight: CGFloat) -> CGSize {
         _ = Self.sharedCachePurgeRegistration
-        let widthBucket = Int((targetWidth * 2).rounded())
+        if let natural = cachedNaturalUnwrappedSize,
+           natural.signature == appliedContentSignature,
+           natural.length == appliedContentLength,
+           targetWidth >= natural.size.width {
+            return CGSize(width: natural.size.width, height: max(minHeight, natural.size.height))
+        }
+        let isLiveResize = window?.inLiveResize == true
+        let bucketStep: CGFloat = isLiveResize ? 4.0 : 1.0
+        let bucketedWidth = max(1, (targetWidth / bucketStep).rounded(.up) * bucketStep)
+        let widthBucket = Int(bucketedWidth) | (isLiveResize ? 0x4000_0000 : 0)
         if let cached = measuredSizeCache.first(where: {
             $0.signature == appliedContentSignature && $0.widthBucket == widthBucket
         }) {
-            return CGSize(width: cached.size.width, height: max(minHeight, cached.size.height))
+            return CGSize(width: min(targetWidth, cached.size.width), height: max(minHeight, cached.size.height))
         }
-        let sharedKey = "\(appliedContentSignature)|\(appliedContentLength)|\(widthBucket)" as NSString
+        let sharedKey = "\(appliedContentSignature)|\(appliedContentLength)|\(Int(bucketedWidth))" as NSString
         if let sharedHit = Self.sharedMeasuredSizeCache.object(forKey: sharedKey) {
             let sz = sharedHit.sizeValue
-            let clamped = CGSize(width: sz.width, height: max(minHeight, sz.height))
+            let clamped = CGSize(width: min(targetWidth, sz.width), height: max(minHeight, sz.height))
             if measuredSizeCache.count >= Self.maxMeasuredCacheSlots {
                 measuredSizeCache.removeFirst()
             }
@@ -282,7 +451,7 @@ final class OrbitInlineLinkTextView: NSTextView {
                 MeasuredCacheSlot(
                     signature: appliedContentSignature,
                     widthBucket: widthBucket,
-                    size: clamped
+                    size: sz
                 )
             )
             return clamped
@@ -292,12 +461,12 @@ final class OrbitInlineLinkTextView: NSTextView {
         }
         isMeasuringLayout = true
         defer {
-            if bounds.width > 1.0 && abs(tc.containerSize.width - bounds.width) > 0.5 {
+            if !isLiveResize && bounds.width > 1.0 && abs(tc.containerSize.width - bounds.width) > 0.5 {
                 tc.containerSize = NSSize(width: bounds.width, height: CGFloat.greatestFiniteMagnitude)
             }
             isMeasuringLayout = false
         }
-        let targetContainerWidth = max(1, targetWidth)
+        let targetContainerWidth = max(1, isLiveResize ? bucketedWidth : targetWidth)
         if abs(tc.containerSize.width - targetContainerWidth) > 0.5 {
             tc.containerSize = NSSize(width: targetContainerWidth, height: CGFloat.greatestFiniteMagnitude)
         }
@@ -309,21 +478,35 @@ final class OrbitInlineLinkTextView: NSTextView {
         }
         var maxLineX: CGFloat = 0
         var maxLineY: CGFloat = 0
+        var lineCount = 0
         var glyphIdx = 0
         var effectiveRange = NSRange(location: 0, length: 0)
         while glyphIdx < glyphCount {
             let used = lm.lineFragmentUsedRect(forGlyphAt: glyphIdx, effectiveRange: &effectiveRange)
             maxLineX = max(maxLineX, used.maxX)
             maxLineY = max(maxLineY, used.maxY)
+            lineCount += 1
             let next = NSMaxRange(effectiveRange)
             if next <= glyphIdx { break }
             glyphIdx = next
         }
         let usedFallback = lm.usedRect(for: tc)
+        let rawWidth = ceil(maxLineX) + 4
+        let rawHeight = max(minHeight, ceil(max(maxLineY, usedFallback.maxY)))
         let measured = CGSize(
-            width: max(1, min(targetWidth, ceil(maxLineX) + 4)),
-            height: max(minHeight, ceil(max(maxLineY, usedFallback.maxY)))
+            width: max(1, min(bucketedWidth, rawWidth)),
+            height: rawHeight
         )
+        // A single-line block with no hard newline and spare room on the right is guaranteed
+        // to keep the exact same size for every wider width proposal.
+        if lineCount == 1 && rawWidth + 2 < targetContainerWidth,
+           let s = textStorage?.string, !s.contains("\n") {
+            cachedNaturalUnwrappedSize = (
+                signature: appliedContentSignature,
+                length: appliedContentLength,
+                size: CGSize(width: max(1, rawWidth), height: rawHeight)
+            )
+        }
         if measuredSizeCache.count >= Self.maxMeasuredCacheSlots {
             measuredSizeCache.removeFirst()
         }
@@ -334,23 +517,33 @@ final class OrbitInlineLinkTextView: NSTextView {
                 size: measured
             )
         )
-        Self.sharedMeasuredSizeCache.setObject(NSValue(size: measured), forKey: sharedKey)
-        return measured
+        if !isLiveResize || abs(bucketedWidth - targetWidth) <= 1.0 {
+            Self.sharedMeasuredSizeCache.setObject(NSValue(size: measured), forKey: sharedKey)
+        }
+        return CGSize(width: min(targetWidth, measured.width), height: measured.height)
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = hoverTrackingArea {
+        syncHoverTrackingArea()
+    }
+
+    private func syncHoverTrackingArea() {
+        if hasInteractiveLinks {
+            if hoverTrackingArea == nil {
+                let area = NSTrackingArea(
+                    rect: .zero,
+                    options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                    owner: self,
+                    userInfo: nil
+                )
+                addTrackingArea(area)
+                hoverTrackingArea = area
+            }
+        } else if let existing = hoverTrackingArea {
             removeTrackingArea(existing)
+            hoverTrackingArea = nil
         }
-        let area = NSTrackingArea(
-            rect: .zero,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        hoverTrackingArea = area
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -364,8 +557,13 @@ final class OrbitInlineLinkTextView: NSTextView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        if OrbitStageLiveScrollTracker.shared.isLiveScrolling(enclosing: self) {
+        if OrbitMacScrollPhysicsController.shared.isActivelyScrolling
+            || OrbitStageLiveScrollTracker.shared.isLiveScrolling(enclosing: self) {
             clearHoverLinkState()
+            return
+        }
+        guard hasInteractiveLinks else {
+            super.mouseMoved(with: event)
             return
         }
         let pt = convert(event.locationInWindow, from: nil)
@@ -570,6 +768,7 @@ struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
         let storage = NSTextStorage()
         let layoutManager = OrbitInlinePillLayoutManager()
         layoutManager.isDark = isDark
+        layoutManager.allowsNonContiguousLayout = true
         storage.addLayoutManager(layoutManager)
 
         let container = NSTextContainer(containerSize: NSSize(width: 10_000, height: CGFloat.greatestFiniteMagnitude))
@@ -579,6 +778,8 @@ struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
 
         let tv = OrbitInlineLinkTextView(frame: .zero, textContainer: container)
         layoutManager.ownerTextView = tv
+        tv.wantsLayer = true
+        tv.layerContentsRedrawPolicy = .onSetNeedsDisplay
         tv.isEditable = false
         tv.isSelectable = true
         tv.drawsBackground = false

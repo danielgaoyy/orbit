@@ -310,9 +310,7 @@ struct OrbitOverviewSideQuestionRow: View {
         Button(action: onSelect) {
             HStack(spacing: 7) {
                 if isStreaming {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.7)
+                    OrbitMacActivitySpinner(.inline)
                         .frame(width: 15, height: 15)
                 } else {
                     Image(systemName: "bubble.left.and.text.bubble.right")

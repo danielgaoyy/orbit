@@ -102,7 +102,7 @@ struct OrbitScopedAgentComposerDock: View {
 
                         if isStagingAttachment {
                             HStack(spacing: 4) {
-                                ProgressView().controlSize(.mini)
+                                OrbitMacActivitySpinner(.inline)
                                 Text(OrbitL10n.tr("Staging…"))
                                     .font(.system(size: 11))
                                     .foregroundStyle(palette.fgMuted)

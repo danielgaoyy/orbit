@@ -111,7 +111,12 @@ struct OrbitMacInlineAgentMessageCard: View {
                     }
                     .buttonStyle(.plain)
                     .onHover { hovering in
-                        isHeaderHovered = hovering
+                        if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                            return
+                        }
+                        if isHeaderHovered != hovering {
+                            isHeaderHovered = hovering
+                        }
                     }
 
                     if let onSelectSource = router.onSelectSourceSession,
@@ -305,7 +310,12 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in
-                    isHeaderHovered = hovering
+                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                        return
+                    }
+                    if isHeaderHovered != hovering {
+                        isHeaderHovered = hovering
+                    }
                 }
 
                 if let onSelectSource = router.onSelectSourceSession,
@@ -416,9 +426,7 @@ struct OrbitMacInlinePermissionCheckpointBar: View {
                 }
 
                 if isSubmitting {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.75)
+                    OrbitMacActivitySpinner(.inline)
                         .frame(width: 14, height: 14)
                 }
 
@@ -442,8 +450,8 @@ struct OrbitMacInlinePermissionCheckpointBar: View {
                         onDecision: onDecision
                     )
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                .orbitPointingHandCursor(!isSubmitting)
                 .disabled(isSubmitting)
             } else {
                 Button(OrbitL10n.tr("Inspect")) {

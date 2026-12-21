@@ -19,8 +19,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
     @State private var roleModeBySlug: [String: String] = [:]
 
     @State private var customSourceUrl: String = ""
-    @State private var rawJsonDraft: String = ""
-    @State private var isAdvancedJsonExpanded: Bool = false
     @State private var isLoading: Bool = false
     @State private var isSaving: Bool = false
     @State private var isPullingRecommended: Bool = false
@@ -79,7 +77,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
             if let hid = resolvedHostId {
                 VStack(spacing: 0) {
                     headerToolbar(hostId: hid)
-                    OrbitMacHairline()
                     if let errorMessage {
                         OrbitSettingsFeedbackBanner(
                             message: errorMessage,
@@ -96,7 +93,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                             tierOverridesSection
                             canonicalRolesSection
                             recommendedSourceSection(hostId: hid)
-                            advancedJsonSection(hostId: hid)
                         }
                         .formStyle(.grouped)
                     }
@@ -122,45 +118,42 @@ public struct OrbitMacSettingsTaskRoutingView: View {
     }
 
     private func headerToolbar(hostId: String) -> some View {
-        HStack(spacing: 10) {
-            if let snap = snapshot {
-                OrbitSettingsStatusBadge(
-                    text: OrbitL10n.fmt("%d ready providers", snap.ready_provider_count),
-                    tone: snap.ready_provider_count > 0 ? .success : .warning
-                )
-                OrbitSettingsStatusBadge(
-                    text: OrbitL10n.fmt("%d families", snap.distinct_family_count),
-                    tone: .info
-                )
+        OrbitSettingsSubTabBar {
+            HStack(spacing: 6) {
+                if let snap = snapshot {
+                    OrbitSettingsStatusBadge(
+                        text: OrbitL10n.fmt("%d ready providers", snap.ready_provider_count),
+                        tone: snap.ready_provider_count > 0 ? .success : .warning
+                    )
+                    OrbitSettingsStatusBadge(
+                        text: OrbitL10n.fmt("%d families", snap.distinct_family_count),
+                        tone: .info
+                    )
+                }
+                let overrideCount = countCustomOverridesIncludingEffort()
+                if overrideCount > 0 {
+                    OrbitSettingsStatusBadge(
+                        text: OrbitL10n.fmt("%d custom overrides", overrideCount),
+                        tone: .warning
+                    )
+                }
             }
-            let overrideCount = countCustomOverridesIncludingEffort()
-            if overrideCount > 0 {
-                OrbitSettingsStatusBadge(
-                    text: OrbitL10n.fmt("%d custom overrides", overrideCount),
-                    tone: .warning
-                )
-            }
-            Spacer()
+        } trailing: {
             if isLoading || isSaving || isPullingRecommended {
-                ProgressView().controlSize(.small)
+                OrbitMacActivitySpinner(.compact)
             }
             if hasAnyCustomOverrides {
                 Button(OrbitL10n.tr("Reset Overrides")) {
                     domainPolicy = OrbitTaskRoutingModel.buildResetPolicy(domainPolicy)
-                    syncRawJsonDraft()
                 }
                 .controlSize(.small)
             }
             Button(OrbitL10n.tr("Save Policy")) {
                 Task { @MainActor in await saveCurrentPolicy(hostId: hostId) }
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
             .disabled(isSaving)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
-        .background(.bar)
     }
 
     private func countCustomOverridesIncludingEffort() -> Int {
@@ -175,7 +168,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
     private var overviewAndPresetSection: some View {
         Section {
             Toggle(OrbitL10n.tr("Enable 10-Role Subagent Auto-Routing"), isOn: $domainPolicy.enabled)
-                .onChange(of: domainPolicy.enabled) { _, _ in syncRawJsonDraft() }
 
             Picker(
                 OrbitL10n.tr("Routing Preset"),
@@ -183,7 +175,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                     get: { domainPolicy.preset },
                     set: { nextPreset in
                         domainPolicy = OrbitTaskRoutingModel.buildPresetPolicy(domainPolicy, preset: nextPreset)
-                        syncRawJsonDraft()
                     }
                 )
             ) {
@@ -245,7 +236,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                             ? nil
                             : OrbitModelRouteOverride(provider: prov, model: nil, effort: selectedEffort)
                         domainPolicy = OrbitTaskRoutingModel.buildTierOverridePolicy(domainPolicy, tier: tier, selection: next)
-                        syncRawJsonDraft()
                     }
                 )) {
                     Text(OrbitL10n.tr("Auto")).tag("__auto__")
@@ -271,7 +261,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                                 effort: selectedEffort
                             )
                             domainPolicy = OrbitTaskRoutingModel.buildTierOverridePolicy(domainPolicy, tier: tier, selection: next)
-                            syncRawJsonDraft()
                         }
                     )) {
                         Text(OrbitL10n.tr("Provider Default")).tag("")
@@ -294,7 +283,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                                 effort: eff
                             )
                             domainPolicy = OrbitTaskRoutingModel.buildTierOverridePolicy(domainPolicy, tier: tier, selection: next)
-                            syncRawJsonDraft()
                         }
                     )) {
                         Text(OrbitL10n.tr("Auto Effort")).tag(OrbitReasoningEffort?.none)
@@ -400,7 +388,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                                 )
                             )
                         }
-                        syncRawJsonDraft()
                     }
                 )) {
                     Text(OrbitL10n.tr("Auto")).tag("__auto__")
@@ -429,7 +416,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                                     effort: selectedEffort
                                 )
                             )
-                            syncRawJsonDraft()
                         }
                     )) {
                         Text(OrbitL10n.tr("Auto Model")).tag("")
@@ -477,7 +463,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                             )
                             domainPolicy.preset = .custom
                         }
-                        syncRawJsonDraft()
                     }
                 )) {
                     Text(OrbitL10n.tr("Auto Effort")).tag(OrbitReasoningEffort?.none)
@@ -524,32 +509,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
             }
         } header: {
             Text(OrbitL10n.tr("Recommended Routing Baseline"))
-        }
-    }
-
-    @ViewBuilder
-    private func advancedJsonSection(hostId: String) -> some View {
-        Section {
-            DisclosureGroup(OrbitL10n.tr("Advanced Raw Policy JSON"), isExpanded: $isAdvancedJsonExpanded) {
-                VStack(alignment: .leading, spacing: 8) {
-                    TextEditor(text: $rawJsonDraft)
-                        .font(.system(size: 11, design: .monospaced))
-                        .frame(minHeight: 160)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(palette.borderDefault, lineWidth: 0.5)
-                        )
-                    HStack {
-                        Spacer()
-                        Button(OrbitL10n.tr("Apply Raw JSON")) {
-                            Task { @MainActor in await saveRawJson(hostId: hostId, json: rawJsonDraft) }
-                        }
-                        .controlSize(.small)
-                        .disabled(isSaving || rawJsonDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-                .padding(.top, 6)
-            }
         }
     }
 
@@ -624,7 +583,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
                 )
             }
         )
-        syncRawJsonDraft()
     }
 
     private func buildWirePolicy() -> WireTaskRoutingPolicy {
@@ -655,15 +613,6 @@ public struct OrbitMacSettingsTaskRoutingView: View {
             },
             project_pins: projectPins
         )
-    }
-
-    private func syncRawJsonDraft() {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(buildWirePolicy()),
-           let text = String(data: data, encoding: .utf8) {
-            rawJsonDraft = text
-        }
     }
 
     private func reloadPolicyFromHost(hostId: String) async {

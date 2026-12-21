@@ -368,7 +368,7 @@ struct OrbitDecisionPermissionCard: View {
                     } label: {
                         HStack(spacing: 5) {
                             if isBatchSubmitting {
-                                ProgressView().controlSize(.mini)
+                                OrbitMacActivitySpinner(.inline)
                             } else {
                                 Image(systemName: "checkmark.circle.badge.questionmark")
                                     .font(.system(size: 12, weight: .medium))
@@ -401,7 +401,7 @@ struct OrbitDecisionPermissionCard: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     if isSubmittingThis {
-                                        ProgressView().controlSize(.mini)
+                                        OrbitMacActivitySpinner(.inline)
                                     }
                                     Text(label)
                                     if !isSubmittingThis && !guardianRequiresHuman {
@@ -409,8 +409,8 @@ struct OrbitDecisionPermissionCard: View {
                                     }
                                 }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                            .orbitPointingHandCursor(!isBusy)
                             .disabled(isBusy)
                         } else if isAlways {
                             Button {
@@ -418,7 +418,7 @@ struct OrbitDecisionPermissionCard: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     if isSubmittingThis {
-                                        ProgressView().controlSize(.mini)
+                                        OrbitMacActivitySpinner(.inline)
                                     }
                                     Text(label)
                                     if !isSubmittingThis && isPrimaryAlways {
@@ -435,7 +435,7 @@ struct OrbitDecisionPermissionCard: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     if isSubmittingThis {
-                                        ProgressView().controlSize(.mini)
+                                        OrbitMacActivitySpinner(.inline)
                                     }
                                     Text(label)
                                     if !isSubmittingThis && isPrimaryDeny {

@@ -78,6 +78,7 @@ struct OrbitMacMenuBarHUDView: View {
             .padding(.vertical, 10)
 
             OrbitMacHairline()
+                .opacity(0.65)
 
             ScrollView {
                 OrbitLiquidGlassGroup(spacing: 8) {
@@ -152,8 +153,10 @@ struct OrbitMacMenuBarHUDView: View {
                     .padding(12)
                 }
             }
+            .orbitGlassScrollEdgeEffect(.vertical)
 
             OrbitMacHairline()
+                .opacity(0.65)
 
             // Quick Actions Footer (dynamic customizable shortcuts via `store.shortcuts`)
             VStack(spacing: 2) {
@@ -218,7 +221,7 @@ struct OrbitMacMenuBarHUDView: View {
             }
             .padding(8)
         }
-        .background(palette.drawer.opacity(0.75))
+        .background(palette.isDark ? Color.clear : palette.drawer.opacity(0.35))
         .environment(\.orbitPalette, palette)
         .task(id: attentionFetchSignature) {
             await hydratePendingApprovals(for: attention)
@@ -307,12 +310,11 @@ struct OrbitMacMenuBarHUDView: View {
                             decision: allowToken
                         )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                    .orbitPointingHandCursor(!isResolving)
                     .disabled(isResolving)
                 } else if approval == nil && isHydratingApprovals {
-                    ProgressView()
-                        .controlSize(.mini)
+                    OrbitMacActivitySpinner(.inline)
                 }
             }
             .frame(minHeight: 22)

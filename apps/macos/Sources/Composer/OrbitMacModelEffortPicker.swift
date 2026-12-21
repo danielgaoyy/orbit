@@ -4,7 +4,7 @@ import OrbitAppleDesign
 import OrbitCoreFFI
 import SwiftUI
 
-// MARK: - Rich Native macOS Liquid Glass Model / Orchestrator / Custom Agents / Hermes / Profiles Popover
+// MARK: - Unified Option-A Native macOS Popover (Single-Line Models + Inline Effort Bar + Equal-Standing Draft Providers)
 
 struct OrbitMacModelEffortPopoverView: View {
     @Bindable var store: OrbitMacAppStore
@@ -19,10 +19,8 @@ struct OrbitMacModelEffortPopoverView: View {
 
     @State var browsedProvider: FfiProviderKind = .claudeCode
     @State var browsedAcpAgentId: String? = nil
-    @State var expandedModelId: String? = nil
-    @State var manualOrchestratorOpen: Bool? = nil
     @State var isRefreshingModels: Bool = false
-    @State var isRefreshHovered: Bool = false
+    @State var modelSearchQuery: String = ""
     @State var hermesSourceFilter: String = ""
     @State var acpModelQuery: String = ""
 
@@ -43,8 +41,10 @@ struct OrbitMacModelEffortPopoverView: View {
     }
 
     var selectableProviders: [FfiProviderKind] {
-        OrbitMacComposerLogic.selectableProviders(
+        let hostInstalled = store.availableProviders(forHostId: store.activeComposerHostId)
+        return OrbitMacComposerLogic.selectableProviders(
             from: hostProviderCatalogs,
+            availableProviders: hostInstalled.isEmpty && installedAcpAgents.isEmpty ? nil : hostInstalled,
             currentProvider: activeProvider,
             acpAgents: hostAcpAgents
         )
@@ -96,23 +96,32 @@ struct OrbitMacModelEffortPopoverView: View {
         return agent.acpAgentId == "hermes" && (agent.isForegroundRunning || agent.isAwaitingPermission)
     }
 
+    static func resolvedPopoverWidth(canSwitchProvider: Bool, providerCount: Int, isAcp: Bool) -> CGFloat {
+        if isAcp { return 296 }
+        if canSwitchProvider && providerCount > 1 { return 276 }
+        return 248
+    }
+
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
+        let showProviderBar = canSwitchProvider && selectableProviders.count > 1
         let showProfiles = canSwitchProvider
             && !profiles.isEmpty
             && (effectiveBrowsedProvider != .acp || selectedProfileId != nil)
+        let popoverWidth = Self.resolvedPopoverWidth(
+            canSwitchProvider: canSwitchProvider,
+            providerCount: selectableProviders.count,
+            isAcp: effectiveBrowsedProvider == .acp
+        )
 
-        VStack(alignment: .leading, spacing: 0) {
-            popoverHeader(palette: palette)
-
-            if canSwitchProvider && selectableProviders.count > 1 {
-                providerSelectorStrip(palette: palette)
-                OrbitMacHairline()
+        VStack(alignment: .leading, spacing: 4) {
+            if showProviderBar {
+                providerSelectorBar(palette: palette)
             }
 
             if showProfiles {
                 profilesSection(palette: palette)
-                OrbitMacHairline()
+                OrbitHeroPopoverDivider()
             }
 
             if effectiveBrowsedProvider == .acp {
@@ -121,155 +130,82 @@ struct OrbitMacModelEffortPopoverView: View {
                 standardModelsSection(palette: palette)
             }
         }
-        .frame(width: effectiveBrowsedProvider == .acp ? 340 : 308)
-        .padding(.vertical, 6)
+        .padding(6)
+        .frame(width: popoverWidth)
         .environment(\.orbitPalette, palette)
         .onAppear {
-            browsedProvider = activeProvider
+            if canSwitchProvider && !selectableProviders.contains(activeProvider),
+               let firstInstalled = selectableProviders.first {
+                browsedProvider = firstInstalled
+            } else {
+                browsedProvider = activeProvider
+            }
             browsedAcpAgentId = activeAgent?.acpAgentId ?? store.draftAcpAgentId ?? installedAcpAgents.first?.spec.id
-            expandedModelId = activePresentation.modelId
-            manualOrchestratorOpen = nil
+            modelSearchQuery = ""
             if hostProviderCatalogs.isEmpty || (activeProvider == .acp && hostAcpAgents.isEmpty) {
-                triggerManualRefresh(forceRefresh: false)
+                triggerSilentRefreshIfEmpty()
             }
         }
     }
 
-    // MARK: - Header with Manual Refresh Models (`arrow.clockwise`) Button
+    // MARK: - Equal-Standing Draft Provider Segmented Bar (Zero Nested Submenus!)
 
-    private func popoverHeader(palette: OrbitPalette) -> some View {
-        let headerTitle: String = {
-            if effectiveBrowsedProvider == .acp {
-                if effectiveBrowsedAcpId == "hermes" { return "Hermes" }
-                return browsedAcpAvailability?.spec.name
-                    ?? OrbitL10n.tr("composer.acpAgents", defaultValue: "Custom Agents")
-            }
-            return OrbitMacComposerLogic.providerDisplayName(effectiveBrowsedProvider)
-        }()
-        let contextHint = OrbitMacComposerLogic.estimateContextWindowLabel(
-            provider: effectiveBrowsedProvider,
-            modelId: effectiveBrowsedProvider == activeProvider ? activePresentation.modelId : nil
-        )
-
-        return HStack(spacing: 7) {
-            OrbitProviderIcon(provider: effectiveBrowsedProvider, size: 14)
-
-            Text(headerTitle)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(palette.fgPrimary)
-                .lineLimit(1)
-
-            if let contextHint {
-                Text(contextHint)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(palette.fgMuted)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(palette.subtleFill, in: Capsule())
-            }
-
-            Spacer(minLength: 6)
-
-            Button {
-                triggerManualRefresh(forceRefresh: true)
-            } label: {
-                Group {
-                    if isRefreshingModels {
-                        ProgressView()
-                            .controlSize(.small)
-                            .scaleEffect(0.68)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(isRefreshHovered ? palette.fgPrimary : palette.fgMuted)
+    private func providerSelectorBar(palette: OrbitPalette) -> some View {
+        let providers = selectableProviders
+        let content = HStack(spacing: 2) {
+            ForEach(providers, id: \.self) { provider in
+                let isSelected = effectiveBrowsedProvider == provider
+                let chipLabel: String = {
+                    if provider == .acp && installedAcpAgents.count == 1 && installedAcpAgents[0].spec.id == "hermes" {
+                        return "Hermes"
                     }
-                }
-                .frame(width: 22, height: 22)
-                .background(
-                    Circle().fill(isRefreshHovered && !isRefreshingModels ? palette.subtleFill : Color.clear)
-                )
-                .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(isRefreshingModels)
-            .orbitPointingHandCursor(!isRefreshingModels)
-            .onHover { isRefreshHovered = $0 }
-            .help(OrbitL10n.tr("composer.refreshModels", defaultValue: "Refresh Models"))
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 4)
-        .padding(.bottom, 6)
-    }
+                    return OrbitMacComposerLogic.providerShortAlias(provider)
+                }()
 
-    // MARK: - Provider Strip (Draft Sessions)
-
-    private func providerSelectorStrip(palette: OrbitPalette) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(selectableProviders, id: \.self) { provider in
-                    let isSelected = effectiveBrowsedProvider == provider
-                    let chipLabel: String = {
-                        if provider == .acp && installedAcpAgents.count == 1 && installedAcpAgents[0].spec.id == "hermes" {
-                            return "Hermes"
-                        }
-                        return OrbitMacComposerLogic.providerShortAlias(provider)
-                    }()
-
-                    OrbitModelPickerHoverCapsule(
-                        isSelected: isSelected,
-                        height: 24,
-                        horizontalPadding: 8,
-                        showSelectedBorder: true
-                    ) {
-                        withAnimation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion)) {
-                            browsedProvider = provider
-                            manualOrchestratorOpen = nil
-                            acpModelQuery = ""
-                            hermesSourceFilter = ""
-                        }
-                    } content: { isHovered in
-                        HStack(spacing: 4) {
-                            OrbitProviderIcon(provider: provider, size: 12)
-                            Text(chipLabel)
-                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                                .foregroundStyle(
-                                    (isSelected || isHovered) ? palette.fgPrimary : palette.fgSecondary
-                                )
-                                .lineLimit(1)
-                        }
+                OrbitModelPickerProviderTab(
+                    provider: provider,
+                    label: chipLabel,
+                    isSelected: isSelected,
+                    expandEqually: providers.count <= 4
+                ) {
+                    withAnimation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion)) {
+                        browsedProvider = provider
+                        modelSearchQuery = ""
+                        acpModelQuery = ""
+                        hermesSourceFilter = ""
                     }
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 6)
+        }
+        .padding(2)
+
+        return Group {
+            if providers.count <= 4 {
+                content
+                    .frame(maxWidth: .infinity)
+                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    content
+                }
+                .orbitGlassScrollEdgeEffect(.horizontal)
+                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
         }
     }
 
-    // MARK: - Agent Profiles Sub-Row (Canonical Draft Profile Surface)
+    // MARK: - Agent Profiles (Compact Single-Line Draft Presets)
 
     private func profilesSection(palette: OrbitPalette) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 10, weight: .semibold))
-                Text(OrbitL10n.tr("composer.profiles", defaultValue: "Profiles").uppercased())
-                    .font(.system(size: 10, weight: .semibold))
-                    .tracking(0.5)
-            }
-            .foregroundStyle(palette.fgFaint)
-            .padding(.horizontal, 12)
-            .padding(.top, 6)
-            .padding(.bottom, 2)
-
+        VStack(alignment: .leading, spacing: 1) {
             ForEach(profiles) { profile in
                 let isSelected = selectedProfileId == profile.id
-                let metaParts = [
-                    profile.model.map { OrbitMacComposerLogic.prettifyModelSlug($0, provider: profile.provider) },
-                    OrbitMacComposerLogic.permissionModeLabel(profile.mode),
-                ].compactMap { $0 }.filter { !$0.isEmpty }
-                let meta = metaParts.joined(separator: " · ")
+                let modelHint = profile.model.map {
+                    OrbitMacComposerLogic.prettifyModelSlug($0, provider: profile.provider)
+                }
 
-                OrbitModelPickerHoverRow(isSelected: isSelected, cornerRadius: 7) {
+                OrbitModelPickerHoverRow(isSelected: isSelected, cornerRadius: 8) {
                     OrbitMacModelEffortMenuController.commitProfileSelection(
                         store: store,
                         profile: profile,
@@ -277,186 +213,271 @@ struct OrbitMacModelEffortPopoverView: View {
                     )
                     onDismiss()
                 } content: { _ in
-                    HStack(spacing: 8) {
-                        OrbitProviderIcon(provider: profile.provider, size: 13)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(profile.name)
-                                .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-                                .foregroundStyle(palette.fgPrimary)
-                                .lineLimit(1)
-                            if !meta.isEmpty {
-                                Text(meta)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(palette.fgSecondary)
-                                    .lineLimit(1)
-                            }
-                        }
+                    HStack(spacing: 7) {
+                        OrbitProviderIcon(provider: profile.provider, size: 12)
+                        Text(profile.name)
+                            .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
                         Spacer(minLength: 6)
+                        if let modelHint, !modelHint.isEmpty {
+                            Text(modelHint)
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.fgFaint)
+                                .lineLimit(1)
+                        }
                         if isSelected {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(palette.fgPrimary)
                         }
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                 }
-                .padding(.horizontal, 6)
             }
         }
-        .padding(.bottom, 6)
     }
 
-    // MARK: - Standard Provider Models + Antigravity 3-Level Orchestrator + Thinking Effort / Fast Mode
+    // MARK: - Standard Provider Models (Single-Line Direct Click + Bottom Inline Effort Segmented Control)
 
     private func standardModelsSection(palette: OrbitPalette) -> some View {
         let provider = effectiveBrowsedProvider
         let catalog = hostProviderCatalogs.first(where: { $0.provider == provider })
-        let entries = OrbitMacComposerLogic.buildGroupedModelPickerEntries(
+        let flatRows = OrbitMacComposerLogic.buildModelPickerRows(
             for: provider,
             catalog: catalog,
             activeProvider: activeProvider,
             activeModelId: activePresentation.modelId
         )
+        let showSearch = flatRows.count > 8
+        let trimmedQuery = modelSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isSearching = showSearch && !trimmedQuery.isEmpty
+        let displayedRows: [OrbitMacComposerLogic.ModelPickerRow] = isSearching
+            ? flatRows.filter {
+                $0.label.lowercased().contains(trimmedQuery)
+                    || $0.id.lowercased().contains(trimmedQuery)
+                    || $0.description.lowercased().contains(trimmedQuery)
+            }
+            : flatRows
 
-        return ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(entries) { entry in
-                    switch entry {
-                    case let .model(row):
-                        standardModelRowView(provider: provider, row: row, catalog: catalog, indentLevel: 0, palette: palette)
+        // Resolve the model whose Thinking Effort / Fast Mode controls appear in the bottom bar:
+        // - Active provider -> active model
+        // - Browsed draft provider -> remembered draft model for that provider or first/default model
+        let effortTargetRow: OrbitMacComposerLogic.ModelPickerRow? = {
+            if provider == activeProvider,
+               let activeId = activePresentation.modelId,
+               let match = flatRows.first(where: { $0.id.caseInsensitiveCompare(activeId) == .orderedSame }) {
+                return match
+            }
+            if let remembered = store.draftModelsByProvider[provider],
+               let match = flatRows.first(where: { $0.id.caseInsensitiveCompare(remembered) == .orderedSame }) {
+                return match
+            }
+            if let catalogDefault = catalog?.configuredDefaultModel,
+               let match = flatRows.first(where: { $0.id.caseInsensitiveCompare(catalogDefault) == .orderedSame }) {
+                return match
+            }
+            return flatRows.first
+        }()
 
-                    case let .orchestratorGroup(_, label, children):
-                        let anyChildActive = provider == activeProvider && children.contains(where: {
-                            activePresentation.modelId?.caseInsensitiveCompare($0.id) == .orderedSame
-                        })
-                        let expanded = manualOrchestratorOpen ?? anyChildActive
+        let effortTargetIsActive = effortTargetRow.map { row in
+            provider == activeProvider
+                && activePresentation.modelId?.caseInsensitiveCompare(row.id) == .orderedSame
+        } ?? false
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            OrbitModelPickerHoverRow(isSelected: anyChildActive, cornerRadius: 7) {
-                                withAnimation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion)) {
-                                    manualOrchestratorOpen = !expanded
-                                }
-                            } content: { _ in
-                                HStack(spacing: 7) {
-                                    Image(systemName: "square.3.layers.3d")
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(anyChildActive ? palette.fgPrimary : palette.fgSecondary)
-                                        .frame(width: 15)
-                                    Text(label)
-                                        .font(.system(size: 13, weight: anyChildActive ? .semibold : .medium))
-                                        .foregroundStyle(palette.fgPrimary)
-                                    Spacer(minLength: 6)
-                                    Text("\(children.count)")
-                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(palette.fgMuted)
-                                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(palette.fgFaint)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                            }
+        let effortDisplayValue: FfiReasoningEffort? = {
+            guard let row = effortTargetRow else { return nil }
+            let rawEffort = effortTargetIsActive
+                ? activePresentation.effort
+                : store.draftEffortsByProvider[provider]
+            return OrbitMacComposerLogic.resolveRowTargetEffort(
+                row: row,
+                isModelActive: effortTargetIsActive,
+                activeEffort: rawEffort,
+                catalogDefault: catalog?.configuredDefaultEffort
+            )
+        }()
 
-                            if expanded {
-                                ForEach(children) { child in
-                                    standardModelRowView(
-                                        provider: provider,
-                                        row: child,
-                                        catalog: catalog,
-                                        indentLevel: 1,
-                                        palette: palette
-                                    )
-                                }
-                            }
+        let fastDisplayValue: Bool = effortTargetIsActive
+            ? activePresentation.isFastActive
+            : (store.draftFastModeByProvider[provider] ?? false)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            if showSearch {
+                OrbitHeroPopoverSearchField(
+                    placeholder: OrbitL10n.tr("composer.searchModels", defaultValue: "Filter models…"),
+                    text: $modelSearchQuery,
+                    onSubmit: {
+                        if let first = displayedRows.first {
+                            commitStandardModel(
+                                provider: provider,
+                                row: first,
+                                catalog: catalog,
+                                effortOverride: nil,
+                                dismissAfter: true
+                            )
                         }
+                    }
+                )
+            }
+
+            OrbitPopoverAdaptiveList(
+                itemCount: max(1, displayedRows.count),
+                maxVisibleItems: 8,
+                maxHeight: 264
+            ) {
+                if displayedRows.isEmpty {
+                    Text(OrbitL10n.tr("composer.noMatchingModels", defaultValue: "No matching models"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                } else {
+                    ForEach(displayedRows) { row in
+                        singleLineModelRow(
+                            provider: provider,
+                            row: row,
+                            catalog: catalog,
+                            palette: palette
+                        )
                     }
                 }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
+
+            if let effortTargetRow, effortTargetRow.hasFlyout {
+                OrbitHeroPopoverDivider()
+
+                OrbitModelPickerBottomEffortFooter(
+                    row: effortTargetRow,
+                    selectedEffort: effortDisplayValue,
+                    isFastActive: fastDisplayValue,
+                    onSelectEffort: { chosenEffort in
+                        commitStandardModel(
+                            provider: provider,
+                            row: effortTargetRow,
+                            catalog: catalog,
+                            effortOverride: chosenEffort,
+                            dismissAfter: false
+                        )
+                    },
+                    onToggleFastMode: {
+                        toggleFastMode(
+                            provider: provider,
+                            row: effortTargetRow,
+                            catalog: catalog,
+                            isModelActive: effortTargetIsActive,
+                            nextEnabled: !fastDisplayValue
+                        )
+                    }
+                )
+            }
         }
-        .frame(maxHeight: 340)
     }
 
-    @ViewBuilder
-    private func standardModelRowView(
+    private func singleLineModelRow(
         provider: FfiProviderKind,
         row: OrbitMacComposerLogic.ModelPickerRow,
         catalog: FfiProviderModelCatalog?,
-        indentLevel: Int,
         palette: OrbitPalette
     ) -> some View {
         let isModelActive = provider == activeProvider
             && activePresentation.modelId?.caseInsensitiveCompare(row.id) == .orderedSame
-        let targetEffort = OrbitMacComposerLogic.resolveRowTargetEffort(
-            row: row,
-            isModelActive: isModelActive,
-            activeEffort: activePresentation.effort,
-            catalogDefault: catalog?.configuredDefaultEffort
-        )
-        let secondaryLabel = OrbitMacComposerLogic.rowSecondaryLabel(
-            row: row,
-            isModelActive: isModelActive,
-            activeEffort: activePresentation.effort,
-            isFastActive: activePresentation.isFastActive,
-            catalogDefault: catalog?.configuredDefaultEffort
-        )
-        let isExpanded = expandedModelId?.caseInsensitiveCompare(row.id) == .orderedSame
 
-        OrbitModelPickerStandardRowView(
-            row: row,
-            indentLevel: indentLevel,
-            isModelActive: isModelActive,
-            isExpanded: isExpanded,
-            activeEffort: activePresentation.effort,
-            isFastActive: activePresentation.isFastActive,
-            secondaryLabel: secondaryLabel,
-            palette: palette,
-            onCommitModel: { effort in
-                if store.activeAgent == nil {
-                    if provider != .acp {
-                        store.draftAcpAgentId = nil
-                    }
-                    store.composerParity.draftProfileId = nil
-                }
-                store.selectComposerModelAndEffort(
-                    provider: provider,
-                    modelId: row.id,
-                    effort: effort ?? targetEffort,
-                    fastMode: row.supportsFastMode ? nil : false
-                )
-                onDismiss()
-            },
-            onToggleExpand: {
-                withAnimation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion)) {
-                    expandedModelId = isExpanded ? nil : row.id
-                }
-            },
-            onToggleFastMode: {
-                let fastChecked = isModelActive && activePresentation.isFastActive
+        return OrbitModelPickerHoverRow(
+            isSelected: isModelActive,
+            cornerRadius: 8,
+            tooltip: row.description.isEmpty ? nil : row.description
+        ) {
+            commitStandardModel(
+                provider: provider,
+                row: row,
+                catalog: catalog,
+                effortOverride: nil,
+                dismissAfter: true
+            )
+        } content: { _ in
+            HStack(spacing: 6) {
+                Text(row.label)
+                    .font(.system(size: 12.5, weight: isModelActive ? .semibold : .regular))
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
                 if isModelActive {
-                    store.setComposerFastMode(!fastChecked)
-                } else {
-                    if store.activeAgent == nil {
-                        if provider != .acp {
-                            store.draftAcpAgentId = nil
-                        }
-                        store.composerParity.draftProfileId = nil
-                    }
-                    store.selectComposerModelAndEffort(
-                        provider: provider,
-                        modelId: row.id,
-                        effort: targetEffort,
-                        fastMode: !fastChecked
-                    )
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgPrimary)
                 }
-                onDismiss()
             }
-        )
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+        }
     }
 
-    private func triggerManualRefresh(forceRefresh: Bool) {
+    private func commitStandardModel(
+        provider: FfiProviderKind,
+        row: OrbitMacComposerLogic.ModelPickerRow,
+        catalog: FfiProviderModelCatalog?,
+        effortOverride: FfiReasoningEffort?,
+        dismissAfter: Bool
+    ) {
+        let isModelActive = provider == activeProvider
+            && activePresentation.modelId?.caseInsensitiveCompare(row.id) == .orderedSame
+        let targetEffort = effortOverride ?? OrbitMacComposerLogic.resolveRowTargetEffort(
+            row: row,
+            isModelActive: isModelActive,
+            activeEffort: isModelActive ? activePresentation.effort : store.draftEffortsByProvider[provider],
+            catalogDefault: catalog?.configuredDefaultEffort
+        )
+        if store.activeAgent == nil {
+            if provider != .acp {
+                store.draftAcpAgentId = nil
+            }
+            store.composerParity.draftProfileId = nil
+        }
+        store.selectComposerModelAndEffort(
+            provider: provider,
+            modelId: row.id,
+            effort: targetEffort,
+            fastMode: row.supportsFastMode ? nil : false
+        )
+        if dismissAfter {
+            onDismiss()
+        }
+    }
+
+    private func toggleFastMode(
+        provider: FfiProviderKind,
+        row: OrbitMacComposerLogic.ModelPickerRow,
+        catalog: FfiProviderModelCatalog?,
+        isModelActive: Bool,
+        nextEnabled: Bool
+    ) {
+        if isModelActive {
+            store.setComposerFastMode(nextEnabled)
+        } else {
+            let targetEffort = OrbitMacComposerLogic.resolveRowTargetEffort(
+                row: row,
+                isModelActive: false,
+                activeEffort: store.draftEffortsByProvider[provider],
+                catalogDefault: catalog?.configuredDefaultEffort
+            )
+            if store.activeAgent == nil {
+                if provider != .acp {
+                    store.draftAcpAgentId = nil
+                }
+                store.composerParity.draftProfileId = nil
+            }
+            store.selectComposerModelAndEffort(
+                provider: provider,
+                modelId: row.id,
+                effort: targetEffort,
+                fastMode: nextEnabled
+            )
+        }
+    }
+
+    private func triggerSilentRefreshIfEmpty() {
         guard !isRefreshingModels else { return }
         guard let hostId = store.activeComposerHostId,
               !hostId.isEmpty,
@@ -467,7 +488,7 @@ struct OrbitMacModelEffortPopoverView: View {
         Task { @MainActor in
             defer { isRefreshingModels = false }
             async let providerModelsRefresh: Void = OrbitCoreExecutor.shared.run(lane: .utility) {
-                core.refreshProviderModels(hostId: hostId, forceRefresh: forceRefresh)
+                core.refreshProviderModels(hostId: hostId, forceRefresh: false)
             }
             async let acpAgentsRefresh: Void = store.refreshHostAcpAgents(hostId: hostId)
             _ = await (providerModelsRefresh, acpAgentsRefresh)
@@ -477,7 +498,7 @@ struct OrbitMacModelEffortPopoverView: View {
     }
 }
 
-// MARK: - Pure Native macOS Borderless Trigger in Composer (STRICTLY NO Trailing Chevron Icon!)
+// MARK: - Unified Borderless Model & Effort Trigger Opening Option-A Native Popover (No Hover Fill!)
 
 struct OrbitMacUnifiedModelEffortButton: View {
     @Bindable var store: OrbitMacAppStore
@@ -487,9 +508,7 @@ struct OrbitMacUnifiedModelEffortButton: View {
     var onSelectProfile: ((OrbitMacAgentProfileOption) -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isPopoverPresented: Bool = false
-    @State private var isHovered: Bool = false
 
     var body: some View {
         let activeAgent = store.activeAgent
@@ -532,18 +551,12 @@ struct OrbitMacUnifiedModelEffortButton: View {
                         .foregroundStyle(palette.fgPrimary)
                 }
             }
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 6)
             .frame(height: 26)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill((isHovered || isPopoverPresented) ? palette.subtleFill : Color.clear)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .orbitPointingHandCursor()
-        .onHover { isHovered = $0 }
         .help(presentation.tooltip)
         .popover(isPresented: $isPopoverPresented, arrowEdge: .top) {
             OrbitMacModelEffortPopoverView(
@@ -554,6 +567,7 @@ struct OrbitMacUnifiedModelEffortButton: View {
                 onSelectProfile: onSelectProfile,
                 onDismiss: { isPopoverPresented = false }
             )
+            .environment(\.orbitPalette, palette)
         }
     }
 }

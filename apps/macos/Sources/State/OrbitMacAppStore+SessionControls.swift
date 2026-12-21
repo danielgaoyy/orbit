@@ -182,9 +182,6 @@ extension OrbitMacAppStore {
                     isUploading: false
                 )
                 self.addRichAttachment(rich, forDraftKey: resolvedDraftKey)
-                if self.composer.activeDraftKey == resolvedDraftKey {
-                    self.showToast(OrbitL10n.fmt("Attached %@", filename))
-                }
                 onSettled?(true)
             } catch {
                 self?.lastActionError = error.localizedDescription
@@ -441,12 +438,25 @@ extension OrbitMacAppStore {
                 composer.schedulePersist(core: core)
                 publishLiveComposerDraft(immediate: true)
             }
-            if let stageStore = stagePool.existingStore(for: scope) {
-                await stageStore.refreshDelta(core: core, forceFull: true)
+            let stageStore = stagePool.existingStore(for: scope)
+            Task { @MainActor [weak self, weak stageStore] in
+                guard let self else { return }
+                await withTaskGroup(of: Void.self) { group in
+                    if let stageStore {
+                        group.addTask { @MainActor in
+                            await stageStore.refreshDelta(core: core, forceFull: true)
+                        }
+                    }
+                    group.addTask { @MainActor in
+                        await self.refreshAndReconcileHostDetail(hostId: scope.hostId, core: core)
+                    }
+                    group.addTask { @MainActor in
+                        await self.fleet.refreshSidebar(core: core)
+                    }
+                }
+                guard self.session != nil else { return }
+                self.syncDerivedActiveState()
             }
-            await refreshAndReconcileHostDetail(hostId: scope.hostId, core: core)
-            await fleet.refreshSidebar(core: core)
-            syncDerivedActiveState()
             if result.restoredFiles > 0 {
                 showToast(OrbitL10n.fmt("Rewound turn and restored %d file(s)", result.restoredFiles))
             } else {

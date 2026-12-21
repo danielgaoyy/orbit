@@ -109,8 +109,7 @@ struct OrbitCliHarnessesSectionContent: View {
                 } label: {
                     Label(OrbitL10n.tr("Update All CLIs"), systemImage: "arrow.up.circle")
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(isUpdatingHarnesses || harnesses.filter(\.can_update).isEmpty)
 
                 Button(action: onRefreshModels) {
@@ -167,10 +166,12 @@ struct OrbitCliHarnessesSectionContent: View {
                                 if let ver = item.installed_version, !ver.isEmpty {
                                     OrbitSettingsStatusBadge(text: ver, tone: .neutral)
                                 }
-                                OrbitSettingsStatusBadge(
-                                    text: item.installed ? OrbitL10n.tr("Installed") : OrbitL10n.tr("Not Installed"),
-                                    tone: item.installed ? .success : .neutral
-                                )
+                                if showUninstalledHarnesses || !item.installed {
+                                    OrbitSettingsStatusBadge(
+                                        text: item.installed ? OrbitL10n.tr("Installed") : OrbitL10n.tr("Not Installed"),
+                                        tone: item.installed ? .success : .neutral
+                                    )
+                                }
                                 if modelCount > 0 {
                                     OrbitSettingsStatusBadge(text: OrbitL10n.fmt("%d models", modelCount), tone: .info)
                                 }
@@ -202,7 +203,7 @@ struct OrbitCliHarnessesSectionContent: View {
                                 onUpdateHarnesses([item.harness_id])
                             } label: {
                                 if updatingHarnessId == item.harness_id {
-                                    ProgressView().controlSize(.small)
+                                    OrbitMacActivitySpinner(.compact)
                                 } else {
                                     Text(OrbitL10n.tr("Update"))
                                 }
@@ -247,7 +248,7 @@ struct OrbitRuntimeConfigSectionContent: View {
             Section {
                 if isHydratingRuntime {
                     HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                         Text(OrbitL10n.tr("Loading host runtime configuration…"))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
@@ -284,43 +285,17 @@ struct OrbitRuntimeConfigSectionContent: View {
             }
             Toggle(OrbitL10n.tr("Auto-Resume Running Agents on Daemon Startup"), isOn: $runtimeConfig.resume_on_startup)
                 .orbitSettingsScrollAnchor("settings.agentAutoResume", highlightedId: highlightedSettingId)
-            if runtimeConfig.resume_on_startup {
-                TextField(OrbitL10n.tr("Startup Resume Prompt"), text: $runtimeConfig.resume_prompt)
+
+            HStack {
+                Spacer()
+                Button(OrbitL10n.tr("Save Runtime Config"), action: onSaveRuntimeConfig)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                    .disabled(!hasHydratedRuntimeConfig || isSavingRuntime)
             }
-            Toggle(OrbitL10n.tr("Auto-Cluster Related Conversations"), isOn: $runtimeConfig.auto_cluster_enabled)
         } header: {
             Text(OrbitL10n.tr("Host Runtime & Power"))
         }
         .disabled(!hasHydratedRuntimeConfig)
-
-        Section {
-            Stepper(value: $runtimeConfig.max_concurrent_subagents, in: 0...32) {
-                LabeledContent(
-                    OrbitL10n.tr("Max Concurrent Subagents"),
-                    value: runtimeConfig.max_concurrent_subagents == 0
-                        ? OrbitL10n.tr("Unlimited")
-                        : "\(runtimeConfig.max_concurrent_subagents)"
-                )
-            }
-            .disabled(!hasHydratedRuntimeConfig)
-            Stepper(value: $runtimeConfig.max_subagent_depth, in: 0...10) {
-                LabeledContent(
-                    OrbitL10n.tr("Max Subagent Delegation Depth"),
-                    value: runtimeConfig.max_subagent_depth == 0
-                        ? OrbitL10n.tr("Unlimited")
-                        : "\(runtimeConfig.max_subagent_depth)"
-                )
-            }
-            .disabled(!hasHydratedRuntimeConfig)
-            HStack {
-                Spacer()
-                Button(OrbitL10n.tr("Save Runtime Config"), action: onSaveRuntimeConfig)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!hasHydratedRuntimeConfig || isSavingRuntime)
-            }
-        } header: {
-            Text(OrbitL10n.tr("Subagent Concurrency Limits"))
-        }
     }
 }
 
@@ -331,11 +306,8 @@ struct OrbitPersonalRouterSectionContent: View {
     let fleetRouterHosts: [RouterHostCapabilities]
     let routerSnapshot: RouterStatusSnapshot?
     let isSavingRouter: Bool
-    @Binding var routerDraftEnabled: Bool
     @Binding var routerDraftProvider: ProviderKind
-    @Binding var routerDraftAcpId: String
     @Binding var routerDraftModel: String
-    @Binding var routerDraftEffort: ReasoningEffort?
     @Binding var routerDraftScope: RouterScope
     @Binding var routerDraftPreReview: RouterPreReviewMode
     @Binding var routerDraftShareHermesMemory: Bool
@@ -410,8 +382,6 @@ struct OrbitPersonalRouterSectionContent: View {
         .orbitSettingsScrollAnchor("settings.personalAgentChooseHost", highlightedId: highlightedSettingId)
 
         Section {
-            Toggle(OrbitL10n.tr("Enable Personal Router on This Host"), isOn: $routerDraftEnabled)
-
             Picker(OrbitL10n.tr("Engine"), selection: $routerDraftProvider) {
                 ForEach(OrbitSettingsProviderCatalog.allSelectableProviders) { opt in
                     Text(opt.label).tag(opt.protocolKind)
@@ -419,22 +389,8 @@ struct OrbitPersonalRouterSectionContent: View {
             }
             .orbitSettingsScrollAnchor("settings.personalAgentEngineLabel", highlightedId: highlightedSettingId)
 
-            if routerDraftProvider == .acp {
-                TextField(OrbitL10n.tr("Custom Agent ID"), text: $routerDraftAcpId)
-            }
-
             TextField(OrbitL10n.tr("Model Override (blank = provider default)"), text: $routerDraftModel)
                 .orbitSettingsScrollAnchor("settings.hermesSource", highlightedId: highlightedSettingId)
-
-            Picker(OrbitL10n.tr("Reasoning Effort"), selection: $routerDraftEffort) {
-                Text(OrbitL10n.tr("Default")).tag(ReasoningEffort?.none)
-                Text(OrbitL10n.tr("composer.effortOff", defaultValue: "Off")).tag(Optional(ReasoningEffort.off))
-                Text(OrbitL10n.tr("composer.effortLow", defaultValue: "Low")).tag(Optional(ReasoningEffort.low))
-                Text(OrbitL10n.tr("composer.effortMedium", defaultValue: "Medium")).tag(Optional(ReasoningEffort.medium))
-                Text(OrbitL10n.tr("composer.effortHigh", defaultValue: "High")).tag(Optional(ReasoningEffort.high))
-                Text(OrbitL10n.tr("composer.effortXhigh", defaultValue: "Extra High")).tag(Optional(ReasoningEffort.xhigh))
-                Text(OrbitL10n.tr("composer.effortMax", defaultValue: "Max")).tag(Optional(ReasoningEffort.max))
-            }
 
             Picker(OrbitL10n.tr("Orchestration Scope"), selection: $routerDraftScope) {
                 Text(OrbitL10n.tr("Global Fleet")).tag(RouterScope.globalFleet)
@@ -507,7 +463,7 @@ struct OrbitPersonalRouterSectionContent: View {
                 Button(OrbitL10n.tr("Save & Activate")) {
                     onSaveRouterConfig(true)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(isSavingRouter)
             }
             .orbitSettingsScrollAnchor("settings.personalAgentAdvancedOptions", highlightedId: highlightedSettingId)

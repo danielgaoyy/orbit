@@ -216,7 +216,10 @@ extension OrbitMacAppStore {
         let stageStore = stagePool.store(for: scope)
         guard stageStore.effectiveHasOlderHistory, !stageStore.isLoadingOlderTurns else { return }
         Task { @MainActor in
-            await stageStore.loadOlderTurns(core: core)
+            await stageStore.loadOlderTurns(
+                core: core,
+                pageSize: OrbitStagePaginationPrewarmer.defaultPageSize
+            )
         }
     }
 

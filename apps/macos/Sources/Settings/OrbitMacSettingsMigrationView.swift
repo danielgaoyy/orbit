@@ -158,7 +158,7 @@ struct OrbitMacSettingsMigrationView: View {
                             Task { @MainActor in await runDryRunPreview() }
                         } label: {
                             if isInspecting {
-                                ProgressView().controlSize(.small)
+                                OrbitMacActivitySpinner(.compact)
                             } else {
                                 Label(OrbitL10n.tr("Run Dry-Run Preview"), systemImage: "magnifyingglass.circle")
                             }
@@ -173,12 +173,12 @@ struct OrbitMacSettingsMigrationView: View {
                             }
                         } label: {
                             if isExecuting {
-                                ProgressView().controlSize(.small)
+                                OrbitMacActivitySpinner(.compact)
                             } else {
                                 Label(OrbitL10n.tr("Apply Migration"), systemImage: "arrow.down.doc")
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                         .disabled(!isHostOnline || isInspecting || isExecuting || didExecuteCurrentPreview || (activePreviewItems?.isEmpty ?? true))
 
                         if !didExecuteCurrentPreview && overwriteCount > 0 {
@@ -257,24 +257,6 @@ struct OrbitMacSettingsMigrationView: View {
                                 ? OrbitL10n.fmt("Migration Result (%d items)", items.count)
                                 : OrbitL10n.fmt("Dry-Run Preview (%d items)", items.count)
                         )
-                    }
-                }
-
-                Section(OrbitL10n.tr("macOS Legacy Tauri Cleanup")) {
-                    LabeledContent(OrbitL10n.tr("Legacy DB Seeding"), value: OrbitL10n.tr("Automatic online backup copy from desktop-client.sqlite"))
-                    LabeledContent(OrbitL10n.tr("Autostart Migration"), value: OrbitL10n.tr("Replaces legacy LaunchAgent plist with SMAppService.mainApp"))
-                    Button(OrbitL10n.tr("Run Legacy LaunchAgent Cleanup Check")) {
-                        Task { @MainActor in
-                            let removed = await Task.detached(priority: .utility) {
-                                OrbitMacLaunchAtLoginService.migrateLegacyTauriAutostartIfNeeded()
-                            }.value
-                            store.showToast(
-                                removed.isEmpty
-                                    ? OrbitL10n.tr("No legacy Tauri LaunchAgent plists found")
-                                    : "\(OrbitL10n.tr("Migrated")) \(removed.count) \(OrbitL10n.tr("legacy plist(s)"))",
-                                style: .info
-                            )
-                        }
                     }
                 }
             }

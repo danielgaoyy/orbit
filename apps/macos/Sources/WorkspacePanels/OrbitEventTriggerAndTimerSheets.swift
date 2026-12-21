@@ -289,6 +289,7 @@ struct OrbitMacEventTriggerEditorSheet: View {
         }
         .frame(width: 580, height: 640)
         .background(palette.canvas)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 
     private func submit() async {
@@ -593,6 +594,7 @@ struct OrbitMacCreateTimerSheet: View {
         }
         .frame(width: 520, height: 540)
         .background(palette.canvas)
+        .orbitSheetBackdropDismissDisabled(isCreating)
         .onAppear {
             if agentId.isEmpty {
                 let selectedOnHost: String? = {

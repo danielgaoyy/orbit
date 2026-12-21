@@ -325,8 +325,7 @@ extension OrbitMacMediaPreviewSheetView {
 
                         if isUpgradingFullRes {
                             HStack(spacing: 5) {
-                                ProgressView()
-                                    .controlSize(.mini)
+                                OrbitMacActivitySpinner(.inline)
                                 Text(OrbitL10n.tr("HD…"))
                                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                                     .foregroundStyle(palette.fgSecondary)
@@ -373,8 +372,7 @@ extension OrbitMacMediaPreviewSheetView {
                 }
             } else if isLoading {
                 VStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.regular)
+                    OrbitMacActivitySpinner(.regular)
                     Text(OrbitL10n.tr("Loading image…"))
                         .font(.system(size: 12))
                         .foregroundStyle(palette.fgMuted)
@@ -385,8 +383,7 @@ extension OrbitMacMediaPreviewSheetView {
 
         case .pdf:
             if isLoading {
-                ProgressView()
-                    .controlSize(.regular)
+                OrbitMacActivitySpinner(.regular)
             } else if let loadedPDF {
                 OrbitPDFKitView(
                     document: loadedPDF,
@@ -421,7 +418,7 @@ extension OrbitMacMediaPreviewSheetView {
                     .lineLimit(2)
                     .textSelection(.enabled)
                 Button(OrbitL10n.tr("Open Externally"), action: onOpenExternal)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
             }
             .padding(24)
         }
@@ -519,7 +516,7 @@ extension OrbitMacMediaPreviewSheetView {
                 Button(OrbitL10n.tr("Retry")) {
                     reloadNonce &+= 1
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 if activeItem.inMemoryImageData == nil {
                     Button(OrbitL10n.tr("Open Externally"), action: onOpenExternal)
                         .buttonStyle(.bordered)

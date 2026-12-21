@@ -190,7 +190,7 @@ struct OrbitMacReviewCommitFooter: View {
                     }
                 } label: {
                     if isGeneratingMessage {
-                        ProgressView().controlSize(.mini)
+                        OrbitMacActivitySpinner(.inline)
                             .frame(width: 26, height: 26)
                     } else {
                         Image(systemName: "sparkles")
@@ -233,8 +233,7 @@ struct OrbitMacReviewCommitFooter: View {
                 Button(primaryCommitButtonLabel) {
                     commitNow()
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .keyboardShortcut(focusedField != nil ? KeyboardShortcut(.return, modifiers: .command) : nil)
                 .disabled(
                     isMutating
@@ -465,8 +464,7 @@ struct OrbitMacGitPrStatusBarView: View {
                                 let prompt = OrbitGitCollabLogic.formatFixFailingCiPrompt(summary)
                                 store.sendPromptTextToComposer(prompt, autoSubmit: false)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.mini)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                         }
                     }
 
@@ -506,8 +504,7 @@ struct OrbitMacGitPrStatusBarView: View {
                             let prompt = OrbitGitCollabLogic.formatFixReviewCommentsPrompt(summary)
                             store.sendPromptTextToComposer(prompt, autoSubmit: false)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     }
 
                     ForEach(Array(unresolvedComments.prefix(8).enumerated()), id: \.offset) { _, comment in
@@ -678,7 +675,7 @@ struct OrbitMacCreatePrSheet: View {
                 Button(OrbitL10n.tr("Create PR")) {
                     submit()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(isSubmitting || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -686,6 +683,7 @@ struct OrbitMacCreatePrSheet: View {
         .padding(18)
         .frame(width: 480)
         .background(palette.drawer)
+        .orbitSheetBackdropDismissDisabled(isSubmitting)
         .onAppear {
             if title.isEmpty {
                 title = OrbitGitCollabLogic.deriveDefaultPrTitle(branch: currentBranch)

@@ -162,7 +162,8 @@ extension OrbitStageStore {
         executor: OrbitCoreExecutor = .shared,
         pageSize: UInt32 = 24,
         targetTurnIndex: UInt32? = nil,
-        lane: OrbitCoreLane = .userInitiated
+        lane: OrbitCoreLane = .userInitiated,
+        beforeCommit: (@MainActor ([FfiStageTurn]) async -> Void)? = nil
     ) async {
         guard effectiveHasOlderHistory, !isLoadingOlderTurns, let existingMeta = stageMetadataStage else { return }
         prependGeneration &+= 1
@@ -207,6 +208,16 @@ extension OrbitStageStore {
                sliceContinuous,
                windowStartTurnIndex == capturedWindowStart,
                stageMetadataStage != nil {
+                if let beforeCommit {
+                    await beforeCommit(olderSlice)
+                    guard !Task.isCancelled,
+                          prependGeneration == gen,
+                          scopeGeneration == capturedScopeGen,
+                          windowStartTurnIndex == capturedWindowStart,
+                          stageMetadataStage != nil else {
+                        return
+                    }
+                }
                 if !hasLoadedStage { hasLoadedStage = true }
                 turns.insert(contentsOf: olderSlice, at: 0)
                 indexMaps.applyPrependedOrReplaced(
@@ -314,6 +325,18 @@ extension OrbitStageStore {
                 || delta.windowStartTurnIndex < capturedWindowStart
 
             if deltaHasProgress || !requested || elapsedMs >= Self.remotePrependMaxWaitMs {
+                let initialDrifted = revision != capturedRevision
+                    || windowStartTurnIndex != capturedWindowStart
+                    || auxRevision != capturedAuxRevision
+                    || prependCommitVersion != capturedPrependVersion
+                if !initialDrifted, let beforeCommit, !delta.prependedTurns.isEmpty {
+                    await beforeCommit(delta.prependedTurns)
+                    guard !Task.isCancelled,
+                          prependGeneration == gen,
+                          scopeGeneration == capturedScopeGen else {
+                        return
+                    }
+                }
                 let drifted = revision != capturedRevision
                     || windowStartTurnIndex != capturedWindowStart
                     || auxRevision != capturedAuxRevision

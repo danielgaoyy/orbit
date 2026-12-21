@@ -10,7 +10,7 @@ public final class OrbitMacQuickOpenPanel: NSPanel {
     private let onOpenFile: (_ path: String, _ line: Int?) -> Void
     private let onSwitchToCommandPalette: (() -> Void)?
     private var openNonce: Int = 0
-    private let visualEffectView: NSVisualEffectView
+    private let glassBackdrop: OrbitMacGlassPanelBackdrop
     private var hostingView: NSHostingView<OrbitMacQuickOpenContentView>?
     private var isOrderingOut: Bool = false
 
@@ -26,15 +26,9 @@ public final class OrbitMacQuickOpenPanel: NSPanel {
         self.onOpenFile = onOpenFile
         self.onSwitchToCommandPalette = onSwitchToCommandPalette
 
-        let panelRect = NSRect(x: 0, y: 0, width: 600, height: 410)
-        let visualEffect = NSVisualEffectView(frame: panelRect)
-        visualEffect.material = .hudWindow
-        visualEffect.blendingMode = .behindWindow
-        visualEffect.state = .inactive
-        visualEffect.wantsLayer = true
-        visualEffect.layer?.cornerRadius = 16
-        visualEffect.layer?.masksToBounds = true
-        self.visualEffectView = visualEffect
+        let panelRect = NSRect(x: 0, y: 0, width: 600, height: 420)
+        let backdrop = OrbitMacGlassPanelBackdrop(frame: panelRect)
+        self.glassBackdrop = backdrop
 
         super.init(
             contentRect: panelRect,
@@ -50,12 +44,12 @@ public final class OrbitMacQuickOpenPanel: NSPanel {
         hasShadow = true
         isMovableByWindowBackground = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        contentView = visualEffect
+        contentView = backdrop.rootView
     }
 
     public func present(in parentWindow: NSWindow?) {
         openNonce &+= 1
-        visualEffectView.state = .active
+        glassBackdrop.setActive(true)
         OrbitMacPaletteHelpers.requestActiveWorkspaceFiles(store: store)
         mountHostingViewIfNeeded()
         let origin = OrbitMacPaletteHelpers.anchoredOrigin(for: frame.size, in: parentWindow)
@@ -98,7 +92,7 @@ public final class OrbitMacQuickOpenPanel: NSPanel {
         if firstResponder != nil {
             makeFirstResponder(nil)
         }
-        visualEffectView.state = .inactive
+        glassBackdrop.setActive(false)
         super.orderOut(sender)
         hostingView?.removeFromSuperview()
         hostingView = nil
@@ -132,14 +126,7 @@ public final class OrbitMacQuickOpenPanel: NSPanel {
             )
         )
         content.sizingOptions = []
-        content.translatesAutoresizingMaskIntoConstraints = false
-        visualEffectView.addSubview(content)
-        NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: visualEffectView.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: visualEffectView.trailingAnchor),
-            content.topAnchor.constraint(equalTo: visualEffectView.topAnchor),
-            content.bottomAnchor.constraint(equalTo: visualEffectView.bottomAnchor),
-        ])
+        glassBackdrop.mount(content)
         hostingView = content
     }
 }
@@ -229,10 +216,11 @@ private struct OrbitMacQuickOpenContentView: View {
                     compact: true
                 )
             }
-            .padding(.horizontal, 16)
-            .frame(height: 48)
+            .padding(.horizontal, 18)
+            .frame(height: 52)
 
             OrbitMacHairline()
+                .opacity(0.65)
 
             if items.isEmpty {
                 VStack(spacing: 8) {
@@ -251,7 +239,7 @@ private struct OrbitMacQuickOpenContentView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 2) {
+                        LazyVStack(spacing: 1) {
                             ForEach(items) { item in
                                 let isSelected = item.id == selectedId
                                 OrbitMacQuickOpenRowView(
@@ -265,8 +253,10 @@ private struct OrbitMacQuickOpenContentView: View {
                                 .id(item.id)
                             }
                         }
-                        .padding(8)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
                     }
+                    .orbitGlassScrollEdgeEffect(.vertical)
                     .onChange(of: selectedIndex) { _, nextIdx in
                         if items.indices.contains(nextIdx) {
                             proxy.scrollTo(items[nextIdx].id, anchor: .center)
@@ -276,6 +266,7 @@ private struct OrbitMacQuickOpenContentView: View {
             }
 
             OrbitMacHairline()
+                .opacity(0.65)
 
             HStack(spacing: 8) {
                 Text(OrbitPathLogic.shortPath(store.activeCwd))
@@ -307,12 +298,14 @@ private struct OrbitMacQuickOpenContentView: View {
                 .lineLimit(1)
             }
             .padding(.horizontal, 14)
-            .frame(height: 34)
+            .frame(height: 36)
         }
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(palette.borderDefault, lineWidth: 0.5)
-        )
+        .overlay {
+            if #unavailable(macOS 26.0) {
+                RoundedRectangle(cornerRadius: OrbitMacGlassPanelBackdrop.cornerRadius, style: .continuous)
+                    .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+            }
+        }
         .environment(\.orbitPalette, palette)
         .onAppear {
             recents = OrbitMacPaletteHelpers.loadQuickOpenRecents()
@@ -520,6 +513,9 @@ private struct OrbitMacQuickOpenRowView: View, Equatable {
     }
 
     var body: some View {
+        let selectionFill = palette.isDark ? Color.white.opacity(0.115) : Color.black.opacity(0.068)
+        let hoverFill = palette.isDark ? Color.white.opacity(0.055) : Color.black.opacity(0.032)
+
         Button(action: onSelect) {
             HStack(spacing: 10) {
                 Image(systemName: item.icon)
@@ -527,7 +523,7 @@ private struct OrbitMacQuickOpenRowView: View, Equatable {
                     .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
                     .frame(width: 18)
 
-                VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 8) {
                     Text(
                         OrbitMacPaletteHelpers.attributedFuzzyText(
                             item.basename,
@@ -539,6 +535,7 @@ private struct OrbitMacQuickOpenRowView: View, Equatable {
                         )
                     )
                     .lineLimit(1)
+                    .layoutPriority(1)
 
                     if !item.directoryHint.isEmpty {
                         Text(
@@ -546,9 +543,9 @@ private struct OrbitMacQuickOpenRowView: View, Equatable {
                                 item.directoryHint,
                                 indices: item.pathMatchIndices,
                                 palette: palette,
-                                baseColor: palette.fgMuted,
+                                baseColor: palette.fgFaint,
                                 baseWeight: .regular,
-                                fontSize: 11,
+                                fontSize: 11.5,
                                 monospaced: true
                             )
                         )
@@ -563,7 +560,7 @@ private struct OrbitMacQuickOpenRowView: View, Equatable {
                     Text(OrbitL10n.tr("Recent"))
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(palette.fgFaint)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(palette.subtleFill, in: Capsule())
                 }
@@ -586,17 +583,10 @@ private struct OrbitMacQuickOpenRowView: View, Equatable {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 40)
+            .frame(height: 34)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? palette.activeRowFill : (isHovered ? palette.subtleFill : Color.clear))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? palette.link.opacity(palette.isDark ? 0.28 : 0.22) : Color.clear,
-                        lineWidth: 0.75
-                    )
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isSelected ? selectionFill : (isHovered ? hoverFill : Color.clear))
             )
             .contentShape(Rectangle())
         }

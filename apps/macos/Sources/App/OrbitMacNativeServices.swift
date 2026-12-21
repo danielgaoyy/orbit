@@ -147,15 +147,23 @@ public final class OrbitMacLogger: @unchecked Sendable {
         return created
     }
 
-    private static let timestampFormatterLock = OSAllocatedUnfairLock<ISO8601DateFormatter>(initialState: {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }())
+    private final class TimestampFormatterBox: @unchecked Sendable {
+        let formatter: ISO8601DateFormatter
+
+        init() {
+            let fmt = ISO8601DateFormatter()
+            fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.formatter = fmt
+        }
+    }
+
+    private static let timestampFormatterLock = OSAllocatedUnfairLock<TimestampFormatterBox>(
+        initialState: TimestampFormatterBox()
+    )
 
     private static func formatTimestampOnWriteQueue(_ date: Date) -> String {
-        timestampFormatterLock.withLock { formatter in
-            formatter.string(from: date)
+        timestampFormatterLock.withLock { box in
+            box.formatter.string(from: date)
         }
     }
 

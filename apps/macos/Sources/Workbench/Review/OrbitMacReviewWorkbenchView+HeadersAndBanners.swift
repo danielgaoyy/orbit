@@ -643,8 +643,7 @@ extension OrbitMacReviewWorkbenchView {
             Button(OrbitL10n.tr("Resolve…")) {
                 showConflictSheet = true
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
+            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
         }
 
         if rebase?.inProgress == true {

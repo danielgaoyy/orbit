@@ -280,8 +280,7 @@ extension OrbitMacTerminalWorkbenchView {
                     Button(OrbitL10n.tr("Dock Back to Side Panel")) {
                         dockBackWindow(hostId: hostId, terminalId: shellTab.terminalId)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -412,8 +411,7 @@ extension OrbitMacTerminalWorkbenchView {
             } label: {
                 Label(OrbitL10n.tr("New Shell"), systemImage: "plus")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
             .disabled(isStartingSlot)
         }
         .padding(20)

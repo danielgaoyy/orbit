@@ -61,10 +61,7 @@ struct OrbitMacComposerRichAttachmentChip: View {
             } label: {
                 HStack(spacing: 5) {
                     if item.isUploading {
-                        ProgressView()
-                            .controlSize(.small)
-                            .scaleEffect(0.55)
-                            .frame(width: 12, height: 12)
+                        OrbitMacActivitySpinner(.inline)
                     } else if hasError {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 11, weight: .semibold))

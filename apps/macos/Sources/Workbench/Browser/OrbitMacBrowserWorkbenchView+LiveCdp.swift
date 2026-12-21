@@ -255,8 +255,7 @@ extension OrbitMacBrowserWorkbenchView {
                     Button(OrbitL10n.tr("Type")) {
                         sendCdpTypedText(hostId: scope.hostId, sessionId: session.sessionId)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .disabled(cdpBusy || cdpTypeInput.isEmpty)
 
                     Menu {
@@ -335,8 +334,7 @@ extension OrbitMacBrowserWorkbenchView {
                     } label: {
                         Label(cdpBusy ? OrbitL10n.tr("Starting…") : OrbitL10n.tr("Start CDP Session"), systemImage: "play.fill")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .disabled(cdpBusy || scope.hostId.isEmpty)
 
                     if let binary = cdpChromeBinary, !binary.isEmpty {
@@ -416,7 +414,7 @@ extension OrbitMacBrowserWorkbenchView {
         } else {
             VStack(spacing: 8) {
                 if cdpBusy {
-                    ProgressView().controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                 }
                 Text(OrbitL10n.tr("No screenshot captured yet"))
                     .font(.system(size: 13))

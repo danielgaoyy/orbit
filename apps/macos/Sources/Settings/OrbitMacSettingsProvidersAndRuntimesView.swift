@@ -21,7 +21,7 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
         var title: String {
             switch self {
             case .cliHarnesses: return OrbitL10n.tr("CLI Harnesses")
-            case .acpAndProfiles: return OrbitL10n.tr("Agent Harnesses & Profiles")
+            case .acpAndProfiles: return OrbitL10n.tr("Agent Profiles")
             case .runtimeConfig: return OrbitL10n.tr("Runtime")
             case .personalRouter: return OrbitL10n.tr("Personal Router")
             }
@@ -35,14 +35,11 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
     @State private var activeTab: SubTab = .cliHarnesses
     @State private var harnesses: [WireCliHarnessStatus] = []
     @State private var showUninstalledHarnesses: Bool = false
-    @State private var showUninstalledAcp: Bool = false
     @State private var isLoadingRouter: Bool = false
     @State private var isUpdatingHarnesses: Bool = false
     @State private var updatingHarnessId: String?
     @State private var isRefreshingModels: Bool = false
     @State private var updateReport: WireCliHarnessUpdateReport?
-    @State private var acpProbeResultById: [String: FfiAcpProbeResult] = [:]
-    @State private var probingAcpId: String?
 
     // Profiles CRUD
     @State private var isProfileSheetPresented: Bool = false
@@ -116,7 +113,7 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
         Group {
             if let hid = resolvedHostId {
                 VStack(spacing: 0) {
-                    HStack(spacing: 12) {
+                    OrbitSettingsSubTabBar {
                         Picker("", selection: $activeTab) {
                             ForEach(SubTab.allCases) { tab in
                                 Text(tab.title).tag(tab)
@@ -125,16 +122,11 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .frame(maxWidth: 480)
-                        Spacer()
+                    } trailing: {
                         if isLoadingRouter || isHydratingRuntime || isHydratingProfiles || isUpdatingHarnesses || isRefreshingModels || isSavingRouter || isSavingRuntime {
-                            ProgressView().controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                         }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .background(.bar)
-
-                    OrbitMacHairline()
 
                     if let errorMessage {
                         OrbitSettingsFeedbackBanner(
@@ -195,11 +187,8 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                                     fleetRouterHosts: fleetRouterHosts,
                                     routerSnapshot: routerSnapshot,
                                     isSavingRouter: isSavingRouter,
-                                    routerDraftEnabled: $routerDraftEnabled,
                                     routerDraftProvider: $routerDraftProvider,
-                                    routerDraftAcpId: $routerDraftAcpId,
                                     routerDraftModel: $routerDraftModel,
-                                    routerDraftEffort: $routerDraftEffort,
                                     routerDraftScope: $routerDraftScope,
                                     routerDraftPreReview: $routerDraftPreReview,
                                     routerDraftShareHermesMemory: $routerDraftShareHermesMemory,
@@ -382,77 +371,6 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
             Text(OrbitL10n.tr("Agent Profiles"))
         }
         .orbitSettingsScrollAnchor("settings.agentProfiles", highlightedId: highlightedSettingId)
-
-        Section {
-            let acpAgents = (hostDetail?.acpAgents ?? []).filter { showUninstalledAcp || $0.installed }
-            if acpAgents.isEmpty {
-                Text(OrbitL10n.tr("No installed custom agents found on this host."))
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(acpAgents, id: \.spec.id) { item in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(item.spec.name)
-                                    .font(.system(size: 13, weight: .medium))
-                                if let ver = item.spec.version, !ver.isEmpty {
-                                    OrbitSettingsStatusBadge(text: ver)
-                                }
-                                OrbitSettingsStatusBadge(
-                                    text: item.installed ? OrbitL10n.tr("Ready") : OrbitL10n.tr("Not Installed"),
-                                    tone: item.installed ? .success : .neutral
-                                )
-                                if !item.availableModels.isEmpty {
-                                    OrbitSettingsStatusBadge(
-                                        text: OrbitL10n.fmt("%d models", item.availableModels.count),
-                                        tone: .info
-                                    )
-                                }
-                            }
-                            if let resolved = item.resolvedPath, !resolved.isEmpty {
-                                Text(resolved)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            if let probe = acpProbeResultById[item.spec.id] {
-                                Text(
-                                    probe.ok
-                                        ? OrbitL10n.fmt("Probe OK (%d ms)", Int(probe.latencyMs))
-                                        : (probe.error ?? OrbitL10n.tr("Probe failed"))
-                                )
-                                .font(.system(size: 11))
-                                .foregroundStyle(probe.ok ? palette.direct : palette.danger)
-                            }
-                        }
-                        Spacer()
-                        if item.installed {
-                            Button {
-                                Task { @MainActor in await probeAcpAgent(hostId: hostId, agentId: item.spec.id) }
-                            } label: {
-                                if probingAcpId == item.spec.id {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Text(OrbitL10n.tr("Test"))
-                                }
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-        } header: {
-            HStack {
-                Text(OrbitL10n.tr("Custom Agents"))
-                Spacer()
-                Toggle(OrbitL10n.tr("Show unavailable"), isOn: $showUninstalledAcp)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 12))
-            }
-        }
     }
 
     // MARK: Async Actions (Deduplicated — Root Hydrates HostDetail & cliHarnessesJsonByHost)
@@ -676,27 +594,6 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
         } catch {
             guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription
-            store.showToast(error.localizedDescription, style: .error)
-        }
-    }
-
-    private func probeAcpAgent(hostId: String, agentId: String) async {
-        let capturedHostId = hostId
-        guard let core = store.session?.core else { return }
-        probingAcpId = agentId
-        defer {
-            if isCurrentHost(capturedHostId) {
-                probingAcpId = nil
-            }
-        }
-        do {
-            let result = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.testAcpAgent(hostId: capturedHostId, agentId: agentId, cwd: nil)
-            }
-            guard isCurrentHost(capturedHostId) else { return }
-            acpProbeResultById[agentId] = result
-        } catch {
-            guard isCurrentHost(capturedHostId) else { return }
             store.showToast(error.localizedDescription, style: .error)
         }
     }

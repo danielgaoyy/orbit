@@ -334,7 +334,9 @@ struct OrbitMacInspectorServicesPopover: View {
                                 Text(err)
                                     .font(.system(size: 11))
                                     .foregroundStyle(palette.danger)
-                                    .lineLimit(2)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .help(err)
                             }
                         }
                         .padding(8)

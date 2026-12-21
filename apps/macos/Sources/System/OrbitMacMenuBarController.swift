@@ -279,11 +279,12 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            if let trayImage = loadTrayTemplateImage() {
+            if let trayImage = Self.loadTrayTemplateImage() {
                 button.image = trayImage
             } else {
                 button.image = NSImage(systemSymbolName: "circle.hexagongrid.fill", accessibilityDescription: "Orbit")
             }
+            button.imageScaling = .scaleProportionallyDown
             button.imagePosition = .imageLeading
             button.target = self
             button.action = #selector(handleStatusItemClick(_:))
@@ -619,13 +620,39 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
         }
     }
 
-    private func loadTrayTemplateImage() -> NSImage? {
-        if let url = Bundle.main.url(forResource: "TrayTemplate@2x", withExtension: "png"),
-           let image = NSImage(contentsOf: url) {
-            image.size = NSSize(width: 18, height: 18)
-            image.isTemplate = true
-            return image
+    /// Preserves the intrinsic pixel aspect ratio of the monochrome menu bar template mark
+    /// (e.g., `53×36 px` → `26.5×18 pt` @2x) so AppKit never squishes it into a square `18×18 pt` box.
+    public static func resolvedTrayTemplateImage(
+        from image: NSImage,
+        targetHeight: CGFloat = 18
+    ) -> NSImage {
+        let clampedHeight = max(1, targetHeight)
+        let pixelRep = image.representations.first(where: { $0.pixelsWide > 0 && $0.pixelsHigh > 0 })
+        let aspectRatio: CGFloat
+        if let rep = pixelRep {
+            aspectRatio = CGFloat(rep.pixelsWide) / CGFloat(rep.pixelsHigh)
+        } else if image.size.width > 0, image.size.height > 0 {
+            aspectRatio = image.size.width / image.size.height
+        } else {
+            aspectRatio = 1
         }
-        return nil
+        let targetSize = NSSize(width: clampedHeight * aspectRatio, height: clampedHeight)
+        for rep in image.representations {
+            rep.size = targetSize
+        }
+        image.size = targetSize
+        image.isTemplate = true
+        return image
+    }
+
+    public static func loadTrayTemplateImage(
+        in bundle: Bundle = .main,
+        targetHeight: CGFloat = 18
+    ) -> NSImage? {
+        guard let url = bundle.url(forResource: "TrayTemplate@2x", withExtension: "png"),
+              let image = NSImage(contentsOf: url) else {
+            return nil
+        }
+        return resolvedTrayTemplateImage(from: image, targetHeight: targetHeight)
     }
 }

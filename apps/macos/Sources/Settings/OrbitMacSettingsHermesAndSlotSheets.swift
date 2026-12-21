@@ -300,7 +300,7 @@ struct OrbitHermesCredentialsSectionContent: View {
                 Spacer()
                 Button(action: onExportBridge) {
                     if isExportingBridge {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Label(OrbitL10n.tr("Export Bridge Config…"), systemImage: "doc.text")
                     }
@@ -477,17 +477,18 @@ struct RenameAccountSlotSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Save"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(trimmed.isEmpty || isSaving)
             }
         }
         .padding(20)
         .frame(width: 380)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 }
 
@@ -545,16 +546,17 @@ struct ManualAccountSlotCreationSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Create Slot"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(trimmed.isEmpty || isSaving)
             }
         }
         .padding(20)
         .frame(width: 410)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 }

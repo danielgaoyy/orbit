@@ -224,6 +224,7 @@ struct OrbitMacSidebarView: View {
                     .padding(.top, 10)
                     .padding(.bottom, 12)
                 }
+                .orbitGlassScrollEdgeEffect(.vertical)
                 .onChange(of: store.sidebarScrollToSelectedNonce, initial: true) { _, _ in
                     guard let scope = store.activeScope else { return }
                     let targetKey = OrbitMacSidebarPresentation.threadKey(hostId: scope.hostId, agentId: scope.agentId)

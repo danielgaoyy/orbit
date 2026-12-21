@@ -32,47 +32,13 @@ extension MainWorkspaceWindowController {
     func syncDynamicToolbarItems() {
         guard let toolbar = window?.toolbar else { return }
 
-        // 1. Ensure trailing `···` Conversation Actions menu item is present at the trailing edge.
+        // Ensure `···` Conversation Actions stays anchored inside the Stage segment
+        // (strictly before `.inspectorTrackingSeparator`, never drifting above Inspector).
         if !toolbar.items.contains(where: { $0.itemIdentifier == ToolbarID.conversationActions }) {
-            toolbar.insertItem(withItemIdentifier: ToolbarID.conversationActions, at: toolbar.items.count)
-        }
-
-        // 2. Show Ambient Update pill strictly when `availableUpdateVersion != nil`.
-        let hasUpdate = store.updater.availableUpdateVersion != nil
-        let existingUpdateIdx = toolbar.items.firstIndex { $0.itemIdentifier == ToolbarID.updateAvailable }
-        if hasUpdate && existingUpdateIdx == nil {
-            let insertIndex = toolbar.items.firstIndex { $0.itemIdentifier == ToolbarID.toggleOverview }
+            let insertIndex = toolbar.items.firstIndex { $0.itemIdentifier == .inspectorTrackingSeparator }
+                ?? toolbar.items.firstIndex { $0.itemIdentifier == ToolbarID.toggleInspector }
                 ?? toolbar.items.count
-            toolbar.insertItem(withItemIdentifier: ToolbarID.updateAvailable, at: insertIndex)
-        } else if !hasUpdate, let removeIndex = existingUpdateIdx {
-            toolbar.removeItem(at: removeIndex)
-        }
-    }
-
-    func observeUpdaterAvailability() {
-        guard isObservingWindowState else { return }
-        withObservationTracking {
-            _ = store.updater.availableUpdateVersion
-        } onChange: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.isObservingWindowState else { return }
-                self.syncDynamicToolbarItems()
-                self.observeUpdaterAvailability()
-            }
-        }
-    }
-
-    func installAvailableUpdate() async {
-        guard let core = store.session?.core else {
-            store.showToast(OrbitL10n.tr("Orbit Core is not ready yet"), style: .warning)
-            return
-        }
-        let errors = await store.updater.installAvailableUpdateWithRemoteGate(
-            core: core,
-            hosts: store.fleet.hosts
-        )
-        if !errors.isEmpty {
-            store.showToast(errors.joined(separator: " · "), style: .warning)
+            toolbar.insertItem(withItemIdentifier: ToolbarID.conversationActions, at: insertIndex)
         }
     }
 
@@ -211,16 +177,20 @@ extension MainWorkspaceWindowController {
     /// uncollapse animation so Divider 1 slides smoothly straight to `targetWidth` with zero post-animation snap!
     private func preApplyStoredInspectorWidthBeforeExpand() {
         let splitView = splitViewController.splitView
-        splitView.layoutSubtreeIfNeeded()
         let panes = splitView.arrangedSubviews
         guard panes.count >= 3, let targetWidth = computeTargetInspectorWidth() else { return }
         let targetHeight = max(1, splitView.bounds.height)
+        let needsPaneResize = abs(panes[2].frame.width - targetWidth) >= 1
+            || abs(panes[2].frame.height - targetHeight) >= 1
+        let needsHostResize = abs(inspectorHostController.view.frame.width - targetWidth) >= 1
+            || abs(inspectorHostController.view.frame.height - targetHeight) >= 1
+        guard needsPaneResize || needsHostResize else { return }
         isApplyingStoredInspectorWidth = true
         defer { isApplyingStoredInspectorWidth = false }
-        if abs(panes[2].frame.width - targetWidth) >= 1 {
+        if needsPaneResize {
             panes[2].setFrameSize(NSSize(width: targetWidth, height: targetHeight))
         }
-        if abs(inspectorHostController.view.frame.width - targetWidth) >= 1 {
+        if needsHostResize {
             inspectorHostController.view.setFrameSize(NSSize(width: targetWidth, height: targetHeight))
         }
     }
@@ -247,20 +217,23 @@ extension MainWorkspaceWindowController {
         setSplitDividerPosition(targetDividerX, ofDividerAt: 1, animated: animated, duration: 0.18)
     }
 
-    private func yieldLeadingSidebarForInspectorIfNeeded(animated: Bool = true) {
-        guard !sidebarSplitItem.isCollapsed else { return }
+    private func shouldYieldLeadingSidebarForInspector() -> Bool {
+        guard !sidebarSplitItem.isCollapsed else { return false }
         let splitView = splitViewController.splitView
         let totalWidth = splitView.bounds.width
-        guard totalWidth > 0 else { return }
+        guard totalWidth > 0 else { return false }
         let sidebarWidth = max(Self.minSidebarWidth, currentSidebarWidth)
         let desiredInspector = CGFloat(OrbitSidePanelScopeModel.clampWidth(store.sidePanel.panelWidth))
         let remainingStage = totalWidth - sidebarWidth - min(desiredInspector, CGFloat(OrbitSidePanelScopeModel.defaultWidth))
-        if remainingStage < Self.minStageWidth {
-            sidebarAutoCollapsedForNarrowWidth = true
-            isUpdatingResponsiveSidebar = true
-            setSidebarItemCollapsed(true, animated: animated)
-            isUpdatingResponsiveSidebar = false
-        }
+        return remainingStage < Self.minStageWidth
+    }
+
+    private func yieldLeadingSidebarForInspectorIfNeeded(animated: Bool = true) {
+        guard shouldYieldLeadingSidebarForInspector() else { return }
+        sidebarAutoCollapsedForNarrowWidth = true
+        isUpdatingResponsiveSidebar = true
+        setSidebarItemCollapsed(true, animated: animated)
+        isUpdatingResponsiveSidebar = false
     }
 
     // MARK: - Public Window Actions
@@ -362,11 +335,17 @@ extension MainWorkspaceWindowController {
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         if collapsed {
+            pendingInspectorRefreshTask?.cancel()
+            pendingInspectorRefreshTask = nil
             setWindowInspectorFocused(false)
         }
 
+        let shouldYieldSidebar = !collapsed && shouldYieldLeadingSidebarForInspector()
+
         if !collapsed {
-            yieldLeadingSidebarForInspectorIfNeeded(animated: shouldAnimate)
+            if !shouldAnimate && shouldYieldSidebar {
+                yieldLeadingSidebarForInspectorIfNeeded(animated: false)
+            }
             isInspectorCollapseAnimating = false
             if !inspectorHostState.isVisible {
                 inspectorHostState.isVisible = true
@@ -380,7 +359,16 @@ extension MainWorkspaceWindowController {
             if shouldAnimate {
                 isInspectorCollapseAnimating = collapsed
                 NSAnimationContext.runAnimationGroup({ context in
-                    context.allowsImplicitAnimation = true
+                    context.duration = 0.22
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    if shouldYieldSidebar {
+                        // Coordinate sidebar yield & inspector expand inside ONE animation transaction
+                        // without `allowsImplicitAnimation` so SwiftUI Markdown/TextKit sublayers never jitter.
+                        sidebarAutoCollapsedForNarrowWidth = true
+                        isUpdatingResponsiveSidebar = true
+                        sidebarSplitItem.animator().isCollapsed = true
+                        isUpdatingResponsiveSidebar = false
+                    }
                     inspectorSplitItem.animator().isCollapsed = collapsed
                 }, completionHandler: { [weak self] in
                     Task { @MainActor [weak self] in
@@ -418,8 +406,19 @@ extension MainWorkspaceWindowController {
             }
         }
         if !collapsed && wasHidden && persistModelState {
-            Task { @MainActor [weak self] in
-                await self?.store.refreshActiveInspectorContent()
+            pendingInspectorRefreshTask?.cancel()
+            let refreshDelayNs: UInt64 = shouldAnimate ? 230_000_000 : 0
+            pendingInspectorRefreshTask = Task { @MainActor [weak self] in
+                if refreshDelayNs > 0 {
+                    try? await Task.sleep(nanoseconds: refreshDelayNs)
+                }
+                guard !Task.isCancelled,
+                      let self,
+                      self.isObservingWindowState,
+                      !self.inspectorSplitItem.isCollapsed else {
+                    return
+                }
+                await self.store.refreshActiveInspectorContent()
             }
         }
     }

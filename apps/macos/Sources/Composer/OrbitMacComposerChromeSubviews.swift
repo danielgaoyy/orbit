@@ -172,38 +172,57 @@ struct OrbitMacPersonalAgentProcessingPill: View {
 }
 
 struct OrbitMacComposerActionCircleButton: View {
+    static let diameter: CGFloat = 26
+
     let state: OrbitMacComposerLogic.ComposerActionButtonState
     let isVoiceRecording: Bool
     let onAction: () -> Void
 
     @Environment(\.orbitPalette) private var palette
+    @State private var isHovered: Bool = false
 
     var body: some View {
-        let isRedStop = state.kind == .stop
+        let isRedStop = state.kind == .stop || (state.kind == .voice && isVoiceRecording)
         let isQuietVoiceIdle = state.kind == .voice && !isVoiceRecording && !state.isSubmitting
         let isMutedDisabled = !state.isEnabled && !state.isSubmitting
 
+        let fillColor: Color = {
+            if isRedStop { return palette.danger }
+            if isQuietVoiceIdle { return isHovered ? palette.activeRowFill : palette.subtleFill }
+            if isMutedDisabled { return palette.subtleFill }
+            return palette.primary
+        }()
+
+        let iconColor: Color = {
+            if isRedStop { return .white }
+            if isQuietVoiceIdle { return isHovered ? palette.fgPrimary : palette.fgMuted }
+            if isMutedDisabled { return palette.fgFaint }
+            return palette.onPrimary
+        }()
+
         Button(action: onAction) {
-            Group {
+            ZStack {
+                Circle()
+                    .fill(fillColor)
+                    .frame(width: Self.diameter, height: Self.diameter)
+
                 if state.isSubmitting {
-                    ProgressView()
-                        .controlSize(.small)
-                        .scaleEffect(0.72)
-                        .frame(width: 14, height: 14)
+                    OrbitMacActivitySpinner(.inline)
+                        .frame(width: 12, height: 12)
                 } else {
                     Image(systemName: symbolForState)
                         .font(.system(size: iconFontSize, weight: iconFontWeight))
-                        .frame(width: 14, height: 14)
+                        .foregroundStyle(iconColor)
+                        .contentTransition(.symbolEffect(.replace))
                 }
             }
-            .contentTransition(.symbolEffect(.replace))
+            .opacity(isHovered && !isMutedDisabled && !isQuietVoiceIdle ? 0.86 : 1.0)
+            .contentShape(Circle())
         }
-        .buttonStyle(.borderedProminent)
-        .buttonBorderShape(.circle)
-        .controlSize(.regular)
-        .tint(tintForState(isRedStop: isRedStop, isQuietVoiceIdle: isQuietVoiceIdle))
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
         .disabled(isMutedDisabled || state.isSubmitting)
         .orbitPointingHandCursor(!(isMutedDisabled || state.isSubmitting))
+        .onHover { isHovered = $0 }
         .accessibilityLabel(state.accessibilityLabel)
         .help(state.tooltip)
     }
@@ -217,7 +236,7 @@ struct OrbitMacComposerActionCircleButton: View {
         case .steer:
             return "arrow.turn.up.right"
         case .queue:
-            return "arrow.up.circle.fill"
+            return "arrow.up"
         case .send:
             return "arrow.up"
         }
@@ -226,11 +245,11 @@ struct OrbitMacComposerActionCircleButton: View {
     private var iconFontSize: CGFloat {
         switch state.kind {
         case .stop, .paProcessing:
-            return 10
+            return 8.5
         case .voice:
-            return isVoiceRecording ? 10 : 12
+            return isVoiceRecording ? 8.5 : 11
         case .send, .queue, .steer:
-            return 12
+            return 11.5
         }
     }
 
@@ -243,12 +262,6 @@ struct OrbitMacComposerActionCircleButton: View {
         case .send, .queue, .steer:
             return .semibold
         }
-    }
-
-    private func tintForState(isRedStop: Bool, isQuietVoiceIdle: Bool) -> Color? {
-        if isRedStop { return palette.danger }
-        if isQuietVoiceIdle { return palette.fgMuted.opacity(0.72) }
-        return nil
     }
 }
 

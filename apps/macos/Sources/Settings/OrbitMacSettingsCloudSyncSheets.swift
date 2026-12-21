@@ -129,17 +129,18 @@ struct ManualPassphraseSetupSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Enable Manual Passphrase"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(!isValid || isSaving)
             }
         }
         .padding(20)
         .frame(width: 470)
+        .orbitSheetBackdropDismissDisabled(isSaving)
         .task {
             await populateGeneratedPassphrase(force: false)
         }
@@ -215,18 +216,18 @@ struct SignOutCloudSyncSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Sign Out"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(palette.danger)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle(tint: palette.danger))
                 .disabled(isSaving)
             }
         }
         .padding(20)
         .frame(width: 410)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 }
 

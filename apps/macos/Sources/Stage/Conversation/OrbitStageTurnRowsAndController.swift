@@ -140,6 +140,8 @@ struct OrbitMacStageUnifiedTurnRow: View, Equatable {
     let hasParentAgent: Bool
     let hasPlanSteps: Bool
     let isWaitingOnlyOnBackgroundTasks: Bool
+    var isAwaitingStaleRefresh: Bool = false
+    var lifecyclePhase: OrbitStageTurnLifecyclePhase = .settled
     let foregroundPhase: FfiForegroundTurnPhase?
     let liveSubagents: [OrbitOverviewSubagentItem]
     let subagentEntries: [FfiSessionSubagentEntry]
@@ -165,6 +167,8 @@ struct OrbitMacStageUnifiedTurnRow: View, Equatable {
             && lhs.hasParentAgent == rhs.hasParentAgent
             && lhs.hasPlanSteps == rhs.hasPlanSteps
             && lhs.isWaitingOnlyOnBackgroundTasks == rhs.isWaitingOnlyOnBackgroundTasks
+            && lhs.isAwaitingStaleRefresh == rhs.isAwaitingStaleRefresh
+            && lhs.lifecyclePhase == rhs.lifecyclePhase
             && lhs.foregroundPhase == rhs.foregroundPhase
             && lhs.liveSubagents == rhs.liveSubagents
             && OrbitMacStageTurnCardView.subagentEntriesEqual(
@@ -207,6 +211,8 @@ struct OrbitMacStageUnifiedTurnRow: View, Equatable {
                     hasParentAgent: hasParentAgent,
                     hasPlanSteps: hasPlanSteps,
                     isWaitingOnlyOnBackgroundTasks: isWaitingOnlyOnBackgroundTasks,
+                    isAwaitingStaleRefresh: isAwaitingStaleRefresh,
+                    lifecyclePhase: lifecyclePhase,
                     foregroundPhase: foregroundPhase,
                     liveSubagents: liveSubagents,
                     subagentEntries: subagentEntries

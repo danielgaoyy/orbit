@@ -201,25 +201,12 @@ struct OrbitMacSettingsShortcutsView: View {
 
         OrbitSettingsScrollContainer(highlightedSettingId: highlightedSettingId, jumpNonce: jumpNonce) {
             Form {
-                Section(OrbitL10n.tr("Global Quick Dispatch Hotkey")) {
-                    Picker(OrbitL10n.tr("Global Shortcut"), selection: $preferences.globalHotkeyPreset) {
-                        ForEach(OrbitGlobalHotkeyPreset.allCases) { preset in
-                            Text(preset.label).tag(preset)
-                        }
-                    }
-                    .onChange(of: preferences.globalHotkeyPreset) { _, next in
-                        onHotkeyPresetChanged(next)
-                    }
-
-                    LabeledContent(OrbitL10n.tr("Registration Status"), value: hotkeyController.status.summaryText)
-                }
-
                 Section {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(palette.fgMuted)
                             .font(.system(size: 12))
-                        TextField(OrbitL10n.tr("Filter 26 actions or key chords…"), text: $shortcutFilter)
+                        TextField(OrbitL10n.tr("Filter actions or shortcuts…"), text: $shortcutFilter)
                             .textFieldStyle(.plain)
                         if !shortcutFilter.isEmpty {
                             Button {
@@ -278,14 +265,14 @@ struct OrbitMacSettingsShortcutsView: View {
                                 store.showToast(OrbitL10n.tr("Swapped keyboard shortcuts"), style: .success)
                             }
                             .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                         }
                         .padding(8)
                         .background(palette.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                 } header: {
                     HStack {
-                        Text(OrbitL10n.tr("Interactive Keybindings (26 Actions)"))
+                        Text(OrbitL10n.tr("Keybindings"))
                         if customCount > 0 {
                             OrbitSettingsStatusBadge(text: "\(customCount) \(OrbitL10n.tr("Custom"))", tone: .info)
                         }

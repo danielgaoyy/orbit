@@ -218,7 +218,12 @@ struct OrbitMacProjectHeaderRow: View, Equatable {
                 }
             }
             .onHover { hovering in
-                isHovered = hovering
+                if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                    return
+                }
+                if isHovered != hovering {
+                    isHovered = hovering
+                }
                 if !hovering && isPressed {
                     isPressed = false
                 }
@@ -487,7 +492,12 @@ struct OrbitMacWorkspaceHeaderRow: View, Equatable {
             }
         }
         .onHover { hovering in
-            isHovered = hovering
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
         }
         .dropDestination(for: String.self) { items, _ in
             router.handleDrop(wireStrings: items, ontoWorkspace: model)

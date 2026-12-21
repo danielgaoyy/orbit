@@ -627,43 +627,64 @@ struct OrbitMacPaletteRowView: View, Equatable {
     }
 
     var body: some View {
+        let selectionFill = palette.isDark ? Color.white.opacity(0.115) : Color.black.opacity(0.068)
+        let hoverFill = palette.isDark ? Color.white.opacity(0.055) : Color.black.opacity(0.032)
+
         Button(action: onSelect) {
             HStack(spacing: 10) {
                 leadingGraphic
                     .frame(width: 20, height: 20)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(
-                        OrbitMacPaletteHelpers.attributedFuzzyText(
-                            row.title,
-                            indices: row.titleMatchIndices,
-                            palette: palette,
-                            baseColor: palette.fgPrimary,
-                            baseWeight: isSelected ? .semibold : .medium,
-                            fontSize: 13
-                        )
-                    )
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                    if let snippet = row.markedSnippet, !snippet.isEmpty {
-                        Text(OrbitMacPaletteHelpers.attributedMarkedSnippet(snippet, palette: palette, fontSize: 11))
-                            .lineLimit(2)
-                            .truncationMode(.tail)
-                    } else if !row.subtitle.isEmpty {
+                if let snippet = row.markedSnippet, !snippet.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(
                             OrbitMacPaletteHelpers.attributedFuzzyText(
-                                row.subtitle,
-                                indices: row.subtitleMatchIndices,
+                                row.title,
+                                indices: row.titleMatchIndices,
                                 palette: palette,
-                                baseColor: palette.fgMuted,
-                                baseWeight: .regular,
-                                fontSize: 11,
-                                monospaced: row.section == .workspaceFiles
+                                baseColor: palette.fgPrimary,
+                                baseWeight: isSelected ? .semibold : .medium,
+                                fontSize: 13
                             )
                         )
                         .lineLimit(1)
-                        .truncationMode(.middle)
+                        .truncationMode(.tail)
+
+                        Text(OrbitMacPaletteHelpers.attributedMarkedSnippet(snippet, palette: palette, fontSize: 11))
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Text(
+                            OrbitMacPaletteHelpers.attributedFuzzyText(
+                                row.title,
+                                indices: row.titleMatchIndices,
+                                palette: palette,
+                                baseColor: palette.fgPrimary,
+                                baseWeight: isSelected ? .semibold : .medium,
+                                fontSize: 13
+                            )
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+
+                        if !row.subtitle.isEmpty {
+                            Text(
+                                OrbitMacPaletteHelpers.attributedFuzzyText(
+                                    row.subtitle,
+                                    indices: row.subtitleMatchIndices,
+                                    palette: palette,
+                                    baseColor: palette.fgFaint,
+                                    baseWeight: .regular,
+                                    fontSize: 11.5,
+                                    monospaced: row.section == .workspaceFiles
+                                )
+                            )
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        }
                     }
                 }
 
@@ -681,22 +702,16 @@ struct OrbitMacPaletteRowView: View, Equatable {
 
                 if let hint = row.shortcutHint, !hint.isEmpty {
                     OrbitMacKbdBadge(hint, compact: true)
+                } else if isSelected {
+                    OrbitMacKbdBadge("↵", compact: true)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, row.markedSnippet == nil ? 7 : 8)
+            .padding(.vertical, row.markedSnippet == nil ? 0 : 7)
+            .frame(minHeight: row.markedSnippet == nil ? 34 : 46)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? palette.activeRowFill : (isHovered ? palette.subtleFill : Color.clear))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(
-                        isSelected
-                            ? (row.isAttention ? palette.warning.opacity(0.48) : palette.link.opacity(palette.isDark ? 0.28 : 0.22))
-                            : Color.clear,
-                        lineWidth: 0.75
-                    )
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isSelected ? selectionFill : (isHovered ? hoverFill : Color.clear))
             )
             .contentShape(Rectangle())
         }

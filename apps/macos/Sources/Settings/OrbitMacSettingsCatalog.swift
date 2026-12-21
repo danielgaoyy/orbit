@@ -143,15 +143,15 @@ public enum OrbitMacSettingsSection: String, CaseIterable, Identifiable, Sendabl
     public var searchKeywords: String {
         switch self {
         case .general:
-            return "startup login tray sparkle updates storage database language locale cli path worktree editor lsp notifications quiet hours chime push 通用 语言 通知 免打扰 勿扰 工作区 编辑器 提示音 一般 言語 通知 おやすみ時間 ワークスペース"
+            return "startup login tray updates language locale cli path worktree editor lsp notifications quiet hours sound 通用 语言 通知 免打扰 勿扰 工作区 编辑器 提示音 一般 言語 通知 おやすみ時間 ワークスペース"
         case .appearance:
             return "theme dark light obsidian graphite font family typeface code zoom scale diff layout step display 外观 主题 字体 缩放 布局 外観 テーマ フォント ズーム レイアウト"
         case .shortcuts:
-            return "hotkey global keybindings quick dispatch space recorder 快捷键 键位 录制 ショートカット キーバインド"
+            return "hotkey keybindings recorder 快捷键 键位 录制 ショートカット キーバインド"
         case .voice:
-            return "speech whisper transcription microphone tts dictation audio kokoro openai 语音 麦克风 听写 朗读 音声 マイク 読み上げ"
+            return "speech microphone dictation audio auto-speak 语音 麦克风 听写 朗读 音声 マイク 読み上げ"
         case .hosts:
-            return "daemon sidecar ssh pair fleet machines mesh qr diagnostic archived 主机 配对 集群 网格 诊断 归档 ホスト ペアリング フリート メッシュ 診断 アーカイブ"
+            return "daemon ssh pair fleet machines mesh qr diagnostic archived 主机 配对 集群 网格 诊断 归档 ホスト ペアリング フリート メッシュ 診断 アーカイブ"
         case .relay:
             return "e2ee noise tunnel remote network cloudflare self-hosted 中继 隧道 远程网络 リレー トンネル"
         case .cloudSync:
@@ -163,9 +163,9 @@ public enum OrbitMacSettingsSection: String, CaseIterable, Identifiable, Sendabl
         case .routing:
             return "subagent 10-role orchestration policy orchestrator executor recommended 路由 编排 模型策略 ルーティング オーケストレーター"
         case .sandbox:
-            return "guardian filesystem isolation writable permission rules auto-approve 沙箱 权限规则 自动审批 ガーディアン サンドボックス 権限ルール"
+            return "guardian filesystem isolation permission rules auto-approve 沙箱 权限规则 自动审批 ガーディアン サンドボックス 権限ルール"
         case .security:
-            return "keychain data protection audit chain cryptographic diagnostics 安全 钥匙串 审计链 加密审计 セキュリティ 監査ログ"
+            return "audit chain cryptographic diagnostics 安全 审计链 加密审计 セキュリティ 監査ログ"
         case .plugins:
             return "mcp servers extensions wasm channels lark feishu telegram slack discord 插件 扩展 频道 渠道 プラグイン 拡張機能 チャネル"
         case .skills:

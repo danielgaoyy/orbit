@@ -148,17 +148,18 @@ struct OrbitLifecycleHookEditorSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Save Hook"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(!canSubmit || isSaving)
             }
         }
         .padding(20)
         .frame(width: 540, height: 610)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 
     private var canSubmit: Bool {
@@ -264,12 +265,12 @@ struct OrbitLifecycleHookTestSheet: View {
                     Task { @MainActor in await runDryRunTest() }
                 } label: {
                     if isRunning {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Label(OrbitL10n.tr("Run Dry-Run Test"), systemImage: "play.fill")
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(isRunning)
                 Spacer()
             }

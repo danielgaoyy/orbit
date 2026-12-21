@@ -433,6 +433,25 @@ struct OrbitMacComposerTextViewBridge: NSViewRepresentable {
         let storageLength = textView.textStorage?.length ?? 0
         let matchesLastSynced = !draftKeyChanged
             && (text == coordinator.lastSyncedText && storageLength == text.utf16.count)
+        // Only cancel active CJK IME marked text on a genuine programmatic non-empty -> empty clear
+        // (e.g., remote send/clear or local submit), never when typing fresh Pinyin into an empty box.
+        let shouldCancelMarkedForClear = !draftKeyChanged
+            && text.isEmpty
+            && !coordinator.lastSyncedText.isEmpty
+            && textView.hasMarkedText()
+        if shouldCancelMarkedForClear {
+            coordinator.isApplyingUpdate = true
+            textView.inputContext?.discardMarkedText()
+            textView.unmarkText()
+            coordinator.wasMarkedTextActive = false
+            coordinator.isApplyingUpdate = false
+            DispatchQueue.main.async { [weak coordinator] in
+                guard let coordinator, let tv = coordinator.textView, !tv.hasMarkedText() else { return }
+                if coordinator.parent.hasMarkedText {
+                    coordinator.parent.hasMarkedText = false
+                }
+            }
+        }
         let needsTextReplace = !matchesLastSynced && !textView.hasMarkedText() && (textView.string != text)
 
         let unappliedCursorRequest: OrbitComposerCursorRequest? = {

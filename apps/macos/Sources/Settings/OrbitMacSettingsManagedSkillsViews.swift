@@ -115,7 +115,7 @@ struct OrbitSkillsManagementTab: View {
                                 Task { @MainActor in await syncAllBundledOrchestrationSkills() }
                             } label: {
                                 if isSyncingOrchestration {
-                                    ProgressView().controlSize(.small)
+                                    OrbitMacActivitySpinner(.compact)
                                 } else {
                                     Label(OrbitL10n.tr("Sync All Bundled"), systemImage: "arrow.triangle.2.circlepath")
                                 }
@@ -176,8 +176,7 @@ struct OrbitSkillsManagementTab: View {
                             } label: {
                                 Label(OrbitL10n.tr("New Skill"), systemImage: "plus")
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                             .orbitSettingsScrollAnchor("managedSkills.create", highlightedId: highlightedSettingId)
                         }
 
@@ -620,17 +619,18 @@ private struct OrbitManagedSkillEditorSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Save Skill"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(!canSubmit || isSaving)
             }
         }
         .padding(20)
         .frame(width: 560, height: 570)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 }
 
@@ -720,16 +720,17 @@ private struct OrbitImportManagedSkillSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Import"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(!canImport || isSaving)
             }
         }
         .padding(20)
         .frame(width: 520, height: 470)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 }

@@ -429,9 +429,10 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                             let _ = rt.store.commit_receipt("agent_create", k, &raw);
                         }
                         if !agent.background {
-                            rt.orchestrator.clear_live_composer_draft(
+                            rt.orchestrator.clear_live_composer_draft_with_options(
                                 session_id,
                                 orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE,
+                                true,
                                 true,
                             );
                         }
@@ -630,7 +631,12 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 .await
                 {
                     Ok(()) => {
-                        orch.clear_live_composer_draft(session_id, &r.agent_id, false);
+                        orch.clear_live_composer_draft_with_options(
+                            session_id,
+                            &r.agent_id,
+                            false,
+                            true,
+                        );
                         handle_post_prompt_goal(runtime, &r.agent_id, slash_goal).await;
                         if let Some(body) = broadcast_body {
                             let aid_bc = r.agent_id.clone();
@@ -701,7 +707,7 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 .await
             {
                 Ok(()) => {
-                    orch.clear_live_composer_draft(session_id, &agent_id, false);
+                    orch.clear_live_composer_draft_with_options(session_id, &agent_id, false, true);
                     handle_post_prompt_goal(runtime, &agent_id, slash_goal).await;
                     Some(WireMessage::Ack { request_id })
                 }

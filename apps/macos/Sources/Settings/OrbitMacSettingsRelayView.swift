@@ -15,14 +15,10 @@ struct OrbitMacSettingsRelayView: View {
     private let l10n = OrbitLocalizationState.shared
 
     @State private var relayUrlInput: String = ""
-    @State private var fleetTokenInput: String = ""
-    @State private var existingRelayFleetToken: String? = nil
-    @State private var clearExistingFleetToken: Bool = false
     @State private var isRelayInputDirty: Bool = false
     @State private var lastSyncedHostRelayUrl: String? = nil
 
     @State private var isSavingRelay: Bool = false
-    @State private var isTestingConnection: Bool = false
     @State private var testStatusMessage: String? = nil
     @State private var testStatusTone: OrbitSettingsBadgeTone = .info
     @State private var relayError: String? = nil
@@ -56,10 +52,6 @@ struct OrbitMacSettingsRelayView: View {
     @State private var pendingRelayDeploy: PendingRelayDeploy? = nil
 
     private static let initialVisibleSshCount: Int = 12
-    private static let stripFleetTokenRegex = try? NSRegularExpression(
-        pattern: #"([?&])ft=[^&#]*(&?)"#,
-        options: [.caseInsensitive]
-    )
 
     private var effectiveHostId: String? {
         OrbitSettingsHostScope.resolveHostId(explicit: hostId, store: store)
@@ -183,54 +175,16 @@ struct OrbitMacSettingsRelayView: View {
                         .font(.system(size: 12, design: .monospaced))
 
                         HStack(spacing: 8) {
-                            SecureField(
-                                existingRelayFleetToken != nil && !clearExistingFleetToken
-                                    ? OrbitL10n.tr("Fleet Token saved — enter a new token to rotate")
-                                    : OrbitL10n.tr("Optional Fleet Token (appended as ?ft=…)"),
-                                text: Binding(
-                                    get: { fleetTokenInput },
-                                    set: { next in
-                                        fleetTokenInput = next
-                                        isRelayInputDirty = true
-                                        if !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                            clearExistingFleetToken = false
-                                        }
-                                    }
-                                )
-                            )
-                            .font(.system(size: 12, design: .monospaced))
-
-                            if existingRelayFleetToken != nil,
-                               fleetTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                if clearExistingFleetToken {
-                                    OrbitSettingsStatusBadge(text: OrbitL10n.tr("Will Clear"), tone: .warning)
-                                    Button(OrbitL10n.tr("Keep")) {
-                                        clearExistingFleetToken = false
-                                    }
-                                    .controlSize(.small)
-                                } else {
-                                    OrbitSettingsStatusBadge(text: OrbitL10n.tr("Saved"), tone: .success)
-                                    Button(OrbitL10n.tr("Clear Token")) {
-                                        clearExistingFleetToken = true
-                                        isRelayInputDirty = true
-                                    }
-                                    .controlSize(.small)
-                                }
-                            }
-                        }
-
-                        HStack(spacing: 8) {
                             Button {
                                 Task { @MainActor in await saveHostRelay(hostId: host.hostId) }
                             } label: {
                                 if isSavingRelay {
-                                    ProgressView().controlSize(.mini)
+                                    OrbitMacActivitySpinner(.inline)
                                 } else {
                                     Text(OrbitL10n.tr("Save to Host"))
                                 }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                             .disabled(isSavingRelay || relayUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                             if store.fleet.hosts.count > 1 {
@@ -250,18 +204,6 @@ struct OrbitMacSettingsRelayView: View {
                             }
 
                             Spacer()
-
-                            Button {
-                                Task { @MainActor in await testHostConnection(host: host) }
-                            } label: {
-                                if isTestingConnection {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Label(OrbitL10n.tr("Test Connection"), systemImage: "bolt.horizontal")
-                                }
-                            }
-                            .controlSize(.small)
-                            .disabled(isTestingConnection)
                         }
 
                         if let testStatusMessage {
@@ -433,7 +375,7 @@ struct OrbitMacSettingsRelayView: View {
                                 pendingRelayDeploy = .cloudflare(ssh)
                             } label: {
                                 if deployingSshAlias == "cf:\(ssh.alias)" {
-                                    ProgressView().controlSize(.mini)
+                                    OrbitMacActivitySpinner(.inline)
                                 } else {
                                     Label(OrbitL10n.tr("Cloudflare"), systemImage: "cloud")
                                 }
@@ -445,7 +387,7 @@ struct OrbitMacSettingsRelayView: View {
                                 pendingRelayDeploy = .ssh(ssh)
                             } label: {
                                 if deployingSshAlias == "ssh:\(ssh.alias)" {
-                                    ProgressView().controlSize(.mini)
+                                    OrbitMacActivitySpinner(.inline)
                                 } else {
                                     Label(OrbitL10n.tr("Deploy SSH"), systemImage: "antenna.radiowaves.left.and.right")
                                 }
@@ -476,76 +418,10 @@ struct OrbitMacSettingsRelayView: View {
         }
     }
 
-    // MARK: URL Parsing & Actions
-
-    private static func splitRelayURLAndFleetToken(_ raw: String) -> (cleanUrl: String, fleetToken: String?) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return ("", nil) }
-
-        if var components = URLComponents(string: trimmed) {
-            var extractedToken: String? = nil
-            var remainingItems: [URLQueryItem] = []
-            if let items = components.queryItems {
-                for item in items {
-                    if item.name.caseInsensitiveCompare("ft") == .orderedSame {
-                        if let value = item.value, !value.isEmpty {
-                            extractedToken = value
-                        }
-                    } else {
-                        remainingItems.append(item)
-                    }
-                }
-            }
-            components.queryItems = remainingItems.isEmpty ? nil : remainingItems
-            return (components.string ?? trimmed, extractedToken)
-        }
-
-        var stripped = trimmed
-        if let regex = Self.stripFleetTokenRegex {
-            let nsRange = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
-            stripped = regex.stringByReplacingMatches(in: stripped, options: [], range: nsRange, withTemplate: "$1")
-            if stripped.hasSuffix("?") || stripped.hasSuffix("&") {
-                stripped.removeLast()
-            }
-        }
-        return (stripped, nil)
-    }
-
-    private static func composeRelayURL(baseUrl: String, fleetToken: String?) -> String {
-        let trimmedBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedBase.isEmpty else { return "" }
-
-        let trimmedToken = fleetToken?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveToken = (trimmedToken?.isEmpty == false) ? trimmedToken : nil
-
-        if var components = URLComponents(string: trimmedBase) {
-            var preservedEncoded = (components.percentEncodedQueryItems ?? []).filter {
-                $0.name.caseInsensitiveCompare("ft") != .orderedSame
-            }
-            if let token = effectiveToken {
-                var allowed = CharacterSet.urlQueryAllowed
-                allowed.remove(charactersIn: "&=+#")
-                let encodedToken = token.addingPercentEncoding(withAllowedCharacters: allowed) ?? token
-                preservedEncoded.append(URLQueryItem(name: "ft", value: encodedToken))
-            }
-            components.percentEncodedQueryItems = preservedEncoded.isEmpty ? nil : preservedEncoded
-            return components.string ?? trimmedBase
-        }
-
-        guard let token = effectiveToken else { return trimmedBase }
-        var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "&=+#")
-        let encodedToken = token.addingPercentEncoding(withAllowedCharacters: allowed) ?? token
-        let sep = trimmedBase.contains("?") ? "&" : "?"
-        return "\(trimmedBase)\(sep)ft=\(encodedToken)"
-    }
+    // MARK: URL Sync & Actions
 
     private func applyRelayUrlToInputs(_ rawUrl: String?) {
-        let parsed = Self.splitRelayURLAndFleetToken(rawUrl ?? "")
-        relayUrlInput = parsed.cleanUrl
-        existingRelayFleetToken = parsed.fleetToken
-        fleetTokenInput = ""
-        clearExistingFleetToken = false
+        relayUrlInput = (rawUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         isRelayInputDirty = false
         lastSyncedHostRelayUrl = rawUrl
     }
@@ -558,24 +434,7 @@ struct OrbitMacSettingsRelayView: View {
     }
 
     private func composedRelayUrl() -> String {
-        let rawBase = relayUrlInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawBase.isEmpty else { return "" }
-
-        let typedToken = fleetTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parsedBase = Self.splitRelayURLAndFleetToken(rawBase)
-
-        let effectiveToken: String?
-        if !typedToken.isEmpty {
-            effectiveToken = typedToken
-        } else if let inlineToken = parsedBase.fleetToken, !inlineToken.isEmpty {
-            effectiveToken = inlineToken
-        } else if clearExistingFleetToken {
-            effectiveToken = nil
-        } else {
-            effectiveToken = existingRelayFleetToken
-        }
-
-        return Self.composeRelayURL(baseUrl: parsedBase.cleanUrl, fleetToken: effectiveToken)
+        relayUrlInput.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func saveHostRelay(hostId: String) async {
@@ -644,45 +503,6 @@ struct OrbitMacSettingsRelayView: View {
         await store.applyRelayUrlToFleet(url)
         guard isCurrentHost(capturedHostId) else { return }
         applyRelayUrlToInputs(url)
-    }
-
-    private func testHostConnection(host: FfiHostCard) async {
-        let capturedHostId = host.hostId
-        guard let core = store.session?.core else { return }
-        isTestingConnection = true
-        testStatusMessage = nil
-        defer {
-            if isCurrentHost(capturedHostId) {
-                isTestingConnection = false
-            }
-        }
-
-        await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            core.connectHost(hostId: capturedHostId)
-            core.refreshHost(hostId: capturedHostId)
-        }
-        do {
-            try await Task.sleep(nanoseconds: 1_200_000_000)
-        } catch {
-            return
-        }
-        let overview = await OrbitCoreExecutor.shared.run(lane: .utility) {
-            core.fleetOverview()
-        }
-        store.fleet.applyOverview(overview)
-        guard isCurrentHost(capturedHostId) else { return }
-        if let updated = overview.hosts.first(where: { $0.hostId == capturedHostId }) {
-            let label = OrbitSettingsHostBadge.transportLabel(for: updated)
-            if OrbitSettingsHostBadge.isOnline(updated) {
-                let pingPart = updated.lastPingMs.map { " · \($0) ms" } ?? ""
-                testStatusMessage = "\(OrbitL10n.tr("Connection verified")): \(label)\(pingPart)"
-                testStatusTone = .success
-            } else {
-                let errDetail = updated.lastError ?? OrbitL10n.tr("Host did not respond yet")
-                testStatusMessage = "\(label): \(errDetail)"
-                testStatusTone = .warning
-            }
-        }
     }
 
     private func deploySshRelay(ssh: FfiSshHostItem) async {

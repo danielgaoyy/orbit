@@ -496,18 +496,16 @@ struct OrbitSettingsStatusBadge: View, Equatable {
     var body: some View {
         let accent = resolvedAccent
         Text(text)
-            .font(.system(size: 11, weight: .semibold))
+            .font(.system(size: 10.5, weight: .medium))
             .monospacedDigit()
             .foregroundStyle(tone == .neutral ? palette.fgSecondary : accent)
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 6.5)
             .padding(.vertical, 2)
             .background(
-                Capsule().fill(tone == .neutral ? palette.subtleFill : accent.opacity(0.14))
-            )
-            .overlay(
-                Capsule().strokeBorder(
-                    tone == .neutral ? palette.hairline : accent.opacity(0.28),
-                    lineWidth: 0.5
+                Capsule().fill(
+                    tone == .neutral
+                        ? Color(nsColor: .quaternarySystemFill)
+                        : accent.opacity(0.11)
                 )
             )
             .lineLimit(1)
@@ -522,6 +520,38 @@ struct OrbitSettingsStatusBadge: View, Equatable {
         case .info: return palette.accentSky
         case .relay: return palette.relay
         }
+    }
+}
+
+/// Shared Tahoe-native inline sub-tab header replacing duplicate opaque double-toolbar `.bar` bands.
+struct OrbitSettingsSubTabBar<Leading: View, Trailing: View>: View {
+    @ViewBuilder let leading: () -> Leading
+    @ViewBuilder let trailing: () -> Trailing
+
+    init(
+        @ViewBuilder leading: @escaping () -> Leading,
+        @ViewBuilder trailing: @escaping () -> Trailing
+    ) {
+        self.leading = leading
+        self.trailing = trailing
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            leading()
+            Spacer(minLength: 8)
+            trailing()
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+    }
+}
+
+extension OrbitSettingsSubTabBar where Trailing == EmptyView {
+    init(@ViewBuilder leading: @escaping () -> Leading) {
+        self.leading = leading
+        self.trailing = { EmptyView() }
     }
 }
 
@@ -647,12 +677,12 @@ struct OrbitSettingsFeedbackBanner: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(tint.opacity(0.28), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(tint.opacity(0.18), lineWidth: 0.5)
         )
     }
 
@@ -704,6 +734,7 @@ struct OrbitSettingsScrollContainer<Content: View>: View {
     var body: some View {
         ScrollViewReader { proxy in
             content()
+                .orbitGlassScrollEdgeEffect(.vertical)
                 .onAppear {
                     scrollIfNeeded(using: proxy, delayNanoseconds: 40_000_000)
                 }
@@ -759,11 +790,10 @@ extension View {
         if active {
             let highlightColor = accent ?? Color(nsColor: .labelColor)
             self
-                .padding(.vertical, 2)
-                .background(highlightColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(highlightColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(highlightColor.opacity(0.28), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(highlightColor.opacity(0.22), lineWidth: 0.5)
                 )
         } else {
             self

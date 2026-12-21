@@ -89,7 +89,7 @@ struct OrbitMacSettingsAppearanceView: View {
                     .orbitSettingsScrollAnchor("settings.groupTheme", highlightedId: highlightedSettingId)
                 }
 
-                Section(OrbitL10n.tr("Interface Zoom & Orthogonal Typography")) {
+                Section(OrbitL10n.tr("Scale & Text Size")) {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(OrbitL10n.tr("Interface Zoom"))
@@ -285,22 +285,22 @@ struct OrbitMacSettingsAppearanceView: View {
                 store.persistThemeMode(mode)
             }
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 7) {
                 themeSwatchGraphic(for: mode)
-                    .frame(height: 54)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .frame(height: 58)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
                             .strokeBorder(
-                                isSelected ? palette.primary : Color(nsColor: .separatorColor).opacity(0.65),
-                                lineWidth: isSelected ? 1.5 : 0.5
+                                isSelected ? palette.primary : Color(nsColor: .separatorColor).opacity(0.45),
+                                lineWidth: isSelected ? 2 : 0.5
                             )
                     )
 
                 HStack(spacing: 4) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(title)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                             .foregroundStyle(.primary)
                         Text(subtitle)
                             .font(.system(size: 11))
@@ -315,20 +315,11 @@ struct OrbitMacSettingsAppearanceView: View {
                             .foregroundStyle(.primary)
                     }
                 }
+                .padding(.horizontal, 2)
             }
-            .padding(8)
+            .padding(6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? Color(nsColor: .tertiarySystemFill) : Color(nsColor: .quaternarySystemFill))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? palette.primary.opacity(0.55) : Color(nsColor: .separatorColor).opacity(0.55),
-                        lineWidth: isSelected ? 1 : 0.5
-                    )
-            )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

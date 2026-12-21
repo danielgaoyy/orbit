@@ -5,6 +5,17 @@ import UniformTypeIdentifiers
 
 // MARK: - Multi-Tab Right Side Panel Workbench (`docs/design/side-panel.md` Parity)
 
+/// Non-invalidating reference store for measured Inspector tab widths so per-pill
+/// `GeometryReader` updates during resize/open animations NEVER invalidate `OrbitMacInspectorView.body`.
+@MainActor
+final class OrbitInspectorTabWidthStore {
+    var widthsById: [String: CGFloat] = [:]
+
+    func width(for tabId: String) -> CGFloat {
+        max(24, widthsById[tabId] ?? 80)
+    }
+}
+
 /// Observable visibility gate coordinated by `MainWorkspaceWindowController` so a collapsed
 /// right Inspector split item renders `Color.clear` and tears down offscreen workbench subtrees.
 @MainActor
@@ -30,10 +41,13 @@ struct OrbitMacInspectorView: View {
     @State var draggedTabId: String?
     @State var dropTargetTabId: String?
     @State var dropInsertAfter: Bool = true
-    @State var tabWidthsById: [String: CGFloat] = [:]
+    @State var tabWidthStore = OrbitInspectorTabWidthStore()
     @State var pendingUnsavedCloseQueue: [PendingDirtyTabClose] = []
     @State var isSavingPendingDirtyTab: Bool = false
-    @State var inspectorWidth: CGFloat = 0
+    /// Quantized width flags (updated strictly when crossing `380pt` or `560pt`) so 120Hz
+    /// open animations and live divider drags never re-evaluate the entire Inspector body.
+    @State var isNarrowHeader: Bool = false
+    @State var canSplitTabs: Bool = true
 
     struct PendingDirtyTabClose: Identifiable, Equatable {
         var id: String { tab.id }
@@ -163,14 +177,10 @@ struct OrbitMacInspectorView: View {
                 GeometryReader { geo in
                     Color.clear
                         .onAppear {
-                            if abs(inspectorWidth - geo.size.width) > 0.5 {
-                                inspectorWidth = geo.size.width
-                            }
+                            syncWidthThresholds(geo.size.width)
                         }
                         .onChange(of: geo.size.width) { _, nextWidth in
-                            if abs(inspectorWidth - nextWidth) > 0.5 {
-                                inspectorWidth = nextWidth
-                            }
+                            syncWidthThresholds(nextWidth)
                         }
                 }
             )
@@ -198,12 +208,28 @@ struct OrbitMacInspectorView: View {
             }
         }
         .task(id: "\(activeTabScope.hostId)::\(activeTabScope.workspaceId ?? "")") {
+            // Yield ~240ms so initial Inspector slide-open animation completes smoothly before
+            // dispatching non-urgent workspace scripts / plugin catalog refreshes.
+            try? await Task.sleep(nanoseconds: 240_000_000)
+            guard !Task.isCancelled else { return }
             if let wsId = activeTabScope.workspaceId, !wsId.isEmpty {
                 store.requestWorkspaceScripts(hostId: activeTabScope.hostId, workspaceId: wsId)
             }
             if !activeTabScope.hostId.isEmpty {
                 await store.refreshInstalledPluginsForActiveHost(hostId: activeTabScope.hostId)
             }
+        }
+    }
+
+    private func syncWidthThresholds(_ width: CGFloat) {
+        guard width > 0 else { return }
+        let nextNarrow = width < Self.narrowHeaderCollapseThreshold
+        if isNarrowHeader != nextNarrow {
+            isNarrowHeader = nextNarrow
+        }
+        let nextCanSplit = width >= Self.minSplitContainerWidth
+        if canSplitTabs != nextCanSplit {
+            canSplitTabs = nextCanSplit
         }
     }
 
@@ -254,8 +280,7 @@ struct OrbitMacInspectorView: View {
         secondaryTab: OrbitSidePanelTab?,
         isLaunchpadVisible: Bool
     ) -> some View {
-        let isNarrowHeader = inspectorWidth > 0 && inspectorWidth < Self.narrowHeaderCollapseThreshold
-        let canSplitAtCurrentWidth = inspectorWidth == 0 || inspectorWidth >= Self.minSplitContainerWidth
+        let canSplitAtCurrentWidth = canSplitTabs
 
         HStack(spacing: 4) {
             ScrollViewReader { proxy in
@@ -526,8 +551,8 @@ struct OrbitMacInspectorView: View {
         .background(
             GeometryReader { geo in
                 Color.clear
-                    .onAppear { tabWidthsById[tab.id] = geo.size.width }
-                    .onChange(of: geo.size.width) { _, w in tabWidthsById[tab.id] = w }
+                    .onAppear { tabWidthStore.widthsById[tab.id] = geo.size.width }
+                    .onChange(of: geo.size.width) { _, w in tabWidthStore.widthsById[tab.id] = w }
             }
         )
         .overlay(alignment: dropInsertAfter ? .trailing : .leading) {
@@ -563,7 +588,10 @@ struct OrbitMacInspectorView: View {
             of: [.plainText, .utf8PlainText, .text],
             delegate: OrbitInspectorTabDropDelegate(
                 targetTabId: tab.id,
-                tabWidth: max(24, tabWidthsById[tab.id] ?? 80),
+                tabWidth: tabWidthStore.width(for: tab.id),
+                tabWidthProvider: { [tabWidthStore, tabId = tab.id] in
+                    tabWidthStore.width(for: tabId)
+                },
                 payloadPrefix: Self.tabDragPayloadPrefix,
                 draggedTabId: $draggedTabId,
                 dropTargetTabId: $dropTargetTabId,

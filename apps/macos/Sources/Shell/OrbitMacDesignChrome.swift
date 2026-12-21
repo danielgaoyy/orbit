@@ -44,11 +44,11 @@ struct OrbitMacPillButton: View {
                     .lineLimit(1)
             }
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, isProminent ? 12 : 10)
             .frame(height: 26)
-            .background(backgroundColor, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(backgroundColor, in: Capsule())
             .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                Capsule()
                     .strokeBorder(borderColor, lineWidth: 0.5)
             )
             .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
@@ -72,45 +72,63 @@ struct OrbitMacPillButton: View {
 
     private var backgroundColor: Color {
         if isProminent {
-            return (tint ?? palette.primary).opacity(isHovered ? 0.90 : 1.0)
+            return (tint ?? palette.primary).opacity(isHovered ? 0.88 : 1.0)
         }
-        return isHovered ? palette.subtleFill : Color.clear
+        return isHovered ? palette.activeRowFill : palette.subtleFill
     }
 
     private var borderColor: Color {
-        if isProminent {
-            return Color.clear
-        }
-        return isHovered ? palette.borderDefault : palette.hairline
+        Color.clear
     }
 }
 
-/// Raycast-style glass-bordered surface card with subtle top-edge specular rim in dark mode.
+/// Restrained macOS 26 capsule primary button style replacing loud rectangular `.borderedProminent`
+/// buttons across modals, settings, review sheets, and workbench actions.
+struct OrbitMacProminentCapsuleButtonStyle: ButtonStyle {
+    var tint: Color? = nil
+
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let baseFill = tint ?? palette.primary
+        configuration.label
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(isEnabled ? palette.onPrimary : palette.fgFaint)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 26)
+            .background(
+                Capsule().fill(
+                    isEnabled
+                        ? baseFill.opacity(configuration.isPressed ? 0.78 : 1.0)
+                        : palette.subtleFill
+                )
+            )
+            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// Single-layer restrained grouped surface card matching native macOS 26 Tahoe aesthetics
+/// (whisper-quiet translucent fill + featherlight hairline, zero heavy gradient box borders).
 struct OrbitMacSurfaceCard<Content: View>: View {
-    var cornerRadius: CGFloat = 11
+    var cornerRadius: CGFloat = 12
     var fill: Color? = nil
     @ViewBuilder let content: () -> Content
 
     @Environment(\.orbitPalette) private var palette
 
     var body: some View {
+        let defaultFill = palette.isDark ? Color.white.opacity(0.045) : Color.black.opacity(0.028)
+        let rimColor = palette.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055)
         content()
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(fill ?? palette.elevated)
+                    .fill(fill ?? defaultFill)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: palette.isDark
-                                ? [Color.white.opacity(0.11), Color.white.opacity(0.05)]
-                                : [palette.borderDefault, palette.hairline],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.5
-                    )
+                    .strokeBorder(rimColor, lineWidth: 0.5)
             )
     }
 }
@@ -607,6 +625,7 @@ struct OrbitMacCollapsibleRegion<Content: View>: View {
     @State private var shouldMount: Bool
     @State private var progress: CGFloat
     @State private var animationGeneration: UInt64 = 0
+    @State private var lastAppliedResetIdentity: AnyHashable?
 
     init(
         isExpanded: Bool,
@@ -624,6 +643,7 @@ struct OrbitMacCollapsibleRegion<Content: View>: View {
         self.content = content
         _shouldMount = State(initialValue: isExpanded)
         _progress = State(initialValue: isExpanded ? 1 : 0)
+        _lastAppliedResetIdentity = State(initialValue: resetIdentity)
     }
 
     var body: some View {
@@ -647,17 +667,26 @@ struct OrbitMacCollapsibleRegion<Content: View>: View {
         .opacity(progress >= 1 ? 1.0 : Double(max(0, min(1, progress))))
         .allowsHitTesting(isExpanded && progress > 0.95)
         .accessibilityHidden(!isExpanded)
-        .onChange(of: resetIdentity) { _, _ in
-            animationGeneration &+= 1
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                shouldMount = isExpanded
-                progress = isExpanded ? 1 : 0
-            }
+        .onChange(of: resetIdentity) { _, nextReset in
+            snapWithoutAnimation(toExpanded: isExpanded, resetIdentity: nextReset)
         }
         .onChange(of: isExpanded) { _, expanded in
-            animate(toExpanded: expanded)
+            if resetIdentity != lastAppliedResetIdentity {
+                snapWithoutAnimation(toExpanded: expanded, resetIdentity: resetIdentity)
+            } else {
+                animate(toExpanded: expanded)
+            }
+        }
+    }
+
+    private func snapWithoutAnimation(toExpanded expanded: Bool, resetIdentity nextReset: AnyHashable?) {
+        lastAppliedResetIdentity = nextReset
+        animationGeneration &+= 1
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            shouldMount = expanded
+            progress = expanded ? 1 : 0
         }
     }
 

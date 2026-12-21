@@ -133,6 +133,9 @@ struct OrbitReviewFilePickerPopover: View {
                             }
                             .buttonStyle(.plain)
                             .onHover { hovering in
+                                if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                                    return
+                                }
                                 hoveredPath = hovering ? file.path : (hoveredPath == file.path ? nil : hoveredPath)
                             }
                         }
@@ -206,7 +209,7 @@ struct OrbitMacGitBranchSwitcherPopover: View {
                     .foregroundStyle(palette.fgPrimary)
                 Spacer()
                 if isLoading || isSwitching {
-                    ProgressView().controlSize(.mini)
+                    OrbitMacActivitySpinner(.inline)
                 }
             }
 
@@ -322,6 +325,9 @@ struct OrbitMacGitBranchSwitcherPopover: View {
                                 .buttonStyle(.plain)
                                 .disabled(isSwitching || blockedByWorktree)
                                 .onHover { hovering in
+                                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                                        return
+                                    }
                                     let key = "local::\(branch.name)"
                                     hoveredBranchKey = hovering ? key : (hoveredBranchKey == key ? nil : hoveredBranchKey)
                                 }
@@ -371,6 +377,9 @@ struct OrbitMacGitBranchSwitcherPopover: View {
                                 .buttonStyle(.plain)
                                 .disabled(isSwitching)
                                 .onHover { hovering in
+                                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                                        return
+                                    }
                                     let key = "remote::\(remoteRef)"
                                     hoveredBranchKey = hovering ? key : (hoveredBranchKey == key ? nil : hoveredBranchKey)
                                 }
@@ -409,8 +418,7 @@ struct OrbitMacGitBranchSwitcherPopover: View {
                             guard validation.canCreate else { return }
                             switchToBranch(validation.normalizedName, create: true)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                         .disabled(isSwitching || !validation.canCreate)
                     }
 
@@ -525,8 +533,7 @@ struct OrbitMacGitStashAndRebasePopover: View {
                     Button(OrbitL10n.tr("Stash")) {
                         pushStash()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .disabled(isBusy)
                 }
                 Toggle(OrbitL10n.tr("Include untracked files"), isOn: $includeUntracked)
@@ -617,8 +624,7 @@ struct OrbitMacGitStashAndRebasePopover: View {
                         Button(OrbitL10n.tr("Rebase")) {
                             startRebase()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                         .disabled(isBusy || rebaseTargetRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 

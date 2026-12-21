@@ -423,6 +423,8 @@ public final class OrbitComposerDomainStore {
         forKey key: String,
         text nextText: String,
         isFromRemote: Bool,
+        preserveDirective: Bool = true,
+        sanitizedInlineMentionsJson: String? = nil,
         core: OrbitMobileCore? = nil,
         executor: OrbitCoreExecutor = .shared
     ) {
@@ -431,7 +433,8 @@ public final class OrbitComposerDomainStore {
         let bounded = OrbitComposerDraftRecord.clampedUtf8(nextText, maxBytes: OrbitComposerDraftRecord.maxTextBytes)
         let nextRemote = isFromRemote && !bounded.isEmpty
         let existing = draftsByKey[normalized]
-        let existingText = (activeDraftKey == normalized) ? text : (existing?.text ?? "")
+        let isActive = (activeDraftKey == normalized)
+        let existingText = isActive ? text : (existing?.text ?? "")
         let existingRemote = remoteOriginByKey[normalized] ?? false
 
         // Short-circuit identical remote snapshots (e.g., on host reconnect) so we never burn
@@ -449,10 +452,12 @@ public final class OrbitComposerDomainStore {
             remoteOriginByKey.removeValue(forKey: normalized)
         }
 
-        let isActive = (activeDraftKey == normalized)
         let preservedMode = isActive ? deliveryMode : (existing?.deliveryMode ?? deliveryMode)
-        let preservedDirective = isActive ? slashDirectiveRaw : existing?.slashDirectiveRaw
-        let preservedMentions = isActive ? inlineMentionsJson : existing?.inlineMentionsJson
+        let preservedDirective = preserveDirective
+            ? (isActive ? slashDirectiveRaw : existing?.slashDirectiveRaw)
+            : nil
+        let preservedMentions = sanitizedInlineMentionsJson
+            ?? (isActive ? inlineMentionsJson : existing?.inlineMentionsJson)
         let preservedPasted = isActive ? pastedAttachmentsJson : existing?.pastedAttachmentsJson
         let preservedQuotes = isActive ? diffQuotesJson : existing?.diffQuotesJson
         let preservedAttachments = isActive ? attachmentsJson : existing?.attachmentsJson

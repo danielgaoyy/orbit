@@ -210,8 +210,7 @@ struct OrbitHermesBridgeExportSheet: View {
                 }
                 .controlSize(.small)
                 Button(OrbitL10n.tr("Done"), action: onDismiss)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
             }
 
             Picker("", selection: $tab) {

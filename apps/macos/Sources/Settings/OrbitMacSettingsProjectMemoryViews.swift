@@ -145,15 +145,14 @@ struct OrbitProjectMemoryTab: View {
                             TextField(OrbitL10n.tr("Semantic memory recall search…"), text: $recallQuery)
                                 .textFieldStyle(.roundedBorder)
                                 .orbitSettingsScrollAnchor("memory.searchPlaceholder", highlightedId: highlightedSettingId)
-                            if isLoading { ProgressView().controlSize(.small) }
+                            if isLoading { OrbitMacActivitySpinner(.compact) }
                             Button {
                                 editingMemory = nil
                                 isEditorOpen = true
                             } label: {
                                 Label(OrbitL10n.tr("Add Memory"), systemImage: "plus")
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                         }
 
                         HStack(spacing: 10) {
@@ -628,16 +627,17 @@ private struct OrbitProjectMemoryEditorSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Save Memory"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(!canSubmit || isSaving)
             }
         }
         .padding(20)
         .frame(width: 520, height: 510)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 }

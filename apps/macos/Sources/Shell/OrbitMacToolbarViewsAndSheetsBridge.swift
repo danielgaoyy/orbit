@@ -239,9 +239,7 @@ struct OrbitMacToolbarBreadcrumbView: View {
                             .truncationMode(.middle)
                     }
                     .foregroundStyle(palette.fgMuted)
-                    .padding(.horizontal, 7)
                     .frame(height: 20)
-                    .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
                     .help(branch)
                     .onTapGesture(count: 2) {
                         if !isEditingTitle {
@@ -520,64 +518,6 @@ private struct OrbitMacToolbarWorkspaceSwitcherStrip: View {
         if peer.agent.isRunningOrAsync { return palette.direct }
         if !isSelected && (peer.isUnread || peer.agent.isUnread) { return palette.accentSky }
         return nil
-    }
-}
-
-// MARK: - Ambient Update Available Toolbar Pill
-
-struct OrbitMacAmbientUpdateToolbarPill: View {
-    @Bindable var store: OrbitMacAppStore
-    @Bindable var preferences: OrbitMacWindowPreferences
-    let onInstall: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered = false
-
-    var body: some View {
-        let _ = OrbitLocalizationState.shared.revision
-        let palette = preferences.resolvedPalette(for: colorScheme)
-        let version = store.updater.availableUpdateVersion ?? ""
-        let isUpgrading: Bool = {
-            if case .upgradingRemoteFleet = store.updater.status { return true }
-            return false
-        }()
-
-        if !version.isEmpty {
-            Button(action: onInstall) {
-                HStack(spacing: 5) {
-                    if isUpgrading {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(palette.direct)
-                    }
-                    Text(
-                        isUpgrading
-                            ? OrbitL10n.tr("Updating…")
-                            : OrbitL10n.fmt("Update %@", version)
-                    )
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.fgPrimary)
-                    .lineLimit(1)
-                }
-                .padding(.horizontal, 9)
-                .frame(height: 24)
-                .background(
-                    Capsule().fill(isHovered ? palette.activeRowFill : palette.subtleFill)
-                )
-                .overlay(
-                    Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5)
-                )
-            }
-            .buttonStyle(OrbitMacTactilePlainButtonStyle())
-            .orbitPointingHandCursor(!isUpgrading)
-            .disabled(isUpgrading)
-            .onHover { isHovered = $0 }
-            .help(OrbitL10n.tr("Upgrade remote fleet hosts and install Orbit update"))
-            .environment(\.orbitPalette, palette)
-        }
     }
 }
 

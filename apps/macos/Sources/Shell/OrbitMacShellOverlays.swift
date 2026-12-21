@@ -95,8 +95,7 @@ public struct OrbitMacContextBanner: View {
     private var leadingIndicator: some View {
         Group {
             if isBusy {
-                ProgressView()
-                    .controlSize(.mini)
+                OrbitMacActivitySpinner(.inline)
                     .frame(width: 15, height: 15)
             } else {
                 Image(systemName: icon)
@@ -712,7 +711,9 @@ public struct OrbitMacConnectionStatusBanner: View {
                         guard !isUpgradingThisHost else { return }
                         Task { @MainActor in
                             if host.isLocal {
-                                await store.restartLocalDaemon()
+                                await store.restartLocalDaemon(
+                                    expectingUpgradeTo: clientBundleVersion.isEmpty ? nil : clientBundleVersion
+                                )
                             } else if let core = store.session?.core {
                                 let targetVer = clientBundleVersion.isEmpty ? nil : clientBundleVersion
                                 let errors = await store.updater.runRemoteFirstFleetUpgradePreflight(
@@ -785,23 +786,47 @@ public struct OrbitMacConnectionStatusBanner: View {
         .environment(\.orbitPalette, pal)
     }
 
-    private func shouldShowVersionMismatch(for host: FfiHostCard) -> Bool {
-        let isOnline = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
+    /// Aligned with Tauri desktop (`connection-status-banner.tsx`): only surface the version-mismatch
+    /// banner when BOTH protocol version AND semver are behind, avoiding noisy alerts for compatible
+    /// patch bumps.
+    static func shouldShowVersionMismatch(
+        daemonVersion: String?,
+        clientVersion: String,
+        daemonProtocolVersion: UInt32?,
+        clientProtocolVersion: UInt32,
+        isOnline: Bool,
+        dismissedKey: String?
+    ) -> Bool {
         guard isOnline else { return false }
 
-        let daemonVer = host.daemonVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let dismissKey = daemonVer.isEmpty ? "proto-\(host.daemonProtocolVersion ?? 0)" : daemonVer
-        if store.ui.dismissedVersionMismatchByHost[host.hostId] == dismissKey {
+        let daemonVer = daemonVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let clientVer = clientVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dismissKey = daemonVer.isEmpty ? "proto-\(daemonProtocolVersion ?? 0)" : daemonVer
+        if let dismissedKey, dismissedKey == dismissKey {
             return false
         }
 
-        if let daemonProto = host.daemonProtocolVersion, daemonProto < host.clientProtocolVersion {
-            return true
-        }
-        if !daemonVer.isEmpty && !clientBundleVersion.isEmpty {
-            return OrbitMacFleetUpgradePlanner.compareSemver(daemonVer, clientBundleVersion) < 0
-        }
-        return false
+        let isProtocolBehind: Bool = {
+            guard let daemonProto = daemonProtocolVersion, clientProtocolVersion > 0 else { return false }
+            return daemonProto < clientProtocolVersion
+        }()
+        let isDaemonOlder: Bool = {
+            guard !daemonVer.isEmpty, !clientVer.isEmpty else { return false }
+            return OrbitMacFleetUpgradePlanner.compareSemver(daemonVer, clientVer) < 0
+        }()
+        return isProtocolBehind && isDaemonOlder
+    }
+
+    private func shouldShowVersionMismatch(for host: FfiHostCard) -> Bool {
+        let isOnline = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
+        return Self.shouldShowVersionMismatch(
+            daemonVersion: host.daemonVersion,
+            clientVersion: clientBundleVersion,
+            daemonProtocolVersion: host.daemonProtocolVersion,
+            clientProtocolVersion: host.clientProtocolVersion,
+            isOnline: isOnline,
+            dismissedKey: store.ui.dismissedVersionMismatchByHost[host.hostId]
+        )
     }
 }
 

@@ -6,23 +6,27 @@ import SwiftUI
 
 private struct OrbitPromptClampMaskModifier: ViewModifier {
     let shouldClamp: Bool
+    let fadeColor: Color
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if shouldClamp {
+            // Pure overlay gradient fade avoids offscreen GPU `.mask()` render passes at 120Hz scroll.
             content
                 .frame(maxHeight: OrbitMacStageLogic.promptPreviewMaxHeight, alignment: .topLeading)
                 .clipped()
-                .mask {
+                .overlay(alignment: .bottom) {
                     LinearGradient(
                         stops: [
-                            .init(color: .black, location: 0.0),
-                            .init(color: .black, location: 0.78),
-                            .init(color: .clear, location: 1.0),
+                            .init(color: fadeColor.opacity(0.0), location: 0.0),
+                            .init(color: fadeColor.opacity(0.88), location: 0.72),
+                            .init(color: fadeColor, location: 1.0),
                         ],
                         startPoint: .top,
                         endPoint: .bottom
                     )
+                    .frame(height: 36)
+                    .allowsHitTesting(false)
                 }
         } else {
             content
@@ -169,6 +173,9 @@ struct OrbitMacUserPromptBubble: View, Equatable {
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
             if hoverState.isHovered != hovering {
                 hoverState.isHovered = hovering
             }
@@ -246,10 +253,13 @@ struct OrbitMacUserPromptBubble: View, Equatable {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background(
+            OrbitMacGlassVibrancy.elevatedSubcardFill(isDark: palette.isDark),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
+                .strokeBorder(OrbitMacGlassVibrancy.subtleBorder, lineWidth: 0.5)
         )
 
         if isClickableMedia {
@@ -290,6 +300,7 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isExpanded: Bool = false
+    @State private var isExpandToggleHovered: Bool = false
 
     var body: some View {
         let shouldClamp = presentation.shouldAllowCollapse && !isExpanded
@@ -332,7 +343,7 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
                     }
                 }
             }
-            .modifier(OrbitPromptClampMaskModifier(shouldClamp: shouldClamp))
+            .modifier(OrbitPromptClampMaskModifier(shouldClamp: shouldClamp, fadeColor: palette.elevated))
 
             if presentation.shouldAllowCollapse {
                 Button {
@@ -342,23 +353,30 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
                 } label: {
                     Text(isExpanded ? OrbitL10n.tr("Show less") : OrbitL10n.tr("Show more"))
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.link)
+                        .foregroundStyle(isExpandToggleHovered ? palette.fgPrimary : palette.fgMuted)
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
                 .orbitPointingHandCursor()
+                .onHover { hovering in
+                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                        return
+                    }
+                    isExpandToggleHovered = hovering
+                }
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+        // Scrolling prompt bubbles use a crisp GPU-free elevated surface rather than live macOS 26
+        // Liquid Glass (`CABackdropLayer`) so 120Hz scrolling incurs zero backdrop refraction passes.
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(palette.surfaceBubble)
+                .fill(palette.elevated)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
     @ViewBuilder
@@ -521,7 +539,14 @@ private struct OrbitMacPromptImageThumb: View {
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
         .orbitPointingHandCursor()
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
         .help(OrbitL10n.fmt("Preview %@", badge.label))
         .task(id: targetPath) {
             let resolvedURL: URL?

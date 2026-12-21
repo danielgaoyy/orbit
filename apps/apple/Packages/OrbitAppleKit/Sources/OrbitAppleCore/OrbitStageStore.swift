@@ -47,6 +47,9 @@ public final class OrbitStageStore {
     public internal(set) var activeTurnKey: String?
     public internal(set) var pendingPlanApproval: FfiPendingPlanApproval?
     public private(set) var isHydrating: Bool = false
+    /// True while a previously cached (unpinned) stage store is reconciling its stale snapshot
+    /// after being re-attached on session switch, preventing stale-frame auto-expand / collapse animations.
+    public private(set) var isAwaitingStaleRefresh: Bool = false
     public internal(set) var isLoadingOlderTurns: Bool = false
     public private(set) var loadError: String?
     public internal(set) var prependCommitVersion: UInt64 = 0
@@ -156,6 +159,45 @@ public final class OrbitStageStore {
         if isLoadingOlderTurns { isLoadingOlderTurns = false }
     }
 
+    /// Synchronously reconciles a cached stage store right before re-attaching it on session
+    /// switch using the freshest known fleet `FfiAgentCard`. Prevents Frame-0 renders from treating
+    /// a session that finished or progressed in the background as still actively running.
+    public func prepareForReattach(latestKnownAgentCard: FfiAgentCard?) {
+        let hasCachedSnapshot = !turns.isEmpty || stageMetadataStage != nil
+        var agentStatusChanged = false
+        if let latest = latestKnownAgentCard {
+            let isFresherOrDifferentActivity = latest.latestSeq > latestSeq
+                || latest.isForegroundRunning != agentCard?.isForegroundRunning
+                || latest.isAwaitingPermission != agentCard?.isAwaitingPermission
+            if isFresherOrDifferentActivity {
+                agentStatusChanged = true
+                if !Self.agentCardEqualsStructurally(agentCard, latest) {
+                    agentCard = latest
+                }
+                if stageMetadataStage != nil {
+                    stageMetadataStage?.agent = latest
+                    stageMetadataVersion &+= 1
+                }
+                if !latest.isForegroundRunning && !latest.isAwaitingPermission {
+                    if activeTurnKey != nil {
+                        activeTurnKey = nil
+                    }
+                    if latest.latestSeq > latestSeq {
+                        if !pendingPermissions.isEmpty { pendingPermissions = [] }
+                        if !pendingQuestions.isEmpty { pendingQuestions = [] }
+                    }
+                }
+            }
+        }
+        if hasCachedSnapshot && (needsRefresh || agentStatusChanged) {
+            if !isAwaitingStaleRefresh {
+                isAwaitingStaleRefresh = true
+            }
+        } else if isAwaitingStaleRefresh {
+            isAwaitingStaleRefresh = false
+        }
+    }
+
     /// Replaces the entire stage snapshot (full hydration / reset).
     /// When re-applying for the same agent and `resetPagination == false`, preserves existing
     /// pagination state (`hasOlderTurns`, `hasOlderHistory`, `windowStartTurnIndex`) and only bumps
@@ -243,6 +285,7 @@ public final class OrbitStageStore {
         if activeTurnKey != nil { activeTurnKey = nil }
         if loadError != nil { loadError = nil }
         if isHydrating { isHydrating = false }
+        if isAwaitingStaleRefresh { isAwaitingStaleRefresh = false }
         if isLoadingOlderTurns { isLoadingOlderTurns = false }
     }
 
@@ -267,6 +310,7 @@ public final class OrbitStageStore {
         if !isFullRead && !delta.reset, let existingMeta {
             if delta.revision < existingMeta.revision {
                 needsRefresh = false
+                if isAwaitingStaleRefresh { isAwaitingStaleRefresh = false }
                 return true
             }
             let sameAux = (delta.auxUnchanged && delta.auxRevision == auxRevision)
@@ -291,6 +335,7 @@ public final class OrbitStageStore {
                 needsRefresh = false
                 if loadError != nil { loadError = nil }
                 if isHydrating { isHydrating = false }
+                if isAwaitingStaleRefresh { isAwaitingStaleRefresh = false }
                 return true
             }
             if delta.windowStartTurnIndex != windowStartTurnIndex
@@ -471,6 +516,9 @@ public final class OrbitStageStore {
         if isHydrating && (isFullRead || delta.revision > 0 || !turns.isEmpty || delta.latestSeq > 0) {
             isHydrating = false
         }
+        if isAwaitingStaleRefresh {
+            isAwaitingStaleRefresh = false
+        }
         return true
     }
 
@@ -534,9 +582,13 @@ public final class OrbitStageStore {
         if stageMetadataStage == nil && !isHydrating {
             isHydrating = true
         }
+        if openTimeline && needsRefresh && (!turns.isEmpty || stageMetadataStage != nil) && !isAwaitingStaleRefresh {
+            isAwaitingStaleRefresh = true
+        }
         defer {
-            if deltaGeneration == gen && isHydrating {
-                isHydrating = false
+            if deltaGeneration == gen {
+                if isHydrating { isHydrating = false }
+                if isAwaitingStaleRefresh { isAwaitingStaleRefresh = false }
             }
         }
         let isFull = forceFull || stageMetadataStage == nil

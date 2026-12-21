@@ -43,18 +43,18 @@ extension OrbitMacStepItemRow {
         let open = effectiveIsExpanded && hasBody
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Button {
                     if hasBody {
                         toggleRowExpansion()
                     }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Group {
                             if isRunning {
-                                ProgressView().controlSize(.mini).scaleEffect(0.72)
+                                OrbitMacActivitySpinner(.inline)
                             } else {
-                                OrbitLucideIcon(.timer, size: 13)
+                                OrbitLucideIcon(.timer, size: 14)
                                     .foregroundStyle(
                                         OrbitStageTraceHierarchy.stepIconForeground(
                                             isHovered: isRowHovered,
@@ -64,7 +64,7 @@ extension OrbitMacStepItemRow {
                                     )
                             }
                         }
-                        .frame(width: 14, height: 14)
+                        .frame(width: 16, height: 16)
 
                         Text(actionVerb)
                             .font(.system(size: 13, weight: .regular))
@@ -79,7 +79,7 @@ extension OrbitMacStepItemRow {
 
                         if let scheduleSummary, !scheduleSummary.isEmpty {
                             Text(scheduleSummary)
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .font(.system(size: 13, weight: .medium, design: .monospaced))
                                 .foregroundStyle(OrbitStageTraceHierarchy.stepTargetForeground(isHovered: isRowHovered, isError: isError, in: palette))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
@@ -88,7 +88,7 @@ extension OrbitMacStepItemRow {
 
                         if let condition = timerCall.condition, !condition.isEmpty {
                             Text(condition)
-                                .font(.system(size: 11))
+                                .font(.system(size: 12))
                                 .foregroundStyle(OrbitStageTraceHierarchy.stepMetaForeground(in: palette))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
@@ -99,16 +99,21 @@ extension OrbitMacStepItemRow {
                                 isExpanded: open,
                                 isError: isError,
                                 isHovered: isRowHovered,
-                                size: 9
+                                size: 10
                             )
                         }
                     }
-                    .padding(.vertical, 2)
+                    .frame(minHeight: 24)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in
-                    isRowHovered = hovering
+                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                        return
+                    }
+                    if isRowHovered != hovering {
+                        isRowHovered = hovering
+                    }
                 }
 
                 if isError, let askSide = effectiveAskSideQuestion {
@@ -157,8 +162,8 @@ extension OrbitMacStepItemRow {
                         .strokeBorder(palette.hairline, lineWidth: 0.5)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .padding(.leading, 20)
-                .padding(.top, 5)
+                .padding(.leading, 24)
+                .padding(.top, 6)
             }
         }
     }
@@ -210,19 +215,19 @@ extension OrbitMacStepItemRow {
         }()
 
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Group {
                     if isRunning {
-                        ProgressView().controlSize(.mini).scaleEffect(0.72)
+                        OrbitMacActivitySpinner(.inline)
                     } else if isError {
-                        OrbitLucideIcon(.triangleAlert, size: 13)
+                        OrbitLucideIcon(.triangleAlert, size: 14)
                             .foregroundStyle(palette.danger)
                     } else {
-                        OrbitLucideIcon(.circleCheck, size: 13)
+                        OrbitLucideIcon(.circleCheck, size: 14)
                             .foregroundStyle(palette.fgMuted)
                     }
                 }
-                .frame(width: 14, height: 14)
+                .frame(width: 16, height: 16)
 
                 Text(headline)
                     .font(.system(size: 13, weight: .regular))
@@ -308,18 +313,18 @@ extension OrbitMacStepItemRow {
         let open = effectiveIsExpanded && hasMessage
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Button {
                     if hasMessage {
                         toggleRowExpansion()
                     }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Group {
                             if isRunning {
-                                ProgressView().controlSize(.mini).scaleEffect(0.72)
+                                OrbitMacActivitySpinner(.inline)
                             } else {
-                                OrbitLucideIcon(.messageSquareText, size: 13)
+                                OrbitLucideIcon(.messageSquareText, size: 14)
                                     .foregroundStyle(
                                         OrbitStageTraceHierarchy.stepIconForeground(
                                             isHovered: isRowHovered,
@@ -329,7 +334,7 @@ extension OrbitMacStepItemRow {
                                     )
                             }
                         }
-                        .frame(width: 14, height: 14)
+                        .frame(width: 16, height: 16)
 
                         Text(isRunning ? OrbitL10n.tr("Messaging") : OrbitL10n.tr("Messaged"))
                             .font(.system(size: 13))
@@ -344,7 +349,7 @@ extension OrbitMacStepItemRow {
 
                         highlightedInlineLabel(
                             recipientLabel,
-                            fontSize: 12,
+                            fontSize: 13,
                             weight: .medium,
                             color: OrbitStageTraceHierarchy.stepTargetForeground(
                                 isHovered: isRowHovered,
@@ -356,7 +361,7 @@ extension OrbitMacStepItemRow {
 
                         if !open, let msg = parsed.message, !msg.isEmpty {
                             Text(msg.replacingOccurrences(of: "\n", with: " "))
-                                .font(.system(size: 12))
+                                .font(.system(size: 13))
                                 .foregroundStyle(OrbitStageTraceHierarchy.stepMetaForeground(in: palette))
                                 .lineLimit(1)
                         }
@@ -366,16 +371,21 @@ extension OrbitMacStepItemRow {
                                 isExpanded: open,
                                 isError: isError,
                                 isHovered: isRowHovered,
-                                size: 9
+                                size: 10
                             )
                         }
                     }
-                    .padding(.vertical, 2)
+                    .frame(minHeight: 24)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in
-                    isRowHovered = hovering
+                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                        return
+                    }
+                    if isRowHovered != hovering {
+                        isRowHovered = hovering
+                    }
                 }
 
                 if let recipientId = parsed.recipient, !recipientId.isEmpty {
@@ -519,62 +529,66 @@ struct OrbitMacInlineDiffPreview: View {
         }()
 
         VStack(alignment: .leading, spacing: 0) {
-            OrbitMacBoundedScrollBox(allowsHorizontalScroll: true, maxHeight: 220) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(visibleLines.indices, id: \.self) { idx in
-                        let line = visibleLines[idx]
-                        let fg = foreground(for: line.kind)
-                        HStack(spacing: 6) {
-                            Text(prefix(for: line.kind))
-                                .foregroundStyle(fg.opacity(0.7))
-                                .frame(width: 10, alignment: .leading)
-                            if hasQuery && OrbitStageTraceSearchHelper.containsQuery(line.content, query: highlightQuery) {
-                                Text(
-                                    OrbitStageTraceSearchHelper.highlightedAttributedString(
-                                        line.content,
-                                        fontSize: integerSize,
-                                        design: .monospaced,
-                                        color: fg,
-                                        highlightQuery: highlightQuery
+            if !visibleLines.isEmpty {
+                OrbitMacBoundedScrollBox(allowsHorizontalScroll: true, maxHeight: 220) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(visibleLines.indices, id: \.self) { idx in
+                            let line = visibleLines[idx]
+                            let fg = foreground(for: line.kind)
+                            HStack(spacing: 6) {
+                                Text(prefix(for: line.kind))
+                                    .foregroundStyle(fg.opacity(0.7))
+                                    .frame(width: 10, alignment: .leading)
+                                if hasQuery && OrbitStageTraceSearchHelper.containsQuery(line.content, query: highlightQuery) {
+                                    Text(
+                                        OrbitStageTraceSearchHelper.highlightedAttributedString(
+                                            line.content,
+                                            fontSize: integerSize,
+                                            design: .monospaced,
+                                            color: fg,
+                                            highlightQuery: highlightQuery
+                                        )
                                     )
-                                )
-                                .fixedSize(horizontal: true, vertical: false)
-                            } else {
-                                Text(line.content)
-                                    .foregroundStyle(fg)
                                     .fixedSize(horizontal: true, vertical: false)
+                                } else {
+                                    Text(line.content)
+                                        .foregroundStyle(fg)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
                             }
+                            .font(.system(size: integerSize, design: .monospaced))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, line.kind == .hunkHeader ? 3 : 1.5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(background(for: line.kind))
                         }
-                        .font(.system(size: integerSize, design: .monospaced))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, line.kind == .hunkHeader ? 3 : 1.5)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(background(for: line.kind))
                     }
+                    .frame(minWidth: viewportWidth > 0 ? viewportWidth : nil, alignment: .leading)
+                    .textSelection(.enabled)
                 }
-                .frame(minWidth: viewportWidth > 0 ? viewportWidth : nil, alignment: .leading)
-                .textSelection(.enabled)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear {
+                                if abs(viewportWidth - geo.size.width) > 0.5 {
+                                    viewportWidth = geo.size.width
+                                }
+                            }
+                            .onChange(of: geo.size.width) { _, next in
+                                if abs(viewportWidth - next) > 0.5 {
+                                    viewportWidth = next
+                                }
+                            }
+                    }
+                )
             }
-            .background(
-                GeometryReader { geo in
-                    Color.clear
-                        .onAppear {
-                            if abs(viewportWidth - geo.size.width) > 0.5 {
-                                viewportWidth = geo.size.width
-                            }
-                        }
-                        .onChange(of: geo.size.width) { _, next in
-                            if abs(viewportWidth - next) > 0.5 {
-                                viewportWidth = next
-                            }
-                        }
-                }
-            )
 
             if remaining > 0 || onOpenDiffReview != nil {
-                Rectangle()
-                    .fill(palette.hairline)
-                    .frame(height: 0.5)
+                if !visibleLines.isEmpty {
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(height: 0.5)
+                }
                 HStack(spacing: 8) {
                     if remaining > 0 {
                         Text(
@@ -664,7 +678,14 @@ struct OrbitMacAskBtwFailureButton: View {
             )
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
         .help(OrbitL10n.tr("Ask a side question about this failure"))
     }
 }

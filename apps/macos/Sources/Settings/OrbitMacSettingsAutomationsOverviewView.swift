@@ -91,12 +91,12 @@ public struct OrbitMacSettingsAutomationsOverviewView: View {
                                 Button(action: onOpenFullAutomations) {
                                     Label(OrbitL10n.tr("Open Automations Workbench →"), systemImage: "arrow.up.right.square")
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                             }
                             .padding(.vertical, 4)
 
                             LazyVGrid(
-                                columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6),
+                                columns: [GridItem(.adaptive(minimum: 96, maximum: 140), spacing: 8)],
                                 spacing: 8
                             ) {
                                 overviewStatTile(label: OrbitL10n.tr("Schedules"), active: activeSchedules, total: schedules.count)
@@ -124,7 +124,7 @@ public struct OrbitMacSettingsAutomationsOverviewView: View {
                                     OrbitSettingsStatusBadge(text: name, tone: .info)
                                 }
                                 if isLoadingTriggers {
-                                    ProgressView().controlSize(.small)
+                                    OrbitMacActivitySpinner(.compact)
                                 }
                             }
                         }

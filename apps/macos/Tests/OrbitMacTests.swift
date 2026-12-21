@@ -455,7 +455,9 @@ final class OrbitMacTests: XCTestCase {
     func testSidebarToolbarPlacesSearchInSidebarAndRemovesRightPaneNewSession() throws {
         let identifiers = MainWorkspaceWindowController.defaultToolbarItemIdentifiers
         let separatorIdx = try XCTUnwrap(identifiers.firstIndex(of: .sidebarTrackingSeparator))
-        let inspectorSepIdx = try XCTUnwrap(identifiers.firstIndex(of: .inspectorTrackingSeparator))
+        let inspectorSepIdx = try XCTUnwrap(
+            identifiers.firstIndex(of: MainWorkspaceWindowController.ToolbarID.workbenchTrackingSeparator)
+        )
         let sidebarToggleIdx = try XCTUnwrap(identifiers.firstIndex(of: .toggleSidebar))
         let searchIdx = try XCTUnwrap(identifiers.firstIndex(of: MainWorkspaceWindowController.ToolbarID.commandPalette))
         let inspectorIdx = try XCTUnwrap(identifiers.firstIndex(of: MainWorkspaceWindowController.ToolbarID.toggleInspector))
@@ -540,14 +542,16 @@ final class OrbitMacTests: XCTestCase {
         )
         defer { controller.close() }
 
-        // 1. Dynamic `conversationActions` re-insertion stays inside Stage pane (strictly before `.inspectorTrackingSeparator`).
+        // 1. Dynamic `conversationActions` re-insertion stays inside Stage pane (strictly before `workbenchTrackingSeparator`).
         let toolbar = try XCTUnwrap(controller.window?.toolbar)
         if let existingActionsIdx = toolbar.items.firstIndex(where: { $0.itemIdentifier == MainWorkspaceWindowController.ToolbarID.conversationActions }) {
             toolbar.removeItem(at: existingActionsIdx)
         }
         controller.syncDynamicToolbarItems()
         let itemIds = toolbar.items.map(\.itemIdentifier)
-        let inspSepIdx = try XCTUnwrap(itemIds.firstIndex(of: .inspectorTrackingSeparator))
+        let inspSepIdx = try XCTUnwrap(
+            itemIds.firstIndex(of: MainWorkspaceWindowController.ToolbarID.workbenchTrackingSeparator)
+        )
         let overviewIdx = try XCTUnwrap(itemIds.firstIndex(of: MainWorkspaceWindowController.ToolbarID.toggleOverview))
         let actionsIdx = try XCTUnwrap(itemIds.firstIndex(of: MainWorkspaceWindowController.ToolbarID.conversationActions))
         let inspectorIdx = try XCTUnwrap(itemIds.firstIndex(of: MainWorkspaceWindowController.ToolbarID.toggleInspector))
@@ -14498,6 +14502,269 @@ final class OrbitMacTests: XCTestCase {
         let linkService = OrbitOverviewLinkMetadataService(cacheDirectory: tempDir, sessionConfiguration: config)
         await linkService.resolveNow(url: pageURL, isLocal: false)
         XCTAssertEqual(linkService.metadata(for: pageURL)?.title, "Chunked Orbit Page")
+    }
+
+    @MainActor
+    func testRightInspectorUsesOpaqueViewControllerSplitItemWithoutGlassOverlayAndPreservesToolbarTracking() throws {
+        let suite = "dev.orbit.macos.tests.inspector.glass.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = OrbitMacAppStore()
+        let prefs = OrbitMacWindowPreferences(defaults: defaults)
+        let controller = MainWorkspaceWindowController(
+            store: store,
+            preferences: prefs,
+            isPrimaryWindow: false,
+            onOpenCommandPalette: {},
+            onOpenSettings: {}
+        )
+        defer { controller.close() }
+
+        // 1. Right side panel uses `.default` viewController split behavior (never `.inspector`) so
+        //    macOS 26/27 Tahoe never wraps code editors, subagent views, or tab headers in NSGlassEffectView.
+        XCTAssertEqual(controller.inspectorSplitItem.behavior, .default)
+        XCTAssertEqual(controller.inspectorSplitItem.holdingPriority, NSLayoutConstraint.Priority(260))
+        XCTAssertTrue(controller.inspectorSplitItem.canCollapse)
+        XCTAssertEqual(OrbitMacInspectorView.minSplitContainerWidth, 680)
+        XCTAssertEqual(OrbitMacInspectorView.minSplitPaneWidth, 320)
+
+        // 2. Expanding the inspector mounts `NSHostingView` directly inside the split pane wrapper with
+        //    zero `NSGlassEffectView` overlay subviews.
+        let scope = OrbitSessionScopeKey(hostId: "h1", agentId: "ag_insp_test")
+        store.sidePanel.setActiveScope(hostId: scope.hostId, agentId: scope.agentId)
+        store.sidePanel.openTab(
+            OrbitSidePanelTab(id: "subagent:child_1", kind: .subagent, title: "Perf Audit: Long Subagent Title", targetId: "child_1"),
+            in: scope
+        )
+        controller.applyInspectorCollapsed(false, animated: false)
+        controller.window?.layoutIfNeeded()
+
+        let panes = controller.splitViewController.splitView.arrangedSubviews
+        XCTAssertGreaterThanOrEqual(panes.count, 3)
+        func containsGlassEffectView(_ view: NSView) -> Bool {
+            if NSStringFromClass(type(of: view)).contains("GlassEffect") {
+                return true
+            }
+            return view.subviews.contains(where: containsGlassEffectView)
+        }
+        XCTAssertFalse(
+            containsGlassEffectView(panes[2]),
+            "Right side panel pane must never be wrapped in Tahoe NSGlassEffectView"
+        )
+
+        // 3. Toolbar `workbenchTrackingSeparator` is a genuine custom-ID `NSTrackingSeparatorToolbarItem`
+        //    tracking divider 1 between Stage and Right Side Panel, keeping Overview & Actions pinned
+        //    to the trailing edge of Stage even when the right side panel is collapsed.
+        let toolbar = try XCTUnwrap(controller.window?.toolbar)
+        let sepItem = try XCTUnwrap(
+            toolbar.items.first(where: {
+                $0.itemIdentifier == MainWorkspaceWindowController.ToolbarID.workbenchTrackingSeparator
+            })
+        )
+        XCTAssertTrue(sepItem is NSTrackingSeparatorToolbarItem)
+
+        // Verify actual toolbar item X positions in BOTH expanded and collapsed states:
+        // - When open: Overview & Actions sit at the trailing edge of Stage (left of divider 1).
+        // - When collapsed: Overview & Actions jump all the way to the right edge (> 900pt in a 1200pt window),
+        //   NEVER collapsing left beside the title breadcrumb!
+        controller.window?.setContentSize(NSSize(width: 1200, height: 760))
+        controller.window?.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+        controller.window?.layoutIfNeeded()
+        func collectToolbarViewerFrames() -> [NSToolbarItem.Identifier: CGRect] {
+            var viewerFramesById: [NSToolbarItem.Identifier: CGRect] = [:]
+            func walk(_ view: NSView) {
+                if NSStringFromClass(type(of: view)).contains("ToolbarItemViewer"),
+                   let item = view.value(forKey: "item") as? NSToolbarItem {
+                    let rect = view.convert(view.bounds, to: nil)
+                    if rect.width > 12 {
+                        viewerFramesById[item.itemIdentifier] = rect
+                    }
+                }
+                for sub in view.subviews {
+                    walk(sub)
+                }
+            }
+            if let root = controller.window?.contentView?.superview {
+                walk(root)
+            }
+            return viewerFramesById
+        }
+        let openFrames = collectToolbarViewerFrames()
+        if let openOverview = openFrames[MainWorkspaceWindowController.ToolbarID.toggleOverview],
+           let openActions = openFrames[MainWorkspaceWindowController.ToolbarID.conversationActions] {
+            let inspectorMinX = panes[2].convert(panes[2].bounds, to: nil).minX
+            XCTAssertLessThanOrEqual(
+                openActions.maxX,
+                inspectorMinX + 4,
+                "When open, Conversation Actions must stay inside Stage before the right panel divider"
+            )
+            XCTAssertGreaterThan(openActions.minX, openOverview.maxX - 2)
+        }
+
+        controller.applyInspectorCollapsed(true, animated: false)
+        controller.window?.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+        controller.window?.layoutIfNeeded()
+        let collapsedFrames = collectToolbarViewerFrames()
+        if let collapsedOverview = collapsedFrames[MainWorkspaceWindowController.ToolbarID.toggleOverview],
+           let collapsedActions = collapsedFrames[MainWorkspaceWindowController.ToolbarID.conversationActions] {
+            XCTAssertGreaterThan(
+                collapsedOverview.minX,
+                900,
+                "Overview toolbar button must stay right-aligned when Right Side Panel is collapsed (got x=\(collapsedOverview.minX))"
+            )
+            XCTAssertGreaterThan(
+                collapsedActions.minX,
+                collapsedOverview.maxX - 2,
+                "Conversation Actions button must stay right of Overview button"
+            )
+        }
+    }
+
+    @MainActor
+    func testLiquidGlassPromptBubbleCacheWindowingAndLazyFooterHeightParity() {
+        // 1. Long-transcript windowing activates at 20 turns so simultaneous off-screen Liquid Glass
+        //    bubbles collapse to exact-height placeholders without altering on-screen visuals.
+        XCTAssertEqual(OrbitMacStageConversationView.longTranscriptWindowThreshold, 20)
+
+        // 2. Plain prose NSAttributedString builder caches repeated evaluations in O(1) and invalidates
+        //    on highlight/font/color changes or explicit cache purge.
+        OrbitStageMarkdownCache.clearAll()
+        let sampleText = "Keep Liquid Glass intact while caching plain prose attributed strings."
+        let ink = NSColor(OrbitPalette.light.fgPrimary)
+        let first = OrbitMacStageMarkdownView.buildPlainProseNSAttributedString(
+            sampleText,
+            fontSize: 14,
+            lineSpacing: 5.5,
+            inkColor: ink,
+            highlightQuery: ""
+        )
+        let second = OrbitMacStageMarkdownView.buildPlainProseNSAttributedString(
+            sampleText,
+            fontSize: 14,
+            lineSpacing: 5.5,
+            inkColor: ink,
+            highlightQuery: ""
+        )
+        XCTAssertTrue(first === second, "Repeated plain prose builds must reuse cached NSAttributedString instance")
+
+        let highlighted = OrbitMacStageMarkdownView.buildPlainProseNSAttributedString(
+            sampleText,
+            fontSize: 14,
+            lineSpacing: 5.5,
+            inkColor: ink,
+            highlightQuery: "Liquid Glass"
+        )
+        XCTAssertFalse(first === highlighted, "Highlight query change must produce distinct highlighted NSAttributedString")
+
+        OrbitStageMarkdownCache.clearAll()
+        let afterPurge = OrbitMacStageMarkdownView.buildPlainProseNSAttributedString(
+            sampleText,
+            fontSize: 14,
+            lineSpacing: 5.5,
+            inkColor: ink,
+            highlightQuery: ""
+        )
+        XCTAssertFalse(first === afterPurge, "clearAll() must purge plainNSAttributedCache")
+
+        // 3. Lazy-mounted OrbitMacTurnFooterView keeps exact fixed height (`0pt` layout shift)
+        //    whether hidden (historical turn at rest) or visible (last turn / hovered).
+        let hoverState = OrbitTurnHoverState()
+        let footerModel = OrbitStageTurnFooterModel(
+            replyText: "Done",
+            forkUpToSeq: 42,
+            showFork: true,
+            completedAtMs: 1_700_000_000_000,
+            isAwaitingAsyncWork: false
+        )
+        let router = OrbitMacStageActionRouter(onRequestFork: { _, _ in })
+        let hiddenHost = NSHostingController(
+            rootView: OrbitMacTurnFooterView(
+                footer: footerModel,
+                isLastTurn: false,
+                hoverState: hoverState,
+                canForkWorktree: true,
+                router: router
+            )
+            .environment(\.orbitPalette, .light)
+        )
+        let visibleHost = NSHostingController(
+            rootView: OrbitMacTurnFooterView(
+                footer: footerModel,
+                isLastTurn: true,
+                hoverState: hoverState,
+                canForkWorktree: true,
+                router: router
+            )
+            .environment(\.orbitPalette, .light)
+        )
+        let hiddenSize = hiddenHost.sizeThatFits(in: CGSize(width: 400, height: 100))
+        let visibleSize = visibleHost.sizeThatFits(in: CGSize(width: 400, height: 100))
+        XCTAssertEqual(hiddenSize.height, OrbitStageFooterStyle.buttonSize, accuracy: 0.5)
+        XCTAssertEqual(visibleSize.height, OrbitStageFooterStyle.buttonSize, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testCodeEditorGutterRulerClipsToBoundsAndNeverOccludesTextOrHeadersOnTahoe() throws {
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 320))
+        scrollView.clipsToBounds = true
+        scrollView.hasVerticalScroller = true
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = NSColor(OrbitPalette.light.code)
+
+        let textView = OrbitCodeEditorTextView()
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = true
+        textView.autoresizingMask = [.width, .height]
+        textView.backgroundColor = NSColor(OrbitPalette.light.code)
+        textView.textColor = NSColor(OrbitPalette.light.fgPrimary)
+        textView.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        textView.palette = .light
+        textView.string = (1...24).map { "line \($0): let value = \($0) * 42" }.joined(separator: "\n")
+
+        let gutter = OrbitCodeEditorGutterRulerView(scrollView: scrollView, textView: textView)
+        gutter.palette = .light
+        gutter.codeFont = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        gutter.lineStartOffsets = OrbitCodeEditorLogic.computeLineStartOffsets(in: textView.string as NSString)
+
+        XCTAssertTrue(gutter.clipsToBounds, "OrbitCodeEditorGutterRulerView must clip to bounds on macOS 14+/26+ Tahoe")
+
+        scrollView.documentView = textView
+        scrollView.verticalRulerView = gutter
+        scrollView.hasVerticalRuler = true
+        scrollView.rulersVisible = true
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 320),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = scrollView
+        window.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        let rep = try XCTUnwrap(scrollView.bitmapImageRepForCachingDisplay(in: scrollView.bounds))
+        scrollView.cacheDisplay(in: scrollView.bounds, to: rep)
+
+        let scale = max(1, Int(round(CGFloat(rep.pixelsWide) / scrollView.bounds.width)))
+        let textStartX = Int(gutter.ruleThickness + 10) * scale
+        var darkTextPixels = 0
+        for y in stride(from: 0, to: rep.pixelsHigh, by: 2) {
+            for x in stride(from: textStartX, to: rep.pixelsWide - 20 * scale, by: 2) {
+                if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                   c.redComponent < 0.45 && c.greenComponent < 0.45 && c.blueComponent < 0.45 {
+                    darkTextPixels += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(
+            darkTextPixels,
+            200,
+            "Code editor text to the right of OrbitCodeEditorGutterRulerView must be visibly rendered (never blanketed by unclipped NSRulerView rect.fill())"
+        )
     }
 }
 

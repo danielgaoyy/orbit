@@ -550,14 +550,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .frame(maxWidth: 440, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(palette.elevated)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
+                .orbitLiquidGlassSurface(cornerRadius: 11, interactive: true)
             }
             .buttonStyle(OrbitMacTactilePlainButtonStyle())
             .orbitPointingHandCursor()
@@ -629,44 +622,52 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         inkColor: NSColor,
         highlightQuery: String
     ) -> NSAttributedString {
-        let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
-        let metrics = OrbitTextLineMetrics.resolve(for: font, desiredLineSpacing: lineSpacing)
-        let para = NSMutableParagraphStyle()
-        para.lineSpacing = 0
-        para.minimumLineHeight = metrics.minimumLineHeight
-        para.lineBreakMode = .byWordWrapping
-        var attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: inkColor,
-            .paragraphStyle: para,
-        ]
-        if metrics.baselineOffset > 0.01 {
-            attrs[.baselineOffset] = metrics.baselineOffset
-        }
-        let mutable = NSMutableAttributedString(string: text, attributes: attrs)
-        let needle = highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !needle.isEmpty, mutable.length > 0 {
-            let fullStr = mutable.string as NSString
-            var searchRange = NSRange(location: 0, length: fullStr.length)
-            while searchRange.length > 0 {
-                let found = fullStr.range(
-                    of: needle,
-                    options: [.caseInsensitive, .diacriticInsensitive],
-                    range: searchRange
-                )
-                guard found.location != NSNotFound else { break }
-                mutable.addAttributes(
-                    [
-                        .backgroundColor: NSColor.findHighlightColor.withAlphaComponent(0.68),
-                        .foregroundColor: NSColor.black,
-                    ],
-                    range: found
-                )
-                let nextLoc = found.location + found.length
-                searchRange = NSRange(location: nextLoc, length: max(0, fullStr.length - nextLoc))
+        OrbitStageMarkdownCache.plainProseNSAttributedString(
+            text: text,
+            fontSize: fontSize,
+            lineSpacing: lineSpacing,
+            inkColor: inkColor,
+            highlightQuery: highlightQuery
+        ) {
+            let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+            let metrics = OrbitTextLineMetrics.resolve(for: font, desiredLineSpacing: lineSpacing)
+            let para = NSMutableParagraphStyle()
+            para.lineSpacing = 0
+            para.minimumLineHeight = metrics.minimumLineHeight
+            para.lineBreakMode = .byWordWrapping
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: inkColor,
+                .paragraphStyle: para,
+            ]
+            if metrics.baselineOffset > 0.01 {
+                attrs[.baselineOffset] = metrics.baselineOffset
             }
+            let mutable = NSMutableAttributedString(string: text, attributes: attrs)
+            let needle = highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !needle.isEmpty, mutable.length > 0 {
+                let fullStr = mutable.string as NSString
+                var searchRange = NSRange(location: 0, length: fullStr.length)
+                while searchRange.length > 0 {
+                    let found = fullStr.range(
+                        of: needle,
+                        options: [.caseInsensitive, .diacriticInsensitive],
+                        range: searchRange
+                    )
+                    guard found.location != NSNotFound else { break }
+                    mutable.addAttributes(
+                        [
+                            .backgroundColor: NSColor.findHighlightColor.withAlphaComponent(0.68),
+                            .foregroundColor: NSColor.black,
+                        ],
+                        range: found
+                    )
+                    let nextLoc = found.location + found.length
+                    searchRange = NSRange(location: nextLoc, length: max(0, fullStr.length - nextLoc))
+                }
+            }
+            return mutable.copy() as? NSAttributedString ?? mutable
         }
-        return mutable.copy() as? NSAttributedString ?? mutable
     }
 
     private static func subagentTarget(

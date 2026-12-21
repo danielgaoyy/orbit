@@ -62,10 +62,16 @@ final class OrbitCodeEditorGutterRulerView: NSRulerView {
         super.init(scrollView: scrollView, orientation: .verticalRuler)
         self.clientView = textView
         self.ruleThickness = 46
+        // macOS 14+ defaults `NSView.clipsToBounds` to `false`, and macOS 26/27 Tahoe's
+        // `_NSRulerContentView` expands its backing `ContentLayer` across the full `NSScrollView`
+        // width (and into negative Y above it). Clip strictly to `bounds` so gutter fills never
+        // blanket the code editor `NSTextView`, editor header, or Inspector tab bar.
+        self.clipsToBounds = true
     }
 
     required init(coder: NSCoder) {
         super.init(coder: coder)
+        self.clipsToBounds = true
     }
 
     func updateRuleThicknessIfNeeded() {
@@ -97,13 +103,22 @@ final class OrbitCodeEditorGutterRulerView: NSRulerView {
     }
 
     override func drawHashMarksAndLabels(in rect: NSRect) {
+        // Strictly intersect `rect` with `bounds`: macOS 26/27 Tahoe passes an oversized dirty rect
+        // covering the full `NSScrollView` width and negative Y above the ruler; filling raw `rect`
+        // paints an opaque sheet over the entire code text and headers!
+        let clippedRect = rect.intersection(bounds)
+        guard !clippedRect.isEmpty else { return }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSBezierPath(rect: bounds).addClip()
+
         let bg = NSColor(palette.code)
         bg.setFill()
-        rect.fill()
+        clippedRect.fill()
 
         let sep = NSColor(palette.hairline)
         sep.setFill()
-        NSRect(x: bounds.maxX - 0.5, y: rect.minY, width: 0.5, height: rect.height).fill()
+        NSRect(x: bounds.maxX - 0.5, y: clippedRect.minY, width: 0.5, height: clippedRect.height).fill()
 
         guard let tv = editorTextView,
               let lm = tv.layoutManager,

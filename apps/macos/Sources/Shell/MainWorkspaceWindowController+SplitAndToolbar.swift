@@ -33,9 +33,9 @@ extension MainWorkspaceWindowController {
         guard let toolbar = window?.toolbar else { return }
 
         // Ensure `···` Conversation Actions stays anchored inside the Stage segment
-        // (strictly before `.inspectorTrackingSeparator`, never drifting above Inspector).
+        // (strictly before `workbenchTrackingSeparator`, never drifting above Inspector).
         if !toolbar.items.contains(where: { $0.itemIdentifier == ToolbarID.conversationActions }) {
-            let insertIndex = toolbar.items.firstIndex { $0.itemIdentifier == .inspectorTrackingSeparator }
+            let insertIndex = toolbar.items.firstIndex { $0.itemIdentifier == ToolbarID.workbenchTrackingSeparator }
                 ?? toolbar.items.firstIndex { $0.itemIdentifier == ToolbarID.toggleInspector }
                 ?? toolbar.items.count
             toolbar.insertItem(withItemIdentifier: ToolbarID.conversationActions, at: insertIndex)
@@ -379,6 +379,8 @@ extension MainWorkspaceWindowController {
                                 self.inspectorHostState.isVisible = false
                             }
                             self.updateResponsiveSidebarCollapseIfNeeded()
+                        } else {
+                            self.applyStoredInspectorWidth(animated: false)
                         }
                     }
                 })

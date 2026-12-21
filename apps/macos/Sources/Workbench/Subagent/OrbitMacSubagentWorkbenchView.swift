@@ -505,13 +505,35 @@ struct OrbitMacSubagentWorkbenchView: View {
 
             // Main Subagent Body
             if let scope = managedScope {
-                OrbitMacStageConversationView(
-                    store: store,
-                    preferences: preferences,
-                    controller: subagentStageController,
-                    explicitScope: scope,
-                    compactMode: true
-                )
+                let managedStage = store.stagePool.existingStore(for: scope)
+                if managedStage == nil || (managedStage?.hasLoadedStage == false && managedStage?.turns.isEmpty == true) {
+                    OrbitInspectorStateView(
+                        kind: .loading,
+                        title: OrbitL10n.tr("Loading subagent transcript…"),
+                        palette: palette
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if managedStage?.turns.isEmpty == true {
+                    OrbitInspectorStateView(
+                        kind: .empty,
+                        systemImage: "person.2.wave.2",
+                        title: displayTitle,
+                        message: isRunning
+                            ? OrbitL10n.tr("Waiting for delegated subagent turns…")
+                            : OrbitL10n.tr("No turns recorded yet."),
+                        palette: palette
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    OrbitMacStageConversationView(
+                        store: store,
+                        preferences: preferences,
+                        controller: subagentStageController,
+                        explicitScope: scope,
+                        compactMode: true
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
 
                 OrbitMacHairline()
 
@@ -544,6 +566,7 @@ struct OrbitMacSubagentWorkbenchView: View {
                     router: providerRouter,
                     palette: palette
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 OrbitInspectorStateView(
                     kind: .empty,
@@ -551,8 +574,11 @@ struct OrbitMacSubagentWorkbenchView: View {
                     title: OrbitL10n.tr("Select a subagent to inspect live output"),
                     palette: palette
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.canvas)
         .onAppear {
             syncPinnedStageScope(desiredPinnedScope)
         }

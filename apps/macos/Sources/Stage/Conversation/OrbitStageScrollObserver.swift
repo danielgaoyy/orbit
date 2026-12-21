@@ -1287,7 +1287,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             publishActiveTurn(resolved)
 
             // Keep `visibleTurnWindow` populated whenever scrolled away from bottom or once past
-            // `windowingTurnThreshold` so crossing `longTranscriptWindowThreshold` (48) on an upward
+            // `windowingTurnThreshold` so crossing `longTranscriptWindowThreshold` (20) on an upward
             // prepend NEVER falls back to `initialTailStartIndex` and unmounts visible top turns.
             if orderedTurnKeys.count > OrbitMacStageConversationView.windowingTurnThreshold
                 && (!isPinnedToBottom || orderedTurnKeys.count > OrbitMacStageConversationView.longTranscriptWindowThreshold) {

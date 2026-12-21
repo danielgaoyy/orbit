@@ -58,31 +58,28 @@ struct OrbitMacStageInlineMediaCard: View {
                         .buttonStyle(.plain)
                         .help(OrbitL10n.fmt("Preview %@", displayTitle))
 
-                        HStack(spacing: 4) {
-                            Button {
-                                router.onOpenMedia(pathOrUrl, displayTitle, mediaKind)
-                            } label: {
-                                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .frame(width: 24, height: 24)
+                        // Lazily mount the Liquid Glass expand pill only while hovered so unhovered
+                        // inline images allocate zero idle `CABackdropLayer`s during 120Hz scrolling.
+                        if isHovered {
+                            HStack(spacing: 4) {
+                                Button {
+                                    router.onOpenMedia(pathOrUrl, displayTitle, mediaKind)
+                                } label: {
+                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(palette.fgPrimary)
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.plain)
+                                .help(OrbitL10n.tr("Expand"))
                             }
-                            .buttonStyle(.plain)
-                            .help(OrbitL10n.tr("Expand"))
+                            .padding(3)
+                            .orbitLiquidGlassSurface(cornerRadius: 8, interactive: true)
+                            .padding(8)
+                            .transition(.opacity)
                         }
-                        .padding(3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(palette.elevated.opacity(0.92))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(palette.hairline, lineWidth: 0.5)
-                        )
-                        .padding(8)
-                        .opacity(isHovered ? 1.0 : 0.0)
-                        .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
                     }
+                    .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
                     .onHover { hovering in
                         if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                             return

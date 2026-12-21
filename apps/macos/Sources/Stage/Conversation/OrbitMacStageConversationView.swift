@@ -259,7 +259,7 @@ struct OrbitMacStageConversationView: View {
             return nil
         }()
         // Only observe `controller.isNearBottom` while windowing or progressive tail mounting still
-        // needs it; once all turns (<=48) are mounted, crossing 96pt from bottom costs 0 body evals!
+        // needs it; once all turns (<=20) are mounted, crossing 96pt from bottom costs 0 body evals!
         let needsNearBottomObservation = shouldWindowLongTranscript
             || (needsProgressiveTailMount && (activeProgressiveStart ?? 1) > 0)
         let isRestingAtBottom = needsNearBottomObservation ? controller.isNearBottom : true
@@ -300,7 +300,7 @@ struct OrbitMacStageConversationView: View {
                 return initialTailStartIndex
             }
             guard needsProgressiveTailMount else { return 0 }
-            // Once the user scrolls up or prepends older history, keep all turns in the <=48 range
+            // Once the user scrolls up or prepends older history, keep all turns in the <=20 range
             // mounted so prepending never collapses visible top turns back into tail placeholders.
             if !isRestingAtBottom || (stageStore?.prependCommitVersion ?? 0) > 0 {
                 return 0
@@ -890,7 +890,10 @@ struct OrbitMacStageConversationView: View {
     }
 
     static let windowingTurnThreshold: Int = 8
-    static let longTranscriptWindowThreshold: Int = 48
+    /// Collapse far-off-screen turns to exact-height `Color.clear` placeholders above 20 turns so
+    /// Liquid Glass user prompt bubbles stay bounded to the visible + overscan window instead of
+    /// allocating dozens of simultaneous off-screen `CABackdropLayer`s.
+    static let longTranscriptWindowThreshold: Int = 20
     static let initialTailMinimumTurns: Int = 4
     static let initialTailMaximumTurns: Int = 12
     static let initialTailTargetHeightPt: CGFloat = 1_600

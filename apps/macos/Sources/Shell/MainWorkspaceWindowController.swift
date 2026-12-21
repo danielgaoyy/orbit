@@ -47,6 +47,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         static let titleBreadcrumb = NSToolbarItem.Identifier("orbit.titleBreadcrumb")
         static let commandPalette = NSToolbarItem.Identifier("orbit.commandPalette")
         static let toggleOverview = NSToolbarItem.Identifier("orbit.toggleOverview")
+        static let workbenchTrackingSeparator = NSToolbarItem.Identifier("orbit.workbenchTrackingSeparator")
         static let toggleInspector = NSToolbarItem.Identifier("orbit.toggleInspector")
         static let conversationActions = NSToolbarItem.Identifier("orbit.conversationActions")
     }
@@ -114,7 +115,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         .flexibleSpace,
         ToolbarID.toggleOverview,
         ToolbarID.conversationActions,
-        .inspectorTrackingSeparator,
+        ToolbarID.workbenchTrackingSeparator,
         .flexibleSpace,
         ToolbarID.toggleInspector,
     ]
@@ -369,10 +370,14 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         stageItem.titlebarSeparatorStyle = .none
         self.stageSplitItem = stageItem
 
-        // 3. Trailing On-Demand Right Inspector (starts collapsed for calm 2-column resting layout!)
-        let inspectorItem = NSSplitViewItem(inspectorWithViewController: inspectorHostController)
+        // 3. Trailing On-Demand Right Workbench Side Panel (starts collapsed for calm 2-column resting layout).
+        // Use `NSSplitViewItem(viewController:)` instead of `inspectorWithViewController:` so macOS 26/27 Tahoe
+        // never wraps code editors, diffs, terminals, or subagent transcripts in an opaque/frosted `NSGlassEffectView`
+        // that washes out the top tab strip and overlays SwiftUI/NSTextView content.
+        let inspectorItem = NSSplitViewItem(viewController: inspectorHostController)
         inspectorItem.minimumThickness = CGFloat(OrbitSidePanelScopeModel.minWidth)
         inspectorItem.maximumThickness = Self.maxInspectorWidth
+        inspectorItem.holdingPriority = NSLayoutConstraint.Priority(260)
         inspectorItem.canCollapse = true
         inspectorItem.titlebarSeparatorStyle = .none
         inspectorItem.isCollapsed = !initialInspectorOpen

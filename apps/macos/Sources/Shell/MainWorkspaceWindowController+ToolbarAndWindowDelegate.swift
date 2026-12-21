@@ -75,6 +75,16 @@ extension MainWorkspaceWindowController {
             refreshNativeToolbarToggleAppearance()
             return item
 
+        case ToolbarID.workbenchTrackingSeparator:
+            // Use a custom identifier (NOT system-reserved `.inspectorTrackingSeparator`) so AppKit
+            // tracks split divider 1 cleanly for our non-glass `NSSplitViewItem(viewController:)`
+            // right side panel — keeping Overview & Actions right-aligned both when collapsed and open.
+            return NSTrackingSeparatorToolbarItem(
+                identifier: ToolbarID.workbenchTrackingSeparator,
+                splitView: splitViewController.splitView,
+                dividerIndex: 1
+            )
+
         case ToolbarID.toggleInspector:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = OrbitL10n.tr("Inspector")

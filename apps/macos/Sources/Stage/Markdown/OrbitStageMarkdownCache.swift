@@ -157,6 +157,17 @@ enum OrbitStageMarkdownCache {
         }
     }
 
+    private final class PlainNSAttributedCacheEntry: NSObject {
+        let text: String
+        let highlightQuery: String
+        let attributed: NSAttributedString
+        init(text: String, highlightQuery: String, attributed: NSAttributedString) {
+            self.text = text
+            self.highlightQuery = highlightQuery
+            self.attributed = attributed
+        }
+    }
+
     private final class CodeCacheEntry: NSObject {
         let rawCode: String?
         let rawCodeLength: Int
@@ -267,6 +278,13 @@ enum OrbitStageMarkdownCache {
         let c = NSCache<NSString, PlainCacheEntry>()
         c.countLimit = 512
         c.totalCostLimit = 2 * 1024 * 1024
+        return c
+    }()
+
+    private static let plainNSAttributedCache: NSCache<NSString, PlainNSAttributedCacheEntry> = {
+        let c = NSCache<NSString, PlainNSAttributedCacheEntry>()
+        c.countLimit = 512
+        c.totalCostLimit = 4 * 1024 * 1024
         return c
     }()
 
@@ -388,6 +406,7 @@ enum OrbitStageMarkdownCache {
         interactiveSpansCache.removeAllObjects()
         proseRunCache.removeAllObjects()
         plainCache.removeAllObjects()
+        plainNSAttributedCache.removeAllObjects()
         codeCache.removeAllObjects()
         codeNSAttributedCache.removeAllObjects()
         wrappedCodeCache.removeAllObjects()
@@ -403,6 +422,38 @@ enum OrbitStageMarkdownCache {
         streamingWrappedCodePrefixRing.removeAll()
         subagentMatchersByKey.removeAll()
         subagentMatcherOrder.removeAll()
+    }
+
+    static func plainProseNSAttributedString(
+        text: String,
+        fontSize: CGFloat,
+        lineSpacing: CGFloat,
+        inkColor: NSColor,
+        highlightQuery: String,
+        builder: () -> NSAttributedString
+    ) -> NSAttributedString {
+        ensurePurgeHookRegistered()
+        let rgb = inkColor.usingColorSpace(.sRGB) ?? inkColor
+        let r = Int((rgb.redComponent * 255.0).rounded())
+        let g = Int((rgb.greenComponent * 255.0).rounded())
+        let b = Int((rgb.blueComponent * 255.0).rounded())
+        let a = Int((rgb.alphaComponent * 255.0).rounded())
+        var hasher = Hasher()
+        hasher.combine(text)
+        hasher.combine(highlightQuery)
+        let key = "pns_\(Int((fontSize * 10).rounded()))_\(Int((lineSpacing * 10).rounded()))_\(r)_\(g)_\(b)_\(a)_\(text.utf8.count)_\(hasher.finalize())" as NSString
+        if let hit = plainNSAttributedCache.object(forKey: key),
+           hit.text == text,
+           hit.highlightQuery == highlightQuery {
+            return hit.attributed
+        }
+        let built = builder()
+        plainNSAttributedCache.setObject(
+            PlainNSAttributedCacheEntry(text: text, highlightQuery: highlightQuery, attributed: built),
+            forKey: key,
+            cost: max(128, text.utf8.count * 4)
+        )
+        return built
     }
 
     static func clearAll() {

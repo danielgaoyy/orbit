@@ -25,8 +25,8 @@ final class OrbitMacInspectorHostState {
 }
 
 struct OrbitMacInspectorView: View {
-    static let minSplitContainerWidth: CGFloat = 560
-    static let minSplitPaneWidth: CGFloat = 260
+    static let minSplitContainerWidth: CGFloat = 680
+    static let minSplitPaneWidth: CGFloat = 320
     static let narrowHeaderCollapseThreshold: CGFloat = 380
     static let tabDragPayloadPrefix: String = "orbit-inspector-tab::"
 
@@ -173,6 +173,8 @@ struct OrbitMacInspectorView: View {
                 }
                 .background(palette.canvas)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.canvas)
             .background(
                 GeometryReader { geo in
                     Color.clear
@@ -506,6 +508,8 @@ struct OrbitMacInspectorView: View {
                         Text(tab.title)
                             .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
                             .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 168, alignment: .leading)
 
                         OrbitInspectorTabDirtyDotView(
                             store: store,
@@ -528,6 +532,7 @@ struct OrbitMacInspectorView: View {
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
                 .orbitPointingHandCursor()
+                .help(tab.title)
 
                 if !tab.isPinned {
                     let showClose = isSelected || isHovered

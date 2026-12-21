@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import OrbitAppleDesign
 import OrbitAppleLogic
 import SwiftUI
 import WebKit
@@ -40,7 +41,13 @@ public final class OrbitMacBrowserSurfaceRegistry {
     @ObservationIgnored private var detachedPopouts: [String: OrbitReparentedBrowserPopoutWindowController] = [:]
     @ObservationIgnored private var cascadeOffsetIndex: Int = 0
 
-    private init() {}
+    private init() {
+        OrbitDesignCacheManager.registerPurgeHook("OrbitMacBrowserSurfaceRegistry") {
+            Task { @MainActor in
+                OrbitMacBrowserSurfaceRegistry.shared.purgeInactiveWebViews()
+            }
+        }
+    }
 
     /// Seamlessly migrates a Draft-mode `WKWebView` & persisted state (`<host>::__draft__::browser::<tabId>`)
     /// when a Draft conversation is promoted to a live agent session (`<host>::<agentId>::browser::<tabId>`).
@@ -260,6 +267,22 @@ public final class OrbitMacBrowserSurfaceRegistry {
             .union(detachedPopouts.keys.filter { $0.hasPrefix(prefix) })
         for key in matchingKeys {
             evict(surfaceKey: key)
+        }
+    }
+
+    /// Tears down all unwindowed, non-detached `WKWebView` instances under memory pressure while
+    /// preserving `stateBySurfaceKey` so revisiting any tab cleanly reloads its last URL.
+    public func purgeInactiveWebViews() {
+        let candidates = order.filter { key in
+            detachedPopouts[key] == nil && webViews[key]?.window == nil
+        }
+        for key in candidates {
+            if let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+            }
+            if let evicted = webViews.removeValue(forKey: key) {
+                teardown(evicted)
+            }
         }
     }
 

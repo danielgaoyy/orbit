@@ -43,6 +43,7 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
     public private(set) var turnIndexByKey: [String: Int] = [:]
     public private(set) var turnsOrderVersion: UInt64 = 0
     public private(set) var subagentBearingTurnKeys: Set<String> = []
+    public private(set) var inlineAgentEmbedTurnKeys: Set<String> = []
     public private(set) var outlineSignatureByTurnKey: [String: Int] = [:]
     public var turnSearchIndexByKey: [String: String] = [:]
     public var dirtySearchTurnKeys: Set<String> = []
@@ -69,6 +70,9 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
         if subagentBearingTurnKeys.contains(where: { !liveKeys.contains($0) }) {
             subagentBearingTurnKeys = subagentBearingTurnKeys.filter { liveKeys.contains($0) }
         }
+        if inlineAgentEmbedTurnKeys.contains(where: { !liveKeys.contains($0) }) {
+            inlineAgentEmbedTurnKeys = inlineAgentEmbedTurnKeys.filter { liveKeys.contains($0) }
+        }
         if outlineSignatureByTurnKey.keys.contains(where: { !liveKeys.contains($0) }) {
             outlineSignatureByTurnKey = outlineSignatureByTurnKey.filter { liveKeys.contains($0.key) }
         }
@@ -90,6 +94,7 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
         nextTurns: [Turn],
         keyOf: (Turn) -> String,
         needsLiveSubagents: (Turn) -> Bool,
+        hasInlineAgentEmbed: (Turn) -> Bool = { _ in false },
         outlineSignature: (Turn) -> Int
     ) -> Bool {
         var previousByKey: [String: Turn]? = nil
@@ -112,6 +117,7 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
         nextOrderedKeys.reserveCapacity(nextTurns.count)
         var nextIndexByKey: [String: Int] = Dictionary(minimumCapacity: nextTurns.count)
         var nextSubagentKeys = Set<String>()
+        var nextInlineEmbedKeys = Set<String>()
         var nextOutlineSigs: [String: Int] = Dictionary(minimumCapacity: nextTurns.count)
         var overallOutlineHasher = Hasher()
         overallOutlineHasher.combine(nextTurns.count)
@@ -130,6 +136,9 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
                 if subagentBearingTurnKeys.contains(key) {
                     nextSubagentKeys.insert(key)
                 }
+                if inlineAgentEmbedTurnKeys.contains(key) {
+                    nextInlineEmbedKeys.insert(key)
+                }
                 let sig = outlineSignatureByTurnKey[key] ?? outlineSignature(turn)
                 nextOutlineSigs[key] = sig
                 overallOutlineHasher.combine(sig)
@@ -143,6 +152,9 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
                 }
                 if needsLiveSubagents(turn) {
                     nextSubagentKeys.insert(key)
+                }
+                if hasInlineAgentEmbed(turn) {
+                    nextInlineEmbedKeys.insert(key)
                 }
                 let sig = outlineSignature(turn)
                 nextOutlineSigs[key] = sig
@@ -164,6 +176,7 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
         cachedOrderedTurnKeys = nextOrderedKeys
         turnIndexByKey = nextIndexByKey
         subagentBearingTurnKeys = nextSubagentKeys
+        inlineAgentEmbedTurnKeys = nextInlineEmbedKeys
         outlineSignatureByTurnKey = nextOutlineSigs
         recomputeOverallOutline(with: overallOutlineHasher.finalize())
         return turnsChanged
@@ -177,6 +190,7 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
         mutation: OrbitTailSliceMutationResult,
         keyOf: (Turn) -> String,
         needsLiveSubagents: (Turn) -> Bool,
+        hasInlineAgentEmbed: (Turn) -> Bool = { _ in false },
         outlineSignature: (Turn) -> Int
     ) {
         if mutation.keysChanged {
@@ -219,6 +233,11 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
             } else {
                 subagentBearingTurnKeys.remove(key)
             }
+            if hasInlineAgentEmbed(turn) {
+                inlineAgentEmbedTurnKeys.insert(key)
+            } else {
+                inlineAgentEmbedTurnKeys.remove(key)
+            }
             let turnSig = outlineSignature(turn)
             if outlineSignatureByTurnKey[key] != turnSig {
                 outlineSignatureByTurnKey[key] = turnSig
@@ -238,6 +257,7 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
         mergedTurns: [Turn],
         keyOf: (Turn) -> String,
         needsLiveSubagents: (Turn) -> Bool,
+        hasInlineAgentEmbed: (Turn) -> Bool = { _ in false },
         outlineSignature: (Turn) -> Int
     ) {
         var nextOrderedKeys: [String] = []
@@ -265,6 +285,11 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
                 subagentBearingTurnKeys.insert(key)
             } else {
                 subagentBearingTurnKeys.remove(key)
+            }
+            if hasInlineAgentEmbed(turn) {
+                inlineAgentEmbedTurnKeys.insert(key)
+            } else {
+                inlineAgentEmbedTurnKeys.remove(key)
             }
             outlineSignatureByTurnKey[key] = outlineSignature(turn)
         }

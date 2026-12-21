@@ -380,6 +380,10 @@ pub(super) struct CachedAgentStage {
     pub(super) event_to_item_idx: Vec<usize>,
     pub(super) turns: Vec<Arc<StageTurnView>>,
     pub(super) turn_item_starts: Vec<usize>,
+    /// Distinct `turn_id`s present in each cached turn (parallel to `turns`) for O(1) truncation.
+    pub(super) turn_ids_by_turn: Vec<Vec<String>>,
+    /// Reverse index mapping `turn_id -> sorted cached turn indices` for O(1) fixpoint widening.
+    pub(super) turn_id_to_indices: HashMap<String, Vec<usize>>,
     pub(super) pending_permissions: Arc<Vec<TimelineItemView>>,
     pub(super) pending_questions: Arc<Vec<TimelineItemView>>,
     pub(super) pending_plan_approval: Arc<Option<crate::stage::PendingPlanApprovalView>>,

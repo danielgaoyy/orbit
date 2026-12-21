@@ -2,6 +2,37 @@ import AppKit
 import OrbitAppleDesign
 import SwiftUI
 
+// MARK: - O(1) Content-Hash-First Rich Block Equality
+
+extension FfiRichBlock {
+    /// Compares two `FfiRichBlock` values in O(1) for code blocks carrying Rust's precomputed
+    /// `contentHash` (which UniFFI places *after* `rawCode` and `lines: [FfiHighlightedLine]`,
+    /// causing synthesized `==` to compare every highlighted token before checking the hash).
+    static func fastEquals(_ lhs: FfiRichBlock, _ rhs: FfiRichBlock) -> Bool {
+        if case let (.codeBlock(lLang, lRaw, lLines, lDiagram, lHash),
+                     .codeBlock(rLang, rRaw, rLines, rDiagram, rHash)) = (lhs, rhs) {
+            if !lHash.isEmpty && !rHash.isEmpty {
+                return lHash == rHash
+                    && lLang == rLang
+                    && lDiagram == rDiagram
+                    && lLines.count == rLines.count
+                    && lRaw.utf8.count == rRaw.utf8.count
+            }
+        }
+        return lhs == rhs
+    }
+
+    static func fastArrayEquals(_ lhs: [FfiRichBlock], _ rhs: [FfiRichBlock]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for idx in lhs.indices {
+            if !fastEquals(lhs[idx], rhs[idx]) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
 // MARK: - Equatable Per-Block Row Wrapper (Short-Circuits Settled 0..<B-1 Blocks in O(1) at 32ms Cadence)
 
 struct OrbitMacMarkdownBlockRow: View, Equatable {
@@ -33,7 +64,7 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
             && lhs.palette.isDark == rhs.palette.isDark
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.subagentKeyTag == rhs.subagentKeyTag
-            && lhs.block == rhs.block
+            && FfiRichBlock.fastEquals(lhs.block, rhs.block)
     }
 
     var body: some View {

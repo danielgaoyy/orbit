@@ -501,7 +501,7 @@ extension OrbitMacStepItemRow {
 
 // MARK: - Native Inline Diff Preview (Inside Expanded File Edit Steps)
 
-struct OrbitMacInlineDiffPreview: View {
+struct OrbitMacInlineDiffPreview: View, Equatable {
     let lines: [FfiDiffLine]
     let codeFontSize: CGFloat
     var highlightQuery: String = ""
@@ -509,6 +509,30 @@ struct OrbitMacInlineDiffPreview: View {
 
     @Environment(\.orbitPalette) private var palette
     @State private var viewportWidth: CGFloat = 0
+
+    static func == (lhs: OrbitMacInlineDiffPreview, rhs: OrbitMacInlineDiffPreview) -> Bool {
+        lhs.codeFontSize == rhs.codeFontSize
+            && lhs.highlightQuery == rhs.highlightQuery
+            && (lhs.onOpenDiffReview != nil) == (rhs.onOpenDiffReview != nil)
+            && lhs.lines == rhs.lines
+    }
+
+    private func contentSignature(
+        visibleLines: [FfiDiffLine],
+        integerSize: CGFloat,
+        roundedViewportWidth: Int
+    ) -> Int {
+        var hasher = Hasher()
+        hasher.combine(integerSize)
+        hasher.combine(highlightQuery)
+        hasher.combine(roundedViewportWidth)
+        hasher.combine(visibleLines.count)
+        for line in visibleLines {
+            hasher.combine(line.kind)
+            hasher.combine(line.content)
+        }
+        return hasher.finalize()
+    }
 
     var body: some View {
         let integerSize = round(codeFontSize)
@@ -527,10 +551,20 @@ struct OrbitMacInlineDiffPreview: View {
             }
             return (collected, extra)
         }()
+        let roundedViewportWidth = Int(viewportWidth.rounded())
+        let scrollContentVersion = contentSignature(
+            visibleLines: visibleLines,
+            integerSize: integerSize,
+            roundedViewportWidth: roundedViewportWidth
+        )
 
         VStack(alignment: .leading, spacing: 0) {
             if !visibleLines.isEmpty {
-                OrbitMacBoundedScrollBox(allowsHorizontalScroll: true, maxHeight: 220) {
+                OrbitMacBoundedScrollBox(
+                    allowsHorizontalScroll: true,
+                    maxHeight: 220,
+                    contentVersion: scrollContentVersion
+                ) {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(visibleLines.indices, id: \.self) { idx in
                             let line = visibleLines[idx]

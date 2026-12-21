@@ -722,7 +722,7 @@ final class OrbitMacTests: XCTestCase {
             onActiveTurnChanged: { _ in },
             onVisibleTurnWindowChanged: { _ in },
             onFallbackScrollToTurn: { _ in },
-            onReachedTop: {}
+            onReachedTop: { _ in }
         )
         let coordinator = observer.makeCoordinator()
         let probe = NSView(frame: .zero)
@@ -864,6 +864,76 @@ final class OrbitMacTests: XCTestCase {
         let multiAgySummary = OrbitMacSidebarQuotaSummary.resolve(from: [qAgyHealthy, qAgyExhausted])
         XCTAssertEqual(multiAgySummary.tier, .normal)
         XCTAssertEqual(multiAgySummary.minRemainingPercent, 91.0, accuracy: 0.5)
+
+        // Multi-pool & multi-account parity: Antigravity accounts whose Claude/GPT pool is exhausted
+        // (0%) while Gemini pool is still healthy (84%) must stay `.normal` for Gemini / unscoped,
+        // and only turn `.critical` (red) when EVERY account for the active provider/model is <= 10%.
+        let qAgyGeminiHealthyClaudeDead = FfiProviderQuota(
+            provider: .antigravity,
+            providerLabel: "Antigravity",
+            status: .ready,
+            accountSlotId: "agy_slot_2",
+            accountLabel: "active@example.com",
+            windows: [
+                FfiQuotaWindow(label: "Gemini Models · Weekly Limit Remaining", usedPercent: 16.0, resetsAtRfc3339: nil, unknown: false),
+                FfiQuotaWindow(label: "Claude and GPT models · 5-Hour Limit Remaining", usedPercent: 100.0, resetsAtRfc3339: nil, unknown: false),
+            ],
+            creditsRemaining: nil,
+            error: nil
+        )
+        let qAgyAllDead = FfiProviderQuota(
+            provider: .antigravity,
+            providerLabel: "Antigravity",
+            status: .ready,
+            accountSlotId: "agy_slot_1",
+            accountLabel: "backup@example.com",
+            windows: [
+                FfiQuotaWindow(label: "Gemini Models · Weekly Limit Remaining", usedPercent: 100.0, resetsAtRfc3339: nil, unknown: false),
+                FfiQuotaWindow(label: "Claude and GPT models · 5-Hour Limit Remaining", usedPercent: 100.0, resetsAtRfc3339: nil, unknown: false),
+            ],
+            creditsRemaining: nil,
+            error: nil
+        )
+        let qClaudeDead = FfiProviderQuota(
+            provider: .claudeCode,
+            providerLabel: "Claude Code",
+            status: .ready,
+            accountSlotId: "claude_1",
+            accountLabel: "claude@example.com",
+            windows: [
+                FfiQuotaWindow(label: "5h", usedPercent: 100.0, resetsAtRfc3339: nil, unknown: false),
+            ],
+            creditsRemaining: nil,
+            error: nil
+        )
+        // Active Gemini session stays `.normal` (84%) even when Claude/GPT pool + Claude Code are 0%.
+        let activeGeminiSummary = OrbitMacSidebarQuotaSummary.resolve(
+            from: [qAgyAllDead, qAgyGeminiHealthyClaudeDead, qClaudeDead],
+            activeProvider: .antigravity,
+            activeModel: "gemini-4-carbon"
+        )
+        XCTAssertEqual(activeGeminiSummary.tier, .normal)
+        XCTAssertEqual(activeGeminiSummary.minRemainingPercent, 84.0, accuracy: 0.5)
+
+        // Unscoped multi-account summary never turns `.critical` (red) while any account still has quota.
+        let unscopedMultiPoolSummary = OrbitMacSidebarQuotaSummary.resolve(
+            from: [qAgyAllDead, qAgyGeminiHealthyClaudeDead, qClaudeDead]
+        )
+        XCTAssertNotEqual(unscopedMultiPoolSummary.tier, .critical)
+
+        // Turns `.critical` (red) ONLY when ALL accounts for the active provider/model are exhausted.
+        let activeClaudeOnAgyAllDead = OrbitMacSidebarQuotaSummary.resolve(
+            from: [qAgyAllDead, qAgyGeminiHealthyClaudeDead],
+            activeProvider: .antigravity,
+            activeModel: "claude-opus-5-5"
+        )
+        XCTAssertEqual(activeClaudeOnAgyAllDead.tier, .critical)
+        XCTAssertEqual(activeClaudeOnAgyAllDead.minRemainingPercent, 0.0, accuracy: 0.5)
+
+        // Turns `.critical` (red) unscoped when ALL signed-in accounts across all providers are exhausted.
+        let allProvidersDead = OrbitMacSidebarQuotaSummary.resolve(from: [qAgyAllDead, qClaudeDead])
+        XCTAssertEqual(allProvidersDead.tier, .critical)
+
         XCTAssertEqual(
             OrbitMacSidebarQuotaPopoverView.conciseWindowLabel("Gemini Models · Weekly Limit Remaining", providerName: "Antigravity"),
             "Gemini · Weekly"
@@ -10904,9 +10974,16 @@ final class OrbitMacTests: XCTestCase {
             "Orbit 架构设计文档 - 飞书云文档",
             "Title metadata must reload immediately from bounded disk cache"
         )
+        // Cold disk favicon reload is intentionally asynchronous off the main thread so
+        // `OrbitOverviewLinkRow.body` never blocks on disk I/O during layout/scrolling.
+        _ = reloadedService.favicon(for: docURLString)
+        let deadline = Date().addingTimeInterval(1.0)
+        while reloadedService.favicon(for: docURLString) == nil && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         XCTAssertNotNil(
             reloadedService.favicon(for: docURLString),
-            "Favicon PNG must reload cleanly from bounded disk cache"
+            "Favicon PNG must reload cleanly off the main thread from bounded disk cache"
         )
     }
 
@@ -13874,6 +13951,553 @@ final class OrbitMacTests: XCTestCase {
             ),
             "Prewarmer must populate sharedMeasuredSizeCache for prose runs before prepend commit"
         )
+    }
+
+    @MainActor
+    func testNestedDisclosureScrollGesturePreservesTrackpadInertiaAndPreventsScrollResetOnRerender() {
+        // 1. Standard macOS trackpad flick where `.mayBegin` and `.began` carry delta == 0:
+        //    must defer `.began`, replay it onto `super` on the first movable `.changed`,
+        //    ALWAYS deliver `.ended` and `momentumPhase.ended` to `super` (preserving 120Hz inertia
+        //    and `didEndLiveScrollNotification`), and lock diagonal wobble to the owned axis.
+        var state = OrbitNestedScrollGestureState()
+        XCTAssertEqual(
+            state.handle(
+                phase: .mayBegin, momentumPhase: [], deltaX: 0, deltaY: 0,
+                allowsVertical: true, allowsHorizontal: true,
+                canScrollVertical: false, canScrollHorizontal: false,
+                hasAnyScrollableOverflow: true
+            ),
+            .deferPendingBegan
+        )
+        XCTAssertEqual(
+            state.handle(
+                phase: .began, momentumPhase: [], deltaX: 0, deltaY: 0,
+                allowsVertical: true, allowsHorizontal: true,
+                canScrollVertical: false, canScrollHorizontal: false,
+                hasAnyScrollableOverflow: true
+            ),
+            .deferPendingBegan
+        )
+        XCTAssertEqual(
+            state.handle(
+                phase: .changed, momentumPhase: [], deltaX: 0, deltaY: -12,
+                allowsVertical: true, allowsHorizontal: true,
+                canScrollVertical: true, canScrollHorizontal: true,
+                hasAnyScrollableOverflow: true
+            ),
+            .passToSuper(replayPendingBegan: true),
+            "First movable delta after zero-delta .began must claim gesture and replay deferred .began"
+        )
+        XCTAssertEqual(state.ownedAxis, .vertical)
+        XCTAssertEqual(
+            state.handle(
+                phase: .ended, momentumPhase: [], deltaX: 0, deltaY: 0,
+                allowsVertical: true, allowsHorizontal: true,
+                canScrollVertical: false, canScrollHorizontal: false,
+                hasAnyScrollableOverflow: true
+            ),
+            .passToSuper(replayPendingBegan: false),
+            "Finger-lift .ended (delta == 0) MUST reach super so AppKit hands off to native momentum"
+        )
+        XCTAssertEqual(state.ownedAxis, .vertical)
+        XCTAssertEqual(
+            state.handle(
+                phase: [], momentumPhase: .began, deltaX: 0, deltaY: -14,
+                allowsVertical: true, allowsHorizontal: true,
+                canScrollVertical: true, canScrollHorizontal: true,
+                hasAnyScrollableOverflow: true
+            ),
+            .passToSuper(replayPendingBegan: false)
+        )
+        // Diagonal horizontal wobble during vertical momentum stays locked inside inner box.
+        XCTAssertEqual(
+            state.handle(
+                phase: [], momentumPhase: .changed, deltaX: 6, deltaY: -3,
+                allowsVertical: true, allowsHorizontal: true,
+                canScrollVertical: true, canScrollHorizontal: false,
+                hasAnyScrollableOverflow: true
+            ),
+            .passToSuper(replayPendingBegan: false)
+        )
+        // Hitting bottom edge mid-momentum absorbs silently without spilling to outer Stage.
+        XCTAssertEqual(
+            state.handle(
+                phase: [], momentumPhase: .changed, deltaX: 0, deltaY: -4,
+                allowsVertical: true, allowsHorizontal: true,
+                canScrollVertical: false, canScrollHorizontal: false,
+                hasAnyScrollableOverflow: true
+            ),
+            .consumeSilently
+        )
+        // Terminal momentum.ended MUST still reach super to emit didEndLiveScrollNotification.
+        XCTAssertEqual(
+            state.handle(
+                phase: [], momentumPhase: .ended, deltaX: 0, deltaY: 0,
+                allowsVertical: true, allowsHorizontal: true,
+                canScrollVertical: false, canScrollHorizontal: false,
+                hasAnyScrollableOverflow: true
+            ),
+            .passToSuper(replayPendingBegan: false)
+        )
+        XCTAssertNil(state.ownedAxis)
+
+        // 2. Fresh gesture starting already at top edge pushing upward must replay deferred .began
+        //    and forward cleanly to outer conversation Stage.
+        var edgeState = OrbitNestedScrollGestureState()
+        XCTAssertEqual(
+            edgeState.handle(
+                phase: .began, momentumPhase: [], deltaX: 0, deltaY: 0,
+                allowsVertical: true, allowsHorizontal: false,
+                canScrollVertical: false, canScrollHorizontal: false,
+                hasAnyScrollableOverflow: true
+            ),
+            .deferPendingBegan
+        )
+        XCTAssertEqual(
+            edgeState.handle(
+                phase: .changed, momentumPhase: [], deltaX: 0, deltaY: 10,
+                allowsVertical: true, allowsHorizontal: false,
+                canScrollVertical: false, canScrollHorizontal: false,
+                hasAnyScrollableOverflow: true
+            ),
+            .forwardToOuter(replayPendingBegan: true)
+        )
+        XCTAssertEqual(
+            edgeState.handle(
+                phase: [], momentumPhase: .changed, deltaX: 0, deltaY: 6,
+                allowsVertical: true, allowsHorizontal: false,
+                canScrollVertical: false, canScrollHorizontal: false,
+                hasAnyScrollableOverflow: true
+            ),
+            .forwardToOuter(replayPendingBegan: false)
+        )
+
+        // 3. OrbitMacInlineDiffPreview preserves Equatable identity & retains inner scroll offset
+        //    across repeated parent re-evaluations (e.g. live streaming ticks or header hover).
+        let diffLines: [FfiDiffLine] = (0..<45).map { idx in
+            let kind: FfiDiffLineKind = idx % 3 == 0 ? .added : .context
+            return FfiDiffLine(
+                kind: kind,
+                oldLine: nil,
+                newLine: UInt32(idx + 1),
+                content: "let diffLineNumber\(idx) = \"edited content for scroll stability verification\""
+            )
+        }
+        let previewA = OrbitMacInlineDiffPreview(lines: diffLines, codeFontSize: 12, highlightQuery: "", onOpenDiffReview: {})
+        let previewB = OrbitMacInlineDiffPreview(lines: diffLines, codeFontSize: 12, highlightQuery: "", onOpenDiffReview: {})
+        XCTAssertEqual(previewA, previewB, "Identical diff previews must short-circuit via Equatable")
+
+        let fileEditItem = FfiTimelineItem.toolCall(
+            seq: 42,
+            callId: "call_edit_1",
+            status: .completed,
+            summaryTitle: "Edited Foo.swift",
+            previewBody: nil,
+            detail: .fileEdit(path: "/tmp/Foo.swift", unifiedDiff: nil),
+            stepDescriptor: nil,
+            diffFiles: [],
+            timestampMs: 1_700_000_000_000
+        )
+        XCTAssertFalse(
+            OrbitMacStepTimelineRail.itemNeedsLiveSubagents(fileEditItem),
+            "Non-subagent fileEdit steps must not subscribe to volatile liveSubagents updates"
+        )
+        XCTAssertFalse(
+            OrbitMacStepTimelineRail.itemNeedsSubagentEntries(fileEditItem),
+            "Non-subagent fileEdit steps must not subscribe to volatile subagentEntries updates"
+        )
+
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 340),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let hostView = NSHostingView(
+            rootView: OrbitMacInlineDiffPreview(
+                lines: diffLines,
+                codeFontSize: 12,
+                highlightQuery: "",
+                onOpenDiffReview: {}
+            )
+            .frame(width: 480)
+            .environment(\.orbitPalette, OrbitPalette.raycastObsidian)
+        )
+        hostWin.contentView = hostView
+        hostWin.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+
+        func findNestedScrollView(in view: NSView) -> OrbitNestedDisclosureNSScrollView? {
+            if let sv = view as? OrbitNestedDisclosureNSScrollView { return sv }
+            for sub in view.subviews {
+                if let found = findNestedScrollView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        guard let nestedSV = findNestedScrollView(in: hostView) else {
+            XCTFail("Expected OrbitNestedDisclosureNSScrollView inside OrbitMacInlineDiffPreview")
+            return
+        }
+        XCTAssertEqual(nestedSV.verticalLineScroll, OrbitMacScrollPhysicsDecision.targetLineScroll, accuracy: 0.5)
+        nestedSV.contentView.scroll(to: NSPoint(x: 0, y: 240))
+        nestedSV.reflectScrolledClipView(nestedSV.contentView)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(nestedSV.contentView.bounds.origin.y, 240, accuracy: 1.0)
+
+        // Simulate repeated parent SwiftUI updates during live conversation streaming.
+        for _ in 0..<5 {
+            hostView.rootView = OrbitMacInlineDiffPreview(
+                lines: diffLines,
+                codeFontSize: 12,
+                highlightQuery: "",
+                onOpenDiffReview: {}
+            )
+            .frame(width: 480)
+            .environment(\.orbitPalette, OrbitPalette.raycastObsidian)
+            hostWin.layoutIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        }
+        XCTAssertEqual(
+            nestedSV.contentView.bounds.origin.y,
+            240,
+            accuracy: 1.0,
+            "Repeated parent re-evaluations must NEVER reset nested disclosure scroll offset back to top"
+        )
+    }
+
+    @MainActor
+    func testStagePerformanceSharedSecondClockFooterPredicateAndCachedSubagentIdentities() {
+        // 1. Shared 1Hz clock ref-counts subscribers cleanly down to zero.
+        let baseline = OrbitStageSecondClock.shared.activeSubscriberCountForTest
+        OrbitStageSecondClock.shared.retainSubscriber()
+        OrbitStageSecondClock.shared.retainSubscriber()
+        XCTAssertEqual(OrbitStageSecondClock.shared.activeSubscriberCountForTest, baseline + 2)
+        OrbitStageSecondClock.shared.releaseSubscriber()
+        OrbitStageSecondClock.shared.releaseSubscriber()
+        XCTAssertEqual(OrbitStageSecondClock.shared.activeSubscriberCountForTest, baseline)
+
+        // 2. Zero-allocation `turnHasFooter` matches `resolveTurnFooter != nil` across all turn phases.
+        let zeroCounts = FfiTurnWorkCounts(
+            editedFileCount: 0,
+            createdFileCount: 0,
+            commandCount: 0,
+            readFileCount: 0,
+            searchCount: 0,
+            subagentCount: 0,
+            mcpServerCount: 0,
+            otherToolCount: 0,
+            thoughtCount: 0,
+            narrationCount: 0,
+            actionSteps: 0,
+            totalSteps: 0,
+            failedCount: 0,
+            deniedCount: 0,
+            unrecoveredFailureCount: 0,
+            additions: 0,
+            deletions: 0
+        )
+        let replyItem = FfiTimelineItem.assistantMessage(
+            seq: 12,
+            itemId: "msg_perf_1",
+            text: "All checks passed.",
+            streaming: false,
+            blocks: [],
+            timestampMs: 1_700_000_005_000
+        )
+        let settledReplyTurn = FfiStageTurn(
+            key: "turn_perf_1",
+            turnIndex: 1,
+            anchorSeq: 10,
+            userPrompt: nil,
+            agentMessage: nil,
+            isCompactionCommand: false,
+            foldedSteps: [],
+            workCounts: zeroCounts,
+            workSummaryLabel: "",
+            workSummaryLiveLabel: "",
+            workSummaryLiveDetail: nil,
+            workSummaryIncludesFailure: false,
+            thoughtDurationMs: nil,
+            workDurationMs: nil,
+            turnDurationMs: 5_000,
+            terminalReply: replyItem,
+            lastAssistantReply: replyItem,
+            notices: [],
+            compactions: [],
+            liveSegments: [.assistantMessage(key: "seg_perf_1", item: replyItem)],
+            turnDiffs: [],
+            hasError: false,
+            hasUnrecoveredError: false,
+            hasActiveItem: false,
+            startedAtMs: 1_700_000_000_000,
+            completedAtMs: 1_700_000_005_000,
+            latestActivityMs: 1_700_000_005_000,
+            latestVisibleProgressMs: 1_700_000_005_000
+        )
+        let phases: [OrbitStageTurnLifecyclePhase] = [.foregroundRunning, .awaitingAsyncWork, .settled]
+        for active in [false, true] {
+            for phase in phases {
+                for canFork in [false, true] {
+                    let fast = OrbitMacStageLogic.turnHasFooter(
+                        turn: settledReplyTurn,
+                        isTurnActive: active,
+                        isLastTurn: false,
+                        canFork: canFork,
+                        lifecyclePhase: phase
+                    )
+                    let full = OrbitMacStageLogic.resolveTurnFooter(
+                        turn: settledReplyTurn,
+                        isTurnActive: active,
+                        isLastTurn: false,
+                        canFork: canFork,
+                        lifecyclePhase: phase
+                    ) != nil
+                    XCTAssertEqual(
+                        fast,
+                        full,
+                        "turnHasFooter must stay 100% parity-aligned with resolveTurnFooter != nil (active=\(active), phase=\(phase), canFork=\(canFork))"
+                    )
+                }
+            }
+        }
+
+        // 3. OrbitStageStore caches stripped subagent identities on insights assignment.
+        let store = OrbitStageStore(scope: OrbitSessionScopeKey(hostId: "h1", agentId: "ag_perf"))
+        XCTAssertTrue(store.cachedStableSubagentIdentities.isEmpty)
+        let subEntry = FfiSessionSubagentEntry(
+            id: "sub_1",
+            role: "Code Researcher",
+            promptPreview: "volatile prompt text",
+            status: .running,
+            childAgentId: "child_1",
+            providerSubagentId: nil,
+            lastSeq: 99,
+            hostId: "h1",
+            hostName: "local",
+            parentAgentId: "ag_perf",
+            parentHostId: "h1",
+            depth: 1,
+            lineage: [],
+            avatarSlug: "fox",
+            provider: nil,
+            model: "sonnet",
+            updatedAtMs: 1_700_000_123_000
+        )
+        store.applyFullStage(
+            FfiAgentStage(
+                revision: 1,
+                hostId: "h1",
+                agent: nil,
+                turns: [settledReplyTurn],
+                pendingPermissions: [],
+                pendingQuestions: [],
+                sessionTurnDiffs: [],
+                insights: FfiSessionInsights(
+                    touchedFiles: [],
+                    backgroundTasks: [],
+                    subagents: [subEntry],
+                    detectedLocalUrls: []
+                ),
+                latestSeq: 12
+            )
+        )
+        XCTAssertEqual(store.cachedStableSubagentIdentities.count, 1)
+        XCTAssertEqual(store.cachedStableSubagentIdentities.first?.id, "sub_1")
+        XCTAssertEqual(store.cachedStableSubagentIdentities.first?.avatarSlug, "fox")
+        XCTAssertEqual(store.cachedStableSubagentIdentities.first?.status, .completed)
+        XCTAssertEqual(store.cachedStableSubagentIdentities.first?.lastSeq, 0)
+        XCTAssertEqual(store.cachedStableSubagentIdentities.first?.promptPreview, "")
+        XCTAssertNil(store.cachedStableSubagentIdentities.first?.updatedAtMs)
+    }
+
+    @MainActor
+    func testTier2PerformanceFastRichBlockEqualsInlineEmbedIndexSidePanelEvictionAndLinkChunkedFetch() async {
+        // 1. FfiRichBlock.fastEquals short-circuits on matching contentHash and catches hash/length/lang mismatches.
+        let lineA = FfiHighlightedLine(
+            lineNumber: 1,
+            tokens: [FfiHighlightedToken(text: "let a = 1", fgHex: "#ffffff", bold: false, italic: false, lightFgHex: "#111111")]
+        )
+        let lineB = FfiHighlightedLine(
+            lineNumber: 1,
+            tokens: [FfiHighlightedToken(text: "let b = 2", fgHex: "#ff0000", bold: true, italic: false, lightFgHex: "#aa0000")]
+        )
+        let codeA = FfiRichBlock.codeBlock(
+            language: "swift",
+            rawCode: "let a = 1",
+            lines: [lineA],
+            diagramKind: nil,
+            contentHash: "hash_001"
+        )
+        let codeASameHash = FfiRichBlock.codeBlock(
+            language: "swift",
+            rawCode: "let a = 1",
+            lines: [lineA],
+            diagramKind: nil,
+            contentHash: "hash_001"
+        )
+        let codeDiffHash = FfiRichBlock.codeBlock(
+            language: "swift",
+            rawCode: "let a = 1",
+            lines: [lineA],
+            diagramKind: nil,
+            contentHash: "hash_002"
+        )
+        let codeEmptyHashDiffLines = FfiRichBlock.codeBlock(
+            language: "swift",
+            rawCode: "let a = 1",
+            lines: [lineB],
+            diagramKind: nil,
+            contentHash: ""
+        )
+        XCTAssertTrue(FfiRichBlock.fastEquals(codeA, codeASameHash))
+        XCTAssertFalse(FfiRichBlock.fastEquals(codeA, codeDiffHash))
+        XCTAssertFalse(FfiRichBlock.fastEquals(codeA, codeEmptyHashDiffLines))
+        XCTAssertTrue(FfiRichBlock.fastArrayEquals([codeA], [codeASameHash]))
+        XCTAssertFalse(FfiRichBlock.fastArrayEquals([codeA], [codeDiffHash]))
+
+        // 2. OrbitStageStore caches `inlineAgentEmbedTurnKeys` incrementally and prunes removed turns.
+        let zeroCounts = FfiTurnWorkCounts(
+            editedFileCount: 0,
+            createdFileCount: 0,
+            commandCount: 0,
+            readFileCount: 0,
+            searchCount: 0,
+            subagentCount: 0,
+            mcpServerCount: 0,
+            otherToolCount: 0,
+            thoughtCount: 0,
+            narrationCount: 0,
+            actionSteps: 0,
+            totalSteps: 0,
+            failedCount: 0,
+            deniedCount: 0,
+            unrecoveredFailureCount: 0,
+            additions: 0,
+            deletions: 0
+        )
+        let embedReply = FfiTimelineItem.assistantMessage(
+            seq: 20,
+            itemId: "msg_embed_1",
+            text: "See <agent-embed id=\"child_1\" /> for details.",
+            streaming: false,
+            blocks: [],
+            timestampMs: 1_700_000_020_000
+        )
+        let plainReply = FfiTimelineItem.assistantMessage(
+            seq: 21,
+            itemId: "msg_plain_1",
+            text: "Plain reply without embed.",
+            streaming: false,
+            blocks: [],
+            timestampMs: 1_700_000_021_000
+        )
+        let makeTurn = { (key: String, idx: UInt32, item: FfiTimelineItem) -> FfiStageTurn in
+            FfiStageTurn(
+                key: key,
+                turnIndex: idx,
+                anchorSeq: 20 + UInt64(idx),
+                userPrompt: nil,
+                agentMessage: nil,
+                isCompactionCommand: false,
+                foldedSteps: [],
+                workCounts: zeroCounts,
+                workSummaryLabel: "",
+                workSummaryLiveLabel: "",
+                workSummaryLiveDetail: nil,
+                workSummaryIncludesFailure: false,
+                thoughtDurationMs: nil,
+                workDurationMs: nil,
+                turnDurationMs: nil,
+                terminalReply: item,
+                lastAssistantReply: item,
+                notices: [],
+                compactions: [],
+                liveSegments: [.assistantMessage(key: "seg_\(key)", item: item)],
+                turnDiffs: [],
+                hasError: false,
+                hasUnrecoveredError: false,
+                hasActiveItem: false,
+                startedAtMs: nil,
+                completedAtMs: nil,
+                latestActivityMs: nil,
+                latestVisibleProgressMs: nil
+            )
+        }
+        let stageStore = OrbitStageStore(scope: OrbitSessionScopeKey(hostId: "h1", agentId: "ag_embed"))
+        stageStore.applyFullStage(
+            FfiAgentStage(
+                revision: 1,
+                hostId: "h1",
+                agent: nil,
+                turns: [makeTurn("t_embed", 0, embedReply), makeTurn("t_plain", 1, plainReply)],
+                pendingPermissions: [],
+                pendingQuestions: [],
+                sessionTurnDiffs: [],
+                insights: FfiSessionInsights(touchedFiles: [], backgroundTasks: [], subagents: [], detectedLocalUrls: []),
+                latestSeq: 21
+            )
+        )
+        XCTAssertTrue(stageStore.turnHasInlineAgentEmbed(for: "t_embed"))
+        XCTAssertFalse(stageStore.turnHasInlineAgentEmbed(for: "t_plain"))
+        XCTAssertEqual(stageStore.inlineAgentEmbedTurnKeys, ["t_embed"])
+
+        // 3. OrbitSidePanelScopeStore fires `onScopesEvicted` when LRU exceeds `maxScopes`.
+        var nowMs: Int64 = 1_000
+        let sidePanelStore = OrbitSidePanelScopeStore(defaults: nil, clockMs: {
+            nowMs += 10
+            return nowMs
+        })
+        var evictedScopes: [OrbitSessionScopeKey] = []
+        sidePanelStore.onScopesEvicted = { evicted in
+            evictedScopes.append(contentsOf: evicted)
+        }
+        for i in 0..<(OrbitSidePanelScopeModel.maxScopes + 2) {
+            let scope = OrbitSessionScopeKey(hostId: "h1", agentId: "ag_\(i)")
+            sidePanelStore.openTab(
+                OrbitSidePanelTab(id: "browser_\(i)", kind: .browser, title: "Preview", targetId: "browser_\(i)"),
+                in: scope
+            )
+        }
+        XCTAssertEqual(evictedScopes.count, 2)
+        XCTAssertEqual(Set(evictedScopes), Set([
+            OrbitSessionScopeKey(hostId: "h1", agentId: "ag_0"),
+            OrbitSessionScopeKey(hostId: "h1", agentId: "ag_1"),
+        ]))
+
+        // 4. OrbitMacBrowserSurfaceRegistry.purgeInactiveWebViews reclaims unwindowed WKWebViews
+        //    while preserving persisted URL state so revisiting the tab cleanly reloads.
+        let browserKey = "h_test::ag_purge::browser::tab_1"
+        let persisted = OrbitMacBrowserSurfaceRegistry.PersistedBrowserState(
+            urlInput: "https://example.com/docs",
+            loadedURLString: "https://example.com/docs",
+            viewportPresetRaw: "desktop",
+            modeRaw: "web"
+        )
+        _ = OrbitMacBrowserSurfaceRegistry.shared.webView(for: browserKey)
+        OrbitMacBrowserSurfaceRegistry.shared.saveState(persisted, for: browserKey)
+        XCTAssertNotNil(OrbitMacBrowserSurfaceRegistry.shared.existingWebView(for: browserKey))
+        OrbitMacBrowserSurfaceRegistry.shared.purgeInactiveWebViews()
+        XCTAssertNil(OrbitMacBrowserSurfaceRegistry.shared.existingWebView(for: browserKey))
+        XCTAssertEqual(OrbitMacBrowserSurfaceRegistry.shared.state(for: browserKey), persisted)
+        OrbitMacBrowserSurfaceRegistry.shared.evict(surfaceKey: browserKey)
+
+        // 5. OrbitOverviewLinkMetadataService chunked URLSession client parses HTML with early </head> cutoff.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbit-link-chunk-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pageURL = "https://chunked.example.test/page"
+        let trailingBody = String(repeating: "x", count: 120_000)
+        let html = "<!doctype html><html><head><title>Chunked Orbit Page</title></head><body>\(trailingBody)</body></html>"
+        OrbitMockLinkURLProtocol.setResponses([
+            pageURL: (200, "text/html; charset=utf-8", Data(html.utf8)),
+        ])
+        defer { OrbitMockLinkURLProtocol.clear() }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OrbitMockLinkURLProtocol.self]
+        let linkService = OrbitOverviewLinkMetadataService(cacheDirectory: tempDir, sessionConfiguration: config)
+        await linkService.resolveNow(url: pageURL, isLocal: false)
+        XCTAssertEqual(linkService.metadata(for: pageURL)?.title, "Chunked Orbit Page")
     }
 }
 

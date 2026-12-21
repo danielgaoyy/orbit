@@ -67,6 +67,7 @@ public final class OrbitMacAppStore {
     public internal(set) var activeRepoIsGit: Bool = false
     public internal(set) var isActiveSessionPersonalRouter: Bool = false
     public internal(set) var activeAgentBusy: Bool = false
+    public internal(set) var cachedActiveSessionHasDockGoal: Bool = false
     public internal(set) var activeCwdScalar: String = "~"
     public internal(set) var cachedActiveSubagentSummaries: [OrbitActiveSubagentMiniSummary] = []
     public internal(set) var cachedTotalArchivedCount: Int = 0
@@ -362,6 +363,10 @@ public final class OrbitMacAppStore {
     @ObservationIgnored
     var lastObservedActiveStagePermissionCount: Int = 0
     @ObservationIgnored
+    var lastObservedActiveAuxRevision: UInt64 = .max
+    @ObservationIgnored
+    var lastObservedActiveStageScopeKey: String = ""
+    @ObservationIgnored
     var lastObservedActiveInsightsSubagents: [FfiSessionSubagentEntry] = []
     @ObservationIgnored
     var selectSessionTask: Task<Void, Never>?
@@ -393,6 +398,14 @@ public final class OrbitMacAppStore {
 
     public init() {
         workbench.ownerStore = self
+        sidePanel.onScopesEvicted = { [weak self] evictedScopes in
+            guard let self else { return }
+            for scope in evictedScopes {
+                let scopeKey = scope.storageKey
+                self.workbench.cleanupScopeState(scopeKey: scopeKey)
+                OrbitMacBrowserSurfaceRegistry.shared.evictScope(prefix: "\(scopeKey)::browser::")
+            }
+        }
     }
 
     static func nonEmptyTrimmed(_ raw: String?) -> String? {
@@ -466,17 +479,31 @@ public final class OrbitMacAppStore {
         if composer.isAwaitingDecision != nextAwaiting {
             composer.isAwaitingDecision = nextAwaiting
         }
+        let nextHasDockGoal: Bool = {
+            guard !isDraftNewSession, let scope = activeScope else { return false }
+            return dockGoalForSession(hostId: scope.hostId, agentId: scope.agentId) != nil
+        }()
+        if cachedActiveSessionHasDockGoal != nextHasDockGoal {
+            cachedActiveSessionHasDockGoal = nextHasDockGoal
+        }
         let permCount = activeStageStore?.pendingPermissions.count ?? 0
         if permCount > lastObservedActiveStagePermissionCount {
             dispatchNewApprovalNotificationsIfNeeded()
         }
         lastObservedActiveStagePermissionCount = permCount
-        let insightsSubagents = activeStageStore?.insights?.subagents ?? []
-        if insightsSubagents != lastObservedActiveInsightsSubagents {
-            lastObservedActiveInsightsSubagents = insightsSubagents
-            let nextSummaries = computeActiveSubagentMiniSummaries()
-            if cachedActiveSubagentSummaries != nextSummaries {
-                cachedActiveSubagentSummaries = nextSummaries
+        let activeAuxRev = activeStageStore?.auxRevision ?? 0
+        let activeScopeKey = activeStageStore?.scope.storageKey ?? ""
+        if activeScopeKey != lastObservedActiveStageScopeKey
+            || activeAuxRev != lastObservedActiveAuxRevision {
+            lastObservedActiveStageScopeKey = activeScopeKey
+            lastObservedActiveAuxRevision = activeAuxRev
+            let insightsSubagents = activeStageStore?.insights?.subagents ?? []
+            if insightsSubagents != lastObservedActiveInsightsSubagents {
+                lastObservedActiveInsightsSubagents = insightsSubagents
+                let nextSummaries = computeActiveSubagentMiniSummaries()
+                if cachedActiveSubagentSummaries != nextSummaries {
+                    cachedActiveSubagentSummaries = nextSummaries
+                }
             }
         }
     }
@@ -509,6 +536,13 @@ public final class OrbitMacAppStore {
         if composer.isAwaitingDecision != nextAwaiting {
             composer.isAwaitingDecision = nextAwaiting
         }
+        let nextHasDockGoal: Bool = {
+            guard !isDraftNewSession, let scope = activeScope else { return false }
+            return dockGoalForSession(hostId: scope.hostId, agentId: scope.agentId) != nil
+        }()
+        if cachedActiveSessionHasDockGoal != nextHasDockGoal {
+            cachedActiveSessionHasDockGoal = nextHasDockGoal
+        }
         if includeFleetWideAggregates {
             let nextArchivedCount = OrbitMacSidebarPresentation.totalArchivedConversationCount(
                 hostDetailsById: fleet.hostDetailsById
@@ -540,6 +574,8 @@ public final class OrbitMacAppStore {
         if cachedHiddenOverviewIndicatorTone != nextIndicatorTone {
             cachedHiddenOverviewIndicatorTone = nextIndicatorTone
         }
+        lastObservedActiveStageScopeKey = activeStageStore?.scope.storageKey ?? ""
+        lastObservedActiveAuxRevision = activeStageStore?.auxRevision ?? 0
         lastObservedActiveInsightsSubagents = activeStageStore?.insights?.subagents ?? []
         let nextSubagentSummaries = computeActiveSubagentMiniSummaries()
         if cachedActiveSubagentSummaries != nextSubagentSummaries {
@@ -555,19 +591,26 @@ public final class OrbitMacAppStore {
         }
         let hostDetail = fleet.hostDetailsById[scope.hostId]
         let insights = activeStageStore?.insights
+        let stageCard = activeStageStore?.agentCard
 
+        // Skip O(All Hosts × All Agents) fleet scan when Rust's `agentCard.hasRunningSubagents`
+        // already confirms zero live subagents and no host has pending approvals.
+        let needsFleetSubagentScan = (stageCard?.hasRunningSubagents ?? true)
+            || fleet.totalPendingApprovals > 0
         var hasRunningSubagent = false
-        for (detailHostId, detail) in fleet.hostDetailsById {
-            for agent in detail.agents where agent.archivedAtRfc3339 == nil && agent.parentAgentId == scope.agentId {
-                let effectiveParentHost = (agent.parentHostId?.isEmpty == false) ? agent.parentHostId! : detailHostId
-                guard effectiveParentHost == scope.hostId else {
-                    continue
-                }
-                if agent.isAwaitingPermission {
-                    return .approval
-                }
-                if agent.isForegroundRunning || agent.isRunning {
-                    hasRunningSubagent = true
+        if needsFleetSubagentScan {
+            for (detailHostId, detail) in fleet.hostDetailsById {
+                for agent in detail.agents where agent.archivedAtRfc3339 == nil && agent.parentAgentId == scope.agentId {
+                    let effectiveParentHost = (agent.parentHostId?.isEmpty == false) ? agent.parentHostId! : detailHostId
+                    guard effectiveParentHost == scope.hostId else {
+                        continue
+                    }
+                    if agent.isAwaitingPermission {
+                        return .approval
+                    }
+                    if agent.isForegroundRunning || agent.isRunning {
+                        hasRunningSubagent = true
+                    }
                 }
             }
         }

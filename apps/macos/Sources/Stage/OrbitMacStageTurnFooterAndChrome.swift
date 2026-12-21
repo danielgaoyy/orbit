@@ -4,10 +4,16 @@ import SwiftUI
 
 // MARK: - Native Turn Changes Bar (Links Directly to Diff Review)
 
-struct OrbitMacTurnChangesBar: View {
+struct OrbitMacTurnChangesBar: View, Equatable {
     let diffs: [FfiTurnFileDiffSummary]
     let cwd: String
     let router: OrbitMacStageActionRouter
+
+    static func == (lhs: OrbitMacTurnChangesBar, rhs: OrbitMacTurnChangesBar) -> Bool {
+        lhs.router === rhs.router
+            && lhs.cwd == rhs.cwd
+            && lhs.diffs == rhs.diffs
+    }
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -144,12 +150,20 @@ private struct OrbitTurnFooterAnchorProbe: NSViewRepresentable {
     }
 }
 
-struct OrbitMacTurnFooterView: View {
+struct OrbitMacTurnFooterView: View, Equatable {
     let footer: OrbitStageTurnFooterModel
     let isLastTurn: Bool
     @Bindable var hoverState: OrbitTurnHoverState
     let canForkWorktree: Bool
     let router: OrbitMacStageActionRouter
+
+    static func == (lhs: OrbitMacTurnFooterView, rhs: OrbitMacTurnFooterView) -> Bool {
+        lhs.router === rhs.router
+            && lhs.hoverState === rhs.hoverState
+            && lhs.isLastTurn == rhs.isLastTurn
+            && lhs.canForkWorktree == rhs.canForkWorktree
+            && lhs.footer == rhs.footer
+    }
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

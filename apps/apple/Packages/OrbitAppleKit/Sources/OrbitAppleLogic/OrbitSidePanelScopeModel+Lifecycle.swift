@@ -299,8 +299,9 @@ extension OrbitSidePanelScopeModel {
         )
     }
 
-    internal mutating func evictIfNeeded(protecting protected: OrbitSessionScopeKey) {
-        guard scopes.count > Self.maxScopes else { return }
+    @discardableResult
+    internal mutating func evictIfNeeded(protecting protected: OrbitSessionScopeKey) -> [OrbitSessionScopeKey] {
+        guard scopes.count > Self.maxScopes else { return [] }
         let sorted = scopes
             .filter { $0.key != protected }
             .sorted { lhs, rhs in
@@ -310,9 +311,13 @@ extension OrbitSidePanelScopeModel {
                 return lhs.key.storageKey < rhs.key.storageKey
             }
         let overflow = scopes.count - Self.maxScopes
+        var evicted: [OrbitSessionScopeKey] = []
+        evicted.reserveCapacity(overflow)
         for entry in sorted.prefix(overflow) {
             scopes.removeValue(forKey: entry.key)
             closedTabsByScope.removeValue(forKey: entry.key)
+            evicted.append(entry.key)
         }
+        return evicted
     }
 }

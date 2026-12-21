@@ -3613,13 +3613,140 @@ fn collect_parents_with_running_subagents(
         .collect()
 }
 
+fn ancestor_chain_reaches_target(
+    hosts: &HashMap<String, HostMemoryState>,
+    start_host_id: &str,
+    start_agent_id: &str,
+    target_host_id: &str,
+    target_agent_id: &str,
+) -> bool {
+    let mut cur_host = start_host_id;
+    let mut cur_agent = start_agent_id;
+    for _ in 0..crate::subagents::MAX_SUBAGENT_LINEAGE_DEPTH {
+        if cur_host == target_host_id && cur_agent == target_agent_id {
+            return true;
+        }
+        let Some(hs) = hosts.get(cur_host) else {
+            return false;
+        };
+        let Some(ag) = hs.agents.get(cur_agent) else {
+            return false;
+        };
+        if ag.archived_at.is_some() {
+            return false;
+        }
+        let Some(parent_id) = ag
+            .parent_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let parent_host = ag
+            .parent_host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cur_host);
+        if parent_host == cur_host && parent_id == cur_agent {
+            return false;
+        }
+        cur_host = parent_host;
+        cur_agent = parent_id;
+    }
+    false
+}
+
 fn agent_has_running_subagents(
     hosts: &HashMap<String, HostMemoryState>,
     parent_host_id: &str,
     parent_agent_id: &str,
 ) -> bool {
-    collect_parents_with_running_subagents(hosts)
-        .contains(&(parent_host_id.to_string(), parent_agent_id.to_string()))
+    if let Some(target_host) = hosts.get(parent_host_id) {
+        if target_host
+            .agents
+            .get(parent_agent_id)
+            .is_some_and(|ag| ag.archived_at.is_some())
+        {
+            return false;
+        }
+        // O(1) zero-allocation check for direct running provider subagents.
+        if parent_allows_running_provider_subagents(target_host, parent_agent_id)
+            && target_host
+                .provider_subagents
+                .get(parent_agent_id)
+                .is_some_and(|subs| {
+                    subs.iter()
+                        .any(|ps| ps.status == orbit_protocol::ProviderSubagentStatus::Running)
+                })
+        {
+            return true;
+        }
+    }
+
+    // Zero-allocation scan across hosts: only walk ancestor chains for genuinely in-flight
+    // children or agents with running provider subagents (0 HashMap/HashSet/String clones).
+    for (child_host_id, host_state) in hosts {
+        for ag in host_state.agents.values() {
+            if ag.archived_at.is_some() {
+                continue;
+            }
+            let Some(direct_parent_id) = ag
+                .parent_agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let is_in_flight = agent_status_is_active_for_subagent(&ag.status)
+                || ag.status.is_waiting()
+                || ag.has_pending_async_work
+                || agent_has_armed_timer(host_state, &ag.agent_id)
+                || agent_has_active_goal(host_state, &ag.agent_id);
+            if !is_in_flight {
+                continue;
+            }
+            let direct_parent_host = ag
+                .parent_host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(child_host_id.as_str());
+            if ancestor_chain_reaches_target(
+                hosts,
+                direct_parent_host,
+                direct_parent_id,
+                parent_host_id,
+                parent_agent_id,
+            ) {
+                return true;
+            }
+        }
+        for (prov_parent_id, subs) in &host_state.provider_subagents {
+            if child_host_id == parent_host_id && prov_parent_id == parent_agent_id {
+                continue;
+            }
+            if !parent_allows_running_provider_subagents(host_state, prov_parent_id)
+                || !subs
+                    .iter()
+                    .any(|ps| ps.status == orbit_protocol::ProviderSubagentStatus::Running)
+            {
+                continue;
+            }
+            if ancestor_chain_reaches_target(
+                hosts,
+                child_host_id,
+                prov_parent_id,
+                parent_host_id,
+                parent_agent_id,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn host_agent_has_running_subagents(state: &HostMemoryState, parent_agent_id: &str) -> bool {

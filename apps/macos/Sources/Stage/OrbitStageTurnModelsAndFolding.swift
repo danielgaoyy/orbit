@@ -963,6 +963,46 @@ public enum OrbitMacStageLogic {
         return prevFooter ? 8 : 12
     }
 
+    /// Zero-allocation fast predicate matching `resolveTurnFooter(...) != nil` for O(N) `turnTopGaps`
+    /// computation on every streaming frame without trimming reply strings or constructing footer models.
+    public static func turnHasFooter(
+        turn: FfiStageTurn,
+        isTurnActive: Bool,
+        isLastTurn: Bool = false,
+        canFork: Bool,
+        lifecyclePhase: OrbitStageTurnLifecyclePhase = .settled
+    ) -> Bool {
+        guard !isTurnActive,
+              lifecyclePhase != .foregroundRunning,
+              lifecyclePhase != .awaitingAsyncWork,
+              turnHasVisibleBody(turn) else {
+            return false
+        }
+        if let explicit = turn.footerReplyText, explicit.contains(where: { !$0.isWhitespace }) {
+            return true
+        }
+        if (turn.completedAtMs ?? turn.latestActivityMs ?? turn.startedAtMs) != nil {
+            return true
+        }
+        if canFork {
+            if isLastTurn || (turn.forkUpToSeq ?? 0) > 0 || maxTurnSeq(turn) != nil {
+                return true
+            }
+        }
+        if case let .assistantMessage(_, _, text, _, _, _)? = turn.terminalReply ?? turn.lastAssistantReply,
+           text.contains(where: { !$0.isWhitespace }) {
+            return true
+        }
+        for seg in resolvedSegments(for: turn).reversed() {
+            if case let .assistantMessage(_, item) = seg,
+               case let .assistantMessage(_, _, text, _, _, _) = item,
+               text.contains(where: { !$0.isWhitespace }) {
+                return true
+            }
+        }
+        return false
+    }
+
     public static func resolveTurnFooter(
         turn: FfiStageTurn,
         isTurnActive: Bool,

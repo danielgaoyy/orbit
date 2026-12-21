@@ -614,18 +614,7 @@ struct OrbitOverviewGoalRow: View {
                                 .monospacedDigit()
                         }
                         if isLive {
-                            if OrbitMacAppVisibilityState.shared.isVisible {
-                                TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                                    let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
-                                    let elapsedSecs = OrbitMacStageOverviewLogic.computeGoalElapsedSeconds(goal: goal, nowMs: nowMs)
-                                    if elapsedSecs > 0 {
-                                        Text("· \(OrbitMacStageOverviewLogic.formatGoalDuration(seconds: elapsedSecs))")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .monospacedDigit()
-                                    }
-                                }
-                            } else {
-                                let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+                            OrbitMacSecondClockView(isActive: true) { nowMs in
                                 let elapsedSecs = OrbitMacStageOverviewLogic.computeGoalElapsedSeconds(goal: goal, nowMs: nowMs)
                                 if elapsedSecs > 0 {
                                     Text("· \(OrbitMacStageOverviewLogic.formatGoalDuration(seconds: elapsedSecs))")
@@ -737,17 +726,7 @@ struct OrbitOverviewTimerRow: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    if OrbitMacAppVisibilityState.shared.isVisible {
-                        TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                            let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
-                            let countdown = OrbitMacStageOverviewLogic.formatTimerCountdown(fireAtMs: timer.fireAtMs, nowMs: nowMs)
-                            Text(countdown)
-                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
-                        }
-                    } else {
-                        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+                    OrbitMacSecondClockView(isActive: true) { nowMs in
                         let countdown = OrbitMacStageOverviewLogic.formatTimerCountdown(fireAtMs: timer.fireAtMs, nowMs: nowMs)
                         Text(countdown)
                             .font(.system(size: 13, weight: .semibold, design: .monospaced))
@@ -865,27 +844,13 @@ struct OrbitOverviewBackgroundTaskRow: View {
                     Spacer(minLength: 4)
 
                     if isRunning, let startedAtMs = task.startedAtMs {
-                        Group {
-                            if OrbitMacAppVisibilityState.shared.isVisible {
-                                TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                                    let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
-                                    let elapsed = max(0, nowMs - startedAtMs)
-                                    if elapsed >= 1_000 {
-                                        Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .monospacedDigit()
-                                            .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
-                                    }
-                                }
-                            } else {
-                                let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-                                let elapsed = max(0, nowMs - startedAtMs)
-                                if elapsed >= 1_000 {
-                                    Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .monospacedDigit()
-                                        .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
-                                }
+                        OrbitMacSecondClockView(isActive: true) { nowMs in
+                            let elapsed = max(0, nowMs - startedAtMs)
+                            if elapsed >= 1_000 {
+                                Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)
                             }
                         }
                         .opacity(showLogOverlay ? 0 : 1)

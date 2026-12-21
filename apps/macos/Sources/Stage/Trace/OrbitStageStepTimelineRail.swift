@@ -107,24 +107,32 @@ struct OrbitMacStepTimelineRail: View {
                 }
             }()
             ForEach(keyedVisibleItems, id: \.id) { entry in
-                let isTrailingLive = isLiveActive && entry.absoluteIdx == items.count - 1
+                let isThinkingItem: Bool = {
+                    if case .assistantThinking = entry.item { return true }
+                    return false
+                }()
+                let isTrailingLiveThinking = isThinkingItem && isLiveActive && entry.absoluteIdx == items.count - 1
+                let rowNeedsSubagentLiveStatus = Self.itemNeedsLiveSubagents(entry.item)
+                let rowNeedsSubagentEntries = rowNeedsSubagentLiveStatus || Self.itemNeedsSubagentEntries(entry.item)
                 let shouldAutoExpandFailure = autoExpandErrors && entry.absoluteIdx >= trailingFailureStartIdx
-                let itemThoughtDurationMs = OrbitMacStageLogic.resolveThinkingDurationMs(
-                    in: items,
-                    at: entry.absoluteIdx,
-                    groupThoughtDurationMs: groupThoughtDurationMs
-                )
+                let itemThoughtDurationMs = isThinkingItem
+                    ? OrbitMacStageLogic.resolveThinkingDurationMs(
+                        in: items,
+                        at: entry.absoluteIdx,
+                        groupThoughtDurationMs: groupThoughtDurationMs
+                    )
+                    : nil
                 OrbitMacStepItemRow(
                     item: entry.item,
                     cwd: cwd,
                     density: density,
-                    isActivelyThinking: isTrailingLive,
+                    isActivelyThinking: isTrailingLiveThinking,
                     thoughtDurationMs: itemThoughtDurationMs,
                     autoExpandError: shouldAutoExpandFailure,
                     highlightQuery: highlightQuery,
                     router: router,
-                    liveSubagents: liveSubagents,
-                    subagentEntries: subagentEntries,
+                    liveSubagents: rowNeedsSubagentLiveStatus ? liveSubagents : [],
+                    subagentEntries: rowNeedsSubagentEntries ? subagentEntries : [],
                     onAskSideQuestion: onAskSideQuestion
                 )
                 .equatable()
@@ -168,6 +176,26 @@ struct OrbitMacStepTimelineRail: View {
             return itemId.isEmpty ? "msg:\(seq):\(index)" : "msg:\(itemId)"
         default:
             return "step:\(OrbitMacStageLogic.timelineItemSeq(item)):\(index)"
+        }
+    }
+
+    static func itemNeedsLiveSubagents(_ item: FfiTimelineItem) -> Bool {
+        guard case let .toolCall(_, _, _, _, _, detail, stepDescriptor, _, _) = item else {
+            return false
+        }
+        if case .subagent = detail { return true }
+        return stepDescriptor?.iconKind == .subagent
+    }
+
+    static func itemNeedsSubagentEntries(_ item: FfiTimelineItem) -> Bool {
+        switch item {
+        case .assistantMessage:
+            return true
+        case let .toolCall(_, _, _, _, _, detail, stepDescriptor, _, _):
+            if case .subagent = detail { return true }
+            return stepDescriptor?.iconKind == .subagent
+        default:
+            return false
         }
     }
 }

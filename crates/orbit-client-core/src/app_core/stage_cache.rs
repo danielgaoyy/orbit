@@ -20,8 +20,48 @@ pub(super) fn immutable_event_reuse_key(ev: &TimelineEvent) -> (u64, u8, usize) 
             ..
         } => (ev.seq, 3, text.len()),
         TimelinePayload::ToolCall {
-            call_id, status, ..
-        } if *status != ToolCallStatus::Running => (ev.seq, 4, call_id.len()),
+            call_id,
+            status,
+            detail,
+            ..
+        } if *status != ToolCallStatus::Running => {
+            let status_tag: usize = match status {
+                ToolCallStatus::Completed => 1,
+                ToolCallStatus::Failed => 2,
+                ToolCallStatus::Denied => 3,
+                ToolCallStatus::Running => 0,
+            };
+            let detail_len: usize = match detail {
+                ToolCallDetail::Shell {
+                    command,
+                    output_preview,
+                    ..
+                } => command
+                    .len()
+                    .wrapping_add(output_preview.as_deref().map_or(0, str::len)),
+                ToolCallDetail::FileEdit {
+                    path, unified_diff, ..
+                } => path
+                    .len()
+                    .wrapping_add(unified_diff.as_deref().map_or(0, str::len)),
+                ToolCallDetail::FileRead { path, .. } => path.len(),
+                ToolCallDetail::Search { query, .. } => query.len(),
+                ToolCallDetail::Subagent {
+                    role,
+                    prompt_preview,
+                    ..
+                } => role.len().wrapping_add(prompt_preview.len()),
+                ToolCallDetail::Generic {
+                    tool_name,
+                    arguments_json,
+                } => tool_name.len().wrapping_add(arguments_json.len()),
+            };
+            (
+                ev.seq,
+                4,
+                (status_tag << 28) ^ call_id.len() ^ (detail_len << 4),
+            )
+        }
         TimelinePayload::Notice { message, .. } => (ev.seq, 5, message.len()),
         TimelinePayload::AgentMessage {
             text,
@@ -70,6 +110,35 @@ pub(super) fn payload_affects_auxiliary_state(payload: &TimelinePayload) -> bool
                     || contains_ascii_case_insensitive_str(text, "https://")
             } else {
                 text_contains_localhost_preview_hint(text)
+            }
+        }
+        TimelinePayload::ToolCall {
+            status,
+            detail,
+            background_task,
+            ..
+        } => {
+            if background_task.is_some() {
+                return true;
+            }
+            match detail {
+                // Search tool calls never contribute to touched_files, diffs, PRs, URLs,
+                // subagents, plan steps, or background tasks.
+                ToolCallDetail::Search { .. } => false,
+                // Foreground running shell stdout chunks only affect auxiliary state if output
+                // contains a URL (localhost preview / PR link) or legacy background task header.
+                ToolCallDetail::Shell { output_preview, .. }
+                    if *status == ToolCallStatus::Running =>
+                {
+                    output_preview.as_deref().is_some_and(|out| {
+                        contains_ascii_case_insensitive_str(out, "http://")
+                            || contains_ascii_case_insensitive_str(out, "https://")
+                            || contains_ascii_case_insensitive_str(out, "background")
+                            || contains_ascii_case_insensitive_str(out, "task_id")
+                            || contains_ascii_case_insensitive_str(out, "output_file")
+                    })
+                }
+                _ => true,
             }
         }
         _ => true,
@@ -687,6 +756,8 @@ impl OrbitAppCore {
                 } else {
                     next_rev
                 };
+                let (turn_ids_by_turn, turn_id_to_indices) =
+                    turns::build_turn_id_lookup(&next_turns);
                 Arc::new(CachedAgentStage {
                     rendered_by_event,
                     event_reuse_keys,
@@ -694,6 +765,8 @@ impl OrbitAppCore {
                     event_to_item_idx,
                     turns: next_turns,
                     turn_item_starts: next_turn_item_starts,
+                    turn_ids_by_turn,
+                    turn_id_to_indices,
                     pending_permissions: Arc::new(pending_permissions),
                     pending_questions: Arc::new(pending_questions),
                     pending_plan_approval: Arc::new(pending_plan_approval),
@@ -906,10 +979,8 @@ impl OrbitAppCore {
                             .get(agent_id)
                             .cloned()
                             .unwrap_or_else(|| Arc::clone(&built_stage));
-                        let has_armed_timer =
-                            collect_agents_with_armed_timers(host_state).contains(agent_id);
-                        let has_active_goal =
-                            collect_agents_with_active_goals(host_state).contains(agent_id);
+                        let has_armed_timer = agent_has_armed_timer(host_state, agent_id);
+                        let has_active_goal = agent_has_active_goal(host_state, agent_id);
                         let has_running_subagents =
                             agent_has_running_subagents(&guard, host_id, agent_id);
                         let prefs_guard = self.thread_prefs.read().ok();
@@ -1142,5 +1213,315 @@ mod tests {
             core.revision.load(Ordering::SeqCst) > rev1,
             "changed AccountSlotsSnapshot should bump core revision"
         );
+    }
+
+    #[test]
+    fn payload_affects_auxiliary_state_filters_search_and_foreground_shell_chunks() {
+        let search_payload = TimelinePayload::ToolCall {
+            call_id: "call_search".to_string(),
+            status: ToolCallStatus::Running,
+            detail: ToolCallDetail::Search {
+                query: "fn main".to_string(),
+                scope: None,
+            },
+            background_task: None,
+        };
+        assert!(
+            !payload_affects_auxiliary_state(&search_payload),
+            "non-background Search tool updates do not affect session insights"
+        );
+
+        let fg_shell_plain = TimelinePayload::ToolCall {
+            call_id: "call_shell".to_string(),
+            status: ToolCallStatus::Running,
+            detail: ToolCallDetail::Shell {
+                command: "cargo test".to_string(),
+                cwd: None,
+                exit_code: None,
+                output_preview: Some("running 42 tests...\n".to_string()),
+            },
+            background_task: None,
+        };
+        assert!(
+            !payload_affects_auxiliary_state(&fg_shell_plain),
+            "foreground running shell chunks without URLs/bg markers should skip aux rebuild"
+        );
+
+        let fg_shell_with_url = TimelinePayload::ToolCall {
+            call_id: "call_shell_url".to_string(),
+            status: ToolCallStatus::Running,
+            detail: ToolCallDetail::Shell {
+                command: "vite".to_string(),
+                cwd: None,
+                exit_code: None,
+                output_preview: Some("Local: http://localhost:5173/".to_string()),
+            },
+            background_task: None,
+        };
+        assert!(
+            payload_affects_auxiliary_state(&fg_shell_with_url),
+            "running shell chunk introducing localhost preview URL must mark aux dirty"
+        );
+
+        let fg_shell_completed = TimelinePayload::ToolCall {
+            call_id: "call_shell".to_string(),
+            status: ToolCallStatus::Completed,
+            detail: ToolCallDetail::Shell {
+                command: "cargo test".to_string(),
+                cwd: None,
+                exit_code: Some(0),
+                output_preview: Some("ok".to_string()),
+            },
+            background_task: None,
+        };
+        assert!(
+            payload_affects_auxiliary_state(&fg_shell_completed),
+            "completed shell command must still update auxiliary state"
+        );
+
+        let bg_shell = TimelinePayload::ToolCall {
+            call_id: "call_bg".to_string(),
+            status: ToolCallStatus::Running,
+            detail: ToolCallDetail::Shell {
+                command: "sleep 30".to_string(),
+                cwd: None,
+                exit_code: None,
+                output_preview: None,
+            },
+            background_task: Some(orbit_protocol::BackgroundTaskInfo {
+                task_id: Some("bg_1".to_string()),
+                label: Some("sleep 30".to_string()),
+                log_path: None,
+            }),
+        };
+        assert!(
+            payload_affects_auxiliary_state(&bg_shell),
+            "background shell tool updates must mark aux dirty"
+        );
+    }
+
+    fn test_agent_summary(
+        id: &str,
+        parent: Option<&str>,
+        status: AgentStatus,
+        archived: bool,
+    ) -> AgentSummary {
+        let now = Utc::now();
+        AgentSummary {
+            agent_id: id.to_string(),
+            workspace_id: "ws_test".to_string(),
+            cwd: "/tmp".to_string(),
+            title: id.to_string(),
+            provider: ProviderKind::Codex,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status,
+            parent_agent_id: parent.map(str::to_string),
+            parent_host_id: None,
+            latest_seq: 1,
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
+            foreground_phase: None,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: archived.then_some(now),
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: None,
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn agent_has_running_subagents_matches_fleet_collector_across_ancestors_and_archived() {
+        let mut hosts = HashMap::new();
+        let mut host_a = HostMemoryState::new(SavedHostProfile {
+            host_id: "host_a".into(),
+            hostname: "host_a".into(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 7474,
+            custom_direct_endpoint: None,
+            daemon_pubkey_b64: "pk".into(),
+            direct_endpoints: vec![],
+            relay_url: None,
+            pairing_secret: String::new(),
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
+            state: HostConnectionState::OnlineDirect,
+        });
+        host_a.agents.insert(
+            "root".to_string(),
+            test_agent_summary("root", None, AgentStatus::Idle, false),
+        );
+        host_a.agents.insert(
+            "mid".to_string(),
+            test_agent_summary("mid", Some("root"), AgentStatus::Idle, false),
+        );
+        host_a.agents.insert(
+            "leaf_running".to_string(),
+            test_agent_summary(
+                "leaf_running",
+                Some("mid"),
+                AgentStatus::Running {
+                    turn_id: "t1".into(),
+                },
+                false,
+            ),
+        );
+        host_a.agents.insert(
+            "other_root".to_string(),
+            test_agent_summary("other_root", None, AgentStatus::Idle, false),
+        );
+        host_a.agents.insert(
+            "archived_child".to_string(),
+            test_agent_summary(
+                "archived_child",
+                Some("other_root"),
+                AgentStatus::Running {
+                    turn_id: "t2".into(),
+                },
+                true,
+            ),
+        );
+        hosts.insert("host_a".to_string(), host_a);
+
+        let fleet_parents = collect_parents_with_running_subagents(&hosts);
+        for agent_id in [
+            "root",
+            "mid",
+            "leaf_running",
+            "other_root",
+            "archived_child",
+        ] {
+            assert_eq!(
+                agent_has_running_subagents(&hosts, "host_a", agent_id),
+                fleet_parents.contains(&("host_a".to_string(), agent_id.to_string())),
+                "parity mismatch for {agent_id}"
+            );
+        }
+        assert!(agent_has_running_subagents(&hosts, "host_a", "root"));
+        assert!(agent_has_running_subagents(&hosts, "host_a", "mid"));
+        assert!(!agent_has_running_subagents(&hosts, "host_a", "other_root"));
+    }
+
+    #[test]
+    fn reproject_changed_turns_reverse_index_widens_out_of_order_turn_id_and_preserves_lookup() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let now = Utc::now();
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_rev".into(),
+                hostname: "h_rev".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 7474,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::OnlineDirect,
+            });
+            mem.agents.insert(
+                "ag_turn".into(),
+                test_agent_summary("ag_turn", None, AgentStatus::Idle, false),
+            );
+            guard.insert("h_rev".into(), mem);
+        }
+
+        let make_prompt = |seq: u64, turn_id: &str, text: &str| TimelineEvent {
+            seq,
+            epoch: 1,
+            agent_id: "ag_turn".to_string(),
+            turn_id: Some(turn_id.to_string()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                text: text.to_string(),
+                message_id: format!("msg_{seq}"),
+                badges: vec![],
+            },
+        };
+        let make_reply = |seq: u64, turn_id: &str, item_id: &str, text: &str| TimelineEvent {
+            seq,
+            epoch: 1,
+            agent_id: "ag_turn".to_string(),
+            turn_id: Some(turn_id.to_string()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: item_id.to_string(),
+                text: text.to_string(),
+                streaming: false,
+            },
+        };
+
+        core.handle_inbound_wire(
+            "h_rev",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_turn".into(),
+                has_more: false,
+                has_older_history: false,
+                outline_prompts: Vec::new(),
+                events: vec![
+                    make_prompt(1, "t1", "First question"),
+                    make_reply(2, "t1", "m1", "First answer"),
+                    make_prompt(3, "t2", "Second question"),
+                    make_reply(4, "t2", "m2", "Second answer"),
+                ],
+            },
+        );
+        let initial_stage = core.agent_stage("h_rev", "ag_turn");
+        assert_eq!(initial_stage.turns.len(), 2);
+
+        // Append a late-arriving event targeting turn "t1" at the tail; the O(1) reverse index
+        // MUST widen reprojection back to turn 0 and stay identical to a clean full rebuild.
+        core.handle_inbound_wire(
+            "h_rev",
+            WireMessage::TimelineLive {
+                event: Box::new(make_reply(5, "t1", "m1_late", "Late addendum for t1")),
+            },
+        );
+        let updated_stage = core.agent_stage("h_rev", "ag_turn");
+        let guard = core.hosts.read().expect("hosts lock");
+        let cached = guard
+            .get("h_rev")
+            .and_then(|h| h.stage_cache.get("ag_turn"))
+            .expect("stage cache present");
+        let (rebuilt_ids_by_turn, rebuilt_id_to_indices) =
+            turns::build_turn_id_lookup(&cached.turns);
+        assert_eq!(cached.turn_ids_by_turn, rebuilt_ids_by_turn);
+        assert_eq!(cached.turn_id_to_indices, rebuilt_id_to_indices);
+
+        let full_rebuilt =
+            stage::process_timeline_turns_slice_borrowed(&cached.items, 0, 0, Some("/tmp"), false);
+        assert_eq!(updated_stage.turns.len(), full_rebuilt.turns.len());
+        for (inc, full) in updated_stage.turns.iter().zip(full_rebuilt.turns.iter()) {
+            assert_eq!(inc.key, full.key);
+            assert_eq!(inc.turn_index, full.turn_index);
+            assert_eq!(inc.live_segments.len(), full.live_segments.len());
+        }
     }
 }

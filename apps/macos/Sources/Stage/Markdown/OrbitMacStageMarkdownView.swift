@@ -57,7 +57,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.density == rhs.density
             && lhs.fallbackText == rhs.fallbackText
-            && lhs.blocks == rhs.blocks else {
+            && FfiRichBlock.fastArrayEquals(lhs.blocks, rhs.blocks) else {
             return false
         }
         let needsLiveStatus = Self.containsInlineDirectiveOpenTag(lhs.fallbackText)

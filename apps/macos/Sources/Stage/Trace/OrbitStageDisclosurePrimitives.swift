@@ -575,17 +575,21 @@ struct OrbitMacClampedHeightLayout: Layout {
 struct OrbitMacBoundedScrollBox<Content: View>: View {
     let allowsHorizontalScroll: Bool
     let maxHeight: CGFloat
+    let contentVersion: AnyHashable?
     @ViewBuilder let content: () -> Content
 
+    @Environment(\.orbitPalette) private var palette
     @State private var measuredHeight: CGFloat? = nil
 
     init(
         allowsHorizontalScroll: Bool = false,
         maxHeight: CGFloat,
+        contentVersion: AnyHashable? = nil,
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.allowsHorizontalScroll = allowsHorizontalScroll
         self.maxHeight = maxHeight
+        self.contentVersion = contentVersion
         self.content = content
     }
 
@@ -594,9 +598,24 @@ struct OrbitMacBoundedScrollBox<Content: View>: View {
         return measuredHeight > maxHeight + 0.5
     }
 
+    private var effectiveContentVersion: AnyHashable? {
+        guard let contentVersion else { return nil }
+        var hasher = Hasher()
+        hasher.combine(contentVersion)
+        hasher.combine(palette.isDark)
+        hasher.combine(OrbitLocalizationState.shared.revision)
+        return hasher.finalize()
+    }
+
     private func recordHeight(_ raw: CGFloat) {
         guard raw.isFinite else { return }
         let clamped = max(0, ceil(raw))
+        // Never allow a transient 0pt probe during a layout pass or `NSHostingController`
+        // update to flip `isVerticallyScrollable` `true -> false`, which would tear down
+        // the scroll view or clamp its `NSClipView` bounds origin back to `y = 0`.
+        if clamped <= 0.5, measuredHeight != nil {
+            return
+        }
         if let current = measuredHeight, abs(current - clamped) <= 0.5 {
             return
         }
@@ -623,12 +642,15 @@ struct OrbitMacBoundedScrollBox<Content: View>: View {
                     OrbitNestedDisclosureScrollViewRepresentable(
                         allowsVerticalScroll: isVerticallyScrollable,
                         allowsHorizontalScroll: allowsHorizontalScroll,
-                        maxHeight: maxHeight
+                        maxHeight: maxHeight,
+                        contentVersion: effectiveContentVersion,
+                        onMeasuredNaturalHeight: { height in
+                            recordHeight(height)
+                        }
                     ) {
                         content()
                             .fixedSize(horizontal: allowsHorizontalScroll, vertical: true)
                             .frame(maxWidth: allowsHorizontalScroll ? nil : .infinity, alignment: .topLeading)
-                            .background(heightProbe)
                     }
                     .frame(height: isVerticallyScrollable ? maxHeight : measuredHeight, alignment: .top)
                 }
@@ -655,9 +677,185 @@ private final class OrbitDisclosureFlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// Pure scroll-gesture routing state machine for `OrbitNestedDisclosureNSScrollView`, exposed
+/// for unit testing trackpad inertia/momentum handoff and edge forwarding without synthetic events.
+enum OrbitNestedScrollAxis: Equatable {
+    case vertical
+    case horizontal
+}
+
+enum OrbitNestedScrollAction: Equatable {
+    case passToSuper(replayPendingBegan: Bool)
+    case consumeSilently
+    case forwardToOuter(replayPendingBegan: Bool)
+    case deferPendingBegan
+}
+
+struct OrbitNestedScrollGestureState: Equatable {
+    var ownedAxis: OrbitNestedScrollAxis? = nil
+    var awaitingDirectionalDelta: Bool = false
+    var rejectedCurrentGesture: Bool = false
+
+    mutating func handle(
+        phase: NSEvent.Phase,
+        momentumPhase: NSEvent.Phase,
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        allowsVertical: Bool,
+        allowsHorizontal: Bool,
+        canScrollVertical: Bool,
+        canScrollHorizontal: Bool,
+        hasAnyScrollableOverflow: Bool
+    ) -> OrbitNestedScrollAction {
+        let isMomentum = !momentumPhase.isEmpty
+        let isDiscrete = phase.isEmpty && momentumPhase.isEmpty
+        let isZeroDelta = abs(deltaY) <= 0.01 && abs(deltaX) <= 0.01
+        let dominantAxis: OrbitNestedScrollAxis = abs(deltaY) >= abs(deltaX) ? .vertical : .horizontal
+
+        func canMove(on axis: OrbitNestedScrollAxis) -> Bool {
+            switch axis {
+            case .vertical: return allowsVertical && canScrollVertical
+            case .horizontal: return allowsHorizontal && canScrollHorizontal
+            }
+        }
+
+        // 1. Discrete mouse wheel click: immediate per-event routing, no sticky gesture lock.
+        if isDiscrete {
+            ownedAxis = nil
+            awaitingDirectionalDelta = false
+            rejectedCurrentGesture = false
+            return canMove(on: dominantAxis) ? .passToSuper(replayPendingBegan: false) : .forwardToOuter(replayPendingBegan: false)
+        }
+
+        // 2. Trackpad momentum phase (after finger lift): keep locked to `ownedAxis` and ALWAYS
+        //    deliver `.ended` / `.cancelled` to `super` so AppKit finishes VBL momentum cleanly
+        //    and emits `didEndLiveScrollNotification`.
+        if isMomentum {
+            let isTerminal = momentumPhase.contains(.ended) || momentumPhase.contains(.cancelled)
+            if let axis = ownedAxis {
+                if isTerminal {
+                    ownedAxis = nil
+                    awaitingDirectionalDelta = false
+                    rejectedCurrentGesture = false
+                    return .passToSuper(replayPendingBegan: false)
+                }
+                if isZeroDelta || canMove(on: axis) {
+                    return .passToSuper(replayPendingBegan: false)
+                }
+                // Momentum reached the inner boundary: absorb cleanly without spilling to outer Stage.
+                return .consumeSilently
+            }
+            if isTerminal {
+                rejectedCurrentGesture = false
+            }
+            return .forwardToOuter(replayPendingBegan: false)
+        }
+
+        // 3. Trackpad `.mayBegin` / `.began`: start a fresh gesture decision.
+        if phase.contains(.mayBegin) {
+            ownedAxis = nil
+            rejectedCurrentGesture = false
+            if hasAnyScrollableOverflow {
+                awaitingDirectionalDelta = true
+                return .deferPendingBegan
+            }
+            awaitingDirectionalDelta = false
+            return .forwardToOuter(replayPendingBegan: false)
+        }
+
+        if phase.contains(.began) {
+            ownedAxis = nil
+            rejectedCurrentGesture = false
+            if isZeroDelta {
+                if hasAnyScrollableOverflow {
+                    awaitingDirectionalDelta = true
+                    return .deferPendingBegan
+                }
+                awaitingDirectionalDelta = false
+                return .forwardToOuter(replayPendingBegan: false)
+            }
+            awaitingDirectionalDelta = false
+            if canMove(on: dominantAxis) {
+                ownedAxis = dominantAxis
+                return .passToSuper(replayPendingBegan: false)
+            }
+            rejectedCurrentGesture = true
+            return .forwardToOuter(replayPendingBegan: false)
+        }
+
+        // 4. Trackpad `.stationary`: preserve current routing without mutating scroll position.
+        if phase.contains(.stationary) {
+            if ownedAxis != nil {
+                return .passToSuper(replayPendingBegan: false)
+            }
+            if awaitingDirectionalDelta {
+                return .deferPendingBegan
+            }
+            return .forwardToOuter(replayPendingBegan: false)
+        }
+
+        // 5. Trackpad `.ended` / `.cancelled`:
+        //    CRITICAL: always forward `.ended`/`.cancelled` to `super` whenever we owned the
+        //    gesture so AppKit hands off seamlessly into native 120Hz trackpad momentum!
+        if phase.contains(.ended) || phase.contains(.cancelled) {
+            let wasCancelled = phase.contains(.cancelled)
+            if ownedAxis != nil {
+                awaitingDirectionalDelta = false
+                if wasCancelled {
+                    ownedAxis = nil
+                    rejectedCurrentGesture = false
+                }
+                return .passToSuper(replayPendingBegan: false)
+            }
+            if awaitingDirectionalDelta {
+                awaitingDirectionalDelta = false
+                rejectedCurrentGesture = false
+                return .consumeSilently
+            }
+            if wasCancelled {
+                rejectedCurrentGesture = false
+            }
+            return .forwardToOuter(replayPendingBegan: false)
+        }
+
+        // 6. Trackpad `.changed`:
+        if let axis = ownedAxis {
+            if isZeroDelta || canMove(on: axis) {
+                return .passToSuper(replayPendingBegan: false)
+            }
+            return .consumeSilently
+        }
+
+        if awaitingDirectionalDelta {
+            if isZeroDelta {
+                return .deferPendingBegan
+            }
+            awaitingDirectionalDelta = false
+            if canMove(on: dominantAxis) {
+                ownedAxis = dominantAxis
+                return .passToSuper(replayPendingBegan: true)
+            }
+            rejectedCurrentGesture = true
+            return .forwardToOuter(replayPendingBegan: true)
+        }
+
+        if rejectedCurrentGesture {
+            return .forwardToOuter(replayPendingBegan: false)
+        }
+
+        // Defensive fallback if a `.changed` arrived without a preceding `.began`:
+        if !isZeroDelta && canMove(on: dominantAxis) {
+            ownedAxis = dominantAxis
+            return .passToSuper(replayPendingBegan: false)
+        }
+        return .forwardToOuter(replayPendingBegan: false)
+    }
+}
+
 /// Native `NSScrollView` for bounded disclosure boxes (multi-step logs, command output, diffs):
 /// - Shows a crisp overlay scrollbar whenever scrollable (`autohidesScrollers = false`, zero ugly track box).
-/// - Disables rubber-band spillover (`elasticity = .none`).
+/// - Calibrates wheel step to `40pt` and forwards the complete `.began -> .changed -> .ended -> momentum`
+///   lifecycle to AppKit so trackpad scrolling keeps 100% native 120Hz inertia/deceleration.
 /// - Locks active trackpad/momentum scroll gestures to the inner box so scrolling inside a diff
 ///   or log never drags the outer conversation stream along with it, while still forwarding fresh
 ///   gestures that begin already at an edge.
@@ -666,9 +864,17 @@ final class OrbitNestedDisclosureNSScrollView: NSScrollView {
     var allowsVerticalScroll: Bool = false
     var allowsHorizontalScroll: Bool = false
     var onLayoutSync: (() -> Void)?
-    private(set) var isOwningVerticalGesture: Bool = false
-    private(set) var isOwningHorizontalGesture: Bool = false
+    private var gestureState = OrbitNestedScrollGestureState()
+    private var pendingBeganEvents: [NSEvent] = []
     private var didFlashOnScrollable: Bool = false
+
+    var isOwningVerticalGesture: Bool {
+        gestureState.ownedAxis == .vertical
+    }
+
+    var isOwningHorizontalGesture: Bool {
+        gestureState.ownedAxis == .horizontal
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -694,6 +900,10 @@ final class OrbitNestedDisclosureNSScrollView: NSScrollView {
         autohidesScrollers = false
         verticalScrollElasticity = .none
         horizontalScrollElasticity = .none
+        verticalLineScroll = OrbitMacScrollPhysicsDecision.targetLineScroll
+        horizontalLineScroll = OrbitMacScrollPhysicsDecision.targetLineScroll
+        verticalPageScroll = OrbitMacScrollPhysicsDecision.targetPageScroll
+        horizontalPageScroll = OrbitMacScrollPhysicsDecision.targetPageScroll
         wantsLayer = true
     }
 
@@ -701,14 +911,20 @@ final class OrbitNestedDisclosureNSScrollView: NSScrollView {
         let becameVerticallyScrollable = vertical && !allowsVerticalScroll
         allowsVerticalScroll = vertical
         allowsHorizontalScroll = horizontal
-        hasVerticalScroller = vertical
-        hasHorizontalScroller = horizontal
-        if !vertical {
-            isOwningVerticalGesture = false
+        if hasVerticalScroller != vertical {
+            hasVerticalScroller = vertical
+        }
+        if hasHorizontalScroller != horizontal {
+            hasHorizontalScroller = horizontal
+        }
+        if !vertical && gestureState.ownedAxis == .vertical {
+            gestureState.ownedAxis = nil
+            didFlashOnScrollable = false
+        } else if !vertical {
             didFlashOnScrollable = false
         }
-        if !horizontal {
-            isOwningHorizontalGesture = false
+        if !horizontal && gestureState.ownedAxis == .horizontal {
+            gestureState.ownedAxis = nil
         }
         if becameVerticallyScrollable && !didFlashOnScrollable {
             didFlashOnScrollable = true
@@ -736,6 +952,13 @@ final class OrbitNestedDisclosureNSScrollView: NSScrollView {
         return deltaX > 0 ? currentX > 0.5 : currentX < maxX - 0.5
     }
 
+    private var hasAnyScrollableOverflow: Bool {
+        guard let doc = documentView else { return false }
+        let vOverflow = allowsVerticalScroll && (doc.frame.height - contentView.bounds.height) > 0.5
+        let hOverflow = allowsHorizontalScroll && (doc.frame.width - contentView.bounds.width) > 0.5
+        return vOverflow || hOverflow
+    }
+
     /// Pure ownership policy exposed for unit testing gesture isolation without synthetic NSEvents.
     static func shouldConsumeScroll(
         canMoveInDirection: Bool,
@@ -752,54 +975,52 @@ final class OrbitNestedDisclosureNSScrollView: NSScrollView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        let isVerticalDominant = abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX)
-        let isMomentum = !event.momentumPhase.isEmpty
-        let isDiscrete = event.phase.isEmpty && event.momentumPhase.isEmpty
-        let isBegan = event.phase.contains(.began)
-        let isNewGesture = isBegan || isDiscrete
-        let isEnded = event.momentumPhase.contains(.ended)
-            || event.momentumPhase.contains(.cancelled)
-            || (!isMomentum && event.phase.contains(.cancelled))
+        let action = gestureState.handle(
+            phase: event.phase,
+            momentumPhase: event.momentumPhase,
+            deltaX: event.scrollingDeltaX,
+            deltaY: event.scrollingDeltaY,
+            allowsVertical: allowsVerticalScroll,
+            allowsHorizontal: allowsHorizontalScroll,
+            canScrollVertical: canScrollVertically(deltaY: event.scrollingDeltaY),
+            canScrollHorizontal: canScrollHorizontally(deltaX: event.scrollingDeltaX),
+            hasAnyScrollableOverflow: hasAnyScrollableOverflow
+        )
 
-        if isVerticalDominant {
-            guard allowsVerticalScroll else {
-                super.scrollWheel(with: event)
-                return
+        switch action {
+        case .deferPendingBegan:
+            if pendingBeganEvents.count < 4 {
+                pendingBeganEvents.append(event)
             }
-            let canMove = canScrollVertically(deltaY: event.scrollingDeltaY)
-            let decision = Self.shouldConsumeScroll(
-                canMoveInDirection: canMove,
-                isContinuationOfOwnedGesture: isOwningVerticalGesture && !isNewGesture,
-                isNewGesture: isNewGesture
-            )
-            isOwningVerticalGesture = isDiscrete || isEnded ? false : decision.nextOwned
-            if decision.consume {
-                // Consume inside this scroll view only; never bubble edge/momentum events outward.
-                if canMove {
-                    super.scrollWheel(with: event)
+
+        case let .passToSuper(replayPendingBegan):
+            if replayPendingBegan && !pendingBeganEvents.isEmpty {
+                let queued = pendingBeganEvents
+                pendingBeganEvents.removeAll(keepingCapacity: true)
+                for prior in queued {
+                    super.scrollWheel(with: prior)
                 }
-            } else {
-                nextResponder?.scrollWheel(with: event)
+            } else if !pendingBeganEvents.isEmpty {
+                pendingBeganEvents.removeAll(keepingCapacity: true)
             }
-        } else {
-            guard allowsHorizontalScroll else {
-                nextResponder?.scrollWheel(with: event)
-                return
+            super.scrollWheel(with: event)
+
+        case .consumeSilently:
+            if !pendingBeganEvents.isEmpty {
+                pendingBeganEvents.removeAll(keepingCapacity: true)
             }
-            let canMove = canScrollHorizontally(deltaX: event.scrollingDeltaX)
-            let decision = Self.shouldConsumeScroll(
-                canMoveInDirection: canMove,
-                isContinuationOfOwnedGesture: isOwningHorizontalGesture && !isNewGesture,
-                isNewGesture: isNewGesture
-            )
-            isOwningHorizontalGesture = isDiscrete || isEnded ? false : decision.nextOwned
-            if decision.consume {
-                if canMove {
-                    super.scrollWheel(with: event)
+
+        case let .forwardToOuter(replayPendingBegan):
+            if replayPendingBegan && !pendingBeganEvents.isEmpty {
+                let queued = pendingBeganEvents
+                pendingBeganEvents.removeAll(keepingCapacity: true)
+                for prior in queued {
+                    nextResponder?.scrollWheel(with: prior)
                 }
-            } else {
-                nextResponder?.scrollWheel(with: event)
+            } else if !pendingBeganEvents.isEmpty {
+                pendingBeganEvents.removeAll(keepingCapacity: true)
             }
+            nextResponder?.scrollWheel(with: event)
         }
     }
 }
@@ -808,35 +1029,106 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
     let allowsVerticalScroll: Bool
     let allowsHorizontalScroll: Bool
     let maxHeight: CGFloat
+    let contentVersion: AnyHashable?
+    let onMeasuredNaturalHeight: (CGFloat) -> Void
     @ViewBuilder let content: () -> Content
 
     final class Coordinator {
         var hostingController: NSHostingController<Content>?
         var allowsHorizontalScroll: Bool = false
+        var lastContentVersion: AnyHashable? = nil
+        var hasSetInitialRootView: Bool = false
+        var contentDirty: Bool = true
+        var lastMeasureWidth: CGFloat = -1
+        var lastFittedSize: CGSize = .zero
+        var lastSyncedViewportSize: CGSize = .zero
+        var lastReportedNaturalHeight: CGFloat = -1
+        var onMeasuredNaturalHeight: ((CGFloat) -> Void)?
 
         @MainActor
-        func syncDocumentLayout(in scrollView: OrbitNestedDisclosureNSScrollView) {
+        func measureIfNeeded(measureWidth: CGFloat) -> CGSize {
+            guard let hc = hostingController else { return .zero }
+            let roundedWidth = ceil(measureWidth)
+            if !contentDirty,
+               lastFittedSize.height > 0.5,
+               abs(lastMeasureWidth - roundedWidth) <= 0.5 {
+                return lastFittedSize
+            }
+            let fit = hc.sizeThatFits(in: CGSize(width: roundedWidth, height: 100_000))
+            let fitWidth = fit.width.isFinite ? min(ceil(fit.width), 100_000) : 0
+            let fitHeight = fit.height.isFinite ? min(ceil(fit.height), 100_000) : 0
+            if fitHeight > 0.5 || lastFittedSize.height <= 0.5 {
+                lastMeasureWidth = roundedWidth
+                lastFittedSize = CGSize(width: fitWidth, height: fitHeight)
+                contentDirty = false
+            }
+            return lastFittedSize
+        }
+
+        @MainActor
+        func syncDocumentLayout(in scrollView: OrbitNestedDisclosureNSScrollView, forceMeasure: Bool) {
             guard let doc = scrollView.documentView as? OrbitDisclosureFlippedDocumentView,
                   let hc = hostingController else {
                 return
             }
             let viewport = scrollView.contentSize
+            let viewportUnchanged = abs(viewport.width - lastSyncedViewportSize.width) <= 0.5
+                && abs(viewport.height - lastSyncedViewportSize.height) <= 0.5
+            if !forceMeasure && !contentDirty && viewportUnchanged && doc.frame.height > 0.5 {
+                return
+            }
+
             let measureWidth: CGFloat = allowsHorizontalScroll
                 ? 100_000
                 : max(viewport.width, 1)
-            let fit = hc.sizeThatFits(in: CGSize(width: measureWidth, height: 100_000))
-            let fitWidth = fit.width.isFinite ? min(ceil(fit.width), 100_000) : 0
-            let fitHeight = fit.height.isFinite ? min(ceil(fit.height), 100_000) : 0
+            let fit = measureIfNeeded(measureWidth: measureWidth)
+            let fitWidth = fit.width
+            let fitHeight = fit.height
+
+            // Guard against transient 0pt measurements shrinking an already-mounted document
+            // and clamping the user's current scroll offset back to `y = 0`.
+            if fitHeight <= 0.5 && doc.frame.height > 1.0 {
+                return
+            }
+
+            let preservedOrigin = scrollView.contentView.bounds.origin
             let targetWidth = allowsHorizontalScroll
                 ? max(viewport.width, fitWidth, 1)
                 : max(viewport.width, 1)
             let targetHeight = max(viewport.height, fitHeight, 1)
-            if abs(doc.frame.width - targetWidth) > 0.5 || abs(doc.frame.height - targetHeight) > 0.5 {
+            let docSizeChanged = abs(doc.frame.width - targetWidth) > 0.5
+                || abs(doc.frame.height - targetHeight) > 0.5
+            if docSizeChanged {
                 doc.setFrameSize(NSSize(width: targetWidth, height: targetHeight))
             }
             let targetHostFrame = NSRect(x: 0, y: 0, width: targetWidth, height: max(fitHeight, 1))
             if hc.view.frame != targetHostFrame {
                 hc.view.frame = targetHostFrame
+            }
+            lastSyncedViewportSize = viewport
+
+            // Preserve user scroll offset cleanly if resizing `doc` or replacing `hc.rootView`
+            // caused `NSClipView` to shift/reset its bounds origin.
+            if preservedOrigin.x > 0.5 || preservedOrigin.y > 0.5 {
+                let maxX = max(0, targetWidth - viewport.width)
+                let maxY = max(0, targetHeight - viewport.height)
+                let clampedOrigin = NSPoint(
+                    x: min(max(0, preservedOrigin.x), maxX),
+                    y: min(max(0, preservedOrigin.y), maxY)
+                )
+                let currentOrigin = scrollView.contentView.bounds.origin
+                if abs(currentOrigin.x - clampedOrigin.x) > 0.5 || abs(currentOrigin.y - clampedOrigin.y) > 0.5 {
+                    scrollView.contentView.setBoundsOrigin(clampedOrigin)
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            }
+
+            if fitHeight > 0.5 && abs(lastReportedNaturalHeight - fitHeight) > 0.5 {
+                lastReportedNaturalHeight = fitHeight
+                let callback = onMeasuredNaturalHeight
+                DispatchQueue.main.async {
+                    callback?(fitHeight)
+                }
             }
         }
     }
@@ -853,6 +1145,10 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
         doc.addSubview(hc.view)
         context.coordinator.hostingController = hc
         context.coordinator.allowsHorizontalScroll = allowsHorizontalScroll
+        context.coordinator.lastContentVersion = contentVersion
+        context.coordinator.hasSetInitialRootView = true
+        context.coordinator.contentDirty = true
+        context.coordinator.onMeasuredNaturalHeight = onMeasuredNaturalHeight
         scrollView.documentView = doc
         scrollView.syncScrollCapabilities(
             vertical: allowsVerticalScroll,
@@ -861,7 +1157,7 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
         let coordinator = context.coordinator
         scrollView.onLayoutSync = { [weak scrollView, weak coordinator] in
             guard let scrollView, let coordinator else { return }
-            coordinator.syncDocumentLayout(in: scrollView)
+            coordinator.syncDocumentLayout(in: scrollView, forceMeasure: false)
         }
         return scrollView
     }
@@ -871,7 +1167,7 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
         nsView scrollView: OrbitNestedDisclosureNSScrollView,
         context: Context
     ) -> CGSize? {
-        guard let hc = context.coordinator.hostingController else { return nil }
+        guard context.coordinator.hostingController != nil else { return nil }
         let proposedWidth: CGFloat = {
             if let w = proposal.width, w.isFinite, w > 1 {
                 return w
@@ -881,8 +1177,8 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
         let measureWidth: CGFloat = allowsHorizontalScroll
             ? 100_000
             : proposedWidth
-        let fitted = hc.sizeThatFits(in: CGSize(width: measureWidth, height: 100_000))
-        let naturalHeight = fitted.height.isFinite ? max(1, min(ceil(fitted.height), 100_000)) : 1
+        let fitted = context.coordinator.measureIfNeeded(measureWidth: measureWidth)
+        let naturalHeight = fitted.height > 0.5 ? fitted.height : 1
         let resolvedHeight: CGFloat = {
             let clamped = min(naturalHeight, maxHeight)
             if allowsVerticalScroll, let h = proposal.height, h.isFinite, h > 1 {
@@ -894,16 +1190,50 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
     }
 
     func updateNSView(_ scrollView: OrbitNestedDisclosureNSScrollView, context: Context) {
+        let coord = context.coordinator
+        coord.onMeasuredNaturalHeight = onMeasuredNaturalHeight
+        let horizontalChanged = coord.allowsHorizontalScroll != allowsHorizontalScroll
+        coord.allowsHorizontalScroll = allowsHorizontalScroll
         scrollView.syncScrollCapabilities(
             vertical: allowsVerticalScroll,
             horizontal: allowsHorizontalScroll
         )
-        context.coordinator.allowsHorizontalScroll = allowsHorizontalScroll
-        guard let hc = context.coordinator.hostingController else {
+        guard let hc = coord.hostingController else {
             return
         }
-        hc.rootView = content()
-        context.coordinator.syncDocumentLayout(in: scrollView)
+
+        // Skip `hc.rootView = content()` and expensive `hc.sizeThatFits` completely when the
+        // caller supplies a stable `contentVersion` that did not change (e.g. parent streaming
+        // ticks or header hover flips on unchanged file-edit/shell/thinking step disclosures).
+        let canSkipRootViewUpdate = coord.hasSetInitialRootView
+            && !horizontalChanged
+            && contentVersion != nil
+            && coord.lastContentVersion == contentVersion
+        if !canSkipRootViewUpdate {
+            let preservedOrigin = scrollView.contentView.bounds.origin
+            coord.lastContentVersion = contentVersion
+            coord.hasSetInitialRootView = true
+            coord.contentDirty = true
+            hc.rootView = content()
+            coord.syncDocumentLayout(in: scrollView, forceMeasure: true)
+            if preservedOrigin.x > 0.5 || preservedOrigin.y > 0.5 {
+                let viewport = scrollView.contentSize
+                let docSize = scrollView.documentView?.frame.size ?? .zero
+                let maxX = max(0, docSize.width - viewport.width)
+                let maxY = max(0, docSize.height - viewport.height)
+                let clamped = NSPoint(
+                    x: min(max(0, preservedOrigin.x), maxX),
+                    y: min(max(0, preservedOrigin.y), maxY)
+                )
+                let current = scrollView.contentView.bounds.origin
+                if abs(current.x - clamped.x) > 0.5 || abs(current.y - clamped.y) > 0.5 {
+                    scrollView.contentView.setBoundsOrigin(clamped)
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            }
+        } else {
+            coord.syncDocumentLayout(in: scrollView, forceMeasure: false)
+        }
     }
 }
 
@@ -933,18 +1263,129 @@ struct OrbitMacPulsingLucideIcon: View {
     }
 }
 
+/// Single shared 1Hz visibility-gated clock for live elapsed counters and countdowns across
+/// Stage steps, Overview runtime rows, Goal shelf, and Active Work shelf. Replaces N independent
+/// SwiftUI `TimelineView(.periodic(by: 1.0))` display-link schedules with one synchronized ticker
+/// that automatically suspends to 0% CPU whenever subscriberCount == 0 or the window is hidden.
+@MainActor
+@Observable
+final class OrbitStageSecondClock {
+    static let shared = OrbitStageSecondClock()
+
+    private(set) var nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+
+    @ObservationIgnored
+    private var subscriberCount: Int = 0
+    @ObservationIgnored
+    private var tickTask: Task<Void, Never>?
+
+    var activeSubscriberCountForTest: Int { subscriberCount }
+
+    private init() {
+        OrbitMacAppVisibilityState.shared.addListener(self) { [weak self] isVisible in
+            self?.handleVisibilityChange(isVisible)
+        }
+    }
+
+    func retainSubscriber() {
+        subscriberCount += 1
+        startLoopIfNeeded()
+    }
+
+    func releaseSubscriber() {
+        subscriberCount = max(0, subscriberCount - 1)
+        if subscriberCount == 0 {
+            tickTask?.cancel()
+            tickTask = nil
+        }
+    }
+
+    private func handleVisibilityChange(_ isVisible: Bool) {
+        if isVisible {
+            if subscriberCount > 0 {
+                nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+                startLoopIfNeeded()
+            }
+        } else {
+            tickTask?.cancel()
+            tickTask = nil
+        }
+    }
+
+    private func startLoopIfNeeded() {
+        guard subscriberCount > 0, OrbitMacAppVisibilityState.shared.isVisible else { return }
+        if tickTask == nil {
+            nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+            tickTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(nanoseconds: 1_000_000_000)
+                    } catch {
+                        return
+                    }
+                    guard let self,
+                          self.subscriberCount > 0,
+                          OrbitMacAppVisibilityState.shared.isVisible else {
+                        self?.tickTask = nil
+                        return
+                    }
+                    self.nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+                }
+            }
+        }
+    }
+}
+
+/// Leaf view isolating `OrbitStageSecondClock.shared.nowMs` observation so only the tiny elapsed
+/// or countdown text leaf re-evaluates at 1Hz (never its parent row, card, or shelf).
+struct OrbitMacSecondClockView<Content: View>: View {
+    let isActive: Bool
+    @ViewBuilder let content: (Int64) -> Content
+
+    @State private var isSubscribed: Bool = false
+
+    init(isActive: Bool = true, @ViewBuilder content: @escaping (Int64) -> Content) {
+        self.isActive = isActive
+        self.content = content
+    }
+
+    var body: some View {
+        let nowMs = isActive
+            ? OrbitStageSecondClock.shared.nowMs
+            : Int64(Date().timeIntervalSince1970 * 1_000)
+        content(nowMs)
+            .onAppear {
+                if isActive && !isSubscribed {
+                    isSubscribed = true
+                    OrbitStageSecondClock.shared.retainSubscriber()
+                }
+            }
+            .onChange(of: isActive) { _, nextActive in
+                if nextActive && !isSubscribed {
+                    isSubscribed = true
+                    OrbitStageSecondClock.shared.retainSubscriber()
+                } else if !nextActive && isSubscribed {
+                    isSubscribed = false
+                    OrbitStageSecondClock.shared.releaseSubscriber()
+                }
+            }
+            .onDisappear {
+                if isSubscribed {
+                    isSubscribed = false
+                    OrbitStageSecondClock.shared.releaseSubscriber()
+                }
+            }
+    }
+}
+
 struct OrbitMacLiveElapsedLabel: View {
     let startedAtMs: Int64
 
     @Environment(\.orbitPalette) private var palette
 
     var body: some View {
-        if OrbitMacAppVisibilityState.shared.isVisible {
-            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                elapsedText(nowMs: Int64(context.date.timeIntervalSince1970 * 1_000))
-            }
-        } else {
-            elapsedText(nowMs: Int64(Date().timeIntervalSince1970 * 1_000))
+        OrbitMacSecondClockView(isActive: true) { nowMs in
+            elapsedText(nowMs: nowMs)
         }
     }
 

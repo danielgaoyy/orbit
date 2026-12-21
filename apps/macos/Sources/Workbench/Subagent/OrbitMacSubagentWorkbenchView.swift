@@ -788,14 +788,15 @@ private struct OrbitProviderNativeSubagentTranscriptView: View {
     }
 
     var body: some View {
-        // Parent stageStore observation is strictly isolated to provider-native subagents
-        // so managed subagent panes never invalidate on parent streaming deltas.
+        // Observe `auxRevision` (tool/subagent transitions) instead of 30Hz `revision`/`latestSeq`
+        // so parent prose streaming never invalidates this view or cancels in-flight poll sleeps.
         let parentScope = OrbitSessionScopeKey(hostId: parentHostId, agentId: parentAgentId)
         let parentStage = store.stagePool.existingStore(for: parentScope)
-        let parentStageRevision = parentStage?.revision ?? 0
-        let parentStageLatestSeq = parentStage?.latestSeq ?? 0
-        let hostDetailRevision = store.fleet.hostDetailsById[parentHostId]?.revision ?? 0
-        let pollTaskId = "prov::\(subagentKey)::\(hostDetailRevision)::\(parentStageRevision)::\(parentStageLatestSeq)"
+        let parentAuxRevision = parentStage?.auxRevision ?? 0
+        let descriptorStatusRaw = descriptor.map { String(describing: $0.status) } ?? "none"
+        let isSubagentRunning = descriptor?.status == .running
+        let eventPollTaskId = "prov::\(subagentKey)::\(descriptorStatusRaw)::\(parentAuxRevision)"
+        let livePollingTaskId = "prov-live::\(subagentKey)::\(isSubagentRunning)"
 
         VStack(spacing: 0) {
             if isLoadingProviderTurns && providerTurns.isEmpty {
@@ -820,7 +821,7 @@ private struct OrbitProviderNativeSubagentTranscriptView: View {
                                 turn: turn,
                                 cwd: cwd,
                                 density: preferences.density,
-                                isTurnActive: (descriptor?.status == .running) && (idx == providerTurns.count - 1),
+                                isTurnActive: isSubagentRunning && (idx == providerTurns.count - 1),
                                 isLastTurn: idx == providerTurns.count - 1,
                                 isHighlighted: false,
                                 canForkWorktree: false,
@@ -830,6 +831,7 @@ private struct OrbitProviderNativeSubagentTranscriptView: View {
                                 stepDisplayMode: preferences.stepDisplayMode,
                                 hasParentAgent: true
                             )
+                            .equatable()
                         }
                     }
                     .padding(12)
@@ -857,45 +859,63 @@ private struct OrbitProviderNativeSubagentTranscriptView: View {
                 loadedKey = nextKey
             }
         }
-        .task(id: pollTaskId) {
-            guard !parentHostId.isEmpty, let core = store.session?.core else {
-                providerTurns = []
-                isLoadingProviderTurns = false
-                return
-            }
-            let currentKey = subagentKey
-            let isFirstLoadForKey = currentKey != loadedKey || providerTurns.isEmpty
-            if currentKey != loadedKey {
-                providerTurns = []
-                loadedKey = currentKey
-            }
-            if isFirstLoadForKey {
-                isLoadingProviderTurns = true
-            } else {
-                // Coalesce bursty parent streaming deltas (~120ms) to avoid hammering FFI turn queries.
+        .task(id: eventPollTaskId) {
+            await fetchProviderSubagentTurns(coalesceBeforeFetch: loadedKey == subagentKey && !providerTurns.isEmpty)
+        }
+        .task(id: livePollingTaskId) {
+            guard isSubagentRunning else { return }
+            while !Task.isCancelled {
                 do {
-                    try await Task.sleep(nanoseconds: 120_000_000)
+                    try await Task.sleep(nanoseconds: 350_000_000)
                 } catch {
                     return
                 }
                 guard !Task.isCancelled else { return }
+                guard OrbitMacAppVisibilityState.shared.isVisible else { continue }
+                await fetchProviderSubagentTurns(coalesceBeforeFetch: false)
             }
-            let host = parentHostId
-            let parent = parentAgentId
-            let subId = subagentId
-            let fallbackSubtitle = descriptor?.subtitle
-            let turns: [FfiStageTurn] = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.openProviderSubagentTimeline(hostId: host, parentAgentId: parent, subagentId: subId)
-                return core.providerSubagentTurns(
-                    hostId: host,
-                    parentAgentId: parent,
-                    subagentId: subId,
-                    fallbackPrompt: fallbackSubtitle
-                )
-            }
-            guard !Task.isCancelled, subagentKey == currentKey else { return }
-            providerTurns = turns
-            isLoadingProviderTurns = false
         }
+    }
+
+    private func fetchProviderSubagentTurns(coalesceBeforeFetch: Bool) async {
+        guard !parentHostId.isEmpty, let core = store.session?.core else {
+            providerTurns = []
+            isLoadingProviderTurns = false
+            return
+        }
+        let currentKey = subagentKey
+        let isFirstLoadForKey = currentKey != loadedKey || providerTurns.isEmpty
+        if currentKey != loadedKey {
+            providerTurns = []
+            loadedKey = currentKey
+        }
+        if isFirstLoadForKey {
+            isLoadingProviderTurns = true
+        } else if coalesceBeforeFetch {
+            do {
+                try await Task.sleep(nanoseconds: 120_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+        }
+        let host = parentHostId
+        let parent = parentAgentId
+        let subId = subagentId
+        let fallbackSubtitle = descriptor?.subtitle
+        let turns: [FfiStageTurn] = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+            core.openProviderSubagentTimeline(hostId: host, parentAgentId: parent, subagentId: subId)
+            return core.providerSubagentTurns(
+                hostId: host,
+                parentAgentId: parent,
+                subagentId: subId,
+                fallbackPrompt: fallbackSubtitle
+            )
+        }
+        guard !Task.isCancelled, subagentKey == currentKey else { return }
+        if providerTurns != turns {
+            providerTurns = turns
+        }
+        isLoadingProviderTurns = false
     }
 }

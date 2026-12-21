@@ -10,6 +10,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.6] - 2026-12-21
+
+### Changed
+- **Native macOS 120Hz Scroll Physics, Pagination Pre-Warming & Stage Pipeline Optimization (`apps/macos`, `OrbitAppleKit`, `orbit-client-core`)**: aligned native trackpad/wheel scrolling across all scrollable surfaces with Tauri WebKit (`1.0×` native trackpad curve, `40pt` discrete wheel step, zero duplicate event dispatch, global live-scroll hover gating), tightened pagination bursts (`pageSize = 10`, overscan `10/10`) with pre-commit Markdown/code/TextKit cache pre-warming, and eliminated Rust/Swift hot-path overhead ([#356](https://github.com/danielgaoyy/orbit/pull/356), [#357](https://github.com/danielgaoyy/orbit/pull/357)):
+  - **Rust `orbit-client-core` Stage Cache Hot Path**: replaced per-read O(Fleet) `collect_parents_with_running_subagents` with zero-allocation `agent_has_running_subagents`, added O(1) `turn_ids_by_turn` / `turn_id_to_indices` reverse indexing for incremental turn projection, added O(1) armed-timer/active-goal checks under write lock, and filtered noisy `Search` and foreground running `Shell` stdout chunks from auxiliary rebuilds.
+  - **Non-Visual Liquid Glass & `@Observable` Optimizations**: preserved authentic macOS 26/27 Liquid Glass on user prompt bubbles (`interactive: false` + alpha `.mask` fade when clamped), inline `<agent-embed>` subagent cards, artifact cards, and hover-only media expand pills while lowering `longTranscriptWindowThreshold` (`48 → 20`), lazily mounting hover-only prompt/footer controls with `0pt` height shift, caching plain prose `NSAttributedString`s in `OrbitStageMarkdownCache`, isolating `@Observable` reads across Composer shelves / model picker / fleet store, adding shared chunked `URLSession` favicon loading, and wiring scope-eviction cleanup for browser surfaces.
+
+### Fixed
+- **macOS 26/27 Tahoe Right Side Panel Occlusion, Nested Disclosure Inertia & Multi-Account Quota Pill (`apps/macos`, `OrbitAppleKit`, `orbit-daemon`)**:
+  - **Right Side Panel Rendering & Toolbar Tracking**: switched `inspectorSplitItem` from `NSSplitViewItem(inspectorWithViewController:)` to `NSSplitViewItem(viewController:)` (`holdingPriority = 260`) to eliminate Tahoe `NSGlassEffectView` washout, moved to custom `ToolbarID.workbenchTrackingSeparator` so Overview & Actions stay right-aligned when collapsed and flush to divider 1 when expanded, enabled `clipsToBounds = true` on `OrbitCodeEditorGutterRulerView` and its `NSScrollView` with `rect.intersection(bounds)` clipping so Tahoe's oversized `_NSRulerContentView` dirty rect never blankets code text or headers, raised split minimums (`680 / 320`), capped tab titles (`168pt` + tooltip), and added loading/empty states for subagent & peer split panes ([#357](https://github.com/danielgaoyy/orbit/pull/357)).
+  - **Nested Disclosure Scroll, Composer Shelves, Multi-Account Quota & Draft Clear**: fixed scroll inertia/momentum and scroll-top resets in expanded step disclosures, preserved mid-turn compaction expansion above dividers, fixed inline diff collapse and Composer shelf hover clipping, fixed multi-account & model-pool quota pill resolution (`OrbitMacSidebarQuotaPill`), and wired multi-device Composer draft clearing ([#356](https://github.com/danielgaoyy/orbit/pull/356), [#357](https://github.com/danielgaoyy/orbit/pull/357)).
+
+---
+
 ## [0.16.5] - 2026-12-21
 
 ### Added

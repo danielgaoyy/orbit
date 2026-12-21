@@ -646,7 +646,11 @@ final class OrbitMacTests: XCTestCase {
             accuracy: 1.5
         )
         stageVC.setBottomDockFrameHeightForTest(112)
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let dockSyncDeadline = Date(timeIntervalSinceNow: 2.0)
+        while abs(stageVC.conversationController.bottomDockInset - stageVC.visibleBottomDockHeightForTest) > 1.5,
+              Date() < dockSyncDeadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
         XCTAssertEqual(
             stageVC.conversationController.bottomDockInset,
             stageVC.visibleBottomDockHeightForTest,

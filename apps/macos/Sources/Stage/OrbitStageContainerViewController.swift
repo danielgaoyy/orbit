@@ -289,11 +289,18 @@ final class OrbitStageContainerViewController: NSViewController {
         bottomDockFrameObserver.observe(
             name: NSView.frameDidChangeNotification,
             object: bottomHost,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.rebaseLaunchpadSlideAfterHeightChangeIfNeeded()
-                self?.syncBottomDockHeightIfNeeded()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.rebaseLaunchpadSlideAfterHeightChangeIfNeeded()
+                    self?.syncBottomDockHeightIfNeeded()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.rebaseLaunchpadSlideAfterHeightChangeIfNeeded()
+                    self?.syncBottomDockHeightIfNeeded()
+                }
             }
         }
 

@@ -413,9 +413,10 @@ extension OrbitMacAppStore {
         }
         guard !requests.isEmpty else { return }
 
+        let frozenRequests = requests
         let startGen = sessionGeneration
         let outputs: [GitFetchOut] = await OrbitCoreExecutor.shared.run(lane: .utility) {
-            requests.map { req in
+            frozenRequests.map { req in
                 let files = core.workspaceFiles(hostId: req.hostId, cwd: req.normCwd)
                 let unstaged = core.gitReviewForMode(hostId: req.hostId, cwd: req.normCwd, path: nil, staged: false)
                 let staged = req.includeStaged

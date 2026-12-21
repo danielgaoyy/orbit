@@ -365,27 +365,28 @@ public struct OrbitMacEditablePlanApprovalCard: View {
 
             // Plan body: Preview or Edit
             if draft.tabMode == .preview {
-                ScrollView(.vertical, showsIndicators: true) {
-                    if draft.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(OrbitL10n.tr("Empty plan content"))
-                            .font(.system(size: 13))
-                            .foregroundStyle(palette.fgMuted)
+                OrbitMacBoundedScrollBox(maxHeight: contentHeight) {
+                    Group {
+                        if draft.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text(OrbitL10n.tr("Empty plan content"))
+                                .font(.system(size: 13))
+                                .foregroundStyle(palette.fgMuted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            OrbitMacStageMarkdownView(
+                                blocks: activeBlocks,
+                                fallbackText: draft.markdown,
+                                density: preferences.density,
+                                compact: true,
+                                router: markdownRouter
+                            )
+                            .equatable()
                             .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        OrbitMacStageMarkdownView(
-                            blocks: activeBlocks,
-                            fallbackText: draft.markdown,
-                            density: preferences.density,
-                            compact: true,
-                            router: markdownRouter
-                        )
-                        .equatable()
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .frame(maxHeight: contentHeight)
             } else {
                 TextEditor(text: $draft.markdown)
                     .font(.system(size: editorFontSize, design: .monospaced))
@@ -465,13 +466,13 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                         } label: {
                             HStack(spacing: 5) {
                                 if submittingAction == "request_changes" {
-                                    ProgressView().controlSize(.mini)
+                                    OrbitMacActivitySpinner(.inline)
                                 }
                                 Text(OrbitL10n.tr("Send Changes"))
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                        .orbitPointingHandCursor(!isBusy && canSendRevision)
                         .disabled(isBusy || !canSendRevision)
                     }
                 }
@@ -489,7 +490,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                 } label: {
                     HStack(spacing: 5) {
                         if submittingAction == "reject" {
-                            ProgressView().controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                         }
                         Text(OrbitL10n.tr("Reject"))
                     }
@@ -516,7 +517,7 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                 } label: {
                     HStack(spacing: 5) {
                         if submittingAction == "approve" {
-                            ProgressView().controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                         } else {
                             Image(systemName: "play.fill")
                                 .font(.system(size: 10))
@@ -531,8 +532,8 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                         }
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                .orbitPointingHandCursor(!isBusy)
                 .disabled(isBusy)
             }
             .padding(.horizontal, 14)

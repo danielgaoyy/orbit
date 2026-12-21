@@ -250,8 +250,7 @@ extension OrbitMacReviewWorkbenchView {
                 Button(OrbitL10n.tr("Add Comment")) {
                     saveInlineComment(anchor: anchor, scopeKey: scopeKey)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(inlineCommentDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -340,8 +339,7 @@ extension OrbitMacReviewWorkbenchView {
                 store.sendPromptTextToComposer(prompt, autoSubmit: false)
                 store.workbench.reviewCommentsByScopeKey[scopeKey] = []
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
+            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)

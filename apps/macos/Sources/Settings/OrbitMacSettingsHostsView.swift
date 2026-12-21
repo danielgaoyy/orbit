@@ -190,7 +190,7 @@ struct OrbitMacSettingsHostsView: View {
     // MARK: Fleet Upgrade Preflight & Local Daemon Sidecar
 
     private var fleetUpgradeAndSidecarSection: some View {
-        Section(OrbitL10n.tr("Fleet Upgrades & Local Daemon")) {
+        Section(OrbitL10n.tr("Fleet Upgrades")) {
             if let hostsError {
                 OrbitSettingsFeedbackBanner(message: hostsError, tone: .danger) {
                     self.hostsError = nil
@@ -212,6 +212,15 @@ struct OrbitMacSettingsHostsView: View {
                         .foregroundStyle(palette.fgMuted)
                 }
                 Spacer()
+                Button(OrbitL10n.tr("Check for Updates")) {
+                    store.updater.checkForUpdates()
+                    if case let .unavailable(detail) = store.updater.status {
+                        store.showToast(detail, style: .info)
+                    }
+                }
+                .controlSize(.small)
+                .disabled(!store.updater.canCheckForUpdates)
+
                 Button {
                     Task { @MainActor in await store.runRemoteFirstFleetUpgradePreflight() }
                 } label: {
@@ -221,16 +230,6 @@ struct OrbitMacSettingsHostsView: View {
                 .disabled(!store.updater.canCheckForUpdates || store.fleet.hosts.isEmpty)
             }
             .orbitSettingsScrollAnchor("settings.checkForUpdates", highlightedId: highlightedSettingId)
-
-            LabeledContent(OrbitL10n.tr("Local Sidecar Sync"), value: store.localDaemonSyncResult?.status ?? OrbitL10n.tr("Pending"))
-            LabeledContent(OrbitL10n.tr("Local Daemon Version"), value: store.localDaemonSyncResult?.daemonVersion ?? "—")
-            HStack {
-                LabeledContent(OrbitL10n.tr("Binary Source"), value: store.localDaemonSyncResult?.source ?? "—")
-                Button(OrbitL10n.tr("Restart Local Daemon")) {
-                    Task { @MainActor in await store.restartLocalDaemon() }
-                }
-                .controlSize(.small)
-            }
         }
     }
 
@@ -338,26 +337,6 @@ struct OrbitMacSettingsHostsView: View {
             }
 
             HStack(spacing: 8) {
-                Picker(
-                    OrbitL10n.tr("Route"),
-                    selection: Binding(
-                        get: { host.routeMode },
-                        set: { mode in
-                            Task { @MainActor in await updateHostRouteMode(host: host, mode: mode) }
-                        }
-                    )
-                ) {
-                    Text(OrbitL10n.tr("Auto")).tag(FfiHostRouteMode.auto)
-                    Text(OrbitL10n.tr("Direct")).tag(FfiHostRouteMode.directOnly)
-                    Text(OrbitL10n.tr("Relay")).tag(FfiHostRouteMode.relayOnly)
-                    if host.sshAlias != nil {
-                        Text(OrbitL10n.tr("SSH Tunnel")).tag(FfiHostRouteMode.sshTunnel)
-                    }
-                }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(width: 112)
-
                 Button {
                     pairingQrHostId = host.hostId
                 } label: {
@@ -381,7 +360,7 @@ struct OrbitMacSettingsHostsView: View {
                     Task { @MainActor in await upgradeSingleHost(host) }
                 } label: {
                     if isUpgrading {
-                        ProgressView().controlSize(.mini)
+                        OrbitMacActivitySpinner(.inline)
                     } else {
                         Label(
                             host.isLocal ? OrbitL10n.tr("Restart") : OrbitL10n.tr("Upgrade"),
@@ -396,7 +375,7 @@ struct OrbitMacSettingsHostsView: View {
                     Task { @MainActor in await exportDiagnosticBundle(for: host) }
                 } label: {
                     if isExportingDiag {
-                        ProgressView().controlSize(.mini)
+                        OrbitMacActivitySpinner(.inline)
                     } else {
                         Label(OrbitL10n.tr("Diagnostics"), systemImage: "doc.zipper")
                     }
@@ -576,29 +555,6 @@ struct OrbitMacSettingsHostsView: View {
             renamingHostId = nil
             await store.fleet.refreshOverview(core: core)
             store.showToast(OrbitL10n.tr("Renamed host"), style: .success)
-        } catch {
-            hostsError = error.localizedDescription
-            store.showToast(error.localizedDescription, style: .error)
-        }
-    }
-
-    private func updateHostRouteMode(host: FfiHostCard, mode: FfiHostRouteMode) async {
-        guard let core = store.session?.core else { return }
-        do {
-            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.updateHostConfig(
-                    hostId: host.hostId,
-                    customName: nil,
-                    routeMode: mode,
-                    sshAlias: nil,
-                    remoteDaemonPort: nil,
-                    customDirectEndpoint: nil,
-                    relayUrl: nil,
-                    reconnect: true
-                )
-            }
-            await store.fleet.refreshOverview(core: core)
-            store.showToast(OrbitL10n.tr("Updated host route mode"), style: .success)
         } catch {
             hostsError = error.localizedDescription
             store.showToast(error.localizedDescription, style: .error)

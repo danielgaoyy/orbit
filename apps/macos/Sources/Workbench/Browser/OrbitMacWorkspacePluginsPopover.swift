@@ -237,7 +237,7 @@ public struct OrbitMacWorkspacePluginsPopover: View {
 
             if isLoadingList && activeList.isEmpty {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                     Text(OrbitL10n.tr("Loading plugins…"))
                         .font(.system(size: 13))
                         .foregroundStyle(pal.fgMuted)
@@ -380,7 +380,7 @@ private struct OrbitPluginSlotRendererCard: View {
 
             if isLoading && spec == nil {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                     Text(OrbitL10n.tr("Rendering plugin UI…"))
                         .font(.system(size: 13))
                         .foregroundStyle(palette.fgMuted)
@@ -664,19 +664,18 @@ private struct OrbitPluginAstNodeView: View {
                     onAction(actionId, payload)
                 } label: {
                     HStack(spacing: 5) {
-                        if isBusy { ProgressView().controlSize(.mini).scaleEffect(0.65) }
+                        if isBusy { OrbitMacActivitySpinner(.inline) }
                         Text(label)
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(busyActionId != nil)
             } else {
                 Button {
                     onAction(actionId, payload)
                 } label: {
                     HStack(spacing: 5) {
-                        if isBusy { ProgressView().controlSize(.mini).scaleEffect(0.65) }
+                        if isBusy { OrbitMacActivitySpinner(.inline) }
                         Text(label)
                     }
                 }

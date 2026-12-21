@@ -369,25 +369,34 @@ struct OrbitSideQuestionRichComposerView: View {
                 Group {
                     if showStop {
                         Button(action: onStop) {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 11, weight: .bold))
-                                .frame(width: 13, height: 13)
+                            ZStack {
+                                Circle()
+                                    .fill(palette.danger)
+                                    .frame(width: 24, height: 24)
+                                Image(systemName: "stop.fill")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                            }
+                            .contentShape(Circle())
                         }
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.circle)
-                        .controlSize(.small)
-                        .tint(palette.danger)
+                        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                        .orbitPointingHandCursor()
                         .help(OrbitL10n.tr("Stop /btw"))
                     } else {
                         Button(action: submitNow) {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 11, weight: .semibold))
-                                .frame(width: 13, height: 13)
+                            ZStack {
+                                Circle()
+                                    .fill(canSend ? palette.primary : palette.subtleFill)
+                                    .frame(width: 24, height: 24)
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(canSend ? palette.onPrimary : palette.fgFaint)
+                            }
+                            .contentShape(Circle())
                         }
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.circle)
-                        .controlSize(.small)
+                        .buttonStyle(OrbitMacTactilePlainButtonStyle())
                         .disabled(!canSend)
+                        .orbitPointingHandCursor(canSend)
                         .help("\(OrbitL10n.tr("Send")) (\(sendHint))")
                     }
                 }

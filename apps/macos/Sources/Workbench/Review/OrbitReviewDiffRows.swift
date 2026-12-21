@@ -183,6 +183,9 @@ struct OrbitUnifiedDiffLineRow: View, Equatable {
             }
         }
         .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
             if isHovered != hovering {
                 isHovered = hovering
             }
@@ -451,7 +454,12 @@ struct OrbitSideBySideDiffLineRow: View, Equatable {
                 .padding(.trailing, 4)
             }
         }
-        .onHover(perform: onHoverChange)
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            onHoverChange(hovering)
+        }
     }
 }
 

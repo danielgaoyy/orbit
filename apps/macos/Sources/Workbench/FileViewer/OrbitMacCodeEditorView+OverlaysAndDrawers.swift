@@ -71,9 +71,7 @@ extension OrbitMacCodeEditorView {
             Button(OrbitL10n.tr("Overwrite")) {
                 saveFile(forceOverwrite: true)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(palette.warning)
-            .controlSize(.mini)
+            .buttonStyle(OrbitMacProminentCapsuleButtonStyle(tint: palette.warning))
         }
         .fixedSize()
 
@@ -140,13 +138,12 @@ extension OrbitMacCodeEditorView {
                     executeInlineAiEdit()
                 } label: {
                     if isInlineAiRunning {
-                        ProgressView().controlSize(.mini)
+                        OrbitMacActivitySpinner(.inline)
                     } else {
                         Text(OrbitL10n.tr("Generate"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(isInlineAiRunning || inlineAiInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
@@ -194,8 +191,7 @@ extension OrbitMacCodeEditorView {
                     Button(OrbitL10n.tr("Accept Edit")) {
                         acceptInlineAiProposal(proposed)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .keyboardShortcut(.return, modifiers: .command)
                 }
             }
@@ -231,8 +227,7 @@ extension OrbitMacCodeEditorView {
             Button(OrbitL10n.tr("Go")) {
                 commitGoToLine()
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
+            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
             .disabled(parsedTarget == nil)
 
             OrbitInspectorIconButton(systemName: "xmark", palette: palette, size: 18, iconSize: 9) {
@@ -269,7 +264,7 @@ extension OrbitMacCodeEditorView {
                         .foregroundStyle(palette.fgMuted)
                 }
                 if isLoadingSymbols {
-                    ProgressView().controlSize(.mini)
+                    OrbitMacActivitySpinner(.inline)
                 }
                 Spacer()
                 OrbitInspectorIconButton(systemName: "xmark", palette: palette, size: 18, iconSize: 9) {
@@ -354,7 +349,7 @@ extension OrbitMacCodeEditorView {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.fgPrimary)
                 if isApplyingCodeAction {
-                    ProgressView().controlSize(.mini)
+                    OrbitMacActivitySpinner(.inline)
                 }
                 Spacer()
                 OrbitInspectorIconButton(systemName: "xmark", palette: palette, size: 18, iconSize: 9) {
@@ -602,8 +597,7 @@ extension OrbitMacCodeEditorView {
                 Button(OrbitL10n.tr("Word")) { _ = acceptFimSuggestion(wordOnly: true) }
                     .controlSize(.mini)
                 Button(OrbitL10n.tr("Tab")) { _ = acceptFimSuggestion(wordOnly: false) }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 OrbitInspectorIconButton(systemName: "xmark", palette: palette, size: 18, iconSize: 9) {
                     clearFimGhost()
                 }
@@ -810,7 +804,7 @@ extension OrbitMacCodeEditorView {
                 Button(OrbitL10n.tr("Rename")) {
                     executeLspRename()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(renameSymbolDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }

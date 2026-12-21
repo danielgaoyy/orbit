@@ -137,7 +137,7 @@ struct OrbitMacLspServersPopoverView: View {
                     .foregroundStyle(palette.fgPrimary)
                 Spacer()
                 if isLoading {
-                    ProgressView().controlSize(.mini)
+                    OrbitMacActivitySpinner(.inline)
                 }
             }
 
@@ -189,7 +189,7 @@ struct OrbitMacLspServersPopoverView: View {
                                     onRestart(server.id)
                                 } label: {
                                     if isRestarting {
-                                        ProgressView().controlSize(.mini)
+                                        OrbitMacActivitySpinner(.inline)
                                     } else {
                                         Text(OrbitL10n.tr("Restart"))
                                             .font(.system(size: 11, weight: .medium))
@@ -535,13 +535,12 @@ struct OrbitMacFimSettingsPopoverView: View {
                     onSave(settings)
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.mini)
+                        OrbitMacActivitySpinner(.inline)
                     } else {
                         Text(OrbitL10n.tr("Save"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(isSaving)
             }
         }

@@ -159,7 +159,7 @@ public struct OrbitMacStageRewindSheet: View {
             // Preview loading / error / selective file list
             if isLoadingPreview {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                     Text(OrbitL10n.tr("Checking checkpoint and modified files…"))
                         .font(.system(size: 12))
                         .foregroundStyle(palette.fgSecondary)
@@ -331,7 +331,7 @@ public struct OrbitMacStageRewindSheet: View {
                 } label: {
                     HStack(spacing: 6) {
                         if isSubmitting {
-                            ProgressView().controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                         }
                         Text(
                             canRestoreFiles
@@ -340,7 +340,8 @@ public struct OrbitMacStageRewindSheet: View {
                         )
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                .orbitPointingHandCursor(!isSubmitting && !isLoadingPreview)
                 .keyboardShortcut(.defaultAction)
                 .disabled(isSubmitting || isLoadingPreview)
             }
@@ -349,6 +350,7 @@ public struct OrbitMacStageRewindSheet: View {
         .frame(width: sheetWidth)
         .background(palette.canvas)
         .environment(\.orbitPalette, palette)
+        .orbitSheetBackdropDismissDisabled(isSubmitting)
         .animation(OrbitMotion.resolve(OrbitMotion.panel, reduceMotion: reduceMotion), value: inspectedFilePath)
         .task(id: "\(hostId)::\(agentId)::\(toBeforeSeq)::\(reloadNonce)") {
             isLoadingPreview = true

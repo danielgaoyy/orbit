@@ -550,7 +550,14 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .frame(maxWidth: 440, alignment: .leading)
-                .orbitLiquidGlassSurface(cornerRadius: 11, interactive: true)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(palette.elevated)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(palette.hairline, lineWidth: 0.5)
+                )
             }
             .buttonStyle(OrbitMacTactilePlainButtonStyle())
             .orbitPointingHandCursor()

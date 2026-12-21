@@ -101,6 +101,8 @@ struct OrbitMacStageTurnCardView: View, Equatable {
     var hasParentAgent: Bool = false
     var hasPlanSteps: Bool = false
     var isWaitingOnlyOnBackgroundTasks: Bool = false
+    var isAwaitingStaleRefresh: Bool = false
+    var lifecyclePhase: OrbitStageTurnLifecyclePhase = .settled
     var foregroundPhase: FfiForegroundTurnPhase? = nil
     var liveSubagents: [OrbitOverviewSubagentItem] = []
     var subagentEntries: [FfiSessionSubagentEntry] = []
@@ -153,6 +155,8 @@ struct OrbitMacStageTurnCardView: View, Equatable {
             && lhs.hasParentAgent == rhs.hasParentAgent
             && lhs.hasPlanSteps == rhs.hasPlanSteps
             && lhs.isWaitingOnlyOnBackgroundTasks == rhs.isWaitingOnlyOnBackgroundTasks
+            && lhs.isAwaitingStaleRefresh == rhs.isAwaitingStaleRefresh
+            && lhs.lifecyclePhase == rhs.lifecyclePhase
             && lhs.foregroundPhase == rhs.foregroundPhase
             && lhs.liveSubagents == rhs.liveSubagents
             && Self.subagentEntriesEqual(
@@ -185,21 +189,43 @@ struct OrbitMacStageTurnCardView: View, Equatable {
             return nil
         }
         let isCompactionOnly = OrbitMacStageLogic.isCompactionMarkerTurn(turn)
+        let effectiveLifecyclePhase: OrbitStageTurnLifecyclePhase = isTurnActive
+            ? .foregroundRunning
+            : (isLastTurn ? lifecyclePhase : .settled)
         let workFold = OrbitMacStageLogic.resolveCompletedTurnWorkFold(
             turn: turn,
             segments: segments,
-            isTurnActive: isTurnActive
+            isTurnActive: isTurnActive,
+            lifecyclePhase: effectiveLifecyclePhase
         )
         let footer = OrbitMacStageLogic.resolveTurnFooter(
             turn: turn,
             isTurnActive: isTurnActive,
             isLastTurn: isLastTurn,
-            canFork: router.onRequestFork != nil
+            canFork: router.onRequestFork != nil,
+            lifecyclePhase: effectiveLifecyclePhase
         )
+        let isTrailingSettledDelegation: Bool = {
+            guard isTurnActive,
+                  case let .stepGroup(_, _, items, _, _, _, _, _, hasFollowing, _, _, _)? = segments.last,
+                  !hasFollowing,
+                  let lastItem = items.last,
+                  case let .toolCall(_, _, status, _, _, detail, stepDescriptor, _, _) = lastItem else {
+                return false
+            }
+            let isSubagentTool: Bool = {
+                if case .subagent = detail { return true }
+                return stepDescriptor?.iconKind == .subagent
+            }()
+            guard isSubagentTool, status != .running else { return false }
+            let hasLiveChild = liveSubagents.contains { $0.status == .running || $0.status == .awaitingPermission }
+            return !hasLiveChild
+        }()
         let needsTrailingActivity = OrbitMacStageLogic.resolveNeedsTrailingActivity(
             isTurnActive: isTurnActive,
             isWaitingOnlyOnBackgroundTasks: isWaitingOnlyOnBackgroundTasks,
-            lastSegment: segments.last
+            lastSegment: segments.last,
+            isTrailingSettledDelegation: isTrailingSettledDelegation
         )
 
         Group {
@@ -257,14 +283,22 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                                 onAskSideQuestion: onAskSideQuestion
                             )
                             .equatable()
-                            segmentView(trailingSeg, isLastSegment: true, needsTrailingActivity: needsTrailingActivity)
+                            segmentView(
+                                trailingSeg,
+                                segmentIndex: max(0, segments.count - 1),
+                                allSegments: segments,
+                                isLastSegment: true,
+                                needsTrailingActivity: needsTrailingActivity
+                            )
                         } else {
                             let keyedSegments = segments.enumerated().map { idx, seg in
-                                (id: segmentKey(seg, fallbackIndex: idx), isLast: idx == segments.count - 1, segment: seg)
+                                (id: segmentKey(seg, fallbackIndex: idx), index: idx, isLast: idx == segments.count - 1, segment: seg)
                             }
                             ForEach(keyedSegments, id: \.id) { entry in
                                 segmentView(
                                     entry.segment,
+                                    segmentIndex: entry.index,
+                                    allSegments: segments,
                                     isLastSegment: entry.isLast,
                                     needsTrailingActivity: needsTrailingActivity
                                 )
@@ -275,7 +309,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                             trailingActivityRow
                         }
 
-                        if !isTurnActive && !turn.turnDiffs.isEmpty {
+                        if effectiveLifecyclePhase == .settled && !isTurnActive && !turn.turnDiffs.isEmpty {
                             OrbitMacTurnChangesBar(
                                 diffs: turn.turnDiffs,
                                 cwd: cwd,
@@ -305,6 +339,9 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                 .padding(.vertical, -6)
         )
         .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
             if hoverState.isHovered != hovering {
                 hoverState.isHovered = hovering
             }
@@ -385,6 +422,8 @@ struct OrbitMacStageTurnCardView: View, Equatable {
     @ViewBuilder
     private func segmentView(
         _ segment: FfiTurnLiveSegment,
+        segmentIndex: Int,
+        allSegments: [FfiTurnLiveSegment],
         isLastSegment: Bool,
         needsTrailingActivity: Bool
     ) -> some View {
@@ -416,11 +455,19 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                 && !hasFollowingContent
                 && (hasRunningStep || (isLastSegment && !hasFailures))
             let isTrailingLatest = isLastTurn && isLastSegment && !hasFollowingContent && !needsTrailingActivity
+            let preserveExpandedForCompaction = OrbitMacStageLogic.shouldPreserveExpansionAcrossMidTurnCompaction(
+                segments: allSegments,
+                segmentIndex: segmentIndex,
+                isTurnActive: isTurnActive,
+                isLastTurn: isLastTurn
+            )
             OrbitMacStepGroupDisclosure(
                 items: items,
                 summary: summary,
                 isWorkActive: isWorkActive,
                 isTrailingLatest: isTrailingLatest,
+                preserveExpandedForCompaction: preserveExpandedForCompaction,
+                isAwaitingStaleRefresh: isAwaitingStaleRefresh,
                 thoughtDurationMs: thoughtDurationMs,
                 autoOpenForError: !isWorkActive && !hasFollowingContent && hasFailures,
                 liveStartedAtMs: startedAtMs ?? turn.startedAtMs,
@@ -469,10 +516,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
             ? OrbitL10n.tr("Compacting context…")
             : OrbitL10n.tr("Thinking…")
         return HStack(spacing: 7) {
-            ProgressView()
-                .controlSize(.mini)
-                .scaleEffect(0.78)
-                .frame(width: 12, height: 12)
+            OrbitMacActivitySpinner(.inline)
             Text(label)
                 .font(.system(size: 13, weight: .regular))
                 .foregroundStyle(palette.fgMuted)

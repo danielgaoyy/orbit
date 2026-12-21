@@ -22,11 +22,45 @@ struct OrbitMacStepItemRow: View, Equatable {
 
     @Environment(\.orbitPalette) var palette
     @Environment(\.accessibilityReduceMotion) var reduceMotion
-    @State var isExpanded: Bool = false
-    @State private var initializedExpansion: Bool = false
+    @State var isExpanded: Bool
     @State var userManuallyToggled: Bool = false
     @State var showFullShellOutput: Bool = false
     @State var isRowHovered: Bool = false
+
+    init(
+        item: FfiTimelineItem,
+        cwd: String,
+        density: OrbitPlatformDensity,
+        isActivelyThinking: Bool,
+        thoughtDurationMs: Int64? = nil,
+        autoExpandError: Bool,
+        highlightQuery: String,
+        router: OrbitMacStageActionRouter,
+        liveSubagents: [OrbitOverviewSubagentItem],
+        subagentEntries: [FfiSessionSubagentEntry],
+        onAskSideQuestion: ((String) -> Void)?
+    ) {
+        self.item = item
+        self.cwd = cwd
+        self.density = density
+        self.isActivelyThinking = isActivelyThinking
+        self.thoughtDurationMs = thoughtDurationMs
+        self.autoExpandError = autoExpandError
+        self.highlightQuery = highlightQuery
+        self.router = router
+        self.liveSubagents = liveSubagents
+        self.subagentEntries = subagentEntries
+        self.onAskSideQuestion = onAskSideQuestion
+        let initialFailed: Bool = {
+            if case let .toolCall(_, _, status, _, _, _, _, _, _) = item {
+                return status == .failed || status == .denied
+            }
+            return false
+        }()
+        // Initialize synchronously in `init` so failed tool rows never mount collapsed and replay
+        // a spurious expand animation on conversation switch or viewport re-entry.
+        _isExpanded = State(initialValue: autoExpandError && initialFailed)
+    }
 
     var effectiveAskSideQuestion: ((String) -> Void)? {
         onAskSideQuestion ?? router.onAskSideQuestion
@@ -90,10 +124,10 @@ struct OrbitMacStepItemRow: View, Equatable {
 
             case let .questionRequest(_, _, questions, resolvedAnswers, _):
                 if resolvedAnswers != nil {
-                    HStack(spacing: 6) {
-                        OrbitLucideIcon(.circleCheck, size: 13)
+                    HStack(spacing: 8) {
+                        OrbitLucideIcon(.circleCheck, size: 14)
                             .foregroundStyle(palette.accentSky)
-                            .frame(width: 14, height: 14)
+                            .frame(width: 16, height: 16)
                         Text(
                             questions.count == 1
                                 ? OrbitL10n.fmtKey(
@@ -110,18 +144,11 @@ struct OrbitMacStepItemRow: View, Equatable {
                         .font(.system(size: 13))
                         .foregroundStyle(palette.fgMuted)
                     }
-                    .padding(.vertical, 2)
+                    .frame(minHeight: 24)
                 }
 
             default:
                 EmptyView()
-            }
-        }
-        .onAppear {
-            guard !initializedExpansion else { return }
-            initializedExpansion = true
-            if autoExpandError && isFailedOrDeniedTool {
-                isExpanded = true
             }
         }
         .onChange(of: autoExpandError) { _, shouldOpen in
@@ -183,10 +210,10 @@ struct OrbitMacStepItemRow: View, Equatable {
                 guard !trimmed.isEmpty else { return }
                 toggleRowExpansion()
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     OrbitMacPulsingLucideIcon(
                         glyph: .brain,
-                        size: 13,
+                        size: 14,
                         isActive: isActivelyThinking && !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
                     )
                     .foregroundStyle(
@@ -196,7 +223,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                             in: palette
                         )
                     )
-                    .frame(width: 14, height: 14)
+                    .frame(width: 16, height: 16)
 
                     highlightedInlineLabel(
                         label,
@@ -214,27 +241,35 @@ struct OrbitMacStepItemRow: View, Equatable {
                         OrbitMacDisclosureChevron(
                             isExpanded: open,
                             isHovered: isRowHovered,
-                            size: 9
+                            size: 10
                         )
                     }
                 }
-                .padding(.vertical, 2)
+                .frame(minHeight: 24)
                 .contentShape(Rectangle())
             }
             .buttonStyle(OrbitMacTactilePlainButtonStyle())
             .orbitPointingHandCursor(!trimmed.isEmpty)
             .onHover { hovering in
-                isRowHovered = hovering
+                if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                    return
+                }
+                if isRowHovered != hovering {
+                    isRowHovered = hovering
+                }
             }
             .zIndex(1)
 
-            OrbitMacCollapsibleRegion(isExpanded: open) {
+            OrbitMacCollapsibleRegion(
+                isExpanded: open,
+                resetIdentity: OrbitMacStageLogic.timelineItemSeq(item)
+            ) {
                 ZStack(alignment: .topTrailing) {
                     OrbitMacBoundedScrollBox(maxHeight: 210) {
                         Text(
                             OrbitMacStageMarkdownView.highlightedPlainAttributedString(
                                 trimmed,
-                                fontSize: max(12, round(density.readingFontSize - 2)),
+                                fontSize: max(13, round(density.readingFontSize - 2)),
                                 highlightQuery: highlightQuery
                             )
                         )
@@ -247,8 +282,8 @@ struct OrbitMacStepItemRow: View, Equatable {
                     OrbitMacStageCopyButton(text: trimmed)
                 }
                 .clipped()
-                .padding(.leading, 20)
-                .padding(.top, 5)
+                .padding(.leading, 24)
+                .padding(.top, 6)
             }
         }
     }
@@ -262,11 +297,11 @@ struct OrbitMacStepItemRow: View, Equatable {
             let open = effectiveIsExpanded
             VStack(alignment: .leading, spacing: 0) {
                 if isShort {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: "text.bubble")
-                            .font(.system(size: 11, weight: .regular))
+                            .font(.system(size: 12, weight: .regular))
                             .foregroundStyle(palette.fgMuted)
-                            .frame(width: 14)
+                            .frame(width: 16)
                         OrbitMacStageMarkdownView(
                             blocks: blocks,
                             fallbackText: trimmed,
@@ -279,13 +314,14 @@ struct OrbitMacStepItemRow: View, Equatable {
                         )
                         .equatable()
                     }
+                    .frame(minHeight: 24)
                 } else {
                     Button {
                         toggleRowExpansion()
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             Image(systemName: "text.bubble")
-                                .font(.system(size: 11, weight: .regular))
+                                .font(.system(size: 12, weight: .regular))
                                 .foregroundStyle(
                                     OrbitStageTraceHierarchy.stepIconForeground(
                                         isHovered: isRowHovered,
@@ -293,7 +329,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                                         in: palette
                                     )
                                 )
-                                .frame(width: 14)
+                                .frame(width: 16)
                             highlightedInlineLabel(
                                 singleLine,
                                 fontSize: 13,
@@ -307,20 +343,28 @@ struct OrbitMacStepItemRow: View, Equatable {
                             OrbitMacDisclosureChevron(
                                 isExpanded: open,
                                 isHovered: isRowHovered,
-                                size: 9
+                                size: 10
                             )
                         }
-                        .padding(.vertical, 2)
+                        .frame(minHeight: 24)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
                     .orbitPointingHandCursor()
                     .onHover { hovering in
-                        isRowHovered = hovering
+                        if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                            return
+                        }
+                        if isRowHovered != hovering {
+                            isRowHovered = hovering
+                        }
                     }
                     .zIndex(1)
 
-                    OrbitMacCollapsibleRegion(isExpanded: open) {
+                    OrbitMacCollapsibleRegion(
+                        isExpanded: open,
+                        resetIdentity: OrbitMacStageLogic.timelineItemSeq(item)
+                    ) {
                         OrbitMacStageMarkdownView(
                             blocks: blocks,
                             fallbackText: trimmed,
@@ -457,7 +501,7 @@ struct OrbitMacStepItemRow: View, Equatable {
         }()
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
                 Button {
                     if step.hasExpandableDetail {
                         toggleRowExpansion()
@@ -471,7 +515,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                         router.onOpenSubagent(subagentTarget.id, subagentTarget.role)
                     }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         if let avatarInfo = subagentAvatarInfo {
                             OrbitSubagentAvatarView(
                                 seed: avatarInfo.seed,
@@ -483,14 +527,12 @@ struct OrbitMacStepItemRow: View, Equatable {
                         } else {
                             Group {
                                 if step.isRunning {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .scaleEffect(0.72)
+                                    OrbitMacActivitySpinner(.inline)
                                 } else if isError {
-                                    OrbitLucideIcon(.triangleAlert, size: 13)
+                                    OrbitLucideIcon(.triangleAlert, size: 14)
                                         .foregroundStyle(palette.danger)
                                 } else {
-                                    OrbitLucideIcon(OrbitMacStageLogic.lucideGlyph(for: step.iconKind), size: 13)
+                                    OrbitLucideIcon(OrbitMacStageLogic.lucideGlyph(for: step.iconKind), size: 14)
                                         .foregroundStyle(
                                             OrbitStageTraceHierarchy.stepIconForeground(
                                                 isHovered: isRowHovered,
@@ -500,7 +542,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                                         )
                                 }
                             }
-                            .frame(width: 14, height: 14)
+                            .frame(width: 16, height: 16)
                         }
 
                         Text(step.verb)
@@ -518,7 +560,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                         if !step.target.isEmpty {
                             highlightedInlineLabel(
                                 step.target,
-                                fontSize: 12,
+                                fontSize: 13,
                                 design: step.kind == .subagent ? .default : .monospaced,
                                 color: OrbitStageTraceHierarchy.stepTargetForeground(
                                     isHovered: isRowHovered,
@@ -533,7 +575,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                         if let meta = step.secondaryMeta, !meta.isEmpty {
                             highlightedInlineLabel(
                                 meta,
-                                fontSize: 11,
+                                fontSize: 13,
                                 design: .monospaced,
                                 color: OrbitStageTraceHierarchy.stepMetaForeground(in: palette)
                             )
@@ -551,14 +593,14 @@ struct OrbitMacStepItemRow: View, Equatable {
                                         .foregroundStyle(palette.removed)
                                 }
                             }
-                            .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
+                            .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
                             .fixedSize()
                             .layoutPriority(1)
                         }
 
                         if step.kind == .shell, !step.isRunning, let exitCode = step.exitCode, exitCode != 0 {
                             Text(OrbitL10n.fmt("exit %d", exitCode))
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
                                 .foregroundStyle(palette.danger)
                                 .fixedSize()
                                 .layoutPriority(1)
@@ -569,16 +611,21 @@ struct OrbitMacStepItemRow: View, Equatable {
                                 isExpanded: open,
                                 isError: isError,
                                 isHovered: isRowHovered,
-                                size: 9
+                                size: 10
                             )
                         }
                     }
-                    .padding(.vertical, 2)
+                    .frame(minHeight: 24)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in
-                    isRowHovered = hovering
+                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                        return
+                    }
+                    if isRowHovered != hovering {
+                        isRowHovered = hovering
+                    }
                 }
 
                 if isError, let askSide = effectiveAskSideQuestion {
@@ -627,10 +674,13 @@ struct OrbitMacStepItemRow: View, Equatable {
             }
             .zIndex(1)
 
-            OrbitMacCollapsibleRegion(isExpanded: open) {
+            OrbitMacCollapsibleRegion(
+                isExpanded: open,
+                resetIdentity: OrbitMacStageLogic.timelineItemSeq(item)
+            ) {
                 toolDetailBody(detail: detail, status: status, diffFiles: diffFiles, openPath: step.openPath)
-                    .padding(.leading, 20)
-                    .padding(.top, 5)
+                    .padding(.leading, 24)
+                    .padding(.top, 6)
             }
         }
     }

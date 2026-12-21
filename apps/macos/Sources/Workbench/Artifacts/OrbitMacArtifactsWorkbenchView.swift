@@ -620,8 +620,7 @@ struct OrbitMacArtifactsWorkbenchView: View {
                         }
                         resolve(true, true)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .disabled(isMcpConfirmLocked)
                 } else {
                     Button(OrbitL10n.tr("Allow")) {
@@ -635,8 +634,7 @@ struct OrbitMacArtifactsWorkbenchView: View {
                         }
                         resolve(true, false)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .disabled(isMcpConfirmLocked)
                 }
             }
@@ -680,8 +678,7 @@ struct OrbitMacArtifactsWorkbenchView: View {
                 store.sendPromptTextToComposer(prompt, autoSubmit: false)
                 mcpBridgeState.unboundToolFallback = nil
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
+            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
 
             Button {
                 mcpBridgeState.unboundToolFallback = nil

@@ -41,7 +41,7 @@ extension OrbitMacAutomationsView {
             if isLoadingAny && allTriggers.isEmpty {
                 OrbitMacSurfaceCard(cornerRadius: 10) {
                     HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                         Text(OrbitL10n.tr("Loading event triggers…"))
                             .font(.system(size: 13))
                             .foregroundStyle(palette.fgMuted)

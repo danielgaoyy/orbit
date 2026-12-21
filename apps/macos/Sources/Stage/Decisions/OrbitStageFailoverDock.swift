@@ -323,8 +323,7 @@ public struct OrbitMacStageFailoverDock: View {
     @ViewBuilder
     private func statusLeadingGlyph(for failover: OrbitStageFailoverState, tintColor: Color) -> some View {
         if failover.status == .switching || failover.status == .burstBackoff {
-            ProgressView()
-                .controlSize(.small)
+            OrbitMacActivitySpinner(.compact)
                 .frame(width: 14, height: 14)
         } else {
             Image(systemName: failover.status.isDangerTone ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath.circle.fill")
@@ -437,7 +436,7 @@ public struct OrbitMacStageFailoverDock: View {
                 } label: {
                     HStack(spacing: 5) {
                         if busyActionKey == "relogin" {
-                            ProgressView().controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                         } else {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 11, weight: .semibold))
@@ -445,8 +444,8 @@ public struct OrbitMacStageFailoverDock: View {
                         Text(OrbitL10n.fmt("Apply new login (%@)", detectedLabel))
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                .orbitPointingHandCursor(!isBusy)
                 .disabled(isBusy)
             } else if failover.status == .deliveryUncertain {
                 let targetCand = effectiveCandidates.first
@@ -467,7 +466,7 @@ public struct OrbitMacStageFailoverDock: View {
                 } label: {
                     HStack(spacing: 5) {
                         if busyActionKey == "reconcile:continue" || busyActionKey == "reconcile:resend" {
-                            ProgressView().controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                         }
                         Text(
                             targetCand != nil
@@ -476,8 +475,8 @@ public struct OrbitMacStageFailoverDock: View {
                         )
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                .orbitPointingHandCursor(!isBusy)
                 .disabled(isBusy)
 
                 Button {
@@ -489,7 +488,7 @@ public struct OrbitMacStageFailoverDock: View {
                 } label: {
                     HStack(spacing: 5) {
                         if busyActionKey == "reconcile:keep" {
-                            ProgressView().controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                         }
                         Text(OrbitL10n.tr("Keep original"))
                     }
@@ -509,7 +508,7 @@ public struct OrbitMacStageFailoverDock: View {
                 } label: {
                     HStack(spacing: 5) {
                         if busyActionKey == "reconcile:dismiss" {
-                            ProgressView().controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                         }
                         Text(OrbitL10n.tr("Dismiss"))
                     }
@@ -540,8 +539,8 @@ public struct OrbitMacStageFailoverDock: View {
                                     loading: busyActionKey == key
                                 )
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                            .orbitPointingHandCursor(!isBusy)
                             .disabled(isBusy)
                         } else {
                             Button {
@@ -570,8 +569,8 @@ public struct OrbitMacStageFailoverDock: View {
                             } label: {
                                 Label(OrbitL10n.tr("Sign in another & continue"), systemImage: "plus")
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                            .orbitPointingHandCursor(!isBusy)
                             .disabled(isBusy)
                         }
 
@@ -580,7 +579,7 @@ public struct OrbitMacStageFailoverDock: View {
                         } label: {
                             HStack(spacing: 5) {
                                 if busyActionKey == "refresh" {
-                                    ProgressView().controlSize(.mini)
+                                    OrbitMacActivitySpinner(.inline)
                                 } else {
                                     Image(systemName: "arrow.clockwise")
                                         .font(.system(size: 11))
@@ -624,7 +623,7 @@ public struct OrbitMacStageFailoverDock: View {
     private func candidateButtonLabel(text: String, remainingPercent: Double?, loading: Bool) -> some View {
         HStack(spacing: 5) {
             if loading {
-                ProgressView().controlSize(.mini)
+                OrbitMacActivitySpinner(.inline)
             } else {
                 Image(systemName: "arrow.left.arrow.right")
                     .font(.system(size: 11, weight: .semibold))

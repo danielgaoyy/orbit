@@ -4,7 +4,7 @@ import OrbitAppleDesign
 import OrbitCoreFFI
 import SwiftUI
 
-// MARK: - Custom Agents / Hermes Popover Section & Hover-Aware Model Picker Row Primitives
+// MARK: - Custom Agents / Hermes Popover Section & Restrained Option-A Popover Primitives
 
 extension OrbitMacModelEffortPopoverView {
     func acpAndHermesSection(palette: OrbitPalette) -> some View {
@@ -17,8 +17,8 @@ extension OrbitMacModelEffortPopoverView {
         let showCustomModelRow = !trimmedQuery.isEmpty
             && !models.contains(where: { $0.id.caseInsensitiveCompare(trimmedQuery) == .orderedSame })
 
-        return VStack(alignment: .leading, spacing: 6) {
-            // 1. Multi-Agent Harness Switcher Pills
+        return VStack(alignment: .leading, spacing: 5) {
+            // 1. Multi-Agent Harness Switcher Pills (only if > 1 custom agent installed)
             if canSwitchProvider && installedAcpAgents.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
@@ -47,7 +47,6 @@ extension OrbitMacModelEffortPopoverView {
                             }
                         }
                     }
-                    .padding(.horizontal, 10)
                 }
             }
 
@@ -59,7 +58,7 @@ extension OrbitMacModelEffortPopoverView {
                             isSelected: hermesSourceFilter.isEmpty,
                             height: 22,
                             horizontalPadding: 8,
-                            showSelectedBorder: hermesSourceFilter.isEmpty
+                            showSelectedBorder: false
                         ) {
                             hermesSourceFilter = ""
                             acpModelQuery = ""
@@ -77,7 +76,7 @@ extension OrbitMacModelEffortPopoverView {
                                 isSelected: isActive,
                                 height: 22,
                                 horizontalPadding: 8,
-                                showSelectedBorder: isActive,
+                                showSelectedBorder: false,
                                 tooltip: source.fullLabel
                             ) {
                                 hermesSourceFilter = source.value
@@ -92,7 +91,6 @@ extension OrbitMacModelEffortPopoverView {
                             }
                         }
                     }
-                    .padding(.horizontal, 10)
                 }
             }
 
@@ -104,26 +102,17 @@ extension OrbitMacModelEffortPopoverView {
                         .font(.system(size: 11))
                 }
                 .foregroundStyle(palette.fgSecondary)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 6)
             }
 
-            // 3. Search / Custom Model ID Input
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.fgFaint)
-                TextField(
-                    models.isEmpty
-                        ? OrbitL10n.tr("composer.customModelPlaceholder", defaultValue: "Custom model ID (e.g. provider:model)")
-                        : OrbitL10n.tr("composer.searchModels", defaultValue: "Filter models or enter custom ID…"),
-                    text: $acpModelQuery
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(palette.fgPrimary)
-                .disabled(isHermesBusy)
-                .onSubmit {
-                    guard !trimmedQuery.isEmpty, let targetAcpId = acpId else { return }
+            // 3. Shared Restrained Search / Custom Model ID Field
+            OrbitHeroPopoverSearchField(
+                placeholder: models.isEmpty
+                    ? OrbitL10n.tr("composer.customModelPlaceholder", defaultValue: "Custom model ID…")
+                    : OrbitL10n.tr("composer.searchModels", defaultValue: "Filter models or enter ID…"),
+                text: $acpModelQuery,
+                onSubmit: {
+                    guard !isHermesBusy, !trimmedQuery.isEmpty, let targetAcpId = acpId else { return }
                     OrbitMacModelEffortMenuController.commitAcpSelection(
                         store: store,
                         acpAgentId: targetAcpId,
@@ -132,194 +121,149 @@ extension OrbitMacModelEffortPopoverView {
                     acpModelQuery = ""
                     onDismiss()
                 }
-                if !acpModelQuery.isEmpty {
-                    Button {
-                        acpModelQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .orbitPointingHandCursor()
-                }
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 28)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(palette.recessed)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 0.5)
-            )
-            .padding(.horizontal, 10)
+            .disabled(isHermesBusy)
 
             // 4. Filtered Models + Custom Model ID Action
-            ScrollView(.vertical, showsIndicators: true) {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    if models.isEmpty && !showCustomModelRow {
-                        Text(
-                            OrbitL10n.tr(
-                                "composer.acpModelsPending",
-                                defaultValue: "Models load on first connect, or enter a custom model ID above."
-                            )
+            OrbitPopoverAdaptiveList(
+                itemCount: filtered.count + (showCustomModelRow ? 1 : 0) + ((models.isEmpty || filtered.isEmpty) && !showCustomModelRow ? 1 : 0),
+                maxVisibleItems: 7,
+                maxHeight: 230
+            ) {
+                if models.isEmpty && !showCustomModelRow {
+                    Text(
+                        OrbitL10n.tr(
+                            "composer.acpModelsPending",
+                            defaultValue: "Models load on first connect, or enter a custom model ID above."
                         )
+                    )
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 8)
+                } else if filtered.isEmpty && !showCustomModelRow {
+                    Text(OrbitL10n.tr("composer.noMatchingModels", defaultValue: "No matching models"))
                         .font(.system(size: 12))
-                        .foregroundStyle(palette.fgSecondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                    } else if filtered.isEmpty && !showCustomModelRow {
-                        Text(OrbitL10n.tr("composer.noMatchingModels", defaultValue: "No matching models"))
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.fgSecondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 10)
-                    } else {
-                        ForEach(filtered, id: \.id) { spec in
-                            let display = isHermes
-                                ? OrbitHermesAccountModels.formatModelDisplay(id: spec.id, label: spec.label)
-                                : OrbitHermesModelDisplay(
-                                    name: spec.label.isEmpty ? spec.id : spec.label,
-                                    source: "",
-                                    sourceLabel: "",
-                                    shortSource: ""
-                                )
-                            let isSelectedModel = activeProvider == .acp
-                                && activePresentation.acpAgentId == acpId
-                                && activePresentation.modelId?.caseInsensitiveCompare(spec.id) == .orderedSame
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 10)
+                } else {
+                    ForEach(filtered, id: \.id) { spec in
+                        let display = isHermes
+                            ? OrbitHermesAccountModels.formatModelDisplay(id: spec.id, label: spec.label)
+                            : OrbitHermesModelDisplay(
+                                name: spec.label.isEmpty ? spec.id : spec.label,
+                                source: "",
+                                sourceLabel: "",
+                                shortSource: ""
+                            )
+                        let isSelectedModel = activeProvider == .acp
+                            && activePresentation.acpAgentId == acpId
+                            && activePresentation.modelId?.caseInsensitiveCompare(spec.id) == .orderedSame
 
-                            OrbitModelPickerHoverRow(
-                                isSelected: isSelectedModel,
-                                cornerRadius: 7,
-                                disabled: isHermesBusy,
-                                tooltip: "\(display.name) (\(spec.id))"
-                            ) {
-                                guard let targetAcpId = acpId else { return }
-                                OrbitMacModelEffortMenuController.commitAcpSelection(
-                                    store: store,
-                                    acpAgentId: targetAcpId,
-                                    modelId: spec.id
-                                )
-                                acpModelQuery = ""
-                                onDismiss()
-                            } content: { _ in
-                                HStack(spacing: 6) {
-                                    Text(display.name)
-                                        .font(.system(size: 12, weight: isSelectedModel ? .semibold : .regular))
-                                        .foregroundStyle(palette.fgPrimary)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 6)
-                                    if isHermes && hermesSourceFilter.isEmpty && !display.shortSource.isEmpty {
-                                        Text(display.shortSource)
-                                            .font(.system(size: 10, weight: .medium))
-                                            .foregroundStyle(palette.fgMuted)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 2)
-                                            .background(palette.subtleFill, in: Capsule())
-                                    }
-                                    if isSelectedModel {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(palette.fgPrimary)
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                            }
-                        }
-                    }
-
-                    if showCustomModelRow, let targetAcpId = acpId {
                         OrbitModelPickerHoverRow(
-                            isSelected: false,
-                            cornerRadius: 7,
-                            disabled: isHermesBusy
+                            isSelected: isSelectedModel,
+                            cornerRadius: 8,
+                            disabled: isHermesBusy,
+                            tooltip: "\(display.name) (\(spec.id))"
                         ) {
+                            guard let targetAcpId = acpId else { return }
                             OrbitMacModelEffortMenuController.commitAcpSelection(
                                 store: store,
                                 acpAgentId: targetAcpId,
-                                modelId: trimmedQuery
+                                modelId: spec.id
                             )
                             acpModelQuery = ""
                             onDismiss()
                         } content: { _ in
                             HStack(spacing: 6) {
-                                Image(systemName: "plus.circle")
-                                    .font(.system(size: 12))
+                                Text(display.name)
+                                    .font(.system(size: 12.5, weight: isSelectedModel ? .semibold : .regular))
                                     .foregroundStyle(palette.fgPrimary)
-                                Text(
-                                    OrbitL10n.fmtKey(
-                                        "composer.hermesUseCustomModelFmt",
-                                        defaultValue: "Use custom model \"%@\"",
-                                        trimmedQuery
-                                    )
-                                )
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(palette.fgPrimary)
-                                .lineLimit(1)
-                                Spacer(minLength: 0)
+                                    .lineLimit(1)
+                                Spacer(minLength: 6)
+                                if isHermes && hermesSourceFilter.isEmpty && !display.shortSource.isEmpty {
+                                    Text(display.shortSource)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(palette.fgFaint)
+                                        .lineLimit(1)
+                                }
+                                if isSelectedModel {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(palette.fgPrimary)
+                                }
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
                         }
                     }
                 }
-                .padding(.horizontal, 6)
-            }
-            .frame(maxHeight: 230)
 
-            OrbitMacHairline()
+                if showCustomModelRow, let targetAcpId = acpId {
+                    OrbitModelPickerHoverRow(
+                        isSelected: false,
+                        cornerRadius: 8,
+                        disabled: isHermesBusy
+                    ) {
+                        OrbitMacModelEffortMenuController.commitAcpSelection(
+                            store: store,
+                            acpAgentId: targetAcpId,
+                            modelId: trimmedQuery
+                        )
+                        acpModelQuery = ""
+                        onDismiss()
+                    } content: { _ in
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus.circle")
+                                .font(.system(size: 12))
+                                .foregroundStyle(palette.fgPrimary)
+                            Text(
+                                OrbitL10n.fmtKey(
+                                    "composer.hermesUseCustomModelFmt",
+                                    defaultValue: "Use \"%@\"",
+                                    trimmedQuery
+                                )
+                            )
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                    }
+                }
+            }
+
+            OrbitHeroPopoverDivider()
 
             // 5. Credentials / Agent Harnesses Settings Shortcut
-            if isHermes {
-                OrbitModelPickerHoverRow(isSelected: false, cornerRadius: 7) {
-                    store.ui.settingsHostId = store.activeComposerHostId
-                    onDismiss()
-                    store.onOpenSettingsRequested?(.quotas)
-                } content: { _ in
-                    HStack(spacing: 7) {
-                        Image(systemName: "key.horizontal")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(palette.fgSecondary)
-                        Text(OrbitL10n.tr("Configure Hermes Credentials…"))
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(palette.fgPrimary)
-                        Spacer(minLength: 4)
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(palette.fgFaint)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+            OrbitModelPickerHoverRow(isSelected: false, cornerRadius: 8) {
+                store.ui.settingsHostId = store.activeComposerHostId
+                onDismiss()
+                store.onOpenSettingsRequested?(isHermes ? .quotas : .providers)
+            } content: { _ in
+                HStack(spacing: 7) {
+                    Image(systemName: isHermes ? "key.horizontal" : "slider.horizontal.3")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                    Text(
+                        isHermes
+                            ? OrbitL10n.tr("Configure Hermes Credentials…")
+                            : OrbitL10n.tr("composer.manageAcpAgents", defaultValue: "Manage Agent Harnesses…")
+                    )
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.fgPrimary)
+                    Spacer(minLength: 4)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.fgFaint)
                 }
-                .padding(.horizontal, 6)
-            } else {
-                OrbitModelPickerHoverRow(isSelected: false, cornerRadius: 7) {
-                    store.ui.settingsHostId = store.activeComposerHostId
-                    onDismiss()
-                    store.onOpenSettingsRequested?(.providers)
-                } content: { _ in
-                    HStack(spacing: 7) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(palette.fgSecondary)
-                        Text(OrbitL10n.tr("composer.manageAcpAgents", defaultValue: "Manage Agent Harnesses…"))
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(palette.fgPrimary)
-                        Spacer(minLength: 4)
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(palette.fgFaint)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
             }
         }
-        .padding(.top, 4)
     }
 
     private func uniqueHermesSources(
@@ -362,169 +306,151 @@ extension OrbitMacModelEffortPopoverView {
     }
 }
 
-// MARK: - Standard Model Row + Thinking Effort / Fast Mode Controls (Hover & Pointer Affordance)
+// MARK: - Equal-Standing Provider Tab Pill
 
-struct OrbitModelPickerStandardRowView: View {
+struct OrbitModelPickerProviderTab: View {
+    let provider: FfiProviderKind
+    let label: String
+    let isSelected: Bool
+    let expandEqually: Bool
+    let action: () -> Void
+
+    @Environment(\.orbitPalette) private var palette
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                OrbitProviderIcon(provider: provider, size: 12)
+                Text(label)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle((isSelected || isHovered) ? palette.fgPrimary : palette.fgSecondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: expandEqually ? .infinity : nil)
+            .frame(height: 24)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(palette.isDark ? Color.white.opacity(0.14) : Color.white)
+                        .shadow(color: Color.black.opacity(palette.isDark ? 0.25 : 0.08), radius: 2, x: 0, y: 1)
+                } else if isHovered {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(palette.subtleFill)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .orbitPointingHandCursor()
+        .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - Compact Bottom Segmented Thinking Effort Bar + Optional Fast Mode Row (Zero Header Label!)
+
+struct OrbitModelPickerBottomEffortFooter: View {
     let row: OrbitMacComposerLogic.ModelPickerRow
-    let indentLevel: Int
-    let isModelActive: Bool
-    let isExpanded: Bool
-    let activeEffort: FfiReasoningEffort?
+    let selectedEffort: FfiReasoningEffort?
     let isFastActive: Bool
-    let secondaryLabel: String?
-    let palette: OrbitPalette
-    let onCommitModel: (_ effortOverride: FfiReasoningEffort?) -> Void
-    let onToggleExpand: () -> Void
+    let onSelectEffort: (FfiReasoningEffort) -> Void
     let onToggleFastMode: () -> Void
 
-    @State private var isRowHovered: Bool = false
-    @State private var isFlyoutButtonHovered: Bool = false
+    @Environment(\.orbitPalette) private var palette
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Button {
-                    onCommitModel(nil)
-                } label: {
+            if !row.thinkingOptions.isEmpty {
+                HStack(spacing: 2) {
+                    ForEach(row.thinkingOptions, id: \.effort) { option in
+                        let isSelected = selectedEffort == option.effort
+                        let tooltip = (option.description?.isEmpty == false)
+                            ? (option.description ?? "")
+                            : OrbitMacComposerLogic.effortDescription(option.effort)
+
+                        OrbitModelPickerEffortSegment(
+                            label: OrbitMacComposerLogic.effortLabel(option.effort, compact: true),
+                            isSelected: isSelected,
+                            tooltip: tooltip
+                        ) {
+                            onSelectEffort(option.effort)
+                        }
+                    }
+                }
+                .padding(2)
+                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if row.supportsFastMode {
+                OrbitModelPickerHoverRow(
+                    isSelected: false,
+                    cornerRadius: 8,
+                    tooltip: OrbitL10n.tr("composer.fastModeDesc", defaultValue: "Faster output, higher quota usage")
+                ) {
+                    onToggleFastMode()
+                } content: { _ in
                     HStack(spacing: 6) {
-                        if isModelActive {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(isFastActive ? palette.fgPrimary : palette.fgMuted)
+                        Text(OrbitL10n.tr("Fast Mode"))
+                            .font(.system(size: 12, weight: isFastActive ? .semibold : .regular))
+                            .foregroundStyle(palette.fgPrimary)
+                        Spacer(minLength: 4)
+                        if isFastActive {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(palette.fgPrimary)
-                                .frame(width: 14)
-                        } else {
-                            Color.clear.frame(width: 14, height: 14)
                         }
-
-                        Text(row.label)
-                            .font(.system(size: 13, weight: isModelActive ? .semibold : .regular))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 4)
                     }
-                    .contentShape(Rectangle())
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
                 }
-                .buttonStyle(.plain)
-                .orbitPointingHandCursor()
-
-                if row.hasFlyout {
-                    Button(action: onToggleExpand) {
-                        HStack(spacing: 3) {
-                            if let secondaryLabel {
-                                Text(secondaryLabel)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(
-                                        (isModelActive || isExpanded || isFlyoutButtonHovered)
-                                            ? palette.fgPrimary
-                                            : palette.fgSecondary
-                                    )
-                            }
-                            Image(systemName: isExpanded ? "chevron.up" : "slider.horizontal.3")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule().fill(
-                                isExpanded || isFlyoutButtonHovered
-                                    ? palette.activeRowFill
-                                    : palette.subtleFill
-                            )
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .orbitPointingHandCursor()
-                    .onHover { isFlyoutButtonHovered = $0 }
-                    .help(OrbitL10n.tr("composer.thinkingHeader", defaultValue: "Thinking"))
-                }
-            }
-            .padding(.leading, indentLevel > 0 ? 18 : 6)
-            .padding(.trailing, 6)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(
-                        isModelActive
-                            ? palette.activeRowFill
-                            : (isRowHovered ? palette.subtleFill : Color.clear)
-                    )
-            )
-            .onHover { isRowHovered = $0 }
-            .help(row.description.isEmpty ? row.label : row.description)
-
-            if row.hasFlyout && isExpanded {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !row.thinkingOptions.isEmpty {
-                        HStack(spacing: 4) {
-                            ForEach(row.thinkingOptions, id: \.effort) { option in
-                                let isEffortSelected = isModelActive && activeEffort == option.effort
-                                let tooltip = (option.description?.isEmpty == false)
-                                    ? (option.description ?? "")
-                                    : OrbitMacComposerLogic.effortDescription(option.effort)
-                                OrbitModelPickerHoverRow(
-                                    isSelected: isEffortSelected,
-                                    cornerRadius: 6,
-                                    unselectedFill: palette.subtleFill,
-                                    tooltip: tooltip
-                                ) {
-                                    onCommitModel(option.effort)
-                                } content: { isHovered in
-                                    Text(OrbitMacComposerLogic.effortLabel(option.effort, compact: true))
-                                        .font(.system(size: 11, weight: isEffortSelected ? .semibold : .medium))
-                                        .foregroundStyle(
-                                            (isEffortSelected || isHovered) ? palette.fgPrimary : palette.fgSecondary
-                                        )
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                }
-                            }
-                        }
-                    }
-
-                    if row.supportsFastMode {
-                        let fastChecked = isModelActive && isFastActive
-                        OrbitModelPickerHoverRow(
-                            isSelected: fastChecked,
-                            cornerRadius: 6,
-                            unselectedFill: palette.subtleFill.opacity(0.6),
-                            tooltip: OrbitL10n.tr("composer.fastModeDesc", defaultValue: "Faster output, higher quota usage")
-                        ) {
-                            onToggleFastMode()
-                        } content: { _ in
-                            HStack(spacing: 6) {
-                                Image(systemName: "bolt.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(fastChecked ? palette.fgPrimary : palette.fgSecondary)
-                                Text(OrbitL10n.tr("Fast Mode"))
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(palette.fgPrimary)
-                                Spacer(minLength: 4)
-                                Text(
-                                    fastChecked
-                                        ? OrbitL10n.tr("composer.slashStateOn", defaultValue: "On")
-                                        : OrbitL10n.tr("composer.effortOff", defaultValue: "Off")
-                                )
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(fastChecked ? palette.fgPrimary : palette.fgMuted)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                        }
-                    }
-                }
-                .padding(.leading, indentLevel > 0 ? 34 : 24)
-                .padding(.trailing, 8)
-                .padding(.bottom, 4)
             }
         }
     }
 }
 
+private struct OrbitModelPickerEffortSegment: View {
+    let label: String
+    let isSelected: Bool
+    let tooltip: String
+    let action: () -> Void
+
+    @Environment(\.orbitPalette) private var palette
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle((isSelected || isHovered) ? palette.fgPrimary : palette.fgSecondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .frame(height: 24)
+                .background {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(palette.isDark ? Color.white.opacity(0.14) : Color.white)
+                            .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.08), radius: 2, x: 0, y: 1)
+                    } else if isHovered {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(palette.subtleFill)
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .orbitPointingHandCursor()
+        .onHover { isHovered = $0 }
+        .help(tooltip)
+    }
+}
+
 struct OrbitModelPickerHoverRow<Content: View>: View {
     let isSelected: Bool
-    var cornerRadius: CGFloat = 7
+    var cornerRadius: CGFloat = 8
     var unselectedFill: Color = .clear
     var disabled: Bool = false
     var tooltip: String? = nil

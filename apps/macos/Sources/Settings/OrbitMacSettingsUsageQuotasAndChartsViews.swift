@@ -178,7 +178,7 @@ struct OrbitSettingsQuotaProviderCard: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(palette.fgSecondary)
                 Spacer()
-                Text(parsed.window.unknown ? "—" : "\(Int(remaining.rounded()))% left")
+                Text(parsed.window.unknown ? "—" : OrbitL10n.fmt("%d%% left", Int(remaining.rounded())))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(barColor)
             }
@@ -187,7 +187,7 @@ struct OrbitSettingsQuotaProviderCard: View {
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(palette.subtleFill)
-                    if !parsed.window.unknown {
+                    if !parsed.window.unknown && Int(remaining.rounded()) > 0 {
                         Capsule()
                             .fill(barColor)
                             .frame(width: max(4, geo.size.width * CGFloat(remaining / 100.0)))

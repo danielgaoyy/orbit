@@ -145,27 +145,25 @@ struct OrbitInstructionsAndPathRulesTab: View {
         OrbitSettingsScrollContainer(highlightedSettingId: highlightedSettingId, jumpNonce: jumpNonce) {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    HStack(spacing: 2) {
-                        modeSegmentButton(
-                            item: .instructions,
-                            anchorId: "settings.subTabInstructions"
-                        )
-                        modeSegmentButton(
-                            item: .pathRules,
-                            anchorId: "settings.subTabRules"
-                        )
+                    Picker("", selection: $mode) {
+                        Text(OrbitInstructionsSubMode.instructions.title)
+                            .tag(OrbitInstructionsSubMode.instructions)
+                        Text(OrbitInstructionsSubMode.pathRules.title)
+                            .tag(OrbitInstructionsSubMode.pathRules)
                     }
-                    .padding(2)
-                    .background(palette.recessed, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(maxWidth: 320)
+                    .orbitSettingsScrollAnchor(
+                        mode == .instructions ? "settings.subTabInstructions" : "settings.subTabRules",
+                        highlightedId: highlightedSettingId
                     )
 
                     Spacer()
 
                     if isLoading || isSavingFile {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     }
 
                     if mode == .instructions {
@@ -188,8 +186,7 @@ struct OrbitInstructionsAndPathRulesTab: View {
                         } label: {
                             Label(OrbitL10n.tr("New Rule"), systemImage: "plus")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     }
                 }
                 .padding(.horizontal, 18)
@@ -306,25 +303,6 @@ struct OrbitInstructionsAndPathRulesTab: View {
         }
     }
 
-    private func modeSegmentButton(item: OrbitInstructionsSubMode, anchorId: String) -> some View {
-        let isSelected = mode == item
-        return Button {
-            mode = item
-        } label: {
-            Text(item.title)
-                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(isSelected ? palette.elevated : Color.clear)
-                )
-        }
-        .buttonStyle(.plain)
-        .orbitSettingsScrollAnchor(anchorId, highlightedId: highlightedSettingId)
-    }
-
     private var instructionsSplitPane: some View {
         HSplitView {
             List(selection: fileSelectionBinding) {
@@ -406,8 +384,7 @@ struct OrbitInstructionsAndPathRulesTab: View {
                                 _ = await saveInstructionFile(hostId: h, cwd: c, path: path, forceOverwrite: false)
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                         .keyboardShortcut("s", modifiers: .command)
                         .disabled(isSavingFile || (!isDirty && fileExistsOnDisk))
                     }
@@ -436,8 +413,7 @@ struct OrbitInstructionsAndPathRulesTab: View {
                                     await resolvePendingDirtyNavigation(pending, saveFirst: true)
                                 }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                             .disabled(isSavingFile)
                         }
                         .padding(.horizontal, 12)

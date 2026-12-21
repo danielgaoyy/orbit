@@ -228,6 +228,10 @@ extension OrbitMacAppStore {
         timelineDrainToken &+= 1
         timelineDrainTask?.cancel()
         timelineDrainTask = nil
+        appLifecycleSequence &+= 1
+        appLifecycleTask?.cancel()
+        appLifecycleTask = nil
+        isAppCoreInBackground = false
         pendingTimelineInvalidations.removeAll()
         lastObservedActiveStagePermissionCount = 0
         lastObservedActiveInsightsSubagents.removeAll()
@@ -496,6 +500,41 @@ extension OrbitMacAppStore {
                 return Self.isConversationActiveUnderUnreadFilter(item)
             }
             return true
+        }
+
+        func findSelectableConversation(hostId: String, agentId: String) -> FfiSidebarConversation? {
+            guard let sidebar else { return nil }
+            if let hit = sidebar.needsAttention.first(where: { $0.hostId == hostId && $0.agent.agentId == agentId }),
+               isSelectable(hit) {
+                return hit
+            }
+            if let hit = sidebar.pinnedConversations.first(where: { $0.hostId == hostId && $0.agent.agentId == agentId }),
+               isSelectable(hit) {
+                return hit
+            }
+            for project in sidebar.projects where project.hostId == hostId {
+                if let hit = project.unclassifiedConversations.first(where: { $0.agent.agentId == agentId }),
+                   isSelectable(hit) {
+                    return hit
+                }
+                for ws in project.workspaces {
+                    if let hit = ws.conversations.first(where: { $0.agent.agentId == agentId }),
+                       isSelectable(hit) {
+                        return hit
+                    }
+                }
+                if let hit = project.conversations.first(where: { $0.agent.agentId == agentId }),
+                   isSelectable(hit) {
+                    return hit
+                }
+            }
+            return nil
+        }
+
+        if let saved = windowPreferences?.lastSelectedSession,
+           let restored = findSelectableConversation(hostId: saved.hostId, agentId: saved.agentId) {
+            selectSession(hostId: restored.hostId, agentId: restored.agent.agentId)
+            return
         }
 
         if let firstAttention = sidebar?.needsAttention.first(where: isSelectable) {

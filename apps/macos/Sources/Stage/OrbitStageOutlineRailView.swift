@@ -475,18 +475,6 @@ private struct OrbitOutlineTickRow: View, Equatable {
     }
 
     private var tickFillColor: Color {
-        if entry.hasError {
-            switch metrics.emphasis {
-            case .hovered, .jumping, .active:
-                return palette.danger
-            case .neighborNear:
-                return palette.danger.opacity(0.84)
-            case .neighborFar:
-                return palette.danger.opacity(0.70)
-            case .resting:
-                return palette.danger.opacity(0.62)
-            }
-        }
         switch metrics.emphasis {
         case .hovered:
             return palette.fgPrimary
@@ -622,22 +610,6 @@ private struct OrbitOutlineGlidingPreviewCard: View, Equatable {
                 .truncationMode(.tail)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
-
-            if entry.hasError || entry.hasDiff {
-                Circle()
-                    .fill(
-                        entry.hasError
-                            ? palette.danger
-                            : palette.direct.opacity(0.85)
-                    )
-                    .frame(width: 5, height: 5)
-                    .padding(.top, 5.5)
-            } else if !entry.isLoaded {
-                Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-                    .padding(.top, 3)
-            }
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
@@ -763,20 +735,6 @@ private struct OrbitOutlineEarlierRow: View, Equatable {
                     .truncationMode(.tail)
 
                 Spacer(minLength: 4)
-
-                if entry.hasError {
-                    Circle()
-                        .fill(palette.danger)
-                        .frame(width: 5, height: 5)
-                } else if entry.hasDiff {
-                    Circle()
-                        .fill(palette.direct.opacity(0.85))
-                        .frame(width: 5, height: 5)
-                } else if !entry.isLoaded {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                }
             }
             .padding(.horizontal, 7)
             .frame(height: OrbitStageOutlineLayout.popoverRowHeight)

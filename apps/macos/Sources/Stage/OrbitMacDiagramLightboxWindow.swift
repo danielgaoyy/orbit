@@ -474,7 +474,7 @@ private struct OrbitMacDiagramLightboxContentView: View {
                                 .offset(effectivePan)
                                 .frame(width: proxy.size.width, height: proxy.size.height)
                         } else {
-                            ProgressView()
+                            OrbitMacActivitySpinner(.regular)
                         }
                     }
                     .contentShape(Rectangle())

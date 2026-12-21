@@ -591,7 +591,9 @@ struct OrbitOverviewGoalRow: View {
                     Text(goal.objective)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(OrbitMacGlassVibrancy.primaryLabel)
-                        .lineLimit(2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(goal.objective)
 
                     HStack(spacing: 5) {
                         Image(systemName: "target")

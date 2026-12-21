@@ -665,7 +665,7 @@ extension OrbitMacReviewWorkbenchView {
     ) -> some View {
         HStack(spacing: 8) {
             if loadingUntrackedPaths.contains(file.path) {
-                ProgressView().controlSize(.small)
+                OrbitMacActivitySpinner(.compact)
                 Text(OrbitL10n.tr("Loading untracked file preview…"))
                     .font(.system(size: 13))
                     .foregroundStyle(palette.fgMuted)

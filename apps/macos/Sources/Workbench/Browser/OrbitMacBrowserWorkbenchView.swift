@@ -240,8 +240,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
                     } label: {
                         Text(isOpeningTunnel ? OrbitL10n.tr("Tunneling…") : OrbitL10n.tr("Open Tunnel"))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .disabled(isOpeningTunnel)
                 }
                 .padding(.horizontal, 10)
@@ -459,9 +458,7 @@ public struct OrbitMacBrowserWorkbenchView: View {
             // Borderless Quiet Smart URL Capsule (`⌘L`)
             HStack(spacing: 5) {
                 if mode == .preview && navController.isLoading {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.75)
+                    OrbitMacActivitySpinner(.inline)
                 } else {
                     Image(systemName: mode == .liveCdp ? "display" : "globe")
                         .font(.system(size: 11))

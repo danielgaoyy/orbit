@@ -170,7 +170,7 @@ public struct OrbitAccountLoginSheet: View {
                     Button(OrbitL10n.tr("Done")) {
                         onDismiss()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .disabled(isSwitchingAfterLogin)
                 } else {
                     Button(OrbitL10n.tr("Cancel")) {
@@ -182,6 +182,7 @@ public struct OrbitAccountLoginSheet: View {
         }
         .padding(22)
         .frame(width: 480)
+        .orbitSheetBackdropDismissDisabled(isSubmittingCode || isSwitchingAfterLogin)
         .task(id: request.id) {
             customLabelDraft = request.label ?? ""
             await startLoginSession()
@@ -219,7 +220,7 @@ public struct OrbitAccountLoginSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 if isStarting && loginSession == nil {
                     HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                         Text(OrbitL10n.tr("Initializing guided login session on host…"))
                             .font(.system(size: 13))
                             .foregroundStyle(palette.fgSecondary)
@@ -241,7 +242,7 @@ public struct OrbitAccountLoginSheet: View {
                     }
                     if isSwitchingAfterLogin {
                         HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                             Text(OrbitL10n.tr("Switching conversation to new account…"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
@@ -324,8 +325,7 @@ public struct OrbitAccountLoginSheet: View {
                                 } label: {
                                     Label(OrbitL10n.tr("Open Sign-In in Browser"), systemImage: "safari")
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
+                                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
 
                                 Button {
                                     OrbitSettingsPasteboard.copy(authUrl)
@@ -371,18 +371,18 @@ public struct OrbitAccountLoginSheet: View {
                                     Task { @MainActor in await submitCodeOrKey() }
                                 } label: {
                                     if isSubmittingCode {
-                                        ProgressView().controlSize(.small)
+                                        OrbitMacActivitySpinner(.compact)
                                     } else {
                                         Text(OrbitL10n.tr("Submit"))
                                     }
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                                 .disabled(isSubmittingCode || codeOrKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
                         }
                     } else if isWaiting {
                         HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                             Text(OrbitL10n.tr("Waiting for browser authorization to finish…"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(palette.fgSecondary)

@@ -452,8 +452,7 @@ public struct OrbitMacFilesExplorerView: View {
                 Button(action.title) {
                     commitInlineAction(scope: scope)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(isMutatingEntry || inlineDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 

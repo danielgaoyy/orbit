@@ -39,9 +39,7 @@ struct OrbitMacCompactionMilestoneRow: View {
                 .frame(height: 0.5)
             HStack(spacing: 6) {
                 if isCompacting {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.72)
+                    OrbitMacActivitySpinner(.inline)
                 } else {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.system(size: 11, weight: .medium))
@@ -329,9 +327,7 @@ struct OrbitMacNoticeRow: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 8) {
                 if isLiveRetrying {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.75)
+                    OrbitMacActivitySpinner(.inline)
                         .frame(width: 13, height: 13)
                         .padding(.top, 1.5)
                 } else {

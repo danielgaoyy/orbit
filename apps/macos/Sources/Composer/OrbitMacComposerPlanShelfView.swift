@@ -405,7 +405,16 @@ public struct OrbitMacComposerPlanShelfView: View {
                             .help(OrbitL10n.tr("Dismiss Plan Checklist"))
                         }
                     }
-                    .background(isHeaderHovered && !hasPendingDecisions ? palette.subtleFill.opacity(0.55) : Color.clear)
+                    .background(
+                        isHeaderHovered && !hasPendingDecisions ? palette.subtleFill.opacity(0.55) : Color.clear,
+                        in: UnevenRoundedRectangle(
+                            topLeadingRadius: 16,
+                            bottomLeadingRadius: isOpen ? 0 : 16,
+                            bottomTrailingRadius: isOpen ? 0 : 16,
+                            topTrailingRadius: 16,
+                            style: .continuous
+                        )
+                    )
                     .onHover { isHeaderHovered = $0 }
 
                     // Expanded Checklist Body (bottom-anchored so checklist rows stay motionless
@@ -416,7 +425,7 @@ public struct OrbitMacComposerPlanShelfView: View {
                         resetIdentity: scope,
                         showTopHairline: true
                     ) {
-                        ScrollView(.vertical, showsIndicators: true) {
+                        OrbitMacBoundedScrollBox(maxHeight: 176) {
                             VStack(alignment: .leading, spacing: 5) {
                                 ForEach(plan.rows) { row in
                                     OrbitMacPlanStepRowView(
@@ -429,10 +438,10 @@ public struct OrbitMacComposerPlanShelfView: View {
                             .padding(.horizontal, 13)
                             .padding(.vertical, 9)
                         }
-                        .frame(maxHeight: 176)
                     }
                 }
                 .opacity(hasPendingDecisions ? 0.72 : 1.0)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .orbitLiquidGlassSurface(cornerRadius: 16)
                 .padding(.bottom, bottomSpacing)
                 .environment(\.orbitPalette, palette)
@@ -614,9 +623,7 @@ private struct OrbitMacPlanStepRowView: View, Equatable {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.fgPrimary)
             } else {
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.72)
+                OrbitMacActivitySpinner(.inline)
             }
         case .waiting:
             Image(systemName: "clock")

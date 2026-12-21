@@ -519,9 +519,7 @@ struct OrbitMacStageFindBar: View {
     var body: some View {
         HStack(spacing: 6) {
             if isSearchingRemote || isPaginatingToMatch {
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.75)
+                OrbitMacActivitySpinner(.inline)
                     .frame(width: 13, height: 13)
             } else {
                 Image(systemName: "magnifyingglass")

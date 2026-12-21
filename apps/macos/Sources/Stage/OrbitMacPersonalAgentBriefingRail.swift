@@ -262,7 +262,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                 } label: {
                                     HStack(spacing: 4) {
                                         if isApprovingLowRiskBatch {
-                                            ProgressView().controlSize(.mini)
+                                            OrbitMacActivitySpinner(.inline)
                                         }
                                         Text(OrbitL10n.fmt("Approve %d Low-Risk", lowRiskBatchTotal))
                                             .font(.system(size: 11, weight: .semibold))
@@ -509,7 +509,7 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                     ) {
                         if activityController.isLoading(for: activeActivityHostId) && filteredActivity.isEmpty {
                             HStack(spacing: 6) {
-                                ProgressView().controlSize(.mini)
+                                OrbitMacActivitySpinner(.inline)
                                 Text(OrbitL10n.tr("Loading router activity…"))
                                     .font(.system(size: 12))
                                     .foregroundStyle(OrbitMacGlassVibrancy.tertiaryLabel)

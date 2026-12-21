@@ -612,33 +612,25 @@ struct OrbitMacBoundedScrollBox<Content: View>: View {
     }
 
     var body: some View {
-        let activeAxes: Axis.Set = {
-            var axes: Axis.Set = []
-            if isVerticallyScrollable {
-                axes.insert(.vertical)
-            }
-            if allowsHorizontalScroll {
-                axes.insert(.horizontal)
-            }
-            return axes
-        }()
-
         OrbitMacClampedHeightLayout(maxHeight: maxHeight, useBoundedProposal: isVerticallyScrollable) {
             Group {
-                if activeAxes.isEmpty {
+                if !isVerticallyScrollable && !allowsHorizontalScroll {
                     content()
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                         .background(heightProbe)
                 } else {
-                    ScrollView(activeAxes, showsIndicators: true) {
+                    OrbitNestedDisclosureScrollViewRepresentable(
+                        allowsVerticalScroll: isVerticallyScrollable,
+                        allowsHorizontalScroll: allowsHorizontalScroll,
+                        maxHeight: maxHeight
+                    ) {
                         content()
-                            .fixedSize(horizontal: false, vertical: true)
+                            .fixedSize(horizontal: allowsHorizontalScroll, vertical: true)
                             .frame(maxWidth: allowsHorizontalScroll ? nil : .infinity, alignment: .topLeading)
                             .background(heightProbe)
                     }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(height: isVerticallyScrollable ? maxHeight : nil, alignment: .top)
+                    .frame(height: isVerticallyScrollable ? maxHeight : measuredHeight, alignment: .top)
                 }
             }
         }
@@ -653,6 +645,265 @@ struct OrbitMacBoundedScrollBox<Content: View>: View {
                     recordHeight(next)
                 }
         }
+    }
+}
+
+/// Flipped `NSView` container hosting an `NSHostingView` so nested disclosure content starts
+/// pinned at the top edge (`y = 0`) without subclassing non-open `NSHostingView`.
+@MainActor
+private final class OrbitDisclosureFlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Native `NSScrollView` for bounded disclosure boxes (multi-step logs, command output, diffs):
+/// - Shows a crisp overlay scrollbar whenever scrollable (`autohidesScrollers = false`, zero ugly track box).
+/// - Disables rubber-band spillover (`elasticity = .none`).
+/// - Locks active trackpad/momentum scroll gestures to the inner box so scrolling inside a diff
+///   or log never drags the outer conversation stream along with it, while still forwarding fresh
+///   gestures that begin already at an edge.
+@MainActor
+final class OrbitNestedDisclosureNSScrollView: NSScrollView {
+    var allowsVerticalScroll: Bool = false
+    var allowsHorizontalScroll: Bool = false
+    var onLayoutSync: (() -> Void)?
+    private(set) var isOwningVerticalGesture: Bool = false
+    private(set) var isOwningHorizontalGesture: Bool = false
+    private var didFlashOnScrollable: Bool = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configure()
+    }
+
+    override func layout() {
+        super.layout()
+        onLayoutSync?()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        drawsBackground = false
+        borderType = .noBorder
+        automaticallyAdjustsContentInsets = false
+        contentInsets = NSEdgeInsetsZero
+        scrollerStyle = .overlay
+        autohidesScrollers = false
+        verticalScrollElasticity = .none
+        horizontalScrollElasticity = .none
+        wantsLayer = true
+    }
+
+    func syncScrollCapabilities(vertical: Bool, horizontal: Bool) {
+        let becameVerticallyScrollable = vertical && !allowsVerticalScroll
+        allowsVerticalScroll = vertical
+        allowsHorizontalScroll = horizontal
+        hasVerticalScroller = vertical
+        hasHorizontalScroller = horizontal
+        if !vertical {
+            isOwningVerticalGesture = false
+            didFlashOnScrollable = false
+        }
+        if !horizontal {
+            isOwningHorizontalGesture = false
+        }
+        if becameVerticallyScrollable && !didFlashOnScrollable {
+            didFlashOnScrollable = true
+            DispatchQueue.main.async { [weak self] in
+                self?.flashScrollers()
+            }
+        }
+    }
+
+    func canScrollVertically(deltaY: CGFloat) -> Bool {
+        guard allowsVerticalScroll, let doc = documentView, abs(deltaY) > 0.01 else { return false }
+        let maxY = max(0, doc.frame.height - contentView.bounds.height)
+        guard maxY > 0.5 else { return false }
+        let currentY = contentView.bounds.origin.y
+        // In AppKit scrollingDeltaY > 0 scrolls toward content top (smaller origin.y);
+        // scrollingDeltaY < 0 scrolls toward content bottom (larger origin.y).
+        return deltaY > 0 ? currentY > 0.5 : currentY < maxY - 0.5
+    }
+
+    func canScrollHorizontally(deltaX: CGFloat) -> Bool {
+        guard allowsHorizontalScroll, let doc = documentView, abs(deltaX) > 0.01 else { return false }
+        let maxX = max(0, doc.frame.width - contentView.bounds.width)
+        guard maxX > 0.5 else { return false }
+        let currentX = contentView.bounds.origin.x
+        return deltaX > 0 ? currentX > 0.5 : currentX < maxX - 0.5
+    }
+
+    /// Pure ownership policy exposed for unit testing gesture isolation without synthetic NSEvents.
+    static func shouldConsumeScroll(
+        canMoveInDirection: Bool,
+        isContinuationOfOwnedGesture: Bool,
+        isNewGesture: Bool
+    ) -> (consume: Bool, nextOwned: Bool) {
+        if isContinuationOfOwnedGesture {
+            return (true, true)
+        }
+        if isNewGesture && canMoveInDirection {
+            return (true, true)
+        }
+        return (false, false)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let isVerticalDominant = abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX)
+        let isMomentum = !event.momentumPhase.isEmpty
+        let isDiscrete = event.phase.isEmpty && event.momentumPhase.isEmpty
+        let isBegan = event.phase.contains(.began)
+        let isNewGesture = isBegan || isDiscrete
+        let isEnded = event.momentumPhase.contains(.ended)
+            || event.momentumPhase.contains(.cancelled)
+            || (!isMomentum && event.phase.contains(.cancelled))
+
+        if isVerticalDominant {
+            guard allowsVerticalScroll else {
+                super.scrollWheel(with: event)
+                return
+            }
+            let canMove = canScrollVertically(deltaY: event.scrollingDeltaY)
+            let decision = Self.shouldConsumeScroll(
+                canMoveInDirection: canMove,
+                isContinuationOfOwnedGesture: isOwningVerticalGesture && !isNewGesture,
+                isNewGesture: isNewGesture
+            )
+            isOwningVerticalGesture = isDiscrete || isEnded ? false : decision.nextOwned
+            if decision.consume {
+                // Consume inside this scroll view only; never bubble edge/momentum events outward.
+                if canMove {
+                    super.scrollWheel(with: event)
+                }
+            } else {
+                nextResponder?.scrollWheel(with: event)
+            }
+        } else {
+            guard allowsHorizontalScroll else {
+                nextResponder?.scrollWheel(with: event)
+                return
+            }
+            let canMove = canScrollHorizontally(deltaX: event.scrollingDeltaX)
+            let decision = Self.shouldConsumeScroll(
+                canMoveInDirection: canMove,
+                isContinuationOfOwnedGesture: isOwningHorizontalGesture && !isNewGesture,
+                isNewGesture: isNewGesture
+            )
+            isOwningHorizontalGesture = isDiscrete || isEnded ? false : decision.nextOwned
+            if decision.consume {
+                if canMove {
+                    super.scrollWheel(with: event)
+                }
+            } else {
+                nextResponder?.scrollWheel(with: event)
+            }
+        }
+    }
+}
+
+private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSViewRepresentable {
+    let allowsVerticalScroll: Bool
+    let allowsHorizontalScroll: Bool
+    let maxHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    final class Coordinator {
+        var hostingController: NSHostingController<Content>?
+        var allowsHorizontalScroll: Bool = false
+
+        @MainActor
+        func syncDocumentLayout(in scrollView: OrbitNestedDisclosureNSScrollView) {
+            guard let doc = scrollView.documentView as? OrbitDisclosureFlippedDocumentView,
+                  let hc = hostingController else {
+                return
+            }
+            let viewport = scrollView.contentSize
+            let measureWidth: CGFloat = allowsHorizontalScroll
+                ? 100_000
+                : max(viewport.width, 1)
+            let fit = hc.sizeThatFits(in: CGSize(width: measureWidth, height: 100_000))
+            let fitWidth = fit.width.isFinite ? min(ceil(fit.width), 100_000) : 0
+            let fitHeight = fit.height.isFinite ? min(ceil(fit.height), 100_000) : 0
+            let targetWidth = allowsHorizontalScroll
+                ? max(viewport.width, fitWidth, 1)
+                : max(viewport.width, 1)
+            let targetHeight = max(viewport.height, fitHeight, 1)
+            if abs(doc.frame.width - targetWidth) > 0.5 || abs(doc.frame.height - targetHeight) > 0.5 {
+                doc.setFrameSize(NSSize(width: targetWidth, height: targetHeight))
+            }
+            let targetHostFrame = NSRect(x: 0, y: 0, width: targetWidth, height: max(fitHeight, 1))
+            if hc.view.frame != targetHostFrame {
+                hc.view.frame = targetHostFrame
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> OrbitNestedDisclosureNSScrollView {
+        let scrollView = OrbitNestedDisclosureNSScrollView()
+        let doc = OrbitDisclosureFlippedDocumentView(frame: .zero)
+        let hc = NSHostingController(rootView: content())
+        hc.sizingOptions = []
+        doc.addSubview(hc.view)
+        context.coordinator.hostingController = hc
+        context.coordinator.allowsHorizontalScroll = allowsHorizontalScroll
+        scrollView.documentView = doc
+        scrollView.syncScrollCapabilities(
+            vertical: allowsVerticalScroll,
+            horizontal: allowsHorizontalScroll
+        )
+        let coordinator = context.coordinator
+        scrollView.onLayoutSync = { [weak scrollView, weak coordinator] in
+            guard let scrollView, let coordinator else { return }
+            coordinator.syncDocumentLayout(in: scrollView)
+        }
+        return scrollView
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView scrollView: OrbitNestedDisclosureNSScrollView,
+        context: Context
+    ) -> CGSize? {
+        guard let hc = context.coordinator.hostingController else { return nil }
+        let proposedWidth: CGFloat = {
+            if let w = proposal.width, w.isFinite, w > 1 {
+                return w
+            }
+            return max(scrollView.bounds.width, 1)
+        }()
+        let measureWidth: CGFloat = allowsHorizontalScroll
+            ? 100_000
+            : proposedWidth
+        let fitted = hc.sizeThatFits(in: CGSize(width: measureWidth, height: 100_000))
+        let naturalHeight = fitted.height.isFinite ? max(1, min(ceil(fitted.height), 100_000)) : 1
+        let resolvedHeight: CGFloat = {
+            let clamped = min(naturalHeight, maxHeight)
+            if allowsVerticalScroll, let h = proposal.height, h.isFinite, h > 1 {
+                return min(h, maxHeight)
+            }
+            return clamped
+        }()
+        return CGSize(width: proposedWidth, height: resolvedHeight)
+    }
+
+    func updateNSView(_ scrollView: OrbitNestedDisclosureNSScrollView, context: Context) {
+        scrollView.syncScrollCapabilities(
+            vertical: allowsVerticalScroll,
+            horizontal: allowsHorizontalScroll
+        )
+        context.coordinator.allowsHorizontalScroll = allowsHorizontalScroll
+        guard let hc = context.coordinator.hostingController else {
+            return
+        }
+        hc.rootView = content()
+        context.coordinator.syncDocumentLayout(in: scrollView)
     }
 }
 
@@ -702,7 +953,7 @@ struct OrbitMacLiveElapsedLabel: View {
         let elapsedMs = max(0, nowMs - startedAtMs)
         if elapsedMs >= 1_000 {
             Text(OrbitMacStageLogic.formatCompactDuration(ms: elapsedMs))
-                .font(.system(size: 12, weight: .regular).monospacedDigit())
+                .font(.system(size: 13, weight: .regular).monospacedDigit())
                 .foregroundStyle(palette.fgFaint)
         }
     }

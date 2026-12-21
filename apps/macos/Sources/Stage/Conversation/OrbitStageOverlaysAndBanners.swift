@@ -19,8 +19,7 @@ struct OrbitMacStageTopPaginationOverlay: View {
                 ? OrbitL10n.tr("Jumping to earlier turn…")
                 : OrbitL10n.tr("Loading earlier turns…")
             HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
+                OrbitMacActivitySpinner(.inline)
                 Text(label)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.fgSecondary)
@@ -208,8 +207,7 @@ struct OrbitMacStageSlowHydrationOverlay: View {
                         retryHydration()
                     } label: {
                         if isRetrying {
-                            ProgressView()
-                                .controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                         } else {
                             Text(OrbitL10n.tr("Retry"))
                                 .font(.system(size: 12, weight: .semibold))
@@ -424,16 +422,14 @@ struct OrbitMacStageLiveStallBanner: View {
                 triggerInterruptAndContinue()
             } label: {
                 if isInterrupting {
-                    ProgressView()
-                        .controlSize(.mini)
+                    OrbitMacActivitySpinner(.inline)
                 } else {
                     Text(OrbitL10n.tr("Interrupt & Continue"))
                         .font(.system(size: 12, weight: .semibold))
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(palette.warning)
-            .controlSize(.small)
+            .buttonStyle(OrbitMacProminentCapsuleButtonStyle(tint: palette.warning))
+            .orbitPointingHandCursor()
             .disabled(isInterrupting)
 
             Button(OrbitL10n.tr("Stop")) {
@@ -829,7 +825,9 @@ struct OrbitMacTurnFrameReporter: View {
 
     private func report(_ rect: CGRect) {
         anchorRegistry.update(turnKey: turnKey, frame: rect)
-        if let ctx = heightCacheContext, rect.height > 1.0 {
+        // Skip polluting persistent height cache with transient frames while user is live-resizing the window.
+        let isLiveResize = NSApp.keyWindow?.inLiveResize == true
+        if !isLiveResize, let ctx = heightCacheContext, rect.height > 1.0 {
             OrbitStageTurnHeightCache.shared.record(
                 height: rect.height,
                 scopeKey: ctx.scopeKey,

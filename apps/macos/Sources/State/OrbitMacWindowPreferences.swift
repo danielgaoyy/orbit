@@ -33,6 +33,8 @@ public final class OrbitMacWindowPreferences {
         static let terminalFontSizeDelta = "orbit.macos.terminalFontSizeDelta"
         static let editorWordWrap = "orbit.macos.editorWordWrap"
         static let showHiddenWorkspaceFiles = "orbit.macos.showHiddenWorkspaceFiles"
+        static let lastSelectedHostId = "orbit.macos.lastSelectedHostId"
+        static let lastSelectedAgentId = "orbit.macos.lastSelectedAgentId"
     }
 
     public enum DiffLayoutMode: String, CaseIterable, Equatable, Sendable {
@@ -200,6 +202,38 @@ public final class OrbitMacWindowPreferences {
 
     public func isOverviewSectionCollapsed(key: String) -> Bool {
         collapsedOverviewSections.contains(key)
+    }
+
+    /// Last real (non-optimistic) conversation selected by the user, restored on relaunch.
+    /// Intentionally `@ObservationIgnored` so switching conversations never invalidates preference observers.
+    public var lastSelectedSession: OrbitSessionScopeKey? {
+        guard let hostId = defaults.string(forKey: Keys.lastSelectedHostId)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              let agentId = defaults.string(forKey: Keys.lastSelectedAgentId)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !hostId.isEmpty,
+              !agentId.isEmpty,
+              !agentId.hasPrefix("opt_") else {
+            return nil
+        }
+        return OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+    }
+
+    public func saveLastSelectedSession(hostId: String, agentId: String) {
+        let h = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let a = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !h.isEmpty, !a.isEmpty, !a.hasPrefix("opt_") else { return }
+        if defaults.string(forKey: Keys.lastSelectedHostId) != h {
+            defaults.set(h, forKey: Keys.lastSelectedHostId)
+        }
+        if defaults.string(forKey: Keys.lastSelectedAgentId) != a {
+            defaults.set(a, forKey: Keys.lastSelectedAgentId)
+        }
+    }
+
+    public func clearLastSelectedSession() {
+        defaults.removeObject(forKey: Keys.lastSelectedHostId)
+        defaults.removeObject(forKey: Keys.lastSelectedAgentId)
     }
 
     public func toggleOverviewSection(key: String) {

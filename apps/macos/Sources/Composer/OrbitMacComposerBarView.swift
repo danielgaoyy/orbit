@@ -21,6 +21,7 @@ struct OrbitMacComposerBarView: View {
     @State var savedDraftBeforeHistory: String? = nil
     @State var lastEscapeTapUptime: TimeInterval = 0
     @State var pendingClipboardUploads: [OrbitComposerPendingClipboardUpload] = []
+    @State private var lastShelfScopeKey: String = ""
 
     init(
         store: OrbitMacAppStore,
@@ -98,51 +99,68 @@ struct OrbitMacComposerBarView: View {
         let hasContextTrayContent = !richAttachments.isEmpty
             || !pendingClipboardUploads.isEmpty
             || !inlineMentionRecords.isEmpty
-        let shelfVisibilitySignature = "\(store.isDraftNewSession)|\(activeStageStore != nil)|\(hasDockGoalRun)|\(!queuedPrompts.isEmpty)|\(voiceController.isRecording)"
+        let shelfScopeKey = store.isDraftNewSession
+            ? "__draft__"
+            : (activeScope?.storageKey ?? "__none__")
+        let isSameShelfScope = (shelfScopeKey == lastShelfScopeKey)
 
         VStack(alignment: .leading, spacing: 0) {
             // MARK: Top Shelves Above Floating Liquid Glass Composer Pill (740pt Column)
+            // Isolated wrapper observes ONLY `autocompleteState.isVisible` so opening `/` or `@`
+            // cleanly hides shelves behind the popup with zero layout shift and zero typing overhead.
+            OrbitMacComposerAutocompleteAwareShelves(autocompleteState: autocompleteState) {
+                VStack(alignment: .leading, spacing: 0) {
+                    if store.isDraftNewSession {
+                        OrbitMacComposerHeroHeaderView(store: store, preferences: preferences)
+                            .padding(.bottom, 8)
+                    }
 
-            if store.isDraftNewSession {
-                OrbitMacComposerHeroHeaderView(store: store, preferences: preferences)
-                    .padding(.bottom, 8)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
+                    if !store.isDraftNewSession, let stageStore = activeStageStore {
+                        OrbitMacComposerPlanShelfView(
+                            store: store,
+                            preferences: preferences,
+                            stageStore: stageStore,
+                            bottomSpacing: 8
+                        )
+                        .id(stageStore.scope.storageKey)
+                    }
 
-            if !store.isDraftNewSession, let stageStore = activeStageStore {
-                OrbitMacComposerPlanShelfView(
-                    store: store,
-                    preferences: preferences,
-                    stageStore: stageStore,
-                    bottomSpacing: 8
-                )
-                .id(stageStore.scope.storageKey)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
+                    if !store.isDraftNewSession, let scope = activeScope, hasDockGoalRun {
+                        OrbitMacComposerGoalShelfView(
+                            store: store,
+                            preferences: preferences,
+                            hostId: scope.hostId,
+                            agentId: scope.agentId,
+                            bottomSpacing: 8
+                        )
+                        .id("\(scope.hostId)::\(scope.agentId)")
+                    }
 
-            if !store.isDraftNewSession, let scope = activeScope, hasDockGoalRun {
-                OrbitMacComposerGoalShelfView(
-                    store: store,
-                    preferences: preferences,
-                    hostId: scope.hostId,
-                    agentId: scope.agentId,
-                    bottomSpacing: 8
-                )
-                .id("\(scope.hostId)::\(scope.agentId)")
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
+                    if !store.isDraftNewSession, let scope = activeScope, let stageStore = activeStageStore {
+                        OrbitMacComposerActiveWorkShelfView(
+                            store: store,
+                            preferences: preferences,
+                            stageStore: stageStore,
+                            hostId: scope.hostId,
+                            agentId: scope.agentId,
+                            bottomSpacing: 8
+                        )
+                        .id(stageStore.scope.storageKey)
+                    }
 
-            if !store.isDraftNewSession, let scope = activeScope, !queuedPrompts.isEmpty {
-                OrbitMacComposerQueueStripView(
-                    store: store,
-                    preferences: preferences,
-                    hostId: scope.hostId,
-                    agentId: scope.agentId,
-                    queuedPrompts: queuedPrompts
-                )
-                .padding(.bottom, 8)
-                .id("\(scope.hostId)::\(scope.agentId)")
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    if !store.isDraftNewSession, let scope = activeScope, !queuedPrompts.isEmpty {
+                        OrbitMacComposerQueueStripView(
+                            store: store,
+                            preferences: preferences,
+                            hostId: scope.hostId,
+                            agentId: scope.agentId,
+                            queuedPrompts: queuedPrompts,
+                            animateEntrance: isSameShelfScope
+                        )
+                        .padding(.bottom, 8)
+                        .id("\(scope.hostId)::\(scope.agentId)")
+                    }
+                }
             }
 
             // MARK: Floating Liquid Glass Composer Pill (Zero External Footer Bar!)
@@ -274,7 +292,7 @@ struct OrbitMacComposerBarView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
 
-                // Composer Bottom Toolbar (Left: [+] + Model Picker | Right: Permissions/PA + Voice + 6-State Action Circle)
+                // Composer Bottom Toolbar (Codex Desktop Layout: Left = [+] + Permissions/PA | Right = Model+Effort + Context Ring + Voice + Action Circle)
                 // Strictly NO Queue/Steer toggle buttons and NO external bottom footer strip!
                 HStack(spacing: 6) {
                     HStack(spacing: 4) {
@@ -321,22 +339,6 @@ struct OrbitMacComposerBarView: View {
                         .fixedSize()
                         .help(OrbitL10n.tr("Attach Context (Files, Screenshot, Active Windows)"))
 
-                        // Unified Two-Level Cascading Model + Thinking Effort + Profiles Picker
-                        OrbitMacUnifiedModelEffortButton(
-                            store: store,
-                            preferences: preferences,
-                            profiles: mappedDraftProfiles,
-                            selectedProfileId: store.composerParity.draftProfileId,
-                            onSelectProfile: { option in
-                                let nextId = (store.composerParity.draftProfileId == option.id) ? nil : option.id
-                                store.selectComposerProfile(nextId)
-                            }
-                        )
-                    }
-
-                    Spacer(minLength: 8)
-
-                    HStack(spacing: 6) {
                         if isPersonalAgentSession {
                             // Avoid duplicate Stop controls when PA is foreground-running with an
                             // empty composer (`!hasPayload`): the Action Circle itself renders the
@@ -350,9 +352,40 @@ struct OrbitMacComposerBarView: View {
                         } else {
                             permissionModeMenu(activeMode: activeMode, effectiveProvider: effectiveProvider)
                         }
+                    }
 
-                        // Secondary Voice / Stop-Speaking button whenever the stationary Action Circle
-                        // is occupied by Send/Queue/Steer or while TTS playback is active.
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 6) {
+                        HStack(spacing: 2) {
+                            // Native macOS cascading Model (Level-1 name only) -> Thinking Effort (Level-2 submenu)
+                            OrbitMacUnifiedModelEffortButton(
+                                store: store,
+                                preferences: preferences,
+                                profiles: mappedDraftProfiles,
+                                selectedProfileId: store.composerParity.draftProfileId,
+                                onSelectProfile: { option in
+                                    let nextId = (store.composerParity.draftProfileId == option.id) ? nil : option.id
+                                    store.selectComposerProfile(nextId)
+                                }
+                            )
+                            .layoutPriority(-1)
+
+                            // Codex-style Context Window Occupancy Ring + Breakdown Popover (active sessions only)
+                            if !store.isDraftNewSession, let activeScope {
+                                OrbitMacContextOccupancyRingButton(
+                                    store: store,
+                                    hostId: activeScope.hostId,
+                                    agentId: activeScope.agentId,
+                                    model: activeAgent?.model,
+                                    latestSeq: activeAgent?.latestSeq ?? 0,
+                                    isForegroundRunning: isForegroundRunning
+                                )
+                            }
+                        }
+
+                        // Stop-Speaking button while TTS playback is active. The microphone lives strictly
+                        // inside the stationary Action Circle when the Composer is empty and idle.
                         if voiceController.isSpeaking {
                             OrbitMacGhostActionButton(cornerRadius: 13, horizontalPadding: 0, minSize: CGSize(width: 26, height: 26)) {
                                 voiceController.stopSpeaking()
@@ -362,16 +395,6 @@ struct OrbitMacComposerBarView: View {
                                     .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
                             }
                             .help(OrbitL10n.tr("Stop Speech Playback"))
-                        } else if actionState.kind != .voice && !voiceController.isRecording {
-                            OrbitMacGhostActionButton(cornerRadius: 13, horizontalPadding: 0, minSize: CGSize(width: 26, height: 26)) {
-                                startVoiceDictation()
-                            } label: { isHovered in
-                                Image(systemName: "mic")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgMuted)
-                            }
-                            .disabled(voiceController.isTranscribing || voiceController.isStartingRecording)
-                            .help(OrbitL10n.tr("Voice Dictation"))
                         }
 
                         // Stationary 6-State Action Circle (Send / Stop / Queue / Steer / Voice / PA Processing)
@@ -408,12 +431,15 @@ struct OrbitMacComposerBarView: View {
                             return palette.link.opacity(isEditorFocused ? 0.68 : 0.42)
                         }
                         if isEditorFocused {
+                            if #available(macOS 26.0, *) {
+                                return palette.isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.12)
+                            }
                             return palette.focusRing
                         }
                         return Color.clear
                     }()
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(borderColor, lineWidth: isEditorFocused || isPlan ? 1.0 : 0.5)
+                        .strokeBorder(borderColor, lineWidth: isPlan ? 1.0 : (isEditorFocused ? 0.75 : 0.5))
                         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isEditorFocused)
                         .allowsHitTesting(false)
                 }
@@ -443,8 +469,16 @@ struct OrbitMacComposerBarView: View {
                 handleDropProviders(providers)
             }
         }
-        .animation(OrbitMotion.resolve(OrbitMotion.overlay, reduceMotion: reduceMotion), value: shelfVisibilitySignature)
+        // Never apply an outer layout `.animation` across both top shelves and the bottom-pinned
+        // Composer pill: AppKit's bottom-anchored `NSHostingView` expands upward synchronously on
+        // intrinsic-size change, so animating the outer `VStack` pushes the Composer pill up and
+        // slides it back down while detaching its focus border from the Liquid Glass pill.
+        // Instead, keep the Composer pill 100% stationary at the bottom and let individual shelves
+        // (e.g. `OrbitMacComposerQueueStripView`) run their own non-layout-shifting entrance motion.
         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isDropTargeted)
+        .onChange(of: shelfScopeKey, initial: true) { _, nextScope in
+            lastShelfScopeKey = nextScope
+        }
         .sheet(
             item: Binding(
                 get: { store.ui.editGoalRequest },
@@ -502,28 +536,26 @@ struct OrbitMacComposerBarView: View {
     ) -> some View {
         let normalizedActive = OrbitMacComposerLogic.normalizePermissionMode(activeMode)
         return Menu {
-            Section("\(OrbitL10n.tr("Access Permissions")) (⇧Tab)") {
-                if case let .custom(customName) = normalizedActive {
-                    Toggle(isOn: Binding(
-                        get: { true },
-                        set: { _ in store.selectComposerMode(.custom(name: customName)) }
-                    )) {
-                        Label(customName, systemImage: "shield")
-                        Text(OrbitMacComposerLogic.permissionModeDescription(normalizedActive))
-                    }
+            if case let .custom(customName) = normalizedActive {
+                Toggle(isOn: Binding(
+                    get: { true },
+                    set: { _ in store.selectComposerMode(.custom(name: customName)) }
+                )) {
+                    Label(customName, systemImage: "shield")
+                    Text(OrbitMacComposerLogic.permissionModeDescription(normalizedActive))
                 }
-                ForEach(OrbitMacComposerLogic.standardPermissionModes, id: \.self) { mode in
-                    let isSelected = normalizedActive == mode
-                    Toggle(isOn: Binding(
-                        get: { isSelected },
-                        set: { _ in store.selectComposerMode(mode) }
-                    )) {
-                        Label(
-                            OrbitMacComposerLogic.permissionModeLabel(mode),
-                            systemImage: OrbitMacComposerLogic.permissionModeSymbol(mode)
-                        )
-                        Text(OrbitMacComposerLogic.permissionModeDescription(mode))
-                    }
+            }
+            ForEach(OrbitMacComposerLogic.standardPermissionModes, id: \.self) { mode in
+                let isSelected = normalizedActive == mode
+                Toggle(isOn: Binding(
+                    get: { isSelected },
+                    set: { _ in store.selectComposerMode(mode) }
+                )) {
+                    Label(
+                        OrbitMacComposerLogic.permissionModeLabel(mode),
+                        systemImage: OrbitMacComposerLogic.permissionModeSymbol(mode)
+                    )
+                    Text(OrbitMacComposerLogic.permissionModeDescription(mode))
                 }
             }
             if effectiveProvider == .pi {
@@ -815,5 +847,27 @@ struct OrbitMacComposerBarView: View {
                 mode: mode
             )
         }
+    }
+}
+
+/// Isolated shelf wrapper that observes ONLY `autocompleteState.isVisible` so opening `/` or `@`
+/// fades out top Composer shelves (`PlanShelf`, `GoalShelf`, `QueueStrip`, `HeroHeader`) behind
+/// the floating completion menu with zero layout jump and zero per-keystroke invalidation.
+private struct OrbitMacComposerAutocompleteAwareShelves<Content: View>: View {
+    @Bindable var autocompleteState: OrbitMacComposerAutocompleteState
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let isHiddenBehindAutocomplete = autocompleteState.isVisible
+        content()
+            .opacity(isHiddenBehindAutocomplete ? 0 : 1)
+            .allowsHitTesting(!isHiddenBehindAutocomplete)
+            .accessibilityHidden(isHiddenBehindAutocomplete)
+            .animation(
+                OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion),
+                value: isHiddenBehindAutocomplete
+            )
     }
 }

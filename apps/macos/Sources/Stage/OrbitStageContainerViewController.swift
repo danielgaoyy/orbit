@@ -5,28 +5,105 @@ import SwiftUI
 
 // MARK: - AppKit Stage Container (Native macOS Conversation Stream + Floating Composer + Pending Decisions)
 
+/// Dedicated marker view for the left Stage conversation lane so overlays (e.g. Composer `/` & `@`
+/// autocomplete) can anchor directly inside its coordinate space without screen-space `NSPanel` hacks.
+@MainActor
+final class OrbitStageConversationLaneView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // Pass clicks, drags, links, and scroll-wheel gestures straight through empty lane area
+        // to the full-width `conversationHostingView` underneath while keeping Composer, Empty State,
+        // Outline Rail, and `/` `@` autocomplete overlays fully interactive.
+        let hit = super.hitTest(point)
+        return hit === self ? nil : hit
+    }
+}
+
 @MainActor
 final class OrbitStageContainerViewController: NSViewController {
     private let store: OrbitMacAppStore
     private let preferences: OrbitMacWindowPreferences
     private let onOpenSettings: () -> Void
     private let paneDockMetrics = OrbitStageDockMetrics()
-    private let conversationController = OrbitMacStageConversationController()
+    private(set) var conversationController = OrbitMacStageConversationController()
     private let outlineRailModel = OrbitStageOutlineRailModel()
     private let overviewHostState = OrbitStageOverviewHostState()
     private let bottomDockHostState = OrbitStageBottomDockHostState()
     private let emptyStateHostState = OrbitStageEmptyStateHostState()
     private let overviewPopoverMonitor = OrbitOverviewPopoverDismissMonitorBox()
 
+    private(set) var conversationLaneView: NSView = OrbitStageConversationLaneView()
+    private var conversationLaneTrailingConstraint: NSLayoutConstraint?
     private var conversationHostingView: NSHostingView<OrbitMacStageConversationView>?
     private var workspacePanelHostingView: NSHostingView<OrbitMacWorkspacePanelsView>?
     private var emptyStateHostingView: NSHostingView<OrbitStageEmptyStateView>?
     private(set) var outlineRailHostingView: OrbitOutlineRailHostingView?
     private var bottomDockHostingView: NSHostingView<OrbitStageBottomDockView>?
-    private var overviewPanelHostingView: OrbitOverviewPanelHostingView?
+    private var bottomDockDockedBottomConstraint: NSLayoutConstraint?
+    private var bottomDockCenteredYConstraint: NSLayoutConstraint?
+    private var bottomDockCenteredTopClampConstraint: NSLayoutConstraint?
+    private var bottomDockCenteredBottomClampConstraint: NSLayoutConstraint?
+    private var hasAppliedInitialLaunchpadLayout = false
+    private let bottomDockFrameObserver = OrbitNotificationObserverHolder()
+    private let stageContextObserver = OrbitNotificationObserverHolder()
+    private(set) var overviewPanelHostingView: OrbitOverviewPanelHostingView?
+    private(set) var lastLaunchpadSlideDeltaYForTest: CGFloat = 0
+
+    nonisolated static let launchpadSlideDuration: CFTimeInterval = 0
+    nonisolated static let launchpadSlideControlPoints: (Float, Float, Float, Float) = (0.22, 0.92, 0.28, 1.0)
+    private var pendingLaunchpadSlideOriginPillY: CGFloat? = nil
+    private var pendingLaunchpadSlideIsCentered: Bool = false
+    private var pendingLaunchpadSlideHeightBefore: CGFloat = 0
+
+    private static func withoutImplicitAnimations(_ body: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        body()
+    }
+
+    static func computeLaunchpadSlideDeltaY(
+        oldFrameMinY: CGFloat,
+        newFrameMinY: CGFloat,
+        oldIsCentered: Bool,
+        newIsCentered: Bool,
+        hintsOffset: CGFloat = OrbitStageBottomDockLayout.launchpadHintsOffset
+    ) -> CGFloat {
+        let oldPillY = oldFrameMinY + (oldIsCentered ? hintsOffset : OrbitStageBottomDockLayout.bottomPadding)
+        let newPillY = newFrameMinY + (newIsCentered ? hintsOffset : OrbitStageBottomDockLayout.bottomPadding)
+        return oldPillY - newPillY
+    }
+
+    var isBottomDockInsideConversationLane: Bool {
+        bottomDockHostingView?.superview === conversationLaneView
+    }
+
+    var conversationHostingFrameForTest: NSRect {
+        conversationHostingView?.frame ?? .zero
+    }
+
+    var isLaunchpadCenteredForTest: Bool {
+        bottomDockHostState.isCenteredLaunchpad
+            && bottomDockCenteredYConstraint?.isActive == true
+            && bottomDockDockedBottomConstraint?.isActive == false
+    }
+
+    func syncLaunchpadStateForTest() {
+        syncStageState()
+    }
+
+    var visibleBottomDockHeightForTest: CGFloat {
+        OrbitStageBottomDockLayout.visibleDockHeight(forHostingViewHeight: bottomDockHostingView?.frame.height ?? 0)
+    }
+
+    func setBottomDockFrameHeightForTest(_ height: CGFloat) {
+        guard let host = bottomDockHostingView else { return }
+        host.setFrameSize(NSSize(width: host.frame.width, height: height))
+    }
     private weak var cachedConversationScrollView: NSScrollView?
     private var emptyStateCenterXConstraint: NSLayoutConstraint?
     private var lastOverviewCanDock: Bool = true
+    private var lastOverviewScopeKey: String = ""
+    private var lastOverviewHasActiveConversation: Bool = false
     private(set) var currentOverviewReserveWidth: CGFloat = 0
     var onOverviewReserveWidthChanged: ((CGFloat) -> Void)?
     private var lastAppliedOverviewLayout: OrbitOverviewDockLayout? = nil
@@ -39,6 +116,8 @@ final class OrbitStageContainerViewController: NSViewController {
     private var observationGeneration: UInt64 = 0
     private var pendingDockInsetHeight: CGFloat? = nil
     private var pendingOverviewLayout: OrbitOverviewDockLayout? = nil
+    private var overviewTransitionGeneration: UInt64 = 0
+    private var isOverviewTargetVisible: Bool = false
 
     init(
         store: OrbitMacAppStore,
@@ -57,6 +136,8 @@ final class OrbitStageContainerViewController: NSViewController {
 
     deinit {
         overviewPopoverMonitor.stop()
+        bottomDockFrameObserver.invalidate()
+        stageContextObserver.invalidate()
     }
 
     override func loadView() {
@@ -64,7 +145,9 @@ final class OrbitStageContainerViewController: NSViewController {
         root.wantsLayer = true
         self.view = root
 
-        // 1. Native macOS Conversation Stream (unconstrained sizingOptions so window resizes freely)
+        // 1. Native macOS Conversation Stream (full Stage width so its native overlay scrollbar sits
+        //    pinned to the far-right window edge even when Overview is docked, while inner content,
+        //    Find bar, and Jump-to-Latest reserve `overviewReserveWidth` to avoid any overlap).
         let conversationHost = NSHostingView(
             rootView: OrbitMacStageConversationView(
                 store: store,
@@ -83,7 +166,25 @@ final class OrbitStageContainerViewController: NSViewController {
         ])
         conversationHostingView = conversationHost
 
-        // 2. Empty / Boot State Overlay (unsubscribes when hidden via `emptyStateHostState.isVisible`)
+        // 0. True Left Conversation Lane Overlay (pass-through container for Empty State + Outline
+        //    Rail + Composer + `/` `@` autocomplete). When Overview is docked on the right (`>= 996pt`),
+        //    `conversationLaneTrailingConstraint` physically stops at `-320pt` so Composer & chrome
+        //    never overlap Overview.
+        let lane = OrbitStageConversationLaneView(frame: root.bounds)
+        lane.wantsLayer = true
+        lane.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(lane)
+        let laneTrailing = lane.trailingAnchor.constraint(equalTo: root.trailingAnchor)
+        conversationLaneTrailingConstraint = laneTrailing
+        NSLayoutConstraint.activate([
+            lane.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            laneTrailing,
+            lane.topAnchor.constraint(equalTo: root.topAnchor),
+            lane.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+        conversationLaneView = lane
+
+        // 2. Empty / Boot State Overlay (centered naturally inside `conversationLaneView`!)
         let emptyHost = NSHostingView(
             rootView: OrbitStageEmptyStateView(
                 store: store,
@@ -92,13 +193,13 @@ final class OrbitStageContainerViewController: NSViewController {
             )
         )
         emptyHost.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(emptyHost)
-        let emptyCenterX = emptyHost.centerXAnchor.constraint(equalTo: root.centerXAnchor)
+        lane.addSubview(emptyHost)
+        let emptyCenterX = emptyHost.centerXAnchor.constraint(equalTo: lane.centerXAnchor)
         emptyStateCenterXConstraint = emptyCenterX
         NSLayoutConstraint.activate([
             emptyCenterX,
-            emptyHost.centerYAnchor.constraint(equalTo: root.centerYAnchor, constant: -48),
-            emptyHost.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, constant: -48),
+            emptyHost.centerYAnchor.constraint(equalTo: lane.centerYAnchor, constant: -48),
+            emptyHost.widthAnchor.constraint(lessThanOrEqualTo: lane.widthAnchor, constant: -48),
         ])
         emptyStateHostingView = emptyHost
 
@@ -121,19 +222,19 @@ final class OrbitStageContainerViewController: NSViewController {
         }
         outlineHost.translatesAutoresizingMaskIntoConstraints = false
         outlineHost.isHidden = true
-        root.addSubview(outlineHost)
-        let outlineBottom = outlineHost.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -108)
+        lane.addSubview(outlineHost)
+        let outlineBottom = outlineHost.bottomAnchor.constraint(equalTo: lane.bottomAnchor, constant: -108)
         outlineBottom.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            outlineHost.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            outlineHost.leadingAnchor.constraint(equalTo: lane.leadingAnchor),
             outlineHost.widthAnchor.constraint(equalToConstant: OrbitStageOutlineLayout.hostWidth),
-            outlineHost.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 12),
+            outlineHost.topAnchor.constraint(equalTo: lane.safeAreaLayoutGuide.topAnchor, constant: 12),
             outlineBottom,
             outlineHost.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
         ])
         outlineRailHostingView = outlineHost
 
-        // 3. Bottom-Pinned Floating Composer + Pending Decisions Deck (zero `.rootView` resets)
+        // 3. Bottom-Pinned Floating Composer + Pending Decisions Deck (physically scoped inside left lane!)
         let bottomHost = NSHostingView(
             rootView: OrbitStageBottomDockView(
                 store: store,
@@ -143,19 +244,63 @@ final class OrbitStageContainerViewController: NSViewController {
             )
         )
         bottomHost.sizingOptions = [.intrinsicContentSize]
+        bottomHost.postsFrameChangedNotifications = true
         bottomHost.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         bottomHost.setContentHuggingPriority(.defaultLow, for: .horizontal)
         bottomHost.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(bottomHost)
+        lane.addSubview(bottomHost)
+        let dockedBottom = bottomHost.bottomAnchor.constraint(equalTo: lane.bottomAnchor)
+        let centeredY = bottomHost.centerYAnchor.constraint(equalTo: lane.centerYAnchor, constant: -16)
+        centeredY.priority = .defaultHigh
+        let centeredTopClamp = bottomHost.topAnchor.constraint(
+            greaterThanOrEqualTo: lane.safeAreaLayoutGuide.topAnchor,
+            constant: 16
+        )
+        let centeredBottomClamp = bottomHost.bottomAnchor.constraint(
+            lessThanOrEqualTo: lane.bottomAnchor,
+            constant: -16
+        )
         NSLayoutConstraint.activate([
-            bottomHost.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            bottomHost.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            bottomHost.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            bottomHost.leadingAnchor.constraint(equalTo: lane.leadingAnchor),
+            bottomHost.trailingAnchor.constraint(equalTo: lane.trailingAnchor),
+            dockedBottom,
         ])
+        bottomDockDockedBottomConstraint = dockedBottom
+        bottomDockCenteredYConstraint = centeredY
+        bottomDockCenteredTopClampConstraint = centeredTopClamp
+        bottomDockCenteredBottomClampConstraint = centeredBottomClamp
         bottomDockHostingView = bottomHost
+        // React synchronously in the same RunLoop tick as `selectSession` / `startNewSessionDraft` /
+        // `openAutomations` / `openPersonalAgent` so `conversationLaneTrailingConstraint` and the
+        // Overview column are at their final width BEFORE SwiftUI paints the first frame.
+        stageContextObserver.observe(
+            name: OrbitMacAppStore.stageContextDidChangeNotification,
+            object: store,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isViewLoaded else { return }
+                self.syncStageState()
+            }
+        }
+        // Observe `frameDidChangeNotification` directly on `bottomDockHostingView` because intrinsic
+        // SwiftUI height shrinks inside `conversationLaneView` (e.g. clearing a draft/image after Send,
+        // collapsing Plan/Goal shelves, or switching sessions) do NOT always trigger `root.viewDidLayout()`.
+        bottomDockFrameObserver.observe(
+            name: NSView.frameDidChangeNotification,
+            object: bottomHost,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.rebaseLaunchpadSlideAfterHeightChangeIfNeeded()
+                self?.syncBottomDockHeightIfNeeded()
+            }
+        }
 
-        // 3a. Native macOS Right-Side Stage Overview Panel (unsubscribes when hidden via `overviewHostState`,
-        //     with unclipped shadow-bleed margins and click/scroll pass-through outside the visible 304pt glass card).
+        // 3a. Native macOS Right-Side Stage Overview Liquid Glass Card:
+        //     - On wide windows (`>= 996pt`), sits beside `conversationLaneView` in a TRUE left/right split
+        //       (`conversationLaneTrailingConstraint = -320pt`) while preserving its unclipped Liquid Glass card style.
+        //     - On narrow windows (`< 996pt`), appears only as an explicit floating Liquid Glass popover.
         let overviewHost = OrbitOverviewPanelHostingView(
             rootView: OrbitMacStageOverviewPanel(
                 store: store,
@@ -167,8 +312,12 @@ final class OrbitStageContainerViewController: NSViewController {
                 }
             )
         )
-        overviewHost.sizingOptions = []
+        overviewHost.sizingOptions = [.intrinsicContentSize]
+        overviewHost.isInteractiveForHitTest = false
+        overviewHost.isDockedColumnMode = false
         overviewHost.clipsToBounds = false
+        overviewHost.wantsLayer = true
+        overviewHost.alphaValue = 0
         overviewHost.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         overviewHost.translatesAutoresizingMaskIntoConstraints = false
         overviewHost.isHidden = true
@@ -239,26 +388,40 @@ final class OrbitStageContainerViewController: NSViewController {
             lastLayoutTopInset = currentTopInset
             _ = syncOverviewLayout(deferStoreMutations: true)
         }
+        syncBottomDockHeightIfNeeded()
+    }
 
+    func syncBottomDockHeightIfNeeded(immediate: Bool = false) {
         // Gate bottom dock inset reactions strictly on visible laid-out height changes
         // without calling synchronous `fittingSize` inside `viewDidLayout()`.
-        if let bottomHost = bottomDockHostingView, !bottomHost.isHidden {
-            let visibleDockHeight = OrbitStageBottomDockLayout.visibleDockHeight(
-                forHostingViewHeight: bottomHost.frame.height
-            )
-            if visibleDockHeight > 1.0, abs(lastMeasuredBottomDockHeight - visibleDockHeight) > 1.0 {
-                lastMeasuredBottomDockHeight = visibleDockHeight
-                let needsSchedule = pendingDockInsetHeight == nil
-                pendingDockInsetHeight = visibleDockHeight
-                if needsSchedule {
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, let height = self.pendingDockInsetHeight else { return }
-                        self.pendingDockInsetHeight = nil
-                        self.paneDockMetrics.updateBottomDockHeight(height)
-                        if abs(self.conversationController.bottomDockInset - height) > 1.0 {
-                            self.conversationController.bottomDockInset = height
-                        }
-                    }
+        guard !bottomDockHostState.isCenteredLaunchpad,
+              let bottomHost = bottomDockHostingView,
+              !bottomHost.isHidden else { return }
+        let visibleDockHeight = OrbitStageBottomDockLayout.visibleDockHeight(
+            forHostingViewHeight: bottomHost.frame.height
+        )
+        guard visibleDockHeight > 1.0 else { return }
+        if !immediate, abs(lastMeasuredBottomDockHeight - visibleDockHeight) <= 1.0 {
+            return
+        }
+        lastMeasuredBottomDockHeight = visibleDockHeight
+        if immediate {
+            pendingDockInsetHeight = nil
+            paneDockMetrics.updateBottomDockHeight(visibleDockHeight)
+            if abs(conversationController.bottomDockInset - visibleDockHeight) > 1.0 {
+                conversationController.bottomDockInset = visibleDockHeight
+            }
+            return
+        }
+        let needsSchedule = pendingDockInsetHeight == nil
+        pendingDockInsetHeight = visibleDockHeight
+        if needsSchedule {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let height = self.pendingDockInsetHeight else { return }
+                self.pendingDockInsetHeight = nil
+                self.paneDockMetrics.updateBottomDockHeight(height)
+                if abs(self.conversationController.bottomDockInset - height) > 1.0 {
+                    self.conversationController.bottomDockInset = height
                 }
             }
         }
@@ -289,7 +452,7 @@ final class OrbitStageContainerViewController: NSViewController {
     }
 
     @discardableResult
-    private func syncOverviewLayout(deferStoreMutations: Bool = false) -> Bool {
+    func syncOverviewLayout(deferStoreMutations: Bool = false) -> Bool {
         let stageWidth = view.bounds.width
         let stageHeight = view.bounds.height
         let topInset = view.safeAreaInsets.top + 12
@@ -339,38 +502,174 @@ final class OrbitStageContainerViewController: NSViewController {
             }
         }
 
-        if let overviewHost = overviewPanelHostingView {
-            let targetHidden = !layout.isVisible
-            if overviewHost.isHidden != targetHidden {
-                overviewHost.sizingOptions = layout.isVisible ? [.intrinsicContentSize] : []
-                overviewHost.isHidden = targetHidden
-            }
-        }
-        if overviewHostState.isVisible != layout.isVisible {
-            overviewHostState.isVisible = layout.isVisible
-        }
-        if overviewHostState.isDocked != layout.canDock {
-            overviewHostState.isDocked = layout.canDock
+        let isDockedColumn = layout.isDocked
+        if overviewHostState.isDocked != isDockedColumn {
+            overviewHostState.isDocked = isDockedColumn
         }
         if abs(overviewHostState.maxHeight - layout.maxHeight) > 1.0 {
             overviewHostState.maxHeight = layout.maxHeight
         }
         syncOverviewPopoverDismissMonitor(layout: layout)
 
-        let targetEmptyX = -layout.reserveWidth * 0.5
-        if emptyStateCenterXConstraint?.constant != targetEmptyX {
-            emptyStateCenterXConstraint?.constant = targetEmptyX
+        let currentScopeKey = store.activeScope?.storageKey ?? "__none__"
+        let hasActiveConversation = store.workspacePanel == .conversation
+            && !store.isDraftNewSession
+            && store.activeScope != nil
+        let isSameConversationContext = (currentScopeKey == lastOverviewScopeKey)
+            && (hasActiveConversation == lastOverviewHasActiveConversation)
+        lastOverviewScopeKey = currentScopeKey
+        lastOverviewHasActiveConversation = hasActiveConversation
+        // Snap immediately when entering/switching conversations (so Overview never squeezes the
+        // conversation stream from right to left on load); only animate explicit toggles within
+        // the same active conversation.
+        let shouldAnimate = isSameConversationContext
+            && (view.window?.isVisible == true)
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        // Preserve the native macOS 26 Liquid Glass card geometry in BOTH docked split mode
+        // and narrow popover mode; `conversationLaneTrailingConstraint = -320pt` physically
+        // isolates the entire left lane (Stream, Scrollbar, Composer, Empty State, Banners)
+        // while transparent shadow-bleed margins pass clicks straight through.
+        overviewPanelHostingView?.isDockedColumnMode = false
+
+        // Update the TRUE Auto Layout left/right split width (`conversationLaneTrailingConstraint`).
+        let targetLaneTrailing = -layout.reserveWidth
+        let laneTrailingChanged: Bool = {
+            guard let laneTrailing = conversationLaneTrailingConstraint else { return false }
+            return abs(laneTrailing.constant - targetLaneTrailing) > 0.5
+        }()
+        if let laneTrailing = conversationLaneTrailingConstraint, laneTrailingChanged {
+            Self.withoutImplicitAnimations {
+                laneTrailing.constant = targetLaneTrailing
+                conversationLaneView.superview?.layoutSubtreeIfNeeded()
+            }
+        }
+
+        // Smooth GPU-composited show/hide transition for the Overview column / popover.
+        if let overviewHost = overviewPanelHostingView {
+            let wantsVisible = layout.isVisible
+            if isOverviewTargetVisible != wantsVisible
+                || (wantsVisible && overviewHost.isHidden)
+                || (!wantsVisible && !overviewHost.isHidden && overviewHost.alphaValue > 0.01) {
+                isOverviewTargetVisible = wantsVisible
+                overviewTransitionGeneration &+= 1
+                let gen = overviewTransitionGeneration
+                overviewHost.wantsLayer = true
+                overviewHost.isInteractiveForHitTest = wantsVisible
+
+                if wantsVisible {
+                    if !overviewHostState.isVisible {
+                        overviewHostState.isVisible = true
+                    }
+                    if shouldAnimate {
+                        let startAlpha: CGFloat = overviewHost.isHidden ? 0 : overviewHost.alphaValue
+                        Self.withoutImplicitAnimations {
+                            overviewHost.isHidden = false
+                            overviewHost.alphaValue = 1
+                            overviewHost.layer?.transform = CATransform3DIdentity
+                        }
+                        if let layer = overviewHost.layer {
+                            layer.removeAnimation(forKey: "orbit.overviewFade")
+                            layer.removeAnimation(forKey: "orbit.overviewSlide")
+                            let fade = CABasicAnimation(keyPath: "opacity")
+                            fade.fromValue = Float(startAlpha)
+                            fade.toValue = 1.0
+                            fade.duration = 0.20
+                            fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                            layer.add(fade, forKey: "orbit.overviewFade")
+
+                            let slide = CABasicAnimation(keyPath: "transform.translation.x")
+                            slide.fromValue = startAlpha <= 0.02 ? 14.0 : 0.0
+                            slide.toValue = 0.0
+                            slide.duration = 0.20
+                            slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                            layer.add(slide, forKey: "orbit.overviewSlide")
+                        }
+                    } else {
+                        Self.withoutImplicitAnimations {
+                            overviewHost.layer?.removeAnimation(forKey: "orbit.overviewFade")
+                            overviewHost.layer?.removeAnimation(forKey: "orbit.overviewSlide")
+                            overviewHost.alphaValue = 1
+                            overviewHost.layer?.transform = CATransform3DIdentity
+                            overviewHost.isHidden = false
+                        }
+                    }
+                } else if shouldAnimate && !overviewHost.isHidden {
+                    let startAlpha = overviewHost.alphaValue
+                    Self.withoutImplicitAnimations {
+                        overviewHost.alphaValue = 0
+                        overviewHost.layer?.transform = CATransform3DIdentity
+                    }
+                    if let layer = overviewHost.layer {
+                        layer.removeAnimation(forKey: "orbit.overviewFade")
+                        layer.removeAnimation(forKey: "orbit.overviewSlide")
+                        CATransaction.begin()
+                        CATransaction.setCompletionBlock { [weak self, weak overviewHost] in
+                            Task { @MainActor [weak self, weak overviewHost] in
+                                guard let self,
+                                      let overviewHost,
+                                      self.overviewTransitionGeneration == gen,
+                                      !self.isOverviewTargetVisible else {
+                                    return
+                                }
+                                Self.withoutImplicitAnimations {
+                                    overviewHost.isHidden = true
+                                    overviewHost.layer?.transform = CATransform3DIdentity
+                                }
+                                if self.overviewHostState.isVisible {
+                                    self.overviewHostState.isVisible = false
+                                }
+                            }
+                        }
+                        let fade = CABasicAnimation(keyPath: "opacity")
+                        fade.fromValue = Float(startAlpha)
+                        fade.toValue = 0.0
+                        fade.duration = 0.16
+                        fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                        layer.add(fade, forKey: "orbit.overviewFade")
+
+                        let slide = CABasicAnimation(keyPath: "transform.translation.x")
+                        slide.fromValue = 0.0
+                        slide.toValue = 14.0
+                        slide.duration = 0.16
+                        slide.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                        layer.add(slide, forKey: "orbit.overviewSlide")
+                        CATransaction.commit()
+                    }
+                } else {
+                    Self.withoutImplicitAnimations {
+                        overviewHost.layer?.removeAnimation(forKey: "orbit.overviewFade")
+                        overviewHost.layer?.removeAnimation(forKey: "orbit.overviewSlide")
+                        overviewHost.alphaValue = 0
+                        overviewHost.layer?.transform = CATransform3DIdentity
+                        overviewHost.isHidden = true
+                    }
+                    if overviewHostState.isVisible {
+                        overviewHostState.isVisible = false
+                    }
+                }
+            }
+        } else if overviewHostState.isVisible != layout.isVisible {
+            overviewHostState.isVisible = layout.isVisible
+        }
+
+        // `conversationHostingView` spans the full Stage width so its native macOS overlay
+        // scrollbar hugs the far-right window edge; inner content/overlays reserve `layout.reserveWidth`
+        // so nothing ever slides beneath the docked Overview card. Meanwhile `conversationLaneView`
+        // physically stops at `-320pt`, so Composer & Empty State keep reserve `0` (zero double-reserve!).
+        if abs(conversationController.overviewReserveWidth - layout.reserveWidth) > 0.5 {
+            conversationController.overviewReserveWidth = layout.reserveWidth
+        }
+        if abs(bottomDockHostState.overviewReserveWidth) > 0.5 {
+            bottomDockHostState.overviewReserveWidth = 0
+        }
+        if let emptyX = emptyStateCenterXConstraint, abs(emptyX.constant) > 0.5 {
+            emptyX.constant = 0
         }
 
         let reserveChanged = abs(currentOverviewReserveWidth - layout.reserveWidth) > 0.5
         if reserveChanged {
             currentOverviewReserveWidth = layout.reserveWidth
-            if abs(conversationController.overviewReserveWidth - layout.reserveWidth) > 0.5 {
-                conversationController.overviewReserveWidth = layout.reserveWidth
-            }
-            if abs(bottomDockHostState.overviewReserveWidth - layout.reserveWidth) > 0.5 {
-                bottomDockHostState.overviewReserveWidth = layout.reserveWidth
-            }
             onOverviewReserveWidthChanged?(layout.reserveWidth)
         }
         return reserveChanged
@@ -450,13 +749,22 @@ final class OrbitStageContainerViewController: NSViewController {
         }
         let scopeKey = store.activeScope?.storageKey ?? "__none__"
         let isRewoundToZero = store.ui.rewoundToZeroScopes.contains(scopeKey)
-        let showEmpty = isConversationMode && turns.isEmpty && !isRewoundToZero
+        // New conversation launchpad (aligned with Raycast Agents, Codex & Claude):
+        // unify heading, project/worktree context bar, floating Composer, and quiet shortcut hints
+        // into one optically centered unit, then glide smoothly to the bottom dock on first send.
+        let isCenteredLaunchpad = isConversationMode
+            && store.bootState == .ready
+            && store.isDraftNewSession
+            && turns.isEmpty
+            && !isRewoundToZero
+        let showEmpty = isConversationMode && turns.isEmpty && !isRewoundToZero && !isCenteredLaunchpad
         if let emptyHost = emptyStateHostingView, emptyHost.isHidden != !showEmpty {
             emptyHost.isHidden = !showEmpty
         }
         if emptyStateHostState.isVisible != showEmpty {
             emptyStateHostState.isVisible = showEmpty
         }
+        applyBottomDockLaunchpadLayout(isCentered: isCenteredLaunchpad)
 
         // Only rebuild outline entries when scope or `outlineVersion` (keys / prompts / diffs / errors) changed.
         if scopeKey != lastOutlineScopeKey {
@@ -495,6 +803,48 @@ final class OrbitStageContainerViewController: NSViewController {
         if outlineRailModel.isVisible != showOutline {
             outlineRailModel.isVisible = showOutline
         }
+    }
+
+    private func applyBottomDockLaunchpadLayout(isCentered: Bool) {
+        let wasCentered = bottomDockHostState.isCenteredLaunchpad
+        let needsConstraintSync = !hasAppliedInitialLaunchpadLayout
+            || (isCentered && bottomDockCenteredYConstraint?.isActive != true)
+            || (!isCentered && bottomDockDockedBottomConstraint?.isActive != true)
+        guard wasCentered != isCentered || needsConstraintSync else { return }
+
+        hasAppliedInitialLaunchpadLayout = true
+        pendingLaunchpadSlideOriginPillY = nil
+        lastLaunchpadSlideDeltaYForTest = 0
+
+        // Snap Auto Layout + SwiftUI state synchronously with ALL implicit & GPU slide animations
+        // disabled so Composer never glides or shifts when switching conversations or Launchpad.
+        Self.withoutImplicitAnimations {
+            bottomDockHostingView?.layer?.removeAnimation(forKey: "orbit.launchpadSlide")
+            bottomDockHostState.isCenteredLaunchpad = isCentered
+            if isCentered {
+                bottomDockDockedBottomConstraint?.isActive = false
+                bottomDockCenteredTopClampConstraint?.isActive = true
+                bottomDockCenteredBottomClampConstraint?.isActive = true
+                bottomDockCenteredYConstraint?.isActive = true
+            } else {
+                bottomDockCenteredYConstraint?.isActive = false
+                bottomDockCenteredTopClampConstraint?.isActive = false
+                bottomDockCenteredBottomClampConstraint?.isActive = false
+                bottomDockDockedBottomConstraint?.isActive = true
+            }
+            conversationLaneView.layoutSubtreeIfNeeded()
+            bottomDockHostingView?.invalidateIntrinsicContentSize()
+            bottomDockHostingView?.layoutSubtreeIfNeeded()
+        }
+
+        if !isCentered {
+            lastMeasuredBottomDockHeight = 0
+            syncBottomDockHeightIfNeeded()
+        }
+    }
+
+    private func rebaseLaunchpadSlideAfterHeightChangeIfNeeded() {
+        pendingLaunchpadSlideOriginPillY = nil
     }
 
     private func forwardScrollWheelToConversation(_ event: NSEvent) {
@@ -599,8 +949,16 @@ final class OrbitStageContainerViewController: NSViewController {
 /// pointer hits and scroll-wheel events outside the visible card frame straight through to Stage.
 @MainActor
 final class OrbitOverviewPanelHostingView: NSHostingView<OrbitMacStageOverviewPanel> {
+    var isInteractiveForHitTest: Bool = true
+    /// When `true`, the view fills a true docked right column beside `conversationLaneView`
+    /// with full-bounds hit-testing; when `false`, it hosts the narrow-window floating Liquid Glass
+    /// popover and passes clicks outside `visibleCardBounds` through to Stage.
+    var isDockedColumnMode: Bool = false
+
     var visibleCardBounds: CGRect {
-        OrbitOverviewHostBleedLayout.visibleCardRect(inBounds: bounds, isFlipped: isFlipped)
+        isDockedColumnMode
+            ? bounds
+            : OrbitOverviewHostBleedLayout.visibleCardRect(inBounds: bounds, isFlipped: isFlipped)
     }
 
     func containsCardPoint(fromWindowLocation windowLocation: NSPoint) -> Bool {
@@ -609,7 +967,7 @@ final class OrbitOverviewPanelHostingView: NSHostingView<OrbitMacStageOverviewPa
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, alphaValue > 0.01 else { return nil }
+        guard isInteractiveForHitTest, !isHidden, alphaValue > 0.01 else { return nil }
         let local = convert(point, from: superview)
         guard visibleCardBounds.contains(local) else { return nil }
         return super.hitTest(point)
@@ -674,6 +1032,7 @@ private final class OrbitStageEmptyStateHostState {
 private final class OrbitStageBottomDockHostState {
     var focusNonce: Int = 0
     var overviewReserveWidth: CGFloat = 0
+    var isCenteredLaunchpad: Bool = false
 }
 
 private struct OrbitStageEmptyStateView: View {
@@ -699,8 +1058,7 @@ private struct OrbitStageEmptyStateView: View {
             VStack(spacing: 12) {
                 switch store.bootState {
                 case .idle, .booting:
-                    ProgressView()
-                        .controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                     Text(OrbitL10n.tr("Starting Orbit Core…"))
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.fgSecondary)
@@ -719,13 +1077,12 @@ private struct OrbitStageEmptyStateView: View {
                     Button(OrbitL10n.tr("Retry")) {
                         Task { @MainActor in await store.bootstrap() }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                    .orbitPointingHandCursor()
                 case .ready:
                     if isHydratingConversation {
                         if showDelayedHydrationSpinner {
-                            ProgressView()
-                                .controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                             Text(OrbitL10n.tr("Loading conversation…"))
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(palette.fgMuted)
@@ -816,6 +1173,8 @@ enum OrbitStageBottomDockLayout {
     /// top border of the topmost dock card (Composer, Plan Shelf, Goal Shelf, Queue, or Decision).
     static let topShadowBleedPadding: CGFloat = 12
     static let bottomPadding: CGFloat = 18
+    /// Bottom padding + quiet shortcut row height reserved beneath the Composer pill in centered Launchpad mode.
+    static let launchpadHintsOffset: CGFloat = 12 + 14 + 18
 
     static func visibleDockHeight(forHostingViewHeight hostingHeight: CGFloat) -> CGFloat {
         guard hostingHeight.isFinite, hostingHeight > 0 else { return 0 }
@@ -870,21 +1229,82 @@ private struct OrbitStageBottomDockView: View {
                     .frame(maxWidth: preferences.density.stageMaxReadingWidth)
                 }
 
+                if hostState.isCenteredLaunchpad {
+                    OrbitStageLaunchpadHeaderView(palette: palette)
+                        .frame(maxWidth: preferences.density.stageMaxReadingWidth)
+                        .padding(.bottom, 22)
+                }
+
                 OrbitMacComposerBarView(
                     store: store,
                     preferences: preferences,
                     focusNonce: hostState.focusNonce
                 )
                 .frame(maxWidth: preferences.density.stageMaxReadingWidth)
+
+                if hostState.isCenteredLaunchpad {
+                    OrbitStageLaunchpadHintsRow(palette: palette)
+                        .frame(maxWidth: preferences.density.stageMaxReadingWidth)
+                        .frame(height: 18)
+                        .padding(.top, 14)
+                }
             }
         }
         .padding(.leading, 34)
         .padding(.trailing, 34 + hostState.overviewReserveWidth)
         .padding(.top, OrbitStageBottomDockLayout.topShadowBleedPadding)
-        .padding(.bottom, OrbitStageBottomDockLayout.bottomPadding)
+        .padding(.bottom, hostState.isCenteredLaunchpad ? 12 : OrbitStageBottomDockLayout.bottomPadding)
         .frame(maxWidth: .infinity)
         .environment(\.orbitPalette, palette)
         .environment(\.orbitDensity, preferences.density)
         .environment(\.orbitStageDockMetrics, dockMetrics)
+    }
+}
+
+/// Cohesive centered new-conversation heading (inspired by Raycast Agents, Codex & Claude).
+/// Omits duplicate `cwd · branch` pills because `OrbitMacComposerHeroHeaderView` directly beneath
+/// already renders live Host / Project / Group / Worktree selectors.
+private struct OrbitStageLaunchpadHeaderView: View {
+    let palette: OrbitPalette
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(palette.subtleFill)
+                    .frame(width: 40, height: 40)
+                Image(systemName: "sparkles")
+                    .font(.system(size: 17, weight: .medium))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(palette.fgPrimary.opacity(0.85))
+            }
+            Text(OrbitL10n.tr("Start a new conversation"))
+                .font(.system(size: 24, weight: .semibold))
+                .tracking(-0.4)
+                .foregroundStyle(palette.fgPrimary)
+                .multilineTextAlignment(.center)
+        }
+    }
+}
+
+/// Whisper-quiet single-line keyboard affordance row below the centered Launchpad composer.
+private struct OrbitStageLaunchpadHintsRow: View {
+    let palette: OrbitPalette
+
+    var body: some View {
+        HStack(spacing: 16) {
+            hint(chord: "⌘K", label: OrbitL10n.tr("Commands"))
+            hint(chord: "/", label: OrbitL10n.tr("Directives"))
+            hint(chord: "@", label: OrbitL10n.tr("Context"))
+        }
+    }
+
+    private func hint(chord: String, label: String) -> some View {
+        HStack(spacing: 5) {
+            OrbitMacKbdBadge(chord, compact: true)
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(palette.fgFaint)
+        }
     }
 }

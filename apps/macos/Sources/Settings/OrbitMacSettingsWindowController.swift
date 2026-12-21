@@ -18,6 +18,7 @@ final class OrbitMacSettingsPresentationState {
 @MainActor
 final class OrbitMacSettingsSheetWindow: NSWindow {
     var isPresentedAsSheet: Bool = false
+    var canDismissOnBackdropClick: (() -> Bool)?
     var onDismissSheet: (() -> Void)?
 
     override var toolbar: NSToolbar? {
@@ -106,7 +107,6 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
     private weak var presentingParentWindow: NSWindow?
     private weak var pendingParentWindow: NSWindow?
     private var presentationGeneration: UInt64 = 0
-    private var hasConfiguredSidebarThickness: Bool = false
 
     var isPresentedAsSheet: Bool {
         guard let sheetWindow = window as? OrbitMacSettingsSheetWindow else { return false }
@@ -137,7 +137,9 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
             defer: false
         )
         window.title = OrbitL10n.tr("Orbit Settings")
-        window.toolbarStyle = .unified
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = false
         window.isReleasedWhenClosed = false
         window.minSize = Self.minSheetSize
         window.maxSize = Self.maxUserResizableSheetSize
@@ -145,10 +147,13 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
 
         super.init(window: window)
         window.delegate = self
+        window.canDismissOnBackdropClick = { [weak self] in
+            guard let self else { return false }
+            return !self.store.shortcuts.isRecordingShortcut
+        }
         window.onDismissSheet = { [weak self] in
             self?.dismissSheet()
         }
-        window.lockToolbarCustomization()
     }
 
     required init?(coder: NSCoder) {
@@ -165,7 +170,6 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
         }
 
         if sheetWindow.contentViewController == nil {
-            hasConfiguredSidebarThickness = false
             presentationState.isVisible = true
             presentationState.requestedSection = nil
             presentationState.openNonce &+= 1
@@ -183,75 +187,13 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
             )
             hostingController.sizingOptions = []
             sheetWindow.contentViewController = hostingController
-            sheetWindow.lockToolbarCustomization()
-            applySidebarColumnWidth(on: sheetWindow, isInitialMount: true)
         } else {
             if let requested {
                 presentationState.requestedSection = requested
             }
             presentationState.isVisible = true
             presentationState.openNonce &+= 1
-            sheetWindow.lockToolbarCustomization()
-            applySidebarColumnWidth(on: sheetWindow, isInitialMount: false)
         }
-    }
-
-    private func applySidebarColumnWidth(on sheetWindow: OrbitMacSettingsSheetWindow, isInitialMount: Bool) {
-        let enforceWidth: @MainActor () -> Void = { [weak self, weak sheetWindow] in
-            guard let self, let sheetWindow, let rootView = sheetWindow.contentView else { return }
-            if !self.hasConfiguredSidebarThickness,
-               let splitVC = Self.findSplitViewController(from: sheetWindow.contentViewController),
-               let sidebarItem = splitVC.splitViewItems.first {
-                sidebarItem.minimumThickness = Self.sidebarMinWidth
-                sidebarItem.maximumThickness = Self.sidebarMaxWidth
-                self.hasConfiguredSidebarThickness = true
-            }
-            if let splitView = Self.findSplitView(in: rootView),
-               let sidebarPane = splitView.arrangedSubviews.first {
-                let currentWidth = sidebarPane.frame.width
-                if currentWidth < Self.sidebarMinWidth - 1.0 || currentWidth > Self.sidebarMaxWidth + 1.0 {
-                    rootView.layoutSubtreeIfNeeded()
-                    let postLayoutWidth = sidebarPane.frame.width
-                    if postLayoutWidth < Self.sidebarMinWidth - 1.0 || postLayoutWidth > Self.sidebarMaxWidth + 1.0 {
-                        splitView.setPosition(Self.sidebarIdealWidth, ofDividerAt: 0)
-                        splitView.layoutSubtreeIfNeeded()
-                    }
-                }
-            } else if isInitialMount {
-                rootView.layoutSubtreeIfNeeded()
-            }
-        }
-        enforceWidth()
-        if isInitialMount {
-            DispatchQueue.main.async {
-                enforceWidth()
-            }
-        }
-    }
-
-    private static func findSplitViewController(from controller: NSViewController?) -> NSSplitViewController? {
-        guard let controller else { return nil }
-        if let splitVC = controller as? NSSplitViewController {
-            return splitVC
-        }
-        for child in controller.children {
-            if let found = findSplitViewController(from: child) {
-                return found
-            }
-        }
-        return nil
-    }
-
-    private static func findSplitView(in view: NSView) -> NSSplitView? {
-        if let sv = view as? NSSplitView {
-            return sv
-        }
-        for subview in view.subviews {
-            if let found = findSplitView(in: subview) {
-                return found
-            }
-        }
-        return nil
     }
 
     private func pauseContentIfHidden() {
@@ -260,7 +202,6 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
               !sheetWindow.isVisible else { return }
         store.shortcuts.isRecordingShortcut = false
         presentationState.isVisible = false
-        hasConfiguredSidebarThickness = false
         sheetWindow.contentViewController = nil
     }
 
@@ -377,7 +318,6 @@ final class OrbitMacSettingsWindowController: NSWindowController, NSWindowDelega
         presentationGeneration &+= 1
         pendingParentWindow = nil
         presentingParentWindow = nil
-        hasConfiguredSidebarThickness = false
         if let sheetWindow = window as? OrbitMacSettingsSheetWindow {
             sheetWindow.isPresentedAsSheet = false
             sheetWindow.contentViewController = nil

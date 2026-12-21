@@ -121,11 +121,12 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
         _trackedStructuralKey = State(initialValue: "\(agentId)::t\(turnIndex)::w-1")
         _confirmedAnchorSeq = State(initialValue: anchorSeq)
 
-        let saved = OrbitMacDisclosureCoordinator.shared.peek(
+        let saved = Self.resolveSavedExpansion(
             agentId: agentId,
             turnIndex: turnIndex,
-            workOrdinal: -1,
-            anchorSeq: anchorSeq
+            anchorSeq: anchorSeq,
+            mergedWorkOrdinals: fold.mergedWorkOrdinals,
+            touchLRU: false
         )
         if let saved {
             _isExpanded = State(initialValue: saved)
@@ -140,6 +141,46 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
             )
             _hasManualOverride = State(initialValue: false)
         }
+    }
+
+    /// Resolves persisted manual disclosure state for a settled `Worked for…` fold:
+    /// prefers an explicit toggle on the folded header (`workOrdinal = -1`), falling back to
+    /// any manually toggled source `StepGroup` ordinal (e.g., `workOrdinal = 0` opened mid-stream)
+    /// so settling a turn never slams shut a step list the user just expanded.
+    static func resolveSavedExpansion(
+        agentId: String,
+        turnIndex: Int,
+        anchorSeq: Int64,
+        mergedWorkOrdinals: [Int],
+        touchLRU: Bool
+    ) -> Bool? {
+        let lookup: (Int) -> Bool? = { ordinal in
+            if touchLRU {
+                return OrbitMacDisclosureCoordinator.shared.get(
+                    agentId: agentId,
+                    turnIndex: turnIndex,
+                    workOrdinal: ordinal,
+                    anchorSeq: anchorSeq
+                )
+            }
+            return OrbitMacDisclosureCoordinator.shared.peek(
+                agentId: agentId,
+                turnIndex: turnIndex,
+                workOrdinal: ordinal,
+                anchorSeq: anchorSeq
+            )
+        }
+        if let explicit = lookup(-1) {
+            return explicit
+        }
+        var fallback: Bool? = nil
+        for ordinal in mergedWorkOrdinals {
+            if let saved = lookup(ordinal) {
+                if saved { return true }
+                fallback = false
+            }
+        }
+        return fallback
     }
 
     private var headlineText: String {
@@ -188,12 +229,12 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
                 )
                 isExpanded = next
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 8) {
                     if hasFailure {
                         Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(palette.danger)
-                            .frame(width: 14, height: 14)
+                            .frame(width: 16, height: 16)
                     }
 
                     Text(headlineText)
@@ -216,7 +257,7 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
                                 Int(fold.unrecoveredFailureCount)
                             )
                         )
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .font(.system(size: 13, weight: .medium).monospacedDigit())
                         .foregroundStyle(palette.danger)
                         .fixedSize()
                         .layoutPriority(1)
@@ -226,17 +267,22 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
                         isExpanded: effectiveExpanded,
                         isError: hasFailure,
                         isHovered: isHeaderHovered,
-                        size: 10
+                        size: 11
                     )
                 }
-                .padding(.vertical, 3)
+                .frame(minHeight: 24)
                 .contentShape(Rectangle())
                 .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHeaderHovered)
             }
             .buttonStyle(OrbitMacTactilePlainButtonStyle())
             .orbitPointingHandCursor()
             .onHover { hovering in
-                isHeaderHovered = hovering
+                if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                    return
+                }
+                if isHeaderHovered != hovering {
+                    isHeaderHovered = hovering
+                }
             }
             .zIndex(1)
 
@@ -259,19 +305,21 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
                     subagentEntries: subagentEntries,
                     onAskSideQuestion: onAskSideQuestion
                 )
-                .padding(.top, 6)
-                .padding(.bottom, 2)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
             }
         }
         .onAppear {
-            if let saved = OrbitMacDisclosureCoordinator.shared.get(
+            if let saved = Self.resolveSavedExpansion(
                 agentId: agentId,
                 turnIndex: turnIndex,
-                workOrdinal: -1,
-                anchorSeq: anchorSeq
+                anchorSeq: anchorSeq,
+                mergedWorkOrdinals: fold.mergedWorkOrdinals,
+                touchLRU: true
             ) {
                 hasManualOverride = true
                 if isExpanded != saved {
+                    resetNonce &+= 1
                     isExpanded = saved
                 }
             }
@@ -288,11 +336,12 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
             guard !transition.isSameScope else { return }
 
             resetNonce &+= 1
-            if let saved = OrbitMacDisclosureCoordinator.shared.get(
+            if let saved = Self.resolveSavedExpansion(
                 agentId: agentId,
                 turnIndex: turnIndex,
-                workOrdinal: -1,
-                anchorSeq: anchorSeq
+                anchorSeq: anchorSeq,
+                mergedWorkOrdinals: fold.mergedWorkOrdinals,
+                touchLRU: true
             ) {
                 hasManualOverride = true
                 isExpanded = saved
@@ -313,6 +362,7 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
                 autoOpenForError: fold.autoOpenForError
             )
             if isExpanded != target {
+                resetNonce &+= 1
                 isExpanded = target
             }
         }
@@ -324,12 +374,12 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
 }
 
 struct OrbitMacStepGroupDisclosure: View, Equatable {
-    private static let autoCollapseCooldownNs: UInt64 = 300_000_000
-
     let items: [FfiTimelineItem]
     let summary: FfiWorkSummaryResult
     let isWorkActive: Bool
     let isTrailingLatest: Bool
+    let preserveExpandedForCompaction: Bool
+    let isAwaitingStaleRefresh: Bool
     let thoughtDurationMs: Int64?
     let autoOpenForError: Bool
     let liveStartedAtMs: Int64?
@@ -352,15 +402,17 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
     @State private var isExpanded: Bool
     @State private var hasManualOverride: Bool
     @State private var isHeaderHovered: Bool = false
-    @State private var autoCollapseTask: Task<Void, Never>? = nil
     @State private var trackedStructuralKey: String
     @State private var confirmedAnchorSeq: Int64
     @State private var resetNonce: UInt64 = 0
+    @State private var wasAwaitingStaleRefresh: Bool
 
     static func == (lhs: OrbitMacStepGroupDisclosure, rhs: OrbitMacStepGroupDisclosure) -> Bool {
         guard lhs.router === rhs.router
             && lhs.isWorkActive == rhs.isWorkActive
             && lhs.isTrailingLatest == rhs.isTrailingLatest
+            && lhs.preserveExpandedForCompaction == rhs.preserveExpandedForCompaction
+            && lhs.isAwaitingStaleRefresh == rhs.isAwaitingStaleRefresh
             && lhs.thoughtDurationMs == rhs.thoughtDurationMs
             && lhs.autoOpenForError == rhs.autoOpenForError
             && lhs.liveStartedAtMs == rhs.liveStartedAtMs
@@ -397,6 +449,8 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
         summary: FfiWorkSummaryResult,
         isWorkActive: Bool,
         isTrailingLatest: Bool = true,
+        preserveExpandedForCompaction: Bool = false,
+        isAwaitingStaleRefresh: Bool = false,
         thoughtDurationMs: Int64? = nil,
         autoOpenForError: Bool,
         liveStartedAtMs: Int64?,
@@ -418,6 +472,8 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
         self.summary = summary
         self.isWorkActive = isWorkActive
         self.isTrailingLatest = isTrailingLatest
+        self.preserveExpandedForCompaction = preserveExpandedForCompaction
+        self.isAwaitingStaleRefresh = isAwaitingStaleRefresh
         self.thoughtDurationMs = thoughtDurationMs
         self.autoOpenForError = autoOpenForError
         self.liveStartedAtMs = liveStartedAtMs
@@ -436,8 +492,11 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
         self.onAskSideQuestion = onAskSideQuestion
         _trackedStructuralKey = State(initialValue: "\(agentId)::t\(turnIndex)::w\(workOrdinal)")
         _confirmedAnchorSeq = State(initialValue: anchorSeq)
+        _wasAwaitingStaleRefresh = State(initialValue: isAwaitingStaleRefresh)
 
-        let autoExpandActive = isWorkActive && isTrailingLatest && !items.isEmpty
+        let autoExpandActive = !isAwaitingStaleRefresh
+            && !items.isEmpty
+            && ((isWorkActive && isTrailingLatest) || preserveExpandedForCompaction)
         let saved = OrbitMacDisclosureCoordinator.shared.peek(
             agentId: agentId,
             turnIndex: turnIndex,
@@ -484,7 +543,10 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
     }
 
     private var isAutoExpandCandidate: Bool {
-        stepDisplayMode == .expandActive && isWorkActive && isTrailingLatest && !items.isEmpty
+        stepDisplayMode == .expandActive
+            && !isAwaitingStaleRefresh
+            && !items.isEmpty
+            && ((isWorkActive && isTrailingLatest) || preserveExpandedForCompaction)
     }
 
     private var containsSearchMatch: Bool {
@@ -603,8 +665,6 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                     liveIndicatorHeader
                 } else {
                     Button {
-                        autoCollapseTask?.cancel()
-                        autoCollapseTask = nil
                         let next = !effectiveExpanded
                         hasManualOverride = true
                         OrbitMacDisclosureCoordinator.shared.set(
@@ -616,24 +676,22 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                         )
                         isExpanded = next
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             if isWorkActive {
                                 if let glyph = liveActivityGlyph {
                                     OrbitMacPulsingLucideIcon(
                                         glyph: glyph,
-                                        size: 13,
+                                        size: 14,
                                         isActive: !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
                                     )
                                     .foregroundStyle(palette.fgMuted)
-                                    .frame(width: 14, height: 14)
+                                    .frame(width: 16, height: 16)
                                 } else {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .scaleEffect(0.78)
-                                        .frame(width: 14, height: 14)
+                                    OrbitMacActivitySpinner(.inline)
+                                        .frame(width: 16, height: 16)
                                 }
                             } else if isThoughtOnly {
-                                OrbitLucideIcon(.brain, size: 13)
+                                OrbitLucideIcon(.brain, size: 14)
                                     .foregroundStyle(
                                         OrbitStageTraceHierarchy.stepIconForeground(
                                             isHovered: isHeaderHovered,
@@ -641,11 +699,11 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                                             in: palette
                                         )
                                     )
-                                    .frame(width: 14, height: 14)
+                                    .frame(width: 16, height: 16)
                             } else if hasFailure {
-                                OrbitLucideIcon(.triangleAlert, size: 13)
+                                OrbitLucideIcon(.triangleAlert, size: 14)
                                     .foregroundStyle(palette.danger)
-                                    .frame(width: 14, height: 14)
+                                    .frame(width: 16, height: 16)
                             }
 
                             Text(headerTitle)
@@ -672,7 +730,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                                         Int(summary.counts.unrecoveredFailureCount)
                                     )
                                 )
-                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .font(.system(size: 13, weight: .medium).monospacedDigit())
                                 .foregroundStyle(palette.danger)
                                 .fixedSize()
                                 .layoutPriority(1)
@@ -682,17 +740,22 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                                 isExpanded: effectiveExpanded,
                                 isError: hasFailure,
                                 isHovered: isHeaderHovered,
-                                size: 10
+                                size: 11
                             )
                         }
-                        .padding(.vertical, 3)
+                        .frame(minHeight: 24)
                         .contentShape(Rectangle())
                         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHeaderHovered)
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
                     .orbitPointingHandCursor()
                     .onHover { hovering in
-                        isHeaderHovered = hovering
+                        if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                            return
+                        }
+                        if isHeaderHovered != hovering {
+                            isHeaderHovered = hovering
+                        }
                     }
                     .zIndex(1)
 
@@ -716,8 +779,8 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                             subagentEntries: subagentEntries,
                             onAskSideQuestion: onAskSideQuestion
                         )
-                        .padding(.top, 6)
-                        .padding(.bottom, 2)
+                        .padding(.top, 8)
+                        .padding(.bottom, 4)
                     }
                 }
             }
@@ -754,8 +817,6 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                 }
 
                 resetNonce &+= 1
-                autoCollapseTask?.cancel()
-                autoCollapseTask = nil
                 if let saved = OrbitMacDisclosureCoordinator.shared.get(
                     agentId: agentId,
                     turnIndex: turnIndex,
@@ -774,8 +835,6 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                 }
             }
             .onChange(of: isAutoExpandCandidate) { _, candidate in
-                autoCollapseTask?.cancel()
-                autoCollapseTask = nil
                 guard !hasManualOverride else { return }
 
                 switch stepDisplayMode {
@@ -785,74 +844,67 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                     }
                 case .alwaysCollapsed:
                     if !candidate && !autoOpenForError && isExpanded {
-                        scheduleAutoCollapseWithCooldown()
+                        resetNonce &+= 1
+                        isExpanded = false
                     }
                 case .expandActive:
                     if candidate {
                         if !isExpanded {
+                            // Reconciling a stale cached session that is still live snaps open cleanly
+                            // without replaying an entrance animation after switching tabs.
+                            if wasAwaitingStaleRefresh {
+                                resetNonce &+= 1
+                            }
                             isExpanded = true
                         }
                     } else if !autoOpenForError && isExpanded {
-                        scheduleAutoCollapseWithCooldown()
+                        if isAwaitingStaleRefresh || wasAwaitingStaleRefresh {
+                            // Never replay a collapse animation when reconciling a stale snapshot.
+                            resetNonce &+= 1
+                        }
+                        isExpanded = false
                     }
                 }
             }
+            .onChange(of: isAwaitingStaleRefresh) { _, next in
+                wasAwaitingStaleRefresh = next
+            }
             .onChange(of: stepDisplayMode) { _, nextMode in
-                autoCollapseTask?.cancel()
-                autoCollapseTask = nil
                 guard !hasManualOverride else { return }
                 let target = OrbitMacDisclosureCoordinator.defaultExpanded(
                     mode: nextMode,
-                    isWorkActive: isWorkActive && isTrailingLatest && !items.isEmpty,
+                    isWorkActive: !isAwaitingStaleRefresh
+                        && !items.isEmpty
+                        && ((isWorkActive && isTrailingLatest) || preserveExpandedForCompaction),
                     autoOpenForError: autoOpenForError
                 )
                 if isExpanded != target {
+                    resetNonce &+= 1
                     isExpanded = target
                 }
             }
             .onChange(of: autoOpenForError) { _, shouldOpen in
                 guard shouldOpen, !hasManualOverride else { return }
-                autoCollapseTask?.cancel()
-                autoCollapseTask = nil
                 if !isExpanded {
                     isExpanded = true
                 }
             }
-            .onDisappear {
-                autoCollapseTask?.cancel()
-                autoCollapseTask = nil
-            }
-        }
-    }
-
-    private func scheduleAutoCollapseWithCooldown() {
-        autoCollapseTask?.cancel()
-        autoCollapseTask = Task { @MainActor in
-            do {
-                try await Task.sleep(nanoseconds: Self.autoCollapseCooldownNs)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, !isAutoExpandCandidate, !hasManualOverride, !autoOpenForError else { return }
-            isExpanded = false
         }
     }
 
     private var liveIndicatorHeader: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             if let glyph = liveActivityGlyph {
                 OrbitMacPulsingLucideIcon(
                     glyph: glyph,
-                    size: 13,
+                    size: 14,
                     isActive: !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
                 )
                 .foregroundStyle(palette.fgMuted)
-                .frame(width: 14, height: 14)
+                .frame(width: 16, height: 16)
             } else {
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.78)
-                    .frame(width: 14, height: 14)
+                OrbitMacActivitySpinner(.inline)
+                    .frame(width: 16, height: 16)
             }
             Text(headerTitle)
                 .font(.system(size: 13, weight: .medium))
@@ -869,6 +921,6 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                 OrbitMacLiveElapsedLabel(startedAtMs: startedAtMs)
             }
         }
-        .padding(.vertical, 3)
+        .frame(minHeight: 24)
     }
 }

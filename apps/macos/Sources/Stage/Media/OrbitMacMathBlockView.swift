@@ -194,7 +194,12 @@ struct OrbitMacMathBlockView: View, Equatable {
                 .strokeBorder(palette.borderDefault, lineWidth: 0.5)
         )
         .onHover { hovering in
-            isHovered = hovering
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
         }
         .help(latex)
     }

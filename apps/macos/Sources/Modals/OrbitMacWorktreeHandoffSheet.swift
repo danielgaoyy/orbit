@@ -222,7 +222,7 @@ public struct OrbitMacWorktreeHandoffSheet: View {
                     // Live dry-run preview
                     if isLoadingPreview {
                         HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                             Text(OrbitL10n.tr("Calculating dry-run diff preview…"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(palette.fgMuted)
@@ -404,6 +404,7 @@ public struct OrbitMacWorktreeHandoffSheet: View {
         .background(palette.canvas)
         .environment(\.orbitPalette, palette)
         .interactiveDismissDisabled(isExecuting)
+        .orbitSheetBackdropDismissDisabled(isExecuting)
         .task(id: previewReloadKey) {
             await loadPreview()
         }

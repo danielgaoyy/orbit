@@ -165,6 +165,34 @@ extension OrbitMacAppStore {
         }
     }
 
+    func resolvedFleetAgentCard(hostId: String, agentId: String) -> FfiAgentCard? {
+        if let agent = fleet.hostDetailsById[hostId]?.agents.first(where: { $0.agentId == agentId }) {
+            return agent
+        }
+        if let sidebar = fleet.sidebar {
+            if let item = sidebar.needsAttention.first(where: { $0.hostId == hostId && $0.agent.agentId == agentId }) {
+                return item.agent
+            }
+            if let item = sidebar.pinnedConversations.first(where: { $0.hostId == hostId && $0.agent.agentId == agentId }) {
+                return item.agent
+            }
+            for project in sidebar.projects where project.hostId == hostId {
+                if let item = project.conversations.first(where: { $0.agent.agentId == agentId }) {
+                    return item.agent
+                }
+                if let item = project.unclassifiedConversations.first(where: { $0.agent.agentId == agentId }) {
+                    return item.agent
+                }
+                for ws in project.workspaces {
+                    if let item = ws.conversations.first(where: { $0.agent.agentId == agentId }) {
+                        return item.agent
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     func resolvedConversationCwd(hostId: String, agentId: String) -> String? {
         if let agent = fleet.hostDetailsById[hostId]?.agents.first(where: { $0.agentId == agentId }),
            !agent.cwd.isEmpty {
@@ -238,6 +266,10 @@ extension OrbitMacAppStore {
         hoverPrewarmTask = nil
         hoverPrewarmScope = nil
 
+        if !resolvedAgentId.hasPrefix("opt_") {
+            windowPreferences?.saveLastSelectedSession(hostId: hostId, agentId: resolvedAgentId)
+        }
+
         if let workspaceId = resolvedConversationWorkspaceId(hostId: hostId, agentId: resolvedAgentId),
            !workspaceId.isEmpty {
             let wsKey = "\(hostId)::\(workspaceId)"
@@ -284,6 +316,9 @@ extension OrbitMacAppStore {
             }
         }
         let stageStore = stagePool.store(for: nextScope)
+        stageStore.prepareForReattach(
+            latestKnownAgentCard: resolvedFleetAgentCard(hostId: hostId, agentId: resolvedAgentId)
+        )
         stagePool.pin(nextScope)
         if activeStageStore !== stageStore {
             activeStageStore = stageStore
@@ -312,6 +347,7 @@ extension OrbitMacAppStore {
         syncActiveWorkbenchSingletonsFromCaches()
         syncLegacySideQuestionMirrorForActiveScope()
         syncDerivedActiveState(includeFleetWideAggregates: false)
+        NotificationCenter.default.post(name: Self.stageContextDidChangeNotification, object: self)
 
         selectSessionTask?.cancel()
         let targetDraftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: resolvedAgentId)
@@ -619,6 +655,7 @@ extension OrbitMacAppStore {
         syncActiveWorkbenchSingletonsFromCaches()
         syncLegacySideQuestionMirrorForActiveScope()
         syncDerivedActiveState()
+        NotificationCenter.default.post(name: Self.stageContextDidChangeNotification, object: self)
 
         let targetDraftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: nil)
         let core = session?.core
@@ -686,6 +723,7 @@ extension OrbitMacAppStore {
         syncActiveWorkbenchSingletonsFromCaches()
         syncLegacySideQuestionMirrorForActiveScope()
         syncDerivedActiveState()
+        NotificationCenter.default.post(name: Self.stageContextDidChangeNotification, object: self)
 
         let draftKey = OrbitComposerDomainStore.draftKey(hostId: resolvedHost, agentId: nil)
         selectSessionTask = Task { @MainActor [weak self] in
@@ -733,6 +771,7 @@ extension OrbitMacAppStore {
         if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
         activeStageStore = nil
         syncDerivedActiveState()
+        NotificationCenter.default.post(name: Self.stageContextDidChangeNotification, object: self)
         guard let core = session?.core else { return }
         let hostIds = fleet.hosts.map(\.hostId)
         selectSessionTask = Task { @MainActor [weak self] in
@@ -769,6 +808,7 @@ extension OrbitMacAppStore {
         if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
         activeStageStore = nil
         syncDerivedActiveState()
+        NotificationCenter.default.post(name: Self.stageContextDidChangeNotification, object: self)
         selectSessionTask = Task { @MainActor [weak self] in
             await self?.refreshPersonalAgentBriefing(openIfDiscovered: true)
         }

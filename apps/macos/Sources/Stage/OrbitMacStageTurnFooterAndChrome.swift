@@ -77,7 +77,12 @@ struct OrbitMacTurnChangesBar: View {
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
         .orbitPointingHandCursor()
         .onHover { hovering in
-            isHovered = hovering
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
         }
     }
 }
@@ -118,20 +123,23 @@ private final class OrbitTurnForkMenuActionProxy: NSObject {
     }
 }
 
+@MainActor
+private final class OrbitTurnFooterAnchorBox {
+    weak var view: NSView?
+}
+
 private struct OrbitTurnFooterAnchorProbe: NSViewRepresentable {
-    let onResolve: (NSView) -> Void
+    let box: OrbitTurnFooterAnchorBox
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
-        DispatchQueue.main.async {
-            onResolve(view)
-        }
+        box.view = view
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            onResolve(nsView)
+        if box.view !== nsView {
+            box.view = nsView
         }
     }
 }
@@ -146,10 +154,10 @@ struct OrbitMacTurnFooterView: View {
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isForkMenuOpen: Bool = false
-    @State private var forkAnchorView: NSView? = nil
+    @State private var forkAnchorBox = OrbitTurnFooterAnchorBox()
 
     private var visible: Bool {
-        isLastTurn || hoverState.isHovered || isForkMenuOpen
+        (!footer.isAwaitingAsyncWork && isLastTurn) || hoverState.isHovered || isForkMenuOpen
     }
 
     var body: some View {
@@ -191,12 +199,8 @@ struct OrbitMacTurnFooterView: View {
                     )
                 }
                 .background(
-                    OrbitTurnFooterAnchorProbe { view in
-                        if forkAnchorView !== view {
-                            forkAnchorView = view
-                        }
-                    }
-                    .allowsHitTesting(false)
+                    OrbitTurnFooterAnchorProbe(box: forkAnchorBox)
+                        .allowsHitTesting(false)
                 )
                 .help(OrbitL10n.tr("Fork conversation from here"))
             }
@@ -256,7 +260,7 @@ struct OrbitMacTurnFooterView: View {
             isForkMenuOpen = false
         }
 
-        if let anchorView = forkAnchorView, anchorView.window != nil {
+        if let anchorView = forkAnchorBox.view, anchorView.window != nil {
             let y: CGFloat = anchorView.isFlipped ? (anchorView.bounds.maxY + 4) : -4
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: y), in: anchorView)
         } else {
@@ -304,7 +308,12 @@ struct OrbitMacRelativeTimestampLabel: View {
             .contentShape(Rectangle())
             .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
             .onHover { hovering in
-                isHovered = hovering
+                if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                    return
+                }
+                if isHovered != hovering {
+                    isHovered = hovering
+                }
             }
             .help(fullTooltip)
             .onAppear {
@@ -379,10 +388,7 @@ struct OrbitMacStreamingSilenceRow: View {
         Group {
             if isSilent && !grew {
                 HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.72)
-                        .frame(width: 11, height: 11)
+                    OrbitMacActivitySpinner(.inline)
                     Text(OrbitL10n.tr("Waiting for response…"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
@@ -457,10 +463,7 @@ struct OrbitMacStageOverviewActivityWaveView: View {
                     OrbitLucideIcon(.shieldAlert, size: 13)
                         .foregroundStyle(palette.warning)
                 } else if model.hasRunningWork {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.75)
-                        .frame(width: 12, height: 12)
+                    OrbitMacActivitySpinner(.inline)
                 } else {
                     OrbitLucideIcon(.timer, size: 13)
                         .foregroundStyle(palette.fgMuted)
@@ -498,7 +501,12 @@ struct OrbitMacStageOverviewActivityWaveView: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            isHovered = hovering
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
         }
         .padding(.horizontal, 4)
     }

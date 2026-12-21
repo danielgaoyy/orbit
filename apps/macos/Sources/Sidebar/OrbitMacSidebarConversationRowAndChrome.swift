@@ -451,7 +451,12 @@ private struct OrbitMacSidebarRowButtonBody: View {
                     cornerRadius: cornerRadius
                 )
                 .onHover { hovering in
-                    localHovered = hovering
+                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                        return
+                    }
+                    if localHovered != hovering {
+                        localHovered = hovering
+                    }
                 }
         }
     }

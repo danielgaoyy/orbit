@@ -82,6 +82,29 @@ public struct OrbitStageCompletedWorkFold: Equatable, Sendable {
     public let autoOpenForError: Bool
     public let foldHint: FfiTurnFoldHint?
     public let trailingSegment: FfiTurnLiveSegment?
+    public let mergedWorkOrdinals: [Int]
+
+    public init(
+        shouldWrap: Bool,
+        items: [FfiTimelineItem],
+        durationMs: Int64?,
+        fallbackLabel: String,
+        unrecoveredFailureCount: UInt32,
+        autoOpenForError: Bool,
+        foldHint: FfiTurnFoldHint?,
+        trailingSegment: FfiTurnLiveSegment?,
+        mergedWorkOrdinals: [Int] = []
+    ) {
+        self.shouldWrap = shouldWrap
+        self.items = items
+        self.durationMs = durationMs
+        self.fallbackLabel = fallbackLabel
+        self.unrecoveredFailureCount = unrecoveredFailureCount
+        self.autoOpenForError = autoOpenForError
+        self.foldHint = foldHint
+        self.trailingSegment = trailingSegment
+        self.mergedWorkOrdinals = mergedWorkOrdinals
+    }
 }
 
 public struct OrbitStageStepListVisibility: Equatable, Sendable {
@@ -89,11 +112,38 @@ public struct OrbitStageStepListVisibility: Equatable, Sendable {
     public let visibleStartIndex: Int
 }
 
+/// Canonical 3-state turn lifecycle aligned with Codex Desktop & Claude Code Desktop:
+/// - `foregroundRunning`: primary agent is actively streaming or invoking tools.
+/// - `awaitingAsyncWork`: foreground stream paused, but the latest turn still has live non-timer
+///   background tasks or running / awaiting-permission subagents in flight.
+/// - `settled`: no foreground run and no live non-timer background/subagent work (long-lived
+///   armed cron/conditional timers never block a turn from settling).
+public enum OrbitStageTurnLifecyclePhase: Equatable, Sendable {
+    case foregroundRunning
+    case awaitingAsyncWork
+    case settled
+}
+
 public struct OrbitStageTurnFooterModel: Equatable, Sendable {
     public let replyText: String?
     public let forkUpToSeq: UInt64?
     public let showFork: Bool
     public let completedAtMs: Int64?
+    public let isAwaitingAsyncWork: Bool
+
+    public init(
+        replyText: String?,
+        forkUpToSeq: UInt64?,
+        showFork: Bool,
+        completedAtMs: Int64?,
+        isAwaitingAsyncWork: Bool = false
+    ) {
+        self.replyText = replyText
+        self.forkUpToSeq = forkUpToSeq
+        self.showFork = showFork
+        self.completedAtMs = completedAtMs
+        self.isAwaitingAsyncWork = isAwaitingAsyncWork
+    }
 }
 
 public struct OrbitStageResolvedToolStep: Equatable, Sendable {
@@ -354,10 +404,47 @@ public enum OrbitMacStageLogic {
     /// work into a single calm `Worked for Xs` disclosure. Interim assistant replies, milestones,
     /// notices, inter-agent reports, and pure thinking-only groups stay unwrapped so they keep
     /// their chronological visibility or dedicated `[Brain] Thought` disclosure.
+    /// Resolves whether a turn card is actively live using Rust's authoritative `activeTurnKey`
+    /// when available (which already keeps turns active across `AwaitingPermission` / `AwaitingQuestion`
+    /// gates so step disclosures never collapse and bounce while awaiting user approval).
+    public static func isTurnLiveActive(
+        turnKey: String,
+        isLastTurn: Bool,
+        activeTurnKey: String?,
+        isForegroundRunning: Bool,
+        isAwaitingPermission: Bool,
+        hasPendingDecisions: Bool
+    ) -> Bool {
+        if let activeTurnKey, !activeTurnKey.isEmpty {
+            return activeTurnKey == turnKey
+        }
+        return isLastTurn && (isForegroundRunning || isAwaitingPermission || hasPendingDecisions)
+    }
+
+    /// Resolves the canonical 3-state lifecycle for a turn card (`foregroundRunning` →
+    /// `awaitingAsyncWork` → `settled`). Historical turns (`!isLastTurn`) always settle immediately.
+    public static func resolveTurnLifecyclePhase(
+        isLastTurn: Bool,
+        isForegroundRunning: Bool,
+        hasLiveNonTimerBackgroundTasks: Bool,
+        hasLiveSubagents: Bool,
+        isAgentBackgroundWaitingFallback: Bool = false
+    ) -> OrbitStageTurnLifecyclePhase {
+        guard isLastTurn else { return .settled }
+        if isForegroundRunning { return .foregroundRunning }
+        if hasLiveNonTimerBackgroundTasks || hasLiveSubagents || isAgentBackgroundWaitingFallback {
+            return .awaitingAsyncWork
+        }
+        return .settled
+    }
+
+    /// Mirrors Tauri's `resolveCompletedTurnWorkFold`: only collapses intermediate tool steps into
+    /// `"Worked for…"` once the turn is fully `.settled` (never while foreground or async work runs).
     public static func resolveCompletedTurnWorkFold(
         turn: FfiStageTurn,
         segments: [FfiTurnLiveSegment],
-        isTurnActive: Bool
+        isTurnActive: Bool,
+        lifecyclePhase: OrbitStageTurnLifecyclePhase = .settled
     ) -> OrbitStageCompletedWorkFold {
         let noFold = OrbitStageCompletedWorkFold(
             shouldWrap: false,
@@ -369,7 +456,7 @@ public enum OrbitMacStageLogic {
             foldHint: nil,
             trailingSegment: nil
         )
-        guard !isTurnActive, segments.count >= 2, let lastSeg = segments.last else {
+        guard !isTurnActive, lifecyclePhase == .settled, segments.count >= 2, let lastSeg = segments.last else {
             return noFold
         }
         if let hint = turn.foldHint, !hint.isWorkedOnlyFoldable {
@@ -384,6 +471,7 @@ public enum OrbitMacStageLogic {
 
         let leading = segments.dropLast()
         var mergedItems: [FfiTimelineItem] = []
+        var mergedWorkOrdinals: [Int] = []
         var stepGroupCount = 0
         var totalActionSteps: UInt32 = 0
         var unrecoveredFailures: UInt32 = 0
@@ -392,8 +480,9 @@ public enum OrbitMacStageLogic {
 
         for seg in leading {
             switch seg {
-            case let .stepGroup(_, _, items, summary, _, workDurationMs, _, _, _, _, _, _):
+            case let .stepGroup(_, _, items, summary, _, workDurationMs, _, _, _, _, workOrdinal, _):
                 stepGroupCount += 1
+                mergedWorkOrdinals.append(Int(workOrdinal))
                 mergedItems.append(contentsOf: items)
                 totalActionSteps &+= summary.counts.actionSteps
                 if turn.hasUnrecoveredError {
@@ -441,7 +530,8 @@ public enum OrbitMacStageLogic {
             unrecoveredFailureCount: unrecoveredFailures,
             autoOpenForError: turn.hasUnrecoveredError && unrecoveredFailures > 0,
             foldHint: (turn.foldHint?.isWorkedOnlyFoldable == true) ? turn.foldHint : nil,
-            trailingSegment: lastSeg
+            trailingSegment: lastSeg,
+            mergedWorkOrdinals: mergedWorkOrdinals
         )
     }
 
@@ -464,6 +554,40 @@ public enum OrbitMacStageLogic {
         return OrbitStageStepListVisibility(hiddenCount: hidden, visibleStartIndex: hidden)
     }
 
+    /// Returns `true` when a `.stepGroup` at `segmentIndex` sits above a mid-turn auto-compaction
+    /// divider with NO subsequent prose/reply interruption (`.assistantMessage`, `.agentMessage`,
+    /// `.wakeup`, `.notice`) while the turn is still actively running. Keeps the pre-compaction
+    /// step disclosure open in `expandActive` mode instead of abruptly collapsing mid-run.
+    public static func shouldPreserveExpansionAcrossMidTurnCompaction(
+        segments: [FfiTurnLiveSegment],
+        segmentIndex: Int,
+        isTurnActive: Bool,
+        isLastTurn: Bool
+    ) -> Bool {
+        guard isTurnActive, isLastTurn, segments.indices.contains(segmentIndex) else {
+            return false
+        }
+        guard case .stepGroup = segments[segmentIndex] else {
+            return false
+        }
+        let nextIndex = segmentIndex + 1
+        guard nextIndex < segments.count else {
+            return false
+        }
+        var sawCompaction = false
+        for seg in segments[nextIndex...] {
+            switch seg {
+            case .compaction:
+                sawCompaction = true
+            case .stepGroup:
+                continue
+            case .assistantMessage, .agentMessage, .wakeup, .notice:
+                return false
+            }
+        }
+        return sawCompaction
+    }
+
     /// Mirrors Tauri's `needsTrailingActivity` (`stage-turn-card.tsx:676`):
     /// While a turn is actively running, a trailing `.stepGroup` OWNS the live status indicator
     /// even between tool calls (`hasRunning == false`) so `isTrailingLatest` never flaps and the
@@ -471,7 +595,8 @@ public enum OrbitMacStageLogic {
     public static func resolveNeedsTrailingActivity(
         isTurnActive: Bool,
         isWaitingOnlyOnBackgroundTasks: Bool,
-        lastSegment: FfiTurnLiveSegment?
+        lastSegment: FfiTurnLiveSegment?,
+        isTrailingSettledDelegation: Bool = false
     ) -> Bool {
         guard isTurnActive, !isWaitingOnlyOnBackgroundTasks else { return false }
         guard let last = lastSegment else { return true }
@@ -482,7 +607,7 @@ public enum OrbitMacStageLogic {
             }
             return true
         case let .stepGroup(_, _, _, _, _, _, _, _, hasFollowing, _, _, _):
-            return hasFollowing
+            return hasFollowing || isTrailingSettledDelegation
         case let .compaction(_, label):
             let lowered = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return !(lowered.contains("compacting") || lowered.hasSuffix("…"))
@@ -842,9 +967,10 @@ public enum OrbitMacStageLogic {
         turn: FfiStageTurn,
         isTurnActive: Bool,
         isLastTurn: Bool = false,
-        canFork: Bool
+        canFork: Bool,
+        lifecyclePhase: OrbitStageTurnLifecyclePhase = .settled
     ) -> OrbitStageTurnFooterModel? {
-        guard !isTurnActive, turnHasVisibleBody(turn) else { return nil }
+        guard !isTurnActive, lifecyclePhase != .foregroundRunning, turnHasVisibleBody(turn) else { return nil }
         let replyText: String? = {
             if let explicit = nonEmptyTrimmed(turn.footerReplyText) {
                 return explicit
@@ -861,6 +987,12 @@ public enum OrbitMacStageLogic {
             }
             return nil
         }()
+        // While awaiting live background tasks or subagents, hide the turn footer completely
+        // (aligned with Codex / Claude Code) so neither a premature completed toolbar nor an orphan
+        // hover-only Copy strip reserves dead vertical space above the live activity wave.
+        if lifecyclePhase == .awaitingAsyncWork {
+            return nil
+        }
         let completedAt = turn.completedAtMs ?? turn.latestActivityMs ?? turn.startedAtMs
         let explicitForkSeq = turn.forkUpToSeq.flatMap { $0 > 0 ? $0 : nil }
         let resolvedForkSeq = explicitForkSeq ?? maxTurnSeq(turn)
@@ -872,7 +1004,8 @@ public enum OrbitMacStageLogic {
             replyText: replyText,
             forkUpToSeq: resolvedForkSeq,
             showFork: showFork,
-            completedAtMs: completedAt
+            completedAtMs: completedAt,
+            isAwaitingAsyncWork: false
         )
     }
 

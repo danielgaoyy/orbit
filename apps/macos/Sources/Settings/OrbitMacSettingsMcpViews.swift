@@ -95,8 +95,7 @@ struct OrbitMcpServersSectionContent: View {
                 Button(action: onAddServer) {
                     Label(OrbitL10n.tr("Add Server"), systemImage: "plus")
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .orbitSettingsScrollAnchor("devTools.addServer", highlightedId: highlightedSettingId)
             }
 
@@ -193,7 +192,7 @@ struct OrbitMcpServersSectionContent: View {
                     onProbeServer(server)
                 } label: {
                     if probingServerId == server.id {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Probe"))
                     }
@@ -491,17 +490,18 @@ struct McpServerEditorSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Save Server"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(!canSave || isSaving)
             }
         }
         .padding(20)
         .frame(width: 530, height: 600)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 
     private func savedMaskedKeysBox(

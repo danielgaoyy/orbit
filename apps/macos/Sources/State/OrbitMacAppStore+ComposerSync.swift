@@ -61,6 +61,15 @@ extension OrbitMacAppStore {
         }
     }
 
+    /// Cancels any queued outbound draft sync task for `wireKey` and bumps its generation so a
+    /// stale pre-clear debounce frame can never re-publish old text after an authoritative clear.
+    func cancelOutboundComposerDraftSync(forWireKey wireKey: String) {
+        guard !wireKey.isEmpty else { return }
+        composerDraftSyncGenerationByWireKey[wireKey] = (composerDraftSyncGenerationByWireKey[wireKey] ?? 0) &+ 1
+        composerDraftSyncPendingImmediateByWireKey.removeValue(forKey: wireKey)
+        composerDraftSyncTaskByWireKey.removeValue(forKey: wireKey)?.cancel()
+    }
+
     /// Publishes an explicit `(draftKey, text)` update to `orbit-daemon` for live peer sync.
     /// Serialized and coalesced per `(hostId, scopeKey)` (80ms trailing debounce on normal typing,
     /// immediate on clear/submit/config) off `.userInteractive` to guarantee FIFO ordering and zero
@@ -119,10 +128,12 @@ extension OrbitMacAppStore {
                 )
             }
             guard self.session != nil else { return }
-            if !text.isEmpty {
+            if !text.isEmpty || (target.isNewSession && config != nil) {
                 var known = self.remoteSyncedComposerScopesByHost[target.hostId] ?? Set<String>()
                 known.insert(target.scopeKey)
                 self.remoteSyncedComposerScopesByHost[target.hostId] = known
+            } else {
+                self.remoteSyncedComposerScopesByHost[target.hostId]?.remove(target.scopeKey)
             }
             if self.composerDraftSyncGenerationByWireKey[wireKey] == gen {
                 self.composerDraftSyncTaskByWireKey.removeValue(forKey: wireKey)
@@ -316,17 +327,97 @@ extension OrbitMacAppStore {
             return
         }
 
-        // Abort if the user edited `composer` while `core.syncedComposerDraft` was in flight, or if an
-        // outbound local debounce task is still pending.
-        let editedDuringPull = (!wasLocallyEditedBeforePull && locallyEditedComposerWireScopes.contains(wireKey))
+        reconcilePulledRemoteComposerDraft(
+            hostId: cleanHost,
+            scopeKey: cleanScope,
+            localKey: localKey,
+            wireKey: wireKey,
+            fetched: fetched,
+            isAuthoritativeRemoteEvent: isAuthoritativeRemoteEvent,
+            wasLocallyEditedBeforePull: wasLocallyEditedBeforePull,
+            localTextBeforePull: localTextBeforePull,
+            localRecordBeforePull: localRecordBeforePull,
+            richAttachmentsBeforePull: richAttachmentsBeforePull,
+            legacyAttachmentsBeforePull: legacyAttachmentsBeforePull,
+            syncGenBeforePull: syncGenBeforePull,
+            hadOutboundTaskBeforePull: hadOutboundTaskBeforePull,
+            core: core
+        )
+    }
+
+    /// Reconciles a pulled remote draft against pre-pull local snapshots.
+    /// Authoritative remote clears cancel pre-existing outbound debounce tasks (as long as the
+    /// user did not type *during* the async pull) so peer Send never leaves stale text stuck or
+    /// lets a queued debounce frame resurrect it back to the daemon.
+    private static func isSameDraftContent(
+        _ lhs: OrbitComposerDraftRecord?,
+        _ rhs: OrbitComposerDraftRecord?
+    ) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (a?, b?):
+            return a.text == b.text
+                && a.deliveryMode == b.deliveryMode
+                && a.slashDirectiveRaw == b.slashDirectiveRaw
+                && a.inlineMentionsJson == b.inlineMentionsJson
+                && a.pastedAttachmentsJson == b.pastedAttachmentsJson
+                && a.diffQuotesJson == b.diffQuotesJson
+                && a.attachmentsJson == b.attachmentsJson
+                && a.sideQuestionDraft == b.sideQuestionDraft
+        default:
+            return false
+        }
+    }
+
+    func reconcilePulledRemoteComposerDraft(
+        hostId cleanHost: String,
+        scopeKey cleanScope: String,
+        localKey: String,
+        wireKey: String,
+        fetched: FfiComposerDraftState?,
+        isAuthoritativeRemoteEvent: Bool,
+        wasLocallyEditedBeforePull: Bool,
+        localTextBeforePull: String,
+        localRecordBeforePull: OrbitComposerDraftRecord?,
+        richAttachmentsBeforePull: [OrbitMacRichAttachment]?,
+        legacyAttachmentsBeforePull: [OrbitMacComposerAttachment]?,
+        syncGenBeforePull: UInt64,
+        hadOutboundTaskBeforePull: Bool,
+        core: OrbitMobileCore? = nil
+    ) {
+        let editedDuringAsyncPull = (!wasLocallyEditedBeforePull && locallyEditedComposerWireScopes.contains(wireKey))
             || composer.cachedDraftText(forKey: localKey) != localTextBeforePull
-            || composer.cachedDraftRecord(forKey: localKey) != localRecordBeforePull
+            || !Self.isSameDraftContent(composer.cachedDraftRecord(forKey: localKey), localRecordBeforePull)
             || composerParity.richAttachmentsByDraftKey[localKey] != richAttachmentsBeforePull
             || attachmentsByDraftKey[localKey] != legacyAttachmentsBeforePull
             || (composerDraftSyncGenerationByWireKey[wireKey] ?? 0) != syncGenBeforePull
-            || composerDraftSyncTaskByWireKey[wireKey] != nil
-            || hadOutboundTaskBeforePull
-        if editedDuringPull {
+        if editedDuringAsyncPull {
+            return
+        }
+
+        let hasPendingOutbound = composerDraftSyncTaskByWireKey[wireKey] != nil || hadOutboundTaskBeforePull
+        let isRemoteClearPayload: Bool = {
+            guard let fetched else { return true }
+            return fetched.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }()
+
+        if isAuthoritativeRemoteEvent && isRemoteClearPayload {
+            if hasPendingOutbound {
+                cancelOutboundComposerDraftSync(forWireKey: wireKey)
+            }
+            if fetched?.config != nil {
+                var known = remoteSyncedComposerScopesByHost[cleanHost] ?? Set<String>()
+                known.insert(cleanScope)
+                remoteSyncedComposerScopesByHost[cleanHost] = known
+            } else {
+                remoteSyncedComposerScopesByHost[cleanHost]?.remove(cleanScope)
+            }
+            applyRemoteSyncedComposerDraft(hostId: cleanHost, scopeKey: cleanScope, draft: fetched, core: core)
+            return
+        }
+
+        if hasPendingOutbound {
             return
         }
 
@@ -429,6 +520,13 @@ extension OrbitMacAppStore {
         let nextText = draft?.text ?? ""
         let isRemoteClear = draft == nil || nextText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if isRemoteClear {
+            if draft?.config == nil {
+                remoteSyncedComposerScopesByHost[cleanHost]?.remove(cleanScope)
+            } else {
+                var known = remoteSyncedComposerScopesByHost[cleanHost] ?? Set<String>()
+                known.insert(cleanScope)
+                remoteSyncedComposerScopesByHost[cleanHost] = known
+            }
             composerParity.draftEpochByKey[localKey] = (composerParity.draftEpochByKey[localKey] ?? 0) &+ 1
             composerParity.dirtyRichAttachmentDraftKeys.remove(localKey)
             if let removedRich = composerParity.richAttachmentsByDraftKey.removeValue(forKey: localKey) {
@@ -444,12 +542,29 @@ extension OrbitMacAppStore {
                 composer.inlineMentionsJson = "[]"
             }
         } else {
+            let isActive = (localKey == composer.activeDraftKey)
+            let previousText = isActive ? composer.text : composer.cachedDraftText(forKey: localKey)
+            let textChanged = previousText != nextText
+            var sanitizedMentionsJson: String? = nil
+            if textChanged {
+                let existingMentionsJson = isActive
+                    ? composer.inlineMentionsJson
+                    : composer.cachedDraftRecord(forKey: localKey)?.inlineMentionsJson
+                let existingMentions = OrbitComposerInlineMentionRecord.decodeArray(from: existingMentionsJson)
+                let survivingMentions = existingMentions.filter { !$0.token.isEmpty && nextText.contains($0.token) }
+                sanitizedMentionsJson = OrbitComposerInlineMentionRecord.encodeArray(survivingMentions)
+            }
             composer.applyRemoteDraft(
                 forKey: localKey,
                 text: nextText,
                 isFromRemote: true,
+                preserveDirective: !textChanged,
+                sanitizedInlineMentionsJson: sanitizedMentionsJson,
                 core: core
             )
+            if textChanged && isActive {
+                composerParity.activeSlashDirective = nil
+            }
         }
 
         if cleanScope == OrbitComposerDomainStore.newSessionWireScope,

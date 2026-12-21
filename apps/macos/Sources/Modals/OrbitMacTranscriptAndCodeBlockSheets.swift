@@ -120,8 +120,7 @@ public struct OrbitMacExportTranscriptSheet: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(palette.code)
                         if isLoading {
-                            ProgressView()
-                                .controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                         } else if let exported {
                             let excerpt = exported.content.count > 24_000
                                 ? String(exported.content.prefix(24_000)) + "\n\n… (\(OrbitL10n.tr("preview truncated for speed; full transcript exported on Copy / Save")))"
@@ -198,6 +197,7 @@ public struct OrbitMacExportTranscriptSheet: View {
         .background(palette.canvas)
         .environment(\.orbitPalette, palette)
         .interactiveDismissDisabled(isSaving)
+        .orbitSheetBackdropDismissDisabled(isSaving)
         .onDisappear {
             copiedResetTask?.cancel()
             copiedResetTask = nil
@@ -366,7 +366,7 @@ public struct OrbitMacCopyCodeBlocksSheet: View {
 
             if isLoading {
                 VStack(spacing: 10) {
-                    ProgressView().controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                     Text(OrbitL10n.tr("Extracting code blocks…"))
                         .font(.system(size: 12))
                         .foregroundStyle(palette.fgMuted)

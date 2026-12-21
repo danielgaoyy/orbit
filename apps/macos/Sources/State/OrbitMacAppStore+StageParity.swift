@@ -322,18 +322,35 @@ extension OrbitMacAppStore {
             }
 
             let scopeKey = "\(hostId)::\(agentId)"
-            if let stageStore = stagePool.existingStore(for: scope) {
-                await stageStore.refreshDelta(core: core, forceFull: true)
-                if stageStore.turns.isEmpty {
-                    ui.rewoundToZeroScopes.insert(scopeKey)
-                } else {
-                    ui.rewoundToZeroScopes.remove(scopeKey)
+            let stageStore = stagePool.existingStore(for: scope)
+            // Dismiss the rewind sheet immediately once the daemon commits; reconcile Stage,
+            // host detail, and sidebar CONCURRENTLY in the background instead of serializing
+            // 3 extra blocking RPCs before closing the modal.
+            Task { @MainActor [weak self, weak stageStore] in
+                guard let self else { return }
+                await withTaskGroup(of: Void.self) { group in
+                    if let stageStore {
+                        group.addTask { @MainActor in
+                            await stageStore.refreshDelta(core: core, forceFull: true)
+                        }
+                    }
+                    group.addTask { @MainActor in
+                        await self.refreshAndReconcileHostDetail(hostId: hostId, core: core)
+                    }
+                    group.addTask { @MainActor in
+                        await self.fleet.refreshSidebar(core: core)
+                    }
                 }
+                guard self.session != nil else { return }
+                if let stageStore {
+                    if stageStore.turns.isEmpty {
+                        self.ui.rewoundToZeroScopes.insert(scopeKey)
+                    } else {
+                        self.ui.rewoundToZeroScopes.remove(scopeKey)
+                    }
+                }
+                self.syncDerivedActiveState()
             }
-
-            await refreshAndReconcileHostDetail(hostId: hostId, core: core)
-            await fleet.refreshSidebar(core: core)
-            syncDerivedActiveState()
 
             if let notice = result.notice?.trimmingCharacters(in: .whitespacesAndNewlines), !notice.isEmpty {
                 showToast(notice, style: .info)

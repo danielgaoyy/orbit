@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 struct OrbitInspectorTabDropDelegate: DropDelegate {
     let targetTabId: String
     let tabWidth: CGFloat
+    var tabWidthProvider: (() -> CGFloat)? = nil
     let payloadPrefix: String
     @Binding var draggedTabId: String?
     @Binding var dropTargetTabId: String?
@@ -37,7 +38,8 @@ struct OrbitInspectorTabDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        let insertAfter = info.location.x >= (max(24, tabWidth) * 0.5)
+        let resolvedWidth = max(24, tabWidthProvider?() ?? tabWidth)
+        let insertAfter = info.location.x >= (resolvedWidth * 0.5)
         let knownSource = draggedTabId
         draggedTabId = nil
         dropTargetTabId = nil
@@ -73,7 +75,8 @@ struct OrbitInspectorTabDropDelegate: DropDelegate {
             }
             return
         }
-        let nextInsertAfter = info.location.x >= (max(24, tabWidth) * 0.5)
+        let resolvedWidth = max(24, tabWidthProvider?() ?? tabWidth)
+        let nextInsertAfter = info.location.x >= (resolvedWidth * 0.5)
         if dropTargetTabId != targetTabId {
             dropTargetTabId = targetTabId
         }

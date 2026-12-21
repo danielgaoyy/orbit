@@ -109,7 +109,7 @@ extension OrbitMacSideQuestionWorkbenchView {
                                             )
                                         }
                                         HStack(spacing: 6) {
-                                            ProgressView().controlSize(.mini)
+                                            OrbitMacActivitySpinner(.inline)
                                             Text(OrbitL10n.tr("Thinking…"))
                                                 .font(.system(size: 13))
                                                 .foregroundStyle(palette.fgMuted)
@@ -184,9 +184,7 @@ extension OrbitMacSideQuestionWorkbenchView {
                         .foregroundStyle(palette.fgPrimary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(palette.elevated, in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.borderStrong, lineWidth: 0.5))
-                        .shadow(color: Color.black.opacity(palette.isDark ? 0.30 : 0.10), radius: 6, y: 2)
+                        .orbitLiquidGlassCapsule(interactive: true)
                     }
                     .buttonStyle(.plain)
                     .padding(.bottom, 10)
@@ -360,7 +358,7 @@ extension OrbitMacSideQuestionWorkbenchView {
                 if msg.text.isEmpty {
                     if turnWriteBlockedReason == nil {
                         HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                             Text(OrbitL10n.tr("Thinking…"))
                                 .font(.system(size: 13))
                                 .foregroundStyle(palette.fgMuted)
@@ -379,16 +377,9 @@ extension OrbitMacSideQuestionWorkbenchView {
                 }
             }
         }
-        .padding(10)
+        .padding(msg.isUser ? 12 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            msg.isUser ? palette.elevated : palette.code,
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
+        .modifier(OrbitSideQuestionBubbleSurfaceModifier(isUser: msg.isUser, codeFill: palette.code, hairline: palette.hairline))
     }
 
     private func sendAnswerToScopedMainSession(_ text: String, scope: OrbitInspectorTabScopeContext) {
@@ -448,9 +439,7 @@ extension OrbitMacSideQuestionWorkbenchView {
                         .foregroundStyle(palette.fgSecondary)
                     Spacer()
                     if isStreaming {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .scaleEffect(0.65)
+                        OrbitMacActivitySpinner(.inline)
                     }
                 }
             }
@@ -537,10 +526,7 @@ extension OrbitMacSideQuestionWorkbenchView {
     @ViewBuilder
     func stepIcon(for step: OrbitSideQuestionTraceStep, palette: OrbitPalette) -> some View {
         if step.isRunning {
-            ProgressView()
-                .controlSize(.mini)
-                .scaleEffect(0.6)
-                .frame(width: 12, height: 12)
+            OrbitMacActivitySpinner(.inline)
         } else if step.isError {
             Image(systemName: "xmark.circle.fill")
                 .font(.system(size: 11))
@@ -553,6 +539,30 @@ extension OrbitMacSideQuestionWorkbenchView {
             Image(systemName: "wrench.and.screwdriver")
                 .font(.system(size: 11))
                 .foregroundStyle(palette.fgMuted)
+        }
+    }
+}
+
+private struct OrbitSideQuestionBubbleSurfaceModifier: ViewModifier {
+    let isUser: Bool
+    let codeFill: Color
+    let hairline: Color
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isUser {
+            content
+                .orbitLiquidGlassSurface(cornerRadius: 14, interactive: false)
+        } else {
+            content
+                .background(
+                    codeFill,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(hairline, lineWidth: 0.5)
+                )
         }
     }
 }

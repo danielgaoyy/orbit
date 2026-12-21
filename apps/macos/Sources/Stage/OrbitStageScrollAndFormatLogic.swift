@@ -453,7 +453,8 @@ public struct OrbitPrependAnchorState: Equatable, Sendable {
     /// perturb the user's reading position.
     public mutating func compensateForDocumentHeightChange(
         geometry: OrbitMacStageScrollGeometry,
-        anchorFrame: CGRect?
+        anchorFrame: CGRect?,
+        allowShrinkOnInitialPass: Bool = false
     ) -> CGFloat? {
         if let anchorKey = anchorTurnKey,
            let rect = anchorFrame,
@@ -470,7 +471,9 @@ public struct OrbitPrependAnchorState: Equatable, Sendable {
             return nil
         }
         let heightDelta = geometry.documentHeight - lastDocHeight
-        let shouldShift = hasAppliedInitialShift ? (abs(heightDelta) > 0.5) : (heightDelta > 0.5)
+        let shouldShift = (hasAppliedInitialShift || allowShrinkOnInitialPass)
+            ? (abs(heightDelta) > 0.5)
+            : (heightDelta > 0.5)
         guard shouldShift else { return nil }
         let desiredTopY = lastObservedTopY + heightDelta
         let clampedTopY = min(geometry.scrollableHeight, max(0, desiredTopY))
@@ -479,5 +482,28 @@ public struct OrbitPrependAnchorState: Equatable, Sendable {
         hasAppliedInitialShift = true
         let targetOriginY = geometry.originY(forDistanceFromTop: clampedTopY)
         return abs(targetOriginY - geometry.contentOriginY) > 0.5 ? targetOriginY : nil
+    }
+
+    /// Resolves whether the document layout has ALREADY shifted prior to `beginPrependCompensation`
+    /// running (e.g., when AppKit fires `frameDidChangeNotification` before SwiftUI's `updateNSView`
+    /// observes `prependCommitVersion`), so we fall back to the preserved pre-prepend anchor instead
+    /// of capturing a post-shift anchor from newly prepended turns.
+    public static func didPrependLayoutAlreadyShift(
+        stableAnchor: OrbitPrependAnchorState?,
+        currentDocHeight: CGFloat,
+        currentAnchorFrame: CGRect?,
+        lastKnownContentHeight: CGFloat
+    ) -> Bool {
+        if let stable = stableAnchor {
+            if currentDocHeight > stable.lastDocHeight + 1.0 {
+                return true
+            }
+            if let rect = currentAnchorFrame,
+               rect.height > 0,
+               abs(rect.minY - stable.lastAnchorMinY) > 1.0 {
+                return true
+            }
+        }
+        return lastKnownContentHeight > 0 && currentDocHeight > lastKnownContentHeight + 1.0
     }
 }

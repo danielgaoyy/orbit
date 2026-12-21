@@ -344,9 +344,8 @@ struct OrbitInspectorInlineConfirmBar: View {
             }
 
             Button(confirmTitle, action: onConfirm)
-                .buttonStyle(.borderedProminent)
-                .tint(isDestructive ? palette.danger : palette.primary)
-                .controlSize(.mini)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle(tint: isDestructive ? palette.danger : palette.primary))
+                .orbitPointingHandCursor()
         }
         .fixedSize()
     }
@@ -422,8 +421,7 @@ struct OrbitInspectorStateView: View {
         VStack(spacing: 12) {
             switch kind {
             case .loading:
-                ProgressView()
-                    .controlSize(.small)
+                OrbitMacActivitySpinner(.compact)
             case let .empty(systemImage):
                 Image(systemName: systemImage)
                     .font(.system(size: 20, weight: .regular))

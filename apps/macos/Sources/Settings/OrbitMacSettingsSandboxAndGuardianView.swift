@@ -35,17 +35,13 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
     @State private var isSaving: Bool = false
     @State private var errorMessage: String?
 
-    // Sandbox State
+    // Sandbox State (preserves host-configured roots/domains across mode & network updates)
     @State private var sandboxMode: FfiSandboxMode = .workspaceWrite
     @State private var sandboxAllowNetwork: Bool = false
     @State private var sandboxWritableRoots: [String] = []
     @State private var sandboxDeniedReadPaths: [String] = []
     @State private var sandboxAllowedDomains: [String] = []
     @State private var sandboxDeniedDomains: [String] = []
-    @State private var newWritablePathDraft: String = ""
-    @State private var newDeniedPathDraft: String = ""
-    @State private var newAllowedDomainDraft: String = ""
-    @State private var newDeniedDomainDraft: String = ""
 
     // Guardian State
     @State private var guardianConfig = GuardianPolicyConfig(
@@ -72,7 +68,6 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
     @State private var ruleFilterTab: OrbitPermissionRuleFilterTab = .all
     @State private var isAddRuleSheetPresented: Bool = false
     @State private var isRevokeAllAlwaysAllowConfirmOpen: Bool = false
-    @State private var isResetSandboxConfirmOpen: Bool = false
 
     public init(
         store: OrbitMacAppStore,
@@ -110,7 +105,7 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
         Group {
             if let hid = resolvedHostId {
                 VStack(spacing: 0) {
-                    HStack(spacing: 12) {
+                    OrbitSettingsSubTabBar {
                         Picker("", selection: $activeTab) {
                             ForEach(SubTab.allCases) { tab in
                                 Text(tab.title).tag(tab)
@@ -119,16 +114,11 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .frame(maxWidth: 400)
-                        Spacer()
+                    } trailing: {
                         if isLoading || isSaving {
-                            ProgressView().controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                         }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .background(.bar)
-
-                    OrbitMacHairline()
 
                     if let errorMessage {
                         OrbitSettingsFeedbackBanner(
@@ -216,20 +206,6 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
         } message: {
             Text(OrbitL10n.tr("All session-granted Always-Allow rules on this host will be removed. Manual Allow/Deny rules remain untouched."))
         }
-        .confirmationDialog(
-            OrbitL10n.tr("Reset Sandbox Policy to Host Default?"),
-            isPresented: $isResetSandboxConfirmOpen,
-            titleVisibility: .visible
-        ) {
-            if let hid = resolvedHostId {
-                Button(OrbitL10n.tr("Reset to Default"), role: .destructive) {
-                    Task { @MainActor in await saveSandboxPolicy(hostId: hid, resetToDefault: true) }
-                }
-            }
-            Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
-        } message: {
-            Text(OrbitL10n.tr("Custom writable roots, denied read paths, and network domain allow/deny lists for this host will be cleared and restored to host defaults."))
-        }
     }
 
     private func applyRequestedSubTabIfNeeded() {
@@ -260,207 +236,55 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
         sandboxDeniedDomains = policy.deniedDomains
     }
 
-    // MARK: Tab 1 — Filesystem Sandbox (Strictly Guards Local Finder Browse)
+    // MARK: Tab 1 — Filesystem Sandbox (Tauri Parity: Isolation Mode + Outbound Network + Protected Credentials Note)
 
     @ViewBuilder
     private func sandboxSections(hostId: String) -> some View {
-        let isLocalHost = store.isHostLocal(hostId)
-
         Section {
-            Picker(OrbitL10n.tr("Sandbox Isolation Mode"), selection: $sandboxMode) {
+            Picker(
+                OrbitL10n.tr("Sandbox Isolation Mode"),
+                selection: Binding(
+                    get: { sandboxMode },
+                    set: { next in
+                        sandboxMode = next
+                        Task { @MainActor in await saveSandboxPolicy(hostId: hostId, resetToDefault: false) }
+                    }
+                )
+            ) {
                 Text(OrbitL10n.tr("Off")).tag(FfiSandboxMode.off)
                 Text(OrbitL10n.tr("Workspace Write")).tag(FfiSandboxMode.workspaceWrite)
                 Text(OrbitL10n.tr("Strict Read-Only")).tag(FfiSandboxMode.strictReadOnly)
             }
             .pickerStyle(.segmented)
+            .disabled(isSaving)
 
-            Toggle(OrbitL10n.tr("Allow Outbound Network Access"), isOn: $sandboxAllowNetwork)
+            if sandboxMode != .off {
+                Toggle(
+                    OrbitL10n.tr("Allow Outbound Network Access"),
+                    isOn: Binding(
+                        get: { sandboxAllowNetwork },
+                        set: { next in
+                            sandboxAllowNetwork = next
+                            Task { @MainActor in await saveSandboxPolicy(hostId: hostId, resetToDefault: false) }
+                        }
+                    )
+                )
+                .disabled(isSaving)
+                .orbitSettingsScrollAnchor("securityOps.sandboxNetworkTitle", highlightedId: highlightedSettingId)
 
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "lock.shield.fill")
-                    .foregroundStyle(palette.direct)
-                    .padding(.top, 1)
-                Text(OrbitL10n.tr("Host credential directories (~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.orbit/pairing-secret) are always protected when sandboxing is active."))
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .foregroundStyle(palette.direct)
+                        .padding(.top, 1)
+                    Text(OrbitL10n.tr("Host credential directories (~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.orbit/pairing-secret) are always protected when sandboxing is active."))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
             }
         } header: {
             Text(OrbitL10n.tr("OS Sandbox Policy"))
         }
         .orbitSettingsScrollAnchor("securityOps.sandboxModeTitle", highlightedId: highlightedSettingId)
-
-        Section {
-            ForEach(sandboxWritableRoots, id: \.self) { path in
-                HStack {
-                    Text(path)
-                        .font(.system(size: 12, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    Button(role: .destructive) {
-                        sandboxWritableRoots.removeAll { $0 == path }
-                    } label: {
-                        Image(systemName: "minus.circle")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(palette.danger)
-                }
-            }
-            HStack(spacing: 8) {
-                TextField(OrbitL10n.tr("/path/to/writable/directory"), text: $newWritablePathDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        appendUniqueEntry(&sandboxWritableRoots, draft: &newWritablePathDraft)
-                    }
-                Button(OrbitL10n.tr("Add")) {
-                    appendUniqueEntry(&sandboxWritableRoots, draft: &newWritablePathDraft)
-                }
-                .controlSize(.small)
-                .disabled(newWritablePathDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                if isLocalHost {
-                    Button(OrbitL10n.tr("Browse…")) {
-                        let capturedHostId = hostId
-                        Task { @MainActor in
-                            if let chosen = await OrbitSettingsFilePanel.chooseOpenPath(
-                                canChooseDirectories: true,
-                                canChooseFiles: false
-                            ), isCurrentHost(capturedHostId), !sandboxWritableRoots.contains(chosen) {
-                                sandboxWritableRoots.append(chosen)
-                            }
-                        }
-                    }
-                    .controlSize(.small)
-                }
-            }
-        } header: {
-            Text(OrbitL10n.tr("Additional Writable Paths"))
-        }
-
-        Section {
-            ForEach(sandboxDeniedReadPaths, id: \.self) { path in
-                HStack {
-                    Text(path)
-                        .font(.system(size: 12, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    Button(role: .destructive) {
-                        sandboxDeniedReadPaths.removeAll { $0 == path }
-                    } label: {
-                        Image(systemName: "minus.circle")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(palette.danger)
-                }
-            }
-            HStack(spacing: 8) {
-                TextField(OrbitL10n.tr("~/.secrets or /path/to/deny"), text: $newDeniedPathDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        appendUniqueEntry(&sandboxDeniedReadPaths, draft: &newDeniedPathDraft)
-                    }
-                Button(OrbitL10n.tr("Add")) {
-                    appendUniqueEntry(&sandboxDeniedReadPaths, draft: &newDeniedPathDraft)
-                }
-                .controlSize(.small)
-                .disabled(newDeniedPathDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                if isLocalHost {
-                    Button(OrbitL10n.tr("Browse…")) {
-                        let capturedHostId = hostId
-                        Task { @MainActor in
-                            if let chosen = await OrbitSettingsFilePanel.chooseOpenPath(
-                                canChooseDirectories: true,
-                                canChooseFiles: true
-                            ), isCurrentHost(capturedHostId), !sandboxDeniedReadPaths.contains(chosen) {
-                                sandboxDeniedReadPaths.append(chosen)
-                            }
-                        }
-                    }
-                    .controlSize(.small)
-                }
-            }
-        } header: {
-            Text(OrbitL10n.tr("Denied Read Paths"))
-        }
-
-        Section {
-            Text(OrbitL10n.tr("Allowed Domains"))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.fgSecondary)
-            ForEach(sandboxAllowedDomains, id: \.self) { domain in
-                HStack {
-                    Text(domain).font(.system(size: 12, design: .monospaced))
-                    Spacer()
-                    Button(role: .destructive) {
-                        sandboxAllowedDomains.removeAll { $0 == domain }
-                    } label: {
-                        Image(systemName: "minus.circle")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(palette.danger)
-                }
-            }
-            HStack(spacing: 8) {
-                TextField(OrbitL10n.tr("Allowlisted domain (e.g. api.github.com)"), text: $newAllowedDomainDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        appendUniqueEntry(&sandboxAllowedDomains, draft: &newAllowedDomainDraft)
-                    }
-                Button(OrbitL10n.tr("Add")) {
-                    appendUniqueEntry(&sandboxAllowedDomains, draft: &newAllowedDomainDraft)
-                }
-                .controlSize(.small)
-                .disabled(newAllowedDomainDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-
-            OrbitMacHairline()
-
-            Text(OrbitL10n.tr("Denied Domains"))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.fgSecondary)
-            ForEach(sandboxDeniedDomains, id: \.self) { domain in
-                HStack {
-                    Text(domain).font(.system(size: 12, design: .monospaced))
-                    Spacer()
-                    Button(role: .destructive) {
-                        sandboxDeniedDomains.removeAll { $0 == domain }
-                    } label: {
-                        Image(systemName: "minus.circle")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(palette.danger)
-                }
-            }
-            HStack(spacing: 8) {
-                TextField(OrbitL10n.tr("Blocked domain (e.g. pastebin.com)"), text: $newDeniedDomainDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        appendUniqueEntry(&sandboxDeniedDomains, draft: &newDeniedDomainDraft)
-                    }
-                Button(OrbitL10n.tr("Add")) {
-                    appendUniqueEntry(&sandboxDeniedDomains, draft: &newDeniedDomainDraft)
-                }
-                .controlSize(.small)
-                .disabled(newDeniedDomainDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-
-            HStack {
-                Button(OrbitL10n.tr("Reset to Host Default"), role: .destructive) {
-                    isResetSandboxConfirmOpen = true
-                }
-                .disabled(isSaving)
-                Spacer()
-                Button(OrbitL10n.tr("Save Sandbox Policy")) {
-                    Task { @MainActor in await saveSandboxPolicy(hostId: hostId, resetToDefault: false) }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isSaving)
-            }
-        } header: {
-            Text(OrbitL10n.tr("Network Allowlist, Denylist & Persistence"))
-        }
     }
 
     // MARK: Tab 2 — Guardian Safety Classifier & Live Decisions
@@ -489,26 +313,28 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
         Section {
             Toggle(OrbitL10n.tr("Enable Tier-2 AI Risk Classifier for Medium Risk"), isOn: $guardianConfig.useAiClassifierForMedium)
                 .orbitSettingsScrollAnchor("guardian.tier2Title", highlightedId: highlightedSettingId)
-            Toggle(OrbitL10n.tr("Use LLM Second-Opinion Classifier"), isOn: $guardianConfig.llmTier2Enabled)
-            if guardianConfig.llmTier2Enabled {
-                Picker(OrbitL10n.tr("Classifier Provider"), selection: $guardianConfig.llmProvider) {
-                    Text(OrbitL10n.tr("Auto")).tag(ProviderKind?.none)
-                    ForEach(OrbitSettingsProviderCatalog.allSelectableProviders) { opt in
-                        Text(opt.label).tag(Optional(opt.protocolKind))
+            if guardianConfig.useAiClassifierForMedium {
+                Toggle(OrbitL10n.tr("Use LLM Second-Opinion Classifier"), isOn: $guardianConfig.llmTier2Enabled)
+                if guardianConfig.llmTier2Enabled {
+                    Picker(OrbitL10n.tr("Classifier Provider"), selection: $guardianConfig.llmProvider) {
+                        Text(OrbitL10n.tr("Auto")).tag(ProviderKind?.none)
+                        Text("Claude Code").tag(Optional(ProviderKind.claudeCode))
+                        Text("Codex").tag(Optional(ProviderKind.codex))
                     }
-                }
-                TextField(
-                    OrbitL10n.tr("Classifier Model (optional)"),
-                    text: Binding(
-                        get: { guardianConfig.llmModel ?? "" },
-                        set: { guardianConfig.llmModel = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+                    TextField(
+                        OrbitL10n.tr("Classifier Model (optional)"),
+                        text: Binding(
+                            get: { guardianConfig.llmModel ?? "" },
+                            set: { guardianConfig.llmModel = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+                        )
                     )
-                )
-                Picker(OrbitL10n.tr("LLM Timeout"), selection: $guardianConfig.llmTimeoutMs) {
-                    Text("4s").tag(UInt64(4_000))
-                    Text("8s").tag(UInt64(8_000))
-                    Text("12s").tag(UInt64(12_000))
-                    Text("20s").tag(UInt64(20_000))
+                    Picker(OrbitL10n.tr("LLM Timeout"), selection: $guardianConfig.llmTimeoutMs) {
+                        Text("4s").tag(UInt64(4_000))
+                        Text("8s").tag(UInt64(8_000))
+                        Text("12s").tag(UInt64(12_000))
+                        Text("15s").tag(UInt64(15_000))
+                        Text("20s").tag(UInt64(20_000))
+                    }
                 }
             }
         } header: {
@@ -569,7 +395,7 @@ public struct OrbitMacSettingsSandboxAndGuardianView: View {
                 Button(OrbitL10n.tr("Save Guardian Config")) {
                     Task { @MainActor in await saveGuardianConfig(hostId: hostId) }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(isSaving)
             }
         } header: {

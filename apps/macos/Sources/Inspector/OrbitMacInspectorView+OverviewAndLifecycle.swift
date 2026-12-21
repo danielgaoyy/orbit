@@ -15,7 +15,7 @@ extension OrbitMacInspectorView {
             store.workbench.focusedInspectorSlot = 0
             return
         }
-        if inspectorWidth > 0 && inspectorWidth < Self.minSplitContainerWidth {
+        if !canSplitTabs {
             store.showToast(OrbitL10n.tr("Widen the side panel to split tabs"), style: .info)
             return
         }
@@ -509,7 +509,9 @@ struct OrbitInspectorOverviewPaneView: View {
                                         Text(goal.objective)
                                             .font(.system(size: 13, weight: .medium))
                                             .foregroundStyle(palette.fgPrimary)
-                                            .lineLimit(2)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                            .help(goal.objective)
                                     }
                                 }
                                 ForEach(armedTimers.prefix(4), id: \.timerId) { timer in

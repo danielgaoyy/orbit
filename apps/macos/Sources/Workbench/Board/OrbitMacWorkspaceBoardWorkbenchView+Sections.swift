@@ -53,8 +53,7 @@ extension OrbitMacWorkspaceBoardWorkbenchView {
                         Button(OrbitL10n.tr("Save Goal")) {
                             commitGoalUpdate(hostId: hostId, workspaceId: workspaceId)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     }
                 } else {
                     Text(goal.isEmpty ? OrbitL10n.tr("No mission goal set yet. Click Edit to define the shared objective.") : goal)
@@ -113,8 +112,7 @@ extension OrbitMacWorkspaceBoardWorkbenchView {
                             filePath: conflict.filePath
                         )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 }
                 .padding(10)
                 .background(palette.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -449,8 +447,7 @@ extension OrbitMacWorkspaceBoardWorkbenchView {
                         loadedRevision = latest?.revision
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(palette.danger)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle(tint: palette.danger))
             }
         }
         .padding(18)

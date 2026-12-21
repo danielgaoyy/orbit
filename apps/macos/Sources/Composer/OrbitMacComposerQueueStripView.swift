@@ -131,6 +131,7 @@ public struct OrbitMacComposerQueueStripView: View {
     public let hostId: String
     public let agentId: String
     public let queuedPrompts: [FfiQueuedPrompt]
+    public var animateEntrance: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -138,6 +139,7 @@ public struct OrbitMacComposerQueueStripView: View {
     @State private var dragSession: OrbitQueuedDragSession? = nil
     @State private var dragEpoch: UInt64 = 0
     @State private var pendingSettleOrder: [FfiQueuedPrompt]? = nil
+    @State private var hasRevealedEntrance: Bool = false
     @State private var settleReconcileTask: Task<Void, Never>? = nil
     @State private var dragInterruptMonitor = OrbitQueuedDragInterruptMonitor()
 
@@ -148,13 +150,15 @@ public struct OrbitMacComposerQueueStripView: View {
         preferences: OrbitMacWindowPreferences,
         hostId: String,
         agentId: String,
-        queuedPrompts: [FfiQueuedPrompt]
+        queuedPrompts: [FfiQueuedPrompt],
+        animateEntrance: Bool = false
     ) {
         self.store = store
         self.preferences = preferences
         self.hostId = hostId
         self.agentId = agentId
         self.queuedPrompts = queuedPrompts
+        self.animateEntrance = animateEntrance
     }
 
     private var displayItems: [FfiQueuedPrompt] {
@@ -175,7 +179,7 @@ public struct OrbitMacComposerQueueStripView: View {
             let resolvedCwd = store.isDraftNewSession ? store.draftCwd : store.activeCwd
             let core = store.session?.core
 
-            ScrollView(.vertical, showsIndicators: true) {
+            OrbitMacBoundedScrollBox(maxHeight: 156) {
                 VStack(alignment: .leading, spacing: OrbitMacQueuedReorderMath.rowSpacing) {
                     ForEach(Array(items.enumerated()), id: \.element.queueId) { idx, item in
                         let isDragged = dragSession?.queueId == item.queueId
@@ -254,9 +258,19 @@ public struct OrbitMacComposerQueueStripView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
             }
-            .frame(maxHeight: 156)
             .orbitLiquidGlassSurface(cornerRadius: 16)
+            .opacity((!animateEntrance || reduceMotion || hasRevealedEntrance) ? 1.0 : 0.0)
+            .offset(y: (!animateEntrance || reduceMotion || hasRevealedEntrance) ? 0.0 : 6.0)
             .environment(\.orbitPalette, palette)
+            .onAppear {
+                if animateEntrance && !reduceMotion && !hasRevealedEntrance {
+                    withAnimation(OrbitMotion.overlay) {
+                        hasRevealedEntrance = true
+                    }
+                } else {
+                    hasRevealedEntrance = true
+                }
+            }
             .onChange(of: scope) { _, _ in
                 dragEpoch &+= 1
                 settleReconcileTask?.cancel()

@@ -65,7 +65,7 @@ struct OrbitMacStepTimelineRail: View {
             ? OrbitMacStageLogic.findTrailingUnrecoveredFailureStartIndex(items: items, foldHint: foldHint)
             : items.count
 
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             if visibility.hiddenCount > 0 {
                 Button {
                     if visibility.hiddenCount > 12 {
@@ -76,18 +76,19 @@ struct OrbitMacStepTimelineRail: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 8) {
                         Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 10, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 16, height: 16)
                         Text(
                             visibility.hiddenCount == 1
                                 ? OrbitL10n.tr("Show 1 earlier step")
                                 : OrbitL10n.fmt("Show %d earlier steps", visibility.hiddenCount)
                         )
-                        .font(.system(size: 12, weight: .regular))
+                        .font(.system(size: 13, weight: .regular))
                     }
                     .foregroundStyle(palette.fgMuted)
-                    .padding(.vertical, 2)
+                    .frame(minHeight: 24)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
@@ -146,13 +147,13 @@ struct OrbitMacStepTimelineRail: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, 16)
+        .padding(.leading, 24)
         .overlay(alignment: .leading) {
             Rectangle()
                 .fill(palette.hairline)
                 .frame(width: 1)
-                .padding(.leading, 5)
-                .padding(.vertical, 3)
+                .padding(.leading, 7)
+                .padding(.vertical, 2)
                 .allowsHitTesting(false)
         }
     }

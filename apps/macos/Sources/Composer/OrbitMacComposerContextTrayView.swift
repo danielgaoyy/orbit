@@ -343,16 +343,12 @@ private struct OrbitMacComposerImageThumbView: View {
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(palette.fgSecondary)
                     } else if !item.isUploading {
-                        ProgressView()
-                            .controlSize(.small)
-                            .scaleEffect(0.65)
+                        OrbitMacActivitySpinner(.compact)
                     }
 
                     if item.isUploading {
                         Color.black.opacity(0.42)
-                        ProgressView()
-                            .controlSize(.small)
-                            .scaleEffect(0.72)
+                        OrbitMacActivitySpinner(.compact)
                     } else if hasError {
                         Color.black.opacity(0.52)
                         Image(systemName: "arrow.clockwise.circle.fill")
@@ -536,9 +532,7 @@ private struct OrbitMacComposerPendingImageThumbView: View {
                     .clipped()
             }
             Color.black.opacity(0.42)
-            ProgressView()
-                .controlSize(.small)
-                .scaleEffect(0.72)
+            OrbitMacActivitySpinner(.compact)
         }
         .frame(width: 48, height: 48)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

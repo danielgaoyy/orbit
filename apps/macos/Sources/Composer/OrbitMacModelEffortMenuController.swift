@@ -157,7 +157,6 @@ final class OrbitMacModelEffortMenuController: NSObject {
 
         // 0. Optional Draft Agent Profiles section (only on draft sessions when profiles exist)
         if activeAgent == nil && !profiles.isEmpty {
-            rootMenu.addItem(.sectionHeader(title: OrbitL10n.tr("composer.profiles", defaultValue: "Profiles")))
             for profile in profiles {
                 let profileItem = NSMenuItem(
                     title: profile.name,
@@ -188,8 +187,7 @@ final class OrbitMacModelEffortMenuController: NSObject {
             rootMenu.addItem(.separator())
         }
 
-        // 1. Active provider section: single-line Level-1 model items -> Level-2/Level-3 submenus
-        rootMenu.addItem(.sectionHeader(title: OrbitMacComposerLogic.providerDisplayName(activeProvider)))
+        // 1. Active provider section: pure single-line Level-1 model items -> Level-2/Level-3 submenus
         if activeProvider == .acp {
             appendAcpItems(
                 installedAcpAgents: installedAcpAgents,
@@ -212,15 +210,16 @@ final class OrbitMacModelEffortMenuController: NSObject {
 
         // 2. Draft new sessions with multiple providers (including installed Custom Agents / Hermes): native cascading provider submenus
         if activeAgent == nil {
+            let hostInstalled = store.availableProviders(forHostId: store.activeComposerHostId)
             let otherProviders = OrbitMacComposerLogic.selectableProviders(
                 from: catalogs,
+                availableProviders: hostInstalled.isEmpty && installedAcpAgents.isEmpty ? nil : hostInstalled,
                 currentProvider: activeProvider,
                 acpAgents: hostAcpAgents
             ).filter { $0 != activeProvider }
 
             if !otherProviders.isEmpty {
                 rootMenu.addItem(.separator())
-                rootMenu.addItem(.sectionHeader(title: OrbitL10n.tr("Provider")))
 
                 for provider in otherProviders {
                     let providerTitle: String = {
@@ -495,7 +494,6 @@ final class OrbitMacModelEffortMenuController: NSObject {
         submenu.autoenablesItems = false
 
         if !row.thinkingOptions.isEmpty {
-            submenu.addItem(.sectionHeader(title: OrbitL10n.tr("composer.thinkingHeader")))
             for option in row.thinkingOptions {
                 let isSelected = isModelActive && activeEffort == option.effort
                 let optItem = NSMenuItem(

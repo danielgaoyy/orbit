@@ -226,8 +226,7 @@ public struct OrbitMacEditGoalSheet: View {
 
             HStack(spacing: 8) {
                 if isSaving {
-                    ProgressView()
-                        .controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                 }
                 Spacer()
                 OrbitMacPillButton(title: OrbitL10n.tr("Cancel"), action: onDismiss)
@@ -246,6 +245,7 @@ public struct OrbitMacEditGoalSheet: View {
         .frame(width: 520, height: 540)
         .background(pal.canvas)
         .environment(\.orbitPalette, pal)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 
     private func saveGoal(criteria: [String]) {
@@ -367,8 +367,7 @@ public struct OrbitMacReplaceGoalConfirmSheet: View {
 
             HStack(spacing: 8) {
                 if isSubmitting {
-                    ProgressView()
-                        .controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                 }
                 Spacer()
                 OrbitMacPillButton(title: OrbitL10n.tr("Cancel"), action: onDismiss)
@@ -388,6 +387,7 @@ public struct OrbitMacReplaceGoalConfirmSheet: View {
         .frame(width: 460)
         .background(pal.canvas)
         .environment(\.orbitPalette, pal)
+        .orbitSheetBackdropDismissDisabled(isSubmitting)
     }
 
     private func confirmReplace() {

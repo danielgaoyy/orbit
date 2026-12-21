@@ -165,7 +165,7 @@ struct OrbitAgentProfileEditorSheet: View {
             if isUnhydratedExistingEdit {
                 if isHydratingFull {
                     HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                         Text(OrbitL10n.tr("Loading full profile settings from host…"))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
@@ -237,12 +237,12 @@ struct OrbitAgentProfileEditorSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Save"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(
                     isSaving
                         || isUnhydratedExistingEdit
@@ -252,6 +252,7 @@ struct OrbitAgentProfileEditorSheet: View {
         }
         .padding(20)
         .frame(width: 520, height: 570)
+        .orbitSheetBackdropDismissDisabled(isSaving)
         .onChange(of: existingFull) { _, hydrated in
             guard let hydrated else { return }
             name = hydrated.name

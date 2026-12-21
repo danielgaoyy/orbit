@@ -46,7 +46,6 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         static let toolbar = NSToolbar.Identifier("OrbitMacMainToolbar")
         static let titleBreadcrumb = NSToolbarItem.Identifier("orbit.titleBreadcrumb")
         static let commandPalette = NSToolbarItem.Identifier("orbit.commandPalette")
-        static let updateAvailable = NSToolbarItem.Identifier("orbit.updateAvailable")
         static let toggleOverview = NSToolbarItem.Identifier("orbit.toggleOverview")
         static let toggleInspector = NSToolbarItem.Identifier("orbit.toggleInspector")
         static let conversationActions = NSToolbarItem.Identifier("orbit.conversationActions")
@@ -54,9 +53,9 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
 
     static let defaultWindowSize = NSSize(width: 1440, height: 880)
     static let minWindowSize = NSSize(width: 680, height: 560)
-    static let windowAutosaveName = NSWindow.FrameAutosaveName("OrbitMainWindow")
-    static let splitViewAutosaveName = NSSplitView.AutosaveName("OrbitMacMainSplitView")
-    static let defaultSidebarWidthMigrationKey = "orbit.macos.migratedDefaultSidebarWidth280.v1"
+    nonisolated static let windowAutosaveName = NSWindow.FrameAutosaveName("OrbitMainWindow")
+    nonisolated static let splitViewAutosaveName = NSSplitView.AutosaveName("OrbitMacMainSplitView")
+    nonisolated static let defaultSidebarWidthMigrationKey = "orbit.macos.migratedDefaultSidebarWidth280.v1"
 
     static let defaultSidebarWidth: CGFloat = 280
     static let minSidebarWidth: CGFloat = 240
@@ -114,6 +113,9 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         ToolbarID.titleBreadcrumb,
         .flexibleSpace,
         ToolbarID.toggleOverview,
+        ToolbarID.conversationActions,
+        .inspectorTrackingSeparator,
+        .flexibleSpace,
         ToolbarID.toggleInspector,
     ]
 
@@ -176,10 +178,8 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     // Buffered live-resize Inspector width (eliminates 120Hz @Observable `panelWidth` thrash mid-drag)
     var pendingLiveResizeInspectorWidth: (width: Double, viewportWidth: Double)?
     var hasPendingDefaultModeWidthFlush: Bool = false
+    var pendingInspectorRefreshTask: Task<Void, Never>?
 
-    private var connectionBannerHost: OrbitAutoPassThroughHostingView<OrbitMacShellConnectionBannerHost>?
-    private var connectionBannerCenterXConstraint: NSLayoutConstraint?
-    private var connectionBannerMaxWidthConstraint: NSLayoutConstraint?
     private var toastBannerHost: OrbitAutoPassThroughHostingView<OrbitMacShellToastBannerHost>?
     private var zoomHudHost: OrbitAutoPassThroughHostingView<OrbitMacShellZoomHUDHost>?
     private var sheetBridgeHost: OrbitNonInteractiveOverlayHostingView<OrbitMacWindowSheetsBridgeView>?
@@ -374,6 +374,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         inspectorItem.minimumThickness = CGFloat(OrbitSidePanelScopeModel.minWidth)
         inspectorItem.maximumThickness = Self.maxInspectorWidth
         inspectorItem.canCollapse = true
+        inspectorItem.titlebarSeparatorStyle = .none
         inspectorItem.isCollapsed = !initialInspectorOpen
         self.inspectorSplitItem = inspectorItem
 
@@ -462,7 +463,6 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         }
         observeInspectorOpenState()
         observeGlobalInspectorFocusState()
-        observeUpdaterAvailability()
         observeToolbarToggleBadges()
     }
 
@@ -554,45 +554,12 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
 
     private func installShellOverlaysAndSheets() {
         stageController.loadViewIfNeeded()
-        let stageView = stageController.view
+        let stageLaneView = stageController.conversationLaneView
         let splitView = splitViewController.view
 
-        // 1. Top 6-Priority Floating Liquid Glass Connection Status Capsule (centered over reading column).
-        let bannerHost = OrbitAutoPassThroughHostingView(
-            rootView: OrbitMacShellConnectionBannerHost(store: store, preferences: preferences)
-        )
-        bannerHost.sizingOptions = [.intrinsicContentSize]
-        bannerHost.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        bannerHost.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        bannerHost.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        bannerHost.setContentHuggingPriority(.defaultHigh, for: .vertical)
-        bannerHost.translatesAutoresizingMaskIntoConstraints = false
-        stageView.addSubview(bannerHost)
-        let initialOverviewReserve = stageController.currentOverviewReserveWidth
-        let bannerCenterX = bannerHost.centerXAnchor.constraint(
-            equalTo: stageView.centerXAnchor,
-            constant: -initialOverviewReserve * 0.5
-        )
-        let bannerMaxWidth = bannerHost.widthAnchor.constraint(
-            lessThanOrEqualTo: stageView.widthAnchor,
-            constant: -(32 + initialOverviewReserve)
-        )
-        NSLayoutConstraint.activate([
-            bannerCenterX,
-            bannerHost.topAnchor.constraint(equalTo: stageView.safeAreaLayoutGuide.topAnchor, constant: 10),
-            bannerMaxWidth,
-            bannerHost.widthAnchor.constraint(lessThanOrEqualToConstant: OrbitMacContextBanner.floatingMaxWidth),
-        ])
-        connectionBannerCenterXConstraint = bannerCenterX
-        connectionBannerMaxWidthConstraint = bannerMaxWidth
-        connectionBannerHost = bannerHost
-        stageController.onOverviewReserveWidthChanged = { [weak self] reserveWidth in
-            guard let self else { return }
-            self.connectionBannerCenterXConstraint?.constant = -reserveWidth * 0.5
-            self.connectionBannerMaxWidthConstraint?.constant = -(32 + reserveWidth)
-        }
-
-        // 2. Bottom-Center Interactive Toast Banner (strictly hit-tested only when a toast is active).
+        // 1. Bottom-Center Interactive Toast Banner (strictly hit-tested only when a toast is active).
+        //    (Top-of-stage floating banner intentionally removed across all states; upgrade alerts live
+        //    above the left sidebar footer pill matching Raycast Agents.)
         let toastHost = OrbitAutoPassThroughHostingView(
             rootView: OrbitMacShellToastBannerHost(store: store, preferences: preferences)
         )
@@ -605,11 +572,11 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         toastHost.setContentHuggingPriority(.defaultLow, for: .horizontal)
         toastHost.setContentHuggingPriority(.defaultLow, for: .vertical)
         toastHost.translatesAutoresizingMaskIntoConstraints = false
-        stageView.addSubview(toastHost)
+        stageLaneView.addSubview(toastHost)
         NSLayoutConstraint.activate([
-            toastHost.centerXAnchor.constraint(equalTo: stageView.centerXAnchor),
-            toastHost.bottomAnchor.constraint(equalTo: stageView.bottomAnchor, constant: -22),
-            toastHost.widthAnchor.constraint(lessThanOrEqualTo: stageView.widthAnchor, constant: -32),
+            toastHost.centerXAnchor.constraint(equalTo: stageLaneView.centerXAnchor),
+            toastHost.bottomAnchor.constraint(equalTo: stageLaneView.bottomAnchor, constant: -22),
+            toastHost.widthAnchor.constraint(lessThanOrEqualTo: stageLaneView.widthAnchor, constant: -32),
         ])
         toastBannerHost = toastHost
 
@@ -860,12 +827,13 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
             && (window?.isVisible == true)
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if shouldAnimate {
-            NSAnimationContext.runAnimationGroup { context in
-                context.allowsImplicitAnimation = true
-                context.duration = duration
-                splitView.setPosition(position, ofDividerAt: index)
-                splitView.layoutSubtreeIfNeeded()
-            }
+            // Avoid `allowsImplicitAnimation = true` so Core Animation never leaks implicit frame
+            // animations into nested SwiftUI Markdown / TextKit sublayers during divider snaps.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            splitView.setPosition(position, ofDividerAt: index)
+            splitView.layoutSubtreeIfNeeded()
+            CATransaction.commit()
         } else {
             splitView.setPosition(position, ofDividerAt: index)
             splitView.layoutSubtreeIfNeeded()

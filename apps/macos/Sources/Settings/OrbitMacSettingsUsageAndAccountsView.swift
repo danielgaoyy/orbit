@@ -105,7 +105,6 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
             if let hid = resolvedHostId {
                 VStack(spacing: 0) {
                     subTabBar(hostId: hid)
-                    OrbitMacHairline()
                     if let errorMessage {
                         OrbitSettingsFeedbackBanner(
                             message: errorMessage,
@@ -278,7 +277,7 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
     }
 
     private func subTabBar(hostId: String) -> some View {
-        HStack(spacing: 12) {
+        OrbitSettingsSubTabBar {
             Picker("", selection: $activeTab) {
                 ForEach(SubTab.allCases) { tab in
                     Text(tab.title).tag(tab)
@@ -287,12 +286,9 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(maxWidth: 440)
-
-            Spacer()
-
+        } trailing: {
             if isLoading || isRefreshingQuotas || isMutatingSlots {
-                ProgressView()
-                    .controlSize(.small)
+                OrbitMacActivitySpinner(.compact)
             }
 
             if activeTab != .hermesCredentials {
@@ -305,9 +301,6 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                 .disabled(isRefreshingQuotas)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
-        .background(.bar)
     }
 
     // MARK: Tab 2 — Multi-Account Slots CRUD & Failover
@@ -343,37 +336,6 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
             ) {
                 Text(OrbitL10n.tr("Default Account Slot")).tag("default_slot")
                 Text(OrbitL10n.tr("Least-Used Weekly Quota")).tag("least_used_weekly")
-            }
-
-            Stepper(
-                value: Binding(
-                    get: { max(1, min(6, policy.max_burst_retries)) },
-                    set: { retries in
-                        var next = policy
-                        next.max_burst_retries = retries
-                        Task { @MainActor in await saveFailoverPolicy(hostId: hostId, policy: next) }
-                    }
-                ),
-                in: 1...6
-            ) {
-                LabeledContent(OrbitL10n.tr("Transient Burst Retries"), value: "\(policy.max_burst_retries)")
-            }
-
-            Picker(
-                OrbitL10n.tr("Spare Quota Probe Interval"),
-                selection: Binding(
-                    get: { policy.spare_probe_interval_secs },
-                    set: { secs in
-                        var next = policy
-                        next.spare_probe_interval_secs = secs
-                        Task { @MainActor in await saveFailoverPolicy(hostId: hostId, policy: next) }
-                    }
-                )
-            ) {
-                Text(OrbitL10n.tr("5 minutes")).tag(UInt64(300))
-                Text(OrbitL10n.tr("15 minutes")).tag(UInt64(900))
-                Text(OrbitL10n.tr("30 minutes")).tag(UInt64(1800))
-                Text(OrbitL10n.tr("60 minutes")).tag(UInt64(3600))
             }
         } header: {
             Text(OrbitL10n.tr("Failover & Selection Policy"))
@@ -505,7 +467,7 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                     )
                     if let remaining {
                         OrbitSettingsStatusBadge(
-                            text: "\(remaining)% left",
+                            text: OrbitL10n.fmt("%d%% left", remaining),
                             tone: remaining <= 10 ? .danger : (remaining <= 25 ? .warning : .success)
                         )
                     }

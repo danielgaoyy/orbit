@@ -210,24 +210,335 @@ struct OrbitMacSidebarProjectsHeaderView: View {
     }
 }
 
+// MARK: - Raycast-Style Sidebar Bottom Upgrade Pill (Replaces Top-of-Stage Banner)
+
+enum OrbitMacSidebarUpdatePillModel: Equatable {
+    case upgradingFleet(completed: Int, total: Int, currentHost: String)
+    case appUpdate(version: String?, isReadyToRelaunch: Bool)
+    case pausedWithFailures(summary: String)
+    case daemonBehind(host: FfiHostCard, daemonVersion: String, clientVersion: String, isUpgrading: Bool)
+
+    var id: String {
+        switch self {
+        case let .upgradingFleet(completed, total, _):
+            return "upgrading-fleet:\(completed)/\(total)"
+        case let .appUpdate(version, isReady):
+            return "app-update:\(version ?? "ready"):\(isReady)"
+        case let .pausedWithFailures(summary):
+            return "paused:\(summary)"
+        case let .daemonBehind(host, daemonVersion, _, isUpgrading):
+            return "daemon:\(host.hostId):\(daemonVersion):\(isUpgrading)"
+        }
+    }
+
+    static func resolve(
+        updaterStatus: OrbitMacUpdaterController.Status,
+        availableUpdateVersion: String?,
+        dismissedAppUpdateVersion: String?,
+        dismissedPausedUpdateSummary: String?,
+        upgradingHostIds: Set<String>,
+        activeHost: FfiHostCard?,
+        allHosts: [FfiHostCard],
+        clientVersion: String,
+        dismissedVersionMismatchByHost: [String: String]
+    ) -> OrbitMacSidebarUpdatePillModel? {
+        // 1. Active fleet upgrade progress.
+        if case let .upgradingRemoteFleet(currentHost, completed, total) = updaterStatus {
+            return .upgradingFleet(completed: completed, total: total, currentHost: currentHost)
+        }
+
+        // 2. App update available or downloaded and ready to relaunch.
+        let cleanAvailable = availableUpdateVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasAvailable = (cleanAvailable?.isEmpty == false)
+        let isReady = updaterStatus == .readyToRelaunch
+        if hasAvailable || isReady {
+            let dismissKey = cleanAvailable ?? "ready"
+            if dismissedAppUpdateVersion != dismissKey {
+                return .appUpdate(version: hasAvailable ? cleanAvailable : nil, isReadyToRelaunch: isReady)
+            }
+        }
+
+        // 3. Fleet upgrade paused with remote host failures.
+        if case let .pausedWithFailures(_, summary) = updaterStatus,
+           dismissedPausedUpdateSummary != summary {
+            return .pausedWithFailures(summary: summary)
+        }
+
+        // 4. Active host (or first online host) daemon strictly behind protocol + semver.
+        var candidates: [FfiHostCard] = []
+        if let activeHost {
+            candidates.append(activeHost)
+        }
+        for host in allHosts where host.hostId != activeHost?.hostId {
+            candidates.append(host)
+        }
+        for host in candidates {
+            let isOnline = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
+            let shouldShow = OrbitMacConnectionStatusBanner.shouldShowVersionMismatch(
+                daemonVersion: host.daemonVersion,
+                clientVersion: clientVersion,
+                daemonProtocolVersion: host.daemonProtocolVersion,
+                clientProtocolVersion: host.clientProtocolVersion,
+                isOnline: isOnline,
+                dismissedKey: dismissedVersionMismatchByHost[host.hostId]
+            )
+            if shouldShow {
+                return .daemonBehind(
+                    host: host,
+                    daemonVersion: host.daemonVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                    clientVersion: clientVersion,
+                    isUpgrading: upgradingHostIds.contains(host.hostId)
+                )
+            }
+        }
+        return nil
+    }
+}
+
+struct OrbitMacSidebarUpdatePill: View {
+    @Bindable var store: OrbitMacAppStore
+    let model: OrbitMacSidebarUpdatePillModel
+    let palette: OrbitPalette
+    let onOpenHostsSettings: (String?) -> Void
+
+    @State private var isActionHovered: Bool = false
+    @State private var isDismissHovered: Bool = false
+
+    private var iconName: String {
+        switch model {
+        case .upgradingFleet:
+            return "arrow.down.circle.fill"
+        case let .appUpdate(_, isReady):
+            return isReady ? "checkmark.circle.fill" : "arrow.down.circle.fill"
+        case .pausedWithFailures:
+            return "exclamationmark.triangle.fill"
+        case .daemonBehind:
+            return "arrow.up.circle.fill"
+        }
+    }
+
+    private var iconTint: Color {
+        switch model {
+        case .upgradingFleet, .appUpdate:
+            return palette.direct
+        case .pausedWithFailures, .daemonBehind:
+            return palette.warning
+        }
+    }
+
+    private var isBusy: Bool {
+        switch model {
+        case .upgradingFleet:
+            return true
+        case let .daemonBehind(_, _, _, isUpgrading):
+            return isUpgrading
+        case .appUpdate, .pausedWithFailures:
+            return false
+        }
+    }
+
+    private var titleText: String {
+        switch model {
+        case let .upgradingFleet(completed, total, _):
+            return OrbitL10n.fmt("Updating %d/%d…", completed, total)
+        case let .appUpdate(version, isReady):
+            if let version, !version.isEmpty {
+                return OrbitL10n.fmt("Update %@", version)
+            }
+            return isReady ? OrbitL10n.tr("Update Ready") : OrbitL10n.tr("Update")
+        case .pausedWithFailures:
+            return OrbitL10n.tr("Update paused")
+        case let .daemonBehind(_, daemonVersion, _, isUpgrading):
+            if isUpgrading {
+                return OrbitL10n.tr("Upgrading…")
+            }
+            if !daemonVersion.isEmpty {
+                return OrbitL10n.fmt("Daemon %@", daemonVersion)
+            }
+            return OrbitL10n.tr("Update")
+        }
+    }
+
+    private var actionTitle: String? {
+        switch model {
+        case .upgradingFleet:
+            return nil
+        case .appUpdate:
+            return OrbitL10n.tr("Update")
+        case .pausedWithFailures:
+            return OrbitL10n.tr("Review")
+        case let .daemonBehind(_, _, _, isUpgrading):
+            return isUpgrading ? nil : OrbitL10n.tr("Upgrade")
+        }
+    }
+
+    private var tooltipText: String {
+        switch model {
+        case let .upgradingFleet(completed, total, currentHost):
+            return "\(OrbitL10n.fmt("Updating %d/%d…", completed, total)) \(currentHost)"
+        case let .appUpdate(version, _):
+            if let version, !version.isEmpty {
+                return "\(OrbitL10n.fmt("Update %@", version)) · \(OrbitL10n.tr("Upgrade remote fleet hosts and install Orbit update"))"
+            }
+            return OrbitL10n.tr("Upgrade remote fleet hosts and install Orbit update")
+        case let .pausedWithFailures(summary):
+            return summary
+        case let .daemonBehind(host, daemonVersion, clientVersion, _):
+            let header = OrbitL10n.fmt("%@ daemon is behind this Orbit build", host.displayName)
+            if !daemonVersion.isEmpty && !clientVersion.isEmpty {
+                return "\(header) (\(OrbitL10n.fmt("Daemon v%@ · App v%@", daemonVersion, clientVersion)))"
+            }
+            return header
+        }
+    }
+
+    private var canDismiss: Bool {
+        !isBusy
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if isBusy {
+                OrbitMacSidebarSpinner(size: 13)
+                    .frame(width: 15, height: 15)
+            } else {
+                Image(systemName: iconName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(iconTint)
+                    .frame(width: 15, height: 15)
+            }
+
+            Text(titleText)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(iconTint == palette.direct ? palette.direct : palette.fgPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(0)
+
+            Spacer(minLength: 2)
+
+            if let actionTitle {
+                Button(action: performAction) {
+                    Text(actionTitle)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .frame(height: 21)
+                        .background(
+                            Capsule().fill(isActionHovered ? palette.activeRowFill : palette.subtleFill)
+                        )
+                }
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .fixedSize()
+                .orbitPointingHandCursor()
+                .onHover { isActionHovered = $0 }
+            }
+
+            if canDismiss {
+                Button(action: performDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(isDismissHovered ? palette.fgPrimary : palette.fgMuted)
+                        .frame(width: 18, height: 18)
+                        .background(
+                            Circle().fill(isDismissHovered ? palette.subtleFill : Color.clear)
+                        )
+                }
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
+                .onHover { isDismissHovered = $0 }
+                .accessibilityLabel(OrbitL10n.tr("Dismiss"))
+            }
+        }
+        .padding(.leading, 9)
+        .padding(.trailing, canDismiss ? 6 : 10)
+        .frame(maxWidth: .infinity)
+        .frame(height: 32)
+        .orbitLiquidGlassCapsule(interactive: true)
+        .help(tooltipText)
+    }
+
+    private func performAction() {
+        switch model {
+        case .upgradingFleet:
+            return
+        case .appUpdate:
+            guard let core = store.session?.core else {
+                store.showToast(OrbitL10n.tr("Orbit Core is not ready yet"), style: .warning)
+                return
+            }
+            Task { @MainActor in
+                let errors = await store.updater.installAvailableUpdateWithRemoteGate(
+                    core: core,
+                    hosts: store.fleet.hosts
+                )
+                if !errors.isEmpty {
+                    store.showToast(errors.joined(separator: " · "), style: .warning)
+                }
+            }
+        case .pausedWithFailures:
+            onOpenHostsSettings(nil)
+        case let .daemonBehind(host, _, clientVersion, isUpgrading):
+            guard !isUpgrading else { return }
+            let targetVer = clientVersion.isEmpty ? nil : clientVersion
+            Task { @MainActor in
+                if host.isLocal {
+                    await store.restartLocalDaemon(expectingUpgradeTo: targetVer)
+                } else if let core = store.session?.core {
+                    let errors = await store.updater.runRemoteFirstFleetUpgradePreflight(
+                        core: core,
+                        desktop: store.desktopBridge,
+                        hosts: [host],
+                        targetVersion: targetVer
+                    )
+                    await store.fleet.refreshOverview(core: core)
+                    await store.fleet.refreshHostDetail(hostId: host.hostId, core: core)
+                    if errors.isEmpty {
+                        store.showToast(
+                            OrbitL10n.fmt("Upgraded %@ daemon", host.displayName),
+                            style: .success
+                        )
+                    } else {
+                        store.showToast(errors.joined(separator: " · "), style: .error)
+                    }
+                } else {
+                    onOpenHostsSettings(host.hostId)
+                }
+            }
+        }
+    }
+
+    private func performDismiss() {
+        switch model {
+        case .upgradingFleet:
+            return
+        case let .appUpdate(version, _):
+            store.ui.dismissedAppUpdateVersion = version?.isEmpty == false ? version : "ready"
+        case let .pausedWithFailures(summary):
+            store.ui.dismissedPausedUpdateSummary = summary
+        case let .daemonBehind(host, daemonVersion, _, _):
+            let key = daemonVersion.isEmpty ? "proto-\(host.daemonProtocolVersion ?? 0)" : daemonVersion
+            store.ui.dismissedVersionMismatchByHost[host.hostId] = key
+        }
+    }
+}
+
 struct OrbitMacSidebarFooterView: View {
     @Bindable var store: OrbitMacAppStore
     let palette: OrbitPalette
     let sizing: OrbitMacNativeSidebarSizing
     let onOpenSettings: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var clientBundleVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
     var body: some View {
-        let hosts = store.fleet.hosts
-        let phases: [OrbitHostConnectionPhase] = hosts.map { host in
-            switch host.connectionState {
-            case .onlineDirect: return .onlineDirect
-            case .onlineRelay: return .onlineRelay
-            case .connectingDirect: return .connectingDirect
-            case .connectingRelay: return .connectingRelay
-            case .disconnected: return .disconnected
-            }
-        }
-        let health = OrbitFleetHealthLogic.summarize(phases: phases)
         let isUpdaterBusy: Bool = {
             switch store.updater.status {
             case .checking, .upgradingRemoteFleet: return true
@@ -236,116 +547,89 @@ struct OrbitMacSidebarFooterView: View {
         }()
         let hasUpdateReady = store.updater.status == .readyToRelaunch
         let pillHeight: CGFloat = max(32, sizing.rowHeight + 2)
+        let updatePillModel = OrbitMacSidebarUpdatePillModel.resolve(
+            updaterStatus: store.updater.status,
+            availableUpdateVersion: store.updater.availableUpdateVersion,
+            dismissedAppUpdateVersion: store.ui.dismissedAppUpdateVersion,
+            dismissedPausedUpdateSummary: store.ui.dismissedPausedUpdateSummary,
+            upgradingHostIds: store.updater.upgradingHostIds,
+            activeHost: store.fleet.activeHost,
+            allHosts: store.fleet.hosts,
+            clientVersion: clientBundleVersion,
+            dismissedVersionMismatchByHost: store.ui.dismissedVersionMismatchByHost
+        )
 
         OrbitLiquidGlassGroup(spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    store.requestedSettingsSection = nil
-                    onOpenSettings()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: max(12, sizing.iconFontSize), weight: .medium))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-
-                        Text(OrbitL10n.tr("Settings"))
-                            .font(.system(size: sizing.titleFontSize, weight: .medium))
-                            .foregroundStyle(Color(nsColor: .labelColor))
-                            .lineLimit(1)
-
-                        if isUpdaterBusy {
-                            OrbitMacSidebarSpinner(size: 11)
-                        } else if hasUpdateReady {
-                            Circle()
-                                .fill(palette.direct)
-                                .frame(width: 6, height: 6)
+            VStack(spacing: 8) {
+                if let updatePillModel {
+                    OrbitMacSidebarUpdatePill(
+                        store: store,
+                        model: updatePillModel,
+                        palette: palette,
+                        onOpenHostsSettings: { hostId in
+                            if let hostId {
+                                store.ui.settingsHostId = hostId
+                            }
+                            store.requestedSettingsSection = .hosts
+                            onOpenSettings()
                         }
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: pillHeight)
-                    .orbitLiquidGlassCapsule(interactive: true)
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .fixedSize()
-                .orbitPointingHandCursor()
-                .orbitKbdTooltip(
-                    OrbitL10n.tr("Settings"),
-                    shortcut: store.shortcuts.effectiveChord(for: .openSettings).macDisplayString
-                )
-                .accessibilityLabel(OrbitL10n.tr("Settings"))
 
-                Spacer(minLength: 6)
+                HStack(spacing: 8) {
+                    Button {
+                        store.requestedSettingsSection = nil
+                        onOpenSettings()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: max(12, sizing.iconFontSize), weight: .medium))
+                                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
 
-                Button {
-                    store.requestedSettingsSection = .hosts
-                    onOpenSettings()
-                } label: {
-                    HStack(spacing: 6) {
-                        if hosts.isEmpty && store.bootState != .ready {
-                            OrbitMacSidebarSpinner(size: 11)
-                        } else if health.connecting > 0 {
-                            OrbitMacSidebarSpinner(size: 11)
-                        } else {
-                            Circle()
-                                .fill(
-                                    hosts.isEmpty
-                                        ? Color(nsColor: .tertiaryLabelColor)
-                                        : health.online == health.total
-                                            ? palette.direct
-                                            : health.online > 0
-                                                ? palette.warning
-                                                : Color(nsColor: .tertiaryLabelColor)
-                                )
-                                .frame(width: 6, height: 6)
+                            Text(OrbitL10n.tr("Settings"))
+                                .font(.system(size: sizing.titleFontSize, weight: .medium))
+                                .foregroundStyle(Color(nsColor: .labelColor))
+                                .lineLimit(1)
+
+                            if isUpdaterBusy && updatePillModel == nil {
+                                OrbitMacSidebarSpinner(size: 11)
+                            } else if hasUpdateReady && updatePillModel == nil {
+                                Circle()
+                                    .fill(palette.direct)
+                                    .frame(width: 6, height: 6)
+                            }
                         }
-
-                        Image(systemName: "desktopcomputer")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-
-                        Text(footerHostsPillText(hostsEmpty: hosts.isEmpty, health: health))
-                            .font(.system(size: sizing.secondaryFontSize, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(Color(nsColor: .labelColor))
-                            .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .frame(height: pillHeight)
+                        .orbitLiquidGlassCapsule(interactive: true)
                     }
-                    .padding(.horizontal, 12)
-                    .frame(height: pillHeight)
-                    .orbitLiquidGlassCapsule(interactive: true)
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                    .fixedSize()
+                    .orbitPointingHandCursor()
+                    .orbitKbdTooltip(
+                        OrbitL10n.tr("Settings"),
+                        shortcut: store.shortcuts.effectiveChord(for: .openSettings).macDisplayString
+                    )
+                    .accessibilityLabel(OrbitL10n.tr("Settings"))
+
+                    Spacer(minLength: 6)
+
+                    OrbitMacSidebarQuotaPill(
+                        store: store,
+                        pillHeight: pillHeight,
+                        onOpenQuotasSettings: {
+                            store.requestedSettingsSection = .quotas
+                            onOpenSettings()
+                        }
+                    )
                 }
-                .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .fixedSize()
-                .orbitPointingHandCursor()
-                .help(footerHostsTooltip(hostsEmpty: hosts.isEmpty, health: health))
-                .accessibilityLabel(OrbitL10n.tr("Manage Hosts"))
             }
         }
+        .animation(OrbitMotion.resolve(OrbitMotion.overlay, reduceMotion: reduceMotion), value: updatePillModel?.id)
         .padding(.horizontal, sizing.horizontalOuterPadding + 2)
         .padding(.top, 6)
         .padding(.bottom, 10)
-    }
-
-    private func footerHostsPillText(hostsEmpty: Bool, health: OrbitFleetHealthSummary) -> String {
-        if hostsEmpty {
-            return store.bootState == .ready ? OrbitL10n.tr("Offline") : OrbitL10n.tr("Connecting")
-        }
-        if health.total > 1 {
-            return "\(health.online)/\(health.total)"
-        }
-        if health.connecting > 0 {
-            return OrbitL10n.tr("Connecting")
-        }
-        if health.offline > 0 {
-            return OrbitL10n.tr("Offline")
-        }
-        return "\(health.online)/\(health.total)"
-    }
-
-    private func footerHostsTooltip(hostsEmpty: Bool, health: OrbitFleetHealthSummary) -> String {
-        if hostsEmpty {
-            return store.bootState == .ready ? OrbitL10n.tr("No host connected") : OrbitL10n.tr("Connecting…")
-        }
-        return OrbitL10n.fmt("%d of %d hosts online", health.online, health.total)
     }
 }
 

@@ -451,6 +451,215 @@ enum OrbitStageMarkdownCache {
         NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
     }
 
+    static func hasCachedProseRun(
+        blocks: [FfiRichBlock],
+        baseSize: CGFloat,
+        codeSize: CGFloat,
+        bodyLineSpacing: CGFloat,
+        listLineSpacing: CGFloat,
+        inkTag: Int,
+        isDark: Bool,
+        highlightQuery: String,
+        subagentKeyTag: Int
+    ) -> Bool {
+        var hasher = Hasher()
+        hasher.combine(blocks)
+        let h = hasher.finalize()
+        let keyStr = "prose|\(h)|\(blocks.count)|\(Int((baseSize * 10).rounded()))|\(Int((codeSize * 10).rounded()))|\(Int((bodyLineSpacing * 10).rounded()))|\(Int((listLineSpacing * 10).rounded()))|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
+        guard let hit = proseRunCache.object(forKey: keyStr as NSString) else { return false }
+        return hit.blocks == blocks
+    }
+
+    static func insertPrewarmedCodeNSAttributedString(
+        contentHash: String,
+        rawCode: String,
+        lines: [FfiHighlightedLine],
+        lineCount: Int,
+        codeFontSize: CGFloat,
+        lineSpacing: CGFloat,
+        isDark: Bool,
+        highlightQuery: String,
+        attributed: NSAttributedString
+    ) {
+        ensurePurgeHookRegistered()
+        let hasHash = !contentHash.isEmpty
+        let rawLen = rawCode.utf8.count
+        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue):\(lines.hashValue)"
+        let keyStr = "ns:\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 10).rounded())):\(Int((lineSpacing * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
+        let key = keyStr as NSString
+        if codeNSAttributedCache.object(forKey: key) != nil {
+            return
+        }
+        let entry = CodeNSAttributedCacheEntry(
+            rawCode: hasHash ? nil : rawCode,
+            rawCodeLength: rawLen,
+            lineCount: lineCount,
+            lines: hasHash ? nil : lines,
+            attributed: attributed
+        )
+        codeNSAttributedCache.setObject(entry, forKey: key, cost: max(128, rawLen * 4))
+    }
+
+    static func hasCachedCodeNSAttributedString(
+        contentHash: String,
+        rawCode: String,
+        lines: [FfiHighlightedLine],
+        lineCount: Int,
+        codeFontSize: CGFloat,
+        lineSpacing: CGFloat,
+        isDark: Bool,
+        highlightQuery: String
+    ) -> Bool {
+        let hasHash = !contentHash.isEmpty
+        let rawLen = rawCode.utf8.count
+        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue):\(lines.hashValue)"
+        let keyStr = "ns:\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 10).rounded())):\(Int((lineSpacing * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
+        guard let hit = codeNSAttributedCache.object(forKey: keyStr as NSString) else { return false }
+        return hit.rawCodeLength == rawLen
+            && hit.lineCount == lineCount
+            && (hasHash || (hit.rawCode == rawCode && hit.lines == lines))
+    }
+
+    /// Thread-safe, lock-free syntax-highlighted code `NSAttributedString` builder safe to run on
+    /// background worker threads during pre-commit history pagination warmup.
+    nonisolated static func buildHighlightedCodeNSAttributedStringOffMain(
+        lines: [FfiHighlightedLine],
+        rawFallback: String,
+        codeFontSize: CGFloat,
+        lineSpacing: CGFloat,
+        defaultInkRed: CGFloat,
+        defaultInkGreen: CGFloat,
+        defaultInkBlue: CGFloat,
+        defaultInkAlpha: CGFloat,
+        isDark: Bool
+    ) -> NSAttributedString {
+        let baseFont = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .regular)
+        let localLM = NSLayoutManager()
+        let defLH = localLM.defaultLineHeight(for: baseFont)
+        let clampedExtra = max(0, lineSpacing)
+        let targetLH: CGFloat
+        let baselineOffset: CGFloat
+        if clampedExtra > 0.25 {
+            targetLH = (defLH + clampedExtra).rounded(.toNearestOrAwayFromZero)
+            let actualExtra = max(0, targetLH - defLH)
+            baselineOffset = actualExtra * 0.5 + 1.0
+        } else {
+            targetLH = 0
+            baselineOffset = 0
+        }
+
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 0
+        para.minimumLineHeight = targetLH
+        para.lineBreakMode = .byWordWrapping
+
+        var newlineAttrs: [NSAttributedString.Key: Any] = [
+            .font: baseFont,
+            .paragraphStyle: para,
+        ]
+        if baselineOffset > 0.01 {
+            newlineAttrs[.baselineOffset] = baselineOffset
+        }
+
+        var localColorCache: [String: NSColor] = [:]
+        var boldFontCache: NSFont?
+        var italicFontCache: NSFont?
+        var boldItalicFontCache: NSFont?
+
+        func resolveFont(bold: Bool, italic: Bool) -> NSFont {
+            switch (bold, italic) {
+            case (false, false): return baseFont
+            case (true, false):
+                if let cached = boldFontCache { return cached }
+                let f = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .semibold)
+                boldFontCache = f
+                return f
+            case (false, true):
+                if let cached = italicFontCache { return cached }
+                let f = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
+                italicFontCache = f
+                return f
+            case (true, true):
+                if let cached = boldItalicFontCache { return cached }
+                let boldF = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .semibold)
+                let f = NSFontManager.shared.convert(boldF, toHaveTrait: .italicFontMask)
+                boldItalicFontCache = f
+                return f
+            }
+        }
+
+        func parseHex(_ hex: String) -> NSColor {
+            if let hit = localColorCache[hex] { return hit }
+            let trimmed = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stripped = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+            var value: UInt64 = 0
+            let resolved: NSColor
+            if Scanner(string: stripped).scanHexInt64(&value) {
+                if stripped.count == 6 {
+                    resolved = NSColor(
+                        srgbRed: CGFloat((value >> 16) & 0xFF) / 255.0,
+                        green: CGFloat((value >> 8) & 0xFF) / 255.0,
+                        blue: CGFloat(value & 0xFF) / 255.0,
+                        alpha: 1.0
+                    )
+                } else if stripped.count == 8 {
+                    resolved = NSColor(
+                        srgbRed: CGFloat((value >> 24) & 0xFF) / 255.0,
+                        green: CGFloat((value >> 16) & 0xFF) / 255.0,
+                        blue: CGFloat((value >> 8) & 0xFF) / 255.0,
+                        alpha: CGFloat(value & 0xFF) / 255.0
+                    )
+                } else {
+                    resolved = NSColor(srgbRed: defaultInkRed, green: defaultInkGreen, blue: defaultInkBlue, alpha: defaultInkAlpha)
+                }
+            } else {
+                resolved = NSColor(srgbRed: defaultInkRed, green: defaultInkGreen, blue: defaultInkBlue, alpha: defaultInkAlpha)
+            }
+            localColorCache[hex] = resolved
+            return resolved
+        }
+
+        let mutable = NSMutableAttributedString()
+        mutable.beginEditing()
+        if lines.isEmpty {
+            var fallbackAttrs = newlineAttrs
+            fallbackAttrs[.foregroundColor] = NSColor(
+                srgbRed: defaultInkRed,
+                green: defaultInkGreen,
+                blue: defaultInkBlue,
+                alpha: defaultInkAlpha
+            )
+            mutable.append(NSAttributedString(string: rawFallback, attributes: fallbackAttrs))
+        } else {
+            let newlineAttr = NSAttributedString(string: "\n", attributes: newlineAttrs)
+            for (idx, line) in lines.enumerated() {
+                if idx > 0 {
+                    mutable.append(newlineAttr)
+                }
+                if line.tokens.isEmpty {
+                    continue
+                }
+                for token in line.tokens {
+                    let font = (token.bold || token.italic)
+                        ? resolveFont(bold: token.bold, italic: token.italic)
+                        : baseFont
+                    let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
+                    var tokenAttrs: [NSAttributedString.Key: Any] = [
+                        .font: font,
+                        .foregroundColor: parseHex(hex),
+                        .paragraphStyle: para,
+                    ]
+                    if baselineOffset > 0.01 {
+                        tokenAttrs[.baselineOffset] = baselineOffset
+                    }
+                    mutable.append(NSAttributedString(string: token.text, attributes: tokenAttrs))
+                }
+            }
+        }
+        mutable.endEditing()
+        return mutable.copy() as? NSAttributedString ?? mutable
+    }
+
     static func cachedProseRun(
         blocks: [FfiRichBlock],
         baseSize: CGFloat,
@@ -1138,11 +1347,282 @@ struct OrbitMacStageCopyButton: View {
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
         .orbitPointingHandCursor()
         .onHover { hovering in
-            isHovered = hovering
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
         }
         .help(copied ? OrbitL10n.tr("Copied") : label)
         .onDisappear {
             resetTask?.cancel()
+        }
+    }
+}
+
+// MARK: - Background + Time-Sliced Pagination Pre-Warmer (Eliminates Prepend Frame Spikes)
+
+/// Pre-warms Markdown prose `NSAttributedString`s, syntax-highlighted code blocks, and TextKit
+/// layout metrics for newly fetched historical turns BEFORE they commit to `OrbitStageStore.turns`.
+/// - Phase 1 (off-main `Task.detached`): builds all initial collapsed code block `NSAttributedString`s.
+/// - Phase 2 (<= 4ms cooperative MainActor slices): deposits code caches, builds prose runs, and
+///   populates `OrbitInlineLinkTextView.sharedMeasuredSizeCache` while yielding cleanly to 120Hz scrolling.
+@MainActor
+enum OrbitStagePaginationPrewarmer {
+    /// Reduced per-page turn batch size (down from 24) to cap single-frame mount bursts on macOS Stage.
+    static let defaultPageSize: UInt32 = 10
+    private static let mainThreadSliceBudgetSeconds: CFTimeInterval = 0.004
+    private static let codeCollapseLimit: Int = OrbitMacStageCodeBlockView.collapseThreshold
+    private static let codeLineSpacing: CGFloat = 5.0
+
+    private struct PrewarmedCodeJob: Sendable {
+        let effectiveHash: String
+        let sliceRaw: String
+        let sliceLines: [FfiHighlightedLine]
+        let codeSignature: Int
+    }
+
+    private struct PrewarmedCodeOutput: @unchecked Sendable {
+        let job: PrewarmedCodeJob
+        let attributed: NSAttributedString
+    }
+
+    static func prewarm(
+        turns: [FfiStageTurn],
+        palette: OrbitPalette,
+        density: OrbitPlatformDensity,
+        compact: Bool,
+        proseWidth: CGFloat,
+        subagentEntries: [FfiSessionSubagentEntry]
+    ) async {
+        guard !turns.isEmpty, !Task.isCancelled else { return }
+
+        let baseFontSize: CGFloat = compact
+            ? max(13, (density.scaledReadingFontSize - 2.0).rounded())
+            : density.scaledReadingFontSize.rounded()
+        let codeFontSize: CGFloat = compact
+            ? max(12, (density.scaledCodeFontSize - 1.0).rounded())
+            : density.scaledCodeFontSize.rounded()
+        let bodyLineSpacing: CGFloat = compact ? 4.0 : 6.2
+        let listLineSpacing: CGFloat = compact ? 3.5 : 5.0
+        let isDark = palette.isDark
+        let subagentLookup = subagentMatcherIfNeeded(subagentEntries)
+
+        // Extract visible top-level assistant message blocks (matching what mounts immediately on prepend).
+        var blockGroups: [[FfiRichBlock]] = []
+        blockGroups.reserveCapacity(turns.count * 2)
+        var codeJobs: [PrewarmedCodeJob] = []
+
+        for turn in turns {
+            let segments = OrbitMacStageLogic.resolvedSegments(for: turn)
+            for seg in segments {
+                if case let .assistantMessage(_, item) = seg,
+                   case let .assistantMessage(_, _, _, _, blocks, _) = item,
+                   !blocks.isEmpty {
+                    blockGroups.append(blocks)
+                    collectCodeJobs(
+                        from: blocks,
+                        codeFontSize: codeFontSize,
+                        isDark: isDark,
+                        into: &codeJobs
+                    )
+                }
+            }
+        }
+
+        // Phase 1: Off-main detached syntax-highlighted code NSAttributedString compilation.
+        if !codeJobs.isEmpty {
+            let inkColor = NSColor(palette.fgPrimary).usingColorSpace(.sRGB) ?? NSColor.labelColor
+            let inkR = inkColor.redComponent
+            let inkG = inkColor.greenComponent
+            let inkB = inkColor.blueComponent
+            let inkA = inkColor.alphaComponent
+            let jobsSnapshot = codeJobs
+            let capturedCodeLineSpacing = Self.codeLineSpacing
+            let builtOutputs: [PrewarmedCodeOutput] = await Task.detached(priority: .userInitiated) {
+                var results: [PrewarmedCodeOutput] = []
+                results.reserveCapacity(jobsSnapshot.count)
+                for job in jobsSnapshot {
+                    if Task.isCancelled { break }
+                    let attr = OrbitStageMarkdownCache.buildHighlightedCodeNSAttributedStringOffMain(
+                        lines: job.sliceLines,
+                        rawFallback: job.sliceRaw,
+                        codeFontSize: codeFontSize,
+                        lineSpacing: capturedCodeLineSpacing,
+                        defaultInkRed: inkR,
+                        defaultInkGreen: inkG,
+                        defaultInkBlue: inkB,
+                        defaultInkAlpha: inkA,
+                        isDark: isDark
+                    )
+                    results.append(PrewarmedCodeOutput(job: job, attributed: attr))
+                }
+                return results
+            }.value
+
+            guard !Task.isCancelled else { return }
+            var sliceStart = CACurrentMediaTime()
+            let codeMinHeight = ceil(codeFontSize + 2)
+            for out in builtOutputs {
+                guard !Task.isCancelled else { return }
+                OrbitStageMarkdownCache.insertPrewarmedCodeNSAttributedString(
+                    contentHash: out.job.effectiveHash,
+                    rawCode: out.job.sliceRaw,
+                    lines: out.job.sliceLines,
+                    lineCount: out.job.sliceLines.count,
+                    codeFontSize: codeFontSize,
+                    lineSpacing: codeLineSpacing,
+                    isDark: isDark,
+                    highlightQuery: "",
+                    attributed: out.attributed
+                )
+                OrbitInlineLinkTextView.prewarmMeasuredSize(
+                    attributed: out.attributed,
+                    signature: out.job.codeSignature,
+                    forWidth: 1_000_000,
+                    minHeight: codeMinHeight
+                )
+                if CACurrentMediaTime() - sliceStart >= mainThreadSliceBudgetSeconds {
+                    try? await Task.sleep(nanoseconds: 1_000_000)
+                    sliceStart = CACurrentMediaTime()
+                }
+            }
+        }
+
+        // Phase 2: Cooperative <= 4ms time-sliced prose run + TextKit layout pre-warming.
+        var sliceStart = CACurrentMediaTime()
+        let proseMinHeight = ceil(baseFontSize + 2)
+        for blocks in blockGroups {
+            guard !Task.isCancelled else { return }
+            let segments = OrbitStageMarkdownSegmenter.segmentBlocks(
+                blocks,
+                compact: compact,
+                isBubble: false,
+                isStreaming: false
+            )
+            for seg in segments {
+                guard !Task.isCancelled else { return }
+                if case let .proseRun(runBlocks, _, _) = seg {
+                    let nsAttr = OrbitStageProseDocumentBuilder.buildAttributedString(
+                        blocks: runBlocks,
+                        baseFontSize: baseFontSize,
+                        codeFontSize: codeFontSize,
+                        bodyLineSpacing: bodyLineSpacing,
+                        listLineSpacing: listLineSpacing,
+                        compact: compact,
+                        isBubble: false,
+                        isMutedTrace: false,
+                        palette: palette,
+                        highlightQuery: "",
+                        subagentMatcher: subagentLookup.matcher,
+                        subagentKeyTag: subagentLookup.tag
+                    )
+                    if nsAttr.length > 0 {
+                        let sig = OrbitMacRichProseBlockView.proseSignature(
+                            length: nsAttr.length,
+                            blocks: runBlocks,
+                            baseFontSize: baseFontSize,
+                            codeFontSize: codeFontSize,
+                            bodyLineSpacing: bodyLineSpacing,
+                            listLineSpacing: listLineSpacing,
+                            compact: compact,
+                            isBubble: false,
+                            isMutedTrace: false,
+                            isDark: isDark,
+                            highlightQuery: "",
+                            subagentKeyTag: subagentLookup.tag
+                        )
+                        OrbitInlineLinkTextView.prewarmMeasuredSize(
+                            attributed: nsAttr,
+                            signature: sig,
+                            forWidth: proseWidth,
+                            minHeight: proseMinHeight
+                        )
+                    }
+                    if CACurrentMediaTime() - sliceStart >= mainThreadSliceBudgetSeconds {
+                        try? await Task.sleep(nanoseconds: 1_000_000)
+                        sliceStart = CACurrentMediaTime()
+                    }
+                }
+            }
+        }
+    }
+
+    private static func subagentMatcherIfNeeded(
+        _ entries: [FfiSessionSubagentEntry]
+    ) -> (matcher: OrbitSubagentNameMatcher?, tag: Int) {
+        guard !entries.isEmpty else { return (nil, 0) }
+        return OrbitStageMarkdownCache.subagentMatcher(for: entries)
+    }
+
+    private static func prefixLines(of text: String, maxLines: Int) -> String {
+        guard maxLines > 0, !text.isEmpty else { return "" }
+        var newlinesFound = 0
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            if text[idx] == "\n" {
+                newlinesFound += 1
+                if newlinesFound == maxLines {
+                    return String(text[..<idx])
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return text
+    }
+
+    private static func collectCodeJobs(
+        from blocks: [FfiRichBlock],
+        codeFontSize: CGFloat,
+        isDark: Bool,
+        into jobs: inout [PrewarmedCodeJob]
+    ) {
+        for block in blocks {
+            guard case let .codeBlock(language, rawCode, lines, diagramKind, contentHash) = block else { continue }
+            let effectiveLanguage = (diagramKind?.isEmpty == false ? diagramKind : nil) ?? language
+            if OrbitMacDiagramLanguage.detect(language: effectiveLanguage, source: rawCode) != nil {
+                continue
+            }
+            let totalLines: Int = {
+                if !lines.isEmpty { return lines.count }
+                guard !rawCode.isEmpty else { return 0 }
+                let trimmed = rawCode.hasSuffix("\n") ? String(rawCode.dropLast()) : rawCode
+                return trimmed.split(separator: "\n", omittingEmptySubsequences: false).count
+            }()
+            let isTruncated = totalLines > codeCollapseLimit
+            let sliceLines = isTruncated ? Array(lines.prefix(codeCollapseLimit)) : lines
+            let sliceRaw = isTruncated ? prefixLines(of: rawCode, maxLines: codeCollapseLimit) : rawCode
+            let effectiveHash = isTruncated ? "" : contentHash
+
+            if OrbitStageMarkdownCache.hasCachedCodeNSAttributedString(
+                contentHash: effectiveHash,
+                rawCode: sliceRaw,
+                lines: sliceLines,
+                lineCount: sliceLines.count,
+                codeFontSize: codeFontSize,
+                lineSpacing: codeLineSpacing,
+                isDark: isDark,
+                highlightQuery: ""
+            ) {
+                continue
+            }
+
+            var h = Hasher()
+            h.combine(effectiveHash.isEmpty ? sliceRaw : effectiveHash)
+            h.combine(sliceRaw.utf8.count)
+            h.combine(sliceLines.count)
+            h.combine(codeFontSize)
+            h.combine(isDark)
+            h.combine("")
+            jobs.append(
+                PrewarmedCodeJob(
+                    effectiveHash: effectiveHash,
+                    sliceRaw: sliceRaw,
+                    sliceLines: sliceLines,
+                    codeSignature: h.finalize()
+                )
+            )
         }
     }
 }

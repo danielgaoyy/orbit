@@ -118,8 +118,7 @@ extension OrbitMacArtifactsWorkbenchView {
                             Button(OrbitL10n.tr("Send to Composer")) {
                                 sendInlineLineComment(detail: detail, start: min(start, end), end: max(start, end))
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                             .disabled(inlineCommentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
@@ -191,7 +190,7 @@ extension OrbitMacArtifactsWorkbenchView {
             VStack(alignment: .leading, spacing: 10) {
                 if isLoadingRevisionDiff {
                     HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                         Text(OrbitL10n.tr("Computing revision diff…"))
                             .font(.system(size: 13))
                             .foregroundStyle(palette.fgMuted)

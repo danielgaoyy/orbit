@@ -411,6 +411,10 @@ extension OrbitMacAppStore {
         where wsKey.hasPrefix(wsHostPrefix) && selectedId == optId {
             ui.lastSelectedAgentByWorkspace[wsKey] = realId
         }
+        if activeScope == OrbitSessionScopeKey(hostId: hostId, agentId: realId)
+            || windowPreferences?.lastSelectedSession == OrbitSessionScopeKey(hostId: hostId, agentId: optId) {
+            windowPreferences?.saveLastSelectedSession(hostId: hostId, agentId: realId)
+        }
         if ui.rewoundToZeroScopes.remove(optScopeKey) != nil {
             ui.rewoundToZeroScopes.insert(realScopeKey)
         }

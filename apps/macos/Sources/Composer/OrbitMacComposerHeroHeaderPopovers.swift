@@ -38,7 +38,6 @@ extension OrbitMacComposerHeroHeaderView {
             }()
 
             Button {
-                customBranchDraft = store.composerParity.draftWorktreeBranch
                 isWorktreePopoverOpen.toggle()
             } label: {
                 OrbitHeroPillChrome {
@@ -68,49 +67,35 @@ extension OrbitMacComposerHeroHeaderView {
         gitInfo: ResolvedGitEnvironment,
         palette: OrbitPalette
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(OrbitL10n.tr("Execution Environment"))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.fgMuted)
-                .padding(.horizontal, 10)
-                .padding(.top, 8)
-
+        VStack(alignment: .leading, spacing: 2) {
             // Local option
             OrbitHeroHoverActionRow(isSelected: !gitInfo.effectiveUsingWorktree, cornerRadius: 8) {
                 store.setDraftWorktreeConfig(useWorktree: false, repoPath: nil, branch: "")
-                customBranchDraft = ""
                 isWorktreePopoverOpen = false
             } content: { _ in
-                HStack(alignment: .top, spacing: 9) {
+                HStack(spacing: 8) {
                     Image(systemName: "laptopcomputer")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(!gitInfo.effectiveUsingWorktree ? palette.fgPrimary : palette.fgMuted)
                         .frame(width: 16)
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(OrbitL10n.tr("Local"))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(palette.fgPrimary)
-                        if let branch = gitInfo.rootBranch, !branch.isEmpty {
-                            Text("\(OrbitL10n.tr("Edit directly on")) \(branch)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(palette.fgMuted)
-                                .lineLimit(1)
-                        } else {
-                            Text(OrbitL10n.tr("Work directly in folder"))
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                    }
+                    Text(OrbitL10n.tr("Local"))
+                        .font(.system(size: 12.5, weight: !gitInfo.effectiveUsingWorktree ? .semibold : .regular))
+                        .foregroundStyle(palette.fgPrimary)
                     Spacer(minLength: 6)
+                    if let branch = gitInfo.rootBranch, !branch.isEmpty {
+                        Text(branch)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(palette.fgFaint)
+                            .lineLimit(1)
+                            .frame(maxWidth: 92, alignment: .trailing)
+                    }
                     if !gitInfo.effectiveUsingWorktree {
                         Image(systemName: "checkmark")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.fgPrimary)
-                            .padding(.top, 2)
                     }
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 7)
             }
 
@@ -121,142 +106,395 @@ extension OrbitMacComposerHeroHeaderView {
                     store.setDraftWorktreeConfig(
                         useWorktree: true,
                         repoPath: nil,
-                        branch: customBranchDraft
+                        branch: ""
                     )
+                    isWorktreePopoverOpen = false
                 } content: { _ in
-                    HStack(alignment: .top, spacing: 9) {
+                    HStack(spacing: 8) {
                         Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(isDirectWorktreeActive ? palette.fgPrimary : palette.fgMuted)
                             .frame(width: 16)
-                            .padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(OrbitL10n.tr("Worktree"))
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(palette.fgPrimary)
-                            if let branch = gitInfo.rootBranch, !branch.isEmpty {
-                                Text("\(OrbitL10n.tr("New isolated branch from")) \(branch)")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .lineLimit(1)
-                            } else {
-                                Text(OrbitL10n.tr("Create an isolated Git worktree"))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(palette.fgMuted)
-                            }
-                        }
+                        Text(OrbitL10n.tr("Worktree"))
+                            .font(.system(size: 12.5, weight: isDirectWorktreeActive ? .semibold : .regular))
+                            .foregroundStyle(palette.fgPrimary)
                         Spacer(minLength: 6)
                         if isDirectWorktreeActive {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(palette.fgPrimary)
-                                .padding(.top, 2)
                         }
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 7)
                 }
             }
 
-            // Optional custom worktree branch name when Worktree is active
-            if gitInfo.effectiveUsingWorktree {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(OrbitL10n.tr("Branch Name (optional)"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                    TextField(OrbitL10n.tr("auto"), text: $customBranchDraft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(palette.fgPrimary)
-                        .padding(.horizontal, 8)
-                        .frame(height: 26)
-                        .background(palette.recessed, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(palette.hairline, lineWidth: 0.5)
-                        )
-                        .onChange(of: customBranchDraft) { _, next in
-                            store.setDraftWorktreeConfig(
-                                useWorktree: true,
-                                repoPath: store.composerParity.draftWorktreeRepoPath,
-                                branch: next
-                            )
-                        }
-                        .onSubmit {
-                            isWorktreePopoverOpen = false
-                        }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-            }
-
             // Nested Git Repos sub-selector
             if !gitInfo.nestedGitRepos.isEmpty {
-                OrbitMacHairline()
-                    .padding(.vertical, 2)
+                OrbitHeroPopoverDivider()
+                    .padding(.vertical, 4)
 
                 Text(
                     gitInfo.isDirectGitRepo
                         ? OrbitL10n.tr("Nested Git Repositories")
                         : OrbitL10n.tr("Project Git Repositories")
                 )
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.fgMuted)
-                .padding(.horizontal, 10)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(palette.fgFaint)
+                .padding(.horizontal, 9)
+                .padding(.bottom, 2)
 
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(gitInfo.nestedGitRepos, id: \.path) { repo in
-                            let isSelected = gitInfo.effectiveUsingWorktree
-                                && store.composerParity.draftWorktreeRepoPath == repo.path
-                            OrbitHeroHoverActionRow(isSelected: isSelected, cornerRadius: 7) {
-                                store.setDraftWorktreeConfig(
-                                    useWorktree: true,
-                                    repoPath: repo.path,
-                                    branch: customBranchDraft
-                                )
-                                isWorktreePopoverOpen = false
-                            } content: { _ in
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: "arrow.triangle.branch")
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
-                                        .frame(width: 15)
-                                        .padding(.top, 2)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(repo.relativePath.isEmpty ? repo.name : repo.relativePath)
-                                            .font(.system(size: 12, weight: .medium))
-                                            .foregroundStyle(palette.fgPrimary)
-                                            .lineLimit(1)
-                                        if let branch = repo.gitBranch, !branch.isEmpty {
-                                            Text("\(OrbitL10n.tr("New branch from")) \(branch)")
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(palette.fgMuted)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer(minLength: 6)
-                                    if isSelected {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(palette.fgPrimary)
-                                    }
+                OrbitPopoverAdaptiveList(
+                    itemCount: gitInfo.nestedGitRepos.count,
+                    maxVisibleItems: 5,
+                    maxHeight: 168
+                ) {
+                    ForEach(gitInfo.nestedGitRepos, id: \.path) { repo in
+                        let isSelected = gitInfo.effectiveUsingWorktree
+                            && store.composerParity.draftWorktreeRepoPath == repo.path
+                        OrbitHeroHoverActionRow(isSelected: isSelected, cornerRadius: 8) {
+                            store.setDraftWorktreeConfig(
+                                useWorktree: true,
+                                repoPath: repo.path,
+                                branch: ""
+                            )
+                            isWorktreePopoverOpen = false
+                        } content: { _ in
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
+                                    .frame(width: 15)
+                                Text(repo.relativePath.isEmpty ? repo.name : repo.relativePath)
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 6)
+                                if let branch = repo.gitBranch, !branch.isEmpty {
+                                    Text(branch)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(palette.fgFaint)
+                                        .lineLimit(1)
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(palette.fgPrimary)
+                                }
                             }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
                         }
                     }
                 }
-                .frame(maxHeight: 168)
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.bottom, 8)
-        .frame(width: 312)
+        .padding(6)
+        .frame(width: 264)
+    }
+
+    // MARK: - Live Git Branch Switcher Pill (Raycast Agents Parity)
+
+    func branchPickerControl(
+        hostId: String,
+        repoPath: String,
+        gitInfo: ResolvedGitEnvironment,
+        palette: OrbitPalette
+    ) -> some View {
+        let cachedBranches = store.gitBranches(hostId: hostId, cwd: repoPath)
+        let currentFromList = cachedBranches.first(where: \.isCurrent)?.name
+        let branchLabel = (currentFromList?.isEmpty == false ? currentFromList : gitInfo.activeBranch)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? OrbitL10n.tr("Branch")
+
+        return Button {
+            isBranchPopoverOpen.toggle()
+        } label: {
+            OrbitHeroPillChrome {
+                if isSwitchingBranch {
+                    OrbitMacActivitySpinner(.inline)
+                        .frame(width: 12, height: 12)
+                } else {
+                    OrbitLucideIcon(.gitBranch, size: 12)
+                        .foregroundStyle(palette.fgMuted)
+                }
+                Text(branchLabel)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(palette.fgSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 152, alignment: .leading)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.fgFaint)
+            }
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .disabled(isSwitchingBranch)
+        .orbitPointingHandCursor(!isSwitchingBranch)
+        .help(
+            gitInfo.effectiveUsingWorktree
+                ? OrbitL10n.tr("Base branch")
+                : OrbitL10n.tr("Switch Branch")
+        )
+        .popover(isPresented: $isBranchPopoverOpen, arrowEdge: .bottom) {
+            branchPickerPopoverContent(
+                hostId: hostId,
+                repoPath: repoPath,
+                gitInfo: gitInfo,
+                branches: cachedBranches,
+                palette: palette
+            )
+            .environment(\.orbitPalette, palette)
+        }
+        .onChange(of: isBranchPopoverOpen) { _, open in
+            if open {
+                Task { @MainActor in
+                    isLoadingBranches = true
+                    defer { isLoadingBranches = false }
+                    _ = await store.fetchGitBranches(hostId: hostId, cwd: repoPath)
+                }
+            } else {
+                branchSearchQuery = ""
+                newBranchDraft = ""
+            }
+        }
+    }
+
+    static func filterAndSortBranches(
+        _ branches: [OrbitGitBranchRecord],
+        query: String
+    ) -> [OrbitGitBranchRecord] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = trimmed.isEmpty
+            ? branches
+            : branches.filter { $0.name.lowercased().contains(trimmed) }
+        return filtered.sorted { lhs, rhs in
+            if lhs.isCurrent != rhs.isCurrent { return lhs.isCurrent }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    private func branchPickerPopoverContent(
+        hostId: String,
+        repoPath: String,
+        gitInfo: ResolvedGitEnvironment,
+        branches: [OrbitGitBranchRecord],
+        palette: OrbitPalette
+    ) -> some View {
+        let filtered = Self.filterAndSortBranches(branches, query: branchSearchQuery)
+        let trimmedNewBranch = newBranchDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            if branches.count >= 6 {
+                OrbitHeroPopoverSearchField(
+                    placeholder: OrbitL10n.tr("Filter branches…"),
+                    text: $branchSearchQuery
+                )
+            }
+
+            if isLoadingBranches && branches.isEmpty {
+                HStack(spacing: 8) {
+                    OrbitMacActivitySpinner(.inline)
+                    Text(OrbitL10n.tr("Loading…"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.fgMuted)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+            } else if filtered.isEmpty {
+                Text(OrbitL10n.tr("No matching branches"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.fgMuted)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+            } else {
+                OrbitPopoverAdaptiveList(
+                    itemCount: filtered.count,
+                    maxVisibleItems: 8,
+                    maxHeight: 240
+                ) {
+                    ForEach(filtered, id: \.name) { branch in
+                        let ownedByOtherWorktree = !branch.isCurrent
+                            && (branch.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                        OrbitHeroHoverActionRow(
+                            isSelected: branch.isCurrent,
+                            cornerRadius: 8,
+                            tooltip: ownedByOtherWorktree ? branch.worktreePath : nil
+                        ) {
+                            guard !branch.isCurrent, !ownedByOtherWorktree else {
+                                isBranchPopoverOpen = false
+                                return
+                            }
+                            performBranchCheckout(
+                                branch: branch.name,
+                                create: false,
+                                hostId: hostId,
+                                repoPath: repoPath
+                            )
+                        } content: { _ in
+                            HStack(spacing: 8) {
+                                OrbitLucideIcon(.gitBranch, size: 11.5)
+                                    .foregroundStyle(
+                                        branch.isCurrent
+                                            ? palette.fgPrimary
+                                            : (ownedByOtherWorktree ? palette.fgFaint : palette.fgMuted)
+                                    )
+                                    .frame(width: 14)
+
+                                Text(branch.name)
+                                    .font(.system(size: 12, weight: branch.isCurrent ? .semibold : .regular, design: .monospaced))
+                                    .foregroundStyle(ownedByOtherWorktree ? palette.fgFaint : palette.fgPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+
+                                Spacer(minLength: 6)
+
+                                if ownedByOtherWorktree {
+                                    Text(OrbitL10n.tr("In worktree"))
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(palette.fgMuted)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(palette.subtleFill, in: Capsule())
+                                } else if branch.isCurrent {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(palette.fgPrimary)
+                                }
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                        }
+                        .disabled(ownedByOtherWorktree)
+                    }
+                }
+            }
+
+            OrbitHeroPopoverDivider()
+
+            HStack(spacing: 6) {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.fgFaint)
+                TextField(OrbitL10n.tr("New branch…"), text: $newBranchDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(palette.fgPrimary)
+                    .onSubmit {
+                        guard !trimmedNewBranch.isEmpty else { return }
+                        performBranchCheckout(
+                            branch: trimmedNewBranch,
+                            create: true,
+                            hostId: hostId,
+                            repoPath: repoPath
+                        )
+                    }
+
+                if !trimmedNewBranch.isEmpty {
+                    Button {
+                        performBranchCheckout(
+                            branch: trimmedNewBranch,
+                            create: true,
+                            hostId: hostId,
+                            repoPath: repoPath
+                        )
+                    } label: {
+                        Text(OrbitL10n.tr("Create"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.onPrimary)
+                            .padding(.horizontal, 8)
+                            .frame(height: 20)
+                            .background(palette.primary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSwitchingBranch)
+                    .orbitPointingHandCursor(!isSwitchingBranch)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .padding(6)
+        .frame(width: 264)
+    }
+
+    private func performBranchCheckout(
+        branch: String,
+        create: Bool,
+        hostId: String,
+        repoPath: String
+    ) {
+        let trimmed = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isSwitchingBranch else { return }
+        isBranchPopoverOpen = false
+        isSwitchingBranch = true
+        Task { @MainActor in
+            defer { isSwitchingBranch = false }
+            _ = await store.checkoutGitBranch(
+                branch: trimmed,
+                create: create,
+                hostId: hostId,
+                cwd: repoPath
+            )
+        }
     }
 
     // MARK: - Hero Data Builders
+
+    /// Filters out ephemeral system/temp directories and generic user folders (such as `/tmp`,
+    /// `/private/tmp`, `/var/folders`, `~/Desktop`, `~/Downloads`, and worktrees) so discovered
+    /// fallback lists from `~/.claude.json` or filesystem scans never pollute the project picker.
+    static func isSystemOrTempProjectPath(_ rawPath: String) -> Bool {
+        let norm = OrbitProjectMatcher.normalizeProjectPath(rawPath)
+        if norm.isEmpty || norm == "~" || norm == "/" {
+            return true
+        }
+        let lower = norm.lowercased()
+        if lower.contains("/worktrees/") {
+            return true
+        }
+        let blockedPrefixes = [
+            "/tmp",
+            "/private/tmp",
+            "/var",
+            "/private/var",
+            "/system",
+            "/library",
+            "/applications",
+            "/dev",
+            "/proc",
+        ]
+        for prefix in blockedPrefixes {
+            if lower == prefix || lower.hasPrefix(prefix + "/") {
+                return true
+            }
+        }
+        if lower == "~/desktop"
+            || lower.hasPrefix("~/desktop/")
+            || lower == "~/downloads"
+            || lower.hasPrefix("~/downloads/") {
+            return true
+        }
+        if let desktopRange = lower.range(of: "/desktop"),
+           desktopRange.upperBound == lower.endIndex {
+            let prefix = lower[..<desktopRange.lowerBound]
+            if prefix.hasPrefix("/users/") || prefix.hasPrefix("/home/") {
+                return true
+            }
+        }
+        if let downloadsRange = lower.range(of: "/downloads"),
+           downloadsRange.upperBound == lower.endIndex {
+            let prefix = lower[..<downloadsRange.lowerBound]
+            if prefix.hasPrefix("/users/") || prefix.hasPrefix("/home/") {
+                return true
+            }
+        }
+        return false
+    }
 
     func buildHeroProjects(
         hostId: String,
@@ -290,6 +528,7 @@ extension OrbitMacComposerHeroHeaderView {
             items.append(opt)
         }
 
+        // 1. Primary source of truth (Codex & Raycast Agents parity): visible sidebar projects.
         for (idx, proj) in sidebarHostProjects.enumerated() {
             let norm = OrbitProjectMatcher.normalizeProjectPath(proj.primaryCwd)
             let allVisible = OrbitMacSidebarPresentation.allVisibleConversations(for: proj)
@@ -314,27 +553,33 @@ extension OrbitMacComposerHeroHeaderView {
             )
         }
 
-        for lp in sidebar?.launchpadProjects ?? [] {
-            if !hostId.isEmpty && lp.hostId != hostId { continue }
-            let norm = OrbitProjectMatcher.normalizeProjectPath(lp.path)
-            if norm == "~" || norm.lowercased().contains("/worktrees/") { continue }
-            let hiddenKey = "\(lp.hostId)::\(norm)"
-            let matched = sidebarByPath[norm]
-            if matched?.conversations.isEmpty != false && hidden.contains(hiddenKey) { continue }
-            appendIfUnique(
-                HeroProjectOption(
-                    id: matched?.id ?? lp.id,
-                    hostId: lp.hostId,
-                    name: matched?.name ?? (lp.name.isEmpty ? OrbitProjectMatcher.basenameOfProjectPath(norm) : lp.name),
-                    path: norm,
-                    directories: matched?.directories ?? [norm],
-                    branch: lp.branch ?? matched?.gitBranch,
-                    isSidebarProject: matched != nil,
-                    sidebarRank: Int.max
+        // 2. Fallback ONLY when this host has zero visible sidebar projects yet (e.g., brand-new
+        //    host setup). Exclude temp/system/Desktop/Downloads noise leaked by CLI configs.
+        if items.isEmpty {
+            for lp in sidebar?.launchpadProjects ?? [] {
+                if !hostId.isEmpty && lp.hostId != hostId { continue }
+                let norm = OrbitProjectMatcher.normalizeProjectPath(lp.path)
+                if Self.isSystemOrTempProjectPath(norm) { continue }
+                let hiddenKey = "\(lp.hostId)::\(norm)"
+                let matched = sidebarByPath[norm]
+                if matched?.conversations.isEmpty != false && hidden.contains(hiddenKey) { continue }
+                appendIfUnique(
+                    HeroProjectOption(
+                        id: matched?.id ?? lp.id,
+                        hostId: lp.hostId,
+                        name: matched?.name ?? (lp.name.isEmpty ? OrbitProjectMatcher.basenameOfProjectPath(norm) : lp.name),
+                        path: norm,
+                        directories: matched?.directories ?? [norm],
+                        branch: lp.branch ?? matched?.gitBranch,
+                        isSidebarProject: matched != nil,
+                        sidebarRank: Int.max
+                    )
                 )
-            )
+            }
         }
 
+        // 3. Always keep the currently selected folder visible so picking a brand-new folder via
+        //    `Add Folder…` stays selected even before the next sidebar refresh completes.
         if !hostId.isEmpty,
            !cleanSelectedCwd.isEmpty,
            cleanSelectedCwd != "~",
@@ -463,6 +708,80 @@ struct OrbitHeroHoverActionRow<Content: View>: View {
         } else {
             button
         }
+    }
+}
+
+struct OrbitHeroPopoverSearchField: View {
+    let placeholder: String
+    @Binding var text: String
+    var onSubmit: (() -> Void)? = nil
+    @Environment(\.orbitPalette) private var palette
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.fgFaint)
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(palette.fgPrimary)
+                .onSubmit { onSubmit?() }
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.fgMuted)
+                }
+                .buttonStyle(.plain)
+                .orbitPointingHandCursor()
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+/// Avoids macOS 26/27 SwiftUI `NSPopover` height collapse when a `ScrollView` wrapping a
+/// `LazyVStack` only specifies `.frame(maxHeight:)`: renders an unclipped `VStack` directly
+/// when rows fit, and wraps in a `ScrollView` with an explicit `.frame(height: maxHeight)`
+/// when content overflows.
+struct OrbitPopoverAdaptiveList<Content: View>: View {
+    let itemCount: Int
+    var maxVisibleItems: Int = 8
+    var maxHeight: CGFloat = 240
+    /// Bleeds the scroll view horizontally into the popover's outer padding so the native overlay
+    /// scrollbar hugs the popover's right edge while inner rows stay aligned with search/footer bars.
+    var edgeBleedPadding: CGFloat = 6
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if itemCount <= maxVisibleItems {
+            VStack(alignment: .leading, spacing: 1) {
+                content()
+            }
+        } else {
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    content()
+                }
+                .padding(.horizontal, edgeBleedPadding)
+            }
+            .orbitGlassScrollEdgeEffect(.vertical)
+            .padding(.horizontal, -edgeBleedPadding)
+            .frame(height: maxHeight)
+        }
+    }
+}
+
+struct OrbitHeroPopoverDivider: View {
+    var body: some View {
+        OrbitMacHairline()
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
     }
 }
 

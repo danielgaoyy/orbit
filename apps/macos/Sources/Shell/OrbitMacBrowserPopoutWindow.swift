@@ -298,7 +298,7 @@ private struct OrbitBrowserPopoutContentView: View {
 
                 HStack(spacing: 6) {
                     if model.isLoading {
-                        ProgressView().controlSize(.mini)
+                        OrbitMacActivitySpinner(.inline)
                     } else {
                         Image(systemName: "globe")
                             .font(.system(size: 11))

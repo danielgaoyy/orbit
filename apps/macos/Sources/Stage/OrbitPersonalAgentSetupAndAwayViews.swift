@@ -112,8 +112,7 @@ public struct OrbitPersonalAgentSetupCard: View {
             // Host Discovery / Selection Box
             if isDiscovering {
                 HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                     Text(OrbitL10n.tr("briefing.setupDiscovering", defaultValue: "Checking connected hosts…"))
                         .font(.system(size: 13))
                         .foregroundStyle(palette.fgMuted)
@@ -282,8 +281,7 @@ public struct OrbitPersonalAgentSetupCard: View {
                 } label: {
                     HStack(spacing: 8) {
                         if isActivating {
-                            ProgressView()
-                                .controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                         } else {
                             Image(systemName: "bolt.fill")
                                 .font(.system(size: 12, weight: .semibold))

@@ -37,9 +37,6 @@ struct OrbitMacSettingsGeneralView: View {
     @State private var cliError: String? = nil
 
     @State private var installedEditors: [OrbitExternalEditorInfo] = []
-    @State private var customBranchPrefix: String = ""
-    @State private var branchPrefixValidationError: String? = nil
-    @FocusState private var isCustomBranchPrefixFocused: Bool
 
     // LSP Servers state
     @State private var selectedLspWorkspace: String = ""
@@ -93,29 +90,7 @@ struct OrbitMacSettingsGeneralView: View {
         }
         .onAppear {
             launchAtLogin = OrbitMacLaunchAtLoginService.isEnabled
-            if !Self.presetBranchPrefixes.contains(preferences.worktreeBranchPrefix) {
-                customBranchPrefix = preferences.worktreeBranchPrefix
-            }
-            branchPrefixValidationError = nil
             resolveLspWorkspaceForCurrentHost()
-        }
-        .onChange(of: preferences.worktreeBranchPrefix) { _, updated in
-            if !isCustomBranchPrefixFocused, !Self.presetBranchPrefixes.contains(updated) {
-                customBranchPrefix = updated
-            }
-        }
-        .onChange(of: isCustomBranchPrefixFocused) { wasFocused, nowFocused in
-            if wasFocused && !nowFocused {
-                commitCustomBranchPrefix(explicitApply: false)
-            }
-        }
-        .onChange(of: isSettingsVisible) { _, visible in
-            if !visible {
-                commitCustomBranchPrefix(explicitApply: false)
-            }
-        }
-        .onDisappear {
-            commitCustomBranchPrefix(explicitApply: false)
         }
         .onChange(of: effectiveHostId) { _, _ in
             resolveLspWorkspaceForCurrentHost()
@@ -172,7 +147,7 @@ struct OrbitMacSettingsGeneralView: View {
         Section(OrbitL10n.tr("CLI, Startup & Window")) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(OrbitL10n.tr("Orbit Command-Line Tool (`orbit`)"))
+                    Text(OrbitL10n.tr("Orbit CLI"))
                         .fontWeight(.medium)
                     Text(
                         installedCliPath
@@ -197,7 +172,7 @@ struct OrbitMacSettingsGeneralView: View {
                     Task { @MainActor in await installBundledCli() }
                 } label: {
                     if isInstallingCli {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(installedCliPath == nil ? OrbitL10n.tr("Install to PATH") : OrbitL10n.tr("Reinstall"))
                     }
@@ -212,18 +187,17 @@ struct OrbitMacSettingsGeneralView: View {
                 }
             }
 
-            Toggle(OrbitL10n.tr("Launch Orbit at Login (SMAppService)"), isOn: $launchAtLogin)
-                .onChange(of: launchAtLogin) { _, enabled in
-                    do {
-                        try OrbitMacLaunchAtLoginService.setEnabled(enabled)
-                    } catch {
-                        launchAtLogin = OrbitMacLaunchAtLoginService.isEnabled
-                        store.showToast(error.localizedDescription, style: .error)
+            HStack(spacing: 10) {
+                Toggle(OrbitL10n.tr("Launch at Login"), isOn: $launchAtLogin)
+                    .onChange(of: launchAtLogin) { _, enabled in
+                        do {
+                            try OrbitMacLaunchAtLoginService.setEnabled(enabled)
+                        } catch {
+                            launchAtLogin = OrbitMacLaunchAtLoginService.isEnabled
+                            store.showToast(error.localizedDescription, style: .error)
+                        }
                     }
-                }
 
-            HStack {
-                LabeledContent(OrbitL10n.tr("Login Service Status"), value: OrbitMacLaunchAtLoginService.statusDescription)
                 if OrbitMacLaunchAtLoginService.requiresApproval {
                     Button(OrbitL10n.tr("Open Login Items…")) {
                         OrbitMacLaunchAtLoginService.openSystemSettingsLoginItems()
@@ -231,11 +205,6 @@ struct OrbitMacSettingsGeneralView: View {
                     .controlSize(.small)
                 }
             }
-
-            Toggle(OrbitL10n.tr("Show Orbit MenuBar HUD"), isOn: $preferences.showMenuBarItem)
-                .onChange(of: preferences.showMenuBarItem) { _, visible in
-                    onMenuBarVisibilityChanged(visible)
-                }
 
             Toggle(OrbitL10n.tr("Keep Orbit running when closing last window"), isOn: $preferences.closeToTray)
 
@@ -260,51 +229,23 @@ struct OrbitMacSettingsGeneralView: View {
     // MARK: Sparkle Updates
 
     private var updatesSection: some View {
-        Section(OrbitL10n.tr("Updates (Sparkle 2)")) {
-            LabeledContent(OrbitL10n.tr("App Version"), value: appVersionDisplay)
-                .orbitSettingsScrollAnchor("settings.appVersion", highlightedId: highlightedSettingId)
-            LabeledContent(OrbitL10n.tr("Channel"), value: store.updater.channel.rawValue.uppercased())
-            LabeledContent(OrbitL10n.tr("Appcast Feed"), value: store.updater.feedURLString)
-
-            if let available = store.updater.availableUpdateVersion, !available.isEmpty {
-                OrbitSettingsFeedbackBanner(
-                    message: OrbitL10n.fmt("Orbit v%@ is available. Remote fleet daemons upgrade first before desktop relaunch.", available),
-                    tone: .info
-                )
-            }
-
+        Section(OrbitL10n.tr("Updates")) {
             HStack(spacing: 10) {
-                Button(OrbitL10n.tr("Check for Updates…")) {
-                    store.updater.checkForUpdates()
-                    if case let .unavailable(detail) = store.updater.status {
-                        store.showToast(detail, style: .info)
-                    }
-                }
-                .disabled(!store.updater.canCheckForUpdates)
-
-                Button(OrbitL10n.tr("Upgrade Remote Fleet First")) {
-                    Task { @MainActor in
-                        await store.runRemoteFirstFleetUpgradePreflight()
-                    }
-                }
-                .disabled(!store.updater.canCheckForUpdates || store.fleet.hosts.isEmpty)
-
-                Spacer()
-
+                LabeledContent(OrbitL10n.tr("App Version"), value: appVersionDisplay)
                 Button(OrbitL10n.tr("Manage Fleet…")) {
                     onJumpToSection(.hosts)
                 }
-                .buttonStyle(.link)
-                .font(.caption)
+                .controlSize(.small)
             }
+            .orbitSettingsScrollAnchor("settings.appVersion", highlightedId: highlightedSettingId)
         }
     }
 
     // MARK: Composer & Workspace Defaults
 
     private var composerAndWorkspaceDefaultsSection: some View {
-        let isCustomPrefix = !Self.presetBranchPrefixes.contains(preferences.worktreeBranchPrefix)
-        let prefixPickerSelection = isCustomPrefix ? "__custom__" : preferences.worktreeBranchPrefix
+        let currentPrefix = preferences.worktreeBranchPrefix
+        let hasSyncedCustomPrefix = !Self.presetBranchPrefixes.contains(currentPrefix) && !currentPrefix.isEmpty
 
         return Section(OrbitL10n.tr("Composer & Workspace Defaults")) {
             Toggle(
@@ -379,23 +320,12 @@ struct OrbitMacSettingsGeneralView: View {
             Picker(
                 OrbitL10n.tr("Worktree Branch Prefix"),
                 selection: Binding(
-                    get: { prefixPickerSelection },
+                    get: { currentPrefix },
                     set: { chosen in
-                        branchPrefixValidationError = nil
-                        if chosen == "__custom__" {
-                            let seed = customBranchPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let next = (!seed.isEmpty && !seed.contains("..") && !seed.contains(" ")) ? seed : "wip/"
-                            customBranchPrefix = next
-                            store.persistWorktreeDefaults(
-                                useWorktree: preferences.defaultUseWorktree,
-                                branchPrefix: next
-                            )
-                        } else {
-                            store.persistWorktreeDefaults(
-                                useWorktree: preferences.defaultUseWorktree,
-                                branchPrefix: chosen
-                            )
-                        }
+                        store.persistWorktreeDefaults(
+                            useWorktree: preferences.defaultUseWorktree,
+                            branchPrefix: chosen
+                        )
                     }
                 )
             ) {
@@ -404,37 +334,11 @@ struct OrbitMacSettingsGeneralView: View {
                 Text("feat/").tag("feat/")
                 Text("fix/").tag("fix/")
                 Text("chore/").tag("chore/")
-                Text(OrbitL10n.tr("Custom…")).tag("__custom__")
-            }
-            .orbitSettingsScrollAnchor("settings.branchPrefix", highlightedId: highlightedSettingId)
-
-            if isCustomPrefix {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        TextField("feature/", text: $customBranchPrefix)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12, design: .monospaced))
-                            .focused($isCustomBranchPrefixFocused)
-                            .onSubmit {
-                                commitCustomBranchPrefix(explicitApply: true)
-                            }
-                            .onChange(of: customBranchPrefix) { _, _ in
-                                if branchPrefixValidationError != nil {
-                                    branchPrefixValidationError = nil
-                                }
-                            }
-                        Button(OrbitL10n.tr("Apply")) {
-                            commitCustomBranchPrefix(explicitApply: true)
-                        }
-                        .controlSize(.small)
-                    }
-                    if let branchPrefixValidationError {
-                        Text(branchPrefixValidationError)
-                            .font(.caption)
-                            .foregroundStyle(palette.danger)
-                    }
+                if hasSyncedCustomPrefix {
+                    Text(currentPrefix).tag(currentPrefix)
                 }
             }
+            .orbitSettingsScrollAnchor("settings.branchPrefix", highlightedId: highlightedSettingId)
 
             Picker(
                 OrbitL10n.tr("Preferred External Editor"),
@@ -477,7 +381,7 @@ struct OrbitMacSettingsGeneralView: View {
 
                 if isLoadingLsp && lspServers.isEmpty {
                     HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                         Text(OrbitL10n.tr("Detecting language servers…"))
                             .font(.caption)
                             .foregroundStyle(palette.fgMuted)
@@ -531,7 +435,7 @@ struct OrbitMacSettingsGeneralView: View {
                                     Task { @MainActor in await restartLspServer(serverId: server.id) }
                                 } label: {
                                     if restartingLspId == server.id {
-                                        ProgressView().controlSize(.mini)
+                                        OrbitMacActivitySpinner(.inline)
                                     } else {
                                         Label(OrbitL10n.tr("Restart"), systemImage: "arrow.clockwise")
                                     }
@@ -554,31 +458,6 @@ struct OrbitMacSettingsGeneralView: View {
     }
 
     // MARK: Actions
-
-    private func commitCustomBranchPrefix(explicitApply: Bool) {
-        guard !Self.presetBranchPrefixes.contains(preferences.worktreeBranchPrefix) else { return }
-        let cleaned = customBranchPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, !cleaned.contains(".."), !cleaned.contains(" ") else {
-            let msg = OrbitL10n.tr("Branch prefix cannot be empty or contain spaces or '..'")
-            if explicitApply {
-                branchPrefixValidationError = msg
-                store.showToast(msg, style: .warning)
-            } else if cleaned != preferences.worktreeBranchPrefix {
-                branchPrefixValidationError = msg
-            }
-            return
-        }
-        branchPrefixValidationError = nil
-        customBranchPrefix = cleaned
-        guard cleaned != preferences.worktreeBranchPrefix || explicitApply else { return }
-        store.persistWorktreeDefaults(
-            useWorktree: preferences.defaultUseWorktree,
-            branchPrefix: cleaned
-        )
-        if explicitApply {
-            store.showToast(OrbitL10n.tr("Saved branch prefix"), style: .success)
-        }
-    }
 
     private func installBundledCli() async {
         guard let desktop = store.session?.desktop else { return }
@@ -754,11 +633,12 @@ struct OrbitSettingsInlineHostPickerMenu: View {
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
                 .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
             .help(OrbitL10n.tr("Switch target host for this section"))
         } else if let activeHost {

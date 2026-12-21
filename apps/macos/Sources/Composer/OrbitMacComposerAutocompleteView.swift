@@ -1,12 +1,14 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Upward-Anchored Zero-Layout-Shift Floating Autocomplete Overlay
+// MARK: - Upward-Anchored Zero-Layout-Shift In-Lane Autocomplete Overlay
 
-/// Anchors `OrbitMacComposerAutocompleteStrip` 8pt above the Composer pill inside a non-activating
-/// child `NSPanel` so typing `/` or `@` never shifts Plan/Goal/Queue shelves or Stage scroll insets,
-/// while preserving full mouse click, hover, and trackpad scroll hit-testing outside `bottomDockHostingView.bounds`
-/// and never stealing keyboard/IME focus from `OrbitMacComposerTextView`.
+/// Anchors `OrbitMacComposerAutocompleteStrip` 8pt above the Composer pill directly inside the
+/// enclosing `OrbitStageConversationLaneView` (or `window.contentView` fallback) using local
+/// AppKit view coordinates. This avoids all multi-monitor `NSPanel` screen-coordinate glitches,
+/// keeps full mouse/scroll hit-testing outside `bottomDockHostingView.bounds`, never shifts
+/// Plan/Goal/Queue shelves or Stage scroll insets, and never steals keyboard/IME focus from
+/// `OrbitMacComposerTextView`.
 struct OrbitMacComposerAutocompleteFloatingOverlay: View {
     @Bindable var store: OrbitMacAppStore
     @Bindable var state: OrbitMacComposerAutocompleteState
@@ -38,28 +40,6 @@ struct OrbitMacComposerAutocompleteFloatingOverlay: View {
         hasher.combine(state.activeToken?.trigger == .slash)
         hasher.combine(state.activeToken?.query.isEmpty ?? true)
         return hasher.finalize()
-    }
-}
-
-@MainActor
-private final class OrbitAutocompleteFloatingPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-
-    init() {
-        super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 64),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: true
-        )
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        hidesOnDeactivate = true
-        isMovable = false
-        level = .floating
-        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
     }
 }
 
@@ -154,17 +134,31 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
         private var windowObservers: [NSObjectProtocol] = []
         private var observedAncestors: [OrbitWeakNSViewBox] = []
         private var ancestorObservers: [NSObjectProtocol] = []
-        private var panel: OrbitAutocompleteFloatingPanel?
-        private var hostingView: NSHostingView<OrbitMacComposerAutocompleteStrip>?
+        private weak var observedContainer: NSView?
+        private var hostingController: NSHostingController<OrbitMacComposerAutocompleteStrip>?
         private var currentIsVisible: Bool = false
         private var lastLayoutVersion: Int = 0
         private var pendingRepositionScheduled: Bool = false
 
+        /// Strict CoreAnimation layer z-order above in-window `GlassEffectContainer` & `NSScrollView`
+        /// layers so Composer shelves or transcript controls can never composite in front of `/` or `@`.
+        static let overlayZPosition: CGFloat = 1000
+
         private func isWindowEligibleToPresent(_ parentWindow: NSWindow) -> Bool {
             parentWindow.isVisible
-                && parentWindow.isKeyWindow
                 && !parentWindow.isMiniaturized
                 && parentWindow.attachedSheet == nil
+        }
+
+        private func resolveHostContainer(for anchor: NSView, in parentWindow: NSWindow) -> NSView? {
+            var cursor = anchor.superview
+            while let current = cursor {
+                if current is OrbitStageConversationLaneView {
+                    return current
+                }
+                cursor = current.superview
+            }
+            return parentWindow.contentView
         }
 
         func sync(
@@ -235,30 +229,39 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
                 onSelect: onSelect
             )
 
-            let activePanel: OrbitAutocompleteFloatingPanel
-            if let existingPanel = panel, let existingHost = hostingView {
-                existingHost.rootView = strip
-                activePanel = existingPanel
+            let activeHC: NSHostingController<OrbitMacComposerAutocompleteStrip>
+            if let existingHC = hostingController {
+                existingHC.rootView = strip
+                activeHC = existingHC
             } else {
-                let createdPanel = OrbitAutocompleteFloatingPanel()
-                let createdHost = NSHostingView(rootView: strip)
-                createdHost.sizingOptions = []
-                createdPanel.contentView = createdHost
-                panel = createdPanel
-                hostingView = createdHost
-                activePanel = createdPanel
+                let createdHC = NSHostingController(rootView: strip)
+                createdHC.sizingOptions = []
+                createdHC.view.translatesAutoresizingMaskIntoConstraints = true
+                createdHC.view.wantsLayer = true
+                createdHC.view.clipsToBounds = false
+                createdHC.view.layer?.zPosition = Self.overlayZPosition
+                hostingController = createdHC
+                activeHC = createdHC
             }
 
-            if activePanel.parent !== parentWindow {
-                activePanel.parent?.removeChildWindow(activePanel)
-                parentWindow.addChildWindow(activePanel, ordered: .above)
+            guard let container = resolveHostContainer(for: anchorView ?? NSView(), in: parentWindow) else {
+                hidePanel()
+                return
             }
+            if activeHC.view.superview !== container {
+                activeHC.view.removeFromSuperview()
+                container.addSubview(activeHC.view, positioned: .above, relativeTo: nil)
+                observedContainer = container
+            } else {
+                // Keep autocomplete stacked above Composer pill & shelves.
+                container.addSubview(activeHC.view, positioned: .above, relativeTo: nil)
+            }
+            activeHC.view.wantsLayer = true
+            activeHC.view.layer?.zPosition = Self.overlayZPosition
 
             refreshAncestorGeometryObservers()
             repositionNow()
-            if !activePanel.isVisible {
-                activePanel.orderFront(nil)
-            }
+            activeHC.view.isHidden = false
             if scheduleDeferred {
                 scheduleDeferredReposition()
             }
@@ -319,7 +322,7 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
         }
 
         func repositionIfVisible() {
-            guard currentIsVisible, panel?.isVisible == true else { return }
+            guard currentIsVisible, hostingController?.view.isHidden == false else { return }
             scheduleDeferredReposition()
         }
 
@@ -327,22 +330,17 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
             currentIsVisible = false
             clearAncestorGeometryObservers()
             clearWindowObservers()
-            if let panel {
-                panel.parent?.removeChildWindow(panel)
-                panel.orderOut(nil)
-                panel.contentView = nil
-            }
-            panel = nil
-            hostingView = nil
+            hostingController?.view.removeFromSuperview()
+            hostingController = nil
+            observedContainer = nil
         }
 
         private func hidePanel() {
             clearAncestorGeometryObservers()
-            guard let panel else { return }
-            panel.parent?.removeChildWindow(panel)
-            if panel.isVisible {
-                panel.orderOut(nil)
-            }
+            guard let hostView = hostingController?.view else { return }
+            hostView.isHidden = true
+            hostView.removeFromSuperview()
+            observedContainer = nil
         }
 
         private func scheduleDeferredReposition() {
@@ -364,71 +362,49 @@ private struct OrbitAutocompletePanelAnchorRepresentable: NSViewRepresentable {
                   let anchor = anchorView,
                   let parentWindow = anchor.window,
                   isWindowEligibleToPresent(parentWindow),
-                  let activePanel = panel,
-                  let host = hostingView else {
+                  let hc = hostingController,
+                  let container = observedContainer ?? resolveHostContainer(for: anchor, in: parentWindow) else {
                 return
             }
 
-            let pillWidth = max(240, floor(anchor.bounds.width))
-            host.frame.size.width = pillWidth
-            host.layoutSubtreeIfNeeded()
-            let fittedSize = host.fittingSize
-            let measuredHeight = fittedSize.height > 1 ? ceil(fittedSize.height) : 56
-            let clampedHeight = min(296, max(38, measuredHeight))
+            let anchorInContainer = anchor.convert(anchor.bounds, to: container)
+            let pillWidth = max(240, floor(anchorInContainer.width))
+            guard pillWidth > 10 else { return }
 
-            let anchorRectInWindow = anchor.convert(anchor.bounds, to: nil)
-            let anchorScreenRect = parentWindow.convertToScreen(anchorRectInWindow)
-            let composerPillScreenRect: NSRect = {
-                if let superview = anchor.superview, superview.bounds.height > 20 {
-                    let superRectInWindow = superview.convert(superview.bounds, to: nil)
-                    return parentWindow.convertToScreen(superRectInWindow)
-                }
-                return anchorScreenRect
-            }()
+            let fittedSize = hc.sizeThatFits(in: CGSize(width: pillWidth, height: 296))
+            let measuredHeight = fittedSize.height > 1 ? ceil(fittedSize.height) : 56
+            let desiredHeight = min(296, max(38, measuredHeight))
 
             let gap: CGFloat = 8
-            var originX = anchorScreenRect.minX
-            var originY = anchorScreenRect.maxY + gap
-            var finalHeight = clampedHeight
+            let topMargin: CGFloat = container.safeAreaInsets.top + 8
+            let clampedX = min(
+                max(8, anchorInContainer.minX),
+                max(8, container.bounds.width - pillWidth - 8)
+            )
 
-            if let screenFrame = (parentWindow.screen ?? NSScreen.main)?.visibleFrame {
-                if originX + pillWidth > screenFrame.maxX - 8 {
-                    originX = max(screenFrame.minX + 8, screenFrame.maxX - pillWidth - 8)
-                }
-                if originX < screenFrame.minX + 8 {
-                    originX = screenFrame.minX + 8
-                }
-
-                let availableAbove = floor(screenFrame.maxY - 8 - originY)
-                let belowTopY = composerPillScreenRect.minY - gap
-                let availableBelow = floor(belowTopY - (screenFrame.minY + 8))
-
-                if availableAbove >= 96 {
-                    // Preferred upward-anchored placement: clamp height cleanly if taller than space above.
-                    if finalHeight > availableAbove {
-                        finalHeight = max(38, availableAbove)
-                    }
-                } else if availableBelow > availableAbove && availableBelow >= 64 {
-                    // Insufficient space above the Composer pill: flip below instead of sliding over the editor.
-                    finalHeight = min(clampedHeight, max(38, availableBelow))
-                    originY = max(screenFrame.minY + 8, belowTopY - finalHeight)
-                } else if availableAbove >= 38 {
-                    finalHeight = min(clampedHeight, availableAbove)
-                } else {
-                    finalHeight = min(clampedHeight, max(38, floor(screenFrame.height - 16)))
-                    originY = max(screenFrame.minY + 8, screenFrame.maxY - 8 - finalHeight)
-                }
+            let originY: CGFloat
+            let finalHeight: CGFloat
+            if container.isFlipped {
+                let availableAbove = max(38, floor(anchorInContainer.minY - gap - topMargin))
+                finalHeight = min(desiredHeight, availableAbove)
+                originY = anchorInContainer.minY - gap - finalHeight
+            } else {
+                let yAbove = anchorInContainer.maxY + gap
+                let availableAbove = max(38, floor(container.bounds.height - yAbove - topMargin))
+                finalHeight = min(desiredHeight, availableAbove)
+                originY = yAbove
             }
 
             let targetFrame = NSRect(
-                x: round(originX),
+                x: round(clampedX),
                 y: round(originY),
-                width: pillWidth,
-                height: finalHeight
+                width: round(pillWidth),
+                height: round(finalHeight)
             )
-            if activePanel.frame != targetFrame {
-                activePanel.setFrame(targetFrame, display: true)
+            if hc.view.frame != targetFrame {
+                hc.view.frame = targetFrame
             }
+            hc.view.layoutSubtreeIfNeeded()
         }
 
         /// Observes `frameDidChangeNotification` / `boundsDidChangeNotification` up the enclosing
@@ -613,9 +589,7 @@ private struct OrbitMacComposerAutocompleteActiveContent: View {
                     if items.isEmpty {
                         HStack(spacing: 8) {
                             if state.isSearchingSymbols {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .scaleEffect(0.75)
+                                OrbitMacActivitySpinner(.compact)
                                 Text(OrbitL10n.tr("composer.searchingSymbols", defaultValue: "Searching symbols…"))
                                     .font(.system(size: 12))
                                     .foregroundStyle(palette.fgSecondary)
@@ -631,71 +605,31 @@ private struct OrbitMacComposerAutocompleteActiveContent: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
+                    } else if items.count <= 6 {
+                        autocompleteRowsStack(
+                            items: items,
+                            selectedId: selectedId,
+                            isUnfilteredSlash: isUnfilteredSlash,
+                            firstSymbolIndex: firstSymbolIndex,
+                            activeMode: activeMode,
+                            isFastActive: isFastActive,
+                            palette: palette
+                        )
                     } else {
                         ScrollViewReader { proxy in
                             ScrollView(.vertical, showsIndicators: true) {
-                                LazyVStack(alignment: .leading, spacing: 2) {
-                                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                                        let showSlashGroupHeader: OrbitSlashCommandGroupId? = {
-                                            guard isUnfilteredSlash, let group = item.slashGroup else { return nil }
-                                            if idx == 0 { return group }
-                                            let prevGroup = items[idx - 1].slashGroup
-                                            return prevGroup == group ? nil : group
-                                        }()
-                                        let showSymbolsHeader = (firstSymbolIndex == idx)
-
-                                        if let group = showSlashGroupHeader {
-                                            OrbitAutocompleteSectionHeader(
-                                                title: OrbitComposerCompletionRanker.slashGroupTitle(for: group),
-                                                showTopDivider: idx > 0
-                                            )
-                                        }
-
-                                        if showSymbolsHeader {
-                                            OrbitAutocompleteSectionHeader(
-                                                title: OrbitL10n.tr("composer.mentionSectionSymbols", defaultValue: "Symbols"),
-                                                showTopDivider: idx > 0
-                                            )
-                                        }
-
-                                        let isSelected = item.id == selectedId
-                                        let isModeActive = item.trigger == .slash
-                                            && OrbitComposerCompletionRanker.isSlashModeActive(
-                                                commandId: item.slashCommandId,
-                                                activeMode: activeMode
-                                            )
-                                        let isFastOnRow = item.trigger == .slash
-                                            && item.slashCommandId == "fast"
-                                            && isFastActive
-
-                                        OrbitAutocompleteRowView(
-                                            item: item,
-                                            isSelected: isSelected,
-                                            isModeActive: isModeActive,
-                                            isFastOnRow: isFastOnRow,
-                                            onSelect: { onSelect(item, token) }
-                                        )
-                                        .equatable()
-                                        .id(item.id)
-                                    }
-
-                                    if state.isSearchingSymbols {
-                                        HStack(spacing: 6) {
-                                            ProgressView()
-                                                .controlSize(.small)
-                                                .scaleEffect(0.7)
-                                            Text(OrbitL10n.tr("composer.searchingSymbols", defaultValue: "Searching symbols…"))
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(palette.fgSecondary)
-                                            Spacer(minLength: 0)
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                    }
-                                }
-                                .padding(6)
+                                autocompleteRowsStack(
+                                    items: items,
+                                    selectedId: selectedId,
+                                    isUnfilteredSlash: isUnfilteredSlash,
+                                    firstSymbolIndex: firstSymbolIndex,
+                                    activeMode: activeMode,
+                                    isFastActive: isFastActive,
+                                    palette: palette
+                                )
                             }
                             .frame(maxHeight: 280)
+                            .orbitGlassScrollEdgeEffect(.vertical)
                             .onChange(of: selectedId) { _, nextId in
                                 guard let nextId else { return }
                                 let anim = OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion)
@@ -706,7 +640,36 @@ private struct OrbitMacComposerAutocompleteActiveContent: View {
                         }
                     }
                 }
-                .orbitLiquidGlassSurface(cornerRadius: 14)
+                // Transient completion menu floats directly over Composer shelves & dense transcript prose:
+                // use an opaque-frosted macOS elevated popover surface instead of clear refractive
+                // `.glassEffect` (Apple HIG forbids glass-on-glass stacking, which bleeds underlying text through).
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background {
+                    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    ZStack {
+                        shape.fill(.regularMaterial)
+                        shape.fill(
+                            palette.isDark
+                                ? Color(nsColor: .windowBackgroundColor).opacity(0.92)
+                                : Color.white.opacity(0.94)
+                        )
+                    }
+                    .shadow(
+                        color: Color.black.opacity(palette.isDark ? 0.42 : 0.14),
+                        radius: 18,
+                        x: 0,
+                        y: 6
+                    )
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(
+                            palette.isDark
+                                ? Color.white.opacity(0.14)
+                                : Color.black.opacity(0.10),
+                            lineWidth: 0.5
+                        )
+                )
                 .environment(\.orbitPalette, palette)
             }
         }
@@ -729,6 +692,76 @@ private struct OrbitMacComposerAutocompleteActiveContent: View {
                 refreshRankedItems()
             }
         }
+    }
+
+    @ViewBuilder
+    private func autocompleteRowsStack(
+        items: [OrbitComposerCompletionItem],
+        selectedId: String?,
+        isUnfilteredSlash: Bool,
+        firstSymbolIndex: Int?,
+        activeMode: FfiSessionMode,
+        isFastActive: Bool,
+        palette: OrbitPalette
+    ) -> some View {
+        LazyVStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                let showSlashGroupHeader: OrbitSlashCommandGroupId? = {
+                    guard isUnfilteredSlash, let group = item.slashGroup else { return nil }
+                    if idx == 0 { return group }
+                    let prevGroup = items[idx - 1].slashGroup
+                    return prevGroup == group ? nil : group
+                }()
+                let showSymbolsHeader = (firstSymbolIndex == idx)
+
+                if let group = showSlashGroupHeader {
+                    OrbitAutocompleteSectionHeader(
+                        title: OrbitComposerCompletionRanker.slashGroupTitle(for: group),
+                        showTopDivider: idx > 0
+                    )
+                }
+
+                if showSymbolsHeader {
+                    OrbitAutocompleteSectionHeader(
+                        title: OrbitL10n.tr("composer.mentionSectionSymbols", defaultValue: "Symbols"),
+                        showTopDivider: idx > 0
+                    )
+                }
+
+                let isSelected = item.id == selectedId
+                let isModeActive = item.trigger == .slash
+                    && OrbitComposerCompletionRanker.isSlashModeActive(
+                        commandId: item.slashCommandId,
+                        activeMode: activeMode
+                    )
+                let isFastOnRow = item.trigger == .slash
+                    && item.slashCommandId == "fast"
+                    && isFastActive
+
+                OrbitAutocompleteRowView(
+                    item: item,
+                    isSelected: isSelected,
+                    isModeActive: isModeActive,
+                    isFastOnRow: isFastOnRow,
+                    onSelect: { onSelect(item, token) }
+                )
+                .equatable()
+                .id(item.id)
+            }
+
+            if state.isSearchingSymbols {
+                HStack(spacing: 6) {
+                    OrbitMacActivitySpinner(.compact)
+                    Text(OrbitL10n.tr("composer.searchingSymbols", defaultValue: "Searching symbols…"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.fgSecondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+            }
+        }
+        .padding(6)
     }
 
     private func refreshRankedItems() {
@@ -796,49 +829,47 @@ private struct OrbitAutocompleteRowView: View, Equatable {
 
     var body: some View {
         Button(action: onSelect) {
+            // Codex-style compact single-line completion row: title + quiet inline hint/subtitle.
             HStack(spacing: 8) {
                 leadingIcon
 
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(item.title)
-                            .font(
-                                .system(
-                                    size: 13,
-                                    weight: .semibold,
-                                    design: (item.trigger == .slash || item.kind == .codeSymbol) ? .monospaced : .default
-                                )
+                Text(item.title)
+                    .font(
+                        .system(
+                            size: 12.5,
+                            weight: .medium,
+                            design: (item.trigger == .slash || item.kind == .codeSymbol) ? .monospaced : .default
+                        )
+                    )
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
+                    .layoutPriority(1)
+
+                if let argHint = item.argumentHint, !argHint.isEmpty {
+                    Text(argHint)
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                        .foregroundStyle(palette.fgFaint)
+                        .lineLimit(1)
+                }
+
+                if item.kind == .codeSymbol, let container = item.symbolContainer, !container.isEmpty {
+                    Text(container)
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                        .foregroundStyle(palette.fgFaint)
+                        .lineLimit(1)
+                        .layoutPriority(-0.5)
+                } else if !item.subtitle.isEmpty {
+                    Text(item.subtitle)
+                        .font(
+                            .system(
+                                size: 11.5,
+                                design: (item.kind == .file || item.kind == .codeSymbol) ? .monospaced : .default
                             )
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
-
-                        if let argHint = item.argumentHint, !argHint.isEmpty {
-                            Text(argHint)
-                                .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                .foregroundStyle(palette.fgFaint)
-                                .lineLimit(1)
-                        }
-
-                        if item.kind == .codeSymbol, let container = item.symbolContainer, !container.isEmpty {
-                            Text(container)
-                                .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                .foregroundStyle(palette.fgFaint)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    if !item.subtitle.isEmpty {
-                        Text(item.subtitle)
-                            .font(
-                                .system(
-                                    size: 11,
-                                    design: (item.kind == .file || item.kind == .codeSymbol) ? .monospaced : .default
-                                )
-                            )
-                            .foregroundStyle(palette.fgSecondary)
-                            .lineLimit(1)
-                            .truncationMode(item.kind == .file ? .head : .tail)
-                    }
+                        )
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                        .truncationMode(item.kind == .file ? .head : .tail)
+                        .layoutPriority(-1)
                 }
 
                 Spacer(minLength: 6)
@@ -872,8 +903,8 @@ private struct OrbitAutocompleteRowView: View, Equatable {
                     }
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(

@@ -232,7 +232,7 @@ public struct OrbitMacComposerGoalShelfView: View {
                         resetIdentity: "\(scope)::\(goal.goalId)",
                         showTopHairline: true
                     ) {
-                        ScrollView(.vertical, showsIndicators: true) {
+                        OrbitMacBoundedScrollBox(maxHeight: 224) {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text(goal.objective)
                                     .font(.system(size: 13))
@@ -331,14 +331,13 @@ public struct OrbitMacComposerGoalShelfView: View {
 
                                         if hasFailedOutput {
                                             let tail = String(verifyOutput.suffix(600))
-                                            ScrollView(.vertical, showsIndicators: true) {
+                                            OrbitMacBoundedScrollBox(maxHeight: 86) {
                                                 Text(tail)
                                                     .font(.system(size: 11, design: .monospaced))
                                                     .foregroundStyle(palette.fgMuted)
                                                     .frame(maxWidth: .infinity, alignment: .leading)
                                                     .textSelection(.enabled)
                                             }
-                                            .frame(maxHeight: 86)
                                             .padding(8)
                                             .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                             .overlay(
@@ -352,7 +351,6 @@ public struct OrbitMacComposerGoalShelfView: View {
                             .padding(.horizontal, 13)
                             .padding(.vertical, 10)
                         }
-                        .frame(maxHeight: 224)
                     }
                 }
                 .opacity(hasPendingDecisions ? 0.72 : 1.0)
@@ -539,13 +537,13 @@ public struct OrbitMacComposerGoalShelfView: View {
             if reduceMotion {
                 Circle().fill(palette.direct).frame(width: 7, height: 7)
             } else {
-                ProgressView().controlSize(.mini).scaleEffect(0.72).tint(palette.direct)
+                OrbitMacActivitySpinner(.inline, tint: palette.direct)
             }
         case .verifying:
             if reduceMotion {
                 Circle().fill(palette.accentSky).frame(width: 7, height: 7)
             } else {
-                ProgressView().controlSize(.mini).scaleEffect(0.72).tint(palette.accentSky)
+                OrbitMacActivitySpinner(.inline, tint: palette.accentSky)
             }
         case .paused:
             Image(systemName: "pause.circle.fill")

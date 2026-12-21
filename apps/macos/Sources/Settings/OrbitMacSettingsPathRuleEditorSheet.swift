@@ -321,16 +321,17 @@ struct OrbitPathRuleEditorSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Save Rule"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(!canSubmit || isSaving)
             }
         }
         .padding(20)
         .frame(width: 540, height: 570)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 }

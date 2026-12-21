@@ -97,8 +97,7 @@ struct OrbitPermissionRulesSections: View {
                 Button(action: onAddRule) {
                     Label(OrbitL10n.tr("Add Rule"), systemImage: "plus")
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
             }
 
             HStack(spacing: 8) {
@@ -380,12 +379,12 @@ struct AddPermissionRuleSheet: View {
                     }
                 } label: {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(OrbitL10n.tr("Save Rule"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(
                     isSaving
                         || draft.pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -395,6 +394,7 @@ struct AddPermissionRuleSheet: View {
         }
         .padding(20)
         .frame(width: 490, height: 520)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 
     private func buildInput() -> UpsertPermissionRuleInput {

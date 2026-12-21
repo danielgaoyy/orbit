@@ -321,8 +321,7 @@ struct OrbitMacDiagramBlockView: View, Equatable {
                 .help(OrbitL10n.tr("Double-click to expand diagram"))
             } else if !showSource && isRendering {
                 HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                     Text(OrbitL10n.fmt("Rendering %@ diagram…", diagramLanguage.displayName))
                         .font(.system(size: 12))
                         .foregroundStyle(palette.fgMuted)

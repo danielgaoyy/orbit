@@ -301,8 +301,7 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                                 )
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                         .disabled(isSavingBoard || !isBoardDirty)
                     }
                     .padding(.horizontal, 12)
@@ -496,8 +495,7 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                 Button(OrbitL10n.tr("Save")) {
                     commitTitleRename(hostId: hostId, workspaceId: workspaceId)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .fixedSize()
 
                 Button(OrbitL10n.tr("Cancel")) {
@@ -599,9 +597,7 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                     await saveBoardWithCas(hostId: hostId, workspaceId: workspaceId, forceOverwrite: true)
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(palette.warning)
-            .controlSize(.mini)
+            .buttonStyle(OrbitMacProminentCapsuleButtonStyle(tint: palette.warning))
         }
         .fixedSize()
 

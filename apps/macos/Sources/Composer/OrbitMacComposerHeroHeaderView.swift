@@ -45,8 +45,12 @@ public struct OrbitMacComposerHeroHeaderView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State var isProjectPopoverOpen: Bool = false
     @State var isWorktreePopoverOpen: Bool = false
+    @State var isBranchPopoverOpen: Bool = false
     @State var projectSearchQuery: String = ""
-    @State var customBranchDraft: String = ""
+    @State var branchSearchQuery: String = ""
+    @State var newBranchDraft: String = ""
+    @State var isLoadingBranches: Bool = false
+    @State var isSwitchingBranch: Bool = false
 
     public init(store: OrbitMacAppStore, preferences: OrbitMacWindowPreferences) {
         self.store = store
@@ -77,6 +81,18 @@ public struct OrbitMacComposerHeroHeaderView: View {
 
         var activeBranch: String? {
             selectedNestedRepo?.gitBranch ?? rootBranch
+        }
+
+        /// Returns the repository path whose checked-out branch can be inspected/switched from
+        /// the new-conversation Composer bar (direct repo, or selected nested repo inside a folder).
+        func branchTargetRepoPath(defaultCwd: String) -> String? {
+            if let nested = selectedNestedRepo {
+                return nested.path
+            }
+            if isDirectGitRepo && !defaultCwd.isEmpty && defaultCwd != "~" {
+                return defaultCwd
+            }
+            return nil
         }
     }
 
@@ -142,11 +158,22 @@ public struct OrbitMacComposerHeroHeaderView: View {
 
                 Spacer(minLength: 8)
 
-                // Right Cluster: [Local / Worktree (+ Nested Git Repos)]
-                worktreePickerControl(
-                    gitInfo: gitInfo,
-                    palette: palette
-                )
+                // Right Cluster: [Local / Worktree] [Branch Switcher] (Raycast Agents + Codex parity)
+                HStack(spacing: 4) {
+                    worktreePickerControl(
+                        gitInfo: gitInfo,
+                        palette: palette
+                    )
+
+                    if let branchRepoPath = gitInfo.branchTargetRepoPath(defaultCwd: cleanSelectedCwd) {
+                        branchPickerControl(
+                            hostId: activeHostId,
+                            repoPath: branchRepoPath,
+                            gitInfo: gitInfo,
+                            palette: palette
+                        )
+                    }
+                }
             }
             .padding(.horizontal, 4)
             .padding(.bottom, 2)
@@ -170,20 +197,18 @@ public struct OrbitMacComposerHeroHeaderView: View {
     ) -> some View {
         let isOnline = activeHost?.connectionState == .onlineDirect || activeHost?.connectionState == .onlineRelay
         return Menu {
-            Section(OrbitL10n.tr("Target Host")) {
-                ForEach(store.fleet.hosts, id: \.hostId) { host in
-                    let hostOnline = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
-                    Button {
-                        store.selectDraftHost(host.hostId, preserveDraftText: true)
-                    } label: {
-                        HStack {
-                            Text(host.displayName)
-                            if !hostOnline {
-                                Text("(\(OrbitL10n.tr("Offline")))")
-                            }
-                            if host.hostId == activeHostId {
-                                Image(systemName: "checkmark")
-                            }
+            ForEach(store.fleet.hosts, id: \.hostId) { host in
+                let hostOnline = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
+                Button {
+                    store.selectDraftHost(host.hostId, preserveDraftText: true)
+                } label: {
+                    HStack {
+                        Text(host.displayName)
+                        if !hostOnline {
+                            Text("(\(OrbitL10n.tr("Offline")))")
+                        }
+                        if host.hostId == activeHostId {
+                            Image(systemName: "checkmark")
                         }
                     }
                 }
@@ -283,65 +308,18 @@ public struct OrbitMacComposerHeroHeaderView: View {
         let otherSection = hasQuery ? [] : filtered.filter { !$0.isSidebarProject }
         let duplicateNames = computeDuplicateProjectNames(heroProjects)
 
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Text(OrbitL10n.tr("Projects"))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.fgMuted)
-                Spacer()
-                if store.fleet.hosts.count > 1, let host = activeHost {
-                    let online = host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(online ? palette.direct : palette.fgFaint)
-                            .frame(width: 5.5, height: 5.5)
-                        Text(host.displayName)
-                            .font(.system(size: 11))
-                            .foregroundStyle(palette.fgMuted)
-                            .lineLimit(1)
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
-
+        return VStack(alignment: .leading, spacing: 4) {
             if heroProjects.count >= 6 {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.fgFaint)
-                    TextField(OrbitL10n.tr("Filter projects…"), text: $projectSearchQuery)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.fgPrimary)
-                        .onSubmit {
-                            if let first = filtered.first {
-                                store.selectDraftProject(hostId: first.hostId, cwd: first.path)
-                                isProjectPopoverOpen = false
-                            }
+                OrbitHeroPopoverSearchField(
+                    placeholder: OrbitL10n.tr("Filter projects…"),
+                    text: $projectSearchQuery,
+                    onSubmit: {
+                        if let first = filtered.first {
+                            store.selectDraftProject(hostId: first.hostId, cwd: first.path)
+                            isProjectPopoverOpen = false
                         }
-                    if !projectSearchQuery.isEmpty {
-                        Button {
-                            projectSearchQuery = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        .buttonStyle(.plain)
-                        .orbitPointingHandCursor()
                     }
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
                 )
-                .padding(.horizontal, 8)
-                .padding(.bottom, 6)
             }
 
             if filtered.isEmpty {
@@ -349,75 +327,75 @@ public struct OrbitMacComposerHeroHeaderView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(palette.fgMuted)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
+                    .padding(.vertical, 14)
             } else {
-                ScrollView(.vertical, showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        if hasQuery {
-                            ForEach(filtered) { proj in
-                                projectRow(
-                                    proj: proj,
-                                    isActive: proj.hostId == activeHostId && matchesDirectories(proj.directories, cwd: cleanSelectedCwd),
-                                    showParentDir: isPathQuery || duplicateNames.contains(proj.name.lowercased()),
-                                    palette: palette
-                                )
-                            }
-                        } else {
-                            ForEach(activeSection) { proj in
-                                projectRow(
-                                    proj: proj,
-                                    isActive: proj.hostId == activeHostId && matchesDirectories(proj.directories, cwd: cleanSelectedCwd),
-                                    showParentDir: duplicateNames.contains(proj.name.lowercased()),
-                                    palette: palette
-                                )
-                            }
-                            if !activeSection.isEmpty && !otherSection.isEmpty {
-                                OrbitMacHairline()
-                                    .padding(.vertical, 5)
-                                    .padding(.horizontal, 4)
-                                Text(OrbitL10n.tr("Other Folders"))
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.fgFaint)
-                                    .padding(.horizontal, 8)
-                                    .padding(.bottom, 2)
-                            }
-                            ForEach(otherSection) { proj in
-                                projectRow(
-                                    proj: proj,
-                                    isActive: proj.hostId == activeHostId && matchesDirectories(proj.directories, cwd: cleanSelectedCwd),
-                                    showParentDir: duplicateNames.contains(proj.name.lowercased()),
-                                    palette: palette
-                                )
-                            }
+                OrbitPopoverAdaptiveList(
+                    itemCount: filtered.count,
+                    maxVisibleItems: 8,
+                    maxHeight: 260
+                ) {
+                    if hasQuery {
+                        ForEach(filtered) { proj in
+                            projectRow(
+                                proj: proj,
+                                isActive: proj.hostId == activeHostId && matchesDirectories(proj.directories, cwd: cleanSelectedCwd),
+                                showParentDir: isPathQuery || duplicateNames.contains(proj.name.lowercased()),
+                                palette: palette
+                            )
+                        }
+                    } else {
+                        ForEach(activeSection) { proj in
+                            projectRow(
+                                proj: proj,
+                                isActive: proj.hostId == activeHostId && matchesDirectories(proj.directories, cwd: cleanSelectedCwd),
+                                showParentDir: duplicateNames.contains(proj.name.lowercased()),
+                                palette: palette
+                            )
+                        }
+                        if !activeSection.isEmpty && !otherSection.isEmpty {
+                            OrbitHeroPopoverDivider()
+                                .padding(.vertical, 3)
+                            Text(OrbitL10n.tr("Other Folders"))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(palette.fgFaint)
+                                .padding(.horizontal, 9)
+                                .padding(.top, 2)
+                                .padding(.bottom, 1)
+                        }
+                        ForEach(otherSection) { proj in
+                            projectRow(
+                                proj: proj,
+                                isActive: proj.hostId == activeHostId && matchesDirectories(proj.directories, cwd: cleanSelectedCwd),
+                                showParentDir: duplicateNames.contains(proj.name.lowercased()),
+                                palette: palette
+                            )
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
                 }
-                .frame(maxHeight: 264)
             }
 
-            OrbitMacHairline()
-                .padding(.top, 4)
+            OrbitHeroPopoverDivider()
 
-            OrbitHeroHoverActionRow(isSelected: false, cornerRadius: 0) {
+            OrbitHeroHoverActionRow(isSelected: false, cornerRadius: 8) {
                 isProjectPopoverOpen = false
                 addFolderForHost(hostId: activeHostId, hostCard: activeHost)
             } content: { _ in
-                HStack(spacing: 7) {
+                HStack(spacing: 8) {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
+                        .frame(width: 15)
                     Text(OrbitL10n.tr("Add Folder…"))
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(palette.fgPrimary)
                     Spacer()
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
             }
         }
-        .frame(width: 296)
+        .padding(6)
+        .frame(width: 268)
     }
 
     private func projectRow(
@@ -428,7 +406,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
     ) -> some View {
         OrbitHeroHoverActionRow(
             isSelected: isActive,
-            cornerRadius: 7,
+            cornerRadius: 8,
             tooltip: OrbitProjectMatcher.formatTildeProjectPath(proj.path)
         ) {
             store.selectDraftProject(hostId: proj.hostId, cwd: proj.path)
@@ -440,28 +418,29 @@ public struct OrbitMacComposerHeroHeaderView: View {
                     .foregroundStyle(isActive ? palette.fgPrimary : palette.fgMuted)
                     .frame(width: 15)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(proj.name)
-                        .font(.system(size: 13, weight: isActive ? .semibold : .regular))
-                        .foregroundStyle(palette.fgPrimary)
+                Text(proj.name)
+                    .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
+                    .layoutPriority(1)
+
+                if showParentDir {
+                    Text(OrbitMacComposerParityLogic.compactParentDirectory(proj.path))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(palette.fgFaint)
                         .lineLimit(1)
-                    if showParentDir {
-                        Text(OrbitMacComposerParityLogic.compactParentDirectory(proj.path))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(palette.fgMuted)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
+                        .truncationMode(.middle)
+                        .layoutPriority(-1)
                 }
 
                 Spacer(minLength: 6)
 
                 if let branch = proj.branch, !branch.isEmpty {
                     Text(branch)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(palette.fgFaint)
                         .lineLimit(1)
-                        .frame(maxWidth: 78, alignment: .trailing)
+                        .frame(maxWidth: 74, alignment: .trailing)
                 }
 
                 if isActive {
@@ -470,7 +449,7 @@ public struct OrbitMacComposerHeroHeaderView: View {
                         .foregroundStyle(palette.fgPrimary)
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 9)
             .padding(.vertical, 6)
         }
     }
@@ -509,15 +488,13 @@ public struct OrbitMacComposerHeroHeaderView: View {
         palette: OrbitPalette
     ) -> some View {
         Menu {
-            Section(OrbitL10n.tr("Workspace Group")) {
-                Button {
-                    store.setDraftWorkspaceGroup(nil)
-                } label: {
-                    HStack {
-                        Text(OrbitL10n.tr("None"))
-                        if selectedWorkspace == nil {
-                            Image(systemName: "checkmark")
-                        }
+            Button {
+                store.setDraftWorkspaceGroup(nil)
+            } label: {
+                HStack {
+                    Text(OrbitL10n.tr("None"))
+                    if selectedWorkspace == nil {
+                        Image(systemName: "checkmark")
                     }
                 }
             }

@@ -11,6 +11,8 @@ public final class OrbitMacUIState {
     public var lastArchivedUndo: OrbitMacPendingArchiveUndoRecord?
     public var isNetworkOffline: Bool = false
     public var dismissedVersionMismatchByHost: [String: String] = [:]
+    public var dismissedAppUpdateVersion: String? = nil
+    public var dismissedPausedUpdateSummary: String? = nil
 
     // Native modal / sheet requests
     public var isOnboardingPresented: Bool = false

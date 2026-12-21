@@ -61,16 +61,13 @@ struct OrbitMacSettingsCloudSyncView: View {
                 switch state {
                 case .signedOut:
                     signedOutSections
+                    serverUrlSection
                 case .locked:
                     lockedVaultSections
+                    accountSignOutSection
                 case .ready, .syncing, .error:
                     readyVaultSections
-                }
-
-                fleetNetworkAndHeadlessSection
-                serverUrlSection
-
-                if state != .signedOut {
+                    fleetNetworkAndHeadlessSection
                     accountSignOutSection
                 }
             }
@@ -120,7 +117,7 @@ struct OrbitMacSettingsCloudSyncView: View {
             if let flow = store.activeCloudAuthFlow {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                         Text(
                             OrbitL10n.fmt(
                                 "Waiting for %@ verification…",
@@ -168,8 +165,7 @@ struct OrbitMacSettingsCloudSyncView: View {
                         } label: {
                             Label(OrbitL10n.tr("Open Verification URL"), systemImage: "arrow.up.right.square")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
 
                         Button {
                             OrbitSettingsPasteboard.copy(flow.authorizeUrl)
@@ -210,12 +206,12 @@ struct OrbitMacSettingsCloudSyncView: View {
                             Task { @MainActor in await startOAuthFlow(provider: .github) }
                         } label: {
                             if isStartingAuth {
-                                ProgressView().controlSize(.small)
+                                OrbitMacActivitySpinner(.compact)
                             } else {
                                 Label(OrbitL10n.tr("Continue with GitHub"), systemImage: "person.badge.key")
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                         .disabled(isStartingAuth || missingRequiredUrl)
                         .orbitSettingsScrollAnchor("settings.signInGithub", highlightedId: highlightedSettingId)
 
@@ -241,7 +237,7 @@ struct OrbitMacSettingsCloudSyncView: View {
                         Task { @MainActor in await importDeviceLink() }
                     } label: {
                         if isImportingDeviceLink {
-                            ProgressView().controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                         } else {
                             Text(OrbitL10n.tr("Link Device"))
                         }
@@ -323,12 +319,12 @@ struct OrbitMacSettingsCloudSyncView: View {
                     Task { @MainActor in await unlockVaultWithPassphrase() }
                 } label: {
                     if isUnlockingVault {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Text(isExistingVault ? OrbitL10n.tr("Unlock Vault") : OrbitL10n.tr("Create & Encrypt Vault"))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 .disabled(isUnlockingVault || !canSubmit)
 
                 if !isExistingVault {
@@ -373,7 +369,7 @@ struct OrbitMacSettingsCloudSyncView: View {
                         )
                     }
                     Text(
-                        "\(OrbitL10n.tr("Last synced")): \(formattedTimestamp(status?.lastSyncedAtMs))"
+                        "\(status?.syncedHostCount ?? 0) \(OrbitL10n.tr("hosts")) · \(status?.syncedProjectCount ?? 0) \(OrbitL10n.tr("projects")) · \(OrbitL10n.tr("Last synced")): \(formattedTimestamp(status?.lastSyncedAtMs))"
                     )
                     .font(.caption)
                     .foregroundStyle(palette.fgMuted)
@@ -383,20 +379,15 @@ struct OrbitMacSettingsCloudSyncView: View {
                         Task { @MainActor in await syncNow() }
                     } label: {
                         if isSyncingNow || state == .syncing {
-                            ProgressView().controlSize(.small)
+                            OrbitMacActivitySpinner(.compact)
                         } else {
                             Label(OrbitL10n.tr("Sync Now"), systemImage: "arrow.triangle.2.circlepath")
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .disabled(isSyncingNow || state == .syncing)
                 }
                 .orbitSettingsScrollAnchor("settings.signInGithub", highlightedId: highlightedSettingId)
-
-                LabeledContent(OrbitL10n.tr("Synced Hosts"), value: "\(status?.syncedHostCount ?? 0)")
-                LabeledContent(OrbitL10n.tr("Synced Projects"), value: "\(status?.syncedProjectCount ?? 0)")
-                LabeledContent(OrbitL10n.tr("Vault Revision"), value: "rev \(status?.lastVaultRevision ?? 0)")
 
             if let summary = lastSyncSummary {
                 OrbitSettingsFeedbackBanner(
@@ -440,7 +431,7 @@ struct OrbitMacSettingsCloudSyncView: View {
                     Task { @MainActor in await exportDeviceLinkQr() }
                 } label: {
                     if isExportingDeviceLink {
-                        ProgressView().controlSize(.small)
+                        OrbitMacActivitySpinner(.compact)
                     } else {
                         Label(OrbitL10n.tr("Show Device-Link QR"), systemImage: "qrcode")
                     }
@@ -490,6 +481,17 @@ struct OrbitMacSettingsCloudSyncView: View {
             }
             .padding(.vertical, 2)
             .orbitSettingsScrollAnchor("settings.fleetNetworkTitle", highlightedId: highlightedSettingId)
+
+            if let effectiveUrl = status?.effectiveServerUrl, !effectiveUrl.isEmpty {
+                LabeledContent(OrbitL10n.tr("Cloud Sync Server")) {
+                    Text(effectiveUrl)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(palette.fgSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+            }
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -590,7 +592,7 @@ struct OrbitMacSettingsCloudSyncView: View {
                 } label: {
                     Label(OrbitL10n.tr("Copy Device-Link URI"), systemImage: "doc.on.doc")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
             }
         }
         .padding(22)

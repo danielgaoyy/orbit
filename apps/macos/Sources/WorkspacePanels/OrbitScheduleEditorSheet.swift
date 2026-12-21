@@ -286,6 +286,7 @@ struct OrbitMacScheduleEditorSheet: View {
         }
         .frame(width: 560, height: 610)
         .background(palette.canvas)
+        .orbitSheetBackdropDismissDisabled(isSaving)
     }
 
     private func browseLocalFolder(_ onPick: @escaping @MainActor (String) -> Void) {

@@ -503,8 +503,7 @@ struct OrbitMacTerminalWorkbenchView: View {
                         }
                     } label: {
                         if isStartingSlot {
-                            ProgressView()
-                                .controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                                 .frame(width: 24, height: 24)
                         } else {
                             Image(systemName: "plus")
@@ -666,8 +665,7 @@ struct OrbitMacTerminalWorkbenchView: View {
                                 attachExistingTerminal(hostId: hostId, summary: summary)
                                 isAttachPopoverOpen = false
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.mini)
+                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
 
                             Button {
                                 Task { @MainActor in

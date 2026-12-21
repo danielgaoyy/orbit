@@ -1320,6 +1320,25 @@ impl AgentOrchestrator {
         scope_key: &str,
         preserve_config: bool,
     ) {
+        self.clear_live_composer_draft_with_options(
+            origin_session_id,
+            scope_key,
+            preserve_config,
+            false,
+        );
+    }
+
+    /// Same as [`Self::clear_live_composer_draft`], optionally emitting a monotonic clear
+    /// broadcast even when daemon memory held no entry for `scope_key` (e.g. sender flushed
+    /// Send before its 80ms coalesced draft frame arrived, or after a daemon restart while
+    /// peer clients still hold a local draft).
+    pub fn clear_live_composer_draft_with_options(
+        &self,
+        origin_session_id: Uuid,
+        scope_key: &str,
+        preserve_config: bool,
+        broadcast_if_missing: bool,
+    ) {
         let scope = scope_key.trim();
         if scope.is_empty() {
             return;
@@ -1329,39 +1348,54 @@ impl AgentOrchestrator {
                 .live_composer_drafts
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let Some(existing) = guard.drafts.get(scope).cloned() else {
-                return;
-            };
-            if preserve_config {
-                if existing.text.is_empty() {
-                    return;
+            let existing = guard.drafts.get(scope).cloned();
+            match existing {
+                None => {
+                    if !broadcast_if_missing {
+                        return;
+                    }
+                    guard.next_rev = guard.next_rev.saturating_add(1);
+                    Some(orbit_protocol::ComposerDraftState {
+                        scope_key: scope.to_string(),
+                        text: String::new(),
+                        config: None,
+                        revision: guard.next_rev,
+                        updated_at_ms: Utc::now().timestamp_millis(),
+                        origin_client_id: None,
+                    })
                 }
-                guard.next_rev = guard.next_rev.saturating_add(1);
-                let cleared = orbit_protocol::ComposerDraftState {
-                    scope_key: scope.to_string(),
-                    text: String::new(),
-                    config: existing.config,
-                    revision: guard.next_rev,
-                    updated_at_ms: Utc::now().timestamp_millis(),
-                    origin_client_id: None,
-                };
-                if cleared.config.is_none() {
+                Some(existing) if preserve_config => {
+                    if existing.text.is_empty() && !broadcast_if_missing {
+                        return;
+                    }
+                    guard.next_rev = guard.next_rev.saturating_add(1);
+                    let cleared = orbit_protocol::ComposerDraftState {
+                        scope_key: scope.to_string(),
+                        text: String::new(),
+                        config: existing.config,
+                        revision: guard.next_rev,
+                        updated_at_ms: Utc::now().timestamp_millis(),
+                        origin_client_id: None,
+                    };
+                    if cleared.config.is_none() {
+                        guard.drafts.remove(scope);
+                    } else {
+                        guard.drafts.insert(scope.to_string(), cleared.clone());
+                    }
+                    Some(cleared)
+                }
+                Some(_) => {
                     guard.drafts.remove(scope);
-                } else {
-                    guard.drafts.insert(scope.to_string(), cleared.clone());
+                    guard.next_rev = guard.next_rev.saturating_add(1);
+                    Some(orbit_protocol::ComposerDraftState {
+                        scope_key: scope.to_string(),
+                        text: String::new(),
+                        config: None,
+                        revision: guard.next_rev,
+                        updated_at_ms: Utc::now().timestamp_millis(),
+                        origin_client_id: None,
+                    })
                 }
-                Some(cleared)
-            } else {
-                guard.drafts.remove(scope);
-                guard.next_rev = guard.next_rev.saturating_add(1);
-                Some(orbit_protocol::ComposerDraftState {
-                    scope_key: scope.to_string(),
-                    text: String::new(),
-                    config: None,
-                    revision: guard.next_rev,
-                    updated_at_ms: Utc::now().timestamp_millis(),
-                    origin_client_id: None,
-                })
             }
         };
         if let Some(draft) = maybe_cleared {

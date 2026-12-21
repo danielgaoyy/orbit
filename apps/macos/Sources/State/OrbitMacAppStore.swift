@@ -42,6 +42,13 @@ public final class OrbitMacAppStore {
     public static let didRequestClearComposerThumbnailCacheNotification = Notification.Name(
         "OrbitMacDidRequestClearComposerThumbnailCache"
     )
+    /// Posted synchronously on the main actor after `workspacePanel`, `isDraftNewSession`,
+    /// `activeScope`, or `activeStageStore` transitions so AppKit Stage containers snap their
+    /// Overview column and Launchpad geometry in the exact same RunLoop tick (before SwiftUI
+    /// paints a single frame at the wrong width).
+    public static let stageContextDidChangeNotification = Notification.Name(
+        "OrbitMacStageContextDidChange"
+    )
 
     public let fleet = OrbitFleetStore()
     public let stagePool = OrbitStageStorePool(maxActiveStores: 24, defaultTurnLimit: 24)
@@ -338,6 +345,12 @@ public final class OrbitMacAppStore {
     var session: OrbitDesktopCoreSession?
     @ObservationIgnored
     var eventBridge: OrbitCoreEventBridge?
+    @ObservationIgnored
+    var appLifecycleSequence: UInt64 = 0
+    @ObservationIgnored
+    var isAppCoreInBackground: Bool = false
+    @ObservationIgnored
+    var appLifecycleTask: Task<Void, Never>?
     @ObservationIgnored
     var pendingInvalidationBatch = OrbitCoreInvalidationBatch()
     @ObservationIgnored
@@ -655,6 +668,16 @@ public final class OrbitMacAppStore {
             return []
         }
         return fleet.hostDetailsById[hid]?.providerCatalogs ?? []
+    }
+
+    public func availableProviders(forHostId hostId: String?) -> [FfiProviderKind] {
+        guard let hid = hostId?.trimmingCharacters(in: .whitespacesAndNewlines), !hid.isEmpty else {
+            return []
+        }
+        if let detailProviders = fleet.hostDetailsById[hid]?.host.availableProviders, !detailProviders.isEmpty {
+            return detailProviders
+        }
+        return fleet.hosts.first(where: { $0.hostId == hid })?.availableProviders ?? []
     }
 
     public var activeProviderCatalogs: [FfiProviderModelCatalog] {

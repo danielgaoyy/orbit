@@ -643,22 +643,53 @@ extension OrbitMacAppStore {
 
     // MARK: - App Lifecycle & Connectivity Hooks (`SHL-03`)
 
+    /// Drives Rust `orbit-client-core` foreground/background transitions strictly from true window
+    /// visibility (hidden, minimized, tray-only, or fully occluded on another Space), matching Tauri
+    /// Desktop's `document.visibilityState` contract so unfocused-but-visible windows keep streaming.
+    public func handleAppVisibilityChanged(isVisible: Bool) {
+        if isVisible {
+            if isAppCoreInBackground {
+                handleAppForeground()
+            }
+        } else {
+            handleAppBackground()
+        }
+    }
+
     public func handleAppForeground() {
+        appLifecycleSequence &+= 1
+        let seq = appLifecycleSequence
+        isAppCoreInBackground = false
         guard let core = session?.core else { return }
-        Task { @MainActor [weak self] in
+        let previousTask = appLifecycleTask
+        appLifecycleTask = Task { @MainActor [weak self] in
+            if let previousTask {
+                await previousTask.value
+            }
+            guard let self, self.session != nil, self.appLifecycleSequence == seq else { return }
             await OrbitCoreExecutor.shared.run(lane: .utility) {
                 core.onAppForeground()
             }
-            guard let self, self.session != nil else { return }
+            guard self.session != nil, self.appLifecycleSequence == seq else { return }
             _ = await self.hydrateSidebarUiPreferences(core: core)
-            guard self.session != nil else { return }
+            guard self.session != nil, self.appLifecycleSequence == seq else { return }
             await self.refreshAllOnlineHostsAndActiveStage()
         }
     }
 
     public func handleAppBackground() {
+        appLifecycleSequence &+= 1
+        let seq = appLifecycleSequence
+        isAppCoreInBackground = true
         guard let core = session?.core else { return }
-        Task { @MainActor in
+        let previousTask = appLifecycleTask
+        appLifecycleTask = Task { @MainActor [weak self] in
+            if let previousTask {
+                await previousTask.value
+            }
+            guard let self, self.session != nil, self.appLifecycleSequence == seq, self.isAppCoreInBackground else {
+                return
+            }
             await OrbitCoreExecutor.shared.run(lane: .utility) {
                 core.onAppBackground()
             }
@@ -709,12 +740,47 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func restartLocalDaemon() async {
+    public enum LocalDaemonRestartOutcome: Equatable, Sendable {
+        case restarted
+        case upgraded(version: String?)
+        case noBundledSidecar(currentVersion: String?, targetVersion: String)
+    }
+
+    public static func resolveLocalDaemonRestartOutcome(
+        result: FfiLocalDaemonSyncResult,
+        expectingUpgradeTo targetVersion: String?
+    ) -> LocalDaemonRestartOutcome {
+        let trimmedTarget = targetVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let currentVer = result.daemonVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status == "updated" {
+            return .upgraded(version: (currentVer?.isEmpty == false) ? currentVer : nil)
+        }
+        if !trimmedTarget.isEmpty,
+           (result.source == "existing" || result.status == "skipped_dev") {
+            let stillBehind: Bool = {
+                guard let currentVer, !currentVer.isEmpty else { return true }
+                return OrbitMacFleetUpgradePlanner.compareSemver(currentVer, trimmedTarget) < 0
+            }()
+            if stillBehind {
+                return .noBundledSidecar(currentVersion: currentVer, targetVersion: trimmedTarget)
+            }
+        }
+        return .restarted
+    }
+
+    @discardableResult
+    public func restartLocalDaemon(expectingUpgradeTo targetVersion: String? = nil) async -> FfiLocalDaemonSyncResult? {
         guard let desktop = session?.desktop else {
             showToast(OrbitL10n.tr("Orbit Core is not ready yet"), style: .warning)
-            return
+            return nil
         }
-        showToast(OrbitL10n.tr("Restarting local daemon…"), style: .info)
+        let isUpgradeAttempt = !(targetVersion?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        showToast(
+            isUpgradeAttempt
+                ? OrbitL10n.tr("Checking bundled orbit CLI…")
+                : OrbitL10n.tr("Restarting local daemon…"),
+            style: .info
+        )
         do {
             let result: FfiLocalDaemonSyncResult = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
                 try desktop.syncLocalDaemon(force: true)
@@ -726,10 +792,27 @@ extension OrbitMacAppStore {
                 }
             }
             await refreshAllOnlineHostsAndActiveStage()
-            showToast(OrbitL10n.tr("Local daemon restarted"), style: .success)
+            switch Self.resolveLocalDaemonRestartOutcome(result: result, expectingUpgradeTo: targetVersion) {
+            case let .upgraded(version):
+                if let version {
+                    showToast(OrbitL10n.fmt("Local daemon upgraded to v%@", version), style: .success)
+                } else {
+                    showToast(OrbitL10n.tr("Local daemon restarted"), style: .success)
+                }
+            case .noBundledSidecar:
+                showToast(
+                    OrbitL10n.tr("This local build has no bundled newer orbit CLI; update ~/.local/bin/orbit to upgrade."),
+                    style: .warning,
+                    durationSeconds: 5.5
+                )
+            case .restarted:
+                showToast(OrbitL10n.tr("Local daemon restarted"), style: .success)
+            }
+            return result
         } catch {
             lastActionError = error.localizedDescription
             showToast(error.localizedDescription, style: .error)
+            return nil
         }
     }
 }

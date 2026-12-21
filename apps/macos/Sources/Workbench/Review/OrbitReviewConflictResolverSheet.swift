@@ -164,8 +164,7 @@ struct OrbitMacGitConflictResolverSheet: View {
                     } label: {
                         Label(OrbitL10n.tr("Ask Agent to Resolve Conflicts"), systemImage: "sparkles")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                 }
 
                 if rebase?.inProgress == true {
@@ -188,8 +187,7 @@ struct OrbitMacGitConflictResolverSheet: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .disabled(!conflicts.isEmpty || isMutating)
                 }
                 Spacer()
@@ -274,8 +272,7 @@ struct OrbitMacGitConflictResolverSheet: View {
                         manualEditingBlockIndex = nil
                         resolve(file: file, blockIndex: block.index, resolution: .manualContent(content: resolvedText))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     .disabled(isMutating)
                 }
             } else {
@@ -395,7 +392,7 @@ struct OrbitMacPatrolReportPanelView: View {
                 } label: {
                     HStack(spacing: 4) {
                         if isRunning {
-                            ProgressView().controlSize(.mini)
+                            OrbitMacActivitySpinner(.inline)
                         } else {
                             Image(systemName: "play.fill")
                                 .font(.system(size: 11))
@@ -417,7 +414,7 @@ struct OrbitMacPatrolReportPanelView: View {
 
             if isRunning && report == nil {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
+                    OrbitMacActivitySpinner(.compact)
                     Text(OrbitL10n.tr("Analyzing diff for security, correctness, and concurrency risks…"))
                         .font(.system(size: 11))
                         .foregroundStyle(palette.fgMuted)
@@ -445,8 +442,7 @@ struct OrbitMacPatrolReportPanelView: View {
                             let prompt = OrbitPatrolReportModel.formatPatrolFixPrompt(findings: actionable, report: report)
                             store.sendPromptTextToComposer(prompt, autoSubmit: false)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
+                        .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
                     }
                 }
 

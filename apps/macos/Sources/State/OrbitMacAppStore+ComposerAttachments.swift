@@ -489,9 +489,6 @@ extension OrbitMacAppStore {
                 if let settled = settledAttachment {
                     self.syncLegacyAttachmentMirror(settled, forDraftKey: draftKey)
                 }
-                if self.composer.activeDraftKey == draftKey {
-                    self.showToast(OrbitL10n.fmt("Attached %@", filename), style: .success)
-                }
             } catch {
                 guard let self, self.session != nil else { return }
                 let message = error.localizedDescription

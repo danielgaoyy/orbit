@@ -14,6 +14,7 @@ private final class OrbitQuickPromptFocusBox {
 @MainActor
 final class OrbitMacQuickPromptPanel: NSPanel {
     private let focusBox = OrbitQuickPromptFocusBox()
+    private let glassBackdrop: OrbitMacGlassPanelBackdrop
     private weak var previousOrbitKeyWindow: NSWindow?
     private var previousExternalApp: NSRunningApplication?
     private var isOrderingOut: Bool = false
@@ -30,16 +31,18 @@ final class OrbitMacQuickPromptPanel: NSPanel {
         preferences: OrbitMacWindowPreferences,
         onOpenMainWindow: @escaping () -> Void
     ) {
+        let panelRect = NSRect(x: 0, y: 0, width: 624, height: 168)
+        let backdrop = OrbitMacGlassPanelBackdrop(frame: panelRect, cornerRadius: 18)
+        self.glassBackdrop = backdrop
+
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 624, height: 168),
-            styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+            contentRect: panelRect,
+            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         isFloatingPanel = true
         hidesOnDeactivate = false
-        titleVisibility = .hidden
-        titlebarAppearsTransparent = true
         isMovableByWindowBackground = true
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -47,12 +50,10 @@ final class OrbitMacQuickPromptPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = true
         isReleasedWhenClosed = false
-        standardWindowButton(.closeButton)?.isHidden = true
-        standardWindowButton(.miniaturizeButton)?.isHidden = true
-        standardWindowButton(.zoomButton)?.isHidden = true
+        contentView = backdrop.rootView
 
         // Mount SwiftUI hierarchy ONCE so repeated hotkey wakes stay well under 5ms.
-        let hostingController = NSHostingController(
+        let hostingView = NSHostingView(
             rootView: OrbitMacQuickPromptContentView(
                 store: store,
                 preferences: preferences,
@@ -78,11 +79,8 @@ final class OrbitMacQuickPromptPanel: NSPanel {
                 }
             )
         )
-        hostingController.sizingOptions = []
-        contentViewController = hostingController
-        contentView?.wantsLayer = true
-        contentView?.layer?.cornerRadius = 16
-        contentView?.layer?.masksToBounds = true
+        hostingView.sizingOptions = []
+        backdrop.mount(hostingView)
     }
 
     func toggleCentered() {
@@ -95,6 +93,7 @@ final class OrbitMacQuickPromptPanel: NSPanel {
 
     func presentCentered() {
         capturePreviousFocusTarget()
+        glassBackdrop.setActive(true)
         focusBox.isVisible = true
         let pointer = NSEvent.mouseLocation
         let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(pointer) })
@@ -170,6 +169,7 @@ final class OrbitMacQuickPromptPanel: NSPanel {
             makeFirstResponder(nil)
         }
         focusBox.isVisible = false
+        glassBackdrop.setActive(false)
         super.orderOut(sender)
     }
 
@@ -214,70 +214,73 @@ private struct OrbitMacQuickPromptContentView: View {
         let palette = preferences.resolvedPalette(for: colorScheme)
         let activeLabel = store.activeAgent.map { $0.title.isEmpty ? $0.agentId : $0.title } ?? OrbitL10n.tr("New Session")
 
-        OrbitMacSurfaceCard(cornerRadius: 16, fill: palette.elevated) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.accentSky)
-                    Text(OrbitL10n.tr("Orbit Quick Dispatch"))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.fgPrimary)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.accentSky)
+                Text(OrbitL10n.tr("Orbit Quick Dispatch"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
 
-                    Picker("", selection: $targetNewSession) {
-                        Text("\(OrbitL10n.tr("Active")): \(activeLabel)").tag(false)
-                        Text(OrbitL10n.tr("New Agent Session")).tag(true)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .controlSize(.small)
-                    .frame(maxWidth: 260)
-
-                    Spacer()
-
-                    Button(OrbitL10n.tr("Open Workspace")) {
-                        onOpenWorkspace()
-                    }
-                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                    .orbitPointingHandCursor()
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
+                Picker("", selection: $targetNewSession) {
+                    Text("\(OrbitL10n.tr("Active")): \(activeLabel)").tag(false)
+                    Text(OrbitL10n.tr("New Agent Session")).tag(true)
                 }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .frame(maxWidth: 260)
 
-                TextField(
-                    OrbitL10n.tr("Ask Orbit anything across your fleet… (↵ Send · Esc Close)"),
-                    text: $promptText
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(palette.fgPrimary)
-                .focused($isFieldFocused)
-                .onSubmit { dispatchNow() }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(palette.code, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
+                Spacer()
 
-                HStack(spacing: 8) {
-                    Text(store.fleet.activeHost?.displayName ?? OrbitL10n.tr("Local Fleet"))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(palette.fgMuted)
-                    Spacer()
-                    Text("↵ \(OrbitL10n.tr("Dispatch")) · Esc \(OrbitL10n.tr("Close"))")
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.fgFaint)
-                    Button(OrbitL10n.tr("Send")) {
-                        dispatchNow()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button(OrbitL10n.tr("Open Workspace")) {
+                    onOpenWorkspace()
                 }
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .orbitPointingHandCursor()
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.fgMuted)
             }
-            .padding(14)
+
+            TextField(
+                OrbitL10n.tr("Ask Orbit anything across your fleet… (↵ Send · Esc Close)"),
+                text: $promptText
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 15, weight: .regular))
+            .foregroundStyle(palette.fgPrimary)
+            .focused($isFieldFocused)
+            .onSubmit { dispatchNow() }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                (palette.isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+
+            HStack(spacing: 8) {
+                Text(store.fleet.activeHost?.displayName ?? OrbitL10n.tr("Local Fleet"))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(palette.fgMuted)
+                Spacer()
+                Text("↵ \(OrbitL10n.tr("Dispatch")) · Esc \(OrbitL10n.tr("Close"))")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.fgFaint)
+                Button(OrbitL10n.tr("Send")) {
+                    dispatchNow()
+                }
+                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                .orbitPointingHandCursor(!promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(16)
+        .overlay {
+            if #unavailable(macOS 26.0) {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+            }
         }
         .environment(\.orbitPalette, palette)
         .onAppear { isFieldFocused = true }
